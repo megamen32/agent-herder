@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { UserIoAgentChannel, UserIoAgentResult } from "./userio-agent-channel.js";
 
 const DOT_URL = /^https:\/\/chatgpt\.com\/dots\/[A-Za-z0-9~_-]+$/u;
@@ -110,32 +111,76 @@ export class UserIoDotClient {
 
     const { text, replyTo = null, entities = [], ...room } = input;
     const before = await this.snapshot(room);
+    const backupId = randomUUID();
+    let draftBackedUp = false;
+    let restoreFailed = false;
+    let outcome: DotSendResult = { ok: false, status: "unknown", error: "dot_send_outcome_unknown" };
     try {
-      const result = await this.command(room, "dot_action", {
-        operation: "send",
-        text,
-        reply_to: replyTo,
-        entities,
-      });
-      if (result.ok !== true) return { ok: false, status: "unknown", error: "dot_send_outcome_unknown" };
-    } catch {
-      // The command may have been accepted before its result was lost. Never
-      // turn an uncertain Dot write into a second click.
-      return { ok: false, status: "unknown", error: "dot_send_outcome_unknown" };
-    }
-
-    for (let attempt = 0; attempt < this.readbackAttempts; attempt += 1) {
-      if (attempt > 0) await this.wait(this.readbackDelayMs);
       try {
-        const after = await this.snapshot({ ...room, after: before.cursor });
-        const matches = after.messages.filter(message => message.role === "user" && message.text === text);
-        if (matches.length === 1) return { ok: true, status: "confirmed", message: matches[0] };
-        if (matches.length > 1) return { ok: false, status: "unknown", error: "dot_send_outcome_unknown" };
+        const backup = await this.command(room, "dot_draft_backup", {
+          backup_id: backupId,
+          purpose: "automatic",
+        });
+        if (backup.ok !== true) throw new Error(typeof backup.error === "string" ? backup.error : "dot_draft_backup_failed");
+        const cleared = await this.command(room, "dot_draft_recover", {
+          backup_id: backupId,
+          operation: "clear",
+          confirm: "preserve_then_clear",
+        });
+        if (cleared.ok !== true) throw new Error(typeof cleared.error === "string" ? cleared.error : "dot_draft_clear_failed");
+        draftBackedUp = true;
+      } catch (error) {
+        // An empty composer needs no preservation. Any other failure is a
+        // preflight stop: do not click and do not leave an uncertain write.
+        if (!(error instanceof Error) || error.message !== "empty_draft") throw error;
+      }
+
+      let sendAccepted = false;
+      try {
+        const result = await this.command(room, "dot_action", {
+          operation: "send",
+          text,
+          reply_to: replyTo,
+          entities,
+        });
+        sendAccepted = result.ok === true;
       } catch {
-        // Readback failure does not authorize a replay of the already-issued
-        // mutation; continue the bounded read-only confirmation window.
+        // The command may have been accepted before its result was lost. Never
+        // turn an uncertain Dot write into a second click.
+      }
+
+      if (sendAccepted) {
+        for (let attempt = 0; attempt < this.readbackAttempts; attempt += 1) {
+          if (attempt > 0) await this.wait(this.readbackDelayMs);
+          try {
+            const after = await this.snapshot({ ...room, after: before.cursor });
+            const matches = after.messages.filter(message => message.role === "user" && message.text === text);
+            if (matches.length === 1) {
+              outcome = { ok: true, status: "confirmed", message: matches[0] };
+              break;
+            }
+            if (matches.length > 1) break;
+          } catch {
+            // Readback failure does not authorize a replay of the already-issued
+            // mutation; continue the bounded read-only confirmation window.
+          }
+        }
+      }
+    } finally {
+      if (draftBackedUp) {
+        try {
+          const restored = await this.command(room, "dot_draft_recover", {
+            backup_id: backupId,
+            operation: "restore",
+            confirm: "restore_preserved_draft",
+          });
+          restoreFailed = restored.ok !== true;
+        } catch {
+          restoreFailed = true;
+        }
+        if (restoreFailed) outcome = { ok: false, status: "unknown", error: "dot_send_outcome_unknown" };
       }
     }
-    return { ok: false, status: "unknown", error: "dot_send_outcome_unknown" };
+    return outcome;
   }
 }

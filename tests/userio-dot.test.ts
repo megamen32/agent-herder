@@ -6,7 +6,7 @@ import { registerUserIoDotTools } from "../src/mcp/userio-dot-tools.js";
 const URL = "https://chatgpt.com/dots/room~profile";
 const ROOM = "room";
 
-function fixture(results: UserIoAgentResult[]) {
+function fixture(results: Array<UserIoAgentResult | Error>) {
   const calls: Array<{ action: string; args: Record<string, unknown> }> = [];
   return {
     calls,
@@ -15,6 +15,7 @@ function fixture(results: UserIoAgentResult[]) {
         calls.push({ action, args });
         const result = results.shift();
         if (!result) throw new Error("fixture_result_missing");
+        if (result instanceof Error) throw result;
         return result;
       },
     },
@@ -48,6 +49,7 @@ describe("UserIO Dot client", () => {
   it("sends once and confirms the native user message by readback", async () => {
     const f = fixture([
       probe(), snapshot([], "before"),
+      new Error("empty_draft"),
       probe(), { ok: true, status: "submitted_unconfirmed" },
       probe(), snapshot([{ id: "m2", role: "user", text: "hello Dot" }], "m2"),
     ]);
@@ -58,7 +60,7 @@ describe("UserIO Dot client", () => {
   });
 
   it("classifies a lost send result as unknown and never retries", async () => {
-    const f = fixture([]);
+    const f = fixture([probe(), snapshot([], "before"), new Error("empty_draft")]);
     f.channel.call = async (action, args) => {
       f.calls.push({ action, args });
       if (action === "dot_action" && args.operation === "send") throw new Error("transport_lost");
