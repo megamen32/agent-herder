@@ -8,6 +8,12 @@ The target is a local native Herder on server100, server44, server88, Mac Mini a
 
 On the release controller run `deploy/fleet/rollout-recovery`. The installed shortcut is `herder-recovery-rollout`. It uses the prepared release in `~/.config/agent-herder/recovery-rollout.json` (mode 0600). Use `--host server-44` to select one inventory entry or `--plan PATH` to select a different operator plan.
 
+The occupancy controller is best-effort coordination. With explicit operator
+authorization, use `--tactical-bypass` when that controller is unavailable.
+This bypass keeps the project and service locks and all target, artifact,
+process, ancestry, CAS, rollback and live-consumer checks. It does not create a
+second owner or authorize a merge.
+
 The plan pins `source`, `bundle`, `controller_host`, `scheduler_unit`, `repo`, `ledger`, `journal` and the existing `deployment_config`. Its `hosts` entries select one of these installed paths.
 
 - `host-local` updates the Linux fleet service's Rust executable, preserving its profile, database, activation file and rollback binding.

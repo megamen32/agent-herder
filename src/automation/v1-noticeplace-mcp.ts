@@ -1,4 +1,7 @@
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 export const NOTICEPLACE_HERDER_MCP_URL = 'https://mcp.bezrabotnyi.com/server/shell-roomhacker-server-100-agentherder/mcp';
 
@@ -8,6 +11,7 @@ export type NoticePlaceMcpClient = {
   close(): Promise<void>;
 };
 export type NoticePlaceMcpTransportFactory = (url: URL, tokenProvider: () => Promise<string>) => unknown;
+export type NoticePlaceLocalMcpTransportFactory = (command: string, selector: string) => unknown;
 
 /** A scoped shared-child MCP client that preserves native async-task envelopes. */
 export class NoticePlaceMcpPort {
@@ -45,6 +49,59 @@ export class NoticePlaceMcpPort {
     const result = response as Record<string, unknown>;
     if (result.isError === true) return result; // Keep the exact no-effect/refusal receipt; callers classify it.
     // One layer only: compat_task's status/taskId/result are in structuredContent.
+    return result.structuredContent && typeof result.structuredContent === 'object' && !Array.isArray(result.structuredContent)
+      ? result.structuredContent : response;
+  }
+
+  async close(): Promise<void> {
+    const client = this.client;
+    this.client = undefined;
+    if (client) await client.close();
+  }
+}
+
+/** Connect the server-local compatibility facade directly to its Rust owner. */
+export class NoticePlaceLocalMcpPort {
+  private client?: NoticePlaceMcpClient;
+  private connecting?: Promise<NoticePlaceMcpClient>;
+
+  constructor(
+    private readonly selector: string = process.env.HERDER_V1_ENTRY ?? join(homedir(), '.config/agent-herder/gptadmin-entry.json'),
+    private readonly launcher: string = process.env.AGENT_HERDER_NATIVE_LAUNCHER ?? join(homedir(), '.local/bin/agent-herder-v1'),
+    private readonly clientFactory: () => NoticePlaceMcpClient = () => new Client({ name: 'agent-herder-noticeplace-local', version: '1' }) as unknown as NoticePlaceMcpClient,
+    private readonly transportFactory: NoticePlaceLocalMcpTransportFactory = (command, selectedSelector) =>
+      new StdioClientTransport({
+        command,
+        args: [],
+        env: { HOME: homedir(), PATH: '/usr/bin:/bin', HERDER_V1_ENTRY: selectedSelector },
+        stderr: 'ignore',
+      }),
+  ) {}
+
+  private async connected(): Promise<NoticePlaceMcpClient> {
+    if (this.client) return this.client;
+    if (!this.connecting) {
+      this.connecting = (async () => {
+        const client = this.clientFactory();
+        try {
+          await client.connect(this.transportFactory(this.launcher, this.selector));
+          this.client = client;
+          return client;
+        } catch (error) {
+          await client.close().catch(() => undefined);
+          throw error;
+        }
+      })().finally(() => { this.connecting = undefined; });
+    }
+    return this.connecting;
+  }
+
+  async call(tool: string, args: Record<string, unknown>): Promise<unknown> {
+    const timeout = tool === 'create' || tool === 'deliver' ? 60_000 : tool === 'compat_task' ? 5_000 : 15_000;
+    const response = await (await this.connected()).callTool({ name: tool, arguments: args }, { timeout });
+    if (!response || typeof response !== 'object' || Array.isArray(response)) throw new Error('noticeplace_local_mcp_invalid_response');
+    const result = response as Record<string, unknown>;
+    if (result.isError === true) return result;
     return result.structuredContent && typeof result.structuredContent === 'object' && !Array.isArray(result.structuredContent)
       ? result.structuredContent : response;
   }

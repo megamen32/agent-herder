@@ -46,7 +46,8 @@ def release_occupancy_enabled():
 
 
 class ReleaseGate:
-    def __init__(self, proof_path, state_path=None, now=None, target=None, *, require_target_lease=False):
+    def __init__(self, proof_path, state_path=None, now=None, target=None, *, require_target_lease=False,
+                 tactical_bypass=False):
         self.proof = json.loads(Path(proof_path).read_text())
         self.state_path = Path(state_path or os.environ.get(
             "AGENT_HERDER_RELEASE_LEASES",
@@ -56,6 +57,7 @@ class ReleaseGate:
         self.target_fd = None
         self.target = target
         self.require_target_lease = require_target_lease
+        self._tactical_bypass = tactical_bypass
         self._bridge = None
         self._bridge_buffer = b""
         self._canonical = None
@@ -159,6 +161,8 @@ class ReleaseGate:
             bridge.stdout.close()
 
     def check(self, cleanup=False):
+        if self._tactical_bypass:
+            return {"tacticalBypass": True}
         if self._occupancy_disabled:
             return {"releaseOccupancyEnabled": False, "disabled": True}
         state = json.loads(self.state_path.read_text())
@@ -189,6 +193,30 @@ class ReleaseGate:
         return lease
 
     def __enter__(self):
+        if self._tactical_bypass:
+            # The operator explicitly accepted the occupancy-controller bypass.
+            # Keep the local project and target locks so two cutovers still
+            # cannot mutate the same service concurrently.
+            key = hashlib.sha256(self.proof["project"].encode()).hexdigest()
+            path = self.state_path.parent / ("deploy-" + key + ".lock")
+            self.fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            self._legacy_admitted = True
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if self.target is not None:
+                    target_key = hashlib.sha256(self.target["unit"].encode()).hexdigest()
+                    target_path = self.state_path.parent / ("deploy-unit-" + target_key + ".lock")
+                    self.target_fd = os.open(target_path, os.O_CREAT | os.O_RDWR, 0o600)
+                    fcntl.flock(self.target_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self._occupancy_disabled = True
+            except BaseException:
+                if self.target_fd is not None:
+                    os.close(self.target_fd)
+                    self.target_fd = None
+                os.close(self.fd)
+                self.fd = None
+                raise
+            return self
         if not release_occupancy_enabled():
             if self.require_target_lease:
                 raise RuntimeError("release_shared_target_lease_required")
@@ -241,6 +269,14 @@ class ReleaseGate:
         return self
 
     def __exit__(self, *args):
+        if self._tactical_bypass:
+            if self.target_fd is not None:
+                os.close(self.target_fd)
+                self.target_fd = None
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+            return
         if self._occupancy_disabled:
             return
         if self._bridge is not None:

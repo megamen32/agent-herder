@@ -17,7 +17,7 @@ const validRef = value => typeof value === 'string' && value.trim().length > 0 &
 let releaseRoot;
 try { releaseRoot=immutableNoticePlaceReleaseRoot(import.meta.url); } catch { fail('launcher must run from an immutable SHA release bundle'); }
 if (!config || config.schemaVersion !== 1
-  || !validRef(config.noticeplaceBearerEnv) || !validRef(config.gptadmin?.target) || !validRef(config.gptadmin?.profileFile)
+  || !validRef(config.noticeplaceBearerEnv)
   || !validRef(config.policyPath) || !validRef(config.stateDirectory) || !validRef(config.cwd)
   || !validRef(config.instance?.instanceRef) || config.instance?.harness !== 'opencode'
   || config.instance?.model !== 'minimax-coding-plan/MiniMax-M3.1-Flash'

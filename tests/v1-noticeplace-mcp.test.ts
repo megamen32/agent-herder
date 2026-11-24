@@ -1,7 +1,30 @@
 import { describe, expect, it, vi } from 'vitest';
-import { NOTICEPLACE_HERDER_MCP_URL, NoticePlaceMcpPort, type NoticePlaceMcpClient } from '../src/automation/v1-noticeplace-mcp.js';
+import { NOTICEPLACE_HERDER_MCP_URL, NoticePlaceLocalMcpPort, NoticePlaceMcpPort, type NoticePlaceMcpClient } from '../src/automation/v1-noticeplace-mcp.js';
 
 describe('NoticePlace scoped Rust MCP port', () => {
+  it('connects the server-local NoticePlace facade directly to the Rust owner', async () => {
+    const client: NoticePlaceMcpClient = {
+      connect: vi.fn(async () => undefined),
+      callTool: vi.fn(async () => ({ structuredContent: { sessions: [] } })),
+      close: vi.fn(async () => undefined),
+    };
+    let command = '';
+    let selector = '';
+    const port = new NoticePlaceLocalMcpPort('/private/selector.json', '/private/agent-herder-v1', () => client,
+      (selectedCommand, selectedSelector) => {
+        command = selectedCommand;
+        selector = selectedSelector;
+        return {};
+      });
+
+    await port.call('sessions', { action: 'list', instance_ref: 'opencode-noticeplace-local' });
+
+    expect(command).toBe('/private/agent-herder-v1');
+    expect(selector).toBe('/private/selector.json');
+    expect(client.connect).toHaveBeenCalledTimes(1);
+    expect(client.callTool).toHaveBeenCalledWith({ name: 'sessions', arguments: { action: 'list', instance_ref: 'opencode-noticeplace-local' } }, { timeout: 15_000 });
+  });
+
   it('preserves compat_task task identity/status/result from one structuredContent layer', async () => {
     const client: NoticePlaceMcpClient = {
       connect: vi.fn(async () => undefined),

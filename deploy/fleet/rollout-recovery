@@ -23,7 +23,7 @@ from recovery_owner_update import (
     verify_observation,
 )
 from release_gate import ReleaseGate
-from remote_release_gate import deployment_target, run_authorized_ssh
+from remote_release_gate import deployment_target, run_authorized_ssh, run_tactical_ssh
 
 HERE = Path(__file__).resolve().parent
 SSH = [
@@ -93,6 +93,17 @@ def lease(plan, target, work, action, owner):
     return reply
 
 
+def tactical_proof(plan, target, owner):
+    project = output(["git", "-C", plan["repo"], "rev-parse", "--absolute-git-dir"])
+    return {
+        "project": project,
+        "owner": owner,
+        "fence": 0,
+        "deploymentTarget": target,
+        "tacticalBypass": True,
+    }
+
+
 def live_snapshot(ssh, node):
     command = shlex.join([node["pythonBin"], "-B", "-", "inspect", node["unit"], node["hostId"]])
     with (HERE / "recovery_owner_update.py").open("rb") as code:
@@ -103,7 +114,7 @@ def read_remote_result(ssh, packet):
     return json.loads(output(ssh + ["cat " + shlex.quote(packet + "/result.json")]))
 
 
-def remote_node(plan, node, source, sha, binary, root):
+def remote_node(plan, node, source, sha, binary, root, *, tactical_bypass=False):
     node_id = node["id"]
     work = root / node_id
     work.mkdir(mode=0o700, exist_ok=True)
@@ -196,6 +207,9 @@ def remote_node(plan, node, source, sha, binary, root):
         **revision,
         **{k: node[k] for k in ("fleetDir", "unit", "hostId")},
     )
+    if tactical_bypass:
+        contract["tactical_bypass"] = True
+        contract["bypass_reason"] = "operator-authorized occupancy-controller bypass"
     atomic(work / "contract.json", json.dumps(contract).encode())
     atomic(
         intent, json.dumps({"source": source, "sha256": sha, "packet": packet, "baseline": baseline}).encode()
@@ -217,16 +231,23 @@ def remote_node(plan, node, source, sha, binary, root):
         },
     }
     authority_target = deployment_target(node)
-    admitted = lease(plan, authority_target, work, "acquire", owner)
-    check(admitted.get("acquired") and read(proof)["owner"] == owner, "another operator holds the lease")
+    if tactical_bypass:
+        atomic(proof, json.dumps(tactical_proof(plan, authority_target, owner)).encode())
+        atomic(work / "tactical-bypass.json", json.dumps({
+            "source": source,
+            "sha256": sha,
+            "target": authority_target,
+            "reason": contract["bypass_reason"],
+        }).encode())
+    else:
+        admitted = lease(plan, authority_target, work, "acquire", owner)
+        check(admitted.get("acquired") and read(proof)["owner"] == owner, "another operator holds the lease")
     atomic(work / "admitted", str(read(proof)["fence"]).encode())
-    with ReleaseGate(proof, plan["ledger"], target=authority_target, require_target_lease=True) as gate:
+    with ReleaseGate(proof, plan["ledger"], target=authority_target, require_target_lease=True,
+                     tactical_bypass=tactical_bypass) as gate:
         gate.candidate_descends_from(baseline["native_source"], source)
-        rc = run_authorized_ssh(
-            ssh + [shlex.join([node["pythonBin"], "-B", packet + "/recovery_owner_update.py"])],
-            gate,
-            contract,
-        )
+        command = ssh + [shlex.join([node["pythonBin"], "-B", packet + "/recovery_owner_update.py"])]
+        rc = run_tactical_ssh(command) if tactical_bypass else run_authorized_ssh(command, gate, contract)
     result = read_remote_result(ssh, packet)
     check(
         (rc == 0) == (result.get("status") in ("installed", "already-installed")),
@@ -234,7 +255,8 @@ def remote_node(plan, node, source, sha, binary, root):
     )
     validate_result(result, read(intent))
     atomic(ready, json.dumps(result).encode())
-    check(lease(plan, authority_target, work, "release", owner).get("released"), "lease release unconfirmed")
+    if not tactical_bypass:
+        check(lease(plan, authority_target, work, "release", owner).get("released"), "lease release unconfirmed")
     proof.unlink()
     if rc:
         archive_failure(result)
@@ -247,14 +269,17 @@ def verify_live(ssh, node, sha, result):
     return verify_observation(result, live_snapshot(ssh, node))
 
 
-def local_owner(entry, bundle, src, sha):
+def local_owner(entry, bundle, src, sha, *, tactical_bypass=False):
     receipt_path = Path(entry["receipt"])
     selector = Path(entry["selector"])
     candidate_selector = digest(bundle / "selector.json")
     if not receipt_path.exists():
         check(digest(selector) != candidate_selector,
               "local selector already switched; reconcile the existing release receipt")
-        subprocess.run([entry["command"]], check=True, timeout=600)
+        env = os.environ.copy()
+        if tactical_bypass:
+            env["AGENT_HERDER_TACTICAL_BYPASS"] = "1"
+        subprocess.run([entry["command"]], check=True, timeout=600, env=env)
     receipt = read(receipt_path)
     check(receipt["source"] == src and receipt["core_sha256"] == sha, "wrong local release receipt")
     check(digest(selector) == candidate_selector, "local core selector has changed")
@@ -281,7 +306,7 @@ def local_owner(entry, bundle, src, sha):
     return {"status": "verified", "sha256": sha, "core_pid": int(matched[0].name)}
 
 
-def execute(plan, only):
+def execute(plan, only, *, tactical_bypass=False):
     bundle = Path(plan["bundle"])
     manifest = read(bundle / "manifest.json")
     src = manifest["source_commit"]
@@ -301,9 +326,10 @@ def execute(plan, only):
             p = plan["hosts"][name]
             try:
                 if p["mode"] == "local":
-                    result = local_owner(p, bundle, src, sha)
+                    result = local_owner(p, bundle, src, sha, tactical_bypass=tactical_bypass)
                 elif p["mode"] == "host-local":
-                    result = remote_node(plan, nodes[name], src, sha, binary, root)
+                    result = remote_node(plan, nodes[name], src, sha, binary, root,
+                                         tactical_bypass=tactical_bypass)
                 elif p["mode"] == "ssh":
                     route_errors = []
                     for endpoint in p["routes"]:
@@ -344,5 +370,10 @@ if __name__ == "__main__":
         "--plan", type=Path, default=Path.home() / ".config/agent-herder/recovery-rollout.json"
     )
     parser.add_argument("--host", action="append", dest="hosts")
+    parser.add_argument(
+        "--tactical-bypass",
+        action="store_true",
+        help="operator-authorized best-effort bypass of the unavailable occupancy controller",
+    )
     args = parser.parse_args()
-    sys.exit(execute(private_json(args.plan.absolute()), args.hosts))
+    sys.exit(execute(private_json(args.plan.absolute()), args.hosts, tactical_bypass=args.tactical_bypass))

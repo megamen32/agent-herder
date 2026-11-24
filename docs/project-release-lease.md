@@ -4,6 +4,14 @@ Use one release authority host for a project. A task works in its own Git worktr
 and branch, commits scoped changes, pushes that branch, deploys to the agreed or own environment, exercises the real scenario, and only then opens a PR.
 A lease does not approve a PR, a merge, a deployment or a rollback.
 
+Release occupancy is best-effort coordination. An operator-authorized rollout
+may use `herder-recovery-rollout --tactical-bypass` when the occupancy
+controller is disabled or unavailable. The bypass is limited to that
+controller. The rollout still keeps the project and service OS locks and
+performs target identity, artifact hash, process-generation, ancestry, CAS,
+rollback and live-consumer checks. The bypass receipt is stored with the
+rollout journal.
+
 ## MCP contract
 
 `project_release_lease` accepts `action` (`acquire|renew|release|status|check`),

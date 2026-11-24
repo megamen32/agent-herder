@@ -94,6 +94,14 @@ if guard:
             with patch.object(gate, "_exchange", return_value={"guarded": True, "lease": {"deploymentTarget": self.target}}), gate:
                 self.assertIsNotNone(gate._bridge)
 
+    def test_authorized_tactical_bypass_skips_occupancy_without_bridge(self):
+        gate = MODULE.ReleaseGate(self.proof, self.ledger, target=self.target,
+                                  require_target_lease=True, tactical_bypass=True)
+        with patch.object(MODULE, "release_occupancy_enabled", return_value=False):
+            with gate:
+                self.assertEqual(gate.check(), {"tacticalBypass": True})
+        self.assertEqual(self.history(), [])
+
     def test_mixed_seal_is_rejected_without_starting_any_bridge(self):
         self.state["projects"]["project"]["lease"] = None
         self.ledger.write_text(json.dumps(self.state))

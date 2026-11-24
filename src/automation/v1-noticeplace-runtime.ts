@@ -8,7 +8,7 @@ import { AutomationLaunchPolicyStore } from '../automation-launch-policy.js';
 import { ProjectLaunchAttemptLog } from './project-launch-dispatch.js';
 import { OpenCodeAdapter } from '../adapters/opencode.js';
 import { createNoticePlaceIncidentRouter, createNoticePlaceRustRunner } from './v1-noticeplace-rust.js';
-import { NoticePlaceMcpPort } from './v1-noticeplace-mcp.js';
+import { NoticePlaceLocalMcpPort } from './v1-noticeplace-mcp.js';
 import { createExistingNoticePlaceOwnerStateProvider } from './v1-noticeplace-owner-state.js';
 import { NOTICEPLACE_V1_MODEL } from './v1-noticeplace-launch.js';
 import { AutopilotSessionStore } from '../autopilot/session-store.js';
@@ -26,7 +26,7 @@ import { resolveAutopilotStateDir } from '../autopilot/state-dir.js';
 
 type Config = {
   incidentProgressPlanId?:HealthPlanId;
-  noticeplaceBearerEnv:string; noticeplaceEnvFile:string; gptadmin:{target:string;profileFile:string}; policyPath:string; stateDirectory:string; cwd:string;
+  noticeplaceBearerEnv:string; noticeplaceEnvFile:string; /** Legacy remote compatibility metadata. */ gptadmin?:{target:string;profileFile:string}; policyPath:string; stateDirectory:string; cwd:string;
   instance:{instanceRef:string;harness:'opencode';model:string;deliveryMode:'start'|'queue';baseUrl:string;passwordEnv?:string};
 };
 
@@ -163,12 +163,9 @@ export async function createNoticePlaceRuntime(config:Config) {
   await loadNoticePlaceSecretReferences(join(dirname(config.noticeplaceEnvFile),'secrets.json'),[
     config.noticeplaceBearerEnv,config.instance.passwordEnv??'OPENCODE_SERVER_PASSWORD','NOTIFY_CENTER_TOKEN',
   ]);
-  const profile=await protectedJson(config.gptadmin.profileFile);
-  const auth=profile.authorization;
-  if(typeof profile.endpoint!=='string'||typeof auth!=='string'||!auth||typeof process.env[config.noticeplaceBearerEnv]!=='string')throw new Error('noticeplace_protected_profile_incomplete');
-  const token=auth.replace(/^Bearer\s+/iu,'');
-  if(!token||/\r|\n/u.test(token))throw new Error('noticeplace_protected_profile_incomplete');
-  const mcp=new NoticePlaceMcpPort(async()=>token);
+  // This service runs on server100 beside the Rust owner. Keep its local
+  // compatibility facade on stdio so recovery does not depend on GPTAdmin.
+  const mcp=new NoticePlaceLocalMcpPort();
   const port={call:(tool:'sessions'|'create'|'deliver'|'compat_task'|'stop'|'session',args:Record<string,unknown>,_operationKey?:string)=>mcp.call(tool,args)};
   const stateDir=resolve(config.stateDirectory);
   const instance={instanceRef:config.instance.instanceRef,harness:'opencode' as const,model:NOTICEPLACE_V1_MODEL as typeof NOTICEPLACE_V1_MODEL,cwd:resolve(config.cwd),deliveryMode:config.instance.deliveryMode};
