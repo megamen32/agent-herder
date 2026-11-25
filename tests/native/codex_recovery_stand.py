@@ -203,6 +203,9 @@ def quota_backup(destination, token, allowed_account):
 
 @contextmanager
 def codex_server(binary, endpoint, env, project):
+    if endpoint.exists():
+        require(endpoint.is_socket(), f"fixture endpoint is not a socket: {endpoint}")
+        endpoint.unlink()
     with subprocess.Popen(
         [binary, "app-server", "--listen", f"unix://{endpoint}"], env=env, cwd=project,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -222,6 +225,8 @@ def codex_server(binary, endpoint, env, project):
                 except subprocess.TimeoutExpired:
                     daemon.kill()
                     daemon.wait(timeout=3)
+            if endpoint.is_socket():
+                endpoint.unlink()
 
 
 @contextmanager
@@ -538,10 +543,12 @@ experimental_bearer_token = "{fallback_token}"
                 outcomes = [turn["status"] for turn in turns(read, thread)]
                 rejected = [json.loads(result).get("reason") for sid, state, _, result in receipt_rows(database)
                             if sid == thread and state == "rejected" and result]
-                status = read("thread/read", {"threadId": thread, "includeTurns": False})["thread"]["status"]
-                raise RuntimeError(f"{error}; states={states}, native turns={outcomes}, thread status={status}, "
+                snapshot = read("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
+                loaded = read("thread/loaded/list", {"cursor": None, "limit": 32})
+                raise RuntimeError(f"{error}; states={states}, native turns={outcomes}, thread status={snapshot['status']}, "
                                    f"source requests={source.count}, fallback requests={fallback.count}, "
-                                   f"rejected before submission={rejected}") from error
+                                   f"rejected before submission={rejected}, thread snapshot={snapshot}, "
+                                   f"loaded threads={loaded}") from error
             recovery_id = checked_transcript(read, thread, failure_id)
             live = read("thread/read", {"threadId": thread, "includeTurns": False})["thread"]
             require(live["id"] == thread and live["modelProvider"] == SOURCE_PROVIDER

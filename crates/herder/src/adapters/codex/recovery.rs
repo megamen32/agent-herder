@@ -65,7 +65,8 @@ impl StaticResponsesRoute {
     }
 }
 
-struct RecoveryObservation {
+#[derive(Clone)]
+pub(super) struct RecoveryObservation {
     boundary: RecoveryBoundary,
     root_turn_id: Option<String>,
     unloaded: bool,
@@ -166,8 +167,8 @@ fn retry_after_throttle(turn: &Value, boundary: &RecoveryBoundary, now: u64) -> 
     {
         return SameRouteRetry::Hold;
     }
-    let info = &turn["error"]["codexErrorInfo"];
-    if info == "serverOverloaded" {
+    let info = codex_error_info(turn).unwrap_or(&Value::Null);
+    if info == "serverOverloaded" || http_connection_status(info) == Some(503) {
         return SameRouteRetry::UseQuotaPolicy;
     }
     let age = turn["completedAt"]
@@ -186,6 +187,23 @@ fn retry_after_throttle(turn: &Value, boundary: &RecoveryBoundary, now: u64) -> 
 fn is_retry_limit(info: &Value) -> bool {
     info.get("responseTooManyFailedAttempts").is_some()
         || info.get("response_too_many_failed_attempts").is_some()
+}
+
+fn codex_error_info(turn: &Value) -> Option<&Value> {
+    turn["error"]
+        .get("codexErrorInfo")
+        .or_else(|| turn["error"].get("codex_error_info"))
+}
+
+fn http_connection_status(info: &Value) -> Option<u64> {
+    info.get("httpConnectionFailed")
+        .or_else(|| info.get("http_connection_failed"))
+        .and_then(|details| {
+            details
+                .get("httpStatusCode")
+                .or_else(|| details.get("http_status_code"))
+        })
+        .and_then(Value::as_u64)
 }
 
 impl RecoveryControl for CodexControl {
@@ -216,10 +234,19 @@ impl RecoveryControl for CodexControl {
         if self.process.socket_path.is_some() && state.connection.unavailable() {
             // Reopen only before a later read. No failed write is repeated.
             state.recovery_subscriptions.clear();
+            state.recovery_unsubscribe_pending.clear();
             state.connection =
                 Self::connect(&self.process, remaining_time(deadline)?).map_err(|_| {
                     ReadError("Codex recovery could not reopen the shared app-server".into())
                 })?;
+        }
+        if let Some(pending) = state
+            .recovery_unsubscribe_pending
+            .get(&target.native_session_id)
+        {
+            // Do not read the pending thread: on Codex 0.153.3 that can
+            // reattach it before the cold-only proof and make the proof false.
+            return Ok(Some(pending.boundary.clone()));
         }
         Ok(read_observation(&mut state.connection, target, deadline)?.map(|item| item.boundary))
     }
@@ -277,18 +304,28 @@ impl RecoveryControl for CodexControl {
         if state.owned_threads.contains(&target.native_session_id) {
             return false;
         }
-        let own_subscription = state.recovery_subscriptions.contains(&target.native_session_id);
+        let pending = state
+            .recovery_unsubscribe_pending
+            .get(&target.native_session_id)
+            .cloned();
+        let pending_unsubscribe = pending.is_some();
+        let own_subscription = state.recovery_subscriptions.contains(&target.native_session_id)
+            || pending_unsubscribe;
         let connection = &mut state.connection;
-        let thread = read_thread(connection, &target.native_session_id, deadline).ok();
-        let thread_ok = thread.as_ref().is_some_and(|thread| {
-            (thread["status"]["type"] == "notLoaded"
-                || own_subscription && is_quiescent(thread)
-                // After our own unsubscribe Codex can expose the cold failed
-                // thread as systemError until the next native read settles it.
-                || thread["status"]["type"] == "systemError"
-                    && thread["canAcceptDirectInput"] == true)
-                && thread["modelProvider"] == boundary.provider
-        });
+        let thread_ok = if let Some(pending) = pending.as_ref() {
+            require_cold_thread(connection, target, pending, deadline).is_ok()
+        } else {
+            let thread = read_thread(connection, &target.native_session_id, deadline).ok();
+            thread.as_ref().is_some_and(|thread| {
+                (thread["status"]["type"] == "notLoaded"
+                    || own_subscription && is_quiescent(thread)
+                    // After our own unsubscribe Codex can expose the cold failed
+                    // thread as systemError until the next native read settles it.
+                    || thread["status"]["type"] == "systemError"
+                        && thread["canAcceptDirectInput"] == true)
+                    && thread["modelProvider"] == boundary.provider
+            })
+        };
         let provider_ok = read_recovery_providers(connection, &boundary.cwd, deadline)
             .is_some_and(|providers| plain_responses_provider(&providers[&boundary.provider]));
         let override_ok = provider_can_be_overridden(connection, &boundary.provider, deadline);
@@ -352,6 +389,7 @@ impl RecoveryControl for CodexControl {
         let ControlState {
             connection,
             recovery_subscriptions,
+            recovery_unsubscribe_pending,
             owned_threads,
         } = &mut *state;
 
@@ -379,9 +417,21 @@ impl RecoveryControl for CodexControl {
         }
 
         let child = !boundary.ancestors.is_empty();
-        let Some(mut before) =
+        let pending = if alternate {
+            recovery_unsubscribe_pending
+                .get(&target.native_session_id)
+                .cloned()
+        } else {
+            None
+        };
+        let Some(mut before) = (if let Some(pending) = pending.as_ref() {
+            require_cold_thread(connection, target, pending, deadline).map_err(read_refusal)?;
+            let mut cold = pending.clone();
+            cold.unloaded = true;
+            Some(cold)
+        } else {
             read_observation(connection, target, deadline).map_err(read_refusal)?
-        else {
+        }) else {
             return Err(not_sent(
                 "Codex recovery boundary is unavailable before resume",
             ));
@@ -396,36 +446,57 @@ impl RecoveryControl for CodexControl {
         });
         if alternate {
             if !before.unloaded {
-                if owned_threads.contains(&target.native_session_id)
-                    || !recovery_subscriptions.contains(&target.native_session_id)
-                {
+                if owned_threads.contains(&target.native_session_id) {
                     return Err(not_sent("Codex alternate recovery requires an unloaded thread; external attachment remains"));
                 }
-                // The latest failed turn must be the exact, delivered primary
-                // recovery input before this connection gives up its subscription.
-                let users = receipt::user_items(connection, &target.native_session_id,
-                    &boundary.turn_id, 2, deadline)
-                    .map_err(|_| not_sent("Codex primary receipt read is unavailable"))?;
-                let exact_primary = matches!(users.as_slice(), [user]
-                    if user["id"].as_str() == Some(boundary.input_item_id.as_str())
-                    && user["clientId"].as_str().is_some_and(|key|
-                        receipt::staged_recovery_key(key)
-                        && key.split(':').nth(2) == Some("primary")));
-                if !exact_primary || !still_allowed() {
-                    return Err(not_sent("Codex primary receipt or owner permit is unconfirmed before unsubscribe"));
+                if recovery_unsubscribe_pending.contains_key(&target.native_session_id) {
+                    return Err(not_sent(
+                        "Codex recovery cold state changed before alternate resume",
+                    ));
+                } else {
+                    if !recovery_subscriptions.contains(&target.native_session_id) {
+                        return Err(not_sent("Codex alternate recovery requires an unloaded thread; external attachment remains"));
+                    }
+                    // The latest failed turn must be the exact, delivered primary
+                    // recovery input before this connection gives up its subscription.
+                    let users = receipt::user_items(connection, &target.native_session_id,
+                        &boundary.turn_id, 2, deadline)
+                        .map_err(|_| not_sent("Codex primary receipt read is unavailable"))?;
+                    let exact_primary = matches!(users.as_slice(), [user]
+                        if user["id"].as_str() == Some(boundary.input_item_id.as_str())
+                        && user["clientId"].as_str().is_some_and(|key|
+                            receipt::staged_recovery_key(key)
+                            && key.split(':').nth(2) == Some("primary")));
+                    if !exact_primary || !still_allowed() {
+                        return Err(not_sent("Codex primary receipt or owner permit is unconfirmed before unsubscribe"));
+                    }
+                    let reply = connection.request("thread/unsubscribe",
+                        json!({"threadId": target.native_session_id}),
+                        remaining_time(deadline).map_err(read_refusal)?)
+                        .map_err(|_| not_sent("Codex recovery unsubscribe outcome is unconfirmed"))?;
+                    if !matches!(reply["status"].as_str(), Some("unsubscribed" | "notSubscribed" | "notLoaded")) {
+                        return Err(not_sent("Codex recovery unsubscribe was not acknowledged"));
+                    }
+                    recovery_unsubscribe_pending
+                        .insert(target.native_session_id.clone(), before.clone());
+                    if self.process.socket_path.is_some() {
+                        // A shared proxy can have another client holding the
+                        // failed thread warm. Reopen the same pinned profile
+                        // through a private stdio app-server for the cold
+                        // resume; no provider or profile file is changed.
+                        let mut cold_process = self.process.clone();
+                        cold_process.socket_path = None;
+                        state.connection = Self::connect(
+                            &cold_process,
+                            remaining_time(deadline).map_err(read_refusal)?,
+                        )
+                        .map_err(|_| not_sent("Codex recovery could not reopen after unsubscribe"))?;
+                    }
+                    // Keep the owner subscription marker until a later scan has
+                    // verified the cold state. Clearing the marker here would make
+                    // the same owner look like an external attachment on the next scan.
+                    return Err(not_sent("Codex recovery unsubscribed; awaiting verified cold thread"));
                 }
-                let reply = connection.request("thread/unsubscribe",
-                    json!({"threadId": target.native_session_id}),
-                    remaining_time(deadline).map_err(read_refusal)?)
-                    .map_err(|_| not_sent("Codex recovery unsubscribe outcome is unconfirmed"))?;
-                if !matches!(reply["status"].as_str(), Some("unsubscribed" | "notSubscribed" | "notLoaded")) {
-                    return Err(not_sent("Codex recovery unsubscribe was not acknowledged"));
-                }
-                // Keep the owner subscription marker until a later scan has
-                // verified the cold state. Unsubscribe may be asynchronous,
-                // and clearing the marker here would make the same owner look
-                // like an external attachment on the next scan.
-                return Err(not_sent("Codex recovery unsubscribed; awaiting verified cold thread"));
             }
             // Use the provider identity already saved by Codex. Replacing its
             // endpoint and bearer in this resume does not write the profile.
@@ -438,7 +509,8 @@ impl RecoveryControl for CodexControl {
                 deadline,
             )
             .ok_or_else(|| not_sent("Codex alternate route or available quota is unconfirmed"))?;
-            require_cold_thread(connection, target, &before, deadline).map_err(read_refusal)?;
+            require_cold_thread(connection, target, &before, deadline)
+                .map_err(read_refusal)?;
             if child {
                 let fresh = read_observation(connection, target, deadline).map_err(read_refusal)?;
                 if !fresh.is_some_and(|fresh| fresh.unloaded && before.same_work(&fresh)) {
@@ -541,6 +613,7 @@ impl RecoveryControl for CodexControl {
         if !still_allowed() {
             return Err(not_sent("Codex recovery is held before turn start"));
         }
+        recovery_unsubscribe_pending.remove(&target.native_session_id);
 
         let remaining = remaining_time(deadline).map_err(read_refusal)?;
         let mut params = json!({
@@ -799,22 +872,17 @@ fn require_cold_thread(
             return Err(refusal());
         }
         if absent_or_null(&page, "nextCursor") {
-            let reply = read_rpc(
-                connection,
-                "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": false}),
-                deadline,
-            )?;
-            let thread = &reply["thread"];
+            let Some(thread) = read_indexed_thread(connection, target, observation, deadline)?
+            else {
+                return Err(refusal());
+            };
             if thread["id"] == target.native_session_id
                 && thread["cwd"] == boundary.cwd
                 && thread["modelProvider"] == boundary.provider
                 && thread["model"].as_str() == boundary.model.as_deref()
-                && (thread["status"]["type"] == "notLoaded"
-                    || thread["status"]["type"] == "systemError"
-                        && thread["canAcceptDirectInput"] == true)
-                && observation.matches_thread(thread, &target.native_session_id)
-                && is_quiescent(thread)
+                && thread["status"]["type"] == "notLoaded"
+                && observation.matches_thread(&thread, &target.native_session_id)
+                && index_is_quiescent(&thread)
             {
                 return Ok(());
             }
@@ -826,6 +894,55 @@ fn require_cold_thread(
         cursor = Some(next.to_owned());
     }
     Err(refusal())
+}
+
+/// Read the state-DB index without `thread/read`. The latter can attach a
+/// thread to this app-server and would invalidate the cold proof we are making.
+fn read_indexed_thread(
+    connection: &mut CodexConnection,
+    target: &SessionAddress,
+    observation: &RecoveryObservation,
+    deadline: Instant,
+) -> Result<Option<Value>, ReadError> {
+    let mut params = json!({
+        "archived": false,
+        "cwd": observation.boundary.cwd,
+        "limit": THREAD_PAGE_SIZE,
+        "sortKey": "updated_at",
+        "sortDirection": "desc",
+        "modelProviders": [],
+        "sourceKinds": ["cli", "vscode", "appServer", "exec"],
+        "useStateDbOnly": true,
+    });
+    if let Some(parent) = observation.boundary.ancestors.first() {
+        params["sourceKinds"] = json!(["subAgentThreadSpawn"]);
+        params["parentThreadId"] = json!(parent.address.native_session_id);
+    }
+    let mut cursor = Value::Null;
+    let mut seen_cursors = HashSet::new();
+    for _ in 0..THREAD_PAGE_LIMIT {
+        params["cursor"] = cursor;
+        let page = read_rpc(connection, "thread/list", params.clone(), deadline)?;
+        let rows = page["data"]
+            .as_array()
+            .filter(|rows| rows.len() <= THREAD_PAGE_SIZE)
+            .ok_or_else(|| ReadError("Codex cold thread index page is invalid".into()))?;
+        let matches = rows
+            .iter()
+            .filter(|row| row["id"] == target.native_session_id)
+            .collect::<Vec<_>>();
+        if !matches.is_empty() {
+            return Ok((matches.len() == 1).then(|| matches[0].clone()));
+        }
+        if absent_or_null(&page, "nextCursor") {
+            return Ok(None);
+        }
+        let next = required_string(&page, "nextCursor")
+            .filter(|next| seen_cursors.insert((*next).to_owned()))
+            .ok_or_else(|| ReadError("Codex cold thread index cursor is invalid".into()))?;
+        cursor = json!(next);
+    }
+    Err(ReadError("Codex cold thread index exceeded its page limit".into()))
 }
 
 fn map_override_error(error: RpcError) -> SubmitError {
@@ -1284,7 +1401,9 @@ fn recovery_failure(turn: &Value) -> Option<RecoveryFailure> {
             }
             // The exact native turn and its input establish unfinished work.
             // Error typing only selects the applicable quota or cooldown policy.
-            Some(classify_terminal_error(&turn["error"]["codexErrorInfo"]))
+            Some(classify_terminal_error(
+                codex_error_info(turn).unwrap_or(&Value::Null),
+            ))
         }
         _ => None,
     }
@@ -1312,7 +1431,10 @@ fn classify_terminal_error(info: &Value) -> RecoveryFailure {
                 .or_else(|| details.get("http_status_code"))
         })
         .and_then(Value::as_u64);
-    if info == "serverOverloaded" || http_status == Some(429) {
+    if info == "serverOverloaded"
+        || http_status == Some(429)
+        || http_connection_status(info) == Some(503)
+    {
         return RecoveryFailure::Throttled;
     }
     RecoveryFailure::Retryable
@@ -1579,6 +1701,41 @@ mod tests {
     }
 
     #[test]
+    fn snake_case_503_uses_quota_policy_for_transient_outage() {
+        let boundary = RecoveryBoundary {
+            turn_id: "failed".into(),
+            input_item_id: "input".into(),
+            cwd: "/project".into(),
+            provider: "saved".into(),
+            model: Some("saved-model".into()),
+            started_at_ms: 1000,
+            failure: RecoveryFailure::Throttled,
+            ancestors: vec![],
+        };
+        let turn = json!({
+            "id": "failed",
+            "status": "failed",
+            "startedAt": 1,
+            "completedAt": 2,
+            "error": {
+                "message": "unexpected status 503 Service Unavailable: No server is available to handle this request",
+                "codex_error_info": {
+                    "http_connection_failed": {"http_status_code": 503}
+                }
+            }
+        });
+
+        assert_eq!(
+            recovery_failure(&turn),
+            Some(RecoveryFailure::Throttled)
+        );
+        assert_eq!(
+            retry_after_throttle(&turn, &boundary, 32),
+            SameRouteRetry::UseQuotaPolicy
+        );
+    }
+
+    #[test]
     fn retry_429_requires_the_same_terminal_failure_and_cooldown_from_completion() {
         let boundary = RecoveryBoundary {
             turn_id: "failed".into(),
@@ -1673,9 +1830,10 @@ from pathlib import Path
 home = Path(os.environ["CODEX_HOME"])
 case = (home / "case").read_text()
 started = False
-loaded = case in ("already-loaded", "own-warm", "own-bad-key", "own-held")
+loaded = case in ("already-loaded", "own-warm", "own-bad-key", "own-held", "own-system-error")
 model = "old-model"
 resumed = False
+unsubscribed = False
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -1686,6 +1844,8 @@ for line in sys.stdin:
     thread = {"id": "saved-thread", "source": "appServer", "cwd": str(home),
               "modelProvider": "pinned", "model": model,
               "status": {"type": "idle" if loaded else "notLoaded"}}
+    if case == "own-system-error" and unsubscribed:
+        thread.update(status={"type":"systemError"}, canAcceptDirectInput=True)
     if case == "root-held":
         thread.update(status={"type":"systemError"}, canAcceptDirectInput=True)
     if case.startswith(("goal-", "resumed-")):
@@ -1787,8 +1947,10 @@ for line in sys.stdin:
     elif method == "configRequirements/read":
         result = {"requirements": {"modelProviders": {"pinned": {}}} if case == "managed" else None}
     elif method == "thread/unsubscribe":
-        assert case == "own-warm" and params["threadId"] == "saved-thread"
-        loaded = False
+        assert case in ("own-warm", "own-system-error") and params["threadId"] == "saved-thread"
+        if case == "own-warm":
+            loaded = False
+        unsubscribed = True
         result = {"status":"unsubscribed"}
     elif method == "thread/resume":
         assert params["threadId"] == "saved-thread"
@@ -1808,12 +1970,16 @@ for line in sys.stdin:
                 "message": "native error echo: synthetic-bearer-for-fixture"}}), flush=True)
             continue
         resumed = loaded = True
-        model = model if case == "ignored" else params["model"]
-        result = {"thread": dict(thread, model=model, status={"type": "idle"}),
+        model = model if case in ("ignored", "own-system-error") else params["model"]
+        resume_status = {"type": "systemError"} if case == "own-system-error" else {"type": "idle"}
+        result = {"thread": dict(thread, model=model, status=resume_status),
                   "model": model, "modelProvider": "pinned", "cwd": str(home)}
     elif method == "turn/start":
         assert params["threadId"] == "saved-thread"
         assert params["clientUserMessageId"] == "exact-request"
+        if case == "own-system-error":
+            assert params["model"] == "codex/gpt-5.6-luna"
+            model = params["model"]
         started = True
         result = {"turn": {"id": "new-turn", "status": "inProgress"}}
     else:
@@ -2059,6 +2225,111 @@ for line in sys.stdin:
             drop(control);
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn own_unsubscribe_does_not_warm_resume_a_loaded_system_error() {
+        let root = std::env::temp_dir().join(format!(
+            "herder-codex-loaded-system-error-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        fs::write(root.join("app-server"), RPC_FIXTURE).unwrap();
+        fs::write(root.join("case"), "own-system-error").unwrap();
+        let target = SessionAddress {
+            instance: InstanceRef {
+                node: NodeRef("local".into()),
+                instance_id: "test".into(),
+            },
+            native_session_id: "saved-thread".into(),
+        };
+        let control = CodexControl::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable: PathBuf::from("/usr/bin/python3"),
+                code_home: root.clone(),
+                cwd: root.clone(),
+                socket_path: None,
+            },
+            target.instance.clone(),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let boundary = control.read_boundary(&target).unwrap().unwrap();
+        control
+            .state
+            .lock()
+            .unwrap()
+            .recovery_subscriptions
+            .insert(target.native_session_id.clone());
+        let route = RecoveryRoute {
+            provider: "alternate".into(),
+            model: Some("codex/gpt-5.6-luna".into()),
+        };
+        let credential = static_responses_route(
+            &json!({
+                "wire_api":"responses",
+                "base_url":BASE_URL,
+                "experimental_bearer_token":BEARER
+            }),
+            &route.provider,
+        )
+        .unwrap()
+        .credential;
+        let first = control.submit(
+            &target,
+            &boundary,
+            &route,
+            RecoveryPermit {
+                reserve: 20,
+                quota_proof: Some(RecoveryQuotaProof {
+                    credential: &credential,
+                    still_available: &|| true,
+                }),
+                still_allowed: &|| true,
+            },
+            "continue fixture",
+            &RequestKey("exact-request".into()),
+        );
+        assert!(matches!(
+            first,
+            Err(SubmitError::DefinitelyNotSent { .. })
+        ));
+        let second = control.submit(
+            &target,
+            &boundary,
+            &route,
+            RecoveryPermit {
+                reserve: 20,
+                quota_proof: Some(RecoveryQuotaProof {
+                    credential: &credential,
+                    still_available: &|| true,
+                }),
+                still_allowed: &|| true,
+            },
+            "continue fixture",
+            &RequestKey("exact-request".into()),
+        );
+        assert!(matches!(
+            second,
+            Err(SubmitError::DefinitelyNotSent { .. })
+        ));
+        let calls = fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(
+            calls.lines().filter(|method| *method == "thread/unsubscribe").count(),
+            1
+        );
+        assert_eq!(
+            calls.lines().filter(|method| *method == "thread/resume").count(),
+            0
+        );
+        assert_eq!(
+            calls.lines().filter(|method| *method == "turn/start").count(),
+            0
+        );
+        drop(control);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

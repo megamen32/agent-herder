@@ -5,7 +5,7 @@
 //! never permission to submit the same request again.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::Mutex,
@@ -131,6 +131,7 @@ struct ControlState {
     /// This is a local scope check, not a native concurrency fence.
     owned_threads: HashSet<String>,
     recovery_subscriptions: HashSet<String>,
+    recovery_unsubscribe_pending: HashMap<String, recovery::RecoveryObservation>,
 }
 
 /// A single native Codex app-server connection bound to one configured instance.
@@ -162,6 +163,7 @@ impl CodexControl {
                 connection,
                 owned_threads: HashSet::new(),
                 recovery_subscriptions: HashSet::new(),
+                recovery_unsubscribe_pending: HashMap::new(),
             }),
         })
     }

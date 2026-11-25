@@ -3,7 +3,7 @@
 
 use super::{
     CodexConnection, NativeReceipt, RECOVERY_ITEM_PAGE_SIZE, RecoveryFailure, THREAD_PAGE_SIZE,
-    is_retry_limit, native_turn_trigger, recovery_failure, required_string,
+    codex_error_info, is_retry_limit, native_turn_trigger, recovery_failure, required_string,
 };
 use crate::adapters::codex::read::{
     CodexReadError, CodexReadError::InvalidReceipt, ReceiptCursor, receipt_time_left,
@@ -232,7 +232,7 @@ fn superseding_429(old: &Value, latest: &Value) -> bool {
         && (latest["rootTurnId"].is_null() || latest["rootTurnId"] == latest["id"])
         && [old, latest].into_iter().all(|turn| {
             recovery_failure(turn) == Some(RecoveryFailure::Throttled)
-                && is_retry_limit(&turn["error"]["codexErrorInfo"])
+                && codex_error_info(turn).is_some_and(is_retry_limit)
         })
         && old["completedAt"]
             .as_u64()
