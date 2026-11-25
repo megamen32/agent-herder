@@ -288,6 +288,16 @@ def assemble(sha: str, worktree: Path, catalog: Path) -> Path:
     source_checker = worktree / "deploy" / "noticeplace"
     if source_checker.is_dir():
         shutil.copytree(source_checker, release / "deploy" / "noticeplace", dirs_exist_ok=True)
+    # The NoticePlace facade is launched from the immutable candidate itself.
+    # Keep its tiny release-root resolver and launcher beside the bundle so the
+    # service does not depend on a mutable checkout or a superseded candidate.
+    for name in ("launch-v1-noticeplace.mjs", "noticeplace-release-path.mjs"):
+        source = worktree / "deploy" / "fleet" / name
+        if source.is_file():
+            target = release / "deploy" / "fleet" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            free_destination(target)
+            shutil.copy2(source, target)
     # The node release carries the workspace packages and the lock files too:
     # the runtime resolves the agent-resume workspace from the release.
     for name in ("package.json", "package-lock.json"):
