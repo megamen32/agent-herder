@@ -54,3 +54,27 @@ packet уже отсутствовал, а текущий read-only snapshot `se
 новее исходного baseline (`192da6d3`); authority status подтвердил
 `occupancyState=free`, `lease=null`, `reconcileRequired=false`. Live-процесс
 этой попыткой не менялся.
+
+## Post-commit gates
+
+Коммит исправления: `4dde4acb85ca50d0c1b7cdf7e4b2545ea3c1ea43`.
+
+- Rust full crate run: `338 passed, 14 ignored, 11 failed`; первый failure —
+  параллельный fixture `ExecutableFileBusy`, остальные 10 — каскадный
+  `PoisonError`, плюс независимый известный catalog mismatch `sessions:
+  inventory`. Последовательный Codex control regression после этого сигнала:
+  `10/10 passed`.
+- CI-equivalent TypeScript/routing gates: build/typecheck, Vitest `185/185`,
+  `46/46`, `14/14`, Python `8/8` и `39/39` — зелёные.
+- Native Codex stands на commit-built debug owner: оба `PASS`; 429 fallback,
+  crash/app-server restart, quota/account fence, HumanStop и no-replay
+  подтверждены.
+- Immutable candidate:
+  `/home/roomhacker/herder-artifacts/releases/server100-native-recovery-4dde4acb`;
+  manifest SHA256 `bd8af89676f1159fc929bd3084aef5755f0f1ca61e181194f3f5e0fc0658edc8`,
+  Rust core SHA256 `48d45fabafde3af64f1cb5357b9ad47d8f1ffac0eee886bf08a07de5fc58461e`;
+  `test-build-v1-core.py` — `PASS`.
+- Read-only main-guard перед штатным rollout: `REFUSED
+  release_candidate_not_in_main`; вне `origin/main` остаются `4dde4acb`,
+  `d61a4960` и пять предыдущих коммитов ветки. Установка на `server-44` не
+  запускалась и live-процесс не менялся. Статус: `candidate`, не `live`.
