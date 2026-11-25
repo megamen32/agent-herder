@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 export const NOTICEPLACE_HERDER_MCP_URL = 'https://mcp.bezrabotnyi.com/server/shell-roomhacker-server-100-agentherder/mcp';
+export const NOTICEPLACE_LOCAL_MCP_PROTOCOL_VERSION = '2026-07-28';
 
 export type NoticePlaceMcpClient = {
   connect(transport: unknown): Promise<void>;
@@ -11,7 +12,7 @@ export type NoticePlaceMcpClient = {
   close(): Promise<void>;
 };
 export type NoticePlaceMcpTransportFactory = (url: URL, tokenProvider: () => Promise<string>) => unknown;
-export type NoticePlaceLocalMcpTransportFactory = (command: string, selector: string) => unknown;
+export type NoticePlaceLocalMcpTransportFactory = (command: string, profile: string) => unknown;
 
 /** A scoped shared-child MCP client that preserves native async-task envelopes. */
 export class NoticePlaceMcpPort {
@@ -66,14 +67,17 @@ export class NoticePlaceLocalMcpPort {
   private connecting?: Promise<NoticePlaceMcpClient>;
 
   constructor(
-    private readonly selector: string = process.env.HERDER_V1_ENTRY ?? join(homedir(), '.config/agent-herder/gptadmin-entry.json'),
-    private readonly launcher: string = process.env.AGENT_HERDER_NATIVE_LAUNCHER ?? join(homedir(), '.local/bin/agent-herder-v1'),
-    private readonly clientFactory: () => NoticePlaceMcpClient = () => new Client({ name: 'agent-herder-noticeplace-local', version: '1' }) as unknown as NoticePlaceMcpClient,
-    private readonly transportFactory: NoticePlaceLocalMcpTransportFactory = (command, selectedSelector) =>
+    private readonly core: string = process.env.AGENT_HERDER_NOTICEPLACE_NATIVE_CORE ?? join(homedir(), '.local/bin/herder_native_stdio'),
+    private readonly profile: string = process.env.AGENT_HERDER_NOTICEPLACE_NATIVE_PROFILE ?? join(homedir(), '.config/agent-herder/noticeplace-profile.json'),
+    private readonly clientFactory: () => NoticePlaceMcpClient = () => new Client(
+      { name: 'agent-herder-noticeplace-local', version: '1' },
+      { versionNegotiation: { mode: { pin: NOTICEPLACE_LOCAL_MCP_PROTOCOL_VERSION } } },
+    ) as unknown as NoticePlaceMcpClient,
+    private readonly transportFactory: NoticePlaceLocalMcpTransportFactory = (command, selectedProfile) =>
       new StdioClientTransport({
         command,
-        args: [],
-        env: { HOME: homedir(), PATH: '/usr/bin:/bin', HERDER_V1_ENTRY: selectedSelector },
+        args: ['--trusted-owner-profile', selectedProfile],
+        env: { HOME: homedir(), PATH: '/usr/bin:/bin' },
         stderr: 'ignore',
       }),
   ) {}
@@ -84,7 +88,7 @@ export class NoticePlaceLocalMcpPort {
       this.connecting = (async () => {
         const client = this.clientFactory();
         try {
-          await client.connect(this.transportFactory(this.launcher, this.selector));
+          await client.connect(this.transportFactory(this.core, this.profile));
           this.client = client;
           return client;
         } catch (error) {

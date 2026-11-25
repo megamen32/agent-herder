@@ -26,7 +26,7 @@ import { resolveAutopilotStateDir } from '../autopilot/state-dir.js';
 
 type Config = {
   incidentProgressPlanId?:HealthPlanId;
-  noticeplaceBearerEnv:string; noticeplaceEnvFile:string; /** Legacy remote compatibility metadata. */ gptadmin?:{target:string;profileFile:string}; policyPath:string; stateDirectory:string; cwd:string;
+  noticeplaceBearerEnv:string; noticeplaceEnvFile:string; /** Legacy remote compatibility metadata. */ gptadmin?:{target:string;profileFile:string}; localRust:{core:string;profile:string}; policyPath:string; stateDirectory:string; cwd:string;
   instance:{instanceRef:string;harness:'opencode';model:string;deliveryMode:'start'|'queue';baseUrl:string;passwordEnv?:string};
 };
 
@@ -165,7 +165,7 @@ export async function createNoticePlaceRuntime(config:Config) {
   ]);
   // This service runs on server100 beside the Rust owner. Keep its local
   // compatibility facade on stdio so recovery does not depend on GPTAdmin.
-  const mcp=new NoticePlaceLocalMcpPort();
+  const mcp=new NoticePlaceLocalMcpPort(config.localRust.core,config.localRust.profile);
   const port={call:(tool:'sessions'|'create'|'deliver'|'compat_task'|'stop'|'session',args:Record<string,unknown>,_operationKey?:string)=>mcp.call(tool,args)};
   const stateDir=resolve(config.stateDirectory);
   const instance={instanceRef:config.instance.instanceRef,harness:'opencode' as const,model:NOTICEPLACE_V1_MODEL as typeof NOTICEPLACE_V1_MODEL,cwd:resolve(config.cwd),deliveryMode:config.instance.deliveryMode};

@@ -18,6 +18,7 @@ let releaseRoot;
 try { releaseRoot=immutableNoticePlaceReleaseRoot(import.meta.url); } catch { fail('launcher must run from an immutable SHA release bundle'); }
 if (!config || config.schemaVersion !== 1
   || !validRef(config.noticeplaceBearerEnv)
+  || !validRef(config.localRust?.core) || !validRef(config.localRust?.profile)
   || !validRef(config.policyPath) || !validRef(config.stateDirectory) || !validRef(config.cwd)
   || !validRef(config.instance?.instanceRef) || config.instance?.harness !== 'opencode'
   || config.instance?.model !== 'minimax-coding-plan/MiniMax-M3.1-Flash'

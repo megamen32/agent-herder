@@ -3,7 +3,7 @@
   "title": "Agent Herder NoticePlace v1 protected runtime references",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "noticeplaceBearerEnv", "noticeplaceEnvFile", "policyPath", "stateDirectory", "cwd", "instance", "bind"],
+  "required": ["schemaVersion", "noticeplaceBearerEnv", "noticeplaceEnvFile", "localRust", "policyPath", "stateDirectory", "cwd", "instance", "bind"],
   "properties": {
     "schemaVersion": { "const": 1 },
     "noticeplaceBearerEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$", "description": "Environment variable NAME only; bearer value is injected by the protected service environment." },
@@ -13,6 +13,13 @@
       "properties": {
         "target": { "const": "mcp:shell:roomhacker-server-100:AgentHerder" },
         "profileFile": { "type": "string", "const": "/home/roomhacker/herder-artifacts/installed-v1/noticeplace/gptadmin-profile.json", "description": "Legacy remote compatibility reference. The server100 NoticePlace runtime uses its local Rust stdio owner." }
+      }
+    },
+    "localRust": {
+      "type": "object", "additionalProperties": false, "required": ["core", "profile"],
+      "properties": {
+        "core": { "type": "string", "minLength": 1, "description": "Exact installed herder_native_stdio executable on this host." },
+        "profile": { "type": "string", "minLength": 1, "description": "Exact protected OpenCode owner profile for this local NoticePlace instance." }
       }
     },
     "policyPath": { "type": "string", "const": "/home/roomhacker/.local/state/agent-herder/autopilot-live/automation-launch-policy.json" },

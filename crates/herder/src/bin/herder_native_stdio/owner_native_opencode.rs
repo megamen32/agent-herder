@@ -54,7 +54,7 @@ use herder::{
     },
 };
 use rmcp::ServiceExt;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
@@ -73,6 +73,50 @@ impl NativeControl {
             .build()
             .expect("native OpenCode runtime")
             .block_on(future)
+    }
+
+    fn read_value(&self, method: &str, _params: Value) -> Result<Value, ReadError> {
+        match method {
+            "listSessions" => {
+                let reader = OpenCodeSessionReader::new(self.control.connection().clone());
+                let page = thread_block_on(async move {
+                    reader.list_sessions("herder-owner-native-session-list").await
+                })?;
+                Ok(Value::Array(
+                    page.sessions
+                        .into_iter()
+                        .map(|session| {
+                            let status = if session.time.busy.is_some() {
+                                "busy"
+                            } else if session.time.idle.is_some() {
+                                "idle"
+                            } else {
+                                "unknown"
+                            };
+                            json!({
+                                "id": session.address.native_session_id,
+                                "cwd": session.directory,
+                                "directory": session.directory,
+                                "projectID": session.project_id,
+                                "parentID": session.parent_session_id,
+                                "outcome": session.outcome,
+                                "status": status,
+                                "time": {
+                                    "created": session.time.created,
+                                    "updated": session.time.updated,
+                                    "busy": session.time.busy,
+                                    "idle": session.time.idle,
+                                    "archived": session.time.archived,
+                                },
+                            })
+                        })
+                        .collect(),
+                ))
+            }
+            _ => Err(ReadError(format!(
+                "native OpenCode read method unsupported: {method}"
+            ))),
+        }
     }
 }
 
@@ -408,6 +452,15 @@ impl ApplicationPort for OwnerApp {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
+                return Some(result);
+            }
+            if let Some(result) = super::owner_reads::registered_sessions_list(
+                identity,
+                &request,
+                &self.policy,
+                &self.instance,
+                &|method, params| self.interrupt.read_value(method, params),
+            ) {
                 return Some(result);
             }
             if matches!(&request, catalog::Request::Create(_)) {

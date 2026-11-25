@@ -145,7 +145,7 @@ fn handle(
     instance: &InstanceRef,
     native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
-    use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    use catalog::{Discover, Export, ExportFormat, Request, Search, Session};
     if !matches!(
         request,
         Request::Sessions(_)
@@ -161,6 +161,9 @@ fn handle(
     };
     if principal.id != policy.principal || instance != &policy.instance {
         return Some(error("unauthorized"));
+    }
+    if let Some(result) = registered_sessions_list(identity, request, policy, instance, native) {
+        return Some(result);
     }
     let result: ReadResult<Value> = (|| match request {
         Request::Export(Export::Export {
@@ -250,15 +253,6 @@ fn handle(
                 "lineage":{"parent_ref":null,"source":source,
                     "native_ancestry_known":source=="verified_fresh_root_receipt",
                     "parent_verified":source=="verified_fresh_root_receipt"}}))
-        }
-        Request::Sessions(Sessions::List {
-            project_ref,
-            node_ref,
-            instance_ref,
-            cursor,
-        }) => {
-            registered_listing(identity, policy, instance, project_ref.as_deref(), node_ref.as_deref(),
-                instance_ref.as_deref(), cursor.as_deref(), |corpus| observe(corpus, native))
         }
         Request::Search(Search::Search {
             query,
@@ -411,6 +405,47 @@ fn handle(
     })();
     Some(match result {
         Ok(v) => CallToolResult::structured(v),
+        Err(code) => error(code),
+    })
+}
+
+/// List the exact registered sessions for either the legacy AHAP reader or a
+/// native reader. The registry and ACL rules stay shared between both owners.
+pub(super) fn registered_sessions_list(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    native: &dyn Fn(&str, Value) -> Result<Value, ReadError>,
+) -> Option<CallToolResult> {
+    use catalog::{Request, Sessions};
+    let Request::Sessions(Sessions::List {
+        project_ref,
+        node_ref,
+        instance_ref,
+        cursor,
+    }) = request
+    else {
+        return None;
+    };
+    let Caller::Principal(principal) = identity.caller() else {
+        return Some(error("unauthorized"));
+    };
+    if principal.id != policy.principal || instance != &policy.instance {
+        return Some(error("unauthorized"));
+    }
+    let result = registered_listing(
+        identity,
+        policy,
+        instance,
+        project_ref.as_deref(),
+        node_ref.as_deref(),
+        instance_ref.as_deref(),
+        cursor.as_deref(),
+        |corpus| observe(corpus, native),
+    );
+    Some(match result {
+        Ok(value) => CallToolResult::structured(value),
         Err(code) => error(code),
     })
 }
@@ -709,7 +744,7 @@ pub(super) fn codex_registered_list(
 
 fn observe(
     corpus: &Corpus,
-    native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
+    native: &dyn Fn(&str, Value) -> Result<Value, ReadError>,
 ) -> ReadResult<BTreeMap<String, Value>> {
     if corpus.sessions.is_empty() {
         return Ok(BTreeMap::new());

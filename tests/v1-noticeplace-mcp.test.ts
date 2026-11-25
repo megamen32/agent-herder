@@ -10,17 +10,17 @@ describe('NoticePlace scoped Rust MCP port', () => {
     };
     let command = '';
     let selector = '';
-    const port = new NoticePlaceLocalMcpPort('/private/selector.json', '/private/agent-herder-v1', () => client,
-      (selectedCommand, selectedSelector) => {
+    const port = new NoticePlaceLocalMcpPort('/private/herder_native_stdio', '/private/opencode-profile.json', () => client,
+      (selectedCommand, selectedProfile) => {
         command = selectedCommand;
-        selector = selectedSelector;
+        selector = selectedProfile;
         return {};
       });
 
     await port.call('sessions', { action: 'list', instance_ref: 'opencode-noticeplace-local' });
 
-    expect(command).toBe('/private/agent-herder-v1');
-    expect(selector).toBe('/private/selector.json');
+    expect(command).toBe('/private/herder_native_stdio');
+    expect(selector).toBe('/private/opencode-profile.json');
     expect(client.connect).toHaveBeenCalledTimes(1);
     expect(client.callTool).toHaveBeenCalledWith({ name: 'sessions', arguments: { action: 'list', instance_ref: 'opencode-noticeplace-local' } }, { timeout: 15_000 });
   });
