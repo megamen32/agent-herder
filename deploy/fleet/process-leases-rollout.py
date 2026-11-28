@@ -412,6 +412,27 @@ def failed_reconciliation_evidence_valid(state, receipt, evidence, paired, nativ
             or "scheduler_consumer" in paired
             or receipt["native_receipt"]["path"] != evidence["guard_intent"]["path"].removesuffix(".intent.json") + ".failed-reconciliation.json"):
         return False
+    if paired.get("failure_stage") == "before_native_switch":
+        recovery = state["recovery_evidence"]
+        if (state.get("error_type") != "FileExistsError" or recovery.get("outcome") != "baseline"
+                or recovery["runtime"] != state["baseline_runtime"]
+                or recovery["scheduler"]["identity"] != state["scheduler_identity"]
+                or any(key in state for key in ("install_receipt", "awaiting_restart_at_unix_ms", "native_drain"))
+                or paired["native_consumer"]["sha256"] != recovery["consumer_receipt_sha256"]
+                or paired["scheduler_preflight"]["sha256"] != recovery["scheduler_proof_sha256"]):
+            return False
+        decided = paired["validated_at_unix_ms"]
+        consumer = read_pin(paired["native_consumer"])
+        preflight = read_pin(paired["scheduler_preflight"])
+        return (decided == evidence["validated_at_unix_ms"]
+                and all(decided - 60000 <= row["observed_at_unix_ms"] <= decided + 5000
+                        for row in (consumer, preflight))
+                and validate_consumer(state, consumer, decided - 60000, require_process=False) == recovery["consumer"]
+                and preflight.get("stage") == "preflight"
+                and preflight["provider_operation_id"] == recovery["scheduler"]["provider_operation_id"]
+                and preflight["request"]["challenge"] == preflight["response"]["challenge"] == state["challenge"]
+                and all(preflight["response"][key] == state["scheduler_identity"][key]
+                        for key in ("process", "runtime", "canonical")))
     failure = read_pin(paired["scheduler_failure"])
     observation = read_pin(failure["observation"])
     request = read_pin(failure["request_receipt"])

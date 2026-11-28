@@ -1,5 +1,6 @@
 //! Explicit success or failed-acceptance settlement of an interrupted release guard.
 //! This operator never creates a guard, changes a claim, or runs an effect.
+mod interrupted_install;
 pub mod repair;
 use super::*;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -494,6 +495,9 @@ fn verify_decision(
         "/validated_at_unix_ms",
         json!(evidence.validated_at_unix_ms),
     )?;
+    if decision == Decision::Failed && paired.get("failure_stage") == Some(&json!("before_native_switch")) {
+        return interrupted_install::verify(&state, &paired, evidence, current);
+    }
     let old = state
         .get("scheduler_identity")
         .ok_or_else(|| fail("evidence_invalid"))?;
