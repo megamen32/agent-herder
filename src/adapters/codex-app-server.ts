@@ -2442,6 +2442,13 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
   private async chooseTaskSettings(model: string | undefined, options: TaskOptions, text: string, useDefault = false, threadId?: string) {
     const task = options.taskClass ?? classifyTask(text);
+    // A plain legacy send has no caller-selected policy input. Keep its
+    // admission path free of model discovery so quota and transport failures
+    // are decided before any auxiliary native RPC. Classified or explicit
+    // requests still load capabilities for the effort/tier policy.
+    const needsCapabilities = options.taskClass !== undefined || options.reasoningEffort !== undefined
+      || options.serviceTier !== undefined || options.latencySensitive === true;
+    if (!needsCapabilities) return chooseSettings(options, task, undefined, false);
     // A pinned project lifecycle operation without task settings needs no discovery RPC.
     if (this.projectRuntimePolicy && options.taskClass === undefined && options.reasoningEffort === undefined
       && options.serviceTier === undefined && options.latencySensitive === undefined) {
@@ -3560,12 +3567,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       this.eventStartedTurns.delete(threadId);
       this.activeTurns.delete(threadId);
       const completedTurn = params.turn as { id?: string; status?: string; completedAt?: string | number } | undefined;
+      let completionState: CodexTurnState | null = null;
       if (completedTurn?.id && completedTurn.status) {
-        const completionState = this.completionState(threadId, completedTurn);
-        if (completionState?.state === "finished") {
-          this.emitEvent({kind: "session.updated", harness: "codex", sessionId: threadId, completionState});
-          if (this.lastAssistantItems.get(threadId)?.turnId === completedTurn.id) this.lastAssistantItems.delete(threadId);
-        }
+        completionState = this.completionState(threadId, completedTurn);
         this.unavailableNativeTurnStates.delete(threadId);
         const quotaFailure = codexTerminalQuotaEvidence(completedTurn, this.threads.get(threadId)?.model);
         const capacityFailure = codexTerminalCapacityEvidence(completedTurn, this.threads.get(threadId)?.model);
@@ -3597,6 +3601,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
           status: "idle",
           data: { automationStop, turnId: completedTurn.id },
         });
+        if (completionState?.state === "finished") {
+          this.emitEvent({kind: "session.updated", harness: "codex", sessionId: threadId, completionState});
+          if (this.lastAssistantItems.get(threadId)?.turnId === completedTurn.id) this.lastAssistantItems.delete(threadId);
+        }
       } else {
         const emitCompleted = () => {
           const state = this.lastNativeTurns.get(threadId);
@@ -3609,6 +3617,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
               ...(state.quotaFailure ? { quotaFailure: state.quotaFailure, inputId: state.inputId } : {}),
               ...(state.capacityFailure ? { capacityFailure: state.capacityFailure } : {}) },
           });
+          if (completionState?.state === "finished") {
+            this.emitEvent({kind: "session.updated", harness: "codex", sessionId: threadId, completionState});
+            if (this.lastAssistantItems.get(threadId)?.turnId === completedTurn?.id) this.lastAssistantItems.delete(threadId);
+          }
         };
         if (completedTurn?.status === "failed" && completedTurn.id && !this.lastNativeTurns.get(threadId)?.quotaFailure) {
           // Settle the app-server completion immediately below; defer only the

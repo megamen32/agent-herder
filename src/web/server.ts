@@ -4167,8 +4167,12 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     if (body.humanRequested === true && route.kind !== "scoped" && isAutopilotHarness(harness)) {
       const target = await adapters.get(harness)?.getSession(id);
       if (!target || target.id !== id || target.harness !== harness) return sendJson(response, 409, { error: "Точная сессия для уточнения цели не подтверждена." });
-      await recordGoalHumanInput({ harness, sessionId: id, cwd: target.cwd, text: body.message,
-        inputId: typeof body.inputId === "string" ? body.inputId : undefined, hasImages: images.length > 0 });
+      try {
+        await recordGoalHumanInput({ harness, sessionId: id, cwd: target.cwd, text: body.message,
+          inputId: typeof body.inputId === "string" ? body.inputId : undefined, hasImages: images.length > 0 });
+      } catch (error) {
+        return sendJson(response, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
     }
     if (route.kind === "scoped" || (body.humanRequested === true && (body.mode === "queue" || body.mode === "steer") && body.inputId !== undefined)) {
       if (!userMessageDelivery) return sendJson(response, 503, { error: "Надёжная очередь сообщений недоступна" });

@@ -83,7 +83,8 @@ export async function deliverCanonicalBrowser(client: CanonicalAutomationClient,
     if (result.effect === "unknown" || result.outcome === "unknown") return unknown;
     phase = "readback";
     const receipt = await readCanonicalBrowserReceipt(client, binding, request);
-    if (receipt?.reason === "input_id_conflict" || (result.outcome === "confirmed" && receipt?.state !== "admitted")) return unknown;
+    if (receipt?.reason === "input_id_conflict") return receipt;
+    if (result.outcome === "confirmed" && receipt?.state !== "admitted") return unknown;
     if (receipt?.state === "admitted" && result.native_receipt_id !== undefined
       && result.native_receipt_id !== receipt.nativeReceiptId) return unknown;
     return receipt ?? unknown;
