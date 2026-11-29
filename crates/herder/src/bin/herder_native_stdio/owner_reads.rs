@@ -7,7 +7,7 @@
 //! - `session/messages|recent`: bounded legacy message tail, `complete:false`;
 //!   `session/context`: explicit targets use exact ACL; implicit self requires
 //!   a verified binding. Native registrations never imply native root ancestry.
-//! - `export/native`: exact `bytes_base64`, `source`, `complete`,
+//! - `export/native`: owner-local archive and bounded digest, `source`, `complete`,
 //!   `timestampCoverage`, `limitations`; indexing failure cannot lose the export.
 //!   `export/common` explicitly returns `unsupported_format` in V1.
 //! - `search`: refreshes up to four authorized raw snapshots through the guarded
@@ -63,15 +63,37 @@ pub async fn call(
     policy: &Arc<OwnerPolicy>,
     instance: &InstanceRef,
 ) -> Option<CallToolResult> {
-    let mut result = handle(identity, request, policy, instance, &|method, params| {
-        use herder::application::scoped_stop::BoundedFreshRootCreate;
-        if adapter.instance() != instance {
-            return Err(ReadError("AHAP instance mismatch".into()));
-        }
-        adapter.raw_call(method, params)
-    });
-    if matches!(request, catalog::Request::Session(catalog::Session::Context { .. }))
-        && let Some(result) = result.as_mut()
+    let mut result = handle(
+        identity,
+        request,
+        policy,
+        instance,
+        adapter.workspace(),
+        &|method, params| {
+            use herder::application::scoped_stop::BoundedFreshRootCreate;
+            if adapter.instance() != instance {
+                return Err(ReadError("AHAP instance mismatch".into()));
+            }
+            let mut raw = adapter.raw_call(method, params.clone())?;
+            if method == "getRawTranscript"
+                && matches!(request, catalog::Request::Export(_))
+                && raw.is_object()
+                && adapter.capabilities()["methods"]
+                    .as_array()
+                    .is_some_and(|methods| methods.iter().any(|m| m == "getSession"))
+                && let Ok(session) = adapter.raw_call("getSession", params.clone())
+                && session["id"] == params["id"]
+            {
+                raw["status"] = session["status"].clone();
+                raw["currentTask"] = session["currentTask"].clone();
+            }
+            Ok(raw)
+        },
+    );
+    if matches!(
+        request,
+        catalog::Request::Session(catalog::Session::Context { .. })
+    ) && let Some(result) = result.as_mut()
         && result.is_error != Some(true)
         && let Some(value) = result.structured_content.as_mut()
     {
@@ -143,6 +165,7 @@ fn handle(
     request: &catalog::Request,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
+    workspace: &std::path::Path,
     native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
@@ -166,22 +189,42 @@ fn handle(
         Request::Export(Export::Export {
             session_ref,
             format,
+            options,
         }) => {
-            let (canonical, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
+            super::transcript_archive::validate(options)?;
+            if options
+                .host_id
+                .as_deref()
+                .is_some_and(|host| host != instance.node.0)
+            {
+                return Err("owner_profile_mismatch");
+            }
+            let (canonical, address, _) =
+                authorize_reference(identity, policy, instance, session_ref)?;
             if *format == ExportFormat::Common {
                 // A raw native blob is not a normalized, provenance-bearing transcript.
                 return Err("unsupported_format");
             }
-            let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
+            let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                 .map_err(|_| "source_unavailable")?;
-            let mut exported = native_export(&canonical.0, raw.clone())?;
-            exported["indexing"] = match ingest(
-                identity,
-                policy,
-                instance,
-                &canonical,
-                &raw,
-            ) {
+            validate_raw(&raw)?;
+            raw["lineage"] = export_lineage(identity, policy, &canonical)?;
+            let bytes = STANDARD
+                .decode(
+                    raw["bytes_base64"]
+                        .as_str()
+                        .ok_or("invalid_source_response")?,
+                )
+                .map_err(|_| "invalid_source_response")?;
+            let mut exported = super::transcript_archive::Archive {
+                workspace,
+                harness: &policy.harness,
+                host: &instance.node.0,
+                id: &address.native_session_id,
+                session_ref: &canonical.0,
+            }
+            .save(&bytes, &raw, raw["status"].as_str().unwrap_or("unknown"), options)?;
+            exported["indexing"] = match ingest(identity, policy, instance, &canonical, &raw) {
                 Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
                 Err(code) => json!({"status":"not_indexed","code":code}),
             };
@@ -410,7 +453,13 @@ fn handle(
         _ => unreachable!("request ownership checked above"),
     })();
     Some(match result {
+        Ok(v) if v.get("code").is_some() => CallToolResult::structured_error(v),
         Ok(v) => CallToolResult::structured(v),
+        Err("source_unavailable") if matches!(request, Request::Export(_)) => {
+            CallToolResult::structured_error(
+                json!({"code":"source_unavailable","host":instance.node.0}),
+            )
+        }
         Err(code) => error(code),
     })
 }
@@ -434,12 +483,37 @@ fn authorize(
         .map_err(|_| "scope_unavailable")
 }
 
+pub(super) fn export_lineage(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    session: &SessionRef,
+) -> ReadResult<Value> {
+    let db = read_store(policy)?;
+    let source = policy
+        .membership_source(&db, session)
+        .map_err(|_| "scope_unavailable")?
+        .ok_or("unauthorized")?;
+    let parent: Option<String> = db
+        .query_row(
+            "SELECT parent_ref FROM lineage WHERE session_ref=?1",
+            [&session.0],
+            |r| r.get(0),
+        )
+        .map_err(|_| "scope_unavailable")?;
+    let root = source == "verified_fresh_root_receipt";
+    let parent = parent
+        .filter(|p| authorize(identity, policy, &policy.instance, &SessionRef(p.clone())).is_ok());
+    Ok(
+        json!({"session_ref":session.0,"parent_verified":root||parent.is_some(),"parent_ref":parent,"source":source}),
+    )
+}
+
 /// Resolve either the durable Herder reference or the exact native session ID
 /// that is already bound to it. Native IDs are never adopted from adapter
 /// discovery: the lookup is restricted to this owner principal, instance and
 /// authority generation, then the normal session grant is applied to the
 /// resulting durable reference.
-fn authorize_reference(
+pub(super) fn authorize_reference(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
@@ -450,13 +524,8 @@ fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
-    // This owner is the OpenCode adapter. Its native session namespace is
-    // explicit and stable; arbitrary opaque strings remain canonical Herder
-    // references and must not trigger native discovery-style lookup.
-    if !supplied.starts_with("ses_")
-        || supplied.len() > 4096
-        || supplied.chars().any(char::is_control)
-    {
+    // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
+    if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);
     }
     let db = match read_store(policy) {
@@ -855,7 +924,7 @@ struct SearchSnapshot {
 /// Decode only adapter-owned bytes. A binary transcript remains exportable but
 /// is not indexed as replacement characters or an invented normalized format.
 fn search_snapshot(raw: &Value) -> ReadResult<SearchSnapshot> {
-    native_export("validation", raw.clone())?;
+    validate_raw(raw)?;
     let bytes = STANDARD
         .decode(raw["bytes_base64"].as_str().unwrap())
         .map_err(|_| "invalid_source_response")?;
@@ -924,7 +993,7 @@ fn ingest(
     Ok(snapshot.truncated)
 }
 
-fn native_export(session: &str, raw: Value) -> ReadResult<Value> {
+fn validate_raw(raw: &Value) -> ReadResult<()> {
     if raw.is_null() {
         return Err("source_unavailable");
     }
@@ -949,11 +1018,7 @@ fn native_export(session: &str, raw: Value) -> ReadResult<Value> {
     {
         return Err("invalid_source_response");
     }
-    Ok(
-        json!({"session_ref":session,"format":"native","encoding":"base64",
-        "bytes_base64":raw["bytes_base64"],"complete":raw["complete"],"source":raw["source"],
-        "timestampCoverage":raw["timestampCoverage"],"limitations":raw.get("limitations").cloned().unwrap_or(json!([]))}),
-    )
+    Ok(())
 }
 
 fn valid_base64(s: &str) -> bool {
@@ -1167,6 +1232,7 @@ mod tests {
                 &request,
                 &self.policy,
                 &self.policy.instance,
+                &self.root,
                 &native,
             )
             .unwrap()
@@ -1198,6 +1264,10 @@ mod tests {
     fn export(session: &str, format: catalog::ExportFormat) -> catalog::Request {
         catalog::Request::Export(catalog::Export::Export {
             session_ref: session.into(),
+            options: catalog::ExportOptions {
+                inline: true,
+                ..Default::default()
+            },
             format,
         })
     }
@@ -1251,7 +1321,7 @@ mod tests {
         let f = Fixture::new();
         f.own();
         f.create("bob", "foreign", &f.policy.instance, "native-foreign");
-        for session in ["native-owned", "arbitrary-native", "foreign"] {
+        for session in ["arbitrary-native", "foreign"] {
             assert_eq!(
                 payload(f.invoke(export(session, catalog::ExportFormat::Native), never))["code"],
                 "unauthorized"
@@ -1263,15 +1333,34 @@ mod tests {
             ConnectionIdentity::new(Caller::NodeCredential, None),
         ] {
             assert_eq!(
-                payload(handle(&who, &sessions(), &f.policy, &f.policy.instance, &never).unwrap())
-                    ["code"],
+                payload(
+                    handle(
+                        &who,
+                        &sessions(),
+                        &f.policy,
+                        &f.policy.instance,
+                        &f.root,
+                        &never
+                    )
+                    .unwrap()
+                )["code"],
                 "unauthorized"
             );
         }
         let mut wrong = f.policy.instance.clone();
         wrong.instance_id = "elsewhere".into();
         assert_eq!(
-            payload(handle(&identity("alice"), &sessions(), &f.policy, &wrong, &never).unwrap())["code"],
+            payload(
+                handle(
+                    &identity("alice"),
+                    &sessions(),
+                    &f.policy,
+                    &wrong,
+                    &f.root,
+                    &never
+                )
+                .unwrap()
+            )["code"],
             "unauthorized"
         );
     }
@@ -1525,7 +1614,7 @@ mod tests {
             (identity("alice"), wrong.clone()),
         ] {
             assert_eq!(
-                payload(handle(&who, &request, &f.policy, &instance, &never).unwrap())["code"],
+                payload(handle(&who, &request, &f.policy, &instance, &f.root, &never).unwrap())["code"],
                 "unauthorized"
             );
         }
@@ -1896,8 +1985,17 @@ for line in sys.stdin:
                 session: SessionRef("owned".into()),
             }),
         );
-        let result =
-            payload(handle(&who, &request, &f.policy, &f.policy.instance, &never).unwrap());
+        let result = payload(
+            handle(
+                &who,
+                &request,
+                &f.policy,
+                &f.policy.instance,
+                &f.root,
+                &never,
+            )
+            .unwrap(),
+        );
         assert_eq!(result["session_ref"], "owned");
         assert_eq!(result["lineage"]["parent_ref"], Value::Null);
     }
@@ -1936,12 +2034,9 @@ for line in sys.stdin:
         }
         let mut bad = raw();
         bad.as_object_mut().unwrap().remove("complete");
+        assert_eq!(validate_raw(&bad).unwrap_err(), "invalid_source_response");
         assert_eq!(
-            native_export("owned", bad).unwrap_err(),
-            "invalid_source_response"
-        );
-        assert_eq!(
-            native_export("owned", Value::Null).unwrap_err(),
+            validate_raw(&Value::Null).unwrap_err(),
             "source_unavailable"
         );
     }

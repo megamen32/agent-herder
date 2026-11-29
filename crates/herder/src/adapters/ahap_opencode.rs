@@ -265,6 +265,10 @@ impl AhapOpenCode {
         })
     }
     /// Unmodified initialize capabilities from this exact configured instance.
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
     pub fn capabilities(&self) -> &Value {
         self.client.capabilities()
     }

@@ -88,6 +88,48 @@ impl ServerHandler for MultiOwner {
     }
     async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.as_ref();
+        if request.name.as_ref() == "export" {
+            let Some(id) = args
+                .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
+                .and_then(Value::as_str)
+            else {
+                return Ok(denied("invalid_request"));
+            };
+            let host = args.and_then(|a| a.get("hostId")).and_then(Value::as_str);
+            let mut selected = None;
+            for binding in &self.bindings {
+                if host.is_some_and(|h| {
+                    canonical_host_id(h) != canonical_host_id(&binding.instance.node.0)
+                }) {
+                    continue;
+                }
+                match super::owner_reads::authorize_reference(
+                    &binding.identity,
+                    &binding.policy,
+                    &binding.instance,
+                    id,
+                ) {
+                    Ok(_) => {
+                        if selected.is_some() {
+                            return Ok(denied("ambiguous_native_identity"));
+                        }
+                        selected = Some(binding);
+                    }
+                    Err("unauthorized") => {}
+                    Err(code) => return Ok(denied(code)),
+                }
+            }
+            let Some(binding) = selected else {
+                return Ok(denied("session_unavailable"));
+            };
+            if !binding.adapter_available {
+                return Ok(CallToolResult::structured_error(
+                    json!({"code":"owner_adapter_unavailable","host":binding.instance.node.0}),
+                )
+                .into());
+            }
+            return binding.server.call_tool(request, ctx).await;
+        }
         if request.name.as_ref() == "deliver"
             && args.and_then(|a| a.get("action")).is_none()
             && let Some(target) = args.and_then(|a| a.get("target"))
@@ -145,12 +187,11 @@ impl ServerHandler for MultiOwner {
         }
         if let Some(session) = args.and_then(|a| a.get("session_ref")).and_then(Value::as_str) {
             if session.starts_with("ses_")
-                && ((request.name.as_ref() == "export")
-                    || (request.name.as_ref() == "session"
-                        && matches!(
-                            args.and_then(|a| a.get("action")).and_then(Value::as_str),
-                            Some("recent") | Some("context") | Some("messages")
-                        )))
+                && (request.name.as_ref() == "session"
+                    && matches!(
+                        args.and_then(|a| a.get("action")).and_then(Value::as_str),
+                        Some("recent") | Some("context") | Some("messages")
+                    ))
             {
                 return self.route_native_reference(request, ctx).await;
             }

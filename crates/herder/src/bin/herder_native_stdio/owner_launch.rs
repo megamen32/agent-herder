@@ -237,6 +237,8 @@ impl ScopedMessageReader for SharedRead {
     }
 }
 struct OwnerApp {
+    workspace: std::path::PathBuf,
+    code_home: std::path::PathBuf,
     metadata_inventory_home: Option<std::path::PathBuf>,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
@@ -257,6 +259,83 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let catalog::Request::Export(catalog::Export::Export {
+                session_ref,
+                format,
+                options,
+            }) = &request
+            {
+                use rmcp::model::CallToolResult;
+                use serde_json::json;
+                let exported = (|| {
+                    super::transcript_archive::validate(options)?;
+                    if options
+                        .host_id
+                        .as_deref()
+                        .is_some_and(|host| host != self.instance.node.0)
+                    {
+                        return Err("owner_profile_mismatch");
+                    }
+                    let (canonical, address, _) = super::owner_reads::authorize_reference(
+                        identity,
+                        &self.policy,
+                        &self.instance,
+                        session_ref,
+                    )?;
+                    if *format == catalog::ExportFormat::Common {
+                        return Err("unsupported_format");
+                    }
+                    let thread = self
+                        .interrupt
+                        .create
+                        .native_control()
+                        .read_snapshot_thread(&address)
+                        .map_err(|_| "owner_read_unavailable")?;
+                    let path =
+                        std::path::Path::new(thread["path"].as_str().ok_or("rollout_unavailable")?);
+                    let bytes = super::transcript_archive::rollout(
+                        &self.code_home,
+                        path,
+                        &address.native_session_id,
+                    )
+                    .map_err(|_| "rollout_unavailable")?;
+                    let status = match thread["status"]["type"].as_str() {
+                        Some("active")
+                            if thread["status"]["activeFlags"].as_array().is_some_and(
+                                |flags| {
+                                    flags.iter().any(|v| {
+                                        v == "waitingOnApproval" || v == "waitingOnUserInput"
+                                    })
+                                },
+                            ) =>
+                        {
+                            "needs_input"
+                        }
+                        Some("active") => "running",
+                        Some("idle") => "idle",
+                        Some("systemError") => "stopped",
+                        _ => "unknown",
+                    };
+                    let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"]});
+                    super::transcript_archive::Archive {
+                        workspace: &self.workspace,
+                        harness: "codex",
+                        host: &self.instance.node.0,
+                        id: &address.native_session_id,
+                        session_ref: &canonical.0,
+                    }
+                    .save(&bytes, &raw, status, options)
+                })();
+                return Some(match exported {
+                    Ok(value) if value.get("code").is_some() => {
+                        CallToolResult::structured_error(value)
+                    }
+                    Ok(value) => CallToolResult::structured(value),
+                    Err(code) => CallToolResult::structured_error(
+                        json!({"code":code,"host":self.instance.node.0}),
+                    ),
+                });
+            }
             if let Some(result) = super::owner_reads::codex_registered_list(identity, &request, &self.policy, &self.messages) {
                 return Some(result);
             }
@@ -511,6 +590,8 @@ fn build_owner(
         instance_id: opened.owner.instance.clone(),
     };
     let process = codex_process(&opened.owner, &instance)?;
+    let workspace = process.cwd.clone();
+    let code_home = process.code_home.clone();
     let metadata_inventory_home = opened.owner.codex_metadata_inventory.then(|| process.code_home.clone());
     let timeout = Duration::from_secs(20);
     let reopened = Arc::new(NativeReader::open(
@@ -638,6 +719,8 @@ fn build_owner(
         None => None,
     };
     let app = Arc::new(OwnerApp {
+        workspace,
+        code_home,
         metadata_inventory_home,
         authority: authority.clone(),
         instance: instance.clone(),

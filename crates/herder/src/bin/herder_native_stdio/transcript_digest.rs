@@ -1,0 +1,278 @@
+//! Digest of native JSONL. Line numbers refer to original bytes, including skipped records.
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+pub(super) struct Records {
+    rows: Vec<(usize, usize, String, String)>,
+    malformed: usize,
+    tools: usize,
+    errors: usize,
+}
+fn content(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.into();
+    }
+    if let Some(parts) = value.as_array() {
+        return parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+impl Records {
+    fn add(&mut self, line: usize, end: usize, row: &Value) {
+        if let Some(messages) = row["messages"]
+            .as_array()
+            .or_else(|| row["data"].as_array())
+        {
+            for message in messages {
+                self.add(line, end, message)
+            }
+            return;
+        }
+        let payload = row.get("payload").unwrap_or(row);
+        let kind = payload["type"].as_str().unwrap_or("");
+        // Codex event_msg user_message/agent_message mirror response_item messages.
+        if matches!(kind, "function_call" | "custom_tool_call" | "tool_use") {
+            self.tools += 1;
+        }
+        if kind == "error"
+            || payload["is_error"] == true
+            || payload.get("error").is_some_and(|e| !e.is_null())
+        {
+            self.errors += 1;
+        }
+        let role = payload["role"]
+            .as_str()
+            .or_else(|| payload["info"]["role"].as_str())
+            .unwrap_or(kind);
+        if let Some(parts) = payload["parts"].as_array() {
+            for part in parts {
+                if matches!(part["type"].as_str(), Some("tool" | "tool_use")) {
+                    self.tools += 1
+                }
+                if part["state"]["status"] == "error" {
+                    self.errors += 1
+                }
+            }
+        }
+        let body = content(
+            payload
+                .get("content")
+                .or_else(|| payload.get("parts"))
+                .unwrap_or(&payload["text"]),
+        );
+        if matches!(role, "user" | "assistant") {
+            self.rows.push((line, end, role.into(), body));
+        } else if !matches!(kind, "user_message" | "agent_message") {
+            self.rows
+                .push((line, end, String::new(), payload.to_string()));
+        }
+    }
+}
+pub(super) fn parse_document(bytes: &[u8], format: &str) -> Records {
+    if matches!(format, "json" | "json-pages") {
+        let mut docs = serde_json::Deserializer::from_slice(bytes).into_iter::<Value>();
+        let mut records = Records::default();
+        let mut offset = 0;
+        let mut line = 1;
+        while let Some(Ok(value)) = docs.next() {
+            let next = docs.byte_offset();
+            let start = bytes[offset..next]
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .unwrap_or(0)
+                + offset;
+            line += bytes[offset..start].iter().filter(|b| **b == b'\n').count();
+            let end = line + bytes[start..next].iter().filter(|b| **b == b'\n').count();
+            match value {
+                Value::Array(rows) => {
+                    for row in rows {
+                        records.add(line, end, &row)
+                    }
+                }
+                row => records.add(line, end, &row),
+            }
+            offset = next;
+            line = end;
+        }
+        if bytes[offset..].iter().all(u8::is_ascii_whitespace) {
+            return records;
+        }
+    }
+    parse(bytes)
+}
+pub(super) fn parse(bytes: &[u8]) -> Records {
+    let mut records = Records::default();
+    for (index, line) in bytes.split_inclusive(|b| *b == b'\n').enumerate() {
+        match serde_json::from_slice::<Value>(line) {
+            Ok(Value::Array(rows)) => {
+                for row in rows {
+                    records.add(index + 1, index + 1, &row)
+                }
+            }
+            Ok(row) if row.is_object() => records.add(index + 1, index + 1, &row),
+            _ => records.malformed += 1,
+        }
+    }
+    records
+}
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+struct Chunk<'a> {
+    line: usize,
+    end_line: usize,
+    start: usize,
+    text: &'a str,
+}
+fn chunks(records: &Records) -> Vec<Chunk<'_>> {
+    let mut chunks = Vec::new();
+    for (line, end_line, _, text) in &records.rows {
+        let mut start = 0;
+        while start < text.len() {
+            let mut end = (start + 512).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1
+            }
+            if end < text.len()
+                && let Some(space) = text[start..end].rfind(char::is_whitespace)
+                && space > 256
+            {
+                end = start + space
+            }
+            chunks.push(Chunk {
+                line: *line,
+                end_line: *end_line,
+                start,
+                text: &text[start..end],
+            });
+            start = end;
+        }
+    }
+    chunks
+}
+fn ranked<'a>(records: &'a Records, query: &str) -> Vec<(Chunk<'a>, f64)> {
+    let terms: BTreeSet<_> = words(query).collect();
+    if terms.is_empty() {
+        return vec![];
+    }
+    let chunks = chunks(records);
+    let n = chunks.len() as f64;
+    let docs: Vec<_> = chunks
+        .iter()
+        .map(|c| words(c.text).collect::<Vec<_>>())
+        .collect();
+    let avg = (docs.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
+    let mut scores = vec![0.; docs.len()];
+    for term in terms {
+        let freqs: Vec<_> = docs
+            .iter()
+            .map(|d| d.iter().filter(|w| **w == term).count() as f64)
+            .collect();
+        let df = freqs.iter().filter(|f| **f > 0.).count() as f64;
+        let idf = (1. + (n - df + 0.5) / (df + 0.5)).ln();
+        for (i, f) in freqs.into_iter().enumerate() {
+            scores[i] += idf * f * 2.2 / (f + 1.2 * (0.25 + 0.75 * docs[i].len() as f64 / avg));
+        }
+    }
+    let mut ranks: Vec<_> = chunks
+        .into_iter()
+        .zip(scores)
+        .filter(|(_, s)| *s > 0.)
+        .collect();
+    ranks.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then(a.0.line.cmp(&b.0.line))
+            .then(a.0.start.cmp(&b.0.start))
+    });
+    ranks
+}
+fn shorten(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.into();
+    }
+    let mut end = limit.saturating_sub(13).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1
+    }
+    format!("{}…[truncated]", &text[..end])
+}
+/// Serialized UTF-8 bytes conservatively bound byte-tokenizer token counts.
+pub(super) fn digest(
+    records: &Records,
+    status: &str,
+    task: Option<&str>,
+    query: &str,
+    budget: usize,
+) -> Value {
+    let status = match status {
+        "running" | "active" | "busy" => "running",
+        "idle" => "idle",
+        "waiting" | "needs_input" => "needs_input",
+        "stopped" | "archived" => "stopped",
+        _ => "unknown",
+    };
+    let messages: Vec<_> = records
+        .rows
+        .iter()
+        .filter(|(_, _, role, _)| !role.is_empty())
+        .collect();
+    let mut result = json!({"status":status,"currentTask":task.map(|s|shorten(s,48)),"counts":{"messages":messages.len(),"toolCalls":records.tools,"errors":records.errors,"malformed":records.malformed},"recent":[],"matches":[]});
+    let ranked = ranked(records, query);
+    let cap = (budget.saturating_sub(250) / 9).max(20);
+    for (chunk, score) in ranked.into_iter().take(3) {
+        let line = chunk.line;
+        let text = chunk.text;
+        result["matches"].as_array_mut().unwrap().push(json!({"lines":[line,chunk.end_line],"score":score,"nextLine":chunk.end_line+1,"textByteOffset":chunk.start,"text":shorten(text,cap.min(512))}));
+        if result.to_string().len() > budget.saturating_sub(180) {
+            result["matches"].as_array_mut().unwrap().pop();
+            break;
+        }
+    }
+    for (line, _, role, text) in messages.into_iter().rev().take(6) {
+        result["recent"].as_array_mut().unwrap().insert(
+            0,
+            json!({"line":line,"role":role,"text":shorten(text,cap.min(512))}),
+        );
+        if result.to_string().len() > budget {
+            result["recent"].as_array_mut().unwrap().remove(0);
+            break;
+        }
+    }
+    result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn budget_ranking_and_malformed_records() {
+        for (bytes, expected) in [(b"".as_slice(), 0), (b"bad\n", 1), (b"{}\nbad\n", 1)] {
+            assert_eq!(parse(bytes).malformed, expected);
+        }
+        let rows = [
+            json!({"role":"user","text":"проверка"}),
+            json!({"role":"assistant","text":"проверка одна две три"}),
+            json!({"role":"user","text":"z".repeat(9000)}),
+        ];
+        let r = parse(rows.map(|v| v.to_string()).join("\n").as_bytes());
+        assert_eq!(
+            ranked(&r, "ПРОВЕРКА")
+                .iter()
+                .map(|(c, _)| c.line)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        for budget in [512, 1500, 4096] {
+            let d = digest(&r, "idle", None, "ПРОВЕРКА", budget);
+            assert!(d.to_string().len() <= budget);
+            assert!(d.to_string().contains("[truncated]"));
+            assert_eq!(d["matches"][0]["lines"], json!([1, 1]));
+        }
+    }
+}

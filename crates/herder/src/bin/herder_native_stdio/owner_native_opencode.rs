@@ -385,6 +385,7 @@ impl ScopedMessageReader for MessageReader {
 }
 
 struct OwnerApp {
+    workspace: std::path::PathBuf,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
     grants: Vec<Grant>,
@@ -396,6 +397,60 @@ struct OwnerApp {
     waits: Arc<WaitAutomationApplication>,
 }
 
+impl OwnerApp {
+    async fn export(
+        &self,
+        identity: &ConnectionIdentity,
+        session_ref: &str,
+        format: &catalog::ExportFormat,
+        options: &catalog::ExportOptions,
+    ) -> Result<serde_json::Value, &'static str> {
+        use serde_json::json;
+        super::transcript_archive::validate(options)?;
+        if options
+            .host_id
+            .as_deref()
+            .is_some_and(|h| h != self.instance.node.0)
+        {
+            return Err("owner_profile_mismatch");
+        }
+        let (canonical, address, _) = super::owner_reads::authorize_reference(
+            identity,
+            &self.policy,
+            &self.instance,
+            session_ref,
+        )?;
+        if *format == catalog::ExportFormat::Common {
+            return Err("unsupported_format");
+        }
+        let reader = OpenCodeSessionReader::new(self.interrupt.control.connection().clone());
+        let (bytes, session) = reader
+            .raw_transcript(&address)
+            .await
+            .map_err(|_| "native_transcript_unavailable")?;
+        let status = if session.needs_permission == Some(true) {
+            "needs_input"
+        } else if session.time.archived.is_some() {
+            "stopped"
+        } else {
+            match session.time.is_busy() {
+                Some(true) => "running",
+                Some(false) => "idle",
+                None => "unknown",
+            }
+        };
+        let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-api","location":format!("/api/session/{}/message",address.native_session_id),"format":"json-pages"},"timestampCoverage":"partial","complete":true});
+        super::transcript_archive::Archive {
+            workspace: &self.workspace,
+            harness: "opencode",
+            host: &self.instance.node.0,
+            id: &address.native_session_id,
+            session_ref: &canonical.0,
+        }
+        .save(&bytes, &raw, status, options)
+    }
+}
+
 impl ApplicationPort for OwnerApp {
     fn call<'a>(
         &'a self,
@@ -403,6 +458,23 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let catalog::Request::Export(catalog::Export::Export {
+                session_ref,
+                format,
+                options,
+            }) = &request
+            {
+                use rmcp::model::CallToolResult;
+                use serde_json::json;
+                let read = self.export(identity, session_ref, format, options).await;
+                return Some(match read {
+                    Ok(v) if v.get("code").is_some() => CallToolResult::structured_error(v),
+                    Ok(v) => CallToolResult::structured(v),
+                    Err(code) => CallToolResult::structured_error(
+                        json!({"code":code,"host":self.instance.node.0}),
+                    ),
+                });
+            }
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
                 return Some(result);
             }
@@ -644,6 +716,7 @@ pub async fn build(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let app = Arc::new(OwnerApp {
+        workspace: opened.owner.cwd.clone(),
         authority: authority.clone(),
         instance: instance.clone(),
         grants: grants.clone(),

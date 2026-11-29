@@ -260,7 +260,7 @@ class MCP:
             ("session", "messages"), ("sessions", "list"), ("compat_task", "get"), ("automation", "wait_status")}
         read_only = read_only or (name == "export" and args.get("action") == "export"
             and args.get("format") == "native" and isinstance(args.get("session_ref"), str)
-            and bool(args["session_ref"]) and set(args) == {"action", "session_ref", "format"})
+            and bool(args["session_ref"]) and set(args) <= {"action", "session_ref", "format", "inline"} and args.get("inline", True) is True)
         retry_deadline = time.monotonic()+150
         while True:
             value = self.rpc("tools/call", {"name": name, "arguments": args})
@@ -341,7 +341,7 @@ def messages(client, session):
     check(session == state.get("session_ref") and state.get("native_session_id"), "exact native history binding missing")
     if client.history_reader is None:
         client.history_reader = require_history_reader(state)
-    value = client.call("export", {"action": "export", "session_ref": session, "format": "native"})
+    value = client.call("export", {"action": "export", "session_ref": session, "format": "native", "inline": True})
     proof, rows = parse_native_export(value, session, state["native_session_id"])
     # Native read plus optional indexing in this private authority. The full
     # export is retained so the ID/count proof remains independently reviewable.

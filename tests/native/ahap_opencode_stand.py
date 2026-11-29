@@ -1117,7 +1117,7 @@ def run_case(args):
                          "native_pairs": native_pairs, "receipts": [receipt_one, receipt_two]})
         persist_evidence(evidence_path, evidence)
 
-        export_arguments = {"action": "export", "session_ref": session, "format": "native"}
+        export_arguments = {"action": "export", "session_ref": session, "format": "native", "inline": True}
         export_wire = rpc_tool(core, "export", export_arguments)
         export_result = public_export_readiness(export_wire, "native")
         export_bytes = export_result.pop("_payload_bytes", None)

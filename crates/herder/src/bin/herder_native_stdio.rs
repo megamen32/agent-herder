@@ -15,6 +15,12 @@ mod owner_multi;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "herder_native_stdio/owner_reads.rs"]
 mod owner_reads;
+#[cfg(unix)]
+#[path = "herder_native_stdio/transcript_archive.rs"]
+mod transcript_archive;
+#[cfg(unix)]
+#[path = "herder_native_stdio/transcript_digest.rs"]
+mod transcript_digest;
 #[path = "herder_native_stdio/owner_codex_inventory.rs"]
 mod owner_codex_inventory;
 

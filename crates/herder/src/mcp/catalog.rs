@@ -47,7 +47,7 @@ macro_rules! catalog {
         pub fn discovery() -> Vec<ToolDefinition> {
             vec![$(ToolDefinition { name: $name, input_schema: {
                 let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
-                if $name == "deliver" { delivery_schema(schema) } else { schema }
+                if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
             } }),*]
         }
         pub fn dispatch(name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
@@ -69,6 +69,8 @@ macro_rules! catalog {
                     access: Access::Mutate,
                 });
             }
+            let mut input = input;
+            if name == "export" && input.get("sessionId").is_some() && input.get("action").is_none() { input["action"] = serde_json::json!("export"); }
             let action = input.get("action").and_then(|v| v.as_str()).map(str::to_owned);
             match name {
                 $($name => {
@@ -252,7 +254,44 @@ pub enum ExportFormat {
     Common,
     Native,
 }
-actions!(Export { Export { session_ref: String, format: ExportFormat } });
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportOptions {
+    pub host_id: Option<String>,
+    pub query: Option<String>,
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub inline: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Export {
+    Export {
+        #[serde(alias = "sessionId")]
+        session_ref: String,
+        #[serde(default = "native_format")]
+        format: ExportFormat,
+        #[serde(flatten)]
+        options: ExportOptions,
+    },
+}
+fn native_format() -> ExportFormat {
+    ExportFormat::Native
+}
+
+fn export_schema(mut schema: serde_json::Value) -> serde_json::Value {
+    let branches = schema["oneOf"]
+        .as_array_mut()
+        .expect("tagged export schema");
+    let mut addressed = branches[0].clone();
+    let properties = addressed["properties"].as_object_mut().unwrap();
+    properties.remove("action");
+    let id = properties.remove("session_ref").unwrap();
+    properties.insert("sessionId".into(), id);
+    addressed["required"] = serde_json::json!(["sessionId"]);
+    branches.push(addressed);
+    schema
+}
 
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -624,7 +663,14 @@ mod tests {
                     tool.name
                 );
                 if branch["properties"].get("action").is_none() {
-                    assert_eq!(tool.name, "deliver", "unexpected non-action branch: {branch}");
+                    if tool.name == "export" {
+                        assert_eq!(branch["required"], json!(["sessionId"]));
+                        continue;
+                    }
+                    assert_eq!(
+                        tool.name, "deliver",
+                        "unexpected non-action branch: {branch}"
+                    );
                     let required: std::collections::BTreeSet<_> = branch["required"]
                         .as_array()
                         .unwrap()
