@@ -26,14 +26,14 @@ export function useHistoryScroll(ref: RefObject<HTMLDivElement | null>, page: {o
   const scrolledUp = (box: HTMLDivElement) => {
     const previous = lastTop.current;
     lastTop.current = box.scrollTop;
-    return box.scrollTop < previous && box.scrollTop <= 64;
+    return box.scrollTop < previous;
   };
   return { rememberPosition, scrolledUp };
 }
 
 /** Re-read the tail only when the ordinary details poll observes a new message.
  * Keep a change pending while the user is loading an older page. */
-export function useCodexHistoryUpdates(key: string, lastId: string | undefined, ready: boolean, refresh: () => void) {
+export function useHistoryUpdates(key: string, lastId: string | undefined, ready: boolean, refresh: () => void) {
   const previous = useRef<{ key: string; id: string } | undefined>(undefined);
   useEffect(() => {
     if (previous.current?.key !== key) previous.current = undefined;

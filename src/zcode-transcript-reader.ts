@@ -1,3 +1,4 @@
+import { historyPageRange } from "./core/history/older-history.js";
 import { createHash, randomUUID } from "node:crypto";
 import { ZCODE_SQLITE_TRANSCRIPT_SCHEMA } from "./adapters/zcode-native-transcript.js";
 import type { RawTranscriptExport } from "./types/index.js";
@@ -8,7 +9,7 @@ type Cursor = { offset: number; total: number; hash: string; expiresAt: number }
 /** Pages a complete native API or transactional persisted snapshot for one exact session. */
 export function createZcodeTranscriptReader(input: {
   scope: TranscriptSessionScope;
-  getRawTranscript: (id: string) => Promise<RawTranscriptExport | null>;
+  latest?: boolean; getRawTranscript: (id: string) => Promise<RawTranscriptExport | null>;
 }): NativeTranscriptPageReader {
   const cursors = new Map<string, Cursor>();
   const fail = (reason: string): never => { throw new Error(`Native ZCode transcript rejected: ${reason}`); };
@@ -53,11 +54,10 @@ export function createZcodeTranscriptReader(input: {
         && (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string").map(part => part.text).join("\n");
       return { sequence, eventId: id, nativeEventId: id, kind: "message", author: { kind: role === "user" ? "unknown" : "assistant", sourceRole: role }, ...(text ? { text } : {}), payload: value };
     });
-    const start = state?.offset ?? 0;
-    const page = events.slice(start, start + limit);
-    const next = start + page.length;
+    const { start, end, next, hasMore } = historyPageRange(total, limit, state?.offset, !!input.latest);
+    const page = events.slice(start, end);
     let nextCursor: string | null = null;
-    if (next < total) {
+    if (hasMore) {
       const now = Date.now();
       for (const [key, value] of cursors) if (value.expiresAt <= now) cursors.delete(key);
       while (cursors.size >= 2048) cursors.delete(cursors.keys().next().value!);

@@ -2,6 +2,7 @@
  * Product paging over a supported native transcript export. Each cursor pins
  * a complete canonical prefix; later appends remain outside that snapshot.
  */
+import { historyPageRange } from "./core/history/older-history.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { RawTranscriptExport } from "./types/index.js";
 
@@ -171,6 +172,7 @@ function normalizeEvent(event: NativeTranscriptEvent, expectedSequence: number):
 /** Read and validate one page from the explicitly injected native owner seam. */
 export async function readIntegratorTranscriptPage(input: {
   scope: TranscriptSessionScope;
+  latest?: boolean;
   cursor?: IntegratorTranscriptCursor;
   limit?: number;
   reader: NativeTranscriptPageReader;
@@ -187,7 +189,8 @@ export async function readIntegratorTranscriptPage(input: {
     || raw.events.length > limit || typeof raw.hasMore !== "boolean"
     || (raw.nextCursor !== null && !validId(raw.nextCursor, MAX_CURSOR_LENGTH))) return fail("malformed native page envelope");
   if (state && raw.totalEvents !== state.totalEvents) return fail("native transcript changed while paging");
-  const expectedSequence = state?.nextSequence ?? 0;
+  const boundary = state?.nextSequence ?? (input.latest ? raw.totalEvents : 0);
+  const expectedSequence = input.latest ? boundary - raw.events.length : boundary;
   if (!Number.isSafeInteger(raw.startSequence) || raw.startSequence !== expectedSequence || expectedSequence < 0) {
     return fail("native page sequence has a gap or overlap");
   }
@@ -199,15 +202,16 @@ export async function readIntegratorTranscriptPage(input: {
     return normalized;
   });
   const endSequence = expectedSequence + events.length;
+  const remaining = input.latest ? expectedSequence : raw.totalEvents - endSequence;
   if (endSequence > raw.totalEvents || raw.hasMore !== (raw.nextCursor !== null)
-    || (raw.hasMore && (events.length === 0 || endSequence >= raw.totalEvents))
-    || (!raw.hasMore && endSequence !== raw.totalEvents)) return fail("page count/cursor does not prove a complete contiguous range");
+    || (raw.hasMore && (events.length === 0 || remaining <= 0))
+    || (!raw.hasMore && remaining !== 0)) return fail("page count/cursor does not prove a complete contiguous range");
   if (state && raw.nextCursor === state.nativeCursor) return fail("native reader repeated its cursor");
   const nextCursor = raw.hasMore ? encodeCursor({
     version: 1,
     scope: key,
     nativeCursor: raw.nextCursor!,
-    nextSequence: endSequence,
+    nextSequence: input.latest ? expectedSequence : endSequence,
     totalEvents: raw.totalEvents,
   }) : null;
   return Object.freeze({
@@ -341,7 +345,7 @@ function normalizeClaudeRecord(row: Record<string, unknown>, line: string, recor
   const role = row.type === "human" || row.type === "user" ? "user" : row.type === "assistant" ? "assistant" : "";
   const message = row.message && typeof row.message === "object" ? row.message as Record<string, unknown> : undefined;
   const nativeRole = role || (message?.role === "user" || message?.role === "assistant" ? message.role : "");
-  if (!nativeRole || !message || !Array.isArray(message.content)) return [];
+  if (!nativeRole || !message || (typeof message.content !== "string" && !Array.isArray(message.content))) return [];
   const events: NativeTranscriptEvent[] = [];
   const at = timestampString(row.timestamp);
   const baseId = row.uuid ?? row.id ?? message.id;
@@ -355,6 +359,7 @@ function normalizeClaudeRecord(row: Record<string, unknown>, line: string, recor
       ...(at ? { timestamp: at } : {}), text, payload: { content: message.content },
     });
   }
+  if (typeof message.content === "string") return events;
   for (const block of message.content) {
     if (!block || typeof block !== "object") continue;
     const item = block as Record<string, unknown>;
@@ -475,6 +480,7 @@ function parseCompleteJsonlPrefix(bytes: Uint8Array, allowIncompleteTail: boolea
 export function createRawTranscriptPageReader(input: {
   scope: TranscriptSessionScope;
   getRawTranscript: (nativeSessionId: string) => Promise<RawTranscriptExport | null>;
+  latest?: boolean;
   maxSnapshotBytes?: number;
 }): NativeTranscriptPageReader {
   const expectedScope = scopeKey(input.scope);
@@ -541,10 +547,9 @@ export function createRawTranscriptPageReader(input: {
     if (state && snapshotHash !== state.snapshotHash) return fail("native transcript snapshot prefix was rewritten");
     const events = snapshot.events;
     if (state && state.totalEvents !== events.length) return fail("native transcript snapshot event count changed");
-    const startSequence = state?.nextSequence ?? 0;
-    const pageEvents = events.slice(startSequence, startSequence + limit);
-    const nextSequence = startSequence + pageEvents.length;
-    const hasMore = nextSequence < events.length;
+    const { start: startSequence, end, next: nextSequence, hasMore } =
+      historyPageRange(events.length, limit, state?.nextSequence, !!input.latest);
+    const pageEvents = events.slice(startSequence, end);
     const nextCursor = hasMore ? issueCursor({
       version: 2, scope: expectedScope, snapshotHash, sourceHash,
       snapshotBytes,

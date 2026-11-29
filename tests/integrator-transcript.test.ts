@@ -354,3 +354,18 @@ describe("readIntegratorTranscriptPage", () => {
     await expect(readIntegratorTranscriptPage({ scope: unsupportedHarness, reader: harnessReader })).rejects.toThrow(/unsupported native JSONL harness/);
   });
 });
+
+it("pages a Claude JSONL snapshot backwards, retaining the native sequence", async () => {
+  const address = { hostId: "local", harness: "claude", nativeSessionId: "session" };
+  const bytes = Buffer.from([0, 1, 2].map(i => JSON.stringify({
+    sessionId: "session", uuid: "m" + i, type: "user", message: {role: "user", content: String(i)},
+  })).join("\n") + "\n");
+  const reader = createRawTranscriptPageReader({scope: address, latest: true, getRawTranscript: async () => ({
+    bytes, complete: true, source: {kind: "native-file", location: "fixture", format: "jsonl"}, timestampCoverage: "partial",
+  })});
+  const input = {scope: address, limit: 2, latest: true, reader};
+  const tail = await readIntegratorTranscriptPage(input);
+  expect(tail.events.map(e => e.sequence)).toEqual([1, 2]);
+  const head = await readIntegratorTranscriptPage({...input, cursor: tail.nextCursor!});
+  expect(head).toMatchObject({complete: true, nextCursor: null, events: [{sequence: 0}]});
+});
