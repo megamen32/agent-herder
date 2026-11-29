@@ -26,33 +26,33 @@ For example, a caller hard-coding list_agents must adopt sessions.list.
 1. Send initialize with the client’s preferred protocolVersion, capabilities and clientInfo.
    The edge returns 2025-06-18, serverInfo and tools capabilities. Send
    notifications/initialized without an id. The edge's separate native client
-   requires 2026-07-28 and advertises Tasks. See crates/herder-compat/src/main.rs:16
-   and crates/herder-compat/src/edge.rs:72.
+   requires 2026-07-28 and advertises Tasks. See crates/herder-compat/src/export_mesh.rs:23
+   and crates/herder-compat/src/edge.rs:87.
 2. Follow tools/list until nextCursor is absent. Each inputSchema has an
    object root. Native action branches retain oneOf and reject extra fields.
    The native names are discover, sessions, session, create, deliver, resume,
    stop, search, export, automation, resource, configure, permission and
    human_request. The last page adds compat_task for Tasks, compat_skill for
    Skills and compat_changes for Resources according to upstream capabilities.
-   The tested owner advertises only compat_task. See crates/herder-compat/src/edge.rs:30
-   and crates/herder-compat/src/edge.rs:94.
+   The tested owner advertises only compat_task. See crates/herder-compat/src/edge.rs:40
+   and crates/herder-compat/src/edge.rs:100.
 3. Call tools/call with name and arguments. A cached client can call before
    listing. Read typed values from structuredContent and text from content.
    sessions.inventory reads opt-in native thread metadata and cannot register
    a session. sessions.list enumerates registered bindings. Read the returned
-   session_ref with session.messages. See crates/herder/src/mcp/catalog.rs:112
-   and crates/herder/src/bin/herder_native_stdio/owner_launch.rs:230.
+   session_ref with session.messages. See crates/herder/src/mcp/catalog.rs:116
+   and crates/herder/src/bin/herder_native_stdio/owner_launch.rs:342.
 4. A domain refusal is a successful RPC carrying isError=true and a code
    and effect in structuredContent. An unknown delivery target returns
    session_grant_required with effect none. Invalid helper arguments can yield
    JSON-RPC invalid params. Native RPC failures are translated to an internal
-   error with a receipt reconciliation instruction. See crates/herder-compat/src/edge.rs:137
-   and crates/herder/src/application/scoped_stop/mcp_deliver.rs:332.
+   error with a receipt reconciliation instruction. See crates/herder-compat/src/edge.rs:192
+   and crates/herder/src/application/scoped_stop/mcp_deliver.rs:342.
 5. A long call with a stable request_key can return native_task=true,
    status=working and an opaque task_ref. Call compat_task with action=get
    and the exact ref. Check both status and the nested result.isError and
    structuredContent. A completed task can carry a failed operation.
-   The translator has no durable job store. See crates/herder-compat/src/edge.rs:139.
+   The translator has no durable job store. See crates/herder-compat/src/edge.rs:193.
 6. One local edge launches one native caller with operator-supplied profile
    argv. A known session ref still requires a grant. The fixture opens two
    profiles on one authority database and checks each owner's readback and
@@ -64,7 +64,7 @@ returned an empty array for every post-initialize method. The adapter thus
 returned DefinitelyNotSent before native create. The aggregate recorded
 create_not_sent and effect none for both creation and prompt. A capable
 synthetic Codex peer confirms both operations through the same translator.
-See crates/herder/src/adapters/ahap_opencode.rs:360 and :795, and
+See crates/herder/src/adapters/ahap_opencode.rs:364 and :799, and
 crates/herder/src/application/scoped_stop/create_task.rs:170.
 
 ## Contract for the remote HTTP deployment
