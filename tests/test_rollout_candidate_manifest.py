@@ -14,6 +14,30 @@ SPEC.loader.exec_module(rollout)
 
 
 class RolloutCandidateManifestTests(unittest.TestCase):
+    def test_trim_moves_sealed_release_across_filesystem_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "releases" / ("a" * 40)
+            source.mkdir(parents=True)
+            (source / "dist").mkdir()
+            (source / "dist" / "index.js").write_text("sealed")
+            destination = root / "rollback" / source.name
+            for path in sorted((source, *source.rglob("*")), key=lambda item: len(item.parts), reverse=True):
+                if path.is_dir():
+                    path.chmod(0o500)
+                elif path.is_file():
+                    path.chmod(0o400)
+            original = rollout.shutil.move
+            def cross_device(*args, **kwargs):
+                raise OSError(18, "Invalid cross-device link")
+            try:
+                rollout.shutil.move = cross_device
+                rollout.move_release(source, destination)
+            finally:
+                rollout.shutil.move = original
+            self.assertFalse(source.exists())
+            self.assertEqual((destination / "dist" / "index.js").read_text(), "sealed")
+
     def release(self, root: Path, *, node_marker: str) -> Path:
         release = root / "releases" / ("a" * 40)
         (release / "dist").mkdir(parents=True)
