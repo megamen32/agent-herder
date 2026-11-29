@@ -338,7 +338,9 @@ def move_release(source: Path, destination: Path) -> None:
         shutil.move(str(source), str(destination))
         return
     except OSError as error:
-        if error.errno != errno.EXDEV:
+        # shutil.move may complete the cross-device copy before failing while
+        # removing a sealed source. Reconcile that durable destination below.
+        if error.errno != errno.EXDEV and not destination.exists():
             raise
     before = release_rules.bundle_entries(source)
     if destination.exists():
