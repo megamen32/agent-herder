@@ -1,0 +1,104 @@
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { McpServer } from "@modelcontextprotocol/server";
+import { registerFleetNodeTools } from "../src/mesh/fleet-node.js";
+import { FleetCreateJournal } from "../src/mesh/fleet-create-journal.js";
+import { describe, expect, it, vi } from "vitest";
+import { decideCodexHealth, healthError, probeCodexHealth } from "../src/mesh/fleet-codex-health.js";
+import { createServer } from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { CodexAppServerAdapter } from "../src/adapters/codex-app-server.js";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const ready = {node:"node88", version:"0.172.0", providerHost:"proxy.example:8443", status:200, authPresent:true};
+
+describe("fleet Codex readiness", () => {
+  it("admits a configured, reachable provider", () => {
+    expect(decideCodexHealth(ready)).toMatchObject({can_run:true, reasons:[], fixes:[]});
+  });
+  it("maps 502 to an actionable pre-admission error", () => {
+    const failure = healthError(decideCodexHealth({...ready,status:502}));
+    expect(failure).toMatch(/codex_provider_unreachable.*node88.*proxy.example:8443.*502.*relay/i);
+  });
+  it("reports all missing prerequisites", () => {
+    expect(decideCodexHealth({...ready,version:null,providerHost:null,status:null,authPresent:false}).reasons)
+      .toEqual(["codex_binary_unavailable","codex_provider_unconfigured","codex_auth_env_missing"]);
+  });
+  it("refuses native create and delivery before the app-server starts", async () => {
+    const adapter = new CodexAppServerAdapter({
+      codexBin: "/missing/must-never-start",
+      fleetCodexHealth: async () => decideCodexHealth({...ready,status:502})
+    });
+    try {
+      await expect(adapter.createSession({name:"preflight",cwd:tmpdir()})).rejects.toThrow(/codex_provider_unreachable.*502/);
+      await expect(adapter.sendMessage("thread",{message:"ping"})).resolves.toMatchObject({
+        ok:false, admitted:false, notSubmitted:true, error:expect.stringContaining("502")
+      });
+      expect(adapter.isReady()).toBe(false);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+  it("reports node health and preserves a retryable fleet-create refusal over MCP", async () => {
+    const dir = await mkdtemp(join(tmpdir(),"herder-preflight-"));
+    const server = new McpServer({name:"fleet",version:"test"});
+    const client = new Client({name:"caller",version:"test"});
+    const adapter = new CodexAppServerAdapter({
+      fleetCodexHealth:async () => decideCodexHealth({...ready,status:502})
+    });
+    const lookup = vi.spyOn(adapter,"findNamedSessions").mockResolvedValue([]);
+    registerFleetNodeTools(server,{
+      adapters:new Map([["codex",adapter]]),
+      ownerJournal:new FleetCreateJournal(join(dir,"receipts.json"),{profileId:"test",userId:"test"})
+    });
+    const [caller,owner] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(owner);
+      await client.connect(caller);
+      const info = await client.callTool({name:"fleet_node_info",arguments:{harness:"codex"}});
+      expect(info.structuredContent).toMatchObject({health:{can_run:false,status:502}});
+      const args = {name:"qa",cwd:dir,inputId:"a".repeat(64),harness:"codex"};
+      const create = () => client.callTool({name:"fleet_create_session",arguments:args});
+      const refused = {created:false,state:"not_attempted",retryable:true,reason:expect.stringContaining("HTTP 502")};
+      expect((await create()).structuredContent).toMatchObject(refused);
+      lookup.mockRejectedValueOnce(new Error("native lookup failed"));
+      expect((await create()).structuredContent).toMatchObject(refused);
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } finally {
+      await client.close();
+      await server.close();
+      await adapter.dispose();
+      await rm(dir,{recursive:true,force:true});
+    }
+  });
+  it("probes without credentials or redirects and suppresses unsafe config details", async () => {
+    const dir = await mkdtemp(join(tmpdir(),"herder-health-"));
+    const requests: Array<[unknown,unknown]> = [];
+    const server = createServer((req,res) => {
+      requests.push([req.url,req.headers.authorization]);
+      res.writeHead(302,{location:"/redirect"}).end();
+    });
+    await new Promise<void>(resolve=>server.listen(0,"127.0.0.1",resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw Error("missing port");
+      const url = "http://127.0.0.1:"+address.port;
+      const config = (base:string) => writeFile(join(dir,"config.toml"),`model_provider="custom"
+[model_providers.custom]
+base_url="${base}"
+env_key="PRIVATE_TEST_NAME"`);
+      await config(url+"/v1");
+      const probe = () => probeCodexHealth("node",process.execPath,dir,{PRIVATE_TEST_NAME:"private-test-value"});
+      const result = await probe();
+      expect(result.can_run).toBe(false);
+      expect(requests).toEqual([["/health",undefined]]);
+      expect(JSON.stringify(result)).not.toMatch(/PRIVATE_TEST_NAME|private-test-value/);
+      await config(url+"/v1?access_token=secret-fixture");
+      expect((await probe()).reasons).toContain("codex_provider_unconfigured");
+      expect(requests).toHaveLength(1);
+    } finally {
+      server.close();
+      await rm(dir,{recursive:true,force:true});
+    }
+  });
+});

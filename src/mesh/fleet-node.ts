@@ -1,3 +1,4 @@
+import { CodexPreflightError } from "./fleet-codex-health.js";
 import type { FleetCreateReceipt } from "./fleet-contract.js";
 import { taskOptions } from "../effort-tier-policy.js";
 import { taskFields } from "../mcp-tools/definitions.js";
@@ -139,7 +140,14 @@ export function registerFleetNodeTools(server:McpServer,deps:{adapters:Map<strin
    let cwd:string;
    try { cwd=await realpath(request.cwd); } catch { return {state:'not_attempted',inputId:request.inputId,retryable:false,reason:'native_cwd_unavailable'}; }
    if(await getHumanStopStore().findHeldNamed(request.harness,request.name,cwd))return {state:'not_attempted',inputId:request.inputId,retryable:false,reason:'human_stop_held'};
-   const existing = await findExisting?.();
+   const existing = await findExisting?.().catch(async error => {
+    // This read may need the CLI even before createSession gets control.
+    if (adapter.fleetCodexHealth) {
+      const health = await adapter.fleetCodexHealth();
+      if (!health.can_run) throw new CodexPreflightError(health);
+    }
+    throw error;
+   });
    if (existing) return existing;
    const session=await adapter.createSession({name:request.name,cwd,...(request.model?{model:request.model}:{}),...taskOptions(request)});
    createdNow = true;
@@ -148,13 +156,17 @@ export function registerFleetNodeTools(server:McpServer,deps:{adapters:Map<strin
   const observed = request.project === undefined && receipt.address && ownerAdapter?.getSession
     ? await ownerAdapter.getSession(receipt.address.nativeSessionId).catch(() => null) : null;
   const ready = !!observed && observed.id === receipt.address?.nativeSessionId && observed.meta?.nativeStateObserved !== false;
-  const result=receipt.state==='created'&&receipt.address&&receipt.launchCwd?{ok:true,created:true,...(request.project === undefined && {alreadyExisted:!createdNow,ready}),settingsDecision:receipt.settingsDecision,effectiveSettings:receipt.effectiveSettings,harness:receipt.address.harness,sessionId:receipt.address.nativeSessionId,cwd:receipt.launchCwd,inputId:receipt.inputId}:{ok:false,created:false,state:receipt.state,inputId:receipt.inputId,...(receipt.reason?{reason:receipt.reason}:{})};
+  const result=receipt.state==='created'&&receipt.address&&receipt.launchCwd?{ok:true,created:true,...(request.project === undefined && {alreadyExisted:!createdNow,ready}),settingsDecision:receipt.settingsDecision,effectiveSettings:receipt.effectiveSettings,harness:receipt.address.harness,sessionId:receipt.address.nativeSessionId,cwd:receipt.launchCwd,inputId:receipt.inputId}:{ok:false,created:false,state:receipt.state,inputId:receipt.inputId,retryable:receipt.retryable,...(receipt.reason?{reason:receipt.reason}:{})};
   const resultWithReadiness=request.project===undefined?result:{...result,projectReadinessContract:'integrator-host-readiness-v1',projectExecution:receipt.state==='created'?receipt.projectExecution:undefined};
   return {structuredContent:resultWithReadiness,content:[{type:'text' as const,text:JSON.stringify(resultWithReadiness)}]};
  });
- server.registerTool('fleet_node_info',{description:'Read actual local Herder host/user identity and configured session-creation capability; project readiness is an explicit host-owned scoped preflight.',inputSchema:z.object({project:z.string().trim().min(1).max(512).optional()}).strict()},async(request?:{project?:string})=>{
+ server.registerTool('fleet_node_info',{annotations:{readOnlyHint:true},description:'Read actual local Herder host/user identity and configured session-creation capability; pass harness=codex to probe the executor before launch.',inputSchema:z.object({harness:z.literal('codex').optional(),project:z.string().trim().min(1).max(512).optional()}).strict()},async(request?:{project?:string;harness?:'codex'})=>{
   const project=request?.project;
-  const snapshot={hostId:hostname(),nativeUser:userInfo().username,platform:platform(),generation,guardedNamedCreate:true,...(deps.browserInlineAttachments?{browserInlineAttachments:true}:{}),createHarnesses:fleetHarnesses.filter(h=>typeof deps.adapters.get(h)?.createSession==='function'),...(deps.launchPolicyRevision?{launchPolicy:await deps.launchPolicyRevision()}:{})};
+  const probe=deps.adapters.get('codex')?.fleetCodexHealth;
+  const health=request?.harness==='codex' ? (await probe?.() ?? {
+    can_run:false, reasons:['codex_executor_unavailable'], fixes:['Configure the node-owned Codex app-server adapter.']
+  }) : undefined;
+  const snapshot={...(health && {health}),codexPreflight:!!probe,hostId:hostname(),nativeUser:userInfo().username,platform:platform(),generation,guardedNamedCreate:true,...(deps.browserInlineAttachments?{browserInlineAttachments:true}:{}),createHarnesses:fleetHarnesses.filter(h=>typeof deps.adapters.get(h)?.createSession==='function'),...(deps.launchPolicyRevision?{launchPolicy:await deps.launchPolicyRevision()}:{})};
   if(project===undefined)return {structuredContent:snapshot,content:[{type:'text' as const,text:JSON.stringify(snapshot)}]};
   const readiness=deps.integratorRuntime?await deps.integratorRuntime.readiness(project):undefined;
   // The route names the harness and the model a consumer must request. The values come from the route

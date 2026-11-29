@@ -149,8 +149,8 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
    .catch(error=>{state.initialized=false;state.sessionId=undefined;throw error;}).finally(()=>{state.initializing=undefined;});
   return state.initializing;
  }
- private async info(state:Connection,signal:AbortSignal):Promise<Record<string,any>>{
-  const result=await this.rpc(state,signal,'tools/call',{name:'fleet_node_info',arguments:{}}),info=unwrapResult(result);
+ private async info(state:Connection,signal:AbortSignal,args:Record<string,unknown>={}):Promise<Record<string,any>>{
+  const result=await this.rpc(state,signal,'tools/call',{name:'fleet_node_info',arguments:args}),info=unwrapResult(result);
   if(info.hostId!==state.peer.hostId||info.nativeUser!==state.peer.nativeUser)throw new Error('owner_http_native_identity_mismatch');return result;
  }
  async discover():Promise<unknown>{
@@ -165,7 +165,7 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
   let captured:Record<string,unknown>;
   try{const text=JSON.stringify(args);if(Buffer.byteLength(text)>12000||!record(args))throw new Error();captured=JSON.parse(text);}catch{return Promise.reject(new Error('owner_http_arguments_invalid'));}
   return this.operation(target,tool==='create_session'?30000:tool==='mesh_snapshot'?meshDiscoveryTimeoutMs()+5000:10000,async(state,signal)=>{
-   await this.connect(state,signal);if(tool==='fleet_node_info')return this.info(state,signal);
+   await this.connect(state,signal);if(tool==='fleet_node_info')return this.info(state,signal,captured);
    if(tool==='create_session'||tool==='fleet_session_page')await this.info(state,signal);
    await assertRemoteCodexAdmission(tool,captured,()=>this.rpc(state,signal,'tools/call',{name:'model_quotas',arguments:{}}));
    const result=await this.rpc(state,signal,'tools/call',{name:tool,arguments:tool==='create_session'?{...captured,variant:'fleet',inputId:idempotencyKey}:captured});

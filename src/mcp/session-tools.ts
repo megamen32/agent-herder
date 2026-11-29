@@ -891,8 +891,13 @@ export function registerSessionTools(server: McpServer, deps: {
       if (!["codex", "claude", "zcode", "opencode"].includes(args.harness)) throw new Error("remote_create_harness_unsupported");
       const transport = peerTransport ?? new FleetDirectTransport([peer]);
       const target = `mcp:shell:${peer.hostId}:AgentHerder`;
-      const info = unwrapResult(await transport.call(target, "fleet_node_info", {}));
+      const info = unwrapResult(await transport.call(target, "fleet_node_info", {}).catch(error => {
+        if (args.harness !== "codex") throw error;
+        throw new Error(`codex_executor_unreachable on ${peer.hostId}. Check the registered executor and its peer connection.`);
+      }));
       if (info.hostId !== peer.hostId || info.guardedNamedCreate !== true) throw new Error("remote_named_create_guard_unavailable");
+      if (args.harness === "codex" && info.codexPreflight !== true)
+        throw new Error(`codex_preflight_unavailable on ${peer.hostId}. Configure a fleet Codex executor with preflight support.`);
       const request = { harness: args.harness, name: args.name, cwd: args.cwd, ...(args.effort !== undefined && { effort: args.effort }), ...(args.thinkingBudget !== undefined && { thinkingBudget: args.thinkingBudget }), ...(args.permissionMode !== undefined && { permissionMode: args.permissionMode }), ...(args.model ? { model: args.model } : {}), ...taskOptions(args) };
       const intent = createHash("sha256").update(JSON.stringify(["named-session-v1", peer.hostId, args.harness, args.name, args.cwd])).digest("hex");
       const remote = unwrapResult(await transport.call(target, "create_session", request, intent));

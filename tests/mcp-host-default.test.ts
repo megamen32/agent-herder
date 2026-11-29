@@ -100,7 +100,7 @@ describe("work machine defaults", () => {
     const callbacks = new Map<string, (args: any) => Promise<any>>();
     const events = new HerderEventBus();
     const peer = { hostId: "server-44", sshHost: "example.invalid", nativeUser: "user", port: 1, python: "/usr/bin/python3" };
-    const transport = { call: async (...args: any[]) => { calls.push(args); return args[1] === "fleet_node_info" ? { structuredContent: { hostId: "server-44", guardedNamedCreate: true } } : { structuredContent: { ok: true, created: true, harness: "codex", sessionId: "remote-id", cwd: "/tmp" } }; } };
+    const transport = { call: async (...args: any[]) => { calls.push(args); return args[1] === "fleet_node_info" ? { structuredContent: { hostId: "server-44", guardedNamedCreate: true, codexPreflight: true } } : { structuredContent: { ok: true, created: true, harness: "codex", sessionId: "remote-id", cwd: "/tmp" } }; } };
     registerSessionTools({ registerTool: (name: string, _schema: unknown, cb: any) => callbacks.set(name, cb) } as never, {
       adapters: new Map(), jobs: new HerderJobRegistry(events), events, routingPeers: [peer], transport: transport as never,
     });
