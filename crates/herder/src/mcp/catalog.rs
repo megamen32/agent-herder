@@ -432,6 +432,11 @@ mod tests {
             ),
             ("sessions", json!({"action":"list"}), Access::Read),
             (
+                "sessions",
+                json!({"action":"inventory","node_ref":"n","instance_ref":"i"}),
+                Access::Read,
+            ),
+            (
                 "session",
                 json!({"action":"recent","session_ref":"s"}),
                 Access::Read,
