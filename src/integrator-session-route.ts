@@ -1,3 +1,4 @@
+import { openCodeRole } from "./core/history/opencode-role.js";
 import { latestHistoryHarnesses } from "./core/history/older-history.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { hostname } from "node:os";
@@ -120,7 +121,7 @@ export async function handleIntegratorSessionTranscript(
       } else if (harness === "opencode") {
         const { openCodeMessageParts } = await import("agent-resume-mcp");
         page = { ...page, events: page.events.map(({payload, ...event}) => ({
-          ...event, displayMessage: { id: event.eventId, role: event.author.sourceRole === "idle" ? "system" : event.author.sourceRole,
+          ...event, displayMessage: { id: event.eventId, role: openCodeRole(event.author.sourceRole).displayRole,
             parts: openCodeMessageParts(payload as Parameters<typeof openCodeMessageParts>[0]), text: event.text },
         })) };
       }
