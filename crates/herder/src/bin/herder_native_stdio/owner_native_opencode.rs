@@ -17,7 +17,7 @@ use herder::{
         scoped_stop::{
             BoundedFreshRootCreate, BoundedNativeHandoff, BoundedNativeInterrupt, InterruptAttempt,
             ScopedAuthority,
-            automation_driver::{self, AutomationTick},
+            automation_driver::AutomationTick,
             create_prompt::FreshSessionGrantPolicy,
             mcp_create::ScopedCreateApplication,
             mcp_deliver::ScopedDeliverApplication,
@@ -53,7 +53,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use serde_json::json;
 use std::{
     future::Future,
@@ -670,18 +669,4 @@ pub async fn build(
         policy,
         instance,
     })
-}
-
-pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    let registry = Arc::new(DependencyRegistry::new());
-    let binding = build(opened, registry.clone()).await?;
-    registry.configure(vec![binding.source.clone()])?;
-    automation_driver::start(vec![binding.driver_owner()])?;
-    binding
-        .server
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
 }

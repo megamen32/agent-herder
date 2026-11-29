@@ -12,7 +12,7 @@ use herder::{
     application::scoped_stop::{
         ScopedAuthority,
         automation::ScopedAutomationApplication,
-        automation_driver::{self, AutomationOwner, AutomationTick},
+        automation_driver::{AutomationOwner, AutomationTick},
         create_prompt::FreshSessionGrantPolicy,
         mcp_create::ScopedCreateApplication,
         mcp_deliver::ScopedDeliverApplication,
@@ -36,7 +36,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use std::{sync::Arc, time::Duration};
 struct Messages(Arc<AhapOpenCode>);
 impl ScopedMessageReader for Messages {
@@ -429,18 +428,6 @@ pub struct BoundOwner {
     pub instance: InstanceRef,
 }
 
-pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    let binding = build(opened)?;
-    automation_driver::start(vec![binding.driver_owner()])?;
-    binding
-        .server
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
-}
-
 pub(super) fn open_adapter(
     owner: &OwnerProfile,
     instance: &InstanceRef,
@@ -554,12 +541,6 @@ pub(super) fn open_adapter(
     Ok((adapter, delivery_mode))
 }
 
-pub fn build(opened: OpenedOwner) -> Result<BoundOwner, Box<dyn std::error::Error>> {
-    let registry = Arc::new(DependencyRegistry::new());
-    let binding = build_with_registry(opened, registry.clone())?;
-    registry.configure(vec![binding.source.clone()])?;
-    Ok(binding)
-}
 pub fn build_with_registry(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,

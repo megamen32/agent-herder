@@ -1,0 +1,46 @@
+//! Shared trusted-profile composition for local transports.
+#[path = "native_reader.rs"]
+mod native_reader;
+#[path = "owner_codex_inventory.rs"]
+mod owner_codex_inventory;
+#[path = "owner_enroll.rs"]
+pub mod owner_enroll;
+#[path = "owner_launch.rs"]
+pub mod owner_launch;
+#[path = "owner_multi.rs"]
+pub mod owner_multi;
+#[path = "owner_native_opencode.rs"]
+mod owner_native_opencode;
+#[path = "owner_opencode.rs"]
+mod owner_opencode;
+#[path = "owner_policy.rs"]
+mod owner_policy;
+#[path = "owner_reads.rs"]
+mod owner_reads;
+#[path = "owner_registration.rs"]
+mod owner_registration;
+#[path = "owner_unavailable.rs"]
+mod owner_unavailable;
+#[path = "scoped_profile.rs"]
+pub mod scoped_profile;
+
+use herder::application::scoped_stop::{
+    automation_driver, mcp_task_server::ScopedTaskServer, wait_automation::DependencyRegistry,
+};
+use std::sync::Arc;
+
+pub async fn server(
+    opened: scoped_profile::OpenedOwner,
+) -> Result<ScopedTaskServer, Box<dyn std::error::Error>> {
+    let registry = Arc::new(DependencyRegistry::new());
+    let binding = if owner_launch::has_native_opencode_binding(&opened.owner) {
+        owner_native_opencode::build(opened, registry.clone()).await?
+    } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
+        owner_opencode::build_with_registry(opened, registry.clone())?
+    } else {
+        owner_launch::build_with_registry(opened, registry.clone())?
+    };
+    registry.configure(vec![binding.source.clone()])?;
+    automation_driver::start(vec![binding.driver_owner()])?;
+    Ok(binding.server)
+}

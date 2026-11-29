@@ -358,24 +358,16 @@ impl ApplicationPort for OwnerApp {
     }
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    if has_native_opencode_binding(&opened.owner) {
-        return super::owner_native_opencode::serve(opened).await;
-    }
-    // Codex profiles may retain an AHAP field for older manifests, but their
-    // exact native executable/profile binding is now consumed directly by the
-    // Rust app-server adapter. Both forms of browser runner use the AHAP port.
-    if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
-        return super::owner_opencode::serve(opened).await;
-    }
-    let binding = build(opened, RecoveryRunner::Mcp)?;
-    automation_driver::start(vec![binding.driver_owner()])?;
-    let service = binding.server.serve(rmcp::transport::stdio()).await?;
+    let service = super::server(opened)
+        .await?
+        .serve(rmcp::transport::stdio())
+        .await?;
     service.waiting().await?;
     Ok(())
 }
 
 /// Run the protected native owner under an OS supervisor without an MCP transport.
-pub(super) async fn run_recovery(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run_recovery(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let owner = &opened.owner;

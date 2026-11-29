@@ -193,6 +193,14 @@ impl NativeServer {
         self.node_slots = Some(slots);
     }
 
+    pub(crate) async fn call_configured_application(
+        &self,
+        request: catalog::Dispatched,
+    ) -> Option<CallToolResult> {
+        self.call_application(self.application.as_ref()?, request)
+            .await
+    }
+
     async fn call_application(
         &self,
         application: &Arc<dyn ApplicationPort>,
