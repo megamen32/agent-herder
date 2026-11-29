@@ -1,3 +1,4 @@
+import { latestHistoryHarnesses, shouldLoadOlder } from "../core/history/older-history.js";
 import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './session-detail-identity.js';
 import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
@@ -21,7 +22,7 @@ import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./s
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
 import { ComposerQueue,canEditQueuedEntry } from "./composer-queue.js";
-import {useCodexHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
+import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
@@ -1557,7 +1558,7 @@ function App() {
     const owns=()=>owner.isCurrent(token);
     setLocalTranscriptError("");setLocalTranscriptLoading(true);
     try{
-      const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor,latest:address.harness==="codex"});
+      const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor,latest:latestHistoryHarnesses.has(address.harness)});
       if(!owns())return;
       if(response.transcript.order==="latest" && (cursor || update==="refresh"))rememberPosition(update==="refresh");
       setLocalTranscript(current=>mergeTranscriptPageIfCurrent(current,response.transcript,owner,token,update));
@@ -1571,8 +1572,8 @@ function App() {
     void readLocalTranscript();
     return()=>localTranscriptOwnerRef.current?.cancel(localTranscriptKey);
   },[localTranscriptKey,readLocalTranscript,sessionHistoryKnownEmpty]);
-  useCodexHistoryUpdates(localTranscriptAddress?.harness==="codex"?localTranscriptKey:"",
-    detailsVerified&&!cachedDetails&&details?.session.id===localTranscriptAddress?.nativeSessionId&&details?.session.harness==="codex"
+  useHistoryUpdates(localTranscriptAddress&&latestHistoryHarnesses.has(localTranscriptAddress.harness)?localTranscriptKey:"",
+    detailsVerified&&!cachedDetails&&details&&details.session.id===localTranscriptAddress?.nativeSessionId&&details.session.harness===localTranscriptAddress?.harness
       ? details.messages.at(-1)?.id??"" : undefined,
     !!currentLocalTranscript&&!localTranscriptLoading,()=>void readLocalTranscript(undefined,"refresh"));
   const turnFocusKey=linkedTurnId&&localTranscriptAddress?JSON.stringify([localTranscriptAddress.hostId,localTranscriptAddress.harness,localTranscriptAddress.nativeSessionId,linkedTurnId]):"";
@@ -2480,8 +2481,8 @@ function App() {
     setShowScrollToLatest(false);
     element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
   };
-  const readOlderLocalPage = () => {
-    if (currentLocalTranscript?.order === "latest" && currentLocalTranscript.nextCursor && !localTranscriptLoading) {
+  const readOlderLocalPage = (top = 0) => {
+    if (currentLocalTranscript?.order === "latest" && currentLocalTranscript.nextCursor && shouldLoadOlder(top, currentLocalTranscript.nextCursor, localTranscriptLoading)) {
       void readLocalTranscript(currentLocalTranscript.nextCursor);
     }
   };
@@ -2489,7 +2490,7 @@ function App() {
     const element = chatScrollRef.current;
     if (!element) return;
     const following = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
-    if (scrolledUp(element)) readOlderLocalPage();
+    if (scrolledUp(element)) readOlderLocalPage(element.scrollTop);
     shouldFollowRef.current = following;
     setShowScrollToLatest(!following && element.scrollHeight > element.clientHeight);
   };
@@ -2637,7 +2638,7 @@ function App() {
             ? <><strong>{sessionDetailsErrorText(detailsError)?.reason}</strong><br />{sessionDetailsErrorText(detailsError)?.hint}</>
             : "Выберите сессию, чтобы открыть переписку."}</div>)}
           {detailsHydrating && details && <div className="history-loading-banner"><span className="inline-loading-dot" /> Последние {formatLoadTiming(latestTimingMs)} · подгружаю историю и метрики…</div>}
-          {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={readOlderLocalPage}>Загрузить более ранние события</button>}
+          {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
           {localTranscriptAddress&&!sessionHistoryKnownEmpty&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript()}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
           {!detailsLoading&&sessionHistoryKnownEmpty&&<p className="empty-chat" role="status">Сессия пока пустая. Сообщений ещё нет.</p>}
           {localTranscriptError&&!sessionHistoryKnownEmpty&&<p role="alert" className="remote-chat-error">{localTranscriptError}</p>}

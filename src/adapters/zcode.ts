@@ -366,6 +366,8 @@ function mapMessagePart(part: Record<string, unknown>): SessionMessagePart[] {
   return [];
 }
 
+export { mapMessage as mapZcodeHistoryMessage };
+
 function mapMessage(message: ZcodeMessage, index: number): SessionMessageView {
   const info = record(message.info);
   const role = info.role === "user" || info.role === "assistant" ? info.role : "assistant";

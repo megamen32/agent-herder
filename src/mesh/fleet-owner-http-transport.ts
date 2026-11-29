@@ -1,3 +1,4 @@
+import {latestHistoryHarnesses} from "../core/history/older-history.js";
 import {MAX_NATIVE_TRANSCRIPT_SNAPSHOT_BYTES} from "../integrator-transcript.js";
 import {meshDiscoveryTimeoutMs} from "./discovery-timeout.js";
 import {assertRemoteCodexAdmission} from "../codex-quota-guard.js";
@@ -188,7 +189,7 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
    stage=captured.operation==='details'?'details':captured.operation==='message-status'?'message_status':'action';
    if(captured.operation==='details')response=await this.http(state,signal,'GET',path+'/details?limit=40&quick=1');
    else if(captured.operation==='transcript'){
-    if(harness!=='codex')throw new Error('owner_http_session_invalid');
+    if(!latestHistoryHarnesses.has(harness))throw new Error('owner_http_session_invalid');
     stage='transcript';
     const query=new URLSearchParams({limit:String(captured.limit??100),order:'latest'});
     if(captured.cursor!==undefined)query.set('cursor',captured.cursor);

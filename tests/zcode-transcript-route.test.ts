@@ -23,6 +23,10 @@ describe("ZCode complete transcript route", () => {
       const first = (await response.json() as any).transcript;
       expect(first.events[0]).toMatchObject({ eventId: "m1", text: "question" });
       expect(first.totalEvents).toBe(2);
+      const latest = (await (await fetch(base + "&order=latest")).json()).transcript;
+      expect(latest).toMatchObject({order: "latest", events: [{eventId: "m2", displayMessage: {parts: [{type: "text"}, {type: "tool_call"}]}}]});
+      const oldest = (await (await fetch(base + "&order=latest&cursor=" + encodeURIComponent(latest.nextCursor))).json()).transcript;
+      expect(oldest).toMatchObject({complete: true, nextCursor: null, events: [{eventId: "m1"}]});
       messages.push({ info: { messageId: "m3", sessionId: "s1", role: "user" }, parts: [{ type: "text", text: "later" }] });
       const secondResponse = await fetch(`${base}&cursor=${encodeURIComponent(first.nextCursor)}`);
       expect(secondResponse.status).toBe(200);

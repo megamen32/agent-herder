@@ -1,9 +1,10 @@
+import { historyPageRange } from "./core/history/older-history.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { RawTranscriptExport } from "./types/index.js";
 import type { NativeTranscriptEvent, NativeTranscriptPageReader, TranscriptSessionScope } from "./integrator-transcript.js";
 
 /** Pages a verified complete native OpenCode message export for one session. */
-export function createOpencodeTranscriptReader(input: { scope: TranscriptSessionScope; getRawTranscript: (id: string) => Promise<RawTranscriptExport | null> }): NativeTranscriptPageReader {
+export function createOpencodeTranscriptReader(input: { scope: TranscriptSessionScope; latest?: boolean; getRawTranscript: (id: string) => Promise<RawTranscriptExport | null> }): NativeTranscriptPageReader {
   const cursors = new Map<string, { offset: number; total: number; hash: string; expires: number }>();
   const fail = (reason: string): never => { throw new Error(`Native OpenCode transcript rejected: ${reason}`); };
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -35,11 +36,10 @@ export function createOpencodeTranscriptReader(input: { scope: TranscriptSession
       const text = typeof row.text === "string" ? row.text : parts.filter((part: any) => part?.type === "text" && typeof part.text === "string").map((part: any) => part.text).join("\n");
       return { sequence, eventId: id, nativeEventId: id, kind: "message", author: { kind: role === "user" ? "unknown" : role === "idle" ? "system" : role, sourceRole: role }, ...(text ? { text } : {}), payload: value };
     });
-    const start = state?.offset ?? 0;
-    const page = events.slice(start, start + limit);
-    const next = start + page.length;
+    const { start, end, next, hasMore } = historyPageRange(total, limit, state?.offset, !!input.latest);
+    const page = events.slice(start, end);
     let nextCursor: string | null = null;
-    if (next < total) {
+    if (hasMore) {
       const now = Date.now();
       for (const [key, value] of cursors) if (value.expires <= now) cursors.delete(key);
       while (cursors.size >= 2048) cursors.delete(cursors.keys().next().value!);
