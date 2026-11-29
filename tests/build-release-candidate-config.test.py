@@ -13,14 +13,17 @@ SPEC.loader.exec_module(builder)
 
 
 class BuildNodeConfigSnapshotTests(unittest.TestCase):
-    def test_runtime_directories_are_sealed_for_scheduler_readiness(self):
+    def test_runtime_tree_is_sealed_for_scheduler_readiness(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary) / 'dist'
             nested = root / 'nested' / 'deeper'
             nested.mkdir(parents=True)
-            builder.seal_runtime_directories(root)
+            file = nested / 'index.js'
+            file.write_text('runtime')
+            builder.seal_runtime_tree(root)
             for directory in (root, root / 'nested', nested):
                 self.assertEqual(directory.stat().st_mode & 0o777, 0o500)
+            self.assertEqual(file.stat().st_mode & 0o777, 0o400)
 
     def source(self, root, sha):
         source = root / 'source'
