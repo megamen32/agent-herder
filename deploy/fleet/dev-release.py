@@ -9,14 +9,17 @@ writes current or a systemd drop-in directly.
 from __future__ import annotations
 
 import argparse
+import base64
 import fcntl
 import importlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -28,6 +31,7 @@ ROLLOUT = ROOT / "deploy/fleet/rollout-node.py"
 CANDIDATE_GATE = ROOT / "tests/native/candidate_release_gate.py"
 DEFAULT_CATALOG = Path(os.environ.get("AGENT_HERDER_DEV_FLEET_DIR", str(Path.home() / "agents-projects/.fleet-candidate"))).expanduser()
 DEFAULT_STATE = Path(os.environ.get("AGENT_HERDER_DEV_RELEASE_STATE", str(Path.home() / ".local/state/agent-herder/dev-releases"))).expanduser()
+PROC_ROOT = Path("/proc")
 
 
 def full_sha(repo: Path, value: str | None) -> str:
@@ -120,14 +124,186 @@ def rollback_candidates(catalog: Path, current: str) -> list[Path]:
     return sorted(catalog.glob(f"node-config-before-{current[:8]}*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
 
 
+def restore_point_path(args: argparse.Namespace, sha: str) -> Path:
+    return args.catalog / f"restore-point-{args.unit}-{sha}.json"
+
+
+def latest_config_backup(catalog: Path, sha: str) -> Path | None:
+    backups = rollback_candidates(catalog, sha)
+    return backups[0] if backups else None
+
+
+def release_entrypoint(catalog: Path, sha: str) -> Path:
+    release = candidate_path(catalog, sha)
+    entrypoint = release / "dist/index.js"
+    if not entrypoint.is_file() or entrypoint.resolve() != entrypoint:
+        raise RuntimeError("restore_point_release_missing_or_aliased")
+    if not (catalog / "current").is_symlink() or (catalog / "current").resolve() != release:
+        raise RuntimeError("restore_point_selector_mismatch")
+    return entrypoint
+
+
+def read_snapshot_file(path: Path) -> tuple[bytes, int]:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        mode = os.fstat(handle.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            raise RuntimeError("restore_point_snapshot_file_not_regular")
+        return handle.read(), stat.S_IMODE(mode)
+
+
+def snapshot_dropin(path: Path, required: bool) -> dict | None:
+    try:
+        content, mode = read_snapshot_file(path)
+    except FileNotFoundError:
+        if required:
+            raise
+        return None
+    return {"mode": mode, "contentBase64": base64.b64encode(content).decode("ascii")}
+
+
+def live_restore_point(args: argparse.Namespace, rollout, owner, sha: str) -> dict:
+    def capture():
+        entrypoint = release_entrypoint(args.catalog, sha)
+        config, config_mode = read_snapshot_file(args.catalog / "node-config.json")
+        node = json.loads(config)
+        if not isinstance(node, dict) or node.get("sourceSha") != sha:
+            raise RuntimeError("restore_point_config_revision_mismatch")
+        dropin = release_dropin(args.unit)
+        systemd = snapshot_dropin(dropin, required=True)
+        canonical = snapshot_dropin(dropin.with_name(rollout.CANONICAL_DROPIN), required=False)
+        exec_start = [line for line in base64.b64decode(systemd["contentBase64"]).decode().splitlines()
+                      if line.startswith("ExecStart=")]
+        expected = [node.get("nodeBin"), str(entrypoint)]
+        identity = owner.owner_process_identity(args.unit)
+        if (not isinstance(expected[0], str) or not Path(expected[0]).is_absolute()
+                or not identity or list(identity[2]) != expected
+                or exec_start != ["ExecStart=", "ExecStart=" + " ".join(map(rollout.systemd_exec_argument, expected))]):
+            raise RuntimeError("restore_point_systemd_process_mismatch")
+        if not owner.owner_listens(identity[0], args.port):
+            raise RuntimeError("restore_point_live_unhealthy")
+        backup = latest_config_backup(args.catalog, sha)
+        return identity, {"version": 1, "mode": "live-noop", "unit": args.unit, "sourceSha": sha,
+                          "supersedesConfigBackup": backup.name if backup else None,
+                          "nodeConfig": node, "nodeConfigMode": config_mode,
+                          "systemd": systemd, "canonicalRuntimeDropIn": canonical}
+
+    identity, snapshot = capture()
+    for endpoint in ("/api/sessions?quick=1&limit=1", "/api/automation/launch-policy"):
+        if rollout.http_status(f"http://127.0.0.1:{args.port}{endpoint}", timeout=5) != 200:
+            raise RuntimeError("restore_point_live_unhealthy")
+    if capture() != (identity, snapshot):
+        raise RuntimeError("restore_point_live_changed")
+    return snapshot
+
+
+def owned_release_gate(args: argparse.Namespace):
+    if not args.release_proof:
+        raise RuntimeError("--release-proof is required to update or use a live restore point")
+    gate_module = importlib.import_module("release_gate")
+    return gate_module.ReleaseGate(str(args.release_proof),
+                                   target={"fleetDir": str(args.catalog), "unit": args.unit},
+                                   require_target_lease=True)
+
+
+def archive_previous(args: argparse.Namespace, snapshot: bytes, rollout, gate=None) -> dict:
+    """Move only the previous target superseded by the published live baseline."""
+    sha, previous = args.expect_live, args.archive_previous
+    backup = latest_config_backup(args.catalog, sha)
+    if (not re.fullmatch(r"[a-f0-9]{40}", previous) or previous == sha or backup is None
+            or json.loads(read_snapshot_file(backup)[0]).get("sourceSha") != previous):
+        raise RuntimeError("restore_point_archive_not_previous_target")
+    if read_snapshot_file(restore_point_path(args, sha)) != (snapshot, 0o600):
+        raise RuntimeError("restore_point_archive_requires_current_snapshot")
+    source = candidate_path(args.catalog, previous)
+    destination = args.catalog / "rollback" / previous
+    result = {"archivedSha": previous, "archive": str(destination)}
+    if not os.path.lexists(source) and destination.is_dir() and destination.resolve() == destination:
+        return {"state": "already_archived", **result}
+    if (not source.is_dir() or source.resolve() != source or os.path.lexists(destination)
+            or destination.parent.resolve() != destination.parent):
+        raise RuntimeError("restore_point_archive_path_conflict")
+    if any(link.is_symlink() and link.resolve().is_relative_to(source) for link in args.catalog.iterdir()):
+        raise RuntimeError("restore_point_archive_selector_reference")
+    for process in PROC_ROOT.iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            argv = (process / "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        if (rollout.release_from_cmdline(argv, args.catalog) == previous
+                or any(arg.startswith(os.fsencode(source) + b"/") for arg in argv.split(b"\0"))):
+            raise RuntimeError("restore_point_archive_running_release")
+    if gate is None:
+        return {"state": "planned", **result}
+    gate.compare_revision(args.catalog / "node-config.json", sha)
+    release_entrypoint(args.catalog, sha)
+    destination.parent.mkdir(exist_ok=True)
+    # Keep the archive on the same filesystem and preserve the sealed tree by rename.
+    source.rename(destination)
+    return {"state": "archived", **result}
+
+
+def restore_point(args: argparse.Namespace) -> int:
+    sha = args.expect_live
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise RuntimeError("restore_point_full_live_sha_required")
+    rollout = load_rollout_node()
+    owner = importlib.import_module("rollout-candidate")
+    result = {"state": "planned", "live": sha, "restorePoint": str(restore_point_path(args, sha))}
+
+    def observe(gate=None):
+        snapshot = live_restore_point(args, rollout, owner, sha)
+        content = (json.dumps(snapshot, sort_keys=True) + "\n").encode()
+        if args.archive_previous:
+            result.update(archive_previous(args, content, rollout, gate))
+        elif gate is not None:
+            path = restore_point_path(args, sha)
+            gate.compare_revision(args.catalog / "node-config.json", sha)
+            if os.path.lexists(path) and read_snapshot_file(path) == (content, 0o600):
+                result["state"] = "unchanged"
+            else:
+                # One publication point for both snapshots, leaving the older pair intact.
+                rollout.atomic_write(path, content, 0o600)
+                result["state"] = "recorded"
+
+    if args.apply:
+        gate = owned_release_gate(args)
+        with (args.catalog / ".dev-release.lock").open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            with gate:
+                gate.compare_revision(args.catalog / "node-config.json", sha)
+                observe(gate)
+    else:
+        observe()
+    print(json.dumps(result))
+    return 0
+
+
 def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
     blue = config_sha(args.catalog) or current_sha(args.catalog)
-    if not blue or len(blue) != 40:
+    if not blue or not re.fullmatch(r"[a-f0-9]{40}", blue):
         raise RuntimeError("rollback_current_revision_unknown")
-    backups = rollback_candidates(args.catalog, blue)
-    if not backups:
+    release_dropin(args.unit)
+    backup = latest_config_backup(args.catalog, blue)
+    restore_point = restore_point_path(args, blue)
+    if os.path.lexists(restore_point):
+        document, mode = read_snapshot_file(restore_point)
+        point = json.loads(document)
+        if (not isinstance(point, dict) or mode != 0o600
+                or point.get("version") != 1 or point.get("mode") != "live-noop"
+                or point.get("sourceSha") != blue or point.get("unit") != args.unit or "supersedesConfigBackup" not in point
+                or not isinstance(point.get("nodeConfig"), dict) or point["nodeConfig"].get("sourceSha") != blue
+                or not isinstance(point.get("systemd"), dict) or not point["systemd"].get("contentBase64")):
+            raise RuntimeError("rollback_restore_point_invalid")
+        # A later promotion of the same SHA writes a new backup with a distinct name.
+        if point["supersedesConfigBackup"] == (backup.name if backup else None):
+            release_entrypoint(args.catalog, blue)
+            return {"blue": blue, "rollbackTo": blue, "mode": "live-noop",
+                    "restorePoint": str(restore_point), "release": str(candidate_path(args.catalog, blue)),
+                    "unit": args.unit}
+    if backup is None:
         raise RuntimeError(f"rollback_snapshot_missing:{blue[:8]}")
-    backup = backups[0]
     document = json.loads(backup.read_text())
     target = document.get("sourceSha")
     if not isinstance(target, str) or len(target) != 40 or target == blue:
@@ -150,8 +326,15 @@ def apply_rollback(args: argparse.Namespace, plan: dict[str, Any]) -> int:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         if (config_sha(args.catalog) or current_sha(args.catalog)) != plan["blue"]:
             raise RuntimeError("rollback_live_revision_changed")
-        gate = gate_module.ReleaseGate(str(args.release_proof), target={"fleetDir": str(args.catalog.resolve()), "unit": args.unit})
+        gate = (owned_release_gate(args) if plan.get("mode") == "live-noop" else
+                gate_module.ReleaseGate(str(args.release_proof), target={"fleetDir": str(args.catalog.resolve()), "unit": args.unit}))
         with gate:
+            if rollback_plan(args) != plan:
+                raise RuntimeError("rollback_plan_changed")
+            if plan.get("mode") == "live-noop":
+                gate.compare_revision(args.catalog / "node-config.json", plan["blue"])
+                print(json.dumps({"state": "rollback_noop", **plan}))
+                return 0
             gate.compare_cleanup_revision(args.catalog / "node-config.json", [plan["blue"], plan["rollbackTo"]])
             rollout.restore_install(args.catalog, args.catalog / "node-config.json", Path(plan["configBackup"]), plan["blue"], plan["rollbackTo"],
                                     release_dropin(args.unit), Path(plan["dropinSnapshot"]) if plan["dropinSnapshot"] else None,
@@ -212,6 +395,10 @@ def parser() -> argparse.ArgumentParser:
     green = sub.add_parser("green"); green.add_argument("--sha", required=True); green.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     promote = sub.add_parser("promote"); promote.add_argument("--sha", required=True); promote.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     rollback = sub.add_parser("rollback"); rollback.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
+    restore = sub.add_parser("restore-point", help="record the healthy installed release as the pre-promote baseline")
+    restore.add_argument("--expect-live", required=True, help="expected full SHA of the live release")
+    restore.add_argument("--archive-previous", metavar="SHA", help="archive the superseded target after recording the restore point")
+    restore.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     stop = sub.add_parser("stop"); stop.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     return root
 
@@ -235,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         plan = rollback_plan(args)
         if not args.apply: print(json.dumps({"state": "planned", **plan}, ensure_ascii=False)); return 0
         return apply_rollback(args, plan)
+    if args.action == "restore-point": return restore_point(args)
     if args.action == "stop": return run_command(["systemctl", "--user", "stop", args.unit], "stop", args.state_dir, args.apply)
     raise SystemExit("unknown action")
 
