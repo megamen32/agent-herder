@@ -815,6 +815,7 @@ impl WaitAutomationApplication {
             .call(
                 identity,
                 catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
                     attachments: None,
                     session_ref: rule.session_ref.clone(),
                     message,

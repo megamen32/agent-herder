@@ -19,6 +19,7 @@ pub struct DeliveryPeer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryEnvelope {
+    pub settings: Option<crate::domain::turn_settings::TurnSettings>,
     pub target: DeliveryPeer,
     pub sender: DeliveryPeer,
     pub input_id: String,
@@ -58,6 +59,7 @@ macro_rules! catalog {
                     .map_err(DispatchError::InvalidInput)?;
                 return Ok(Dispatched {
                     request: Request::Deliver(Deliver::Envelope {
+                        settings: envelope.settings,
                         target: envelope.target,
                         sender: envelope.sender,
                         input_id: envelope.input_id,
@@ -119,7 +121,7 @@ catalog! {
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
     "resource" => Resource(Resource) { read: ["list", "get"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind"] },
-    "configure" => Configure(Configure) { read: ["get"], mutate: ["set"] },
+    "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
     "human_request" => HumanRequest(HumanRequest) { read: [], mutate: ["create"] },
 }
@@ -226,7 +228,7 @@ actions!(Session {
     Workspace { session_ref: String, workspace: Option<SessionWorkspace>, request_key: String },
 });
 actions!(Create {
-    Create { instance_ref: String, project_ref: Option<String>, prompt: String, attachments: Option<Vec<InlineAttachment>>, request_key: String },
+    Create { settings: Option<crate::domain::turn_settings::TurnSettings>, instance_ref: String, project_ref: Option<String>, prompt: String, attachments: Option<Vec<InlineAttachment>>, request_key: String },
 });
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -237,9 +239,9 @@ pub enum DeliveryMode {
 }
 actions!(Deliver {
     Receipt { session_ref: String, request_key: String },
-    Session { session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
+    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
     ReplyTo { reply_to: String, message: String, mode: DeliveryMode, request_key: String },
-    Envelope { target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
+    Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
 actions!(Resume { Resume { session_ref: String, request_key: String } });
 actions!(Stop { Stop { session_ref: String, request_key: String } });
@@ -380,6 +382,7 @@ pub enum SettingTarget {
     Session { session_ref: String },
 }
 actions!(Configure {
+    SetSession { session_ref: String, settings: crate::domain::turn_settings::TurnSettings },
     Get { target: SettingTarget, key: String },
     Set { target: SettingTarget, key: String, value: serde_json::Value, revision: u64 },
 });
@@ -429,6 +432,11 @@ mod tests {
                 "discover",
                 json!({"action":"models","instance_ref":"i"}),
                 Access::Read,
+            ),
+            (
+                "configure",
+                json!({"action":"set_session","session_ref":"s","settings":{"reasoningEffort":"low"}}),
+                Access::Mutate,
             ),
             ("sessions", json!({"action":"list"}), Access::Read),
             (
@@ -876,7 +884,14 @@ mod tests {
         let parsed = dispatch("deliver", input.clone()).expect("exact envelope dispatches");
         assert_eq!(parsed.access, Access::Mutate);
         match parsed.request {
-            Request::Deliver(Deliver::Envelope { target, sender, input_id, message, attachments }) => {
+            Request::Deliver(Deliver::Envelope {
+                target,
+                sender,
+                input_id,
+                message,
+                attachments,
+                ..
+            }) => {
                 assert_eq!(target.host_id, "roomhacker-server-100");
                 assert_eq!(target.harness, "opencode");
                 assert_eq!(target.native_session_id, "native-target");

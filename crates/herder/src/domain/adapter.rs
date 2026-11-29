@@ -13,6 +13,8 @@ pub struct SendPayload<'a> {
     pub text: &'a str,
     attachments: &'a [InlineAttachment],
     attachments_sha256: Option<[u8; 32]>,
+    pub settings: Option<&'a super::turn_settings::TurnSettings>,
+    pub(crate) decision: Option<&'a super::turn_settings::TurnSettings>,
 }
 
 impl<'a> From<&'a str> for SendPayload<'a> {
@@ -21,6 +23,8 @@ impl<'a> From<&'a str> for SendPayload<'a> {
             text,
             attachments: &[],
             attachments_sha256: None,
+            settings: None,
+            decision: None,
         }
     }
 }
@@ -50,7 +54,20 @@ impl<'a> SendPayload<'a> {
             text,
             attachments,
             attachments_sha256: Some(digest.finalize().into()),
+            settings: None,
+            decision: None,
         })
+    }
+
+    pub fn with_settings(
+        mut self,
+        settings: Option<&'a super::turn_settings::TurnSettings>,
+    ) -> Self {
+        self.settings = settings;
+        self
+    }
+    pub fn decided(self) -> Option<&'a super::turn_settings::TurnSettings> {
+        self.decision
     }
 
     pub fn attachments(self) -> &'a [InlineAttachment] {
@@ -67,11 +84,23 @@ impl<'a> SendPayload<'a> {
         #[derive(Serialize)]
         #[serde(untagged)]
         enum Binding<'a> {
+            WithSettings {
+                text: &'a str,
+                settings: &'a super::turn_settings::TurnSettings,
+                attachments_sha256: Option<[u8; 32]>,
+            },
             Text(&'a str),
             WithAttachments {
                 text: &'a str,
                 attachments_sha256: [u8; 32],
             },
+        }
+        if let Some(settings) = self.settings {
+            return Binding::WithSettings {
+                text: self.text,
+                settings,
+                attachments_sha256: self.attachments_sha256,
+            };
         }
         match self.attachments_sha256 {
             Some(attachments_sha256) => Binding::WithAttachments {

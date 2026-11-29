@@ -26,7 +26,10 @@ impl Client {
             .env_clear()
             .env("HOME", &f.root)
             .env("PATH", "/usr/bin:/bin")
-            .env("HERDER_NATIVE_COMMAND", env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .env(
+                "HERDER_NATIVE_COMMAND",
+                env!("CARGO_BIN_EXE_herder_native_stdio"),
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -38,10 +41,13 @@ impl Client {
             transcript,
             id: 0,
         };
-        let info = client.request("initialize", json!({
-            "protocolVersion":"2025-06-18","capabilities":{},
-            "clientInfo":{"name":"connector-contract","version":"1"}
-        }));
+        let info = client.request(
+            "initialize",
+            json!({
+                "protocolVersion":"2025-11-25","capabilities":{"roots":{},"elicitation":{}},
+                "clientInfo":{"name":"connector-contract","version":"1"}
+            }),
+        );
         assert_eq!(info["protocolVersion"], "2025-06-18");
         assert!(info["capabilities"]["tools"].is_object());
         client.send(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
@@ -61,7 +67,10 @@ impl Client {
         self.id += 1;
         self.send(&json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}));
         let mut line = String::new();
-        assert!(self.output.read_line(&mut line).unwrap() > 0, "{method}: unexpected EOF");
+        assert!(
+            self.output.read_line(&mut line).unwrap() > 0,
+            "{method}: unexpected EOF"
+        );
         if let Some(log) = &mut self.transcript {
             write!(log, "< {line}").unwrap();
         }
@@ -73,28 +82,50 @@ impl Client {
 
     fn call(&mut self, name: &str, args: Value, error: bool) -> Value {
         let result = self.request("tools/call", json!({"name":name,"arguments":args}));
-        assert_eq!(result["isError"].as_bool().unwrap_or(false), error, "{result}");
-        assert!(result["content"].is_array() && result["structuredContent"].is_object(), "{result}");
+        assert_eq!(
+            result["isError"].as_bool().unwrap_or(false),
+            error,
+            "{result}"
+        );
+        assert!(
+            result["content"].is_array() && result["structuredContent"].is_object(),
+            "{result}"
+        );
         result["structuredContent"].clone()
     }
 
     fn create(&mut self, instance: &str, key: &str) -> String {
-        let accepted = self.call("create", json!({"action":"create","instance_ref":instance,
-            "prompt":"unique test prompt","request_key":key}), false);
+        let accepted = self.call(
+            "create",
+            json!({"action":"create","instance_ref":instance,
+            "prompt":"unique test prompt","settings":{"reasoningEffort":"low"},"request_key":key}),
+            false,
+        );
         assert_eq!(accepted["native_task"], true);
         assert_eq!(accepted["status"], "working");
         let task_ref = accepted["task_ref"].as_str().unwrap();
-        let task = self.call("compat_task", json!({"action":"get","task_ref":task_ref}), false);
+        let task = self.call(
+            "compat_task",
+            json!({"action":"get","task_ref":task_ref}),
+            false,
+        );
         assert_eq!(task["taskId"], task_ref);
         assert_eq!(task["status"], "completed", "{task}");
         let done = &task["result"];
         assert_eq!(done["isError"], false, "{done}");
         assert_eq!(done["structuredContent"]["prompt"]["outcome"], "confirmed");
-        done["structuredContent"]["create"]["session_ref"].as_str().unwrap().into()
+        done["structuredContent"]["create"]["session_ref"]
+            .as_str()
+            .unwrap()
+            .into()
     }
 
     fn messages(&mut self, session: &str, error: bool) -> Value {
-        self.call("session", json!({"action":"messages","session_ref":session}), error)
+        self.call(
+            "session",
+            json!({"action":"messages","session_ref":session}),
+            error,
+        )
     }
 }
 
@@ -110,7 +141,7 @@ impl Drop for Client {
 #[ignore = "requires separately built HERDER_COMPAT_BINARY"]
 fn claude_stdio_connector_contract() {
     let a = Fixture::new();
-    let mut profile = codex_fixture_profile(&a);
+    let mut profile = codex_fixture_profile(&a, "fake-thread");
     profile["owner"]["codex_metadata_inventory"] = json!(true);
     fs::write(&a.profile, profile.to_string()).unwrap();
     Connection::open(a.root.join("state_5.sqlite")).unwrap().execute_batch(
@@ -120,8 +151,23 @@ fn claude_stdio_connector_contract() {
     let mut client = Client::open(&a, log);
     let listing = client.request("tools/list", json!({}));
     let tools = listing["tools"].as_array().unwrap();
-    let expected = ["discover","sessions","session","create","deliver","resume","stop","search",
-        "export","automation","resource","configure","permission","human_request","compat_task"];
+    let expected = [
+        "discover",
+        "sessions",
+        "session",
+        "create",
+        "deliver",
+        "resume",
+        "stop",
+        "search",
+        "export",
+        "automation",
+        "resource",
+        "configure",
+        "permission",
+        "human_request",
+        "compat_task",
+    ];
     let mut names = BTreeSet::new();
     for tool in tools {
         assert!(names.insert(tool["name"].as_str().unwrap()));
@@ -131,21 +177,109 @@ fn claude_stdio_connector_contract() {
     assert_eq!(names, expected.into_iter().collect());
     let nodes = client.call("discover", json!({"action":"nodes"}), false);
     assert_eq!(nodes["nodes"][0]["node_ref"], "local");
-    let inventory = client.call("sessions", json!({"action":"inventory","node_ref":"local","instance_ref":"codex-test"}), false);
-    assert_eq!(inventory["sessions"][0]["native_session_id"], "inventory-only");
+    let inventory = client.call(
+        "sessions",
+        json!({"action":"inventory","node_ref":"local","instance_ref":"codex-test"}),
+        false,
+    );
+    assert_eq!(
+        inventory["sessions"][0]["native_session_id"],
+        "inventory-only"
+    );
     assert!(inventory["sessions"][0].get("session_ref").is_none());
     let db = Connection::open(&a.db).unwrap();
-    let counts = || db.query_row("SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM intents),(SELECT count(*) FROM session_bindings)", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap();
+    let counts = || {
+        db.query_row("SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM intents),(SELECT count(*) FROM session_bindings)", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).unwrap()
+    };
     let before = counts();
-    let denied = client.call("deliver", json!({"action":"session","mode":"queue","session_ref":"missing",
-        "message":"never send","request_key":"missing"}), true);
-    assert_eq!(denied, json!({"code":"session_grant_required","effect":"none"}));
+    let denied = client.call(
+        "deliver",
+        json!({"action":"session","mode":"queue","session_ref":"missing",
+        "message":"never send","request_key":"missing"}),
+        true,
+    );
+    assert_eq!(
+        denied,
+        json!({"code":"session_grant_required","effect":"none"})
+    );
     assert_eq!(counts(), before);
     assert!(!a.root.join("sent").exists());
     let own = client.create("codex-test", "a-create");
     let list = client.call("sessions", json!({"action":"list"}), false);
     assert_eq!(list["sessions"][0]["session_ref"], own);
-    assert_eq!(client.messages(&own, false)["page"]["messages"][0]["text"], "unique test prompt");
+    assert_eq!(
+        client.messages(&own, false)["page"]["messages"][0]["text"],
+        "unique test prompt"
+    );
+    let deliver = |client: &mut Client, key: &str, explicit: Option<&str>| {
+        let mut args = json!({"action":"session","session_ref":own,"message":"edit","mode":"start","request_key":key});
+        if let Some(effort) = explicit {
+            args["settings"] = json!({"reasoningEffort":effort});
+        }
+        let handle = client.call("deliver", args, false);
+        let task = client.call(
+            "compat_task",
+            json!({"action":"get","task_ref":handle["task_ref"]}),
+            false,
+        );
+        assert_eq!(
+            task["result"]["structuredContent"]["outcome"], "confirmed",
+            "{task}"
+        );
+        assert_eq!(
+            handle["settingsDecision"],
+            task["result"]["structuredContent"]["settingsDecision"]
+        );
+        handle["settingsDecision"].clone()
+    };
+    let decision = deliver(&mut client, "after-create", None);
+    assert_eq!(decision["reasoningEffort"], "low", "{decision}");
+    assert_eq!(decision["effortReason"], "session-current");
+    assert_eq!(decision["tierReason"], "session-current");
+    assert_eq!(
+        deliver(&mut client, "explicit", Some("medium"))["reasoningEffort"],
+        "medium"
+    );
+    assert_eq!(
+        deliver(&mut client, "after-explicit", None)["reasoningEffort"],
+        "medium"
+    );
+    let settings = |effort: &str| {
+        json!({"action":"set_session","session_ref":own,
+        "settings":{"model":"fixture","reasoningEffort":effort,"serviceTier":"normal"}})
+    };
+    let updated = client.call("configure", settings("low"), false);
+    assert_eq!(updated["message"], "applies from the next turn");
+    assert_eq!(updated["observed"], settings("low")["settings"]);
+    let rejected = client.call("configure", settings("extreme"), true);
+    assert_eq!(rejected["code"], "unsupported_effort");
+    assert_eq!(rejected["allowed"], json!(["low", "medium"]));
+    let trace = fs::read_to_string(a.root.join("native-trace")).unwrap();
+    assert_eq!(trace.lines().filter(|m| *m == "turn/start").count(), 4);
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|m| *m == "thread/settings/update")
+            .count(),
+        1
+    );
+    let decision = deliver(&mut client, "after-set", None);
+    assert_eq!(decision["reasoningEffort"], "low");
+    assert_eq!(decision["tierReason"], "session-current");
+    assert_eq!(
+        fs::read_to_string(a.root.join("turn-efforts")).unwrap(),
+        "low\nlow\nmedium\nmedium\nlow\n"
+    );
+    // An out-of-band native change wins over the previous delivery receipt.
+    fs::write(
+        a.root.join("native-defaults.json"),
+        r#"{"model":"fixture","reasoningEffort":"high","serviceTier":"priority"}"#,
+    )
+    .unwrap();
+    let decision = deliver(&mut client, "external-native-change", None);
+    assert_eq!(decision["reasoningEffort"], "high");
+    assert_eq!(decision["serviceTier"], "fast");
+    assert_eq!(decision["modelReason"], "session-current");
     drop(client);
 
     // Two real principals in the same authority database. B must positively read
@@ -153,19 +287,24 @@ fn claude_stdio_connector_contract() {
     let mut b = Fixture::new();
     b.profile = a.root.join("profile-b.json");
     fs::copy(&a.profile, &b.profile).unwrap();
-    let mut profile = codex_fixture_profile(&b);
+    let mut profile = codex_fixture_profile(&b, "foreign-thread");
     profile["database"] = json!(a.db);
     profile["gate"] = json!(a.gate);
     profile["owner"]["principal"] = json!("other-owner");
-    profile["owner"]["instance"] = json!("codex-b");
     fs::write(&b.profile, profile.to_string()).unwrap();
     let mut other = Client::open(&b, None);
-    let foreign = other.create("codex-b", "b-create");
+    let foreign = other.create("codex-test", "b-create");
     assert_ne!(own, foreign);
-    assert_eq!(other.messages(&foreign, false)["page"]["messages"][0]["text"], "unique test prompt");
+    assert_eq!(
+        other.messages(&foreign, false)["page"]["messages"][0]["text"],
+        "unique test prompt"
+    );
     drop(other);
     let mut client = Client::open(&a, None);
-    assert_eq!(client.messages(&own, false)["page"]["messages"][0]["text"], "unique test prompt");
+    assert_eq!(
+        client.messages(&own, false)["page"]["messages"][0]["text"],
+        "unique test prompt"
+    );
     let denied = client.messages(&foreign, true);
     assert_eq!(denied["code"], "unauthorized");
     assert_eq!(denied["effect"], "none");

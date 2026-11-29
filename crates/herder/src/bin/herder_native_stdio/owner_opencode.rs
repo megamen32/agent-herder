@@ -79,8 +79,18 @@ pub(super) async fn deliver_to_owner(
     use rmcp::model::CallToolResult;
     use serde_json::json;
 
-    let catalog::Deliver::Envelope { target, sender, input_id, message, attachments } = operation else {
-        return writer.call(identity, catalog::Request::Deliver(operation)).await;
+    let catalog::Deliver::Envelope {
+        target,
+        sender,
+        input_id,
+        message,
+        attachments,
+        settings,
+    } = operation
+    else {
+        return writer
+            .call(identity, catalog::Request::Deliver(operation))
+            .await;
     };
     if canonical_host_id(&target.host_id) != canonical_host_id(&policy.instance.node.0)
         || target.harness != policy.harness
@@ -117,6 +127,7 @@ pub(super) async fn deliver_to_owner(
         )),
     };
     let session = catalog::Deliver::Session {
+        settings,
         session_ref: session_ref.to_owned(), message, attachments, mode,
         request_key: input_id, sender: Some(sender),
     };

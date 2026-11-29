@@ -51,6 +51,14 @@ impl CodexCreateControl {
     /// field. The specification remains bound in the core intent; this port
     /// never guesses that it should become an initial user message.
     fn create_address(&self, request_key: &str) -> Result<SessionAddress, SubmitError> {
+        self.create_with_settings(request_key, None)
+    }
+
+    pub fn create_with_settings(
+        &self,
+        request_key: &str,
+        settings: Option<&crate::domain::turn_settings::TurnSettings>,
+    ) -> Result<SessionAddress, SubmitError> {
         if request_key.is_empty() || request_key.len() > 4096 {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid create request key".into(),
@@ -62,7 +70,7 @@ impl CodexCreateControl {
             });
         };
 
-        let address = self.control.start_thread(cwd)?;
+        let address = self.control.start_thread_with_settings(cwd, settings)?;
         if address.instance != *self.control.instance()
             || address.native_session_id.is_empty()
             || address.native_session_id.len() > 4096

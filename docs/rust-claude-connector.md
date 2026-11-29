@@ -13,19 +13,19 @@ distinguishes historical browsing from current inventory (src/mcp/session-tools.
 TS deliver accepts legacy session arguments as well as the addressed envelope
 (src/mcp/session-tools.ts:924).
 
-The compatibility decision records 2025-06-18 observed with **Codex**.
-Neither that decision nor the audit contains a production Claude handshake.
-For remote Claude the transport to exercise is Streamable HTTP. For local
-Claude Code the contract below exercises newline-delimited JSON-RPC on stdio.
-It establishes compatibility with this wire sequence. Actual revision, order
-of calls and tool selection by a particular Claude build require a capture
-from that client. Native names and arguments differ from the legacy TS catalog.
+In an isolated HOME, stock Claude Code 2.1.202 (claude mcp list) sent
+initialize offering 2025-11-25 with roots and elicitation, accepted 2025-06-18,
+sent notifications/initialized and requested tools/list over stdio.
+The command reported Connected. The black-box test replays this negotiation
+and drives business calls. Remote claude.ai uses the HTTP connector; its
+production handshake and tool selection were outside this run.
+Native names and arguments differ from the legacy TS catalog.
 For example, a caller hard-coding list_agents must adopt sessions.list.
 
 ## Local wire sequence
 
-1. Send initialize with protocolVersion 2025-06-18, capabilities and clientInfo.
-   The edge returns that revision, serverInfo and tools capabilities. Send
+1. Send initialize with the client’s preferred protocolVersion, capabilities and clientInfo.
+   The edge returns 2025-06-18, serverInfo and tools capabilities. Send
    notifications/initialized without an id. The edge's separate native client
    requires 2026-07-28 and advertises Tasks. See crates/herder-compat/src/main.rs:16
    and crates/herder-compat/src/edge.rs:72.
@@ -96,3 +96,32 @@ identity assertion only from the configured proxy.
 References: [MCP authorization](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization),
 [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728),
 [RFC 8707](https://www.rfc-editor.org/rfc/rfc8707).
+
+## Existing Codex sessions
+
+Call configure with a registered session_ref, action=set_session and settings.
+Any combination of model, reasoningEffort and serviceTier is accepted. Example:
+
+    {"action":"set_session","session_ref":"<ref>","settings":{"reasoningEffort":"low"}}
+
+The owner reads the exact thread, pages through its app-server model/list,
+then uses thread/settings/update. Unsupported effort returns unsupported_effort
+and the model's allowed values. A successful response says “applies from the
+next turn” and returns observed settings from thread/settings/updated. This operation sends no input and does not interrupt active work.
+
+Pass the same settings object on create, deliver.session or an addressed
+delivery. Each field uses its explicit caller value first, then the effective value on
+the exact native session. Only a missing field uses the task policy. Thus a
+thread at low remains at low on a classified edit, including after an external
+change. A new thread without an effective effort uses the edit suggestion.
+The delivery result and compat task handle include settingsDecision with
+modelReason, effortReason and tierReason (caller, session-current or policy:<class>).
+The durable request key includes the explicit settings in its payload binding.
+A replay reads the original decision even after settings change.
+
+To reproduce the stdio contract from the worktree, build herder-compat and
+run the launcher integration test with HERDER_COMPAT_BINARY pointing to that
+binary. Set HERDER_CONNECTOR_TRANSCRIPT to save the synthetic exchange.
+
+    cargo build --locked --manifest-path crates/herder-compat/Cargo.toml --bin herder-compat
+    cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile claude_stdio_connector_contract -- --ignored

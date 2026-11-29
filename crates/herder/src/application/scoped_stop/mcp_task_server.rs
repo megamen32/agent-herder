@@ -193,7 +193,9 @@ impl ServerHandler for ScopedTaskServer {
                     return Ok(rmcp::model::CallToolResult::structured_error(diagnostic).into());
                 }
             };
-            return Ok(CreateTaskResult::new(task.task.task).into());
+            let mut handle = CreateTaskResult::new(task.task.task);
+            handle.meta = task.meta;
+            return Ok(handle.into());
         }
 
         // Ordinary MCP clients do not poll `tasks/get`. Reconcile the same

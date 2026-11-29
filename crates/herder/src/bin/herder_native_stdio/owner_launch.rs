@@ -78,11 +78,41 @@ impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
+    fn create_root_payload(
+        &self,
+        key: &str,
+        payload: herder::domain::adapter::SendPayload<'_>,
+    ) -> Result<SessionAddress, SubmitError> {
+        self.create.create_with_settings(key, payload.settings)
+    }
     fn create_root_bounded(&self, k: &str, s: &str) -> Result<SessionAddress, SubmitError> {
         self.create.create_root_bounded(k, s)
     }
 }
 impl BoundedNativeHandoff for Control {
+    fn current_turn_settings(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<herder::domain::turn_settings::TurnSettings, SubmitError> {
+        self.create.native_control().current_settings(address)
+    }
+    fn codex_turn_settings(&self) -> bool {
+        true
+    }
+    fn submit_bounded_payload(
+        &self,
+        plan: DispatchPlan,
+        payload: herder::domain::adapter::SendPayload<'_>,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        self.create.native_control().submit_with_settings(
+            plan,
+            serde_json::json!([{"type":"text","text":payload.text}]),
+            key,
+            payload.decided(),
+        )
+    }
+
     fn submit_bounded(
         &self,
         p: DispatchPlan,
@@ -287,6 +317,9 @@ impl ApplicationPort for OwnerApp {
             }
             let session = match &request {
                 catalog::Request::Session(catalog::Session::Messages { session_ref, .. })
+                | catalog::Request::Configure(catalog::Configure::SetSession {
+                    session_ref, ..
+                })
                 | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
                     SessionRef(session_ref.clone())
                 }
@@ -326,6 +359,22 @@ impl ApplicationPort for OwnerApp {
                 )
             };
             match &request {
+                catalog::Request::Configure(catalog::Configure::SetSession {
+                    settings, ..
+                }) => {
+                    let result = self.authority.update_codex_defaults(
+                        identity,
+                        &grants,
+                        &session,
+                        &self.instance,
+                        self.interrupt.create.native_control(),
+                        settings,
+                    );
+                    Some(match result {
+                        Ok(value) => rmcp::model::CallToolResult::structured(value),
+                        Err(error) => rmcp::model::CallToolResult::structured_error(error),
+                    })
+                }
                 catalog::Request::Session(_) => match make_authority() {
                     Ok(a) => {
                         ScopedReadApplication::new(

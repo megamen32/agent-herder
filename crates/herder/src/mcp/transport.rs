@@ -308,6 +308,8 @@ fn tools() -> Vec<Tool> {
             Tool::new(
                 definition.name,
                 match definition.name {
+                    "create" | "deliver" => format!("Herder {}. For Codex use settings with model, reasoningEffort or serviceTier on create or deliver.session. Explicit values win per field; otherwise keep current native settings. Task policy supplies missing fields. Read settingsDecision in the terminal delivery result.",definition.name),
+                    "configure" => "Change an existing Codex session with action=set_session, session_ref and settings containing model, reasoningEffort or serviceTier. Validates against the session model catalog, returns observed settings, and applies from the next turn without sending or interrupting a turn.".to_owned(),
                     "automation" => "Herder automation. For long commands use create with rule.kind=process_completion and existing resource claim bindings. After durable armed admission, end the agent turn; Herder renews leases and resumes the same session after completion. Inspect or reconcile the returned rule on an uncertain ACK. Do not poll with model turns, replay the command, or use HumanStop as sleep.".to_owned(),
                     "resource" => "Herder canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
                     _ => format!("Herder {} operation", definition.name),

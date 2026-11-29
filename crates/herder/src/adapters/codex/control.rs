@@ -24,6 +24,9 @@ use crate::domain::{
 
 use super::connection::{CodexConnection, CodexInstance, OpenError, RpcError};
 
+#[path = "settings.rs"]
+mod settings;
+
 #[path = "recovery.rs"]
 mod recovery;
 pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
@@ -210,6 +213,14 @@ impl CodexControl {
     /// Create one empty native thread. `thread/start` has no request-key field;
     /// any uncertain result must remain UNKNOWN and must not be replayed.
     pub fn start_thread(&self, cwd: &str) -> Result<SessionAddress, SubmitError> {
+        self.start_thread_with_settings(cwd, None)
+    }
+
+    pub(super) fn start_thread_with_settings(
+        &self,
+        cwd: &str,
+        settings: Option<&crate::domain::turn_settings::TurnSettings>,
+    ) -> Result<SessionAddress, SubmitError> {
         if cwd.trim().is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Codex thread cwd is empty".into(),
@@ -221,9 +232,21 @@ impl CodexControl {
             .map_err(|_| SubmitError::DefinitelyNotSent {
                 reason: "Codex control connection is busy or unavailable".into(),
             })?;
+        let mut params = json!({"cwd":cwd});
+        if let Some(settings) = settings {
+            if let Some(model) = &settings.model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = &settings.reasoning_effort {
+                params["config"] = json!({"model_reasoning_effort":effort});
+            }
+            if let Some(tier) = &settings.service_tier {
+                params["serviceTier"] = json!(if tier == "normal" { "default" } else { tier });
+            }
+        }
         let result = state
             .connection
-            .request("thread/start", json!({"cwd": cwd}), self.timeout);
+            .request("thread/start", params, self.timeout);
         let result = match result {
             Ok(result) => result,
             Err(error) => return Err(map_rpc_error(error)),
@@ -582,6 +605,16 @@ impl CodexControl {
         input: Value,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
+        self.submit_with_settings(plan, input, key, None)
+    }
+
+    pub fn submit_with_settings(
+        &self,
+        plan: DispatchPlan,
+        input: Value,
+        key: &RequestKey,
+        settings: Option<&crate::domain::turn_settings::TurnSettings>,
+    ) -> Result<Admission, SubmitError> {
         if plan.target.instance != self.instance || plan.target.native_session_id.is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Codex dispatch target does not belong to this configured instance".into(),
@@ -637,7 +670,24 @@ impl CodexControl {
             }
         };
 
-        let (method, params) = method_and_params;
+        let (method, mut params) = method_and_params;
+        if method == "turn/start"
+            && let Some(settings) = settings
+        {
+            if let Some(model) = &settings.model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = &settings.reasoning_effort {
+                params["effort"] = json!(effort);
+            }
+            if let Some(tier) = &settings.service_tier {
+                params["serviceTier"] = json!(if tier == "normal" {
+                    "default"
+                } else {
+                    tier.as_str()
+                });
+            }
+        }
         let result = {
             let mut state = self.state.try_lock().map_err(|_| SubmitError::DefinitelyNotSent {
                 reason: "Codex control connection is busy or unavailable".into(),

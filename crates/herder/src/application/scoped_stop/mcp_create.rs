@@ -102,6 +102,7 @@ where
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let catalog::Request::Create(catalog::Create::Create {
+                settings,
                 instance_ref,
                 project_ref,
                 prompt,
@@ -224,7 +225,8 @@ where
             let identity = identity.clone();
             let run = tokio::task::spawn_blocking(move || {
                 let payload = SendPayload::new(&prompt, &attachments)
-                    .map_err(GateError::InvalidAttachments)?;
+                    .map_err(GateError::InvalidAttachments)?
+                    .with_settings(settings.as_ref());
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -268,6 +270,9 @@ where
                 Ok(Err(GateError::InvalidAttachments(reason))) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::invalid_attachments(reason))),
                 ),
+                Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
+                    json!({"code":"turn_settings_unsupported","effect":"none"}),
+                )),
                 Ok(Err(GateError::AttachmentsUnsupported)) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
                 ),

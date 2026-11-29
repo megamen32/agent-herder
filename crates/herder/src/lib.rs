@@ -63,6 +63,7 @@ pub mod domain {
     pub mod recovery;
     pub mod resource;
     pub mod transcript;
+    pub mod turn_settings;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

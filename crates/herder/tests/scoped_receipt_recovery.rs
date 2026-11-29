@@ -782,9 +782,17 @@ fn global_keys(fixture:&Fixture)->Arc<herder::application::delivery_keys::Delive
         storage_id:StorageId("qa-native-keys".into()),authority_node:NodeRef("node".into()),root,
         schema:"v1".into(),route:AuthorityRoute::Local}).unwrap())
 }
-fn key_send(session:&str,key:&str)->herder::mcp::catalog::Request{
-    use herder::mcp::catalog::{Request,Deliver,DeliveryMode};
-    Request::Deliver(Deliver::Session{session_ref:session.into(),request_key:key.into(),message:"one selected payload".into(),attachments:None,mode:DeliveryMode::Start,sender:None})
+fn key_send(session: &str, key: &str) -> herder::mcp::catalog::Request {
+    use herder::mcp::catalog::{Deliver, DeliveryMode, Request};
+    Request::Deliver(Deliver::Session {
+        settings: None,
+        session_ref: session.into(),
+        request_key: key.into(),
+        message: "one selected payload".into(),
+        attachments: None,
+        mode: DeliveryMode::Start,
+        sender: None,
+    })
 }
 #[tokio::test]
 async fn compatibility_key_target_switch_is_rejected_before_a_second_native_submission() {

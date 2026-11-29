@@ -4859,6 +4859,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     .unwrap();
     let req = || {
         catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
             session_ref: "issued".into(),
             message: "hi".into(),
             attachments: None,
