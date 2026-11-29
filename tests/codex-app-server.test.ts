@@ -1309,7 +1309,6 @@ describe("Codex app-server adapter", () => {
       publishTerminalTurn("turn-normal-failed", "failed");
       for (let attempt = 0; attempt < 100 && events.length < terminalEventsStart + 6; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       expect(events.slice(terminalEventsStart)).toEqual([
-        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-external-interrupted", outcome: "stopped" }) }),
         expect.objectContaining({
           kind: "turn.completed",
           data: { turnId: "turn-external-interrupted", automationStop: {
@@ -1319,10 +1318,11 @@ describe("Codex app-server adapter", () => {
             turnId: "turn-external-interrupted",
           } },
         }),
-        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-normal-completed", outcome: "completed" }) }),
+        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-external-interrupted", outcome: "stopped" }) }),
         expect.objectContaining({ kind: "turn.completed", data: { turnId: "turn-normal-completed" } }),
-        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-normal-failed", outcome: "failed" }) }),
+        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-normal-completed", outcome: "completed" }) }),
         expect.objectContaining({ kind: "turn.failed", data: { turnId: "turn-normal-failed" } }),
+        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-normal-failed", outcome: "failed" }) }),
       ]);
       expect(methods).toEqual(expect.arrayContaining([
         "initialize",
