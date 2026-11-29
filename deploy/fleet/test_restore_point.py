@@ -32,6 +32,8 @@ class RestorePointTests(unittest.TestCase):
         self.backup = self.catalog / f"node-config-before-{LIVE[:8]}.json"
         self.backup.write_text(json.dumps({"sourceSha": OLD}))
         self.dropin = self.root / "10-release-exec.conf"
+        self.dropin.write_bytes(rollout.systemd_release_content("/usr/bin/node", self.old, OLD))
+        self.old_systemd = rollout.preserve_systemd_release_dropin(self.dropin, LIVE)
         self.dropin.write_bytes(rollout.systemd_release_content("/usr/bin/node", self.release, LIVE))
         self.canonical = self.dropin.with_name(rollout.CANONICAL_DROPIN)
         self.canonical.write_bytes(b"[Service]\nEnvironmentFile=/fake/runtime.env\n")
@@ -165,6 +167,7 @@ class RestorePointTests(unittest.TestCase):
     def test_noop_rollback_then_normal_rollback_after_promotion(self):
         self.refresh("--apply")
         self.assertEqual(self.run_cli("rollback")["mode"], "live-noop")
+        self.assertIn(f"restore-point --expect-live {LIVE} --undo", self.run_cli("rollback")["hint"])
         with patch.object(rollout, "restore_install") as restore:
             self.assertEqual(self.run_cli("rollback", "--apply")["state"], "rollback_noop")
             restore.assert_not_called()
@@ -225,6 +228,95 @@ class RestorePointTests(unittest.TestCase):
         self.assertEqual(destination.stat().st_ino, inode)
         self.assertEqual((destination / "dist/index.js").read_bytes(), OLD.encode())
         self.assertEqual(self.refresh("--archive-previous", OLD, "--apply")["state"], "already_archived")
+
+    def test_undo_reactivates_exact_original_pair(self):
+        original_plan = self.run_cli("rollback")
+        original_files = {p: (p.stat().st_ino, p.read_bytes()) for p in
+                          (self.backup, self.old_systemd, self.config, self.dropin, self.old / "dist/index.js")}
+        self.refresh("--apply")
+        self.refresh("--archive-previous", OLD, "--apply")
+        self.assertEqual(self.refresh("--undo")["state"], "planned")
+        self.assertFalse(self.old.exists())
+        self.http.return_value = 503  # An unhealthy live endpoint must still allow abort cleanup.
+        self.assertEqual(self.refresh("--undo", "--apply")["state"], "undone")
+        self.assertEqual(self.run_cli("rollback"), original_plan)
+        self.assertEqual(self.current.resolve(), self.release)
+        self.assertFalse(self.baseline.exists())
+        for path, before in original_files.items():
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), before)
+        self.assertEqual(self.refresh("--undo", "--apply")["state"], "unchanged")
+
+    def test_undo_without_archive_restores_previous_plan(self):
+        original = self.run_cli("rollback")
+        self.refresh("--apply")
+        self.assertEqual(self.refresh("--undo", "--apply")["state"], "undone")
+        self.assertEqual(self.run_cli("rollback"), original)
+
+    def test_undo_refuses_new_live_revision(self):
+        self.refresh("--apply")
+        archived = Path(self.refresh("--archive-previous", OLD, "--apply")["archive"])
+        candidate = self.release_dir(NEXT)
+        self.current.unlink()
+        self.current.symlink_to(candidate)
+        self.config.write_text(json.dumps({"sourceSha": NEXT}))
+        for flags in ((), ("--apply",)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(RuntimeError, "revision"):
+                self.refresh("--undo", *flags)
+        self.assertTrue(archived.is_dir())
+        self.assertTrue(self.baseline.is_file())
+
+    def test_undo_refuses_archive_hash_mismatch(self):
+        self.refresh("--apply")
+        archived = Path(self.refresh("--archive-previous", OLD, "--apply")["archive"])
+        (archived / "dist/index.js").write_text("corrupted")
+        for flags in ((), ("--apply",)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(RuntimeError, "restore_point_archive_hash_mismatch"):
+                self.refresh("--undo", *flags)
+        self.assertFalse(self.old.exists())
+        self.assertEqual(self.run_cli("rollback")["mode"], "live-noop")
+
+    def test_undo_requires_lease_and_unchanged_snapshot_pair(self):
+        self.refresh("--apply")
+        for flags in ((), ("--apply",)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(RuntimeError, "release-proof"):
+                self.refresh("--undo", *flags, proof=False)
+        self.set_lease(fence=4)
+        with self.assertRaisesRegex(RuntimeError, "release_lease_not_owned"):
+            self.refresh("--undo", "--apply")
+        self.set_lease()
+        self.old_systemd.write_bytes(self.old_systemd.read_bytes() + b"\n")
+        with self.assertRaisesRegex(RuntimeError, "restore_point_undo_previous_snapshot_changed"):
+            self.refresh("--undo", "--apply")
+        self.assertTrue(self.baseline.exists())
+
+    def test_retry_undo_after_restoring_release_before_unpublishing(self):
+        self.refresh("--apply")
+        archived = Path(self.refresh("--archive-previous", OLD, "--apply")["archive"])
+        with patch.object(Path, "unlink", side_effect=OSError("interrupted")):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.refresh("--undo", "--apply")
+        self.assertTrue(self.old.is_dir())
+        self.assertFalse(archived.exists())
+        self.assertEqual(self.run_cli("rollback")["mode"], "live-noop")
+        self.assertEqual(self.refresh("--undo", "--apply")["state"], "undone")
+        self.assertEqual(self.run_cli("rollback")["rollbackTo"], OLD)
+
+    def test_undo_preserves_explicit_staged_candidate_with_two_directory_limit(self):
+        self.refresh("--apply")
+        self.refresh("--archive-previous", OLD, "--apply")
+        candidate = self.release_dir(NEXT)
+        inode = candidate.stat().st_ino
+        with self.assertRaisesRegex(RuntimeError, "restore_point_undo_staged_candidate_required"):
+            self.refresh("--undo", "--apply")
+        self.assertFalse(self.old.exists())
+        plan = self.refresh("--undo", "--staged-candidate", NEXT)
+        self.assertEqual((plan["state"], plan["stagedCandidate"]), ("planned", NEXT))
+        with patch.object(dev, "move_release_directory", wraps=dev.move_release_directory) as move:
+            result = self.refresh("--undo", "--staged-candidate", NEXT, "--apply")
+        self.assertEqual(move.call_args_list[0].args[0], candidate)
+        self.assertEqual(Path(result["stagedArchive"]).stat().st_ino, inode)
+        self.assertEqual({p.name for p in self.release.parent.iterdir()}, {LIVE, OLD})
+        self.assertEqual(self.run_cli("rollback")["rollbackTo"], OLD)
 
 
 if __name__ == "__main__":

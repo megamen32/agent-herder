@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import nullcontext
 import fcntl
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -133,6 +135,11 @@ def latest_config_backup(catalog: Path, sha: str) -> Path | None:
     return backups[0] if backups else None
 
 
+def systemd_snapshot_path(unit: str, sha: str) -> Path:
+    dropin = release_dropin(unit)
+    return dropin.with_name(f"{dropin.name}.rollback-{sha}.json")
+
+
 def release_entrypoint(catalog: Path, sha: str) -> Path:
     release = candidate_path(catalog, sha)
     entrypoint = release / "dist/index.js"
@@ -149,6 +156,39 @@ def read_snapshot_file(path: Path) -> tuple[bytes, int]:
         if not stat.S_ISREG(mode):
             raise RuntimeError("restore_point_snapshot_file_not_regular")
         return handle.read(), stat.S_IMODE(mode)
+
+
+def previous_rollback_pair(args: argparse.Namespace, sha: str) -> dict:
+    backup = latest_config_backup(args.catalog, sha)
+    if backup is None:
+        raise RuntimeError("restore_point_previous_rollback_missing")
+    config, config_mode = read_snapshot_file(backup)
+    systemd, systemd_mode = read_snapshot_file(systemd_snapshot_path(args.unit, sha))
+    old_config = json.loads(config)
+    dropin = json.loads(systemd)
+    target = old_config.get("sourceSha") if isinstance(old_config, dict) else None
+    if (not isinstance(target, str) or not re.fullmatch(r"[a-f0-9]{40}", target) or target == sha
+            or not isinstance(dropin, dict) or dropin.get("sourceSha") != sha or dropin.get("schemaVersion") != 1):
+        raise RuntimeError("restore_point_previous_rollback_invalid")
+    return {"target": target, "configBackup": backup.name,
+            "configSha256": hashlib.sha256(config).hexdigest(), "configMode": config_mode,
+            "systemdSha256": hashlib.sha256(systemd).hexdigest(), "systemdMode": systemd_mode}
+
+
+def snapshot_bytes(snapshot: dict) -> bytes:
+    return (json.dumps(snapshot, sort_keys=True) + "\n").encode()
+
+
+def read_live_point(path: Path, unit: str, sha: str) -> dict:
+    document, mode = read_snapshot_file(path)
+    point = json.loads(document)
+    if (not isinstance(point, dict) or mode != 0o600
+            or point.get("version") != 1 or point.get("mode") != "live-noop"
+            or point.get("sourceSha") != sha or point.get("unit") != unit or "supersedesConfigBackup" not in point
+            or not isinstance(point.get("nodeConfig"), dict) or point["nodeConfig"].get("sourceSha") != sha
+            or not isinstance(point.get("systemd"), dict) or not point["systemd"].get("contentBase64")):
+        raise RuntimeError("rollback_restore_point_invalid")
+    return point
 
 
 def snapshot_dropin(path: Path, required: bool) -> dict | None:
@@ -181,9 +221,9 @@ def live_restore_point(args: argparse.Namespace, rollout, owner, sha: str) -> di
             raise RuntimeError("restore_point_systemd_process_mismatch")
         if not owner.owner_listens(identity[0], args.port):
             raise RuntimeError("restore_point_live_unhealthy")
-        backup = latest_config_backup(args.catalog, sha)
+        prior = previous_rollback_pair(args, sha)
         return identity, {"version": 1, "mode": "live-noop", "unit": args.unit, "sourceSha": sha,
-                          "supersedesConfigBackup": backup.name if backup else None,
+                          "supersedesConfigBackup": prior["configBackup"], "previousRollback": prior,
                           "nodeConfig": node, "nodeConfigMode": config_mode,
                           "systemd": systemd, "canonicalRuntimeDropIn": canonical}
 
@@ -205,25 +245,10 @@ def owned_release_gate(args: argparse.Namespace):
                                    require_target_lease=True)
 
 
-def archive_previous(args: argparse.Namespace, snapshot: bytes, rollout, gate=None) -> dict:
-    """Move only the previous target superseded by the published live baseline."""
-    sha, previous = args.expect_live, args.archive_previous
-    backup = latest_config_backup(args.catalog, sha)
-    if (not re.fullmatch(r"[a-f0-9]{40}", previous) or previous == sha or backup is None
-            or json.loads(read_snapshot_file(backup)[0]).get("sourceSha") != previous):
-        raise RuntimeError("restore_point_archive_not_previous_target")
-    if read_snapshot_file(restore_point_path(args, sha)) != (snapshot, 0o600):
-        raise RuntimeError("restore_point_archive_requires_current_snapshot")
-    source = candidate_path(args.catalog, previous)
-    destination = args.catalog / "rollback" / previous
-    result = {"archivedSha": previous, "archive": str(destination)}
-    if not os.path.lexists(source) and destination.is_dir() and destination.resolve() == destination:
-        return {"state": "already_archived", **result}
-    if (not source.is_dir() or source.resolve() != source or os.path.lexists(destination)
-            or destination.parent.resolve() != destination.parent):
-        raise RuntimeError("restore_point_archive_path_conflict")
+def require_unreferenced(args: argparse.Namespace, source: Path) -> None:
     if any(link.is_symlink() and link.resolve().is_relative_to(source) for link in args.catalog.iterdir()):
         raise RuntimeError("restore_point_archive_selector_reference")
+    source_arg = os.fsencode(source)
     for process in PROC_ROOT.iterdir():
         if not process.name.isdigit():
             continue
@@ -231,49 +256,187 @@ def archive_previous(args: argparse.Namespace, snapshot: bytes, rollout, gate=No
             argv = (process / "cmdline").read_bytes()
         except (FileNotFoundError, ProcessLookupError):
             continue
-        if (rollout.release_from_cmdline(argv, args.catalog) == previous
-                or any(arg.startswith(os.fsencode(source) + b"/") for arg in argv.split(b"\0"))):
+        if any(arg == source_arg or arg.startswith(source_arg + b"/") for arg in argv.split(b"\0")):
             raise RuntimeError("restore_point_archive_running_release")
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def check_release_move(source: Path, destination: Path) -> None:
+    if (not source.is_dir() or source.resolve() != source or os.path.lexists(destination)
+            or destination.parent.resolve() != destination.parent):
+        raise RuntimeError("restore_point_archive_path_conflict")
+    parent = next(path for path in destination.parents if path.exists())
+    if not parent.is_dir() or source.stat().st_dev != parent.stat().st_dev:
+        raise RuntimeError("restore_point_archive_requires_same_filesystem")
+
+
+def move_release_directory(source: Path, destination: Path) -> None:
+    check_release_move(source, destination)
+    destination.parent.mkdir(exist_ok=True)
+    sync_directory(destination.parent.parent)
+    source.rename(destination)
+    sync_directory(destination.parent)
+    sync_directory(source.parent)
+
+
+def archive_manifest(path: Path) -> dict:
+    release_rules = importlib.import_module("release_rules")
+    return {"sha": path.name, "bundleSha256": release_rules.bundle_fingerprint(release_rules.bundle_entries(path))}
+
+
+def check_archive(path: Path, manifest: dict) -> None:
+    if not path.is_dir() or path.resolve() != path or archive_manifest(path) != manifest:
+        raise RuntimeError("restore_point_archive_hash_mismatch")
+
+
+def archive_previous(args: argparse.Namespace, snapshot: dict, rollout, gate=None) -> dict:
+    """Move only the previous target superseded by the published live baseline."""
+    sha, previous = args.expect_live, args.archive_previous
+    if previous != snapshot["previousRollback"]["target"]:
+        raise RuntimeError("restore_point_archive_not_previous_target")
+    path = restore_point_path(args, sha)
+    point = read_live_point(path, args.unit, sha)
+    manifest = point.pop("archiveManifest", None)
+    if point != snapshot:
+        raise RuntimeError("restore_point_archive_requires_current_snapshot")
+    source = candidate_path(args.catalog, previous)
+    destination = args.catalog / "rollback" / previous
+    result = {"archivedSha": previous, "archive": str(destination)}
+    if not os.path.lexists(source) and os.path.lexists(destination):
+        check_archive(destination, manifest)
+        return {"state": "already_archived", **result}
+    check_release_move(source, destination)
+    require_unreferenced(args, source)
     if gate is None:
         return {"state": "planned", **result}
+    if manifest is None:
+        manifest = archive_manifest(source)
+    else:
+        check_archive(source, manifest)
     gate.compare_revision(args.catalog / "node-config.json", sha)
     release_entrypoint(args.catalog, sha)
-    destination.parent.mkdir(exist_ok=True)
-    # Keep the archive on the same filesystem and preserve the sealed tree by rename.
-    source.rename(destination)
+    rollout.atomic_write(path, snapshot_bytes({**point, "archiveManifest": manifest}), 0o600)
+    gate.compare_revision(args.catalog / "node-config.json", sha)
+    move_release_directory(source, destination)
     return {"state": "archived", **result}
+
+
+def undo_restore_point(args: argparse.Namespace, rollout, gate) -> dict:
+    sha = args.expect_live
+    config = args.catalog / "node-config.json"
+    gate.compare_revision(config, sha)
+    release_entrypoint(args.catalog, sha)
+    prior = previous_rollback_pair(args, sha)
+    previous = prior["target"]
+    release = candidate_path(args.catalog, previous)
+    archive = args.catalog / "rollback" / previous
+    path = restore_point_path(args, sha)
+    result = {"rollbackTo": previous}
+    if not os.path.lexists(path):
+        if not (release / "dist/index.js").is_file() or release.resolve() != release or os.path.lexists(archive):
+            raise RuntimeError("restore_point_undo_previous_release_missing")
+        return {"state": "unchanged", **result}
+
+    point = read_live_point(path, args.unit, sha)
+    if point.get("previousRollback") != prior:
+        raise RuntimeError("restore_point_undo_previous_snapshot_changed")
+    archived = os.path.lexists(archive)
+    manifest = point.get("archiveManifest")
+    if archived or manifest is not None:
+        check_archive(archive if archived else release, manifest)
+    if archived:
+        check_release_move(archive, release)
+    if not archived and (not (release / "dist/index.js").is_file() or release.resolve() != release):
+        raise RuntimeError("restore_point_undo_previous_release_missing")
+
+    staged = None
+    if archived:
+        releases = {item.name for item in release.parent.iterdir() if item.is_dir() and not item.is_symlink()}
+        if not rollout.release_budget_admitted(len(releases) + 1, 0):
+            if releases - {sha} != {args.staged_candidate}:
+                raise RuntimeError("restore_point_undo_staged_candidate_required")
+            staged = candidate_path(args.catalog, args.staged_candidate)
+            require_unreferenced(args, staged)
+            held = args.catalog / "trash" / f"restore-point-undo-{time.time_ns()}" / staged.name
+            check_release_move(staged, held)
+            result["stagedCandidate"] = staged.name
+
+    if not args.apply:
+        return {"state": "planned", **result}
+    gate.compare_revision(config, sha)
+    release_entrypoint(args.catalog, sha)
+    if staged is not None:
+        held.parent.parent.mkdir(exist_ok=True)
+        move_release_directory(staged, held)
+        sync_directory(held.parent.parent)
+        result["stagedArchive"] = str(held)
+    if archived:
+        move_release_directory(archive, release)
+    elif manifest is not None:
+        # A retry may find the directory already restored after an interrupted rename.
+        sync_directory(release.parent)
+        sync_directory(archive.parent)
+    # The old node and systemd snapshots are already in place. Unpublish the override last.
+    gate.compare_revision(config, sha)
+    if previous_rollback_pair(args, sha) != prior:
+        raise RuntimeError("restore_point_undo_previous_snapshot_changed")
+    path.unlink()
+    sync_directory(path.parent)
+    return {"state": "undone", **result}
 
 
 def restore_point(args: argparse.Namespace) -> int:
     sha = args.expect_live
     if not re.fullmatch(r"[a-f0-9]{40}", sha):
         raise RuntimeError("restore_point_full_live_sha_required")
+    if args.staged_candidate and (not args.undo or not re.fullmatch(r"[a-f0-9]{40}", args.staged_candidate)):
+        raise RuntimeError("restore_point_staged_candidate_requires_undo_and_full_sha")
     rollout = load_rollout_node()
     owner = importlib.import_module("rollout-candidate")
     result = {"state": "planned", "live": sha, "restorePoint": str(restore_point_path(args, sha))}
 
     def observe(gate=None):
         snapshot = live_restore_point(args, rollout, owner, sha)
-        content = (json.dumps(snapshot, sort_keys=True) + "\n").encode()
         if args.archive_previous:
-            result.update(archive_previous(args, content, rollout, gate))
-        elif gate is not None:
-            path = restore_point_path(args, sha)
-            gate.compare_revision(args.catalog / "node-config.json", sha)
-            if os.path.lexists(path) and read_snapshot_file(path) == (content, 0o600):
+            result.update(archive_previous(args, snapshot, rollout, gate))
+            return
+        path = restore_point_path(args, sha)
+        if os.path.lexists(path):
+            point = read_live_point(path, args.unit, sha)
+            point.pop("archiveManifest", None)
+            if point != snapshot:
+                raise RuntimeError("restore_point_already_recorded_with_different_snapshot")
+            if gate is not None:
                 result["state"] = "unchanged"
-            else:
-                # One publication point for both snapshots, leaving the older pair intact.
-                rollout.atomic_write(path, content, 0o600)
-                result["state"] = "recorded"
+            return
+        release = candidate_path(args.catalog, snapshot["previousRollback"]["target"])
+        if not (release / "dist/index.js").is_file() or release.resolve() != release:
+            raise RuntimeError("restore_point_previous_release_missing")
+        if gate is not None:
+            # One publication point for both snapshots, leaving the older pair intact.
+            gate.compare_revision(args.catalog / "node-config.json", sha)
+            rollout.atomic_write(path, snapshot_bytes(snapshot), 0o600)
+            result["state"] = "recorded"
 
-    if args.apply:
+    if args.apply or args.undo:
         gate = owned_release_gate(args)
-        with (args.catalog / ".dev-release.lock").open("a+") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        lock_scope = (args.catalog / ".dev-release.lock").open("a+") if args.apply else nullcontext()
+        with lock_scope as lock:
+            if lock is not None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             with gate:
-                gate.compare_revision(args.catalog / "node-config.json", sha)
-                observe(gate)
+                if args.undo:
+                    result.update(undo_restore_point(args, rollout, gate))
+                else:
+                    gate.compare_revision(args.catalog / "node-config.json", sha)
+                    observe(gate)
     else:
         observe()
     print(json.dumps(result))
@@ -288,20 +451,14 @@ def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
     backup = latest_config_backup(args.catalog, blue)
     restore_point = restore_point_path(args, blue)
     if os.path.lexists(restore_point):
-        document, mode = read_snapshot_file(restore_point)
-        point = json.loads(document)
-        if (not isinstance(point, dict) or mode != 0o600
-                or point.get("version") != 1 or point.get("mode") != "live-noop"
-                or point.get("sourceSha") != blue or point.get("unit") != args.unit or "supersedesConfigBackup" not in point
-                or not isinstance(point.get("nodeConfig"), dict) or point["nodeConfig"].get("sourceSha") != blue
-                or not isinstance(point.get("systemd"), dict) or not point["systemd"].get("contentBase64")):
-            raise RuntimeError("rollback_restore_point_invalid")
+        point = read_live_point(restore_point, args.unit, blue)
         # A later promotion of the same SHA writes a new backup with a distinct name.
         if point["supersedesConfigBackup"] == (backup.name if backup else None):
             release_entrypoint(args.catalog, blue)
             return {"blue": blue, "rollbackTo": blue, "mode": "live-noop",
                     "restorePoint": str(restore_point), "release": str(candidate_path(args.catalog, blue)),
-                    "unit": args.unit}
+                    "unit": args.unit,
+                    "hint": f"To reactivate the previous rollback target, run restore-point --expect-live {blue} --undo with the release proof."}
     if backup is None:
         raise RuntimeError(f"rollback_snapshot_missing:{blue[:8]}")
     document = json.loads(backup.read_text())
@@ -311,7 +468,7 @@ def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
     release = candidate_path(args.catalog, target)
     if not release.is_dir():
         raise RuntimeError(f"rollback_release_missing:{target[:8]}")
-    snapshot = release_dropin(args.unit).with_name(f"10-release-exec.conf.rollback-{blue}.json")
+    snapshot = systemd_snapshot_path(args.unit, blue)
     return {"blue": blue, "rollbackTo": target, "configBackup": str(backup), "dropinSnapshot": str(snapshot) if snapshot.is_file() else None, "release": str(release), "unit": args.unit}
 
 
@@ -397,7 +554,10 @@ def parser() -> argparse.ArgumentParser:
     rollback = sub.add_parser("rollback"); rollback.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     restore = sub.add_parser("restore-point", help="record the healthy installed release as the pre-promote baseline")
     restore.add_argument("--expect-live", required=True, help="expected full SHA of the live release")
-    restore.add_argument("--archive-previous", metavar="SHA", help="archive the superseded target after recording the restore point")
+    operation = restore.add_mutually_exclusive_group()
+    operation.add_argument("--archive-previous", metavar="SHA", help="archive the superseded target after recording the restore point")
+    operation.add_argument("--undo", action="store_true", help="restore the archived target and reactivate the previous rollback pair")
+    restore.add_argument("--staged-candidate", metavar="SHA", help="with --undo, keep this staged release in trash/ if its slot is needed")
     restore.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     stop = sub.add_parser("stop"); stop.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     return root
