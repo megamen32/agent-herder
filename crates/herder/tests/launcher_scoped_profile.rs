@@ -539,7 +539,7 @@ for line in sys.stdin:
   if fresh and not os.path.exists(os.path.join(home,'sent')) and p.get('includeTurns') is True:
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'includeTurns unavailable before first message'}}),flush=True);continue
   turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
-  v={'thread':{'id':'fake-thread','status':{'type':'idle'},'turns':turns,**current()}}
+  v={'thread':{'id':'fake-thread','status':{'type':'idle'},'path':os.path.join(home,'sessions','fixture.jsonl'),'turns':turns,**current()}}
  elif m=='turn/start':
   update({k:p[n] for k,n in [('reasoningEffort','effort'),('model','model'),('serviceTier','serviceTier')] if n in p})
   with open(os.path.join(home,'turn-efforts'),'a') as trace:trace.write(str(p.get('effort'))+'\n')

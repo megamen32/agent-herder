@@ -6,6 +6,7 @@
 pub mod contract;
 pub mod error;
 mod edge;
+pub mod export_mesh;
 
 pub use edge::LegacyEdge;
 

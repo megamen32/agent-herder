@@ -4,8 +4,7 @@
 
 The TypeScript daemon builds an SDK McpServer and registers tools with input
 schemas and handlers. Its HTTP route serves /mcp with the SDK stateless legacy
-handler. Local launch can select stdio. The SDK handles protocol negotiation
-and tools/list, then dispatches tools/call to the registered handler.
+handler. Local launch can select stdio. The SDK handles protocol negotiation and tools/list, then dispatches tools/call to the registered handler.
 See src/index.ts:894, src/index.ts:1511, src/web/server.ts:1040 and
 src/web/server.ts:3186. The client must discover the projected tool names and
 schemas. TS list_agents returns content and structuredContent. Its description
@@ -125,3 +124,26 @@ binary. Set HERDER_CONNECTOR_TRANSCRIPT to save the synthetic exchange.
 
     cargo build --locked --manifest-path crates/herder-compat/Cargo.toml --bin herder-compat
     cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile claude_stdio_connector_contract -- --ignored
+
+## Transcript export
+
+Call export with sessionId. Optional hostId narrows owner selection. The launcher
+can set HERDER_EXPORT_PEERS to a JSON map of host names to native stdio command
+argument arrays (e.g. an operator-pinned SSH command per same-principal peer).
+The edge discovers instances and resolves exact grants before exporting once.
+An unreachable configured peer returns owner_unreachable and its host.
+Codex reads its verified rollout; AHAP supplies native bytes and provenance.
+Native OpenCode joins unchanged, cursor-verified API page bodies with a newline.
+Each owner atomically replaces .agent-herder/transcripts/<harness>/<id>.jsonl
+and its .manifest.json inside the profile workspace. Check source and complete.
+The digest shows status, available task, recent user/assistant messages and
+counts. Query adds BM25 excerpts with source lines, offsets and continuation.
+maxTokens accepts 512–8192 (default 1500). Serialized UTF-8 bytes provide a
+conservative token ceiling on the digest. Truncated text ends in …[truncated].
+The handle includes host, absolute path, bytes, lines, SHA-256 and read hints.
+Run handle.ref.arguments.code in GPTAdmin exec to index a bounded range and
+obtain its caller-scoped source for mcp.content.read(source, chunk_id). Adjust
+start/end for more lines. Set HERDER_GPTADMIN_FILE_TARGET on an owner whose
+file-node ID differs from file:<host>. The hub issues operation IDs for expand.
+Explicit inline=true is limited to 8192 bytes. inline_limit_exceeded carries
+the completed file handle. An indexing failure preserves the owner archive.

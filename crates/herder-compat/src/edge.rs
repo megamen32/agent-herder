@@ -17,11 +17,20 @@ use crate::{LEGACY_TOOLS, contract::{CompatChanges, CompatSkill, CompatTask}};
 #[derive(Clone)]
 pub struct LegacyEdge {
     upstream: Peer<RoleClient>,
+    mesh: Option<Arc<crate::export_mesh::Mesh>>,
 }
 
 impl LegacyEdge {
     pub fn new(upstream: Peer<RoleClient>) -> Self {
-        Self { upstream }
+        Self {
+            upstream,
+            mesh: None,
+        }
+    }
+
+    pub fn with_export_mesh(mut self, mesh: crate::export_mesh::Mesh) -> Self {
+        self.mesh = Some(Arc::new(mesh));
+        self
     }
 
     fn upstream_capabilities(&self) -> Option<rmcp::model::ServerCapabilities> {
@@ -122,7 +131,19 @@ impl ServerHandler for LegacyEdge {
 }
 
 impl LegacyEdge {
-    async fn forward_tool(&self, request: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
+    async fn forward_tool(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "export"
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|a| a.contains_key("sessionId"))
+            && let Some(mesh) = &self.mesh
+        {
+            return Ok(mesh.export(&self.upstream, request).await);
+        }
         let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "compat_task" => {
