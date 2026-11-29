@@ -296,6 +296,31 @@ def check_archive(path: Path, manifest: dict) -> None:
         raise RuntimeError("restore_point_archive_hash_mismatch")
 
 
+def archive_directory(args: argparse.Namespace, recorded: str | None = None) -> Path:
+    releases = args.catalog / "releases"
+    override = args.archive_dir.expanduser().absolute() if args.archive_dir else None
+    directory = Path(recorded) if recorded is not None else override or args.catalog / "release-archive"
+    if override is not None and override != directory:
+        raise RuntimeError("restore_point_archive_directory_changed")
+    if (not directory.is_absolute() or directory.resolve() != directory
+            or directory.is_relative_to(releases) or releases.is_relative_to(directory)):
+        raise RuntimeError("restore_point_archive_directory_overlaps_releases_or_is_aliased")
+    owner = releases.stat()
+    try:
+        actual = directory.stat()
+    except FileNotFoundError:
+        if not directory.parent.is_dir():
+            raise RuntimeError("restore_point_archive_parent_missing") from None
+        actual = directory.parent.stat()
+    else:
+        if (not stat.S_ISDIR(actual.st_mode) or stat.S_IMODE(actual.st_mode) != 0o700
+                or (actual.st_uid, actual.st_gid) != (owner.st_uid, owner.st_gid)):
+            raise RuntimeError("restore_point_archive_directory_not_private_or_wrong_owner")
+    if actual.st_dev != owner.st_dev:
+        raise RuntimeError("restore_point_archive_requires_same_filesystem")
+    return directory
+
+
 def archive_previous(args: argparse.Namespace, snapshot: dict, rollout, gate=None) -> dict:
     """Move only the previous target superseded by the published live baseline."""
     sha, previous = args.expect_live, args.archive_previous
@@ -304,10 +329,16 @@ def archive_previous(args: argparse.Namespace, snapshot: dict, rollout, gate=Non
     path = restore_point_path(args, sha)
     point = read_live_point(path, args.unit, sha)
     manifest = point.pop("archiveManifest", None)
+    recorded = point.pop("archiveDir", None)
     if point != snapshot:
         raise RuntimeError("restore_point_archive_requires_current_snapshot")
     source = candidate_path(args.catalog, previous)
-    destination = args.catalog / "rollback" / previous
+    # Records from the previous CLI used the fixed rollback/ path.
+    if manifest is not None and recorded is None:
+        directory = args.catalog / "rollback"
+    else:
+        directory = archive_directory(args, recorded)
+    destination = directory / previous
     result = {"archivedSha": previous, "archive": str(destination)}
     if not os.path.lexists(source) and os.path.lexists(destination):
         check_archive(destination, manifest)
@@ -322,7 +353,9 @@ def archive_previous(args: argparse.Namespace, snapshot: dict, rollout, gate=Non
         check_archive(source, manifest)
     gate.compare_revision(args.catalog / "node-config.json", sha)
     release_entrypoint(args.catalog, sha)
-    rollout.atomic_write(path, snapshot_bytes({**point, "archiveManifest": manifest}), 0o600)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    archive_directory(args, str(directory))
+    rollout.atomic_write(path, snapshot_bytes({**point, "archiveManifest": manifest, "archiveDir": str(directory)}), 0o600)
     gate.compare_revision(args.catalog / "node-config.json", sha)
     move_release_directory(source, destination)
     return {"state": "archived", **result}
@@ -336,19 +369,25 @@ def undo_restore_point(args: argparse.Namespace, rollout, gate) -> dict:
     prior = previous_rollback_pair(args, sha)
     previous = prior["target"]
     release = candidate_path(args.catalog, previous)
-    archive = args.catalog / "rollback" / previous
     path = restore_point_path(args, sha)
     result = {"rollbackTo": previous}
     if not os.path.lexists(path):
-        if not (release / "dist/index.js").is_file() or release.resolve() != release or os.path.lexists(archive):
+        if not (release / "dist/index.js").is_file() or release.resolve() != release:
             raise RuntimeError("restore_point_undo_previous_release_missing")
         return {"state": "unchanged", **result}
 
     point = read_live_point(path, args.unit, sha)
     if point.get("previousRollback") != prior:
         raise RuntimeError("restore_point_undo_previous_snapshot_changed")
-    archived = os.path.lexists(archive)
     manifest = point.get("archiveManifest")
+    recorded = point.get("archiveDir")
+    if recorded is not None:
+        archive = archive_directory(args, recorded) / previous
+    elif manifest is not None:
+        archive = args.catalog / "rollback" / previous
+    else:
+        archive = args.catalog / "release-archive" / previous
+    archived = manifest is not None and os.path.lexists(archive)
     if archived or manifest is not None:
         check_archive(archive if archived else release, manifest)
     if archived:
@@ -398,6 +437,8 @@ def restore_point(args: argparse.Namespace) -> int:
         raise RuntimeError("restore_point_full_live_sha_required")
     if args.staged_candidate and (not args.undo or not re.fullmatch(r"[a-f0-9]{40}", args.staged_candidate)):
         raise RuntimeError("restore_point_staged_candidate_requires_undo_and_full_sha")
+    if args.archive_dir and not args.archive_previous:
+        raise RuntimeError("restore_point_archive_dir_requires_archive_previous")
     rollout = load_rollout_node()
     owner = importlib.import_module("rollout-candidate")
     result = {"state": "planned", "live": sha, "restorePoint": str(restore_point_path(args, sha))}
@@ -411,6 +452,7 @@ def restore_point(args: argparse.Namespace) -> int:
         if os.path.lexists(path):
             point = read_live_point(path, args.unit, sha)
             point.pop("archiveManifest", None)
+            point.pop("archiveDir", None)
             if point != snapshot:
                 raise RuntimeError("restore_point_already_recorded_with_different_snapshot")
             if gate is not None:
@@ -557,6 +599,7 @@ def parser() -> argparse.ArgumentParser:
     operation = restore.add_mutually_exclusive_group()
     operation.add_argument("--archive-previous", metavar="SHA", help="archive the superseded target after recording the restore point")
     operation.add_argument("--undo", action="store_true", help="restore the archived target and reactivate the previous rollback pair")
+    restore.add_argument("--archive-dir", type=Path, help="private archive directory on the same filesystem as releases/")
     restore.add_argument("--staged-candidate", metavar="SHA", help="with --undo, keep this staged release in trash/ if its slot is needed")
     restore.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     stop = sub.add_parser("stop"); stop.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)

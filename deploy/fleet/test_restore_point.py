@@ -220,10 +220,13 @@ class RestorePointTests(unittest.TestCase):
         self.refresh("--apply")
         plan = self.refresh("--archive-previous", OLD)
         destination = Path(plan["archive"])
+        self.assertEqual(destination, self.catalog / "release-archive" / OLD)
         self.assertEqual(plan["state"], "planned")
         self.assertFalse(destination.exists())
         inode = self.old.stat().st_ino
         self.assertEqual(self.refresh("--archive-previous", OLD, "--apply")["state"], "archived")
+        self.assertEqual(destination.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(destination.parent.stat().st_uid, self.old.parent.stat().st_uid)
         self.assertFalse(self.old.exists())
         self.assertEqual(destination.stat().st_ino, inode)
         self.assertEqual((destination / "dist/index.js").read_bytes(), OLD.encode())
@@ -234,7 +237,8 @@ class RestorePointTests(unittest.TestCase):
         original_files = {p: (p.stat().st_ino, p.read_bytes()) for p in
                           (self.backup, self.old_systemd, self.config, self.dropin, self.old / "dist/index.js")}
         self.refresh("--apply")
-        self.refresh("--archive-previous", OLD, "--apply")
+        result = self.refresh("--archive-previous", OLD, "--apply")
+        self.assertEqual(Path(result["archive"]), self.catalog / "release-archive" / OLD)
         self.assertEqual(self.refresh("--undo")["state"], "planned")
         self.assertFalse(self.old.exists())
         self.http.return_value = 503  # An unhealthy live endpoint must still allow abort cleanup.
@@ -245,6 +249,42 @@ class RestorePointTests(unittest.TestCase):
         for path, before in original_files.items():
             self.assertEqual((path.stat().st_ino, path.read_bytes()), before)
         self.assertEqual(self.refresh("--undo", "--apply")["state"], "unchanged")
+
+    def test_archive_override_on_another_device_is_refused(self):
+        self.refresh("--apply")
+        override = self.root / "other-device"
+        override.mkdir(mode=0o700)
+        original_stat = Path.stat
+
+        def stat_with_other_device(path, *args, **kwargs):
+            actual = original_stat(path, *args, **kwargs)
+            if path != override:
+                return actual
+            values = list(actual)
+            values[2] = self.old.parent.stat().st_dev + 1
+            return type(actual)(values)
+
+        with patch.object(Path, "stat", stat_with_other_device):
+            for flag in ((), ("--apply",)):
+                with self.subTest(flag=flag), self.assertRaisesRegex(RuntimeError, "archive_requires_same_filesystem"):
+                    self.refresh("--archive-previous", OLD, "--archive-dir", str(override), *flag)
+        self.assertTrue(self.old.is_dir())
+        self.assertFalse((override / OLD).exists())
+
+    def test_archive_override_is_recorded_for_undo_and_retry(self):
+        self.refresh("--apply")
+        override = self.root / "custom-archive"
+        args = ("--archive-previous", OLD, "--archive-dir", str(override))
+        self.assertEqual(self.refresh(*args, "--apply")["archive"], str(override / OLD))
+        self.assertEqual(self.refresh("--archive-previous", OLD)["state"], "already_archived")
+        self.assertEqual(self.refresh("--undo", "--apply")["state"], "undone")
+        self.assertTrue(self.old.is_dir())
+        self.assertFalse((override / OLD).exists())
+
+    def test_archive_override_inside_releases_is_refused(self):
+        self.refresh("--apply")
+        with self.assertRaisesRegex(RuntimeError, "archive_directory_overlaps_releases"):
+            self.refresh("--archive-previous", OLD, "--archive-dir", str(self.old.parent / "archive"))
 
     def test_undo_without_archive_restores_previous_plan(self):
         original = self.run_cli("rollback")
