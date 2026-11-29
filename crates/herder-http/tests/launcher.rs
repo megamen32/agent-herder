@@ -1,34 +1,79 @@
+//! Real launcher, isolated private authority, curl and a loopback-only test issuer.
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+use herder::{application::target_gate::acquire_pinned, store::Writer};
+use rusqlite::{Connection, functions::FunctionFlags};
 use std::{
-    net::TcpListener,
-    process::{Command, Stdio},
-    time::Duration,
+    fs::{self, OpenOptions},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    process::Command,
 };
-#[tokio::test]
-async fn ordinary_executable_fails_closed_without_authority() {
-    let bin = env!("CARGO_BIN_EXE_herder-http");
-    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = socket.local_addr().unwrap();
-    drop(socket);
-    let mut child = Command::new(bin)
-        .args(["--listen", &addr.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+
+fn scenario(mode: &str) {
+    let root = tempfile::Builder::new()
+        .prefix("herder-http-")
+        .tempdir_in(std::env::var_os("HOME").unwrap())
         .unwrap();
-    let client = reqwest::Client::new();
-    let mut status = None;
-    for _ in 0..40 {
-        if let Ok(response)=client.post(format!("http://{addr}/mcp")).bearer_auth("forged").header("x-principal","admin").json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"caller":"admin"}}})).send().await {status=Some(response.status());break}
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    let db = root.path().join("state.db");
+    drop(Writer::create_file(&db).unwrap());
+    let conn = Connection::open(&db).unwrap();
+    for (version, sql) in [
+        (
+            1,
+            include_str!("../../herder/src/store/migration_v1_v2.sql"),
+        ),
+        (
+            2,
+            include_str!("../../herder/src/store/migration_v2_v3.sql"),
+        ),
+    ] {
+        conn.create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            move |_| Ok(version),
+        )
+        .unwrap();
+        conn.execute_batch(sql).unwrap();
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    assert_eq!(status, Some(reqwest::StatusCode::UNAUTHORIZED));
-    let denied = Command::new(bin)
-        .args(["--listen", "0.0.0.0:0"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    drop(conn);
+    let gate = root.path().join("gate");
+    let file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&gate)
+        .unwrap();
+    let meta = file.metadata().unwrap();
+    let pin = acquire_pinned(&gate, meta.dev(), meta.ino()).unwrap();
+    let mut writer = Writer::open_file(&db).unwrap();
+    writer
+        .initialize_fresh_stop_authority(&pin, "generation", "fixture")
+        .unwrap();
+    writer.migrate_search_v4(&pin).unwrap();
+    drop(pin);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    fs::copy(fixtures.join("adapter.py"), root.path().join("adapter.py")).unwrap();
+    let status = Command::new("python3")
+        .arg(fixtures.join("serving.py"))
+        .arg(env!("CARGO_BIN_EXE_herder-http"))
+        .arg(mode)
+        .arg(root.path())
+        .env("HOME", root.path())
+        .env("NO_PROXY", "*")
         .status()
         .unwrap();
-    assert!(!denied.success());
+    assert!(status.success(), "{mode} HTTP scenario failed");
+}
+#[test]
+fn none_loopback_create_deliver_and_panel() {
+    scenario("none")
+}
+#[test]
+fn forward_auth_trusted_peer_and_owner() {
+    scenario("forward-auth")
+}
+#[test]
+fn oidc_claims_rotation_discovery_and_metadata() {
+    scenario("oidc")
 }
