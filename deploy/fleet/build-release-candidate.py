@@ -67,6 +67,13 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def seal_runtime_directories(root: Path) -> None:
+    """Make the runtime tree directories readable and non-writable."""
+    directories = [root, *(path for path in root.rglob("*") if path.is_dir())]
+    for directory in sorted(directories, key=lambda path: len(path.parts), reverse=True):
+        directory.chmod(0o500)
+
+
 def snapshot_node_config(path: Path) -> bytes | None:
     """Capture exact live config bytes before the build can touch the catalog."""
     try:
@@ -617,6 +624,8 @@ def main() -> int:
             if ci.returncode:
                 print("[FAIL] native CLI candidate gate; release INCOMPLETE")
                 failed += 1
+            else:
+                seal_runtime_directories(release / "dist")
     if not failed and not arguments.skip_build:
         cleanup_worktree(sha, worktree)
     return 1 if failed else 0
