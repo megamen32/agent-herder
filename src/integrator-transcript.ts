@@ -46,6 +46,8 @@ export type NativeTranscriptPage = Readonly<{
   hasMore: boolean;
   /** Stable complete event count, required to detect a missing tail/page. */
   totalEvents: number;
+  /** Count over the entire pinned OpenCode snapshot. */
+  unknownRoleCount?: number;
   /** Position of events[0] in the full native event stream. */
   startSequence: number;
   events: readonly NativeTranscriptEvent[];
@@ -64,6 +66,7 @@ export type IntegratorTranscriptPage = Readonly<{
   scope: TranscriptSessionScope;
   events: readonly NativeTranscriptEvent[];
   totalEvents: number;
+  unknownRoleCount?: number;
   nextCursor: IntegratorTranscriptCursor | null;
   complete: boolean;
   source: "injected-native-page-reader" | "native-complete-export";
@@ -220,6 +223,7 @@ export async function readIntegratorTranscriptPage(input: {
     totalEvents: raw.totalEvents,
     nextCursor,
     complete: !raw.hasMore,
+    ...(raw.unknownRoleCount !== undefined && { unknownRoleCount: raw.unknownRoleCount }),
     source: raw.source ?? "injected-native-page-reader" as const,
   });
 }

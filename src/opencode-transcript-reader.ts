@@ -1,3 +1,4 @@
+import { openCodeRole } from "./core/history/opencode-role.js";
 import { historyPageRange } from "./core/history/older-history.js";
 import { createHash, randomUUID } from "node:crypto";
 import type { RawTranscriptExport } from "./types/index.js";
@@ -22,6 +23,7 @@ export function createOpencodeTranscriptReader(input: { scope: TranscriptSession
     const pinned = parsed.slice(0, total);
     const hash = digest(pinned);
     const seen = new Set<string>();
+    let unknownRoleCount = 0;
     const events: NativeTranscriptEvent[] = pinned.map((value, sequence) => {
       if (!value || typeof value !== "object" || Array.isArray(value)) return fail("invalid native message");
       const row = value as Record<string, any>;
@@ -30,11 +32,13 @@ export function createOpencodeTranscriptReader(input: { scope: TranscriptSession
       const session = row.sessionID ?? row.sessionId ?? info.sessionID ?? info.sessionId;
       const role = row.type ?? row.role ?? info.role;
       if (typeof id !== "string" || !id || id.length > 1024 || /[\x00-\x1f\x7f]/u.test(id) || seen.has(id)
-        || (session !== undefined && session !== scope.nativeSessionId) || (role !== "user" && role !== "assistant" && role !== "system" && role !== "idle")) return fail("invalid native message identity or role");
+        || (session !== undefined && session !== scope.nativeSessionId)) return fail("invalid native message identity");
       seen.add(id);
+      const {kind, known} = openCodeRole(role);
+      if (!known) unknownRoleCount++;
       const parts = Array.isArray(row.parts) ? row.parts : Array.isArray(row.content) ? row.content : [];
       const text = typeof row.text === "string" ? row.text : parts.filter((part: any) => part?.type === "text" && typeof part.text === "string").map((part: any) => part.text).join("\n");
-      return { sequence, eventId: id, nativeEventId: id, kind: "message", author: { kind: role === "user" ? "unknown" : role === "idle" ? "system" : role, sourceRole: role }, ...(text ? { text } : {}), payload: value };
+      return { sequence, eventId: id, nativeEventId: id, kind: "message", author: { kind, sourceRole: typeof role === "string" ? role : undefined }, ...(text ? { text } : {}), payload: value };
     });
     const { start, end, next, hasMore } = historyPageRange(total, limit, state?.offset, !!input.latest);
     const page = events.slice(start, end);
@@ -46,6 +50,6 @@ export function createOpencodeTranscriptReader(input: { scope: TranscriptSession
       nextCursor = randomUUID();
       cursors.set(nextCursor, { offset: next, total, hash, expires: now + 30 * 60 * 1000 });
     }
-    return { scope, requestedCursor: cursor, nextCursor, hasMore: nextCursor !== null, totalEvents: total, startSequence: start, events: page, source: "native-complete-export" };
+    return { scope, unknownRoleCount, requestedCursor: cursor, nextCursor, hasMore: nextCursor !== null, totalEvents: total, startSequence: start, events: page, source: "native-complete-export" };
   };
 }
