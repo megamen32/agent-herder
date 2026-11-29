@@ -1,3 +1,5 @@
+import { ids } from "../model-catalog/parsers.js";
+import { discoverClaude } from "../model-catalog/claude.js";
 import { HarnessAdapter, AgentSession, CreateSessionOptions, RawTranscriptExport, SendMessageOptions, SetPermissionsOptions, localSessionHostId } from "../types/index.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -220,16 +222,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     };
   }
 
-  async listModels(): Promise<string[]> {
-    // Claude Code supports these common models
-    return [
-      "claude-sonnet-4-20250514",
-      "claude-opus-4-20250115",
-      "claude-3-7-sonnet-20250219",
-      "claude-3-5-sonnet-20241022",
-      "claude-3-5-haiku-20241022",
-      "claude-3-haiku-20240307",
-    ];
+  async listModels() {
+    return ids(await discoverClaude(this.claudeBin, process.env.CLAUDE_CONFIG_DIR || this.claudeDir));
   }
 
   /**

@@ -1,3 +1,5 @@
+import { ids, parseClaudeSupportedModels } from "../model-catalog/parsers.js";
+import { discoverClaude } from "../model-catalog/claude.js";
 import type { ClaudeEffectiveSettings } from "../types/common.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PassThrough } from "node:stream";
@@ -337,10 +339,13 @@ export class ClaudeSDKAdapter implements HarnessAdapter {
     return { ok: true };
   }
 
-  async listModels() {
+  async readModelCatalog() {
     const stream = this.streams.values().next().value;
-    return stream ? (await stream.query.supportedModels()).map(model => model.value) : this.files.listModels();
+    const models = stream ? parseClaudeSupportedModels(await stream.query.supportedModels()) : await discoverClaude();
+    return { source: "live" as const, models };
   }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
 
   async listSessions(options: ListSessionsOptions = {}) {
     const limit = options.limit ?? 100;
