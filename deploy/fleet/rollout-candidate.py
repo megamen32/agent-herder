@@ -341,7 +341,11 @@ def move_release(source: Path, destination: Path) -> None:
         if error.errno != errno.EXDEV:
             raise
     before = release_rules.bundle_entries(source)
-    shutil.copytree(source, destination, symlinks=True)
+    if destination.exists():
+        if release_rules.bundle_entries(destination) != before:
+            raise RuntimeError("release_move_destination_conflict")
+    else:
+        shutil.copytree(source, destination, symlinks=True)
     if release_rules.bundle_entries(destination) != before:
         raise RuntimeError("release_move_payload_changed")
     for path in sorted((source, *source.rglob("*")), key=lambda item: len(item.parts), reverse=True):
