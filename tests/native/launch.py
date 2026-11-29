@@ -64,6 +64,10 @@ def sandbox_command(command, scratch, extra_ro=()):
         path = Path(value)
         if not path.is_absolute() or not path.exists():
             continue
+        # Candidate stands pass native executable paths as arguments. They
+        # must be present inside the sandbox just like an executable command.
+        if path.is_file() and os.access(path, os.X_OK):
+            exposed.add(path)
         current = path
         for _ in range(16):
             if not current.is_symlink():

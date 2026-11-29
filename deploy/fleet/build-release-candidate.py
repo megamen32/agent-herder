@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import json
 import os
+import errno
 import re
 from pathlib import Path
 import shutil
@@ -65,6 +66,13 @@ def run(command, cwd=None):
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def seal_runtime_tree(root: Path) -> None:
+    """Make the runtime tree immutable for canonical scheduler readiness."""
+    paths = [root, *(path for path in root.rglob("*") if not path.is_symlink())]
+    for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
+        path.chmod(0o500 if path.is_dir() else 0o400)
 
 
 def snapshot_node_config(path: Path) -> bytes | None:
@@ -235,6 +243,30 @@ def free_destination(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def move_release(source: Path, destination: Path) -> None:
+    """Move a sealed release across filesystem devices without losing bytes."""
+    try:
+        shutil.move(str(source), str(destination))
+        return
+    except OSError as error:
+        # shutil.move may complete the cross-device copy before failing while
+        # removing a sealed source. Reconcile that durable destination below.
+        if error.errno != errno.EXDEV and not destination.exists():
+            raise
+    before = release_rules.bundle_entries(source)
+    if destination.exists():
+        if release_rules.bundle_entries(destination) != before:
+            raise RuntimeError("release_move_destination_conflict")
+    else:
+        shutil.copytree(source, destination, symlinks=True)
+    if release_rules.bundle_entries(destination) != before:
+        raise RuntimeError("release_move_payload_changed")
+    for path in sorted((source, *source.rglob("*")), key=lambda item: len(item.parts), reverse=True):
+        if not path.is_symlink():
+            path.chmod(0o700 if path.is_dir() else 0o600)
+    shutil.rmtree(source)
+
+
 def fresh_release_dir(catalog: Path, sha: str) -> Path:
     """A rebuild starts from an empty directory.
 
@@ -252,7 +284,7 @@ def fresh_release_dir(catalog: Path, sha: str) -> Path:
         kept = trash / sha
         while kept.exists() or kept.is_symlink():
             kept = kept.with_name(kept.name + "-x")
-        shutil.move(str(release), str(kept))
+        move_release(release, kept)
         print(f"superseded release moved to {kept}")
     release.mkdir(parents=True, exist_ok=True)
     return release
@@ -617,6 +649,8 @@ def main() -> int:
             if ci.returncode:
                 print("[FAIL] native CLI candidate gate; release INCOMPLETE")
                 failed += 1
+            else:
+                seal_runtime_tree(release / "dist")
     if not failed and not arguments.skip_build:
         cleanup_worktree(sha, worktree)
     return 1 if failed else 0

@@ -9,6 +9,19 @@ import tarfile
 import tempfile
 
 
+def candidate_archive_filter(member):
+    """Make extracted candidate directories writable by the CI unpacker.
+
+    The release itself is sealed before rollout.  The remote candidate gate
+    extracts a transport copy and its runner writes fixture state below
+    ``dist``.  Preserve file modes while giving only transport directories
+    owner write/search permission.
+    """
+    if member.isdir():
+        member.mode = 0o700
+    return member
+
+
 REMOTE = r'''
 import hashlib,json,os,shutil,subprocess,sys,tarfile,tempfile
 from pathlib import Path
@@ -61,7 +74,7 @@ def run_zcode_candidate(release, sha):
     with tempfile.TemporaryFile() as stream:
         with tarfile.open(fileobj=stream, mode='w', dereference=True) as archive:
             for name in ('dist', 'packages', 'package.json', 'package-lock.json', 'build-manifest.json'):
-                archive.add(release / name, arcname=name)
+                archive.add(release / name, arcname=name, filter=candidate_archive_filter)
         stream.seek(0)
         remote = shlex.join(['python3', '-c', REMOTE, sha])
         result = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',

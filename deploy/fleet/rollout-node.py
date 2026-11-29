@@ -937,8 +937,6 @@ def preserve_systemd_release_dropin(path: Path, sha: str, canonical=None) -> Pat
     content = path.read_bytes() if existed else b""
     mode = stat.S_IMODE(path.stat().st_mode) if existed else 0o644
     snapshot = path.with_name(f"{path.name}.rollback-{sha}.json")
-    if snapshot.exists() or snapshot.is_symlink():
-        raise FileExistsError(f"release rollback snapshot already exists: {snapshot}")
     document = {
         "schemaVersion": 1,
         "sourceSha": sha,
@@ -952,6 +950,15 @@ def preserve_systemd_release_dropin(path: Path, sha: str, canonical=None) -> Pat
         if commands != [[], canonical["previousArgv"]]:
             raise ValueError("rollback ExecStart differs from the running scheduler")
         document["canonicalRuntime"] = canonical
+    if snapshot.is_symlink() or (snapshot.exists() and not snapshot.is_file()):
+        raise FileExistsError(f"release rollback snapshot already exists: {snapshot}")
+    if snapshot.is_file():
+        try:
+            if json.loads(snapshot.read_text()) == document:
+                return snapshot
+        except (OSError, ValueError):
+            pass
+        raise FileExistsError(f"release rollback snapshot already exists: {snapshot}")
     atomic_write(snapshot, (json.dumps(document, sort_keys=True) + "\n").encode(), 0o600, exclusive=True)
     return snapshot
 

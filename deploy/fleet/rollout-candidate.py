@@ -18,6 +18,7 @@ for read-only reconciliation, never treated as permission to retry or signal
 another process. No unrelated service or security setting is changed.
 """
 import argparse
+import errno
 import filecmp
 import io
 import importlib.util
@@ -331,6 +332,30 @@ def release_bytes(root: Path) -> int:
     return total
 
 
+def move_release(source: Path, destination: Path) -> None:
+    """Move a release, including sealed trees, across filesystem devices."""
+    try:
+        shutil.move(str(source), str(destination))
+        return
+    except OSError as error:
+        # shutil.move may complete the cross-device copy before failing while
+        # removing a sealed source. Reconcile that durable destination below.
+        if error.errno != errno.EXDEV and not destination.exists():
+            raise
+    before = release_rules.bundle_entries(source)
+    if destination.exists():
+        if release_rules.bundle_entries(destination) != before:
+            raise RuntimeError("release_move_destination_conflict")
+    else:
+        shutil.copytree(source, destination, symlinks=True)
+    if release_rules.bundle_entries(destination) != before:
+        raise RuntimeError("release_move_payload_changed")
+    for path in sorted((source, *source.rglob("*")), key=lambda item: len(item.parts), reverse=True):
+        if not path.is_symlink():
+            path.chmod(0o700 if path.is_dir() else 0o600)
+    shutil.rmtree(source)
+
+
 def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: str = "",
                   keep_only: bool = False, keep_pair: bool = False) -> dict:
     """Move the superseded releases to rollback/.
@@ -349,7 +374,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         for release in release_dirs(releases_root):
             if release.name == keep:
                 continue
-            shutil.move(str(release), str(rollback_root / release.name))
+            move_release(release, rollback_root / release.name)
             moved[release.name] = str(rollback_root / release.name)
             print("trimmed", release.name, "-> rollback/")
         print("releases:", [item.name for item in release_dirs(releases_root)])
@@ -363,7 +388,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         for release in release_dirs(releases_root):
             if release.name in (keep, prefer):
                 continue
-            shutil.move(str(release), str(rollback_root / release.name))
+            move_release(release, rollback_root / release.name)
             moved[release.name] = str(rollback_root / release.name)
             print("trimmed", release.name, "-> rollback/")
         print("releases:", [item.name for item in release_dirs(releases_root)])
@@ -381,7 +406,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         if not movable:
             break
         oldest = movable[0]
-        shutil.move(str(oldest), str(rollback_root / oldest.name))
+        move_release(oldest, rollback_root / oldest.name)
         moved[oldest.name] = str(rollback_root / oldest.name)
         print("trimmed", oldest.name, "-> rollback/")
     print("releases:", [item.name for item in release_dirs(releases_root)])

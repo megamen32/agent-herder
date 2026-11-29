@@ -27,6 +27,15 @@ class CandidateMountTest(unittest.TestCase):
             self.assertNotIn(['--ro-bind', str(artifact.parent), str(artifact.parent)],
                              [args[i:i+3] for i in range(len(args)-2)])
 
+    def test_executable_arguments_are_bound_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp, patch('launch.shutil.which', return_value='/usr/bin/bwrap'):
+            executable = Path(tmp) / 'native-cli'
+            executable.write_text('#!/bin/sh\n')
+            executable.chmod(0o700)
+            args = sandbox_command(['/usr/bin/python3', str(executable)], tmp)
+            idx = args.index(str(executable))
+            self.assertEqual(args[idx - 1:idx + 2], ['--ro-bind', str(executable), str(executable)])
+
     def test_explicit_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp, patch('launch.shutil.which', return_value='/usr/bin/bwrap'):
             target = Path(tmp)/'target'; target.write_text('x')

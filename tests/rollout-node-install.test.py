@@ -378,6 +378,7 @@ class RolloutNodeInstallTests(unittest.TestCase):
             sha = "6549b34255adb669782f8f07f5b7b852045fd708"
             release = home / "agents-projects" / ".fleet" / "releases" / sha
             snapshot = rollout.preserve_systemd_release_dropin(dropin, sha)
+            self.assertEqual(rollout.preserve_systemd_release_dropin(dropin, sha), snapshot)
             rollout.write_systemd_release_dropin(dropin, "/usr/local/bin/node", release, sha)
             installed = dropin.read_text()
             self.assertIn("ExecStart=\n", installed)
