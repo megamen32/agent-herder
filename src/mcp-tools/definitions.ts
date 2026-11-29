@@ -245,7 +245,8 @@ export const ChangeModelSchema = z.object({
 }).strict();
 
 export const ListModelsSchema = z.object({
-  harness: z.enum(["opencode", "claude", "codex", "qoder", "hermes", "zcode", "fast-agent", "chatgpt", "zai", "browser-chat"]).optional().describe(
+  forceRefresh: z.boolean().optional(),
+  harness: z.enum(["opencode", "claude", "codex", "qoder", "hermes", "zcode", "fast-agent", "chatgpt", "zai", "minimax-code", "browser-chat"]).optional().describe(
     "Which harness to list models for. If omitted, lists models from all harnesses."
   ),
 });

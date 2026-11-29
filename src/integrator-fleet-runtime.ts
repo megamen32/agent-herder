@@ -110,6 +110,8 @@ type ScopedSession = { adapter: CodexAppServerAdapter; owner: TrustedRuntimeOwne
 type ScopedFactory = (input: Parameters<typeof CodexAppServerAdapter.createProjectScoped>[0]) => Promise<CodexAppServerAdapter>;
 
 export interface IntegratorFleetRuntimeOptions {
+  /** Current selectable ids for routes without a scoped Codex app-server. */
+  readRouteModels?: (harness: FleetHarness) => Promise<readonly string[]>;
   policyStore: Pick<AutomationLaunchPolicyStore, "readDocument">;
   bindingStore: IntegratorSessionBindingStore;
   hostId?: string;
@@ -327,6 +329,7 @@ export class IntegratorFleetRuntime {
     const requiredTools = project.nativeWebSearch === "live" ? ["web_search"] : [];
     const availableTools: string[] = [];
     const rootAvailable = root === project.rootPath && rootStat.isDirectory();
+    const availableModels = await this.options.readRouteModels?.(project.harness) ?? [];
     const resourceReady = rootAvailable && requiredTools.length === 0;
     return {
       state: resourceReady ? "ready" : "not_ready",
@@ -334,7 +337,7 @@ export class IntegratorFleetRuntime {
       projectId, projectRoot: root, rootIdentity, policyRevision: project.etag,
       hostId: this.hostId, harness: project.harness, harnessVersion: "",
       model: project.model, requiredTools, availableTools,
-      availableModels: [project.model], resourceReady,
+      availableModels, resourceReady,
       runtimeInstanceId: randomUUID(), cwd: root, observedAtMs: Date.now(),
       pathResolution: { requestedCwd: root, canonicalCwd: root, rootPath: root,
         contained: rootAvailable, identityMatches: true },
