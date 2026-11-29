@@ -9,8 +9,8 @@ describe("Agent Herder RAG settings", () => {
 
   it("enables indexing without waiting for an embedding inference request", async () => {
     const fetchMock = vi.fn(async (input: URL | RequestInfo) => {
-      if (String(input).includes("/collections/agent_herder_sessions_v1")) {
-        return Response.json({ result: { config: { params: { vectors: { size: 2048 } } } } });
+      if (String(input).includes("/collections/agent_herder_sessions_v1_kalm3840_v2")) {
+        return Response.json({ result: { config: { params: { vectors: { size: 3840 } } } } });
       }
       throw new Error(`Unexpected request: ${String(input)}`);
     });

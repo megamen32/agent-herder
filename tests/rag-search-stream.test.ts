@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentHerderRag } from "../src/rag-search.js";
 
 class CaptureResponse extends EventEmitter {
@@ -40,7 +40,8 @@ const point = (sessionId: string, text: string) => ({
 });
 
 describe("Agent Herder progressive search", () => {
-  afterEach(() => vi.unstubAllGlobals());
+  beforeEach(() => vi.stubEnv("AGENT_HERDER_EMBEDDING_TOKEN", "test-token"));
+  afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
   it("streams exact TGC matches before waiting for Qdrant embeddings and then adds semantic results", async () => {
     let finishEmbedding!: (response: Response) => void;
@@ -80,7 +81,7 @@ describe("Agent Herder progressive search", () => {
     expect(response.body).toContain("TGC TelegramAuto");
     expect(response.body).not.toContain('"source":"semantic"');
 
-    finishEmbedding(Response.json({ data: [{ embedding: Array(2048).fill(0.1) }] }));
+    finishEmbedding(Response.json({ data: [{ embedding: Array(3840).fill(0.1) }] }));
     expect(await handled).toBe(true);
     expect(response.body).toContain('"source":"semantic"');
     expect(response.body).toContain("Восстановление комментариев");
@@ -94,7 +95,7 @@ describe("Agent Herder progressive search", () => {
       if (url.endsWith("/points/scroll")) {
         return Response.json({ result: { points: Array.from({ length: 20 }, (_, index) => point(`exact-${index}`, "TGC TelegramAuto")), next_page_offset: null } });
       }
-      if (url.includes("/v1/embeddings")) return Response.json({ data: [{ embedding: Array(2048).fill(0.1) }] });
+      if (url.includes("/v1/embeddings")) return Response.json({ data: [{ embedding: Array(3840).fill(0.1) }] });
       if (url.endsWith("/points/search")) {
         return Response.json({ result: [{ id: "semantic-1", score: 0.7, payload: point("semantic-1", "Семантическое совпадение").payload }] });
       }
@@ -127,7 +128,7 @@ describe("Agent Herder progressive search", () => {
       if (url.endsWith("/points/scroll")) {
         return Response.json({ result: { points: [point("exact-session", "owner recovery")], next_page_offset: null } });
       }
-      if (url.includes("/v1/embeddings")) return Response.json({ data: [{ embedding: Array(2048).fill(0.1) }] });
+      if (url.includes("/v1/embeddings")) return Response.json({ data: [{ embedding: Array(3840).fill(0.1) }] });
       if (url.endsWith("/points/search")) return new Response(JSON.stringify({ status: { error: "bad filter" } }), { status: 400 });
       throw new Error(`Unexpected request: ${url}`);
     });

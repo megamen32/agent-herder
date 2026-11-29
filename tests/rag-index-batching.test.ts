@@ -17,7 +17,7 @@ describe("Agent Herder RAG indexing batches", () => {
       if (url.includes("/v1/embeddings")) {
         embeddingBatchSizes.push(body.input?.length ?? 0);
         return Response.json({
-          data: (body.input ?? []).map(() => ({ embedding: Array(2048).fill(0.25) })),
+          data: (body.input ?? []).map(() => ({ embedding: Array(3840).fill(0.25) })),
         });
       }
       if (url.includes("/points?wait=true")) {
