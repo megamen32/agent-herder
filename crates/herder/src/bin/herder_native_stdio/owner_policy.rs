@@ -6,6 +6,7 @@ use rusqlite::{Connection, params};
 /// True only for one consistent native-create or native-registration proof.
 /// Both paths retain the pinned authority, exact principal, immutable mapping
 /// and sealed HumanStop checks; registration is not a native-create claim.
+#[cfg(test)]
 pub fn is_member(
     db: &Connection,
     principal: &str,

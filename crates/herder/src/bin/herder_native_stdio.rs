@@ -2,64 +2,7 @@
 use std::{env, io, sync::Arc};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_opencode.rs"]
-mod owner_opencode;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_unavailable.rs"]
-mod owner_unavailable;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_multi.rs"]
-mod owner_multi;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_watch.rs"]
-mod owner_watch;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_callback_turns.rs"]
-mod owner_callback_turns;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_callbacks.rs"]
-mod owner_callbacks;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_reads.rs"]
-mod owner_reads;
-#[cfg(unix)]
-#[path = "herder_native_stdio/transcript_archive.rs"]
-mod transcript_archive;
-#[cfg(unix)]
-#[path = "herder_native_stdio/transcript_digest.rs"]
-mod transcript_digest;
-#[path = "herder_native_stdio/owner_codex_inventory.rs"]
-mod owner_codex_inventory;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_registration.rs"]
-mod owner_registration;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_launch.rs"]
-mod owner_launch;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_native_opencode.rs"]
-mod owner_native_opencode;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_policy.rs"]
-mod owner_policy;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/native_reader.rs"]
-mod native_reader;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/scoped_profile.rs"]
-mod scoped_profile;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_enroll.rs"]
-mod owner_enroll;
+use herder::local_owner::{owner_enroll, owner_launch, owner_multi, scoped_profile};
 
 use herder::{
     auth::identity::Caller,

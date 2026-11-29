@@ -203,12 +203,36 @@ impl ScopedTaskServer {
         lookup.map_err(|_| ())
     }
 
-    fn ordinary_result(task: Option<GetTaskResult>, task_id: &str) -> CallToolResponse {
+    /// Run a panel operation through the same owner limits and durable receipt path as MCP.
+    pub async fn panel_call(
+        &self,
+        request: crate::mcp::catalog::Dispatched,
+    ) -> Option<CallToolResult> {
+        let result = self.inner.call_application_entry(request).await?;
+        if result.is_error != Some(true)
+            && let Some((id, is_create)) =
+                result.structured_content.as_ref().and_then(Self::task_id)
+        {
+            return Some(self.completed_tool_result(id, is_create).await);
+        }
+        Some(result)
+    }
+
+    async fn completed_tool_result(&self, id: &str, is_create: bool) -> CallToolResult {
+        // Ordinary MCP clients do not poll `tasks/get`. Reconcile the same
+        // durable task before returning, then project its completed tool
+        // result into the normal `tools/call` envelope. The reconciler only
+        // reads native evidence and never submits a second mutation.
+        self.reconcile_task(id).await;
+        Self::ordinary_result(self.task_result(id, is_create).ok().flatten(), id)
+    }
+
+    fn ordinary_result(task: Option<GetTaskResult>, task_id: &str) -> CallToolResult {
         if let Some(task) = task {
             if let TaskPayload::Completed { result } = task.task.payload {
                 if let Ok(result) = serde_json::from_value::<CallToolResult>(Value::Object(result))
                 {
-                    return result.into();
+                    return result;
                 }
             }
         }
@@ -218,7 +242,7 @@ impl ScopedTaskServer {
         diagnostic["message"] = json!(
             "durable mutation was admitted but its native receipt is not yet confirmed; inspect the stored task before retrying"
         );
-        CallToolResult::structured_error(diagnostic).into()
+        CallToolResult::structured_error(diagnostic)
     }
 }
 impl ServerHandler for ScopedTaskServer {
@@ -248,6 +272,27 @@ impl ServerHandler for ScopedTaskServer {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        // A one-shot continuation uses the same durable admission and HumanStop
+        // gate as a human message. Replaying the key cannot enqueue it twice.
+        let mut request = request;
+        if request.name.as_ref() == "resume" {
+            use crate::mcp::catalog::{self, Request, Resume};
+            let args = Value::Object(request.arguments.take().unwrap_or_default());
+            let parsed = catalog::dispatch("resume", args)
+                .map_err(|_| ErrorData::invalid_params("invalid resume arguments", None))?;
+            let Request::Resume(Resume::Resume {
+                session_ref,
+                request_key,
+            }) = parsed.request
+            else {
+                return Err(ErrorData::invalid_params("invalid resume action", None));
+            };
+            request.name = "deliver".into();
+            request.arguments = json!({
+                "action":"session", "session_ref":session_ref, "request_key":request_key,
+                "mode":"queue", "message":"Продолжи текущую задачу в этой же сессии. Если задача уже завершена, кратко сообщи результат."
+            }).as_object().cloned();
+        }
         let task_eligible = matches!(request.name.as_ref(), "create" | "deliver");
         let task_capable = ctx
             .client_capabilities()
@@ -282,15 +327,7 @@ impl ServerHandler for ScopedTaskServer {
             return Ok(handle.into());
         }
 
-        // Ordinary MCP clients do not poll `tasks/get`. Reconcile the same
-        // durable task before returning, then project its completed tool
-        // result into the normal `tools/call` envelope. The reconciler only
-        // reads native evidence and never submits a second mutation.
-        self.reconcile_task(id).await;
-        Ok(Self::ordinary_result(
-            self.task_result(id, is_create).ok().flatten(),
-            id,
-        ))
+        Ok(self.completed_tool_result(id, is_create).await.into())
     }
     async fn get_task(
         &self,
