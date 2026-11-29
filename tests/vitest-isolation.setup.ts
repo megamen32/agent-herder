@@ -9,6 +9,15 @@ import { join } from "node:path";
 const root = mkdtempSync(join(realpathSync("/tmp"), "agent-herder-vitest-"));
 process.on("exit", () => { try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } });
 
+// HOME is part of the durable-state namespace. Keeping the caller's HOME
+// makes helpers that resolve their default path at import time read the live
+// operator state even when their explicit state variables are isolated below.
+process.env.HOME = root;
+process.env.XDG_CONFIG_HOME = join(root, "config");
+process.env.XDG_STATE_HOME = join(root, "state");
+process.env.XDG_DATA_HOME = join(root, "data");
+process.env.XDG_CACHE_HOME = join(root, "cache");
+
 process.env.AGENT_HERDER_DEFERRED_MESSAGES ??= join(root, "deferred-messages.json");
 // The native Codex config of the host is live operator state (its default
 // model decides quota-guard exemptions); a test reads its own empty home.

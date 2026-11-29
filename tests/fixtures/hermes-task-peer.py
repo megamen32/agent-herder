@@ -9,7 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 root=Path(sys.argv[1])
-sys.path.insert(0,str(Path.home()/'.hermes/hermes-agent'))
+hermes_root=Path(sys.prefix).parent
+sys.path.insert(0,str(hermes_root))
 source=Path('/home/roomhacker/agents-projects/agent-resume/hermes_gateway.py')
 spec=importlib.util.spec_from_file_location('task_peer',source)
 mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)

@@ -58,8 +58,8 @@ describe('model actually submitted to native Codex inference',()=>{
   const request=vi.spyOn(adapter as any,'request').mockResolvedValue({turn:{id:'new-turn',status:'inProgress'}});
   const result=await adapter.sendMessage('turn-model-proof',{message:'test only',model:'selected-sol',origin:'human',queue:true} as any);
   expect(result.ok).toBe(true);
-  expect(request.mock.calls.map(([method]) => method)).toEqual(['model/list', 'turn/start']);
-  const [, params] = request.mock.calls[1]!;
+  expect(request.mock.calls.map(([method]) => method)).toEqual(['turn/start']);
+  const [, params] = request.mock.calls[0]!;
   expect(params).toMatchObject({model:'selected-sol'});
   expect(params).not.toMatchObject({model:'prior-luna'});
  });

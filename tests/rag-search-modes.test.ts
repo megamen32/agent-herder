@@ -56,7 +56,7 @@ it("semantic mode skips the exact request and its timing", async () => {
   const fetchMock = vi.fn(async (url: unknown) => {
     expect(String(url)).not.toContain("/points/scroll");
     return String(url).includes("/embeddings")
-      ? Response.json({ data: [{ embedding: Array(2048).fill(0) }] })
+      ? Response.json({ data: [{ embedding: Array(3840).fill(0) }] })
       : Response.json({ result: [] });
   });
   vi.stubGlobal("fetch", fetchMock);

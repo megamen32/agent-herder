@@ -206,6 +206,7 @@ it.each(["lost", "sender", "recipient", "pending", "read-denied", "changed-hash"
   }
   const receipt = await f.deliver();
   expect(receipt).toMatchObject(outcome === "held" ? { state: "not_attempted", reason: "delivery_blocked", retryable: false }
+    : outcome === "changed-hash" ? { state: "not_attempted", reason: "input_id_conflict", retryable: false }
     : { state: "unknown", retryable: false });
   expect(await f.deliver()).toEqual(receipt);
   expect(f.owner.mock.calls.filter(([tool, args]) => tool === "deliver" && args.target)).toHaveLength(1);

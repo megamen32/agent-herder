@@ -58,7 +58,7 @@ it("AHAP uses the real legacy Unix socket transport and its receipt journal with
     const request=JSON.parse(data.toString());wire.push(request);
     const reply=(result:unknown)=>{if(request.id!==undefined)socket.send(JSON.stringify({id:request.id,result}));};
     if(request.method==="initialize")return reply({userAgent:"fixture"});
-    if(request.method==="thread/read")return reply({thread:{id:"existing",cwd:root,name:"exact",status:{type:"active",activeFlags:[]}}});
+    if(request.method==="thread/read")return reply({thread:{id:"existing",cwd:root,name:"exact",modelProvider:"openai",status:{type:"active",activeFlags:[]}}});
     if(request.method==="thread/turns/list")return reply({data:[{id:"native-turn-exact",status:"inProgress"}],nextCursor:null});
     if(request.method==="turn/steer")return reply({turnId:"native-turn-exact"});
     reply({});
@@ -94,7 +94,7 @@ it.each([false, true])("idle Codex queue with activeTurnOnly=%s uses the legacy 
   const sockets = new WebSocketServer({ server });
   const wire: Array<{ method: string; params: any }> = [];
   let starts = 0;
-  const idleThread = { id: "existing-idle", cwd: root, name: "idle fixture", status: { type: "idle" } };
+  const idleThread = { id: "existing-idle", cwd: root, name: "idle fixture", modelProvider: "openai", status: { type: "idle" } };
   sockets.on("connection", socket => socket.on("message", data => {
     const request = JSON.parse(data.toString());
     wire.push(request);
@@ -139,13 +139,14 @@ it.each([false, true])("idle Codex queue with activeTurnOnly=%s uses the legacy 
       expect(starts).toBe(0);
       expect(wire.some(request => request.method === "thread/resume")).toBe(false);
     } else {
-      expect(replies[2].result).toEqual({ ok: true, admitted: true, turnId: "idle-native-turn-1", inputId: options.inputId });
+      expect(replies[2].result).toMatchObject({ ok: true, admitted: true, turnId: "idle-native-turn-1", inputId: options.inputId,
+        settingsDecision: { taskClass: "edit", serviceTier: "normal" } });
       expect(starts).toBe(1);
       expect(wire.filter(request => request.method === "thread/resume")).toEqual([
-        expect.objectContaining({ params: { threadId: idleThread.id } }),
+        expect.objectContaining({ params: { threadId: idleThread.id, excludeTurns: true, modelProvider: "openai" } }),
       ]);
       expect(wire.filter(request => request.method === "turn/start")).toEqual([
-        expect.objectContaining({ params: { threadId: idleThread.id, input: [{ type: "text", text: options.message }], model: null } }),
+        expect.objectContaining({ params: { threadId: idleThread.id, input: [{ type: "text", text: options.message }], model: null, serviceTierForTurn: "default" } }),
       ]);
     }
   } finally {
