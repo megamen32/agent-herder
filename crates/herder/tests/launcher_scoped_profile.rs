@@ -498,10 +498,10 @@ fn native_opencode_owner_profile_accepts_endpoint_without_ahap_runner() {
     assert!(opened.owner.ahap_script.is_none());
 }
 
-#[test]
-fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
-    use std::io::{BufRead, BufReader, Write};
-    let f = Fixture::new();
+#[path = "connector/contract.rs"]
+mod connector_contract;
+
+fn codex_fixture_profile(f: &Fixture) -> serde_json::Value {
     let fake = f.root.join("fake-codex");
     fs::write(&fake,r##"#!/usr/bin/python3
 import json,os,sys
@@ -536,7 +536,14 @@ for line in sys.stdin:
  print(json.dumps({'id':r['id'],'result':v}),flush=True)
 "##).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let p = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"local-owner","node":"local","instance":"codex-test","executable":fake,"ahap_script":fake,"ahap_env":{"AHAP_CODEX_BIN":fake,"CODEX_HOME":f.root,"AHAP_CODEX_CWD":f.root,"AGENT_HERDER_WORKLOAD_ISOLATION":"off"},"code_home":f.root,"cwd":f.root}});
+    serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"local-owner","node":"local","instance":"codex-test","executable":fake,"ahap_script":fake,"ahap_env":{"AHAP_CODEX_BIN":fake,"CODEX_HOME":f.root,"AHAP_CODEX_CWD":f.root,"AGENT_HERDER_WORKLOAD_ISOLATION":"off"},"code_home":f.root,"cwd":f.root}})
+}
+
+#[test]
+fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = Fixture::new();
+    let p = codex_fixture_profile(&f);
     fs::write(&f.profile, p.to_string()).unwrap();
     if let Some(probe) = std::env::var_os("HERDER_OWNER_SDK_PROBE") {
         let result = Command::new(probe)
