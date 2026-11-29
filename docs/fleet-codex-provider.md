@@ -29,3 +29,17 @@ Root's profile points at `https://server100.tailbb5a62.ts.net:8443/v1`. Tailscal
 The installed central owner discovers codex-88 and uses a protected SSH wrapper to roomhacker's existing Codex socket. Its model is pinned to gpt-6.1-terra. The requested gpt-6.2-astra conflicts with that binding. The TS legacy peer route uses the GPTAdmin HerderFleet child where bound, otherwise SSH to a node-local MCP listener. The listener on 88:18791 was absent. The Airlock directory resolves to /srv/storage/projects/roomhacker/Airlock. Root's broken proxy and the installed socket belong to different users.
 
 The catalog on 100 contained 517 entries including Astra. On 88 the root catalog contained 15 entries and omitted Astra. The roomhacker catalog contained 310 entries including Astra. Presence in the catalog cannot override the protected instance model. Server 100's interactive environment had the configured variable, while the ordinary TS launcher's filtered environment lacked it during candidate verification. The proposed profile distribution and node-local credential binding have not been deployed.
+
+## Approved changes on 88
+
+Nikita approved the OCX destination and Astra binding at 21:44 UTC on 29 November 2026. The account used by the SSH wrapper is roomhacker. Its existing Codex socket already held the credential used by that account's OpenCodex launcher. The account profile now selects opencodex at https://ocx.bezrabotnyi.com/v1, references that existing environment binding, and disables OpenAI account authentication for this provider. The protected SSH wrapper configuration now pins gpt-6.2-astra. No credential, proxy route, or launcher filter was changed.
+
+The native socket's config/read for /srv/storage/projects/roomhacker/Airlock confirmed the selected provider and approved destination. The branch's probe ran on 88 against the socket owner's executable and environment presence flags. It reported Codex 0.172.0, HTTP 200, authPresent true, can_run true, and empty reasons and fixes.
+
+The installed Herder create action on codex-88 rejected the Airlock project reference with project_unsupported and effect none. Request key was codex88-airlock-ocx-astra-low-20261129-decision-2144z-v1. The create interface also lacks an explicit reasoning-effort field. There was no native session, delivery or PONG readback. Server 44 and Macs were not tested.
+
+Backups taken before editing:
+
+- Server 88 account profile — /home/roomhacker/.codex/config.toml.before-ocx-astra-20261129T2144Z
+- Server 100 protected wrapper binding — /home/roomhacker/.herder-central-88-px3yalgu/remote-codex88.mjs.json.before-ocx-astra-20261129T2144Z
+- Server 100 prior documentation — /tmp/hx-fleet-codex-provider.before-88-approved-20261129T2144Z.md (also in Git at 12ccc676)
