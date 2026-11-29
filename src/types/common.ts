@@ -624,6 +624,7 @@ export interface HarnessAdapter {
   }>;
 
   /** List available models for this harness */
+  readModelCatalog?(signal: AbortSignal, forceRefresh?: boolean): Promise<import("../model-catalog/parsers.js").ModelObservation>;
   listModels?(): Promise<string[]>;
 }
 

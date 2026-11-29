@@ -1,3 +1,4 @@
+import { createCatalogCache } from "../model-catalog/cache.js";
 import { taskOptions } from "../effort-tier-policy.js";
 import { recordProjectLifecycle } from "../project-integration.js";
 import { projectReleaseLeases } from "../project-release-lease.js";
@@ -1112,24 +1113,27 @@ export async function handleChangeModel(
 /**
  * List available models for a harness.
  */
-export async function listModelsResult(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<Array<{ harness: string; name: string; models: string[]; defaultModel?: string }>> {
-  const parsed = ListModelsSchema.parse(args);
-  const targets = parsed.harness ? [adapters.get(parsed.harness)].filter(Boolean) as HarnessAdapter[] : [...adapters.values()];
-  const results: Array<{ harness: string; name: string; models: string[]; defaultModel?: string }> = [];
-  for (const adapter of targets) {
-    const models = adapter.listModels ? await adapter.listModels() : [];
-    results.push({ harness: adapter.type, name: adapter.name, models, ...(models[0] ? { defaultModel: models[0] } : {}) });
-  }
-  return results;
+export async function listModelsResult(adapters: Map<string, HarnessAdapter>, args: unknown, catalog = createCatalogCache(), enabledHarnesses: readonly string[] = []) {
+  const { harness, forceRefresh } = ListModelsSchema.parse(args);
+  const targets = harness ? [harness] : [...new Set([...adapters.keys(), ...enabledHarnesses])];
+  return Promise.all(targets.map(async key => {
+    const adapter = adapters.get(key);
+    const result = await catalog(adapter ?? {type: key}, forceRefresh);
+    return {
+      harness: result.harness, name: adapter?.name ?? key, models: result.models.map(model => model.id),
+      source: result.source, observedAtMs: result.observedAtMs, observedAt: new Date(result.observedAtMs).toISOString(),
+      error: adapter ? result.error : "Harness adapter is unavailable",
+      defaultModel: result.models.find(model => model.isDefault)?.id,
+    };
+  }));
 }
 
-export function formatListModelsResult(results: Array<{ harness: string; name: string; models: string[]; defaultModel?: string }>): string {
-  if (results.length === 0) return "No harnesses available.";
-  const sections: string[] = [];
-  for (const entry of results) {
-    sections.push(`### ${entry.name}${entry.models.length > 0 ? " (first = default)" : ""}`, entry.models.length > 0 ? entry.models.map((model, index) => `  ${index === 0 ? "→ " : "  "}${model}`).join("\n") : "  (model listing not available)", "");
-  }
-  return sections.join("\n");
+export function formatListModelsResult(results: Awaited<ReturnType<typeof listModelsResult>>): string {
+  if (!results.length) return "No harnesses available.";
+  return results.map(entry => [
+    `### ${entry.name} (${entry.source})`,
+    ...(entry.error ? [entry.error] : entry.models.map(id => id === entry.defaultModel ? "→ " + id : "  " + id)),
+  ].join("\n")).join("\n\n");
 }
 
 export async function handleListModels(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<string> {

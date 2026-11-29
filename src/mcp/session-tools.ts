@@ -1,3 +1,4 @@
+import { createCatalogCache } from "../model-catalog/cache.js";
 import { deliveryResponseResourceUri } from "./delivery-response-resources.js";
 import { readSessionTranscriptPage } from "../integrator-session-route.js";
 import { registerCoordinatorTools } from "./coordinator-tools.js";
@@ -117,6 +118,8 @@ function deliverMcpIntroForNamedResult(
 }
 
 export function registerSessionTools(server: McpServer, deps: {
+  catalog?: ReturnType<typeof createCatalogCache>;
+  enabledCatalogHarnesses?: () => string[];
   adapters: Map<string, HarnessAdapter>;
   jobs: HerderJobRegistry;
   events: HerderEventBus;
@@ -146,6 +149,7 @@ export function registerSessionTools(server: McpServer, deps: {
   supervisor?: Pick<SessionSupervisor, "sendMessage">;
 }): void {
   const { adapters, jobs, events } = deps;
+  const catalog = deps.catalog ?? createCatalogCache();
   const readSource:typeof readHumanMessages = async source=>{
     if(deps.integratorRuntime){
       const scope=await deps.integratorRuntime.adapterForSession({hostId:hostname(),harness:"codex",nativeSessionId:source.sessionId});
@@ -1052,8 +1056,8 @@ export function registerSessionTools(server: McpServer, deps: {
     const result = await handleChangeModel(route.adapters, route.args); publishSessionsChanged();
     return { content: [{ type: "text" as const, text: result }] };
   });
-  server.registerTool("list_models", { description: "List available AI models for each harness.", inputSchema: z.object({ harness: harnessSchema.optional() }), outputSchema: z.object({ harnesses: z.array(z.object({ harness: z.string(), name: z.string(), models: z.array(z.string()), defaultModel: z.string().optional() })) }) }, async (args) => {
-    const harnesses = await listModelsResult(adapters, args);
+  server.registerTool("list_models", { description: "List available AI models for each harness.", inputSchema: z.object({ harness: harnessSchema.optional(), forceRefresh: z.boolean().optional() }), outputSchema: z.object({ harnesses: z.array(z.object({ harness: z.string(), name: z.string(), models: z.array(z.string()), source: z.enum(["live","config","unavailable"]), observedAtMs: z.number(), observedAt: z.string(), error: z.string().optional(), defaultModel: z.string().optional() })) }) }, async (args) => {
+    const harnesses = await listModelsResult(adapters, args, catalog, args.harness ? [] : deps.enabledCatalogHarnesses?.());
     return { content: [{ type: "text" as const, text: formatListModelsResult(harnesses) }], structuredContent: { harnesses } };
   });
 

@@ -75,7 +75,7 @@ describe("session discovery cache", () => {
 });
 
 describe("SessionSupervisor model cache", () => {
-  it("seeds models from historical sessions and lazily merges native models", async () => {
+  it("only advertises current native models after historical sessions are listed", async () => {
     let resolveModels!: (value: string[]) => void;
     const nativeModels = new Promise<string[]>((resolve) => { resolveModels = resolve; });
     const adapter = {
@@ -97,12 +97,9 @@ describe("SessionSupervisor model cache", () => {
     } as any;
     const supervisor = new SessionSupervisor(new Map([["codex", adapter]]), { async convert() { return { success: true }; } } as any);
     await supervisor.listSessions();
-    const cached = await supervisor.getModels("codex");
-    expect(cached.models).toEqual(["gpt-new", "gpt-old"]);
-    expect(cached.refreshing).toBe(true);
+    const pending = supervisor.getModels("codex");
     resolveModels(["gpt-native", "gpt-new"]);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    const refreshed = await supervisor.getModels("codex");
-    expect(refreshed.models).toEqual(["gpt-new", "gpt-old", "gpt-native"]);
+    const refreshed = await pending;
+    expect(refreshed.models).toEqual(["gpt-native", "gpt-new"]);
   });
 });

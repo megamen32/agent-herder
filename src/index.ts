@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createCatalogCache } from "./model-catalog/cache.js";
 import { installedLocalRecovery } from "./host-local-recovery.js";
 import { createCanonicalRuntimeStatus } from "./canonical-runtime-status.js";
 import { createAutostartSourceVerifierTick } from "./autopilot/autostart-source-verifier.js";
@@ -275,7 +276,10 @@ const legacyScopeAdoptions = (() => {
     return []; // No adoption file: every legacy scope_missing row fails closed.
   }
 })();
-const integratorFleetRuntime = new IntegratorFleetRuntime({ policyStore: automationLaunchPolicyStore, bindingStore: integratorSessionBindingStore, codexBin: process.env.CODEX_BIN, legacyScopeAdoptions });
+const processCatalog = createCatalogCache();
+const integratorFleetRuntime = new IntegratorFleetRuntime({
+  readRouteModels: async harness => (await processCatalog(adapters.get(harness) ?? {type: harness})).models.map(model => model.id),
+  policyStore: automationLaunchPolicyStore, bindingStore: integratorSessionBindingStore, codexBin: process.env.CODEX_BIN, legacyScopeAdoptions });
 // The per-project model gate reads the same stored document as the launcher,
 // so a denied model is refused at every place a model can be applied.
 const readLaunchPolicyForGate = async () => {
@@ -332,7 +336,7 @@ function configureAdapterRegistry(browserActions?: CanonicalBrowserActions): voi
   adapterFactories.set("qoder", () => new AcpAdapter({
     profile: "qoder", harness: "qoder", command: process.env.QODER_BIN || "qodercli",
     args: [...parseArgs(process.env.QODER_ARGS, "QODER_ARGS"), "--acp", ...(process.env.QODER_MODEL ? ["--model", process.env.QODER_MODEL] : [])],
-    cwd: process.env.QODER_CWD || process.cwd(), modelIds: parseCsv(process.env.QODER_MODELS, ["Ultimate", "Lite"]),
+    cwd: process.env.QODER_CWD || process.cwd(), catalogArgs: parseArgs(process.env.QODER_ARGS, "QODER_ARGS"), modelIds: parseCsv(process.env.QODER_MODELS, []),
   }));
   adapterFactories.set("hermes", () => new HermesAdapter({
     hermesBin: process.env.HERMES_BIN,
@@ -493,7 +497,7 @@ async function initAdapters() {
       command: process.env.QODER_BIN || "qodercli",
       args: [...qoderArgs, "--acp", ...(model ? ["--model", model] : [])],
       cwd: process.env.QODER_CWD || process.cwd(),
-      modelIds: parseCsv(process.env.QODER_MODELS, ["Ultimate", "Lite"]),
+      catalogArgs: qoderArgs, modelIds: parseCsv(process.env.QODER_MODELS, []),
     });
     adapters.set("qoder", adapter);
     adapterRegistry.registerActive(adapter);
@@ -783,7 +787,8 @@ function registerTools(
       : undefined,
   });
   registerBackgroundTools(server, { browserWakeService, jobs, sessionConverter });
-  registerSessionTools(server, { adapters, jobs, events, trustedIngress:trustedMeshIngress, pendingQuestions:async()=>new Set((await humanRequests.list("pending")).map(row=>JSON.stringify([row.target.agent??row.target.harness,row.target.sessionId]))), integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, sessionQueueControl, resumeAfter, ...(inventorySupervisor ? { supervisor: inventorySupervisor } : {}) });
+  registerSessionTools(server, { adapters, catalog: inventorySupervisor?.catalog ?? processCatalog,
+    enabledCatalogHarnesses: () => adapterRegistry.list().filter(entry => entry.enabled).map(entry => entry.id), jobs, events, trustedIngress:trustedMeshIngress, pendingQuestions:async()=>new Set((await humanRequests.list("pending")).map(row=>JSON.stringify([row.target.agent??row.target.harness,row.target.sessionId]))), integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, sessionQueueControl, resumeAfter, ...(inventorySupervisor ? { supervisor: inventorySupervisor } : {}) });
   registerRagTools(server, adapters);
   registerResourceOwnershipTools(server);
   registerProjectReleaseTools(server);
@@ -1224,6 +1229,7 @@ async function main() {
     },
   });
   const processSupervisor = new SessionSupervisor(adapters, processSessionConverter, lineageStore, {
+    catalog: processCatalog,
     humanStopStore,
     events: herderEvents,
     unfinishedSessions: unfinishedSessionLauncher,

@@ -105,6 +105,7 @@
     "remark-gfm": "^4.0.1",
     "session-convert": "git+https://github.com/megamen32/session-convert.git#4a27a2b8f38500ef2ccab3dd41604e719efb2d2c",
     "ws": "^8.22.0",
+    "yaml": "2.9.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {

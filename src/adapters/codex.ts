@@ -703,8 +703,12 @@ export class CodexAdapter implements HarnessAdapter {
     }
   }
 
-  async listModels(): Promise<string[]> {
-    return ["o4-mini", "o3", "o3-mini", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "gpt-4o", "gpt-4o-mini", "codex-mini"];
+  async listModels() {
+    const { CodexAppServerAdapter } = await import("./codex-app-server.js");
+    const native = new CodexAppServerAdapter({ codexBin: this.codexBin, codexDir: this.codexDir, requestTimeoutMs: 2400,
+      signal: AbortSignal.timeout(2450) });
+    try { return await native.listModels(); }
+    finally { await native.dispose(); }
   }
 
   async getSessionMessages(id: string, limit = 12): Promise<SessionMessageView[] | null> {

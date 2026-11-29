@@ -1,3 +1,4 @@
+import { identifiers, ids, parseCodexModelList } from "../model-catalog/parsers.js";
 import type { CodexTurnState } from "../session-completion.js";
 import { chooseSettings, classifyTask, type ModelCapability, type TaskOptions } from "../effort-tier-policy.js";
 import { readCodexActiveRuntime, type CodexActiveReceipt } from "./codex-active-runtime.js";
@@ -2433,12 +2434,13 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     return this.rawTranscriptAdapter.getFirstUserMessage(id);
   }
 
-  async listModels(): Promise<string[]> {
-    // Explicit operator overrides stay supported. The default must follow the
-    // same native client that will execute the selected model, not old constants.
-    if (this.modelIds.length) return [...this.modelIds];
-    return [...new Set((await this.nativeModelCatalog()).map(row => row.model!))];
+  async readModelCatalog(_signal?: AbortSignal, forceRefresh = false) {
+    if (this.modelIds.length) return { source: "config" as const, models: identifiers(this.modelIds) };
+    if (forceRefresh && this.polls.get("models")?.next !== Infinity) this.polls.delete("models");
+    return { source: "live" as const, models: parseCodexModelList({data: await this.nativeModelCatalog()}) };
   }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
 
   private async chooseTaskSettings(model: string | undefined, options: TaskOptions, text: string, useDefault = false, threadId?: string) {
     const task = options.taskClass ?? classifyTask(text);
@@ -2467,10 +2469,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
   private async nativeModelCatalog(): Promise<ModelCapability[]> {
     await this.ensureReady();
-    return this.poll("models", 30_000, () => this.readModelCatalog());
+    return this.poll("models", 30_000, () => this.readNativeModelPageSequence());
   }
 
-  private async readModelCatalog(): Promise<ModelCapability[]> {
+  private async readNativeModelPageSequence(): Promise<ModelCapability[]> {
     const rows: ModelCapability[] = [];
     const cursors = new Set<string>();
     let cursor: string | undefined;
