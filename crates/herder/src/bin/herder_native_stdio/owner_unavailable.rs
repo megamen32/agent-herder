@@ -85,12 +85,20 @@ impl ApplicationPort for App {
                 }
                 return Some(result);
             }
-            if let catalog::Request::Export(catalog::Export::Export { session_ref, .. }) = &request {
-                let code = match super::owner_reads::authorize_reference(identity, &self.policy, &self.policy.instance, session_ref) {
+            if let catalog::Request::Export(catalog::Export::Export { session_ref, .. }) = &request
+            {
+                let code = match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.policy.instance,
+                    session_ref,
+                ) {
                     Ok(_) => "owner_adapter_unavailable",
                     Err(code) => code,
                 };
-                return Some(CallToolResult::structured_error(json!({"code":code,"host":self.policy.instance.node.0,"effect":"none"})));
+                return Some(CallToolResult::structured_error(
+                    json!({"code":code,"host":self.policy.instance.node.0,"effect":"none"}),
+                ));
             }
             if matches!(&request, catalog::Request::Session(catalog::Session::Resolve { .. })) {
                 // Canonical owner resolution still includes this profile's pinned

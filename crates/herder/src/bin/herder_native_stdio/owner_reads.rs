@@ -223,7 +223,12 @@ fn handle(
                 id: &address.native_session_id,
                 session_ref: &canonical.0,
             }
-            .save(&bytes, &raw, raw["status"].as_str().unwrap_or("unknown"), options)?;
+            .save(
+                &bytes,
+                &raw,
+                raw["status"].as_str().unwrap_or("unknown"),
+                options,
+            )?;
             exported["indexing"] = match ingest(identity, policy, instance, &canonical, &raw) {
                 Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
                 Err(code) => json!({"status":"not_indexed","code":code}),
