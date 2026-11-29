@@ -40,7 +40,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use std::{
     fs::OpenOptions,
     io::{self, Read},
@@ -259,6 +258,7 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            let request = request.into_owner_read();
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
                 format,
@@ -313,10 +313,11 @@ impl ApplicationPort for OwnerApp {
                         }
                         Some("active") => "running",
                         Some("idle") => "idle",
+                        Some("systemError") if options.observation_only => "failed",
                         Some("systemError") => "stopped",
                         _ => "unknown",
                     };
-                    let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"]});
+                    let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
                     super::transcript_archive::Archive {
                         workspace: &self.workspace,
                         harness: "codex",
@@ -497,9 +498,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     }
     let binding = build(opened, RecoveryRunner::Mcp)?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    let service = binding.server.serve(rmcp::transport::stdio()).await?;
-    service.waiting().await?;
-    Ok(())
+    super::owner_multi::serve_bindings(vec![binding]).await
 }
 
 /// Run the protected native owner under an OS supervisor without an MCP transport.

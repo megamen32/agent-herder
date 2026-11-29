@@ -178,6 +178,9 @@ impl Archive<'_> {
         options: &ExportOptions,
     ) -> Result<Value, &'static str> {
         let budget = validate(options)?;
+        if options.observation_only {
+            return Ok(super::transcript_digest::observation(bytes, raw, status));
+        }
         let root = self.workspace;
         if !root.is_absolute() {
             return Err("workspace_unavailable");

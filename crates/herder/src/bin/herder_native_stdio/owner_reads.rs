@@ -85,6 +85,11 @@ pub async fn call(
                 && session["id"] == params["id"]
             {
                 raw["status"] = session["status"].clone();
+                raw["lastActivityAt"] = session["lastActivity"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|t| json!(t.timestamp_millis()))
+                    .unwrap_or(Value::Null);
                 raw["currentTask"] = session["currentTask"].clone();
             }
             Ok(raw)
@@ -229,6 +234,9 @@ fn handle(
                 raw["status"].as_str().unwrap_or("unknown"),
                 options,
             )?;
+            if options.observation_only {
+                return Ok(exported);
+            }
             exported["indexing"] = match ingest(identity, policy, instance, &canonical, &raw) {
                 Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
                 Err(code) => json!({"status":"not_indexed","code":code}),

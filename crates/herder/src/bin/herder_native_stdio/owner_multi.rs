@@ -79,14 +79,29 @@ impl MultiOwner {
     }
 }
 impl ServerHandler for MultiOwner {
-    fn get_info(&self) -> ServerConfig { self.primary().server.get_info() }
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.primary().server.get_tool(name)
+    }
+    fn get_info(&self) -> ServerConfig {
+        self.primary().server.get_info()
+    }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.primary().server.supported_protocol_versions()
     }
     async fn list_tools(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
         self.primary().server.list_tools(request, ctx).await
     }
-    async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "watch" {
+            return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
+        }
+        if self.bindings.len() == 1 {
+            return self.bindings[0].server.call_tool(request, ctx).await;
+        }
         let args = request.arguments.as_ref();
         if request.name.as_ref() == "export" {
             let Some(id) = args
@@ -359,7 +374,14 @@ impl ServerHandler for MultiOwner {
         }
         Ok(CallToolResult::structured(value).into())
     }
-    async fn get_task(&self, request: GetTaskParams, ctx: RequestContext<RoleServer>) -> Result<GetTaskResult, ErrorData> {
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        if self.bindings.len() == 1 {
+            return self.bindings[0].server.get_task(request, ctx).await;
+        }
         let mut owner = None;
         for binding in &self.bindings {
             if binding.server.has_task(&request.task_id).map_err(|_| unavailable())? {
@@ -414,6 +436,15 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
     }
     registry.configure(bindings.iter().map(|b|b.source.clone()).collect())?;
     herder::application::scoped_stop::automation_driver::start(bindings.iter().map(BoundOwner::driver_owner).collect())?;
-    MultiOwner { bindings }.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    serve_bindings(bindings).await
+}
+pub(super) async fn serve_bindings(
+    bindings: Vec<BoundOwner>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    MultiOwner { bindings }
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
     Ok(())
 }

@@ -166,6 +166,7 @@ fn claude_stdio_connector_contract() {
         "resume",
         "stop",
         "search",
+        "watch",
         "export",
         "automation",
         "resource",
@@ -419,6 +420,13 @@ fn export_resolves_peer_before_writing() {
             .is_file()
     );
     assert!(!home.root.join(".agent-herder/transcripts").exists());
+    let goal = json!({"action":"pin","sessionId":"remote-thread","goal":"Check peer result"});
+    let pins = client.call("watch", goal, false);
+    assert_eq!(pins["pins"][0]["target"]["hostId"], "peer");
+    let status = client.call("watch", json!({"action":"status"}), false);
+    assert_eq!(status["pins"][0]["state"], "idle", "{status}");
+    assert_eq!(status["pins"][0]["lastResult"]["counts"]["messages"], 0);
+
     drop(client);
     let mut offline = Client::open_with_peers(&home, None, Some(json!({"peer":["/bin/false"]})));
     let e = offline.call(
@@ -428,4 +436,137 @@ fn export_resolves_peer_before_writing() {
     );
     assert_eq!(e["code"], "owner_unreachable");
     assert_eq!(e["host"], "peer");
+}
+
+#[test]
+#[ignore = "requires separately built HERDER_COMPAT_BINARY"]
+fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
+    let a = Fixture::new();
+    fs::write(
+        &a.profile,
+        codex_fixture_profile(&a, "watch-thread").to_string(),
+    )
+    .unwrap();
+    let mut c = Client::open(&a, None);
+    c.create("codex-test", "watch-create");
+    let dir = a.root.join("sessions");
+    fs::create_dir(&dir).unwrap();
+    let records = [
+        json!({"type":"session_meta","payload":{"id":"watch-thread"}}),
+        json!({"timestamp":"2026-11-01T00:00:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"text":"Job finished"}]}}),
+        json!({"timestamp":"2026-11-01T00:01:00Z","type":"event_msg","payload":{"type":"task_complete"}}),
+    ];
+    fs::write(
+        dir.join("fixture.jsonl"),
+        records.map(|v| v.to_string()).join("\n"),
+    )
+    .unwrap();
+    let pin = json!({"action":"pin","sessionId":"watch-thread","goal":"Inspect result","note":"worker A"});
+    let first = c.call("watch", pin.clone(), false);
+    assert_eq!(c.call("watch", pin, false), first);
+    let target = first["pins"][0]["target"].clone();
+    let offline = json!({"hostId":"offline","harness":"codex","nativeSessionId":"away"});
+    c.call(
+        "watch",
+        json!({"action":"pin","target":offline,"goal":"check remote worker"}),
+        false,
+    );
+    drop(c);
+    let mut c = Client::open_with_peers(&a, None, Some(json!({"offline":["/bin/false"]})));
+    let status = c.call("watch", json!({"action":"status"}), false);
+    assert_eq!(
+        status["counts"],
+        json!({"completed":1,"owner_unreachable":1}),
+        "{status}"
+    );
+    assert_eq!(status["pins"][0]["finishedUnreported"], true);
+    assert_eq!(status["pins"][0]["lastResult"]["assistant"], "Job finished");
+    assert_eq!(status["pins"][0]["lastActivityAt"], 1793491260000_i64);
+    assert_eq!(status["attention"], json!([0]));
+    assert!(!a.root.join(".agent-herder/transcripts").exists());
+    c.call(
+        "watch",
+        json!({"action":"mark_reported","targets":[target]}),
+        false,
+    );
+    assert_eq!(
+        c.call("watch", json!({"action":"status"}), false)["attention"],
+        json!([])
+    );
+    assert_eq!(
+        c.call("watch", json!({"action":"list","list":"elsewhere"}), false)["pins"],
+        json!([])
+    );
+    drop(c);
+    let mut b = Fixture::new();
+    b.profile = a.root.join("watch-other.json");
+    let mut profile = codex_fixture_profile(&b, "other-thread");
+    profile["database"] = json!(a.db);
+    profile["gate"] = json!(a.gate);
+    profile["owner"]["principal"] = json!("owner-b");
+    fs::write(&b.profile, profile.to_string()).unwrap();
+    let mut other = Client::open(&b, None);
+    assert_eq!(
+        other.call("watch", json!({"action":"list"}), false)["pins"],
+        json!([])
+    );
+    other.call("watch", json!({"action":"unpin","target":target}), false);
+    other.call("watch", json!({"action":"mark_reported"}), false);
+    drop(other);
+    let mut c = Client::open(&a, None);
+    let pins = c.call("watch", json!({"action":"list"}), false);
+    assert_eq!(pins["pins"].as_array().unwrap().len(), 2);
+    assert!(pins["pins"][1]["lastReportedAt"].is_null());
+    c.call("watch", json!({"action":"unpin","target":target}), false);
+    assert_eq!(
+        c.call("watch", json!({"action":"unpin","target":offline}), false)["pins"],
+        json!([])
+    );
+}
+
+#[test]
+#[ignore = "requires two explicitly selected local rollouts and an isolated native Codex executable"]
+fn watchlist_read_only_rollout_example() {
+    use std::path::PathBuf;
+    let paths: Vec<PathBuf> =
+        serde_json::from_str(&std::env::var("HERDER_WATCH_EXAMPLE_FILES").unwrap()).unwrap();
+    assert!((2..=3).contains(&paths.len()));
+    let f = Fixture::new();
+    let exe = std::env::var("HERDER_TEST_CODEX_BIN").unwrap();
+    let host = std::env::var("HERDER_WATCH_EXAMPLE_HOST").unwrap();
+    let profile = json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"watch-example","node":host,"instance":"local-snapshot","executable":exe,"code_home":f.root,"cwd":f.root}});
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let mut ids = Vec::new();
+    for path in paths {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let date = name
+            .strip_prefix("rollout-")
+            .unwrap()
+            .get(..10)
+            .unwrap()
+            .replace('-', "/");
+        let directory = f.root.join("sessions").join(date);
+        fs::create_dir_all(&directory).unwrap();
+        let snapshot = directory.join(name);
+        fs::copy(&path, &snapshot).unwrap();
+        let first = BufReader::new(File::open(snapshot).unwrap())
+            .lines()
+            .next()
+            .unwrap()
+            .unwrap();
+        let record: Value = serde_json::from_str(&first).unwrap();
+        ids.push(record["payload"]["id"].as_str().unwrap().to_owned());
+    }
+    let mut c = Client::open(&f, None);
+    for (i, id) in ids.iter().enumerate() {
+        c.call("session",json!({"action":"register","instance_ref":"local-snapshot","native_session_id":id,"request_key":format!("example-{i}")}),false);
+        c.call("watch",json!({"action":"pin","sessionId":id,"goal":"Review completed local session","note":"Read-only rollout snapshot"}),false);
+    }
+    let status = c.call("watch", json!({"action":"status"}), false);
+    assert_eq!(status["counts"]["completed"], ids.len());
+    fs::write(
+        std::env::var("HERDER_WATCH_EXAMPLE_OUTPUT").unwrap(),
+        serde_json::to_vec_pretty(&status).unwrap(),
+    )
+    .unwrap();
 }

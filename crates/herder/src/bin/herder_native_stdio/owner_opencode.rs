@@ -36,7 +36,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use std::{sync::Arc, time::Duration};
 struct Messages(Arc<AhapOpenCode>);
 impl ScopedMessageReader for Messages {
@@ -156,7 +155,11 @@ impl ApplicationPort for App {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if let Some(result) = self.policy.discover_instance(identity, &request, Some(self.adapter.capabilities())) {
+            let request = request.into_owner_read();
+            if let Some(result) =
+                self.policy
+                    .discover_instance(identity, &request, Some(self.adapter.capabilities()))
+            {
                 return Some(result);
             }
             if let catalog::Request::Automation(catalog::Automation::WaitStatus {
@@ -443,13 +446,7 @@ pub struct BoundOwner {
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let binding = build(opened)?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    binding
-        .server
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+    super::owner_multi::serve_bindings(vec![binding]).await
 }
 
 pub(super) fn open_adapter(

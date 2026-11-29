@@ -11,6 +11,9 @@ mod owner_unavailable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "herder_native_stdio/owner_multi.rs"]
 mod owner_multi;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "herder_native_stdio/owner_watch.rs"]
+mod owner_watch;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "herder_native_stdio/owner_reads.rs"]

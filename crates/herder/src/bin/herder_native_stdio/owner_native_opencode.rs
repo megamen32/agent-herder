@@ -53,7 +53,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use serde_json::json;
 use std::{
     future::Future,
@@ -439,7 +438,7 @@ impl OwnerApp {
                 None => "unknown",
             }
         };
-        let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-api","location":format!("/api/session/{}/message",address.native_session_id),"format":"json-pages"},"timestampCoverage":"partial","complete":true});
+        let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-api","location":format!("/api/session/{}/message",address.native_session_id),"format":"json-pages"},"finishedAt":session.time.archived.map(|t|t as i64),"lastActivityAt":session.time.updated as i64,"timestampCoverage":"partial","complete":true});
         super::transcript_archive::Archive {
             workspace: &self.workspace,
             harness: "opencode",
@@ -458,6 +457,7 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            let request = request.into_owner_read();
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
                 format,
@@ -750,11 +750,5 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     let binding = build(opened, registry.clone()).await?;
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    binding
-        .server
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+    super::owner_multi::serve_bindings(vec![binding]).await
 }

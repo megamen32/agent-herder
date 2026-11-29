@@ -5,6 +5,9 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 pub(super) struct Records {
     rows: Vec<(usize, usize, String, String)>,
+    activity: Option<i64>,
+    event: Option<&'static str>,
+    finished: Option<i64>,
     malformed: usize,
     tools: usize,
     errors: usize,
@@ -35,6 +38,29 @@ impl Records {
         }
         let payload = row.get("payload").unwrap_or(row);
         let kind = payload["type"].as_str().unwrap_or("");
+        let completed = payload["time"]["completed"].as_f64().map(|t| t as i64);
+        let stamp = row["timestamp"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.timestamp_millis())
+            .or(completed)
+            .or_else(|| payload["time"]["created"].as_f64().map(|t| t as i64));
+        self.activity = self.activity.max(stamp);
+        let event = match kind {
+            "task_started" | "turn_started" | "user_message" => Some("running"),
+            "user" => Some("running"),
+            "assistant" if !payload["error"].is_null() => Some("failed"),
+            "assistant" if completed.is_some() && payload["finish"] == "stop" => Some("completed"),
+            "message" if payload["role"] == "user" => Some("running"),
+            "task_complete" | "turn_completed" => Some("completed"),
+            "turn_aborted" => Some("stopped"),
+            "task_failed" | "turn_failed" => Some("failed"),
+            _ => None,
+        };
+        if let Some(event) = event {
+            self.event = Some(event);
+            self.finished = if event == "running" { None } else { stamp };
+        }
         // Codex event_msg user_message/agent_message mirror response_item messages.
         if matches!(kind, "function_call" | "custom_tool_call" | "tool_use") {
             self.tools += 1;
@@ -119,6 +145,23 @@ pub(super) fn parse(bytes: &[u8]) -> Records {
         }
     }
     records
+}
+/// Read-only watch projection over the same parsed native records as export.
+pub(super) fn observation(bytes: &[u8], raw: &Value, status: &str) -> Value {
+    let records = parse_document(bytes, raw["source"]["format"].as_str().unwrap_or(""));
+    let messages = records
+        .rows
+        .iter()
+        .filter(|(_, _, role, _)| !role.is_empty())
+        .count();
+    let last = records
+        .rows
+        .iter()
+        .rev()
+        .find(|(_, _, role, _)| role == "assistant");
+    json!({"status":status,"event":records.event,"finishedAt":raw["finishedAt"].as_i64().or(records.finished),"lastActivityAt":records.activity.or_else(||raw["lastActivityAt"].as_i64()),
+        "assistant":last.map(|(_,_,_,s)|herder::application::scoped_stop::watchlist::excerpt(s,160)),
+        "counts":{"messages":messages,"toolCalls":records.tools,"errors":records.errors}})
 }
 fn words(text: &str) -> impl Iterator<Item = String> + '_ {
     text.split(|c: char| !c.is_alphanumeric())
@@ -250,6 +293,15 @@ pub(super) fn digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn watch_snapshot_uses_native_opencode_finish_time() {
+        let bytes=br#"{"data":[{"type":"user","text":"go","time":{"created":200}},{"type":"assistant","content":[{"type":"text","text":"done"}],"time":{"created":300,"completed":400.5},"finish":"stop"}]}"#;
+        let raw = json!({"source":{"format":"json-pages"}});
+        let result = observation(bytes, &raw, "idle");
+        assert_eq!(result["event"], "completed");
+        assert_eq!(result["finishedAt"], 400);
+        assert_eq!(result["assistant"], "done");
+    }
     #[test]
     fn budget_ranking_and_malformed_records() {
         for (bytes, expected) in [(b"".as_slice(), 0), (b"bad\n", 1), (b"{}\nbad\n", 1)] {

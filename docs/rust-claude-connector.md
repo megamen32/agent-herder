@@ -31,7 +31,7 @@ For example, a caller hard-coding list_agents must adopt sessions.list.
 2. Follow tools/list until nextCursor is absent. Each inputSchema has an
    object root. Native action branches retain oneOf and reject extra fields.
    The native names are discover, sessions, session, create, deliver, resume,
-   stop, search, export, automation, resource, configure, permission and
+   stop, search, export, watch, automation, resource, configure, permission and
    human_request. The last page adds compat_task for Tasks, compat_skill for
    Skills and compat_changes for Resources according to upstream capabilities.
    The tested owner advertises only compat_task. See crates/herder-compat/src/edge.rs:40

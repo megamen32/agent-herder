@@ -135,6 +135,12 @@ impl LegacyEdge {
         &self,
         request: CallToolRequestParams,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "watch"
+            && let Some(mesh) = &self.mesh
+            && let Some(result) = mesh.watch(&self.upstream, request.clone()).await
+        {
+            return Ok(result);
+        }
         if request.name.as_ref() == "export"
             && request
                 .arguments

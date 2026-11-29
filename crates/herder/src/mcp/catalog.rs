@@ -41,7 +41,7 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        pub const TOOL_NAMES: [&str; 14] = [$($name),*];
+        pub const TOOL_NAMES: [&str; 15] = [$($name),*];
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),* }
         pub fn discovery() -> Vec<ToolDefinition> {
@@ -114,12 +114,13 @@ pub enum DispatchError {
 catalog! {
     "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects"], mutate: [] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
-    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve"], mutate: ["archive", "register", "workspace"] },
+    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot"], mutate: ["archive", "register", "workspace"] },
     "create" => Create(Create) { read: [], mutate: ["create"] },
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
     "stop" => Stop(Stop) { read: [], mutate: ["stop"] },
     "search" => Search(Search) { read: ["search"], mutate: [] },
+    "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
     "resource" => Resource(Resource) { read: ["list", "get"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind"] },
@@ -220,6 +221,7 @@ pub struct SessionWorkspace {
     pub purpose: Option<String>,
 }
 actions!(Session {
+    WatchSnapshot {session_ref:String},
     Resolve { harness: String, native_session_id: String, node_ref: Option<String> },
     Archive { session_ref: String, request_key: String },
     Recent { session_ref: String, cursor: Option<String> },
@@ -247,6 +249,37 @@ actions!(Deliver {
 });
 actions!(Resume { Resume { session_ref: String, request_key: String } });
 actions!(Stop { Stop { session_ref: String, request_key: String } });
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Watch {
+    Pin {
+        list: Option<String>,
+        target: Option<DeliveryPeer>,
+        session_id: Option<String>,
+        goal: String,
+        note: Option<String>,
+    },
+    Unpin {
+        list: Option<String>,
+        target: DeliveryPeer,
+    },
+    List {
+        list: Option<String>,
+    },
+    Status {
+        list: Option<String>,
+        stalled_minutes: Option<u32>,
+    },
+    MarkReported {
+        list: Option<String>,
+        targets: Option<Vec<DeliveryPeer>>,
+    },
+}
 actions!(Search { Search { query: String, project_ref: Option<String>, cursor: Option<String> } });
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -262,6 +295,8 @@ pub struct ExportOptions {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub inline: bool,
+    #[serde(skip)]
+    pub observation_only: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -275,6 +310,24 @@ pub enum Export {
         options: ExportOptions,
     },
 }
+impl Request {
+    /// Share native source access and its ACLs. The public export always archives.
+    pub fn into_owner_read(self) -> Self {
+        if let Self::Session(Session::WatchSnapshot { session_ref }) = self {
+            Self::Export(Export::Export {
+                session_ref,
+                format: ExportFormat::Native,
+                options: ExportOptions {
+                    observation_only: true,
+                    ..Default::default()
+                },
+            })
+        } else {
+            self
+        }
+    }
+}
+
 fn native_format() -> ExportFormat {
     ExportFormat::Native
 }
@@ -450,9 +503,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exactly_fourteen_unique_names_and_no_legacy_workspace() {
+    fn catalog_has_exactly_fifteen_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
         assert!(names.contains(&"resource"));
         assert!(!names.contains(&"workspace"));
     }
@@ -477,6 +530,24 @@ mod tests {
                 json!({"action":"set_session","session_ref":"s","settings":{"reasoningEffort":"low"}}),
                 Access::Mutate,
             ),
+            (
+                "watch",
+                json!({"action":"pin","sessionId":"s","goal":"finish"}),
+                Access::Mutate,
+            ),
+            (
+                "watch",
+                json!({"action":"unpin","target":{"hostId":"h","harness":"codex","nativeSessionId":"s"}}),
+                Access::Mutate,
+            ),
+            (
+                "session",
+                json!({"action":"watch_snapshot","session_ref":"s"}),
+                Access::Read,
+            ),
+            ("watch", json!({"action":"list"}), Access::Read),
+            ("watch", json!({"action":"status"}), Access::Read),
+            ("watch", json!({"action":"mark_reported"}), Access::Mutate),
             ("sessions", json!({"action":"list"}), Access::Read),
             (
                 "sessions",
@@ -651,7 +722,7 @@ mod tests {
             ),
         ];
         let tools = discovery();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         for tool in &tools {
             let branches = tool.input_schema["oneOf"].as_array().expect(tool.name);
             let mut advertised = std::collections::BTreeSet::new();

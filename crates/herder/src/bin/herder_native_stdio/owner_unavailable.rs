@@ -69,6 +69,7 @@ impl ApplicationPort for App {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            let request = request.into_owner_read();
             if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
                 if result.is_error != Some(true) {
                     if let Some(mut data) = result.structured_content.take() {

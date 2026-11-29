@@ -1,7 +1,7 @@
 //! Removable legacy MCP edge for unchanged clients.
 //!
 //! This crate is intentionally downstream of `herder`; the native server and
-//! its 14-tool catalog do not depend on compatibility code.
+//! its native tool catalog do not depend on compatibility code.
 
 pub mod contract;
 pub mod error;

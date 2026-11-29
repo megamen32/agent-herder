@@ -235,6 +235,7 @@ pub struct ScopedAuthority {
     migration_epoch: Option<String>,
 }
 mod index_snapshot;
+pub mod watchlist;
 impl ScopedAuthority {
     pub fn new(db: PathBuf, gate: PathBuf, generation: String) -> Result<Self, GateError> {
         if !db.is_absolute()

@@ -86,6 +86,198 @@ impl Mesh {
         }
         Ok(Self { routes })
     }
+    async fn observe(
+        &self,
+        local: &Peer<RoleClient>,
+        host: &str,
+        harness: &str,
+        id: &str,
+    ) -> Result<Value, String> {
+        let peer = match self.routes.get(host) {
+            Some(route) => route.peer().await.ok_or("owner_unreachable")?,
+            None => {
+                let discovered = read(local, "discover", json!({"action":"instances"})).await?;
+                if !discovered["instances"]
+                    .as_array()
+                    .ok_or("invalid_owner_response")?
+                    .iter()
+                    .any(|i| i["node_ref"] == host)
+                {
+                    return Err("owner_unreachable".into());
+                }
+                local.clone()
+            }
+        };
+        let resolved = read(
+            &peer,
+            "session",
+            json!({"action":"resolve","node_ref":host,"harness":harness,"native_session_id":id}),
+        )
+        .await?;
+        if resolved["owner"]["node_ref"] != host
+            || resolved["owner"]["harness"] != harness
+            || resolved["owner"]["native_session_id"] != id
+        {
+            return Err("owner_profile_mismatch".into());
+        }
+        let session = resolved["session_ref"]
+            .as_str()
+            .ok_or("invalid_owner_response")?;
+        read(
+            &peer,
+            "session",
+            json!({"action":"watch_snapshot","session_ref":session}),
+        )
+        .await
+    }
+    async fn locate(
+        &self,
+        local: &Peer<RoleClient>,
+        id: &str,
+        hint: Option<&str>,
+    ) -> Result<Option<(String, String, Peer<RoleClient>)>, CallToolResponse> {
+        let mut candidates = Vec::new();
+        if !hint.is_some_and(|h| self.routes.contains_key(h)) {
+            candidates.push((None, local.clone()));
+        }
+        for (host, route) in &self.routes {
+            if hint.is_some_and(|h| h != host) {
+                continue;
+            }
+            let Some(peer) = route.peer().await else {
+                return Err(refused("owner_unreachable", host));
+            };
+            candidates.push((Some(host.as_str()), peer));
+        }
+        let mut owner = None;
+        for (expected, peer) in candidates {
+            let host = expected.or(hint).unwrap_or("local");
+            let rows = match read(&peer, "discover", json!({"action":"instances"})).await {
+                Ok(v) => v,
+                Err(code) => return Err(refused(&code, host)),
+            };
+            let Some(instances) = rows["instances"].as_array() else {
+                return Err(refused("invalid_owner_response", host));
+            };
+            let mut scopes = BTreeSet::new();
+            for row in instances {
+                let (Some(node), Some(harness)) =
+                    (row["node_ref"].as_str(), row["harness"].as_str())
+                else {
+                    return Err(refused("invalid_owner_response", host));
+                };
+                if expected.is_some_and(|h| h != node) {
+                    return Err(refused("owner_profile_mismatch", host));
+                }
+                if hint.is_none_or(|h| h == node) {
+                    scopes.insert((node, harness));
+                }
+            }
+            for (node, harness) in scopes {
+                match read(&peer,"session",json!({"action":"resolve","native_session_id":id,"harness":harness,"node_ref":node})).await{
+                    Ok(v) if v["owner"]["node_ref"]==node && v["owner"]["native_session_id"]==id=>{
+                        if owner.is_some(){return Err(refused("ambiguous_native_identity",node))}
+                        owner=Some((node.to_owned(),harness.to_owned(),peer.clone()));
+                    }
+                    Ok(_)=>return Err(refused("invalid_owner_response",node)),
+                    Err(e) if e=="native_session_not_registered"=>{},
+                    Err(e)=>return Err(refused(&e,node)),
+                }
+            }
+        }
+        Ok(owner)
+    }
+    pub async fn watch(
+        &self,
+        local: &Peer<RoleClient>,
+        request: CallToolRequestParams,
+    ) -> Option<CallToolResponse> {
+        use herder::{
+            application::scoped_stop::watchlist::{PIN_LIMIT, Pin, list_name, report},
+            mcp::catalog::{self, Watch},
+        };
+        let args = request.arguments.as_ref()?;
+        let catalog::Request::Watch(action) =
+            catalog::dispatch("watch", Value::Object(args.clone()))
+                .ok()?
+                .request
+        else {
+            return None;
+        };
+        let list = match list_name(&action) {
+            Ok(name) => name,
+            Err(e) => return Some(refused(e, "local")),
+        };
+        match &action {
+            Watch::Pin {
+                session_id: Some(id),
+                target: None,
+                ..
+            } => {
+                let (host, harness, _) = match self.locate(local, id, None).await {
+                    Ok(Some(owner)) => owner,
+                    Ok(None) => return Some(refused("session_unavailable", "mesh")),
+                    Err(e) => return Some(e),
+                };
+                let mut args = args.clone();
+                args.remove("sessionId");
+                args.insert(
+                    "target".into(),
+                    json!({"hostId":host,"harness":harness,"nativeSessionId":id}),
+                );
+                let forwarded = CallToolRequestParams::new("watch").with_arguments(args);
+                Some(
+                    local
+                        .call_tool_once(forwarded)
+                        .await
+                        .unwrap_or_else(|_| refused("owner_unreachable", "local")),
+                )
+            }
+            Watch::Status {
+                stalled_minutes, ..
+            } => {
+                let minutes = stalled_minutes.unwrap_or(30);
+                if !(1..=525600).contains(&minutes) {
+                    return Some(refused("invalid_stalled_minutes", "local"));
+                }
+                let stored = match read(local, "watch", json!({"action":"list","list":list})).await
+                {
+                    Ok(v) => v,
+                    Err(e) => return Some(refused(&e, "local")),
+                };
+                let Ok(pins) = serde_json::from_value::<Vec<Pin>>(stored["pins"].clone()) else {
+                    return Some(refused("invalid_watch_store", "local"));
+                };
+                if pins.len() > PIN_LIMIT {
+                    return Some(refused("invalid_watch_store", "local"));
+                }
+                let rows = pins.into_iter().map(|pin| async move {
+                    let target = &pin.target;
+                    let observation = self
+                        .observe(
+                            local,
+                            &target.host_id,
+                            &target.harness,
+                            &target.native_session_id,
+                        )
+                        .await;
+                    (
+                        pin,
+                        herder::application::scoped_stop::watchlist::observation_result(
+                            observation,
+                        ),
+                    )
+                });
+                let rows = futures_util::future::join_all(rows).await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_millis() as i64;
+                Some(CallToolResult::structured(report(list, rows, minutes, now)).into())
+            }
+            _ => None,
+        }
+    }
     pub async fn export(
         &self,
         local: &Peer<RoleClient>,
@@ -98,57 +290,10 @@ impl Mesh {
             return refused("invalid_request", "local");
         };
         let hint = args.get("hostId").and_then(Value::as_str);
-        let mut candidates = Vec::new();
-        if !hint.is_some_and(|h| self.routes.contains_key(h)) {
-            candidates.push((None, local.clone()));
-        }
-        for (host, route) in &self.routes {
-            if hint.is_some_and(|h| h != host) {
-                continue;
-            }
-            let Some(peer) = route.peer().await else {
-                return refused("owner_unreachable", host);
-            };
-            candidates.push((Some(host.as_str()), peer));
-        }
-        let mut owner = None;
-        for (expected, peer) in candidates {
-            let host = expected.or(hint).unwrap_or("local");
-            let rows = match read(&peer, "discover", json!({"action":"instances"})).await {
-                Ok(v) => v,
-                Err(code) => return refused(&code, host),
-            };
-            let Some(instances) = rows["instances"].as_array() else {
-                return refused("invalid_owner_response", host);
-            };
-            let mut scopes = BTreeSet::new();
-            for row in instances {
-                let (Some(node), Some(harness)) =
-                    (row["node_ref"].as_str(), row["harness"].as_str())
-                else {
-                    return refused("invalid_owner_response", host);
-                };
-                if expected.is_some_and(|h| h != node) {
-                    return refused("owner_profile_mismatch", host);
-                }
-                if hint.is_none_or(|h| h == node) {
-                    scopes.insert((node, harness));
-                }
-            }
-            for (node, harness) in scopes {
-                match read(&peer,"session",json!({"action":"resolve","native_session_id":id,"harness":harness,"node_ref":node})).await{
-                    Ok(v) if v["owner"]["node_ref"]==node && v["owner"]["native_session_id"]==id=>{
-                        if owner.is_some(){return refused("ambiguous_native_identity",node)}
-                        owner=Some((node.to_owned(),peer.clone()));
-                    }
-                    Ok(_)=>return refused("invalid_owner_response",node),
-                    Err(e) if e=="native_session_not_registered"=>{},
-                    Err(e)=>return refused(&e,node),
-                }
-            }
-        }
-        let Some((host, peer)) = owner else {
-            return refused("session_unavailable", hint.unwrap_or("mesh"));
+        let (host, _, peer) = match self.locate(local, id, hint).await {
+            Ok(Some(owner)) => owner,
+            Ok(None) => return refused("session_unavailable", hint.unwrap_or("mesh")),
+            Err(e) => return e,
         };
         let mut request = request;
         request
