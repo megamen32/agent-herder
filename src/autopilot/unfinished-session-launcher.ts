@@ -1,3 +1,4 @@
+import { nextQuotaProbeMs, quotaBackoffMs } from "../core/autopilot/quota-probe.js";
 import { installedLocalRecovery } from "../host-local-recovery.js";
 import { processWaitBlocks, type ProcessWaitSource } from "../process-wait-gate.js";
 import { probeRecoveryModelQuota, type RecoveryModelQuota } from "../model-quota.js";
@@ -705,10 +706,6 @@ async function readOpenCodeOperatorContinuationSnapshot(
   } catch {
     return null;
   }
-}
-
-function quotaBackoffMs(attempts: number): number {
-  return Math.min(5 * 60_000, 30_000 * (2 ** Math.max(0, Math.min(3, attempts - 1))));
 }
 
 function confirmedQuotaFailureText(value: unknown): boolean {
@@ -1853,11 +1850,12 @@ export class UnfinishedSessionStore {
         quota.reasonCode = "candidate_exhausted";
         record.state = "exhausted";
       }
-      const resetMs = Date.parse(resetAt ?? "");
-      // A skipped model's reset cannot delay an independent next candidate.
-      quota.nextAttemptAt = new Date(hasNextCandidate ? now.getTime()
-        : Number.isFinite(resetMs) && resetMs > now.getTime()
-          ? Math.min(resetMs, now.getTime() + 15 * 60_000) : now.getTime() + quotaBackoffMs(quota.attempts + 1)).toISOString();
+      quota.nextAttemptAt = new Date(nextQuotaProbeMs({
+        hasNextCandidate,
+        nowMs: now.getTime(),
+        resetMs: Date.parse(resetAt ?? ""),
+        attempts: quota.attempts,
+      })).toISOString();
       quota.revision += 1;
       quota.updatedAt = now.toISOString();
       record.nextAttemptAt = quota.state === "waiting" ? quota.nextAttemptAt : undefined;
