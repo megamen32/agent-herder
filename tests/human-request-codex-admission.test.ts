@@ -35,7 +35,7 @@ async function fixture(active = false, malformedAck = false, quotaUsedPercent = 
   const requests: Array<{ method: string; params?: Record<string, unknown> }> = [];
   let ack!: () => void;
   let acked = false;
-  const thread = () => ({ id: "fixture-thread", cwd: dir, name: "Fixture", status: { type: turnId ? "active" : "idle" } });
+  const thread = () => ({ id: "fixture-thread", cwd: dir, name: "Fixture", modelProvider: "openai", status: { type: turnId ? "active" : "idle" } });
   ws.on("connection", (socket) => {
     connection = socket;
     socket.on("message", (raw) => {
