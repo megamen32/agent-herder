@@ -1,3 +1,5 @@
+import {chatInventory} from "../web/chat-inventory.js";
+import type {SessionSupervisor} from "../session-supervisor.js";
 import { taskFields } from "../mcp-tools/definitions.js";
 import {hostname} from 'node:os';
 import type {IncomingMessage,ServerResponse} from 'node:http';
@@ -6,10 +8,10 @@ import type {FleetCabinetService} from './fleet-service.js';
 import {fleetSessionControlSchema} from './fleet-session-control.js';
 const createSchema=z.object({hostId:z.string().min(1).max(512),harness:z.enum(['codex','zcode','opencode']),name:z.string().trim().min(1).max(128),cwd:z.string().min(1).max(4096),model:z.string().min(1).max(128).optional(),...taskFields,serviceTier:z.enum(['normal','fast']).optional(),inputId:z.string().min(1).max(256),project:z.string().trim().min(1).max(512).optional()}).strict();
 /** Invoke AFTER the existing HTTP authentication guard. Resolver binds the authenticated profile/user. */
-export function createFleetApiHandler(resolve:FleetCabinetService|((request:IncomingMessage)=>FleetCabinetService|Promise<FleetCabinetService>),localHostId=hostname()){
+export function createFleetApiHandler(resolve:FleetCabinetService|((request:IncomingMessage)=>FleetCabinetService|Promise<FleetCabinetService>),localHostId=hostname(),catalog?:()=>ReturnType<SessionSupervisor["listSessionsFast"]>){
  return async(request:IncomingMessage,response:ServerResponse):Promise<boolean>=>{
   const url=new URL(request.url??'/', 'http://localhost');
-  if(!['/api/fleet/hosts','/api/fleet/sessions','/api/fleet/search','/api/fleet/create','/api/fleet/session','/api/fleet/inventory','/api/fleet/control','/api/fleet/access'].includes(url.pathname))return false;
+  if(!['/api/fleet/chats','/api/fleet/hosts','/api/fleet/sessions','/api/fleet/search','/api/fleet/create','/api/fleet/session','/api/fleet/inventory','/api/fleet/control','/api/fleet/access'].includes(url.pathname))return false;
   const send=(status:number,value:unknown)=>{response.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});response.end(JSON.stringify(value));};
   // The access check asks whether the owner may use the cabinet at all. It
   // needs no cabinet of its own, so it is answered before one is resolved:
@@ -21,6 +23,9 @@ export function createFleetApiHandler(resolve:FleetCabinetService|((request:Inco
   }
   try{
    const service=typeof resolve==='function'?await resolve(request):resolve;
+   if(url.pathname==='/api/fleet/chats' && request.method==='GET' && catalog){
+    send(200,await chatInventory(url.searchParams,catalog(),service));return true;
+   }
    if(url.pathname==='/api/fleet/search'&&request.method==='GET'){
     const limit=url.searchParams.has('limit')?Number(url.searchParams.get('limit')):20;
     if(!Number.isInteger(limit)||limit<1||limit>100)throw new Error('search_limit_invalid');
