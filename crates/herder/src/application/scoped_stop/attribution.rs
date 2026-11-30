@@ -278,6 +278,16 @@ impl ScopedAuthority {
     }
 }
 
+
+impl ScopedAuthority {
+    /// Fence each short outbox transaction with the configured generation.
+    /// No network or harness call may run while this closure holds the gate.
+    pub fn callback_store<T>(&self, f: impl FnOnce(crate::store::Writer) -> T) -> Result<T, &'static str> {
+        let (_gate, writer) = self.lock().map_err(|_| "callback_store_busy")?;
+        Ok(f(writer))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,14 +314,5 @@ mod tests {
             let found = selected(scope,caller.map(peer).as_ref(),&rows);
             assert_eq!(found,expected.into_iter().map(String::from).collect());
         }
-    }
-}
-
-impl ScopedAuthority {
-    /// Fence each short outbox transaction with the configured generation.
-    /// No network or harness call may run while this closure holds the gate.
-    pub fn callback_store<T>(&self, f: impl FnOnce(crate::store::Writer) -> T) -> Result<T, &'static str> {
-        let (_gate, writer) = self.lock().map_err(|_| "callback_store_busy")?;
-        Ok(f(writer))
     }
 }

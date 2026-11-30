@@ -1461,6 +1461,59 @@ fn read_refusal(error: ReadError) -> SubmitError {
     SubmitError::DefinitelyNotSent { reason: error.0 }
 }
 
+
+impl CodexControl {
+    /// Reattach an authorized, idle parent selected by persisted creator lineage.
+    /// The external turn/start entry point still requires a controller binding.
+    pub fn reattach_callback_parent(&self, target: &SessionAddress) -> Result<(), SubmitError> {
+        if target.instance != self.instance || target.native_session_id.is_empty() {
+            return Err(not_sent("Callback parent instance mismatch"));
+        }
+        let id = &target.native_session_id;
+        let mut state = self.state.try_lock().map_err(|_| not_sent("Parent control busy"))?;
+        if state.owned_threads.contains(id) { return Ok(()); }
+        let deadline = Instant::now() + self.timeout;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let read = state.connection.request("thread/read", json!({"threadId":id,"includeTurns":true}), remaining())
+            .map_err(map_rpc_error)?;
+        let thread = &read["thread"];
+        if thread["id"] != *id || !is_quiescent(thread) {
+            return Err(not_sent("Callback parent is unavailable or busy"));
+        }
+        let last = thread["turns"].as_array().and_then(|turns| turns.last());
+        let last_id = last.and_then(|turn| required_string(turn,"id"))
+            .ok_or_else(|| not_sent("Missing parent turn boundary"))?;
+        if !matches!(last.and_then(|turn| turn["status"].as_str()), Some("completed"|"failed"|"interrupted")) {
+            return Err(not_sent("Parent turn is still active"));
+        }
+        let provider = required_string(thread, "modelProvider").ok_or_else(|| not_sent("Missing parent provider"))?;
+        let cwd = required_string(thread, "cwd").filter(|path| Path::new(path).is_absolute())
+            .ok_or_else(|| not_sent("Missing parent working directory"))?;
+        let mut params = json!({"threadId":id,"modelProvider":provider,"cwd":cwd});
+        if let Some(model) = required_string(thread, "model") { params["model"] = json!(model); }
+        let resumed = state.connection.request("thread/resume", params, remaining()).map_err(map_rpc_error)?;
+        let after = &resumed["thread"];
+        if after["id"] != *id || !is_quiescent(after) || after["cwd"] != cwd || resumed["modelProvider"] != provider
+            || after["turns"].as_array().and_then(|turns| turns.last()).and_then(|t| required_string(t,"id")) != Some(last_id) {
+            return Err(not_sent("Callback parent changed during reattach"));
+        }
+        state.owned_threads.insert(id.clone());
+        Ok(())
+    }
+}
+
+impl CodexControl {
+    /// Read events on the configured profile without loading or resuming the thread.
+    pub fn callback_thread(&self, target: &SessionAddress) -> Result<Value, SubmitError> {
+        if target.instance != self.instance { return Err(not_sent("Wrong callback instance")); }
+        let id = &target.native_session_id;
+        let mut state = self.state.try_lock().map_err(|_| not_sent("Control busy"))?;
+        let mut read = state.connection.request("thread/read", json!({"threadId":id,"includeTurns":true}), self.timeout).map_err(map_rpc_error)?;
+        if read["thread"]["id"] != *id { return Err(not_sent("Wrong callback thread")); }
+        Ok(read["thread"].take())
+    }
+}
+
 #[cfg(test)]
 #[path = "recovery_lineage_tests.rs"]
 mod lineage_tests;
@@ -2155,57 +2208,5 @@ for line in sys.stdin:
             drop(control);
             fs::remove_dir_all(root).unwrap();
         }
-    }
-}
-
-impl CodexControl {
-    /// Reattach an authorized, idle parent selected by persisted creator lineage.
-    /// The external turn/start entry point still requires a controller binding.
-    pub fn reattach_callback_parent(&self, target: &SessionAddress) -> Result<(), SubmitError> {
-        if target.instance != self.instance || target.native_session_id.is_empty() {
-            return Err(not_sent("Callback parent instance mismatch"));
-        }
-        let id = &target.native_session_id;
-        let mut state = self.state.try_lock().map_err(|_| not_sent("Parent control busy"))?;
-        if state.owned_threads.contains(id) { return Ok(()); }
-        let deadline = Instant::now() + self.timeout;
-        let remaining = || deadline.saturating_duration_since(Instant::now());
-        let read = state.connection.request("thread/read", json!({"threadId":id,"includeTurns":true}), remaining())
-            .map_err(map_rpc_error)?;
-        let thread = &read["thread"];
-        if thread["id"] != *id || !is_quiescent(thread) {
-            return Err(not_sent("Callback parent is unavailable or busy"));
-        }
-        let last = thread["turns"].as_array().and_then(|turns| turns.last());
-        let last_id = last.and_then(|turn| required_string(turn,"id"))
-            .ok_or_else(|| not_sent("Missing parent turn boundary"))?;
-        if !matches!(last.and_then(|turn| turn["status"].as_str()), Some("completed"|"failed"|"interrupted")) {
-            return Err(not_sent("Parent turn is still active"));
-        }
-        let provider = required_string(thread, "modelProvider").ok_or_else(|| not_sent("Missing parent provider"))?;
-        let cwd = required_string(thread, "cwd").filter(|path| Path::new(path).is_absolute())
-            .ok_or_else(|| not_sent("Missing parent working directory"))?;
-        let mut params = json!({"threadId":id,"modelProvider":provider,"cwd":cwd});
-        if let Some(model) = required_string(thread, "model") { params["model"] = json!(model); }
-        let resumed = state.connection.request("thread/resume", params, remaining()).map_err(map_rpc_error)?;
-        let after = &resumed["thread"];
-        if after["id"] != *id || !is_quiescent(after) || after["cwd"] != cwd || resumed["modelProvider"] != provider
-            || after["turns"].as_array().and_then(|turns| turns.last()).and_then(|t| required_string(t,"id")) != Some(last_id) {
-            return Err(not_sent("Callback parent changed during reattach"));
-        }
-        state.owned_threads.insert(id.clone());
-        Ok(())
-    }
-}
-
-impl CodexControl {
-    /// Read events on the configured profile without loading or resuming the thread.
-    pub fn callback_thread(&self, target: &SessionAddress) -> Result<Value, SubmitError> {
-        if target.instance != self.instance { return Err(not_sent("Wrong callback instance")); }
-        let id = &target.native_session_id;
-        let mut state = self.state.try_lock().map_err(|_| not_sent("Control busy"))?;
-        let mut read = state.connection.request("thread/read", json!({"threadId":id,"includeTurns":true}), self.timeout).map_err(map_rpc_error)?;
-        if read["thread"]["id"] != *id { return Err(not_sent("Wrong callback thread")); }
-        Ok(read["thread"].take())
     }
 }

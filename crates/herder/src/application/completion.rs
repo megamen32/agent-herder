@@ -54,6 +54,12 @@ pub struct CompletionCore<F> {
     writer: Writer,
     clock: F,
 }
+#[derive(Debug)]
+pub enum OutboxError {
+    StoreUnavailable,
+    LeaseUnavailable,
+}
+
 const SCOPE: &str = "completion-outbox-v1";
 const MAX_ATTEMPTS: u8 = 8;
 
@@ -73,29 +79,29 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         Self { writer, clock }
     }
 
-    fn load(&self, key: &str) -> Result<Option<(u64, Record)>, ()> {
+    fn load(&self, key: &str) -> Result<Option<(u64, Record)>, OutboxError> {
         self.writer
             .get_setting_versioned(SCOPE, key)
-            .map_err(|_| ())?
+            .map_err(|_| OutboxError::StoreUnavailable)?
             .map(|(revision, raw)| {
                 serde_json::from_str(&raw)
                     .map(|record| (revision, record))
-                    .map_err(|_| ())
+                    .map_err(|_| OutboxError::StoreUnavailable)
             })
             .transpose()
     }
-    fn update(&mut self, key: &str, revision: u64, record: &Record) -> Result<bool, ()> {
-        let raw = serde_json::to_string(record).map_err(|_| ())?;
+    fn update(&mut self, key: &str, revision: u64, record: &Record) -> Result<bool, OutboxError> {
+        let raw = serde_json::to_string(record).map_err(|_| OutboxError::StoreUnavailable)?;
         self.writer
             .compare_and_set_setting(SCOPE, key, revision, &raw, &(self.clock)().to_string())
-            .map_err(|_| ())
+            .map_err(|_| OutboxError::StoreUnavailable)
     }
 
     pub fn accept_payload(
         &mut self,
         event: &ChildCompletion,
         payload: Value,
-    ) -> Result<Admission, ()> {
+    ) -> Result<Admission, OutboxError> {
         let Some(parent) = event.parent.as_ref() else {
             return Ok(Admission::Invalid);
         };
@@ -130,12 +136,12 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             finished: false,
             receipt: None,
         };
-        let raw = serde_json::to_string(&record).map_err(|_| ())?;
+        let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
         Ok(
             match self
                 .writer
                 .put_setting_once(SCOPE, &key, &raw, &(self.clock)().to_string())
-                .map_err(|_| ())?
+                .map_err(|_| OutboxError::StoreUnavailable)?
             {
                 SettingAdmission::Stored => Admission::Accepted,
                 SettingAdmission::Existing => Admission::Duplicate,
@@ -144,21 +150,25 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         )
     }
 
-    pub fn acquire_lease(&mut self, event: &ChildCompletion, ttl_ms: u64) -> Result<Lease, ()> {
+    pub fn acquire_lease(
+        &mut self,
+        event: &ChildCompletion,
+        ttl_ms: u64,
+    ) -> Result<Lease, OutboxError> {
         let key = key(event);
-        let (revision, mut record) = self.load(&key)?.ok_or(())?;
+        let (revision, mut record) = self.load(&key)?.ok_or(OutboxError::LeaseUnavailable)?;
         let now = (self.clock)();
         if record.finished
             || record.attempts >= MAX_ATTEMPTS
             || now < record.ready_at
             || ttl_ms == 0
         {
-            return Err(());
+            return Err(OutboxError::LeaseUnavailable);
         }
         record.ready_at = now.saturating_add(ttl_ms);
         record.attempts += 1;
         if !self.update(&key, revision, &record)? {
-            return Err(());
+            return Err(OutboxError::LeaseUnavailable);
         }
         Ok(Lease {
             item: record.item.clone(),
@@ -171,13 +181,13 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         event: &ChildCompletion,
         lease: Lease,
         receipt: Option<Value>,
-    ) -> Result<bool, ()> {
+    ) -> Result<bool, OutboxError> {
         let mut record = lease.record;
         record.finished = true;
         record.receipt = receipt;
         self.update(&key(event), lease.revision, &record)
     }
-    pub fn release(&mut self, event: &ChildCompletion, lease: Lease) -> Result<bool, ()> {
+    pub fn release(&mut self, event: &ChildCompletion, lease: Lease) -> Result<bool, OutboxError> {
         let mut record = lease.record;
         let delay = (1000u64 << (record.attempts - 1)).min(60_000);
         record.ready_at = (self.clock)().saturating_add(delay);

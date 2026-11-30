@@ -394,10 +394,7 @@ fn validate_vibe_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     match get("AHAP_BROWSER_VIBE_STATE_DIR") {
         Some(state) if state.len() > 1 && state.starts_with('/')
             && state.bytes().all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
-            && !state.split('/').any(|part| part == "..") =>
-        {
-            ()
-        }
+            && !state.split('/').any(|part| part == "..") => {}
         None if port == 19888 => (),
         _ => return Err(bad()),
     }
@@ -479,10 +476,7 @@ pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>
         return Err(invalid().into());
     }
     match owner.kind.as_str() {
-        "codex" if owner.ahap_script.is_none() && owner.ahap_base_url.is_none() && owner.ahap_env.is_empty() =>
-        {
-            ()
-        }
+        "codex" if owner.ahap_script.is_none() && owner.ahap_base_url.is_none() && owner.ahap_env.is_empty() => {}
         "chatgpt" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
         "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
