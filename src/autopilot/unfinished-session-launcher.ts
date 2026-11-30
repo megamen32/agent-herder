@@ -132,6 +132,16 @@ function nativeRecoveryIdentity(event: HarnessEvent): { turnId?: string; inputId
   return { ...(turnId ? { turnId } : {}), ...(inputId ? { inputId } : {}) };
 }
 
+function isServerOverloadedCapacity(session: AgentSession): boolean {
+  const turn = nativeLastTurn(session);
+  const proof = session.meta?.nativeLastTurn && typeof session.meta.nativeLastTurn === "object"
+    ? (session.meta.nativeLastTurn as Record<string, unknown>).capacityFailure
+    : undefined;
+  return ["failed", "error"].includes(turn?.status?.toLowerCase() ?? "")
+    && typeof proof === "object" && proof !== null
+    && (proof as Record<string, unknown>).errorCode === "serverOverloaded";
+}
+
 function sameNativeRecoveryIdentity(
   active: { turnId?: string; inputId?: string },
   observed: { turnId?: string; inputId?: string },
@@ -2422,15 +2432,23 @@ export class UnfinishedSessionStore {
     retryDelayMs: number,
     now = new Date(),
     cwd?: string,
+    retryPolicy?: "server_overloaded",
   ): Promise<UnfinishedSessionRecord | null> {
     return this.mutate((file) => {
       const record = findUnfinishedRecord(file.sessions, harness, sessionId, cwd);
-      if (!record || record.state === "exhausted" || record.attempts >= maxAttempts) return null;
+      if (!record || (retryPolicy !== "server_overloaded" && record.state === "exhausted")
+        || (retryPolicy !== "server_overloaded" && record.attempts >= maxAttempts)) return null;
       if (record.nextAttemptAt && Date.parse(record.nextAttemptAt) > now.getTime()) return null;
       record.attempts += 1;
       record.state = "recovering";
       record.updatedAt = now.toISOString();
-      record.nextAttemptAt = new Date(now.getTime() + retryDelayMs * (2 ** (record.attempts - 1))).toISOString();
+      const baseDelay = retryPolicy === "server_overloaded"
+        ? Math.min(10 * 60_000, 30_000 * (2 ** Math.min(10, record.attempts - 1)))
+        : retryDelayMs * (2 ** (record.attempts - 1));
+      const delay = retryPolicy === "server_overloaded"
+        ? Math.max(1, Math.round(baseDelay * (0.8 + Math.random() * 0.4)))
+        : baseDelay;
+      record.nextAttemptAt = new Date(now.getTime() + delay).toISOString();
       delete record.lastError;
       return { ...record };
     }, (record) => record !== null);
@@ -2456,11 +2474,12 @@ export class UnfinishedSessionStore {
     maxAttempts: number,
     now = new Date(),
     cwd?: string,
+    retryPolicy?: "server_overloaded",
   ): Promise<UnfinishedSessionRecord | null> {
     return this.mutate((file) => {
       const record = findUnfinishedRecord(file.sessions, harness, sessionId, cwd);
       if (!record) return null;
-      record.state = record.attempts >= maxAttempts ? "exhausted" : "active";
+      record.state = retryPolicy === "server_overloaded" || record.attempts < maxAttempts ? "active" : "exhausted";
       record.lastError = bounded(error, "error");
       record.updatedAt = now.toISOString();
       return { ...record };
@@ -3715,6 +3734,7 @@ export class UnfinishedSessionLauncher {
         this.retryDelayMs,
         new Date(),
         record.workspaceIdentity || record.cwd,
+        isServerOverloadedCapacity(session) ? "server_overloaded" : undefined,
       );
       if (!this.lifecycleActive(lifecycleEpoch)) {
         if (attempt) await this.options.store.cancelAttempt(attempt);
@@ -4226,7 +4246,7 @@ export class UnfinishedSessionLauncher {
       if (!this.lifecycleActive(lifecycleEpoch) || reads >= 32) return;
       const activity = Date.parse(listed.lastActivity);
       if (listed.harness !== "codex" || isSubagentSession(listed) || !Number.isFinite(activity) || activity < cutoff || activity > now
-        || listed.status === "running" || listed.status === "needs_input" || listed.needsPermission) continue;
+        || listed.status === "needs_input" || listed.needsPermission) continue;
       if (!await this.mayWorkOnSession("codex", listed.id, listed.cwd)) continue;
       if (await this.options.humanStopStore?.isHeld("codex", listed.id)) continue;
       const key = sessionSourceKey(listed);
@@ -6141,6 +6161,7 @@ export class UnfinishedSessionLauncher {
     }
     const failed = await this.options.store.markFailure(
       record.harness, record.sessionId, error, this.maxAttempts, new Date(), record.workspaceIdentity || record.cwd,
+      /serverOverloaded/i.test(error) ? "server_overloaded" : undefined,
     );
     console.error(`[agent-herder] автозапуск ${attempted.attempts}/${this.maxAttempts} не удался для ${record.harness}:${record.sessionId}: ${error}`);
     if (failed?.state === "exhausted") await this.notifyExhausted(failed);

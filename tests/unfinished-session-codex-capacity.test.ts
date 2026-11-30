@@ -21,6 +21,7 @@ async function fixture() {
   const store = new UnfinishedSessionStore(join(root, "unfinished.json"));
   const settingsStore = new SessionAutostartStore(join(root, "settings.json"), {});
   await settingsStore.setGlobal(true);
+  await settingsStore.setRuntimeSettings({ inventoryWindowHours: 48, evidenceMessageCount: 200, judgeModel: "fixture", autopilotJudgeModel: "fixture", recoverOnFailure: true });
   const humanStopStore = new HumanStopStore(join(root, "stop.json"));
   const launcher = () => new UnfinishedSessionLauncher({ adapters: new Map([["codex", adapter]]), store, settingsStore, humanStopStore, discoveryIdleMs: 1 });
   return { current, adapter, store, settingsStore, humanStopStore, launcher, getSession, resumeSession, sendMessage };
@@ -49,6 +50,27 @@ it.each(["held", "permission", "running", "wrong-turn", "quota", "disabled", "mo
   if (mode === "disabled") await f.settingsStore.setGlobal(false);
   await f.launcher().recoverPending();
   expect(f.resumeSession).not.toHaveBeenCalled(); expect(f.sendMessage).not.toHaveBeenCalled();
+});
+
+it("retries serverOverloaded forever with capped jittered backoff", async () => {
+  const f = await fixture();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  await f.store.ingestColdFailure(f.current, { turnId: "failed-capacity-turn", completedAt: f.current.lastActivity });
+  const first = await f.store.beginAttempt("codex", f.current.id, 1, 1, new Date("2026-11-30T00:00:00Z"), f.current.cwd, "server_overloaded");
+  expect(first?.attempts).toBe(1);
+  const second = await f.store.markFailure("codex", f.current.id, "serverOverloaded", 1, new Date("2026-11-30T00:01:00Z"), f.current.cwd, "server_overloaded");
+  expect(second?.state).toBe("active");
+  const retry = await f.store.beginAttempt("codex", f.current.id, 1, 1, new Date("2026-11-30T00:01:01Z"), f.current.cwd, "server_overloaded");
+  expect(retry?.attempts).toBe(2);
+  expect(Date.parse(retry!.nextAttemptAt) - Date.parse("2026-11-30T00:01:01Z")).toBe(60_000);
+});
+
+it("uses exact failed state when the session list says running", async () => {
+  const f = await fixture();
+  f.adapter.listSessions = async () => [{ ...f.current, status: "running", meta: {} }];
+  await f.launcher().recoverPending();
+  expect(f.resumeSession).toHaveBeenCalledTimes(1);
+  expect(f.sendMessage).toHaveBeenCalledTimes(1);
 });
 it.each(["turn", "proof", "model"])("rechecks native %s before admission when it changes after cold discovery", async mode => {
   const f = await fixture();
