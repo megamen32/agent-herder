@@ -147,14 +147,6 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
-            let Ok((child, address, _)) = authorize_reference(
-                &child_owner.identity,
-                policy,
-                &child_owner.instance,
-                &reference,
-            ) else {
-                continue;
-            };
             let mut routes = bindings
                 .iter()
                 .filter(|b| {
@@ -173,6 +165,14 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                     .map(|(reference, address, _)| (b, reference, address))
                 });
             let Some((binding, parent_ref, parent_address)) = routes.next() else {
+                continue;
+            };
+            let Ok((child, address, _)) = authorize_reference(
+                &child_owner.identity,
+                policy,
+                &child_owner.instance,
+                &reference,
+            ) else {
                 continue;
             };
             if routes.next().is_some() || parent_address == address {
