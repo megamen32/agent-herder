@@ -70,7 +70,7 @@ def store_contents(root: Path) -> list[str]:
             continue
         # The offer of the store itself (see ensure_store_package_root) is
         # not a package of the store.
-        if entry.name == PACKAGE_ROOT_NAME:
+        if entry.name == PACKAGE_ROOT_NAME or mutable_entry(entry.name):
             continue
         if entry.name.startswith("@") and entry.is_dir() and not entry.is_symlink():
             names.extend(f"{entry.name}/{child.name}" for child in entry.iterdir())
