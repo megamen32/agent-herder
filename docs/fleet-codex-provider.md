@@ -2,6 +2,16 @@
 
 Use `https://ocx.bezrabotnyi.com/v1` as the canonical OpenCodex Responses endpoint. Nikita must approve each existing credential's use at a new destination before the executor activates the profile. Changing a relay's upstream can change who receives that credential even when its URL stays the same.
 
+## Model policy for codex-88
+
+Use `gpt-6.1-terra` for research and investigation, `gpt-6.2-sol` for simple edits, and `gpt-6.2-astra` for complex work. Terra is the default for 88.
+
+On 30 November the protected wrapper on 100 was restored to its Terra pin. The wrapper loader emitted `AHAP_CODEX_MODEL=gpt-6.1-terra` for the next SSH runner launch. The executing account on 88 still selects the approved OCX provider and its local catalog lists all three models.
+
+Today the pin enforces Terra on both session creation and message delivery. The TypeScript `create_session` accepts a model argument; the installed central Herder's `create` and `deliver` schemas expose no model argument for this route. Even if a different model reaches the AHAP runner, it rejects the request with `model conflicts with protected instance route`.
+
+Per-session selection would require an approved change to the protected binding and runner to express a three-model allow-list with Terra as the default. The central action would also need to pass the selected model through create, retain it on the session, and use it for delivery. This is a proposed change. The restoration changed only the existing binding's model field.
+
 ## Node enrollment design
 
 1. Bind the node ID to its executor user, Codex binary or socket, data home and supported models in the existing owner instance manifest. Resolve and validate the requested working directory on that executor.
@@ -32,7 +42,7 @@ The catalog on 100 contained 517 entries including Astra. On 88 the root catalog
 
 ## Approved changes on 88
 
-Nikita approved the OCX destination and Astra binding at 21:44 UTC on 29 November 2026. The account used by the SSH wrapper is roomhacker. Its existing Codex socket already held the credential used by that account's OpenCodex launcher. The account profile now selects opencodex at https://ocx.bezrabotnyi.com/v1, references that existing environment binding, and disables OpenAI account authentication for this provider. The protected SSH wrapper configuration now pins gpt-6.2-astra. No credential, proxy route, or launcher filter was changed.
+Nikita approved the OCX destination and Astra binding at 21:44 UTC on 29 November 2026. The account used by the SSH wrapper is roomhacker. Its existing Codex socket already held the credential used by that account's OpenCodex launcher. The account profile now selects opencodex at https://ocx.bezrabotnyi.com/v1, references that existing environment binding, and disables OpenAI account authentication for this provider. At that point the protected SSH wrapper pinned gpt-6.2-astra. No credential, proxy route, or launcher filter was changed.
 
 The native socket's config/read for /srv/storage/projects/roomhacker/Airlock confirmed the selected provider and approved destination. The branch's probe ran on 88 against the socket owner's executable and environment presence flags. It reported Codex 0.172.0, HTTP 200, authPresent true, can_run true, and empty reasons and fixes.
 
