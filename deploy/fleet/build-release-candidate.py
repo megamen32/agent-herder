@@ -534,7 +534,7 @@ def checks(sha: str, release: Path, catalog: Path, node_config_before: bytes | N
     actual_packages = release_rules.store_contents(packages)
     package_diff = release_rules.diff(store_packages, actual_packages)
     copied, copied_files = release_rules.copied_bytes(packages)
-    copied_ok = all(name.split("/")[0] in release_rules.MUTABLE_ENTRIES for name in copied_files)
+    copied_ok = all(release_rules.mutable_entry(name.split("/")[0]) for name in copied_files)
     resume = packages / release_rules.WORKSPACE_PACKAGE
     resume_target = os.readlink(resume) if resume.is_symlink() else ""
     size = release_rules.size_report(release)
