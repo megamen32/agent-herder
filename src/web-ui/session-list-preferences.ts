@@ -17,15 +17,15 @@ export const SESSION_LIST_SETTINGS_STORAGE_KEY = "agent-herder.list-settings";
  */
 export const SESSION_LIST_SHOW_COMPLETED_LABEL = "Показывать завершённые";
 export const SESSION_LIST_SHOW_COMPLETED_ARIA = "Показывать завершённые сессии";
-export const SESSION_LIST_SHOW_COMPLETED_HINT = "По умолчанию в списке видны живые сессии. Отметьте, чтобы добавить завершённые и ошибочные.";
+export const SESSION_LIST_SHOW_COMPLETED_HINT = "Снимите отметку, чтобы скрыть завершённые сессии и ошибки.";
 
 export const DEFAULT_SESSION_LIST_SETTINGS: SessionListSettings = {
   cwd: "",
   project: "",
   harness: "",
   hostId: "",
-  sort: "created",
-  showAll: false,
+  sort: "activity",
+  showAll: true,
 };
 
 const SESSION_LIST_SORTS: SessionListSort[] = ["created", "activity", "status", "harness", "title", "cwd"];

@@ -242,7 +242,7 @@ export function sessionListRefreshDelay(lastStarted: number, now: number): numbe
   return Math.max(0, SESSION_LIST_REFRESH_MS - (now - lastStarted));
 }
 
-function compareSessions(left: SessionListSession, right: SessionListSession, sort: SessionListSort, activity?: ReadonlyMap<string,string>): number {
+export function compareSessions(left: SessionListSession, right: SessionListSession, sort: SessionListSort, activity?: ReadonlyMap<string,string>): number {
   if (sort === "created") {
     const delta = sessionCreatedAt(right) - sessionCreatedAt(left);
     if (delta) return delta;

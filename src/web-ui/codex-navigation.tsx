@@ -80,7 +80,7 @@ export function CodexNavigation(props: NavigationProps) {
         : item.id === "menu"
           ? props.menuOpen
           : item.id === props.active;
-      const className = `${item.id === "menu" ? "nav-menu-toggle " : ""}${selected ? "active" : ""}`;
+      const className = `nav-item-${item.id} ${item.id === "menu" ? "nav-menu-toggle " : ""}${selected ? "active" : ""}`;
       const icon = <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[item.id]} /></svg>;
       const label = <span className="nav-label">{item.label}</span>;
       const href = item.href;

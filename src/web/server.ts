@@ -9,6 +9,9 @@ import {startActiveFleetInventoryOwner} from '../active-session-fleet.js';
 import {sessionQuickDetailsCache} from "./session-details-cache.js";
 import { isLeafAllowedByOwnerRule } from "../model-launch-policy.js";
 import {startActiveInventoryOwner} from "../active-session-inventory.js";
+import {sessionListWindow} from "./session-list-window.js";
+import {chatInventory} from "./chat-inventory.js";
+import {rescanChats} from "./chat-rescan.js";
 import {listActiveSessions} from "../mcp/active-session-tools.js";
 import {readMinimaxThreadGoals} from "../adapters/minimax-code-thread-goals.js";
 import {orderSessionListForPanel} from "../session-listing.js";
@@ -963,41 +966,11 @@ const MAX_SESSION_LIST_WINDOW = 500;
  */
 const DEFAULT_SESSION_LIST_WINDOW = 100;
 
-/**
- * The budget of the answer of the list, in bytes.
- *
- * The size of a session is not uniform: a session with a long history is
- * much heavier than a fresh one. The window is bounded by the bytes as well
- * as by the count, so the answer of the panel stays inside the budget
- * whatever the data of the node looks like.
- */
-const SESSION_LIST_BYTE_BUDGET = 300 * 1024;
-
 function sessionListLimit(raw: string | null): number | undefined {
   if (raw === null || raw.trim() === "") return undefined;
   const value = Number(raw);
   if (!Number.isFinite(value) || value <= 0) return undefined;
   return Math.min(Math.floor(value), MAX_SESSION_LIST_WINDOW);
-}
-
-/**
- * The window of the list that the panel receives.
- *
- * The window is at most the asked count of sessions and at most the byte
- * budget: a session that does not fit ends the window, and the rest of the
- * list is loaded by the next request.
- */
-function sessionListWindow<T>(sessions: T[], limit: number): T[] {
-  const visible: T[] = [];
-  let bytes = 0;
-  for (const session of sessions) {
-    if (visible.length >= limit) break;
-    const size = Buffer.byteLength(JSON.stringify(session) ?? "");
-    if (visible.length > 0 && bytes + size > SESSION_LIST_BYTE_BUDGET) break;
-    visible.push(session);
-    bytes += size;
-  }
-  return visible;
 }
 
 /** How a native session is reached: ordinary, project-scoped or refused. */
@@ -3605,6 +3578,7 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
   // one chat without copying its full native id.
   const withSessionShortIds = (rows: AgentSession[]) => rows.map((row) => ({ ...row, shortId: sessionShortId(row.harness, row.id) }));
   if (request.method === "GET" && url.pathname === "/api/sessions") {
+    if(url.searchParams.get("panel")==="1")return sendJson(response,200,await chatInventory(url.searchParams,supervisor.listSessionsFast()));
     const filters = {
       harness: url.searchParams.get("harness") || undefined,
       status: url.searchParams.get("status") || undefined,
@@ -3914,6 +3888,11 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     if (typeof body.projectId !== "string") return sendJson(response, 400, { error: "projectId is required" });
     try { return sendJson(response, 200, await adapter.moveToProject({ chatId: sessionId, projectId: body.projectId })); }
     catch (error) { return sendJson(response, 502, { error: error instanceof Error ? error.message : String(error) }); }
+  }
+  if(request.method==="POST" && url.pathname==="/api/sessions/rescan"){
+    const results=await rescanChats(adapters,supervisor);
+    events?.publish({kind:"sessions",uri:"herder://sessions",action:"changed"});
+    return sendJson(response,200,{results});
   }
   // Full paginated rescan of every ChatGPT conversation (Web UI button / Ctrl+Shift+R).
   const rescanMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/rescan$/);

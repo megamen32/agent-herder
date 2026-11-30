@@ -138,3 +138,29 @@ body {
   }
   .oc-app > .codex-navigation .nav-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 }
+
+.sessions-pane .chat-filter-summary { display:flex; align-items:center; justify-content:space-between; gap:8px; overflow-wrap:anywhere; }
+.sessions-pane .chat-filter-summary span { min-width:0; font-size:.85rem; }
+@media (max-width: 900px) {
+  .sessions-pane :is(button,select,input:not([type="checkbox"])), .sessions-pane .session-toggle { min-height:44px; }
+  .sessions-pane button {min-width:44px;}
+  .sessions-pane .session-settings { max-height:45dvh; overflow:auto; }
+}
+
+.chat-filter-toggle { display:flex; align-items:center; gap:.5rem; padding:.5rem .8rem; border:1px solid var(--border); border-radius:9px; background:transparent; color:var(--text); }
+.chat-filter-toggle b { background:var(--accent-soft); padding:.1rem .45rem; border-radius:1rem; }
+.chat-filter-summary {margin-inline:14px;}
+.sessions-pane .rescan-control {display:flex; align-items:center; gap:8px;}
+.sessions-pane .rescan-control small {min-width:0; overflow:auto; white-space:nowrap;}
+@media(max-width:900px){
+  .oc-app > .codex-navigation .codex-navigation-items {display:flex; width:100%;justify-content:space-around;}
+  .oc-app > .codex-navigation .codex-navigation-items > :is(a,button) {flex:1 1 0;min-width:44px;}
+  .oc-app > .codex-navigation .codex-navigation-items > :not(.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-menu),
+  .oc-app > .codex-navigation .command-trigger {display:none;}
+  .oc-app > .codex-navigation .nav-item-search {order:1;}
+  .oc-app > .codex-navigation .nav-item-new {order:2;}
+  .oc-app > .codex-navigation .nav-item-jobs {order:3;}
+  .oc-app > .codex-navigation .nav-item-menu {order:4;}
+  .sessions-pane .session-settings :is(input,select) {font-size:16px;max-width:100%;}
+  .sessions-pane .session-quick-chip {font-size:13px;}
+}
