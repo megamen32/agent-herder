@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
+    collections::HashMap,
+    fs::{self, File, OpenOptions, TryLockError},
     io,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -59,35 +60,61 @@ struct Store {
 
 pub struct JobRegistry {
     path: PathBuf,
-    store: Mutex<Store>,
+    owned: Mutex<HashMap<String, File>>,
 }
 
 impl JobRegistry {
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
-        let path = path.into();
-        let mut store = if path.exists() {
-            let bytes = fs::read(&path)?;
-            serde_json::from_slice::<Store>(&bytes).map_err(invalid_store)?
-        } else {
-            Store::default()
+        let registry = Self {
+            path: path.into(),
+            owned: Mutex::default(),
         };
-        let now = now_ms();
-        for job in &mut store.jobs {
-            if matches!(
-                job.state,
-                JobState::Queued | JobState::Running | JobState::Waiting | JobState::Cancelling
-            ) {
-                job.state = JobState::Interrupted;
-                job.updated_at_ms = now;
-                job.error = Some("owner restarted before job completion".into());
+        fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
+        let (_guard, mut store) = registry.load()?;
+        let mut changed = false;
+        for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
+            let owner = registry.owner_file(&job.id)?;
+            match owner.try_lock() {
+                Ok(()) => {
+                    job.state = JobState::Interrupted;
+                    job.updated_at_ms = now_ms();
+                    job.error = Some("owner exited before job completion".into());
+                    changed = true;
+                }
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => return Err(e),
             }
         }
-        let registry = Self {
-            path,
-            store: Mutex::new(store),
-        };
-        registry.persist()?;
+        if changed {
+            registry.persist(&store)?
+        }
         Ok(registry)
+    }
+
+    fn owner_file(&self, id: &str) -> io::Result<File> {
+        let suffix = hex_digest(id.as_bytes());
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension(format!("owner-{suffix}")))
+    }
+
+    fn load(&self) -> io::Result<(File, Store)> {
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("lock"))?;
+        guard.lock()?;
+        let store = match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Store::default(),
+            Err(e) => return Err(e),
+        };
+        Ok((guard, store))
     }
 
     pub fn start(
@@ -105,7 +132,7 @@ impl JobRegistry {
                 "invalid job identity",
             ));
         }
-        let mut store = self.store.lock().map_err(lock_error)?;
+        let (_guard, mut store) = self.load()?;
         if let Some(existing) = store
             .jobs
             .iter()
@@ -116,9 +143,8 @@ impl JobRegistry {
         let now = now_ms();
         let job = JobRecord {
             id: format!(
-                "job-{now:016x}-{:08x}-{:x}",
-                stable_id(&kind, &request_key),
-                store.jobs.len()
+                "job-{}",
+                hex_digest(&serde_json::to_vec(&(&kind, &request_key)).map_err(invalid_store)?)
             ),
             kind,
             request_key,
@@ -131,19 +157,24 @@ impl JobRegistry {
             result: None,
             error: None,
         };
+        let owner = self.owner_file(&job.id)?;
+        owner.try_lock().map_err(io::Error::from)?;
         store.jobs.push(job.clone());
-        drop(store);
-        self.persist()?;
+        self.persist(&store)?;
+        self.owned
+            .lock()
+            .map_err(lock_error)?
+            .insert(job.id.clone(), owner);
         Ok(job)
     }
 
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        let store = self.store.lock().map_err(lock_error)?;
+        let (_guard, store) = self.load()?;
         Ok(store.jobs.iter().find(|job| job.id == id).cloned())
     }
 
     pub fn list(&self) -> io::Result<Vec<JobRecord>> {
-        let store = self.store.lock().map_err(lock_error)?;
+        let (_guard, store) = self.load()?;
         Ok(store.jobs.clone())
     }
 
@@ -160,25 +191,25 @@ impl JobRegistry {
     where
         F: FnOnce(&mut JobRecord),
     {
-        let mut store = self.store.lock().map_err(lock_error)?;
+        let (_guard, mut store) = self.load()?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
+        if job.state.terminal() {
+            return Ok(Some(job.clone()));
+        }
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
-        drop(store);
-        self.persist()?;
+        self.persist(&store)?;
+        if result.state.terminal() {
+            self.owned.lock().map_err(lock_error)?.remove(id);
+        }
         Ok(Some(result))
     }
 
-    fn persist(&self) -> io::Result<()> {
-        let bytes = {
-            let store = self.store.lock().map_err(lock_error)?;
-            serde_json::to_vec_pretty(&*store).map_err(invalid_store)?
-        };
-        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+    fn persist(&self, store: &Store) -> io::Result<()> {
+        let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
         let temporary = self.path.with_extension("tmp");
         let mut file = OpenOptions::new()
             .create(true)
@@ -198,12 +229,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn stable_id(kind: &str, request_key: &str) -> u32 {
-    kind.bytes()
-        .chain([0])
-        .chain(request_key.bytes())
-        .fold(2166136261, |hash, byte| hash ^ u32::from(byte))
-        .wrapping_mul(16777619)
+fn hex_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn invalid_store(error: impl std::fmt::Display) -> io::Error {
@@ -217,6 +248,21 @@ fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn second_client_observes_running_job() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-peer-{}", std::process::id()));
+        let path = root.join("jobs.json");
+        let owner = JobRegistry::open(&path).unwrap();
+        let job = owner.start("session-convert", "peer-read", None).unwrap();
+        owner
+            .update(&job.id, |job| job.state = JobState::Running)
+            .unwrap();
+        let peer = JobRegistry::open(path).unwrap();
+        let observed = peer.get(&job.id).unwrap().unwrap().state;
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, JobState::Running);
+    }
 
     #[test]
     fn restart_marks_non_terminal_job_interrupted_and_keeps_terminal_receipt() {
