@@ -127,7 +127,7 @@ catalog! {
     "resource" => Resource(Resource) { read: ["list", "get"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind"] },
     "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
-    "human_request" => HumanRequest(HumanRequest) { read: [], mutate: ["create"] },
+    "human_request" => HumanRequest(HumanRequest) { read: ["get"], mutate: ["create", "resolve", "resolve_interactive"] },
 }
 
 // Schema mirrors for domain types owned outside the MCP module. Serde remains
@@ -519,7 +519,10 @@ actions!(Permission {
     Respond { permission_ref: String, decision: PermissionDecision, request_key: String },
 });
 actions!(HumanRequest {
-    Create { session_ref: String, question: String, request_key: String },
+    Create { session_ref: String, question: String, request_key: String, kind: Option<crate::application::human_request::Kind>, incident_ref: Option<String> },
+    Get { session_ref: String, request_id: String, include_answer: Option<bool> },
+    Resolve { session_ref: String, request_id: String, resolution_ref: String },
+    ResolveInteractive { session_ref: String, request_id: String, resolution_ref: Option<String> },
 });
 
 #[cfg(test)]
@@ -764,6 +767,9 @@ mod tests {
                 json!({"action":"create","session_ref":"s","question":"q","request_key":"k"}),
                 Access::Mutate,
             ),
+            ("human_request", json!({"action":"get","session_ref":"s","request_id":"id"}), Access::Read),
+            ("human_request", json!({"action":"resolve","session_ref":"s","request_id":"id","resolution_ref":"ref"}), Access::Mutate),
+            ("human_request", json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}), Access::Mutate),
         ];
         let tools = discovery();
         assert_eq!(tools.len(), 15);

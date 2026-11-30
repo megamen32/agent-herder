@@ -27,6 +27,7 @@ pub mod adapters {
     }
 }
 pub mod application {
+    pub mod human_request;
     pub mod claude_web_parent;
     pub mod completion_message;
     pub mod completion;

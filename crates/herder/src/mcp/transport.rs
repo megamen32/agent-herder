@@ -370,12 +370,11 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
-        if request.input_responses.is_some() || request.request_state.is_some() {
-            return Err(ErrorData::invalid_params(
-                "request continuation is unsupported",
-                None,
-            ));
-        }
+        let mut request = request;
+        crate::application::human_request::accept_input(&mut request)?;
+        let interactive = request.name == "human_request"
+            && request.arguments.as_ref().and_then(|a| a.get("action")) == Some(&json!("resolve_interactive"))
+            && ctx.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.form.is_some());
         let input = Value::Object(request.arguments.unwrap_or_default());
         let parsed = catalog::dispatch(&request.name, input)
             .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
@@ -414,6 +413,10 @@ impl ServerHandler for NativeServer {
                 result = self.call_application(application, parsed) => result,
             };
             if let Some(result) = result {
+                if interactive && let Some(content) = result.structured_content.as_ref()
+                    && content["status"] == "input_required" && let Some(id) = content["request_id"].as_str() {
+                    return Ok(crate::application::human_request::elicit(id)?.into());
+                }
                 return Ok(result.into());
             }
         }

@@ -390,6 +390,7 @@ struct OwnerApp {
     instance: InstanceRef,
     grants: Vec<Grant>,
     policy: Arc<OwnerPolicy>,
+    reader: Arc<NativeReader>,
     messages: Arc<Mutex<NativeReader>>,
     create: Arc<dyn ApplicationPort>,
     deliver: Arc<dyn ApplicationPort>,
@@ -469,6 +470,9 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let catalog::Request::HumanRequest(op) = request {
+                return Some(super::owner_human_request::call(identity,op,&self.policy,&self.authority,SendMode::Queue,self.deliver.as_ref(),self.reader.as_ref()).await);
+            }
             let request = request.into_owner_read();
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
@@ -736,6 +740,7 @@ pub async fn build(
         instance: instance.clone(),
         grants: grants.clone(),
         policy: policy.clone(),
+        reader,
         messages,
         create,
         deliver,
