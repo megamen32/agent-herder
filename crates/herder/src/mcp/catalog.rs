@@ -42,7 +42,7 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        pub const TOOL_NAMES: [&str; 15] = [$($name),*];
+        pub const TOOL_NAMES: [&str; 16] = [$($name),*];
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),* }
         pub fn discovery() -> Vec<ToolDefinition> {
@@ -71,6 +71,14 @@ macro_rules! catalog {
                 });
             }
             let mut input = input;
+            let name = match name {
+                "session_queue_processing_get" | "session_queue_processing_resume" => {
+                    if input.get("action").is_some() || !input.is_object() { return Err(DispatchError::UnclassifiedAction); }
+                    input["action"] = serde_json::json!(if name.ends_with("_get") {"get"} else {"resume"});
+                    "session_queue"
+                }
+                other => other,
+            };
             if name == "export" && input.get("sessionId").is_some() && input.get("action").is_none() { input["action"] = serde_json::json!("export"); }
             let action = input.get("action").and_then(|v| v.as_str()).map(str::to_owned);
             match name {
@@ -127,6 +135,7 @@ catalog! {
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
     "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
+    "session_queue" => SessionQueue(crate::application::scoped_stop::zcode_queue::SessionQueue) { read: ["get"], mutate: ["resume"] },
     "human_request" => HumanRequest(HumanRequest) { read: [], mutate: ["create"] },
 }
 
@@ -540,7 +549,7 @@ mod tests {
     #[test]
     fn catalog_has_exactly_fifteen_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 16);
         assert!(names.contains(&"resource"));
         assert!(!names.contains(&"workspace"));
     }
@@ -549,6 +558,8 @@ mod tests {
         // Each declared action gets an input that must deserialize and carry the
         // intended access class; the schema must expose exactly those actions.
         let cases = [
+            ("session_queue", json!({"action":"get","hostId":"n","harness":"zcode","sessionId":"s"}), Access::Read),
+            ("session_queue", json!({"action":"resume","hostId":"n","harness":"zcode","sessionId":"s","inputId":"k","expectedRevision":2}), Access::Mutate),
             ("session", json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read,
             ),
             ("deliver", json!({"action":"receipt","session_ref":"session","request_key":"original"}), Access::Read,
@@ -771,7 +782,7 @@ mod tests {
             ),
         ];
         let tools = discovery();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         for tool in &tools {
             let branches = tool.input_schema["oneOf"].as_array().expect(tool.name);
             let mut advertised = std::collections::BTreeSet::new();
