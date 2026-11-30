@@ -26,9 +26,6 @@ mod owner_unavailable;
 #[path = "scoped_profile.rs"]
 pub mod scoped_profile;
 
-#[path = "owner_zcode.rs"]
-mod owner_zcode;
-
 #[path = "owner_watch.rs"]
 mod owner_watch;
 
