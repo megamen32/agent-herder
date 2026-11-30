@@ -138,7 +138,9 @@ impl OpenCodeSessionControl {
         let deadline = self.recovery_deadline();
         let switch =
             route.provider != boundary.provider || Some(model) != boundary.model.as_deref();
-        let needs_quota = switch;
+        // A terminal provider.quota (402/429) is affirmative exhaustion evidence.
+        // A missing meter alone never gates an ordinary same-route delivery.
+        let needs_quota = switch || boundary.failure == RecoveryFailure::Quota;
         let before = self
             .recovery_observation(target, None, deadline)
             .await
