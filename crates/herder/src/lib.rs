@@ -33,6 +33,7 @@ pub mod application {
     pub mod completion;
     pub mod delivery_keys;
     pub mod interface_quota;
+    pub mod fleet;
     pub mod list;
     pub mod model_quotas;
     pub mod models;

@@ -812,8 +812,8 @@ impl BoundedFreshRootCreate for AhapOpenCode {
                 reason: "invalid request key".into(),
             });
         }
-        let mut native = json!({"name":self.name, "cwd":self.cwd});
-        let method = if *options != Default::default() {
+        let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
+        let method = if options.name.is_none() && *options != Default::default() || options.model.is_some() || options.reasoning_effort.is_some() || options.service_tier.is_some() {
             if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
                 return Err(SubmitError::DefinitelyNotSent { reason:"Codex executor lacks create options support".into() });
             }
@@ -1462,7 +1462,7 @@ for line in sys.stdin:
     #[test]
     fn remote_codex_create_options_reach_only_a_capable_executor() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
-            model: Some("gpt-6.2-sol".into()),
+            name:None, model: Some("gpt-6.2-sol".into()),
             cwd: Some("/target/project".into()),
             reasoning_effort: Some("low".into()),
             service_tier: Some("normal".into()),

@@ -215,6 +215,17 @@ impl RecoveryListing for NativeControl {
 }
 
 impl BoundedFreshRootCreate for NativeControl {
+    fn create_root_with_options(&self,key:&str,spec:&str,options:&herder::application::scoped_stop::CodexCreateOptions)->Result<SessionAddress,SubmitError>{
+        if let Some(name)=&options.name{
+            let mut body=json!({"title":name,"location":{"directory":options.cwd}});
+            if let Some(model)=&options.model{
+                let Some((provider,id))=model.split_once('/') else{return Err(SubmitError::DefinitelyNotSent{reason:"expected provider/model".into()})};
+                body["model"]=json!({"providerID":provider,"id":id});
+            }
+            return self.create_root_bounded(key,&body.to_string())
+        }
+        self.create_root_bounded(key,spec)
+    }
     fn instance(&self) -> &InstanceRef {
         self.create.instance()
     }
@@ -704,7 +715,8 @@ pub async fn build(
             policy.clone(),
             "9999-12-31T23:59:59Z".into(),
         )
-        .map_err(|_| "invalid OpenCode create policy")?,
+        .map_err(|_| "invalid OpenCode create policy")?
+        .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone())),
     );
     let reconciler = Arc::new(ScopedReceiptReconciler::new(
         authority.clone(),

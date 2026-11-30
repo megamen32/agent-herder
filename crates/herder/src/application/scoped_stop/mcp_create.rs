@@ -47,6 +47,7 @@ fn input_error(
 pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
+    named_cwd: Option<std::path::PathBuf>,
     owner: Option<(String, bool)>,
     grants: Vec<Grant>,
     creator: Arc<C>,
@@ -58,6 +59,10 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     retain_until: String,
 }
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
+    pub fn with_named_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
+        self.named_cwd = cwd;
+        self
+    }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
         self.owner = Some((principal, restrict_cwd));
         self
@@ -78,6 +83,7 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
             return Err(());
         }
         Ok(Self {
+            named_cwd: None,
             owner: None,
             authority,
             instance_ref,
@@ -107,6 +113,61 @@ where
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let catalog::Request::Create(catalog::Create::Named {
+                instance_ref, name, cwd, model, reasoning_effort, service_tier,
+            }) = &request {
+                let invalid_target = instance_ref != &self.instance_ref
+                    || self.named_cwd.as_deref().is_some_and(|path| path != std::path::Path::new(cwd))
+                    || name.is_empty() || !std::path::Path::new(cwd).is_absolute();
+                if invalid_target {
+                    return Some(CallToolResult::structured_error(json!({"code":"invalid_named_target","effect":"none"})));
+                }
+                let Caller::Principal(principal) = identity.caller() else {
+                    return Some(CallToolResult::structured_error(json!({"code":"unauthorized","effect":"none"})));
+                };
+                let key = format!("named:{}", crate::application::fleet::browser_scope(name, cwd));
+                let target = json!([self.creator.instance(), key]).to_string();
+                let suffix = crate::application::fleet::browser_scope(&principal.id.0, &target);
+                let options = super::CodexCreateOptions {
+                    name: Some(name.clone()), cwd: Some(cwd.clone()), model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(), service_tier: service_tier.clone(),
+                };
+                let authority = self.authority.clone();
+                let creator = self.creator.clone();
+                let issuer = self.issuer.clone();
+                let generations = self.generations.clone();
+                let grants = self.grants.clone();
+                let identity = identity.clone();
+                let retain = self.retain_until.clone();
+                let name = name.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
+                    let request = CreateRequest {
+                        intent_id: &format!("named-intent:{suffix}"), task_id: &format!("named-task:{suffix}"),
+                        request_key: &key, specification: name.as_str(), now: &now, retain_until: &retain,
+                    };
+                    authority.create_bound_root(
+                        &identity, &grants, creator.as_ref(), issuer.as_ref(), generations.as_ref(),
+                        &request.into_payload_request(), &options,
+                    )?;
+                    authority.recover_create_with_options(
+                        &identity, &grants, creator.instance(), &key, name.as_str(), &options,
+                    )
+                }).await;
+                use super::create_recovery::RecoveredCreate;
+                return Some(match result {
+                    Ok(Ok(RecoveredCreate::Created { session, address, .. })) => CallToolResult::structured(
+                        json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
+                    ),
+                    Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => CallToolResult::structured_error(
+                        json!({"code":"create_not_sent","effect":"none"}),
+                    ),
+                    Ok(Err(GateError::IdempotencyConflict)) => CallToolResult::structured_error(
+                        json!({"code":"idempotency_conflict","effect":"none"}),
+                    ),
+                    _ => CallToolResult::structured_error(json!({"code":"creation_unconfirmed","effect":"unknown"})),
+                });
+            }
             let catalog::Request::Create(catalog::Create::Create {
                 on_complete, settings,
                 instance_ref,
@@ -185,7 +246,7 @@ where
                 return Some(input_error("invalid_service_tier", "serviceTier", "unsupported service tier",
                     "normal or fast", "Choose a supported tier for the Codex owner."));
             }
-            let options = super::CodexCreateOptions { cwd: project_ref, model, reasoning_effort, service_tier };
+            let options = super::CodexCreateOptions { name:None, cwd: project_ref, model, reasoning_effort, service_tier };
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
