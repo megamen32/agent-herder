@@ -12,16 +12,20 @@ type Error = Box<dyn std::error::Error>;
 const CHUNK: usize = 64 * 1024;
 
 fn cursor(file: &mut (impl Read + Seek), scope: &str, before: u64) -> Result<String, Error> {
-    let start = before.saturating_sub(1024);
-    file.seek(SeekFrom::Start(start))?;
-    let mut boundary = vec![0; (before - start) as usize];
-    file.read_exact(&mut boundary)?;
-    let hash = Sha256::new()
+    file.seek(SeekFrom::Start(0))?;
+    let mut hash = Sha256::new()
         .chain_update(scope)
-        .chain_update(before.to_le_bytes())
-        .chain_update(boundary)
-        .finalize();
-    let digest: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        .chain_update(before.to_le_bytes());
+    let mut left = before;
+    let mut chunk = [0; CHUNK];
+    while left > 0 {
+        let len = left.min(CHUNK as u64) as usize;
+        file.read_exact(&mut chunk[..len])?;
+        hash.update(&chunk[..len]);
+        left -= len as u64;
+    }
+    let digest = hash.finalize();
+    let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     Ok(format!("rollout.{before}.{digest}"))
 }
 
@@ -204,6 +208,27 @@ mod tests {
 
         let damaged = format!("{header}\n{padding}{}\n", record(1));
         assert!(page(&mut Cursor::new(damaged.as_bytes()), "s", "file", 1, None).is_err());
+    }
+
+    #[test]
+    fn rewrites_before_a_cursor_invalidate_the_cursor_even_when_file_size_is_unchanged() {
+        let mut lines = vec![json!({"type":"session_meta","payload":{"id":"s"}}).to_string()];
+        lines.extend((0..3).map(record));
+        let mut file = Cursor::new((lines.join("\n") + "\n").into_bytes());
+        let first = page(&mut file, "s", "file", 1, None).unwrap();
+        let token = first["nextCursor"].as_str().unwrap().to_owned();
+
+        let replacement = record(9);
+        let original = record(0);
+        let offset = file
+            .get_ref()
+            .windows(original.len())
+            .position(|window| window == original.as_bytes())
+            .unwrap();
+        assert_eq!(replacement.len(), original.len());
+        file.get_mut()[offset..offset + original.len()].copy_from_slice(replacement.as_bytes());
+
+        assert!(page(&mut file, "s", "file", 1, Some(&token)).is_err());
     }
 
     #[test]
