@@ -10,6 +10,7 @@ use axum::{
 use herder::local_owner;
 mod access;
 mod oidc;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
@@ -83,17 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_allowed_hosts([host.clone()])
             .with_allowed_origins([origin.clone()]),
     );
-    let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::home_dir()
-                .map(|dir| dir.join(".local/state/agent-herder/indexing-settings.json"))
-        })
-        .ok_or("owner home directory unavailable")?;
+    let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
     let mut routes = Router::new()
         .nest_service("/mcp", service)
-        .merge(operator::routes(indexing_path))
+        .merge(operator::routes(home, node.clone(), server.clone()))
         .merge(panel::routes(panel::Panel {
             server,
             harness,

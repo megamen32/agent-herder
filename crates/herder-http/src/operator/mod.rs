@@ -1,4 +1,11 @@
 //! Mount only inside the authenticated local owner cabinet.
+mod automation;
+mod common;
+mod connection_settings;
+mod connections;
+mod diagnostics;
+mod document;
+mod hooks;
 mod settings;
 use axum::{
     Json, Router,
@@ -10,13 +17,31 @@ use axum::{
 };
 use std::path::PathBuf;
 
-pub fn routes(indexing_path: PathBuf) -> Router {
+use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
+use std::sync::Arc;
+
+pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Router {
+    let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state/agent-herder/indexing-settings.json"));
     Router::new()
         .route(
             "/api/settings/background-indexing",
             get(settings::get).put(settings::set),
         )
         .with_state(indexing_path)
+        .merge(automation::routes(home.clone(), host.clone()))
+        .merge(connection_settings::routes(home.clone(), host.clone()))
+        .merge(hooks::routes(home.clone(), host.clone()))
+        .merge(document::routes(home.clone(), host.clone()))
+        .merge(common::routes(home.clone(), host.clone()))
+        .merge(connections::routes(
+            home.clone(),
+            host.clone(),
+            server.clone(),
+        ))
+        .merge(diagnostics::routes(home, host, server))
         .layer(middleware::from_fn(mutation_origin))
 }
 
@@ -40,10 +65,20 @@ fn same_origin(headers: &HeaderMap) -> bool {
 }
 
 async fn mutation_origin(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let requires_origin = path == "/api/settings"
+        || path.starts_with("/api/settings/")
+        || path == "/api/mcp-connection";
+    let native_runtime_write = path == "/api/harness-runtime"
+        && !request.headers().contains_key(header::ORIGIN)
+        && !request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
     if matches!(
         *request.method(),
         Method::PUT | Method::POST | Method::PATCH | Method::DELETE
-    ) && !same_origin(request.headers())
+    ) && ((requires_origin && !same_origin(request.headers())) || native_runtime_write)
     {
         return (
             StatusCode::FORBIDDEN,
