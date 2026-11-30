@@ -1,0 +1,187 @@
+//! Vector search over transcript chunks. The caller supplies the permitted document IDs.
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{env, fs, path::PathBuf, time::Duration};
+
+/// The TS backend allows three minutes for an embedding request.
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
+pub const COLLECTION: &str = "agent_herder_sessions_v1_kalm3840_v2";
+const MODEL: &str = "kalm-embedding-gemma3-12b-q6";
+const DIMENSIONS: usize = 3840;
+
+fn path(variable: &str, default: &str) -> PathBuf {
+    env::var_os(variable)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(default))
+}
+pub fn settings() -> Value {
+    fs::read(path(
+        "AGENT_HERDER_RAG_STATE",
+        ".local/state/agent-herder/rag.json",
+    ))
+    .ok()
+    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+    .unwrap_or(Value::Null)
+}
+/// UI projection of the existing opt-in, without exposing checkpoint keys.
+pub fn settings_view() -> Value {
+    let state = settings();
+    let background = indexing::background_enabled();
+    let mut run = state
+        .get("run")
+        .cloned()
+        .unwrap_or(json!({"status":"idle","processed":0,"indexed":0}));
+    if !background {
+        run["status"] = json!("paused");
+    }
+    json!({"enabled":state["options"]["enabled"]==true,"backgroundIndexing":background,
+        "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
+        "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run})
+}
+fn token() -> Option<String> {
+    [
+        "AGENT_HERDER_EMBEDDING_TOKEN",
+        "QWEN_EMBEDDING_GATEWAY_TOKEN",
+    ]
+    .iter()
+    .find_map(|name| {
+        env::var(name)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .or_else(|| {
+        let file = fs::read_to_string(path(
+            "AGENT_HERDER_EMBEDDING_TOKEN_FILE",
+            ".config/agent-herder/qwen-embedding.env",
+        ))
+        .ok()?;
+        file.lines().find_map(|line| {
+            let line = line.trim().strip_prefix("export ").unwrap_or(line.trim());
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "QWEN_EMBEDDING_GATEWAY_TOKEN").then(|| {
+                value
+                    .split('#')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches(['\'', '"'])
+                    .to_string()
+            })
+        })
+    })
+}
+
+#[derive(Deserialize)]
+pub struct Hit {
+    pub score: f64,
+    pub payload: Value,
+}
+
+pub struct VectorIndex {
+    client: Client,
+    collection: String,
+    embeddings: String,
+    token: String,
+}
+impl VectorIndex {
+    pub fn configured() -> Option<Self> {
+        let base =
+            env::var("AGENT_HERDER_QDRANT_URL").unwrap_or_else(|_| "http://127.0.0.1:6333".into());
+        Some(Self {
+            client: Client::builder()
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(180))
+                .build()
+                .ok()?,
+            collection: format!("{}/collections/{COLLECTION}", base.trim_end_matches('/')),
+            embeddings: env::var("AGENT_HERDER_EMBEDDING_URL")
+                .unwrap_or_else(|_| "https://embeddings.bezrabotnyi.com/v1/embeddings".into()),
+            token: token()?,
+        })
+    }
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
+        #[derive(Deserialize)]
+        struct Row {
+            embedding: Vec<f32>,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            data: Vec<Row>,
+        }
+        let reply: Reply = self
+            .client
+            .post(&self.embeddings)
+            .bearer_auth(&self.token)
+            .json(&json!({"model":MODEL,"input":input,"dimensions":DIMENSIONS}))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| failure("embeddings", e))?
+            .json()
+            .await
+            .map_err(|e| failure("embedding response", e))?;
+        if reply.data.len() != input.len()
+            || reply.data.iter().any(|r| r.embedding.len() != DIMENSIONS)
+        {
+            return Err("invalid embedding shape".into());
+        }
+        Ok(reply.data.into_iter().map(|row| row.embedding).collect())
+    }
+    pub async fn search(
+        &self,
+        query: &str,
+        must: Vec<Value>,
+        limit: usize,
+    ) -> Result<Vec<Hit>, String> {
+        #[derive(Deserialize)]
+        struct Reply {
+            result: Vec<Hit>,
+        }
+        self.client
+            .get(&self.collection)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| failure("Qdrant collection", e))?;
+        let vector = self
+            .embed(&[scrub(query)])
+            .await?
+            .pop()
+            .ok_or("empty embedding")?;
+        let reply: Reply = self.client.post(format!("{}/points/search",self.collection))
+            .json(&json!({"vector":vector,"filter":{"must":must},"with_payload":true,"limit":(limit*10).min(100)}))
+            .send().await.and_then(|r|r.error_for_status()).map_err(|e|failure("Qdrant search",e))?.json().await.map_err(|e|failure("Qdrant response",e))?;
+        Ok(reply.result)
+    }
+}
+fn failure(stage: &str, error: reqwest::Error) -> String {
+    let reason = if let Some(status) = error.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        "timeout".into()
+    } else if error.is_decode() {
+        "invalid response".into()
+    } else {
+        "unreachable".into()
+    };
+    format!("{stage}: {reason}")
+}
+
+pub fn scrub(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static PATTERNS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
+        [
+        Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/-]+=*").unwrap(),
+        Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{16,})\b").unwrap(),
+        Regex::new(r#"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*)[^\s,;"']+"#).unwrap()
+    ]
+    });
+    let t = PATTERNS[0].replace_all(text, "${1}[redacted]");
+    let t = PATTERNS[1].replace_all(&t, "[redacted]");
+    PATTERNS[2].replace_all(&t, "${1}[redacted]").into_owned()
+}
+
+pub mod indexing;

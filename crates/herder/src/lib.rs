@@ -102,3 +102,4 @@ extern crate self as herder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "bin/herder_native_stdio/local_owner.rs"]
 pub mod local_owner;
+pub mod rag;
