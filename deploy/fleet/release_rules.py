@@ -43,7 +43,7 @@ PACKAGE_ROOT_NAME = "node_modules"
 # The tool caches of a store are rewritten by every build. A hard link to one
 # of them would make the bytes of a release change under a running service,
 # so the release owns these bytes instead of sharing them.
-MUTABLE_ENTRIES = (".vite", ".vite-temp", ".cache", ".turbo", ".eslintcache", ".package-lock.json")
+MUTABLE_ENTRIES = (".vite", ".vite-temp", ".cache", ".turbo", ".eslintcache", ".package-lock.json", "shared-node-modules.json")
 
 
 def mutable_entry(name: str) -> bool:
