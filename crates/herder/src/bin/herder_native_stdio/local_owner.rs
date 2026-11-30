@@ -25,6 +25,8 @@ mod owner_rag;
 mod owner_reads;
 #[path = "owner_registration.rs"]
 mod owner_registration;
+#[path = "owner_extra_harnesses.rs"]
+mod owner_extra_harnesses;
 #[path = "owner_unavailable.rs"]
 mod owner_unavailable;
 #[path = "scoped_profile.rs"]
@@ -54,7 +56,9 @@ pub async fn server(
     opened: scoped_profile::OpenedOwner,
 ) -> Result<ScopedTaskServer, Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
-    let binding = if owner_launch::has_native_opencode_binding(&opened.owner) {
+    let binding = if opened.owner.is_extra_harness() {
+        owner_unavailable::build(opened, registry.clone())?
+    } else if owner_launch::has_native_opencode_binding(&opened.owner) {
         owner_native_opencode::build(opened, registry.clone()).await?
     } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
         owner_opencode::build_with_registry(opened, registry.clone())?

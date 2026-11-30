@@ -470,7 +470,7 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
     let mut instances = HashSet::new();
     // Validate the complete set before starting any adapter.
     for profile in &profiles {
-        let native_binding = profile.owner.has_native_codex_binding()
+        let native_binding = profile.owner.is_extra_harness() || profile.owner.has_native_codex_binding()
             || owner_launch::has_native_opencode_binding(&profile.owner);
         if &profile.owner.principal != principal
             || (!native_binding && !profile.owner.has_ahap_runner())
@@ -487,7 +487,9 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
         let registry = registry.clone();
         let runtime = runtime.clone();
         tokio::task::spawn_blocking(move || {
-            let result = if profile.owner.has_native_codex_binding() {
+            let result = if profile.owner.is_extra_harness() {
+                super::owner_unavailable::build(profile, registry)
+            } else if profile.owner.has_native_codex_binding() {
                 owner_launch::build_with_registry(profile, registry)
             } else if owner_launch::has_native_opencode_binding(&profile.owner) {
                 runtime.block_on(owner_native_opencode::build(profile, registry))

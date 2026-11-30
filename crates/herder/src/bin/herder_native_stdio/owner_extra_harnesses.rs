@@ -13,6 +13,69 @@ pub struct Mounted {
 }
 
 impl Mounted {
+    pub fn from_owner(
+        owner: &super::scoped_profile::OwnerProfile,
+        instance: InstanceRef,
+    ) -> Option<Self> {
+        use std::{path::PathBuf, process::Command};
+        let home = &owner.code_home;
+        let timeout = Duration::from_secs(10);
+        let profile = match owner.kind.as_str() {
+            "qoder" => Profile::QoderArchive {
+                directory: home.join(".qoder"),
+            },
+            "fast-agent" => Profile::FastAgent {
+                home: owner
+                    .ahap_env
+                    .get("FAST_AGENT_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".fast-agent")),
+            },
+            "minimax" | "minimax-code" => Profile::MiniMaxStore {
+                sessions: home.join(".minimax/v2/sessions"),
+            },
+            "hermes" | "acp" => {
+                let mut command = Command::new(&owner.executable);
+                command
+                    .current_dir(&owner.cwd)
+                    .env_clear()
+                    .env("HOME", home)
+                    .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+                if owner.kind == "hermes" {
+                    command
+                        .env("HERMES_HOME", home.join(".hermes"))
+                        .args(["mcp", "serve"]);
+                    Profile::Hermes { command }
+                } else {
+                    Profile::Acp {
+                        profile: owner.instance.clone(),
+                        cwd: owner.cwd.clone(),
+                        command,
+                    }
+                }
+            }
+            "external" | "external-ahap" => Profile::External(herder::adapters::ahap::AhapConfig {
+                instance_id: instance.instance_id.clone(),
+                harness: owner
+                    .ahap_env
+                    .get("AHAP_HARNESS")
+                    .cloned()
+                    .unwrap_or_else(|| owner.kind.clone()),
+                executable: owner.executable.clone(),
+                cwd: owner.cwd.clone(),
+                args: owner
+                    .ahap_script
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                env: vec![("HOME".into(), home.to_string_lossy().into_owned())],
+                timeout,
+            }),
+            _ => return None,
+        };
+        Some(Self::open(instance, Some(profile), timeout))
+    }
+
     pub fn open(instance: InstanceRef, profile: Option<Profile>, timeout: Duration) -> Self {
         let source = match profile.as_ref() {
             Some(Profile::FastAgent { home }) => Source::FastAgent(home.join("fast-agent.yaml")),

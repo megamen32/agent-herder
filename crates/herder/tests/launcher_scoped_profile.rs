@@ -2948,3 +2948,16 @@ for line in sys.stdin:
     assert_eq!(read[0]["notes"],json!([written[0]["note"]]));
     assert_eq!(read[1],json!({"ok":true,"revision":1,"text":"saved"}));
 }
+
+#[test]
+fn trusted_extra_owner_profiles_open() {
+    let fixture = Fixture::new();
+    let executable = fs::canonicalize("/usr/bin/true").unwrap();
+    for kind in ["qoder", "hermes", "fast-agent", "minimax", "minimax-code", "acp", "external-ahap", "external"] {
+        let profile = serde_json::json!({"database":fixture.db,"gate":fixture.gate,"generation":"generation",
+            "owner":{"kind":kind,"principal":"qa","node":"local","instance":"qa","executable":executable,
+            "code_home":fixture.root,"cwd":fixture.root}});
+        fs::write(&fixture.profile, profile.to_string()).unwrap();
+        assert!(scoped_profile::open_owner(&fixture.profile).unwrap().owner.is_extra_harness(), "{kind}");
+    }
+}

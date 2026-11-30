@@ -63,6 +63,7 @@ impl ApplicationPort for RefuseNative {
     }
 }
 struct App {
+    messages: Option<std::sync::Mutex<super::owner_extra_harnesses::BoundMessages>>,
     models: super::owner_policy::models::Reader,
     policy: Arc<OwnerPolicy>,
     waits: Arc<WaitAutomationApplication>,
@@ -79,8 +80,21 @@ impl ApplicationPort for App {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
+            if let (Some(reader), catalog::Request::Session(catalog::Session::Messages {session_ref,cursor})) = (&self.messages,&request) {
+                use herder::application::scoped_stop::mcp_read::ScopedMessageReader;
+                let result = match super::owner_reads::authorize_reference(identity,&self.policy,&self.policy.instance,session_ref) {
+                    Err(code) => Err(code),
+                    Ok(_) if cursor.is_some() => Err("unsupported_cursor"),
+                    Ok((reference,address,_)) => reader.lock().map_err(|_|()).and_then(|mut r| r.read_messages(&address))
+                        .map(|page|json!({"session_ref":reference.0,"page":page})).map_err(|_|"source_unavailable"),
+                };
+                return Some(match result {
+                    Ok(data) => CallToolResult::structured(data),
+                    Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+                });
+            }
             if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
-                if result.is_error != Some(true) {
+                if self.messages.is_none() && result.is_error != Some(true) {
                     if let Some(mut data) = result.structured_content.take() {
                         for field in ["instances"] {
                             if let Some(rows) = data[field].as_array_mut() {
@@ -128,9 +142,15 @@ pub(super) fn build(
     herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let model_source = super::owner_policy::models::Source::profile(&opened.owner);
     let instance = InstanceRef {
-        node: NodeRef(opened.owner.node),
-        instance_id: opened.owner.instance,
+        node: NodeRef(opened.owner.node.clone()),
+        instance_id: opened.owner.instance.clone(),
     };
+    let mounted = super::owner_extra_harnesses::Mounted::from_owner(&opened.owner,instance.clone());
+    let (models,messages) = match mounted {
+        Some(m) => (m.models,m.messages.ok().flatten().map(std::sync::Mutex::new)),
+        None => (super::owner_policy::models::Reader::new(model_source),None),
+    };
+    let adapter_available = messages.is_some();
     let harness = opened.owner.kind;
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
@@ -165,7 +185,7 @@ pub(super) fn build(
     ).with_automatic_continuation(false),
     );
     let app = Arc::new(App {
-        models: super::owner_policy::models::Reader::new(model_source),
+        models, messages,
         policy: policy.clone(), waits: waits.clone(), refuse,
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
@@ -174,7 +194,7 @@ pub(super) fn build(
     Ok(BoundOwner {
         callback_mode: None,
         callback_control: None,
-        adapter_available: false,
+        adapter_available,
         autopilot: None,
         harness,
         session_recovery: None,
