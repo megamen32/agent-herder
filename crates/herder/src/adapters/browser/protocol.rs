@@ -201,7 +201,7 @@ impl Runner {
                 {
                     return Err(RpcError::Invalid);
                 }
-                let size = limit(params.get("limit"), 200, 200)?;
+                let size = limit(params.get("limit"), 100, 200)?;
                 if let Some(key) = params.get("recoverInputId") {
                     let key = key
                         .as_str()
