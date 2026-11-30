@@ -94,6 +94,10 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
 
 def build_command(args: argparse.Namespace, sha: str) -> list[str]:
     command = [sys.executable, str(BUILD), "--sha", sha, "--catalog", str(args.catalog)]
+    if args.codex_bin:
+        command.extend(["--codex-bin", args.codex_bin])
+    if args.opencode_bin:
+        command.extend(["--opencode-bin", args.opencode_bin])
     if args.skip_build:
         command.append("--skip-build")
     return command
