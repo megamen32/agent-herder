@@ -32,7 +32,7 @@ use herder::{
         address::{InstanceRef, NodeRef, SessionAddress, SessionRef},
     },
     mcp::{
-        catalog,
+        catalog::{self, DeliveryPeer},
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
@@ -104,26 +104,33 @@ pub(super) async fn deliver_to_owner(
         native_session_id: target.native_session_id,
         node_ref: Some(policy.instance.node.0.clone()),
     };
-    let unregistered = || CallToolResult::structured_error(json!({
+    let unregistered = || {
+        CallToolResult::structured_error(json!({
         "code":"native_session_not_registered","effect":"none"
-    }));
+    }))
+    };
     let Some(resolved) = resolver.call(identity, catalog::Request::Session(resolve)).await else {
         return Some(unregistered());
     };
     if resolved.is_error == Some(true) {
         return Some(resolved);
     }
-    let Some(mapping) = resolved.structured_content else { return Some(unregistered()) };
+    let Some(mapping) = resolved.structured_content else { return Some(unregistered());
+    };
     if mapping["owner"]["instance_ref"].as_str() != Some(&policy.instance.instance_id) {
-        return Some(CallToolResult::structured_error(json!({"code":"owner_profile_mismatch","effect":"none"})));
+        return Some(CallToolResult::structured_error(json!({"code":"owner_profile_mismatch","effect":"none"}),
+        ));
     }
-    let Some(session_ref) = mapping["session_ref"].as_str() else { return Some(unregistered()) };
+    let Some(session_ref) = mapping["session_ref"].as_str() else { return Some(unregistered());
+    };
     let mode = match mode {
         SendMode::Queue => catalog::DeliveryMode::Queue,
         SendMode::Start => catalog::DeliveryMode::Start,
-        SendMode::Current => return Some(CallToolResult::structured_error(
+        SendMode::Current => {
+            return Some(CallToolResult::structured_error(
             json!({"code":"unsupported_delivery_mode","effect":"none"}),
-        )),
+        ));
+        }
     };
     let session = catalog::Deliver::Session {
         settings,
@@ -219,6 +226,7 @@ impl ApplicationPort for App {
             }
             if let Some(result) = super::owner_reads::call(
                 identity,
+                self.authority.caller_session(),
                 &request,
                 &self.adapter,
                 &self.policy,
@@ -233,7 +241,8 @@ impl ApplicationPort for App {
             }
             if let catalog::Request::Deliver(operation) = request {
                 return deliver_to_owner(identity, operation, &self.policy, self.delivery_mode,
-                    &self.waits, self.deliver.as_ref()).await;
+                    &self.waits, self.deliver.as_ref(),
+                ).await;
             }
             if matches!(
                 &request,
@@ -256,7 +265,9 @@ impl ApplicationPort for App {
                             ) {
                                 rows.extend(add.iter().cloned());
                                 let process_rows: Vec<_> = add.iter()
-                                    .filter(|row| row.get("kind").and_then(serde_json::Value::as_str) == Some("process_completion"))
+                                    .filter(|row| {
+                                        row.get("kind").and_then(serde_json::Value::as_str) == Some("process_completion")
+                                    })
                                     .cloned().collect();
                                 let process_complete = extra.get("complete") == Some(&serde_json::Value::Bool(true))
                                     && process_rows.len() == add.len();
@@ -441,6 +452,7 @@ pub struct BoundOwner {
     pub server: ScopedTaskServer,
     pub policy: Arc<OwnerPolicy>,
     pub instance: InstanceRef,
+    pub caller_session: Option<DeliveryPeer>,
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
@@ -616,7 +628,7 @@ pub fn build_with_registry(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority);
+    let authority = Arc::new(opened.authority.with_caller_session(opened.owner.caller_session.clone()));
     let create = ScopedCreateApplication::new(
             authority.clone(),
             instance.instance_id.clone(),
@@ -788,6 +800,7 @@ pub fn build_with_registry(
         waits,
         source,
         identity,
+        caller_session: opened.owner.caller_session.clone(),
     })
 }
 

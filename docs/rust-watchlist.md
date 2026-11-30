@@ -37,3 +37,11 @@ Example request and its structured result for one offline pin:
   }]
 }
 ```
+
+### Sessions created by the caller
+
+A protected owner profile can bind `owner.caller_session` to a host, harness and native session ID. A local Codex launcher can instead inherit its UUID-shaped `CODEX_THREAD_ID`. Create records that identity automatically. Ordinary MCP client names and model-supplied message text cannot establish a caller session. Attribution is optional and grants no access.
+
+Use `sessions {"action":"list","scope":"mine"}` for direct children, `tree` for descendants through creator or native parent-thread links, and `all` for authorized registered sessions. The default is `mine`. Without a caller identity, all three scopes return authorized rows. Scoped rows include the native ID, session reference, title, state, model, last activity and a bounded last-assistant snippet. Missing native metadata appears as null or unknown.
+
+`watch list`, `status`, and `mark_reported` accept the same scope names. With a known caller these actions merge direct children with the list's explicit pins by default. Without one, omitting the scope preserves the named manual list. Acknowledging an implicit child does not add a permanent pin. Status shows at most 12 rows and reports the full selected count when truncated. Use list for the full selection.

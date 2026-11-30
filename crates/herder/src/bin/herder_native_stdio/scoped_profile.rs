@@ -36,6 +36,10 @@ pub struct OwnerProfile {
     pub fresh_remote_codex_authority: bool,
     #[serde(default)]
     pub restrict_cwd: bool,
+    /// Trusted parent/caller session supplied by the protected launcher.
+    /// This is attribution evidence only and never an authorization grant.
+    #[serde(default)]
+    pub caller_session: Option<herder::mcp::catalog::DeliveryPeer>,
     pub principal: String,
     pub node: String,
     pub instance: String,
@@ -162,14 +166,17 @@ fn validate_native_browser(owner: &OwnerProfile) -> io::Result<()> {
 }
 
 fn valid_browser_instance_id(value: &str) -> bool {
-    let Some(uuid) = value.strip_prefix("browser-") else { return false };
+    let Some(uuid) = value.strip_prefix("browser-") else { return false;
+    };
     let groups = [8usize, 4, 4, 4, 12];
     let mut parts = uuid.split('-');
     groups.iter().all(|length| {
         parts
             .next()
-            .is_some_and(|part| part.len() == *length
-                && part.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+            .is_some_and(|part| {
+            part.len() == *length
+                && part.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
     }) && parts.next().is_none()
 }
 
@@ -301,7 +308,10 @@ fn validate_browser_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
 }
 
 fn validate_mac_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid Mac Mini browser binding");
+    let bad = || {
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid Mac Mini browser binding",
+        )
+    };
     let get = |name: &str| env.get(name).map(String::as_str);
     let ssh = get("AGENT_HERDER_MAC_MINI_SSH_TARGET").ok_or_else(bad)?;
     let script = get("AGENT_HERDER_MAC_MINI_CHROME_GATEWAY_SCRIPT").ok_or_else(bad)?;
@@ -313,8 +323,10 @@ fn validate_mac_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
             && user.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
             && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
     };
-    let valid_path = |value: &str| value.starts_with('/') && !value.contains("..")
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte));
+    let valid_path = |value: &str| {
+        value.starts_with('/') && !value.contains("..")
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte))
+    };
     if !valid_ssh(ssh) || !valid_path(script) { return Err(bad()); }
     if let Some(url) = get("AGENT_HERDER_MAC_MINI_CHROME_GATEWAY_URL") {
         let parsed = reqwest::Url::parse(url).map_err(|_| bad())?;
@@ -330,14 +342,17 @@ fn validate_vibe_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid Vibe browser binding");
     let get = |name: &str| env.get(name).map(String::as_str);
     let keys = ["AHAP_BROWSER_VIBE_TARGET", "AHAP_BROWSER_VIBE_SESSION_ID",
-        "AHAP_BROWSER_VIBE_RELAY_PORT", "AHAP_BROWSER_VIBE_STATE_DIR"];
+        "AHAP_BROWSER_VIBE_RELAY_PORT", "AHAP_BROWSER_VIBE_STATE_DIR",
+    ];
     if get("AHAP_BROWSER_TRANSPORT") != Some("vibe") {
         return if keys.iter().any(|key| env.contains_key(*key)) { Err(bad()) } else { Ok(()) };
     }
     let target = get("AHAP_BROWSER_VIBE_TARGET").ok_or_else(bad)?;
     if !matches!(target, "mac-mini" | "server-100") { return Err(bad()); }
-    let valid_path = |value: &str| value.starts_with('/') && !value.contains("..")
-        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte));
+    let valid_path = |value: &str| {
+        value.starts_with('/') && !value.contains("..")
+        && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/_.-".contains(&byte))
+    };
     let valid_ssh = |value: &str| {
         let mut parts = value.split('@');
         let user = parts.next().unwrap_or_default();
@@ -370,15 +385,19 @@ fn validate_vibe_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     }
     let port = match get("AHAP_BROWSER_VIBE_RELAY_PORT") {
         None => 19888,
-        Some(raw) if !raw.is_empty() && raw.bytes().all(|c| c.is_ascii_digit()) =>
-            raw.parse::<u16>().map_err(|_| bad())?,
+        Some(raw) if !raw.is_empty() && raw.bytes().all(|c| c.is_ascii_digit()) => {
+            raw.parse::<u16>().map_err(|_| bad())?
+        }
         _ => return Err(bad()),
     };
     if !(1024..=65534).contains(&port) { return Err(bad()); }
     match get("AHAP_BROWSER_VIBE_STATE_DIR") {
         Some(state) if state.len() > 1 && state.starts_with('/')
             && state.bytes().all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c))
-            && !state.split('/').any(|part| part == "..") => (),
+            && !state.split('/').any(|part| part == "..") =>
+        {
+            ()
+        }
         None if port == 19888 => (),
         _ => return Err(bad()),
     }
@@ -438,7 +457,18 @@ pub fn open(path: &Path) -> Result<ScopedAuthority, Box<dyn std::error::Error>> 
 /// Explicit opt-in only; an ordinary scoped profile never establishes caller identity.
 pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile) = open_profile(path)?;
-    let owner = profile.owner.ok_or_else(invalid)?;
+    let mut owner = profile.owner.ok_or_else(invalid)?;
+    // Local Codex supplies this process-scoped identity to its stdio children.
+    // A shared server uses an explicit trusted profile instead.
+    if owner.caller_session.is_none()
+        && let Some(id) = std::env::var("CODEX_THREAD_ID").ok().filter(|s| s.len() == 36 && s.bytes().enumerate().all(|(i,b)| {
+            if matches!(i,8|13|18|23) { b == b'-' } else { b.is_ascii_hexdigit() }
+        }))
+    {
+        owner.caller_session = Some(herder::mcp::catalog::DeliveryPeer {
+            host_id: owner.node.clone(), harness: "codex".into(), native_session_id: id,
+        });
+    }
     if [&owner.principal, &owner.node, &owner.instance]
         .iter()
         .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
@@ -449,7 +479,10 @@ pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>
         return Err(invalid().into());
     }
     match owner.kind.as_str() {
-        "codex" if owner.ahap_script.is_none() && owner.ahap_base_url.is_none() && owner.ahap_env.is_empty() => (),
+        "codex" if owner.ahap_script.is_none() && owner.ahap_base_url.is_none() && owner.ahap_env.is_empty() =>
+        {
+            ()
+        }
         "chatgpt" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
         "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
@@ -509,8 +542,10 @@ pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>
     }
     validate_existing_sessions(&owner)?;
     validate_codex_native_binding(&owner)?;
-    if owner.codex_autopilot.as_ref().is_some_and(|pilot| owner.kind != "codex" || !pilot.valid()
-        || !owner.ahap_env.contains_key("AHAP_CODEX_SOCKET")) {
+    if owner.codex_autopilot.as_ref().is_some_and(|pilot| {
+        owner.kind != "codex" || !pilot.valid()
+        || !owner.ahap_env.contains_key("AHAP_CODEX_SOCKET")
+    }) {
         return Err(invalid().into());
     }
     if owner.codex_recovery.as_ref().is_some_and(|recovery| {
@@ -550,7 +585,8 @@ pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>
 /// A protected profile grants only exact existing native identities in its
 /// pinned account. No wildcard, native draft alias, or cross-provider import.
 fn validate_existing_sessions(owner: &OwnerProfile) -> io::Result<()> {
-    if owner.existing_sessions.is_empty() { return Ok(()) }
+    if owner.existing_sessions.is_empty() { return Ok(());
+    }
     if owner.kind != "chatgpt" || owner.existing_sessions.len() > 256 {
         return Err(invalid());
     }
@@ -687,6 +723,9 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
     db.execute_batch("COMMIT")?;
     let mut authority = ScopedAuthority::new(p.database.clone(), p.gate.clone(), p.generation.clone())
         .map_err(|_| invalid())?;
+    if let Some(owner) = &p.owner {
+        authority = authority.with_caller_session(owner.caller_session.clone());
+    }
     if let Some(owner) = &p.owner
         && ((matches!(owner.kind.as_str(), "chatgpt" | "zai") && owner.ahap_script.is_none())
             || (owner.kind == "codex" && owner.fresh_remote_codex_authority && owner.ahap_script.is_some()))
@@ -716,11 +755,13 @@ mod enrollment_tests {
             codex_metadata_inventory: false,
             fresh_remote_codex_authority: false,
             restrict_cwd: false,
+            caller_session: None,
             principal:"owner".into(),node:"node".into(),instance:"profile".into(),
             executable:"/usr/bin/node".into(),code_home:"/home/owner".into(),cwd:"/home/owner/project".into(),
             kind:"chatgpt".into(),ahap_script:Some("/opt/herder/browser.js".into()),ahap_base_url:None,
             ahap_env:BTreeMap::from([("AHAP_BROWSER_ACCOUNT_SCOPE".into(),"b".repeat(64))]),
-            existing_sessions:vec![ExistingSessionApproval{request_key:"k".into(),native_session_id:"native~conversation".into(),account_scope:"b".repeat(64)}],
+            existing_sessions:vec![ExistingSessionApproval{request_key:"k".into(),native_session_id:"native~conversation".into(),account_scope:"b".repeat(64),
+            }],
             codex_recovery:None,
             codex_autopilot:None,
             opencode_recovery:None,
@@ -759,7 +800,8 @@ mod enrollment_tests {
 
     #[test]
     fn userio_binding_accepts_exact_protected_profile() {
-        use std::{fs, os::unix::fs::PermissionsExt, time::{SystemTime, UNIX_EPOCH}};
+        use std::{fs, os::unix::fs::PermissionsExt, time::{SystemTime, UNIX_EPOCH},
+        };
         let path = std::env::temp_dir().join(format!(
             "herder-userio-token-{}-{}",
             std::process::id(),
@@ -769,11 +811,14 @@ mod enrollment_tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut env = BTreeMap::from([
             ("AHAP_BROWSER_TRANSPORT".into(), "userio".into()),
-            ("AHAP_USERIO_ENDPOINT".into(), "https://userio.example/".into()),
+            ("AHAP_USERIO_ENDPOINT".into(), "https://userio.example/".into(),
+            ),
             ("AHAP_USERIO_AGENT_ID".into(), "browser-owner".into()),
-            ("AHAP_USERIO_INSTANCE_ID".into(), "browser-01234567-89ab-cdef-0123-456789abcdef".into()),
+            ("AHAP_USERIO_INSTANCE_ID".into(), "browser-01234567-89ab-cdef-0123-456789abcdef".into(),
+            ),
             ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "b".repeat(64)),
-            ("AHAP_USERIO_ACCESS_TOKEN_FILE".into(), path.to_string_lossy().into_owned()),
+            ("AHAP_USERIO_ACCESS_TOKEN_FILE".into(), path.to_string_lossy().into_owned(),
+            ),
         ]);
         assert!(validate_userio_binding(&env).is_ok());
         env.insert("AHAP_USERIO_ACCOUNT_SCOPE".into(), "b".repeat(64));
@@ -791,7 +836,8 @@ mod enrollment_tests {
 
     #[test]
     fn userio_binding_rejects_unsafe_transport_and_credentials() {
-        use std::{fs, os::unix::fs::PermissionsExt, time::{SystemTime, UNIX_EPOCH}};
+        use std::{fs, os::unix::fs::PermissionsExt, time::{SystemTime, UNIX_EPOCH},
+        };
         let path = std::env::temp_dir().join(format!(
             "herder-userio-token-{}-{}",
             std::process::id(),
@@ -801,11 +847,14 @@ mod enrollment_tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let base = BTreeMap::from([
             ("AHAP_BROWSER_TRANSPORT".into(), "userio".into()),
-            ("AHAP_USERIO_ENDPOINT".into(), "https://userio.example/".into()),
+            ("AHAP_USERIO_ENDPOINT".into(), "https://userio.example/".into(),
+            ),
             ("AHAP_USERIO_AGENT_ID".into(), "browser-owner".into()),
-            ("AHAP_USERIO_INSTANCE_ID".into(), "browser-01234567-89ab-cdef-0123-456789abcdef".into()),
+            ("AHAP_USERIO_INSTANCE_ID".into(), "browser-01234567-89ab-cdef-0123-456789abcdef".into(),
+            ),
             ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "b".repeat(64)),
-            ("AHAP_USERIO_ACCESS_TOKEN_FILE".into(), path.to_string_lossy().into_owned()),
+            ("AHAP_USERIO_ACCESS_TOKEN_FILE".into(), path.to_string_lossy().into_owned(),
+            ),
         ]);
         for (name, value) in [
             ("AHAP_USERIO_ENDPOINT", "http://userio.example/"),

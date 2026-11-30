@@ -8,7 +8,8 @@ use crate::{
     },
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource},
     domain::{
-        adapter::{Admission, DispatchPlan, NativeSessionReader, RequestKey, SendCommand, SendMode, SendPayload, SubmitError},
+        adapter::{Admission, DispatchPlan, NativeSessionReader, RequestKey, SendCommand, SendMode, SendPayload, SubmitError,
+        },
         address::{InstanceRef, SessionRef},
     },
     error::Diagnostic,
@@ -98,12 +99,16 @@ impl<R, C> ScopedDeliverApplication<R, C> {
     /// Read one exact durable delivery without native I/O or task mutation.
     /// HumanStop blocks effects, not the caller's authorized receipt history.
     fn read_receipt(&self, identity: &ConnectionIdentity, session_ref: String,
-        request_key: String) -> Result<serde_json::Value, &'static str> {
-        use crate::application::reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt, load_receipt_sender};
+        request_key: String,
+    ) -> Result<serde_json::Value, &'static str> {
+        use crate::application::reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt, load_receipt_sender,
+        };
         use rusqlite::{OptionalExtension, params};
-        let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized") };
+        let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized");
+        };
         if session_ref.is_empty() || request_key.is_empty() || request_key.len() > 4096
-            || request_key.chars().any(char::is_control) { return Err("invalid_request") }
+            || request_key.chars().any(char::is_control) { return Err("invalid_request");
+        }
         let session = SessionRef(session_ref);
         let mut grants = self.grants.clone();
         if let Some(policy) = &self.policy {
@@ -116,14 +121,18 @@ impl<R, C> ScopedDeliverApplication<R, C> {
                 grants.push(grant);
             }
         }
-        identity.authorize(&grants, &PrivateResource::Session(session.clone()), Action::Read)
+        identity.authorize(&grants, &PrivateResource::Session(session.clone()), Action::Read,
+            )
             .map_err(|_| "session_grant_required")?;
         let (address, generation) = self.authority.resolve_session_read(identity, &grants, &session, &self.instance)
             .map_err(|_| "session_unavailable")?;
         let reserved = if DeliveryKeyRegistry::applies(&request_key) {
             self.delivery_keys.as_ref().ok_or("canonical_key_registry_unavailable")?
                 .lookup(&principal.id.0, &session.0, &address, &request_key)
-                .map_err(|e| if e.kind()==std::io::ErrorKind::AlreadyExists {"idempotency_conflict"}else{"canonical_key_registry_unavailable"})?
+                .map_err(|e| {
+                    if e.kind()==std::io::ErrorKind::AlreadyExists {"idempotency_conflict"}else{"canonical_key_registry_unavailable"
+                    }
+                })?
         } else { None };
         let raw = serde_json::to_vec(&("mcp-deliver-v1", &principal.id.0, &session.0, &request_key))
             .map_err(|_| "invalid_request")?;
@@ -135,8 +144,10 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             "SELECT EXISTS(SELECT 1 FROM session_bindings b JOIN humanstop_sessions s ON s.session_ref=b.session_ref WHERE b.session_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND b.native_session_id=?4 AND s.authority_generation=?5 AND s.scope_generation=?6)",
             params![session.0,address.instance.node.0,address.instance.instance_id,address.native_session_id,self.authority.generation,generation],
             |row|row.get(0)).map_err(|_|"store_unavailable")?;
-        if !current { return Err("session_binding_changed") }
-        let mode = match self.delivery_mode { SendMode::Queue => "queue", SendMode::Start => "start", _ => return Err("unsupported_mode") };
+        if !current { return Err("session_binding_changed");
+        }
+        let mode = match self.delivery_mode { SendMode::Queue => "queue", SendMode::Start => "start", _ => return Err("unsupported_mode"),
+        };
         let target = json!({"node_ref":address.instance.node.0,"instance_ref":address.instance.instance_id,
             "native_session_id":address.native_session_id});
         let row: Option<(String,String,String,Option<String>)> = writer.connection().query_row(
@@ -148,7 +159,8 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             return Ok(json!({"version":1,"complete":true,"found":false,"session_ref":session.0,
                 "request_key":request_key,"task_ref":task_ref,"target":target,"delivery_mode":mode,
                 "automatic_continuation":self.automatic_continuation,
-                "reserved_payload_hash":reserved.as_ref().map(|v|&v.payload_hash)}));
+                "reserved_payload_hash":reserved.as_ref().map(|v|&v.payload_hash)}),
+            );
         };
         if !matches!(state.as_str(),"prepared"|"dispatching"|"admitted"|"confirmed"|"rejected"|"unknown") {
             return Err("delivery_state_invalid");
@@ -157,13 +169,17 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             return Err("canonical_key_binding_unavailable");
         }
         let binding = ReceiptBinding { intent_id:&intent_ref,principal:&principal.id.0,
-            target_ref:&session.0,request_key:&request_key,address:&address };
+            target_ref:&session.0,request_key:&request_key,address:&address,
+        };
         let sender = load_receipt_sender(writer.connection(), &binding).map_err(|_|"store_unavailable")?;
         let receipt = match load_native_receipt(writer.connection(), &binding).map_err(|_|"store_unavailable")? {
-            StoredReceipt::Found(receipt) => Some(json!({"native_id":receipt.native_id,"target":receipt.target,"sender":sender})),
+            StoredReceipt::Found(receipt) => {
+                Some(json!({"native_id":receipt.native_id,"target":receipt.target,"sender":sender}))
+            }
             StoredReceipt::Unknown => None,
         };
-        if state=="confirmed" && receipt.is_none() { return Err("delivery_receipt_unavailable") }
+        if state=="confirmed" && receipt.is_none() { return Err("delivery_receipt_unavailable");
+        }
         let result = result.map(|raw|serde_json::from_str::<serde_json::Value>(&raw))
             .transpose().map_err(|_|"store_unavailable")?;
         Ok(json!({"version":1,"complete":true,"found":true,"session_ref":session.0,
@@ -171,7 +187,8 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             "automatic_continuation":self.automatic_continuation,
             "reserved_payload_hash":reserved.as_ref().map(|v|&v.payload_hash),
             "state":state,"payload_hash":payload_hash,"task_status":status,
-            "native_receipt":receipt,"task_result":result}))
+            "native_receipt":receipt,"task_result":result}),
+        )
     }
 }
 pub(super) struct IdleQueueReader<'a, R> {
@@ -283,11 +300,15 @@ where
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if let catalog::Request::Deliver(catalog::Deliver::Receipt {session_ref,request_key}) = &request {
+            if let catalog::Request::Deliver(catalog::Deliver::Receipt {session_ref,request_key,
+            }) = &request {
                 return Some(match self.read_receipt(identity,session_ref.clone(),request_key.clone()) {
                     Ok(value)=>CallToolResult::structured(value),
-                    Err(code)=>CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
-                });
+                    Err(code)=> {
+                            CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+                        }
+                    },
+                );
             }
             let catalog::Request::Deliver(catalog::Deliver::Session {
                 settings,
@@ -396,6 +417,9 @@ where
             };
             let principal_id = principal.id.0.clone();
             let authority = self.authority.clone();
+            let caller = self.authority.caller_session().cloned();
+            let authority = std::sync::Arc::new((*authority).clone().with_caller_session(caller));
+            let delivery_caller = self.authority.caller_session().cloned();
             let instance = self.instance.clone();
             let grants = effective_grants;
             let reader = self.reader.clone();
@@ -468,6 +492,12 @@ where
                 let result = runtime.block_on(deliver_scoped(
                     &authority, &instance, &identity, &grants, &restricted, &fenced, request,
                 ));
+                if matches!(&result, Ok(crate::application::reconcile::DurableDispatch::Admitted(_))) {
+                    let _ = authority.record_first_delivery(
+                        &session.0,
+                        delivery_caller.as_ref(),
+                    );
+                }
                 match lookup()? {
                     Some(hash) if hash!=expected=>Ok("conflict"),
                     Some(_)=>Ok(if authority.get_delivery_task(&identity,&grants,&lookup_inside)?.is_some(){"task"}else{"unknown"}),
@@ -496,9 +526,10 @@ where
                 Ok(Ok("registry_unavailable")) => Some(CallToolResult::structured_error(
                     json!({"code":"canonical_key_registry_unavailable","effect":"none"}),
                 )),
-                Ok(Err(GateError::InvalidAttachments(reason))) => Some(
-                    CallToolResult::structured_error(json!(Diagnostic::invalid_attachments(reason))),
-                ),
+                Ok(Err(GateError::InvalidAttachments(reason))) => {
+                    Some(
+                    CallToolResult::structured_error(json!(Diagnostic::invalid_attachments(reason))))
+                }
                 Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
                     json!({"code":"turn_settings_unsupported","effect":"none"}),
                 )),

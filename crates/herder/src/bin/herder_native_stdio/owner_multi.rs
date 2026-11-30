@@ -1,21 +1,26 @@
 //! Several existing AHAP instances behind one native MCP process.
 //! Each binding retains its own trusted authority, account state and grants.
-use super::{owner_launch, owner_native_opencode, owner_opencode::{self, BoundOwner}, scoped_profile::OpenedOwner};
+use super::{owner_launch, owner_native_opencode, owner_opencode::{self, BoundOwner}, scoped_profile::OpenedOwner,
+};
 use herder::{application::scoped_stop::create_prompt::FreshSessionGrantPolicy,
-    domain::address::SessionRef};
+    domain::address::SessionRef,
+};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{CallToolRequestParams, CallToolResponse, CallToolResult, GetTaskParams,
-        GetTaskResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerConfig},
-    service::RequestContext};
-use serde_json::{json, Value};
+        GetTaskResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerConfig,
+    },
+    service::RequestContext,
+};
+use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
-struct MultiOwner { bindings: Vec<BoundOwner> }
+struct MultiOwner { bindings: Vec<BoundOwner>,
+}
 fn unavailable() -> ErrorData { ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None) }
 fn denied(code: &str) -> CallToolResponse {
     CallToolResult::structured_error(json!({"code":code,"effect":"none"})).into()
 }
-fn canonical_host_id(value: &str) -> &str {
+pub(super) fn canonical_host_id(value: &str) -> &str {
     match value {
         "104.bezrabotnyi.com" | "remote-ssh-discovered:104.bezrabotnyi.com" => {
             "roomhacker-server-100"
@@ -35,7 +40,8 @@ impl MultiOwner {
         let mut found = None;
         for binding in &self.bindings {
             let policy = &binding.policy;
-            if policy.session_read_grant(&policy.principal, &binding.instance, &SessionRef(session.into()))
+            if policy.session_read_grant(&policy.principal, &binding.instance, &SessionRef(session.into()),
+                )
                 .map_err(|_| unavailable())?.is_some() {
                 if found.is_some() { return Err(unavailable()); }
                 found = Some(binding);
@@ -88,7 +94,8 @@ impl ServerHandler for MultiOwner {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.primary().server.supported_protocol_versions()
     }
-    async fn list_tools(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+    async fn list_tools(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
         self.primary().server.list_tools(request, ctx).await
     }
     async fn call_tool(
@@ -173,9 +180,9 @@ impl ServerHandler for MultiOwner {
                 return Ok(denied("invalid_target"));
             };
             let host = canonical_host_id(host);
-            let candidates: Vec<_> = self.bindings.iter().filter(|binding|
-                canonical_host_id(&binding.instance.node.0) == host && binding.harness == harness
-            ).collect();
+            let candidates: Vec<_> = self.bindings.iter().filter(|binding| {
+                    canonical_host_id(&binding.instance.node.0) == host && binding.harness == harness
+                }).collect();
             if candidates.is_empty() {
                 return Ok(denied("owner_profile_mismatch"));
             }
@@ -236,27 +243,36 @@ impl ServerHandler for MultiOwner {
             return binding.server.call_tool(request, ctx).await;
         }
         if request.name.as_ref()=="automation" && args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("wait_status"){
-            let Some(arguments)=args else{return Ok(denied("invalid_request"))};
+            let Some(arguments)=args else{return Ok(denied("invalid_request"));
+            };
             let dispatched=herder::mcp::catalog::dispatch("automation",Value::Object(arguments.clone()));
             let Ok(herder::mcp::catalog::Dispatched{request:herder::mcp::catalog::Request::Automation(
-                herder::mcp::catalog::Automation::WaitStatus{harness,node_ref,..}),..})=dispatched else{return Ok(denied("invalid_request"))};
+                herder::mcp::catalog::Automation::WaitStatus{harness,node_ref,..},
+                    ),..})=dispatched else{return Ok(denied("invalid_request"));
+            };
             let mut mapped=Vec::new();let mut count=0usize;let mut observed=None;let mut blocking_unmapped=None;
             let mut migration_authorities=Vec::new();
             for binding in &self.bindings{
-                if binding.harness!=harness || node_ref.as_ref().is_some_and(|n|n!=&binding.instance.node.0){continue}
+                if binding.harness!=harness || node_ref.as_ref().is_some_and(|n|n!=&binding.instance.node.0){continue;
+                }
                 count+=1;
                 let result=binding.server.call_tool(request.clone(),ctx.clone()).await?;
-                let CallToolResponse::Complete(result)=result else{return Ok(denied("process_wait_unavailable"))};
-                if result.is_error==Some(true){return Ok(result.into())}
-                let Some(value)=result.structured_content else{return Ok(denied("process_wait_unavailable"))};
+                let CallToolResponse::Complete(result)=result else{return Ok(denied("process_wait_unavailable"));
+                };
+                if result.is_error==Some(true){return Ok(result.into());
+                }
+                let Some(value)=result.structured_content else{return Ok(denied("process_wait_unavailable"));
+                };
                 if value.get("version")!=Some(&json!(1)) || value.get("configured")!=Some(&Value::Bool(true))
                     || value.get("complete")!=Some(&Value::Bool(true))
                     || value.get("blocked").and_then(Value::as_bool).is_none()
                     || value.get("mapped").and_then(Value::as_bool).is_none()
                     || value.get("observedAt").and_then(Value::as_str).is_none()
-                    {return Ok(denied("process_wait_unavailable"))}
+                    {return Ok(denied("process_wait_unavailable"));
+                }
                 observed=value.get("observedAt").cloned();
-                let Some(proof)=value.get("migration") else{return Ok(denied("legacy_migration_unavailable"))};
+                let Some(proof)=value.get("migration") else{return Ok(denied("legacy_migration_unavailable"));
+                };
                 if proof.get("configured") == Some(&Value::Bool(true)) {
                     migration_authorities.push(proof.clone());
                 } else if proof.get("configured") != Some(&Value::Bool(false)) || proof.get("required_epoch") != Some(&Value::Null) {
@@ -265,7 +281,8 @@ impl ServerHandler for MultiOwner {
                 if value.get("mapped")==Some(&Value::Bool(true)){mapped.push(value)}
                 else if value.get("blocked")==Some(&Value::Bool(true)){blocking_unmapped=Some(value)}
             }
-            if count==0{return Ok(denied("harness_authority_not_configured"))}
+            if count==0{return Ok(denied("harness_authority_not_configured"));
+            }
             let mut value=if mapped.len()>1{
                 json!({"version":1,"configured":true,"complete":true,"blocked":true,"reason":"ambiguous_native_session",
                     "mapped":true,"sessionRefs":[],"ruleRefs":[],"observedAt":observed})
@@ -286,32 +303,40 @@ impl ServerHandler for MultiOwner {
                     for binding in &self.bindings {
                         if let Some(pilot)=&binding.autopilot
                             && pilot.owns_rule(rule_ref).map_err(|_|unavailable())? {
-                            if selected.is_some(){return Ok(denied("ambiguous_automation_rule"))}
+                            if selected.is_some(){return Ok(denied("ambiguous_automation_rule"));
+                            }
                             selected=Some(binding);
                         }
                         if rule_ref.starts_with("wait-rule:") && binding.waits.owns_rule(&binding.policy.principal.0,rule_ref).map_err(|_|unavailable())?{
-                            if selected.is_some(){return Ok(denied("ambiguous_automation_rule"))}
+                            if selected.is_some(){return Ok(denied("ambiguous_automation_rule"));
+                            }
                             selected=Some(binding);
                         }
                         if let Some(process)=&binding.process {
                             if process.owns_rule(&binding.policy.principal.0,rule_ref).map_err(|_|unavailable())? {
-                                if selected.is_some(){return Ok(denied("ambiguous_process_rule"))}
+                                if selected.is_some(){return Ok(denied("ambiguous_process_rule"));
+                                }
                                 selected=Some(binding);
                             }
                         }
                     }
-                    let Some(binding)=selected else{return Ok(denied("rule_not_found"))};
+                    let Some(binding)=selected else{return Ok(denied("rule_not_found"));
+                    };
                     return binding.server.call_tool(request,ctx).await;
                 }
             }
         }
         if request.name.as_ref()=="resource" {
             if args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("bind") {
-                let Some(execution)=args.and_then(|a|a.get("execution_ref")).and_then(Value::as_str) else{return Ok(denied("execution_ref_required"))};
-                let Some(process)=&self.primary().process else{return Ok(denied("process_runtime_not_configured"))};
+                let Some(execution)=args.and_then(|a|a.get("execution_ref")).and_then(Value::as_str) else{return Ok(denied("execution_ref_required"));
+                };
+                let Some(process)=&self.primary().process else{return Ok(denied("process_runtime_not_configured"));
+                };
                 let Some(session)=process.execution_session(&self.primary().policy.principal.0,execution)
-                    .map_err(|_|unavailable())? else{return Ok(denied("execution_unavailable"))};
-                let Ok(binding)=self.by_session(&session) else{return Ok(denied("session_unavailable"))};
+                    .map_err(|_|unavailable())? else{return Ok(denied("execution_unavailable"));
+                };
+                let Ok(binding)=self.by_session(&session) else{return Ok(denied("session_unavailable"));
+                };
                 return binding.server.call_tool(request,ctx).await;
             }
             // All configured owners share one launcher-pinned resource authority
@@ -424,7 +449,8 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
         if &profile.owner.principal != principal
             || (!native_binding && !profile.owner.has_ahap_runner())
             || !instances.insert(profile.owner.instance.clone()) {
-            return Err("multi-owner requires one principal and distinct AHAP instance refs".into());
+            return Err("multi-owner requires one principal and distinct AHAP instance refs".into(),
+            );
         }
     }
     let registry=Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
@@ -457,7 +483,8 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
         bindings.push(binding);
     }
     registry.configure(bindings.iter().map(|b|b.source.clone()).collect())?;
-    herder::application::scoped_stop::automation_driver::start(bindings.iter().map(BoundOwner::driver_owner).collect())?;
+    herder::application::scoped_stop::automation_driver::start(bindings.iter().map(BoundOwner::driver_owner).collect(),
+    )?;
     serve_bindings(bindings).await
 }
 pub(super) async fn serve_bindings(

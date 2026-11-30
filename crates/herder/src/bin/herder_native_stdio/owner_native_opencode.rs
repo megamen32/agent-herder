@@ -298,7 +298,8 @@ impl NativeSessionReader for NativeReader {
             .await
             .map_err(|error| ReadError(error.0))?;
         let activity = match session.time.is_busy() {
-            Some(true) => SessionActivity::Busy { turn_id: "opencode-active".into() },
+            Some(true) => SessionActivity::Busy { turn_id: "opencode-active".into(),
+            },
             Some(false) => SessionActivity::Idle,
             None => SessionActivity::Unknown,
         };
@@ -491,6 +492,7 @@ impl ApplicationPort for OwnerApp {
             }
             if let Some(result) = super::owner_reads::native_opencode_registered_list(
                 identity,
+                self.authority.caller_session(),
                 &request,
                 &self.policy,
                 OpenCodeSessionReader::new(self.interrupt.control.connection().clone()),
@@ -655,7 +657,9 @@ pub async fn build(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority);
+    let authority = Arc::new(opened.authority
+            .with_caller_session(opened.owner.caller_session.clone()),
+    );
     let reader_for_delivery = reader.clone();
     let deliver = Arc::new(
         ScopedDeliverApplication::new(
@@ -753,6 +757,7 @@ pub async fn build(
         server,
         policy,
         instance,
+        caller_session: opened.owner.caller_session.clone(),
     })
 }
 

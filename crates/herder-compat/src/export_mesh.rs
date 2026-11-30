@@ -240,7 +240,7 @@ impl Mesh {
                 if !(1..=525600).contains(&minutes) {
                     return Some(refused("invalid_stalled_minutes", "local"));
                 }
-                let stored = match read(local, "watch", json!({"action":"list","list":list})).await
+                let stored = match read(local, "watch", json!({"action":"list","list":list,"scope":args.get("scope")})).await
                 {
                     Ok(v) => v,
                     Err(e) => return Some(refused(&e, "local")),
@@ -248,10 +248,8 @@ impl Mesh {
                 let Ok(pins) = serde_json::from_value::<Vec<Pin>>(stored["pins"].clone()) else {
                     return Some(refused("invalid_watch_store", "local"));
                 };
-                if pins.len() > PIN_LIMIT {
-                    return Some(refused("invalid_watch_store", "local"));
-                }
-                let rows = pins.into_iter().map(|pin| async move {
+                let total = pins.len();
+                let rows = pins.into_iter().take(PIN_LIMIT).map(|pin| async move {
                     let target = &pin.target;
                     let observation = self
                         .observe(
@@ -277,15 +275,12 @@ impl Mesh {
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()?
                     .as_millis() as i64;
-                Some(
-                    CallToolResult::structured(
-                        herder::application::scoped_stop::watchlist::with_plan_summary(
-                            report(list, rows, minutes, now),
-                            &plans,
-                        ),
-                    )
-                    .into(),
-                )
+                let mut status = herder::application::scoped_stop::watchlist::with_plan_summary(
+                    report(list, rows, minutes, now), &plans);
+                if total > PIN_LIMIT {
+                    status["scope"] = json!({"complete":false,"count":total,"limitations":["status row limit"]});
+                }
+                Some(CallToolResult::structured(status).into())
             }
             _ => None,
         }

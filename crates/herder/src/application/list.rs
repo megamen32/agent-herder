@@ -520,6 +520,7 @@ impl<P: ListInventoryPort> crate::mcp::transport::ApplicationPort for ListApplic
                 node_ref,
                 instance_ref,
                 cursor,
+                scope,
             }) = request
             else {
                 return None;
@@ -537,6 +538,9 @@ impl<P: ListInventoryPort> crate::mcp::transport::ApplicationPort for ListApplic
                 node: node_ref,
                 instance: instance_ref,
             };
+            if scope.as_deref().is_some_and(|scope| scope != "mine") {
+                return fail("unsupported_scope");
+            }
             let mut stored = match self.cursors.lock() {
                 Ok(value) => value,
                 Err(_) => return fail("source_unavailable"),

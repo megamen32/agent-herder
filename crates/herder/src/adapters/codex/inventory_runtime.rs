@@ -8,6 +8,12 @@ use std::{
 
 impl CodexReader {
     pub fn inventory_thread_metadata(&mut self, id: &str, deadline: Instant) -> Option<Value> {
+        self.registered_thread_metadata(id, deadline).map(|(row,_)| row)
+    }
+
+    pub fn profile_home(&self) -> &std::path::Path { &self.instance.code_home }
+
+    pub fn registered_thread_metadata(&mut self, id: &str, deadline: Instant) -> Option<(Value, Option<std::path::PathBuf>)> {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let result = self
             .connection
@@ -26,11 +32,13 @@ impl CodexReader {
         let flags = t["status"]["activeFlags"]
             .as_array()
             .map(|flags| flags.iter().filter_map(Value::as_str).collect::<Vec<_>>());
-        Some(
+        Some((
             json!({"id":id,"native_session_id":id,"status":status,"active_flags":flags,
             "cwd":t["cwd"].as_str(),"updated_at_ms":t["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000)),
-            "name":t["name"].as_str()}),
-        )
+            "name":t["name"].as_str().or_else(||t["preview"].as_str()).map(|v|v.chars().take(160).collect::<String>()),
+            "parentThreadId":t["parentThreadId"], "model":t["model"]}),
+            t["path"].as_str().map(std::path::PathBuf::from),
+        ))
     }
 
     pub fn inventory_runtime(&mut self, cwd: Option<&str>) -> (Vec<Value>, bool) {

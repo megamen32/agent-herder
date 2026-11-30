@@ -6,11 +6,15 @@ use herder::{
         create_prompt::FreshSessionGrantPolicy,
         mcp_task_server::ScopedTaskServer,
         task_reconcile::TaskReconciler,
-        wait_automation::{DependencyRegistry, DependencySource, NativeTurn, NativeTurnReader, WaitAutomationApplication},
+        wait_automation::{DependencyRegistry, DependencySource, NativeTurn, NativeTurnReader, WaitAutomationApplication,
+        },
     },
-    auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal},
-    domain::{adapter::ReadError, address::{InstanceRef, NodeRef, SessionAddress}},
-    mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}},
+    auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
+    },
+    domain::{adapter::ReadError, address::{InstanceRef, NodeRef, SessionAddress},
+    },
+    mcp::{catalog, transport::{ApplicationFuture, ApplicationPort},
+    },
 };
 use rmcp::model::CallToolResult;
 use serde_json::json;
@@ -47,7 +51,8 @@ struct RefuseNative {
     principal: PrincipalId,
 }
 impl ApplicationPort for RefuseNative {
-    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, _: catalog::Request) -> ApplicationFuture<'a> {
+    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, _: catalog::Request,
+    ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let authorized = matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal);
             Some(CallToolResult::structured_error(json!({
@@ -124,7 +129,8 @@ pub(super) fn build(
     let harness = opened.owner.kind;
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
-        Caller::Principal(VerifiedPrincipal { id: principal.clone() }), None,
+        Caller::Principal(VerifiedPrincipal { id: principal.clone(),
+        }), None,
     );
     let grants = vec![Grant {
         principal: principal.clone(),
@@ -140,7 +146,9 @@ pub(super) fn build(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority);
+    let authority = Arc::new(opened.authority
+            .with_caller_session(opened.owner.caller_session.clone()),
+    );
     let source = Arc::new(DependencySource::new(
         authority.clone(), instance.clone(), harness.clone(), principal.clone(),
         grants.clone(), policy.clone(), Arc::new(UnavailableReader),
@@ -149,8 +157,10 @@ pub(super) fn build(
     let waits = Arc::new(WaitAutomationApplication::new(
         source.clone(), registry, refuse.clone(), catalog::DeliveryMode::Queue,
         Arc::new(NoReconciliation), policy.clone(),
-    ).with_automatic_continuation(false));
-    let app = Arc::new(App { policy: policy.clone(), waits: waits.clone(), refuse });
+    ).with_automatic_continuation(false),
+    );
+    let app = Arc::new(App { policy: policy.clone(), waits: waits.clone(), refuse,
+    });
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
@@ -165,5 +175,6 @@ pub(super) fn build(
         server,
         policy,
         instance,
+        caller_session: opened.owner.caller_session.clone(),
     })
 }

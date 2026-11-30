@@ -4,28 +4,29 @@
 compile_error!("scoped HumanStop gate requires supported Unix inode semantics");
 
 pub mod archive;
+pub mod attribution;
+pub mod automation;
+pub mod automation_driver;
+pub mod create_prompt;
+pub mod create_recovery;
+pub mod create_task;
 pub mod enroll;
+pub mod mcp_create;
+pub mod mcp_deliver;
+pub mod mcp_read;
 pub mod mcp_stop;
 pub mod mcp_task;
 pub mod mcp_task_server;
-pub mod task_reconcile;
-pub mod task_grants;
-pub mod mcp_deliver;
-pub mod mcp_create;
-pub mod create_recovery;
-pub mod create_prompt;
-pub mod create_task;
-pub mod mcp_read;
-pub mod registration;
 pub mod migration_quarantine;
-pub mod automation;
 pub mod process_automation;
-pub mod automation_driver;
-pub mod session_autopilot;
-pub mod wait_automation;
-pub mod session_recovery;
 pub mod recovery_handoff;
 mod recovery_omniroute;
+pub mod registration;
+pub mod session_autopilot;
+pub mod session_recovery;
+pub mod task_grants;
+pub mod task_reconcile;
+pub mod wait_automation;
 mod wait_sources;
 pub use wait_sources::{NativeTurn, NativeTurnStatus};
 
@@ -46,8 +47,7 @@ use crate::{
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::{
     os::unix::fs::MetadataExt,
-    path::PathBuf,
-};
+    path::PathBuf};
 
 /// Synchronous and bounded native write+admission. Returning guarantees that
 /// this call has no surviving delegated writer. A timeout/disconnect after a
@@ -193,7 +193,8 @@ pub struct CodexCreateOptions {
 }
 
 impl CodexCreateOptions {
-    fn payload_hash(&self, instance: &crate::domain::address::InstanceRef, payload: SendPayload<'_>) -> String {
+    fn payload_hash(&self, instance: &crate::domain::address::InstanceRef, payload: SendPayload<'_>,
+    ) -> String {
         let legacy = create_payload_binding(instance, payload);
         if *self == Self::default() { return legacy; }
         let encoded = serde_json::to_vec(&(legacy, self)).expect("serializable create options");
@@ -210,10 +211,12 @@ pub trait BoundedFreshRootCreate {
         crate::domain::adapter::SendMode::Start
     }
     fn instance(&self) -> &crate::domain::address::InstanceRef;
-    fn create_root_with_options(&self, key: &str, specification: &str, options: &CodexCreateOptions)
+    fn create_root_with_options(&self, key: &str, specification: &str, options: &CodexCreateOptions,
+    )
         -> Result<crate::domain::address::SessionAddress, SubmitError> {
         if *options != CodexCreateOptions::default() {
-            return Err(SubmitError::DefinitelyNotSent { reason: "unsupported create options".into() });
+            return Err(SubmitError::DefinitelyNotSent { reason: "unsupported create options".into(),
+            });
         }
         self.create_root_bounded(key, specification)
     }
@@ -246,11 +249,14 @@ pub enum StopDisposition {
 }
 
 /// Both paths come only from trusted launcher configuration, never from MCP.
+#[derive(Clone)]
 pub struct ScopedAuthority {
     db: PathBuf,
     gate: PathBuf,
     generation: String,
     migration_epoch: Option<String>,
+    /// Trusted parent/caller from the protected launcher. Attribution only.
+    caller_session: Option<crate::mcp::catalog::DeliveryPeer>,
 }
 mod index_snapshot;
 pub mod watchlist;
@@ -265,11 +271,29 @@ impl ScopedAuthority {
         }
         let migration_epoch = match std::env::var("AGENT_HERDER_MIGRATION_EPOCH") {
             Ok(value) if !value.is_empty() && value.len() <= 128 && value.trim() == value
-                && !value.chars().any(char::is_control) => Some(value),
+                && !value.chars().any(char::is_control) =>
+            {
+                Some(value)
+            }
             Err(std::env::VarError::NotPresent) => None,
             _ => return Err(GateError::Invalid),
         };
-        Ok(Self { db, gate, generation, migration_epoch })
+        Ok(Self { db, gate, generation, migration_epoch,
+            caller_session: None,
+        })
+    }
+
+    /// Trusted launcher-only parent session. MCP callers cannot set it.
+    pub fn with_caller_session(
+        mut self,
+        caller: Option<crate::mcp::catalog::DeliveryPeer>,
+    ) -> Self {
+        self.caller_session = caller;
+        self
+    }
+
+    pub fn caller_session(&self) -> Option<&crate::mcp::catalog::DeliveryPeer> {
+        self.caller_session.as_ref()
     }
     /// The trusted launcher matched a new authority outside the sealed legacy roster.
     /// An existing quarantine, if present, is still read and enforced.
@@ -339,7 +363,8 @@ impl ScopedAuthority {
         generations: &G,
         request: crate::application::target::CreateRequest<'_>,
     ) -> Result<crate::application::target::CreateResult, GateError> {
-        self.create_bound_root(identity, grants, control, issuer, generations, &request.into_payload_request(), &CodexCreateOptions::default())
+        self.create_bound_root(identity, grants, control, issuer, generations, &request.into_payload_request(), &CodexCreateOptions::default(),
+        )
     }
 
     // Only the composite create path can introduce attachments, after checking
@@ -450,7 +475,8 @@ impl ScopedAuthority {
         {
             return Ok(CreateResult::Existing);
         }
-        let address = match control.create_root_with_options(request.request_key, specification.text, options)
+        let address = match control.create_root_with_options(request.request_key, specification.text, options,
+        )
         {
             Err(SubmitError::DefinitelyNotSent { reason }) => {
                 writer
@@ -526,7 +552,8 @@ impl ScopedAuthority {
         session: &SessionRef,
         instance: &crate::domain::address::InstanceRef,
     ) -> Result<bool, GateError> {
-        identity.authorize(grants, &PrivateResource::Session(session.clone()), Action::Read)
+        identity.authorize(grants, &PrivateResource::Session(session.clone()), Action::Read,
+            )
             .map_err(|_| GateError::Invalid)?;
         let (_gate, writer) = self.lock()?;
         use crate::application::target::SessionRegistry;
@@ -538,7 +565,8 @@ impl ScopedAuthority {
             params![session.0, self.generation], |row| row.get(0),
         ).optional().map_err(|_| GateError::Store)?;
         let scope_generation = scope_generation.ok_or(GateError::Unavailable)?;
-        let Caller::Principal(principal) = identity.caller() else { return Err(GateError::Invalid) };
+        let Caller::Principal(principal) = identity.caller() else { return Err(GateError::Invalid);
+        };
         let principal_id = &principal.id.0;
         let binding = ReceiptBinding {
             intent_id: "human-stop-read",
@@ -547,7 +575,8 @@ impl ScopedAuthority {
             request_key: "human-stop-read",
             address: &address,
         };
-        if !scope_identity_valid(writer.connection(), &binding, &scope_generation, &self.generation)? {
+        if !scope_identity_valid(writer.connection(), &binding, &scope_generation, &self.generation,
+        )? {
             return Err(GateError::Unavailable);
         }
         scope_held(writer.connection(), &binding)
@@ -565,8 +594,7 @@ impl ScopedAuthority {
             .authorize(
                 grants,
                 &PrivateResource::Session(session.clone()),
-                action,
-            )
+                action)
             .map_err(|_| GateError::Invalid)?;
         let (_gate, writer) = self.lock()?;
         use crate::application::target::SessionRegistry;
@@ -705,7 +733,8 @@ impl ScopedAuthority {
         now: &str,
         control: &C,
     ) -> Result<DurableDispatch, GateError> {
-        self.handoff_with_sender(identity, grants, b, generation, plan, message, now, None, control)
+        self.handoff_with_sender(identity, grants, b, generation, plan, message, now, None, control,
+        )
     }
 
     pub fn handoff_with_sender<'a, C: BoundedNativeHandoff>(
@@ -752,13 +781,16 @@ impl ScopedAuthority {
             // Resolve trusted lineage from this same authority transaction.
             if !migration.blocked {
                 let origins = [
-                    process_automation::migration_origin_key(&tx,b.principal,b.target_ref,b.request_key)?,
-                    wait_automation::migration_origin_key(&tx,b.principal,b.target_ref,b.request_key,b.address)?,
+                    process_automation::migration_origin_key(&tx,b.principal,b.target_ref,b.request_key,
+                    )?,
+                    wait_automation::migration_origin_key(&tx,b.principal,b.target_ref,b.request_key,b.address,
+                    )?,
                     create_prompt::migration_origin_key(&tx,b)?,
                 ];
                 for key in origins.into_iter().flatten() {
                     let decision=self.migration_for_address(&tx,b.address,&key)?;
-                    if decision.blocked {migration=decision;break}
+                    if decision.blocked {migration=decision;break;
+                    }
                 }
             }
             if migration.blocked {
@@ -1062,8 +1094,10 @@ fn scope_identity_valid(
     c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_sessions s JOIN session_bindings b ON b.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.authority_generation=?2 AND s.scope_generation=?3 AND b.node_ref=?4 AND b.instance_id=?5 AND b.native_session_id=?6 AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref))",params![b.target_ref,authority_generation,scope_generation,b.address.instance.node.0,b.address.instance.instance_id,b.address.native_session_id],|r|r.get(0)).map_err(|_|GateError::Store)
 }
 fn scope_held(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, GateError> {
-    if process_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true)}
-    if wait_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true)}
+    if process_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true);
+    }
+    if wait_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true);
+    }
     c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_scopes s JOIN humanstop_holds h ON h.scope_ref=s.scope_ref WHERE s.session_ref=?1 AND h.released_at IS NULL) OR EXISTS(SELECT 1 FROM holds h WHERE h.released_at IS NULL AND (h.session_ref=?1 OR h.session_ref IN (SELECT scope_ref FROM humanstop_scopes WHERE session_ref=?1)))",[b.target_ref],|r|r.get(0)).map_err(|_|GateError::Store)
 }
 

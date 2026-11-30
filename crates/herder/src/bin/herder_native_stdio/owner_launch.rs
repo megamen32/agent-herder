@@ -12,10 +12,6 @@ use herder::{
             BoundedFreshRootCreate, BoundedNativeHandoff, BoundedNativeInterrupt, InterruptAttempt,
             ScopeGenerationIssuer, ScopedAuthority,
             automation_driver,
-            session_autopilot::SessionAutopilot,
-            session_recovery::{
-                RecoveryDiscovery, RecoveryListing, RecoveryPage, RecoveryRunner, SessionRecovery,
-            },
             create_prompt::FreshSessionGrantPolicy,
             mcp_create::ScopedCreateApplication,
             mcp_deliver::ScopedDeliverApplication,
@@ -23,6 +19,10 @@ use herder::{
             mcp_stop::ScopedStopApplication,
             mcp_task_server::ScopedTaskServer,
             registration::BoundedSessionProbe,
+            session_autopilot::SessionAutopilot,
+            session_recovery::{
+                RecoveryDiscovery, RecoveryListing, RecoveryPage, RecoveryRunner, SessionRecovery,
+            },
             wait_automation::{DependencyRegistry, DependencySource, WaitAutomationApplication},
         },
         target::{RegistryUnavailable, SessionRefIssuer},
@@ -79,7 +79,8 @@ impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
-    fn create_root_with_options(&self, k: &str, s: &str, options: &herder::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+    fn create_root_with_options(&self, k: &str, s: &str, options: &herder::application::scoped_stop::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
         self.create.create_root_with_options(k, s, options)
     }
     fn create_root_bounded(&self, k: &str, s: &str) -> Result<SessionAddress, SubmitError> {
@@ -123,8 +124,7 @@ impl BoundedNativeInterrupt for Control {
     fn interrupt_exact(
         &self,
         target: &SessionAddress,
-        native_turn_id: &str,
-    ) -> InterruptAttempt {
+        native_turn_id: &str) -> InterruptAttempt {
         use herder::adapters::codex::control::InterruptOutcome;
         match self
             .create
@@ -153,7 +153,8 @@ impl BoundedSessionProbe for Control {
             native_session_id: native_session_id.to_owned(),
         };
         let thread = self.create.native_control().read_snapshot_thread(&target).map_err(|_| ())?;
-        Ok(super::native_reader::snapshot_from_metadata(&target, &thread))
+        Ok(super::native_reader::snapshot_from_metadata(&target, &thread,
+        ))
     }
 }
 impl RecoveryListing for Control {
@@ -369,10 +370,14 @@ impl ApplicationPort for OwnerApp {
                     ),
                 });
             }
-            if let Some(result) = super::owner_reads::codex_registered_list(identity, &request, &self.policy, &self.messages) {
+            if let Some(result) = super::owner_reads::codex_registered_list(identity,
+                self.authority.caller_session(),
+                &request, &self.policy, &self.messages,
+            ) {
                 return Some(result);
             }
-            if let catalog::Request::Sessions(catalog::Sessions::Inventory { node_ref, instance_ref, cwd, cursor, limit, updated_since_ms, archived }) = &request {
+            if let catalog::Request::Sessions(catalog::Sessions::Inventory { node_ref, instance_ref, cwd, cursor, limit, updated_since_ms, archived,
+            }) = &request {
                 return Some(super::owner_codex_inventory::list(
                     identity, &self.policy, self.metadata_inventory_home.as_deref(), &self.messages,
                     node_ref, instance_ref, cwd.as_deref(), cursor.as_deref(), *limit, *updated_since_ms, *archived,
@@ -403,19 +408,25 @@ impl ApplicationPort for OwnerApp {
                 rule: catalog::AutomationRule::Autopilot { .. }, ..
             })) {
                 return Some(rmcp::model::CallToolResult::structured_error(
-                    serde_json::json!({"code":"autopilot_not_configured","effect":"none"})));
+                    serde_json::json!({"code":"autopilot_not_configured","effect":"none"}),
+                ));
             }
             if let Some(mut result) = self.waits.call(identity, request.clone()).await {
-                if let (Some(pilot), catalog::Request::Automation(catalog::Automation::List {session_ref,..}))
+                if let (Some(pilot), catalog::Request::Automation(catalog::Automation::List {session_ref,..}),
+                )
                     = (&self.autopilot, &request)
                     && result.is_error != Some(true)
                     && let Some(rows) = result.structured_content.as_mut().and_then(|v| v["rules"].as_array_mut()) {
                     match pilot.list(identity, session_ref.as_deref()) {
                         Ok(extra) => rows.extend(extra),
-                        Err(code) => return Some(rmcp::model::CallToolResult::structured_error(
-                            serde_json::json!({"code":code,"effect":"none"}))),
+                        Err(code) => {
+                            return Some(rmcp::model::CallToolResult::structured_error(
+                            serde_json::json!({"code":code,"effect":"none"}),
+                            ));
+                        }
                     }
-                    return Some(rmcp::model::CallToolResult::structured(result.structured_content.take().unwrap()));
+                    return Some(rmcp::model::CallToolResult::structured(result.structured_content.take().unwrap(),
+                    ));
                 }
                 return Some(result);
             }
@@ -666,7 +677,9 @@ fn build_owner(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority);
+    let authority = Arc::new(opened.authority
+            .with_caller_session(opened.owner.caller_session.clone()),
+    );
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
@@ -723,11 +736,14 @@ fn build_owner(
         catalog::DeliveryMode::Start,
         reconciler.clone(),
         policy.clone(),
-    ).with_recovery_handoff(handoff, control.clone()));
-    let autopilot = opened.owner.codex_autopilot.map(|profile| SessionAutopilot::new(
+    ).with_recovery_handoff(handoff, control.clone()),
+    );
+    let autopilot = opened.owner.codex_autopilot.map(|profile| {
+            SessionAutopilot::new(
         source.clone(), control.create.share_native_control(), reconciler.clone(),
         policy.clone(), &policy.principal.0, profile,
-    ).map(Arc::new)).transpose()?;
+    ).map(Arc::new)
+        }).transpose()?;
     let session_recovery = opened
         .owner
         .codex_recovery
@@ -783,6 +799,7 @@ fn build_owner(
         server,
         policy,
         instance,
+        caller_session: opened.owner.caller_session.clone(),
     })
 }
 

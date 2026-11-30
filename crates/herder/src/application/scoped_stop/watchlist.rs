@@ -1,5 +1,6 @@
 //! Owner-private watchlist state. One guarded settings row is a complete named list.
 use super::ScopedAuthority;
+use super::attribution::{OwnedAttribution, Scope, selected};
 use crate::{
     auth::identity::{Caller, ConnectionIdentity},
     mcp::catalog::{DeliveryPeer, Watch},
@@ -12,7 +13,7 @@ use std::collections::BTreeMap;
 pub const PIN_LIMIT: usize = 12;
 pub const STATUS_BYTES: usize = 16384;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct Pin {
     pub target: DeliveryPeer,
@@ -32,7 +33,7 @@ pub fn list_name(action: &Watch) -> Result<&str, &'static str> {
     let name = match action {
         Watch::Pin { list, .. }
         | Watch::Unpin { list, .. }
-        | Watch::List { list }
+        | Watch::List { list, .. }
         | Watch::Status { list, .. }
         | Watch::MarkReported { list, .. } => list,
     };
@@ -49,6 +50,7 @@ impl ScopedAuthority {
         action: &Watch,
         resolved: Option<DeliveryPeer>,
         now: i64,
+        implicit: &[DeliveryPeer],
     ) -> Result<Vec<Pin>, &'static str> {
         let Caller::Principal(principal) = identity.caller() else {
             return Err("unauthorized");
@@ -67,8 +69,24 @@ impl ScopedAuthority {
             .map_err(|_| "watch_store_unavailable")?;
         let mut pins: Vec<Pin> = serde_json::from_str(old.as_deref().unwrap_or("[]"))
             .map_err(|_| "invalid_watch_store")?;
+        // Acknowledgment belongs to the named list. Implicit children do not
+        // consume manual pin capacity or become permanent pins when reported.
+        let marks_scope = json!(["watch-reports", principal.id.0, list]).to_string();
+        let merge_children = |mut pins: Vec<Pin>| -> Result<Vec<Pin>, &'static str> {
+            for target in implicit {
+                if pins.iter().any(|p| &p.target == target) { continue; }
+                let key = serde_json::to_string(target).map_err(|_| "invalid_target")?;
+                let marked = db.query_row(
+                    "SELECT CAST(value_json AS INTEGER) FROM settings WHERE scope=?1 AND setting_key=?2",
+                    params![marks_scope,key], |r| r.get(0),
+                ).optional().map_err(|_| "watch_store_unavailable")?;
+                pins.push(Pin { target: target.clone(), goal: String::new(), note: String::new(),
+                    pinned_at: 0, last_reported_at: marked });
+            }
+            Ok(pins)
+        };
         match action {
-            Watch::List { .. } | Watch::Status { .. } => return Ok(pins),
+            Watch::List { .. } | Watch::Status { .. } => return merge_children(pins),
             Watch::Pin { goal, note, .. } => {
                 let target = resolved.ok_or("invalid_target")?;
                 if !valid_target(&target)
@@ -99,9 +117,16 @@ impl ScopedAuthority {
             Watch::MarkReported { targets, .. } => {
                 if targets
                     .as_ref()
-                    .is_some_and(|ts| ts.iter().any(|t| !pins.iter().any(|p| &p.target == t)))
+                    .is_some_and(|ts| ts.iter().any(|t| !implicit.contains(t) && !pins.iter().any(|p| &p.target == t)))
                 {
                     return Err("unknown_pin");
+                }
+                for target in implicit.iter().filter(|t| targets.as_ref().is_none_or(|ts| ts.contains(t))) {
+                    let key = serde_json::to_string(target).map_err(|_| "invalid_target")?;
+                    db.execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                        VALUES(?1,?2,?3,1,?3) ON CONFLICT(scope,setting_key) DO UPDATE SET
+                        value_json=excluded.value_json,revision=settings.revision+1,updated_at=excluded.updated_at",
+                        params![marks_scope,key,now.to_string()]).map_err(|_| "watch_store_unavailable")?;
                 }
                 for pin in &mut pins {
                     if targets.as_ref().is_none_or(|ts| ts.contains(&pin.target)) {
@@ -277,7 +302,13 @@ pub fn report(list: &str, observations: Vec<(Pin, Value)>, minutes: u32, now: i6
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let mut result = json!({"list":list,"interfaces":interfaces,"summary":summary,"counts":counts,"attention":attention,"pins":rows.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
+    let scope_summary = json!({
+        "count": rows.len(),
+        "complete": true,
+        "limitations": [],
+        "attribution": "first-writer-wins"
+    });
+    let mut result = json!({"list":list,"interfaces":interfaces,"summary":summary,"counts":counts,"attention":attention,"scope":scope_summary,"pins":rows.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
     bound_report(&mut result);
     debug_assert!(result.to_string().len() <= STATUS_BYTES);
     result
@@ -309,6 +340,11 @@ fn bound_report(report: &mut Value) {
         }
     }
 }
+pub fn implicit_targets(scope: Scope, caller: Option<&DeliveryPeer>, owned: &[OwnedAttribution]) -> Vec<DeliveryPeer> {
+    let visible = selected(scope, caller, owned);
+    owned.iter().filter(|row| visible.contains(&row.session_ref)).map(|row| row.target.clone()).collect()
+}
+
 pub fn with_plan_summary(mut report: Value, plans: &Value) -> Value {
     let mut quotas = serde_json::Map::new();
     for provider in ["glm", "minimax", "codex"] {

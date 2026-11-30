@@ -37,16 +37,21 @@ use herder::{
     search::index,
     store::Writer,
 };
+use herder::{
+    application::scoped_stop::attribution::{
+        AttributionRecord, OwnedAttribution, Scope, selected,
+    },
+    mcp::catalog::DeliveryPeer,
+};
 use rmcp::model::CallToolResult;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
     os::unix::fs::MetadataExt,
-    sync::Arc,
-};
+    sync::Arc};
 
 const CORPUS_LIMIT: usize = 256;
 const PAGE_SIZE: usize = 50;
@@ -58,6 +63,7 @@ type ReadResult<T> = Result<T, &'static str>;
 /// means this facade does not own the request, never an authorization failure.
 pub async fn call(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     adapter: &Arc<AhapOpenCode>,
     policy: &Arc<OwnerPolicy>,
@@ -65,6 +71,7 @@ pub async fn call(
 ) -> Option<CallToolResult> {
     let mut result = handle(
         identity,
+        caller_session,
         request,
         policy,
         instance,
@@ -183,6 +190,7 @@ fn error(code: &str) -> CallToolResult {
 
 fn handle(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
@@ -305,7 +313,8 @@ fn handle(
             let workspace = registration::read_workspace(&db, &session).map_err(|_| "scope_unavailable")?;
             let is_self = identity.require_self(Some(&session)).is_ok();
             let grant = session_read_grant(identity, policy, instance, &session)?;
-            let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone())
+            let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone(),
+            )
                 .map_err(|_| "scope_unavailable")?;
             let held = authority.human_stop_held(identity, &[grant], &session, instance)
                 .map_err(|_| "scope_unavailable")?;
@@ -328,10 +337,14 @@ fn handle(
             node_ref,
             instance_ref,
             cursor,
-        }) => {
-            registered_listing(identity, policy, instance, project_ref.as_deref(), node_ref.as_deref(),
-                instance_ref.as_deref(), cursor.as_deref(), |corpus| observe(corpus, native))
-        }
+            scope,
+        }) => registered_listing(identity,
+            caller_session,
+            policy, instance, project_ref.as_deref(), node_ref.as_deref(),
+                instance_ref.as_deref(), cursor.as_deref(),
+            scope.as_deref(),
+            |corpus| observe(corpus, native),
+        ),
         Request::Search(Search::Search {
             query,
             project_ref,
@@ -344,7 +357,7 @@ fn handle(
             if cursor.is_some() {
                 return Err("unsupported_cursor");
             }
-            let corpus = registered(identity, policy, instance)?;
+            let corpus = registered_corpus(identity, policy, instance)?;
             let observed = if project_ref.is_some() {
                 observe(&corpus, native)?
             } else {
@@ -455,7 +468,7 @@ fn handle(
             {
                 return Err("invalid_instance");
             }
-            let corpus = registered(identity, policy, instance)?;
+            let corpus = registered_corpus(identity, policy, instance)?;
             let observed = observe(&corpus, native)?;
             let mut paths = Vec::new();
             for path in observed.values().filter_map(project) {
@@ -607,7 +620,8 @@ fn session_read_grant(
     instance: &InstanceRef,
     session: &SessionRef,
 ) -> ReadResult<Grant> {
-    let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized") };
+    let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized");
+    };
     let grant = policy.session_read_grant(&principal.id, instance, session)
         .map_err(|_| "policy_unavailable")?.ok_or("unauthorized")?;
     if grant.principal != principal.id || grant.action != Action::Read
@@ -656,11 +670,11 @@ fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
     Ok(db)
 }
 
-struct Corpus {
-    sessions: Vec<(SessionRef, SessionAddress)>,
+pub(super) struct Corpus {
+    pub(super) sessions: Vec<(SessionRef, SessionAddress)>,
     truncated: bool,
 }
-fn registered(
+pub(super) fn registered_corpus(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
@@ -705,12 +719,14 @@ fn registered(
 #[allow(clippy::too_many_arguments)]
 fn registered_listing(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
     project_ref: Option<&str>,
     node_ref: Option<&str>,
     instance_ref: Option<&str>,
     cursor: Option<&str>,
+    scope: Option<&str>,
     observation: impl FnOnce(&Corpus) -> ReadResult<BTreeMap<String, Value>>,
 ) -> ReadResult<Value> {
     if cursor.is_some() {
@@ -721,16 +737,82 @@ fn registered_listing(
     {
         return Err("invalid_instance");
     }
-    let corpus = registered(identity, policy, instance)?;
+    let corpus = registered_corpus(identity, policy, instance)?;
     let observed = observation(&corpus)?;
-    project_registered_listing(identity, policy, instance, project_ref, corpus, observed)
+    let selected = scope_select(caller_session, scope, policy, &corpus, &observed)?;
+    let corpus = Corpus {
+        sessions: selected,
+        truncated: corpus.truncated,
+    };
+    project_registered_listing(identity,
+        caller_session,
+        policy, instance, project_ref, scope.is_some() || caller_session.is_some(), corpus, observed,
+    )
+}
+
+fn scope_select(
+    caller_session: Option<&DeliveryPeer>,
+    scope: Option<&str>,
+    policy: &OwnerPolicy,
+    corpus: &Corpus,
+    observed: &BTreeMap<String, Value>,
+) -> ReadResult<Vec<(SessionRef, SessionAddress)>> {
+    let scope = match scope.unwrap_or("mine") {
+        "all" => Scope::All, "tree" => Scope::Tree, "mine" => Scope::Mine,
+        _ => return Err("unsupported_scope"),
+    };
+    if caller_session.is_none() || scope == Scope::All { return Ok(corpus.sessions.clone()); }
+    let rows = attribution_rows(policy, corpus, observed)?;
+    let selected = selected(scope, caller_session, &rows);
+    Ok(corpus
+        .sessions
+        .iter()
+        .filter(|(session, _)| selected.contains(&session.0))
+        .cloned()
+        .collect())
+}
+
+fn attribution_rows(
+    policy: &OwnerPolicy,
+    corpus: &Corpus,
+    observed: &BTreeMap<String, Value>,
+) -> ReadResult<Vec<OwnedAttribution>> {
+    let db = read_store(policy)?;
+    let mut stmt = db
+        .prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")
+        .map_err(|_| "scope_unavailable")?;
+    let mut rows = Vec::with_capacity(corpus.sessions.len());
+    for (session, _address) in &corpus.sessions {
+        let scope = serde_json::json!(["attribution", session.0]).to_string();
+        let raw: Option<String> = stmt
+            .query_row(params![scope], |row| row.get(0))
+            .optional()
+            .map_err(|_| "scope_unavailable")?;
+        let record = match raw.as_deref() {
+            Some(raw) => Some(
+                serde_json::from_str::<AttributionRecord>(raw)
+                    .map_err(|_| "invalid_attribution_store")?,
+            ),
+            None => None,
+        };
+        let target = DeliveryPeer { host_id: policy.instance.node.0.clone(), harness: policy.harness.clone(),
+            native_session_id: _address.native_session_id.clone() };
+        let mut record = record.unwrap_or_default();
+        if let Some(parent) = observed.get(&target.native_session_id).and_then(|m| m["parentThreadId"].as_str()) {
+            record.parent_session = Some(DeliveryPeer { native_session_id: parent.into(), ..target.clone() });
+        }
+        rows.push(OwnedAttribution {session_ref: session.0.clone(), target, record});
+    }
+    Ok(rows)
 }
 
 fn project_registered_listing(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
     project_ref: Option<&str>,
+    compact: bool,
     corpus: Corpus,
     observed: BTreeMap<String, Value>,
 ) -> ReadResult<Value> {
@@ -740,6 +822,7 @@ fn project_registered_listing(
         policy.generation.clone(),
     )
     .map_err(|_| "scope_unavailable")?;
+    let authority = authority.with_caller_session(caller_session.cloned());
     let db = read_store(policy)?;
     let mut sessions = Vec::with_capacity(corpus.sessions.len());
     for (reference, address) in &corpus.sessions {
@@ -755,13 +838,24 @@ fn project_registered_listing(
         let held = authority
             .human_stop_held(identity, &[grant], reference, instance)
             .map_err(|_| "scope_unavailable")?;
-        sessions.push(
-            json!({"session_ref":reference.0,"address":address,"native":metadata,
-            "workspace":workspace.workspace,"workspace_revision":workspace.revision,
-            "workspace_updated_at":workspace.updated_at,"workspace_source":"session_declaration",
-            "human_stop":{"held":held},
-            "source":if metadata.is_some(){"registered_and_native"}else{"registered"}}),
-        );
+        let native = metadata.cloned().unwrap_or(Value::Null);
+        let snippet = native["assistant"].as_str().map(|text| {
+            herder::application::scoped_stop::watchlist::excerpt(text, 256)
+        });
+        let mut row = json!({"id":address.native_session_id,
+            "title":native.get("name").or_else(||native.get("title")),
+            "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
+            "lastActivity":native.get("updated_at_ms").or_else(||native.get("lastActivity")),
+            "lastAssistant":snippet, "session_ref":reference.0});
+        if !compact {
+            row.as_object_mut().unwrap().extend(json!({"address":address,"native":metadata,
+                "workspace":workspace.workspace,"workspace_revision":workspace.revision,
+                "workspace_updated_at":workspace.updated_at,"workspace_source":"session_declaration",
+                "human_stop":{"held":held},
+                "source":if metadata.is_some(){"registered_and_native"}else{"registered"}})
+                .as_object().unwrap().clone());
+        }
+        sessions.push(row);
     }
     let complete =
         !corpus.truncated && (project_ref.is_none() || observed.len() == corpus.sessions.len());
@@ -774,6 +868,7 @@ fn project_registered_listing(
 
 pub(super) async fn native_opencode_registered_list(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     reader: OpenCodeSessionReader,
@@ -783,6 +878,7 @@ pub(super) async fn native_opencode_registered_list(
         node_ref,
         instance_ref,
         cursor,
+        scope,
     }) = request else {
         return None;
     };
@@ -799,7 +895,7 @@ pub(super) async fn native_opencode_registered_list(
         {
             return Err("invalid_instance");
         }
-        let corpus = registered(identity, policy, instance)?;
+        let corpus = registered_corpus(identity, policy, instance)?;
         let mut observed = BTreeMap::new();
         if !corpus.sessions.is_empty() {
             let page = reader.list_recent_sessions("herder-owner-registered-list", None, CORPUS_LIMIT as u32)
@@ -816,7 +912,7 @@ pub(super) async fn native_opencode_registered_list(
                 };
                 let mut row = json!({
                     "id":id, "harness":"opencode", "cwd":session.directory, "status":status,
-                    "hostId":instance.node.0, "needsPermission":session.needs_permission.unwrap_or(false)
+                    "hostId":instance.node.0, "parentThreadId":session.parent_session_id, "needsPermission":session.needs_permission.unwrap_or(false)
                 });
                 if session.time.updated.is_finite() && session.time.updated >= 0.0 {
                     if let Some(updated) = chrono::DateTime::from_timestamp_millis(session.time.updated as i64) {
@@ -831,7 +927,8 @@ pub(super) async fn native_opencode_registered_list(
                 }
             }
         }
-        project_registered_listing(identity, policy, instance, project_ref.as_deref(), corpus, observed)
+        let corpus = Corpus {sessions: scope_select(caller_session, scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
+        project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)
     }.await;
     Some(match result {
         Ok(value) => CallToolResult::structured(value),
@@ -841,6 +938,7 @@ pub(super) async fn native_opencode_registered_list(
 
 pub(super) fn codex_registered_list(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     reader: &std::sync::Mutex<herder::adapters::codex::read::CodexReader>,
@@ -850,6 +948,7 @@ pub(super) fn codex_registered_list(
         node_ref,
         instance_ref,
         cursor,
+        scope,
     }) = request
     else {
         return None;
@@ -857,22 +956,36 @@ pub(super) fn codex_registered_list(
     if !matches!(identity.caller(),Caller::Principal(p) if p.id==policy.principal) {
         return Some(error("unauthorized"));
     }
+    if scope
+        .as_deref()
+        .is_some_and(|scope| !matches!(scope, "mine" | "tree" | "all"))
+    {
+        return Some(error("unsupported_scope"));
+    }
     let result = registered_listing(
         identity,
+        caller_session,
         policy,
         &policy.instance,
         project_ref.as_deref(),
         node_ref.as_deref(),
         instance_ref.as_deref(),
         cursor.as_deref(),
+        scope.as_deref(),
         |corpus| {
             let mut rows = BTreeMap::new();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             if let Ok(mut reader) = reader.try_lock() {
                 for (_, addr) in &corpus.sessions {
-                    if let Some(row) =
-                        reader.inventory_thread_metadata(&addr.native_session_id, deadline)
+                    if let Some((mut row,path)) =
+                        reader.registered_thread_metadata(&addr.native_session_id, deadline)
                     {
+                        if let Some(bytes) = path.and_then(|path| super::transcript_archive::rollout_tail(reader.profile_home(),&path,&addr.native_session_id).ok()) {
+                            let obs = super::transcript_digest::observation(&bytes,&row,row["status"].as_str().unwrap_or("unknown"));
+                            for key in ["status","model","assistant"] {
+                                if !obs[key].is_null() {row[key] = obs[key].clone();}
+                            }
+                        }
                         rows.insert(addr.native_session_id.clone(), row);
                     }
                 }
@@ -936,8 +1049,7 @@ fn session_matches_project(
 
 fn observed_projects(
     paths: &[String],
-    inventory: Option<&Value>,
-) -> Vec<Value> {
+    inventory: Option<&Value>) -> Vec<Value> {
     paths.iter().map(|path| {
         // Preserve only an exact native project match. The authorized session's
         // observed cwd remains useful when the adapter has no project inventory.
@@ -1261,6 +1373,7 @@ mod tests {
         ) -> CallToolResult {
             handle(
                 &identity("alice"),
+                None,
                 &request,
                 &self.policy,
                 &self.policy.instance,
@@ -1309,6 +1422,7 @@ mod tests {
             node_ref: None,
             instance_ref: None,
             cursor: None,
+            scope: None,
         })
     }
     fn raw() -> Value {
@@ -1368,6 +1482,7 @@ mod tests {
                 payload(
                     handle(
                         &who,
+                        None,
                         &sessions(),
                         &f.policy,
                         &f.policy.instance,
@@ -1385,6 +1500,7 @@ mod tests {
             payload(
                 handle(
                     &identity("alice"),
+                    None,
                     &sessions(),
                     &f.policy,
                     &wrong,
@@ -1457,17 +1573,20 @@ mod tests {
         let id = identity("alice");
         let session = SessionRef("owned".into());
         let grant = session_read_grant(&id, &f.policy, &f.policy.instance, &session).unwrap();
-        let authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), f.policy.generation.clone()).unwrap();
+        let authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), f.policy.generation.clone(),
+        ).unwrap();
         assert!(!authority.human_stop_held(&id, &[grant.clone()], &session, &f.policy.instance).unwrap());
 
         // Legacy inherited holds are matched through the pinned session scope.
         let db = Connection::open(&f.policy.db).unwrap();
-        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3)).unwrap();
+        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3),
+        ).unwrap();
         db.execute("INSERT INTO holds(session_ref,reason,created_at,released_at) VALUES('session:owned','inherited fixture','now',NULL)", []).unwrap();
         drop(db);
         assert!(authority.human_stop_held(&id, &[grant.clone()], &session, &f.policy.instance).unwrap());
 
-        let session_only_address = f.create("alice", "session-only", &f.policy.instance, "native-session-only");
+        let session_only_address = f.create("alice", "session-only", &f.policy.instance, "native-session-only",
+        );
         let session_only = SessionRef("session-only".into());
         let session_only_grant = session_read_grant(&id, &f.policy, &f.policy.instance, &session_only).unwrap();
         let stop_grants = vec![grant.clone(), Grant {
@@ -1476,22 +1595,28 @@ mod tests {
         }, Grant {
             principal: PrincipalId("alice".into()), action: Action::Write,
             resource: PrivateResource::Session(session.clone()),
-        }];
+        },
+        ];
         let mut session_scope_grants = stop_grants.clone();
         session_scope_grants.push(Grant { principal: PrincipalId("alice".into()), action: Action::Write,
-            resource: PrivateResource::Session(session_only.clone()) });
+            resource: PrivateResource::Session(session_only.clone()),
+        });
         assert_eq!(authority.stop(&id, &session_scope_grants, "session:session-only", "fixture", "now").unwrap(),
             herder::application::scoped_stop::StopDisposition::HeldBeforeHandoff);
         assert!(authority.human_stop_held(&id, &[session_only_grant], &session_only, &f.policy.instance).unwrap());
         assert_eq!(session_only_address.native_session_id, "native-session-only");
 
-        f.create("alice", "global-only", &f.policy.instance, "native-global-only");
+        f.create("alice", "global-only", &f.policy.instance, "native-global-only",
+        );
         assert_eq!(authority.stop(&id, &stop_grants, "global", "fixture", "now").unwrap(),
             herder::application::scoped_stop::StopDisposition::HeldBeforeHandoff);
-        let held_row = payload(f.invoke(sessions(), |_, _| Ok(json!([{"id":"native-owned","status":"idle"}]))));
+        let held_row = payload(f.invoke(sessions(), |_, _| {
+            Ok(json!([{"id":"native-owned","status":"idle"}]))
+        }));
         assert_eq!(held_row["sessions"][0]["human_stop"]["held"], true);
 
-        let bad_authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), "stale-generation".into()).unwrap();
+        let bad_authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), "stale-generation".into(),
+        ).unwrap();
         assert!(bad_authority.human_stop_held(&id, &[grant.clone()], &session, &f.policy.instance).is_err(),
             "stale authority must be UNKNOWN/error, never held=false");
         assert!(authority.human_stop_held(&id, &[], &session, &f.policy.instance).is_err(),
@@ -1646,7 +1771,7 @@ mod tests {
             (identity("alice"), wrong.clone()),
         ] {
             assert_eq!(
-                payload(handle(&who, &request, &f.policy, &instance, &f.root, &never).unwrap())["code"],
+                payload(handle(&who, None, &request, &f.policy, &instance, &f.root, &never).unwrap())["code"],
                 "unauthorized"
             );
         }
@@ -1783,6 +1908,7 @@ for line in sys.stdin:
         let result = payload(
             call(
                 &identity("alice"),
+                None,
                 &export("owned", catalog::ExportFormat::Native),
                 &wrong,
                 &policy,
@@ -1810,6 +1936,7 @@ for line in sys.stdin:
         let denied = payload(
             call(
                 &identity("bob"),
+                None,
                 &export("owned", catalog::ExportFormat::Native),
                 &adapter,
                 &policy,
@@ -1822,6 +1949,7 @@ for line in sys.stdin:
         let result = payload(
             call(
                 &identity("alice"),
+                None,
                 &export("owned", catalog::ExportFormat::Native),
                 &adapter,
                 &policy,
@@ -1835,6 +1963,7 @@ for line in sys.stdin:
         let result = payload(
             call(
                 &identity("alice"),
+                None,
                 &search("publicneedle"),
                 &adapter,
                 &policy,
@@ -1848,6 +1977,7 @@ for line in sys.stdin:
         let listed = payload(
             call(
                 &identity("alice"),
+                None,
                 &sessions(),
                 &adapter,
                 &policy,
@@ -1860,6 +1990,7 @@ for line in sys.stdin:
         let projects = payload(
             call(
                 &identity("alice"),
+                None,
                 &catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None }),
                 &adapter,
                 &policy,
@@ -1985,6 +2116,7 @@ for line in sys.stdin:
                 node_ref: None,
                 instance_ref: None,
                 cursor: None,
+                scope: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -2020,6 +2152,7 @@ for line in sys.stdin:
         let result = payload(
             handle(
                 &who,
+                None,
                 &request,
                 &f.policy,
                 &f.policy.instance,

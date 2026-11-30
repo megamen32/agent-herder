@@ -548,10 +548,25 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
     assert_eq!(c.call("watch", pin, false), first);
     let target = first["pins"][0]["target"].clone();
     let offline = json!({"hostId":"offline","harness":"codex","nativeSessionId":"away"});
+    drop(c);
+    let peer = Fixture::new();
+    let mut remote = codex_fixture_profile(&peer, "away");
+    remote["owner"]["node"] = json!("offline");
+    fs::write(&peer.profile, remote.to_string()).unwrap();
+    Client::open(&peer, None).create("codex-test", "remote-create");
+    let peers = json!({"offline":[env!("CARGO_BIN_EXE_herder_native_stdio"),"--trusted-owner-profile",peer.profile]});
+    let mut c = Client::open_with_peers(&a, None, Some(peers));
     c.call(
         "watch",
         json!({"action":"pin","target":offline,"goal":"check remote worker"}),
         false,
+    );
+    // Host/harness knowledge is not ownership evidence. Only the exact locally
+    // authorized session or a trusted configured peer route may be pinned.
+    c.call(
+        "watch",
+        json!({"action":"pin","target":{"hostId":"local","harness":"codex","nativeSessionId":"foreign-session"},"goal":"spoofed host match"}),
+        true,
     );
     drop(c);
     let mut c = Client::open_with_peers(&a, None, Some(json!({"offline":["/bin/false"]})));
@@ -563,6 +578,10 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
     );
     assert_eq!(status["pins"][0]["finishedUnreported"], true);
     assert_eq!(status["pins"][0]["lastResult"]["assistant"], "Job finished");
+    assert_eq!(
+        status["pins"][0]["target"]["nativeSessionId"],
+        "watch-thread"
+    );
     assert_eq!(status["pins"][0]["lastActivityAt"], 1793491260000_i64);
     assert_eq!(status["attention"], json!([0]));
     assert!(!a.root.join(".agent-herder/transcripts").exists());
@@ -592,6 +611,9 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
         other.call("watch", json!({"action":"list"}), false)["pins"],
         json!([])
     );
+    other.call("watch", json!({"action":"pin","target":target,"goal":"foreign"}),
+        true,
+    );
     other.call("watch", json!({"action":"unpin","target":target}), false);
     other.call("watch", json!({"action":"mark_reported"}), false);
     drop(other);
@@ -604,6 +626,55 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
         c.call("watch", json!({"action":"unpin","target":offline}), false)["pins"],
         json!([])
     );
+}
+
+#[test]
+#[ignore = "requires a built herder-compat binary"]
+fn watch_automatically_tracks_children_of_the_trusted_caller() {
+    let fixture = Fixture::new();
+    let configure = |child: &str, caller: Option<&str>| {
+        let mut profile = codex_fixture_profile(&fixture, child);
+        if let Some(caller) = caller {
+            profile["owner"]["caller_session"] =
+                json!({"hostId":"local","harness":"codex","nativeSessionId":caller});
+        }
+        fs::write(&fixture.profile, profile.to_string()).unwrap();
+    };
+    for parent in ["parent-a", "parent-b"] {
+        configure(parent, None);
+        Client::open(&fixture, None).create("codex-test", parent);
+    }
+    for child in ["child-one", "child-two"] {
+        configure(child, Some("parent-a"));
+        Client::open(&fixture, None).create("codex-test", child);
+    }
+    configure("child-two", Some("parent-a"));
+    let mut parent_a = Client::open(&fixture, None);
+    let status = parent_a.call("watch", json!({"action":"status"}), false);
+    let ids: BTreeSet<_> = status["pins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["target"]["nativeSessionId"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, BTreeSet::from(["child-one", "child-two"]), "{status}");
+    parent_a.call("watch", json!({"action":"mark_reported"}), false);
+    let listed = parent_a.call("sessions", json!({"action":"list","scope":"mine"}), false);
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 2, "{listed}");
+    drop(parent_a);
+
+    configure("child-two", Some("parent-b"));
+    let mut parent_b = Client::open(&fixture, None);
+    assert_eq!(
+        parent_b.call("watch", json!({"action":"status"}), false)["pins"],
+        json!([])
+    );
+    assert_eq!(
+        parent_b.call("sessions", json!({"action":"list"}), false)["sessions"],
+        json!([])
+    );
+    let all = parent_b.call("sessions", json!({"action":"list","scope":"all"}), false);
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 4, "{all}");
 }
 
 #[test]

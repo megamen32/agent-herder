@@ -1,0 +1,300 @@
+//! Owner-scoped create/first-delivery attribution in the authority store.
+//! First writer wins per session; unknown callers stay null. Pure scope
+//! selection has no I/O so tree traversal is testable without SQLite.
+use super::ScopedAuthority;
+use crate::{
+    auth::identity::{Caller, ConnectionIdentity, PrincipalId},
+    mcp::catalog::DeliveryPeer,
+};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+
+const CREATE_KEY: &str = "created_by";
+const DELIVER_KEY: &str = "first_delivered_by";
+pub const MAX_SESSIONS: usize = 512;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttributionRecord {
+    pub created_by_session: Option<DeliveryPeer>,
+    pub parent_session: Option<DeliveryPeer>,
+    pub first_delivered_by_session: Option<DeliveryPeer>,
+    /// Fallback for a trusted, non-session caller such as an authenticated client.
+    pub created_by_label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Mine,
+    Tree,
+    All,
+}
+
+pub struct OwnedAttribution {
+    pub session_ref: String,
+    pub target: DeliveryPeer,
+    pub record: AttributionRecord,
+}
+
+/// Select only among rows the caller has already been authorized to read.
+pub fn selected(scope: Scope, caller: Option<&DeliveryPeer>, rows: &[OwnedAttribution]) -> HashSet<String> {
+    let Some(root) = caller.filter(|_| scope != Scope::All) else {
+        return rows.iter().map(|r| r.session_ref.clone()).collect();
+    };
+    let mut selected = HashSet::new();
+    let mut seen = HashSet::from([root.clone()]);
+    let mut queue = VecDeque::from([root.clone()]);
+    while let Some(parent) = queue.pop_front() {
+        for row in rows {
+            if row.record.created_by_session.as_ref() != Some(&parent)
+                && !(scope == Scope::Tree && row.record.parent_session.as_ref() == Some(&parent)) {
+                continue;
+            }
+            if seen.insert(row.target.clone()) {
+                selected.insert(row.session_ref.clone());
+                if scope == Scope::Tree { queue.push_back(row.target.clone()); }
+            }
+        }
+    }
+    selected
+}
+
+fn valid_peer(peer: &DeliveryPeer) -> bool {
+    let parts = [&peer.host_id, &peer.harness, &peer.native_session_id];
+    parts
+        .iter()
+        .all(|s| !s.trim().is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+        && parts.iter().map(|s| s.len()).sum::<usize>() <= 256
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.trim().is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
+}
+
+fn scope_key(session_ref: &str) -> String {
+    json!(["attribution", session_ref]).to_string()
+}
+
+fn chrono_now() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{seconds}")
+}
+
+impl ScopedAuthority {
+    /// First writer wins for each field. Missing caller is stored as null.
+    /// A storage error never blocks the already authorized mutation.
+    pub(super) fn record_attribution(
+        &self,
+        session_ref: &str,
+        caller: Option<&DeliveryPeer>,
+        fallback_label: Option<&str>,
+    ) -> Result<(), ()> {
+        if session_ref.is_empty()
+            || session_ref.len() > 4096
+            || session_ref.chars().any(char::is_control)
+            || caller.is_some_and(|peer| !valid_peer(peer))
+            || fallback_label.is_some_and(|label| !valid_label(label))
+        {
+            return Err(());
+        }
+        let created = caller.cloned();
+        let record = AttributionRecord {
+            created_by_session: created.clone(),
+            parent_session: created,
+            first_delivered_by_session: None,
+            created_by_label: fallback_label.map(str::to_owned),
+        };
+        let scope = scope_key(session_ref);
+        let (_gate, mut writer) = self.lock().map_err(|_| ())?;
+        let old: Option<String> = writer
+            .connection()
+            .query_row(
+                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                params![scope, CREATE_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ())?;
+        if old.is_some() {
+            return Ok(());
+        }
+        writer
+            .connection_mut()
+            .execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,?2,?3,1,?4)",
+                params![
+                    scope,
+                    CREATE_KEY,
+                    serde_json::to_string(&record).map_err(|_| ())?,
+                    chrono_now()
+                ],
+            )
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    /// First successful authorized delivery fills the field once. Previously
+    /// unseen targets are allowed; an unseen target inherits the known first caller.
+    pub(super) fn record_first_delivery(
+        &self,
+        session_ref: &str,
+        caller: Option<&DeliveryPeer>,
+    ) -> Result<(), ()> {
+        if session_ref.is_empty()
+            || session_ref.len() > 4096
+            || session_ref.chars().any(char::is_control)
+            || caller.is_some_and(|peer| !valid_peer(peer))
+        {
+            return Err(());
+        }
+        let scope = scope_key(session_ref);
+        let (_gate, mut writer) = self.lock().map_err(|_| ())?;
+        let connection = writer.connection_mut();
+        let existing: Option<String> = connection
+            .query_row(
+                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                params![scope, CREATE_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| ())?;
+        if existing.is_none() {
+            let record = AttributionRecord {
+                created_by_session: caller.cloned(),
+                parent_session: caller.cloned(),
+                first_delivered_by_session: None,
+                created_by_label: None,
+            };
+            connection
+                .execute(
+                    "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,?2,?3,1,?4)",
+                    params![
+                        scope,
+                        CREATE_KEY,
+                        serde_json::to_string(&record).map_err(|_| ())?,
+                        chrono_now()
+                    ],
+                )
+                .map_err(|_| ())?;
+        }
+        let filled: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE scope=?1 AND setting_key=?2)",
+                params![scope, DELIVER_KEY],
+                |r| r.get(0),
+            )
+            .map_err(|_| ())?;
+        if filled {
+            return Ok(());
+        }
+        let caller = caller.cloned();
+        let record = AttributionRecord {
+            created_by_session: None,
+            parent_session: None,
+            first_delivered_by_session: caller,
+            created_by_label: None,
+        };
+        connection
+            .execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+             VALUES(?1,?2,?3,1,?4)",
+                params![
+                    scope,
+                    DELIVER_KEY,
+                    serde_json::to_string(&record).map_err(|_| ())?,
+                    chrono_now()
+                ],
+            )
+            .map(|_| ())
+            .map_err(|_| ())
+    }
+
+    /// Public read accepts only the configured owner principal.
+    pub fn read_attribution(
+        &self,
+        identity: &ConnectionIdentity,
+        owner: &PrincipalId,
+        session_ref: &str,
+    ) -> Result<Option<AttributionRecord>, &'static str> {
+        let Caller::Principal(principal) = identity.caller() else {
+            return Err("unauthorized");
+        };
+        if principal.id != *owner {
+            return Err("unauthorized");
+        }
+        if session_ref.is_empty()
+            || session_ref.len() > 4096
+            || session_ref.chars().any(char::is_control)
+        {
+            return Err("invalid_session");
+        }
+        let scope = scope_key(session_ref);
+        let (_gate, writer) = self.lock().map_err(|_| "watch_store_unavailable")?;
+        let db = writer.connection();
+        let mut record = AttributionRecord {
+            created_by_session: None,
+            parent_session: None,
+            first_delivered_by_session: None,
+            created_by_label: None,
+        };
+        let mut found = false;
+        for key in [CREATE_KEY, DELIVER_KEY] {
+            let raw: Option<String> = db
+                .query_row(
+                    "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                    params![scope, key],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| "watch_store_unavailable")?;
+            let Some(raw) = raw else { continue };
+            let value: AttributionRecord =
+                serde_json::from_str(&raw).map_err(|_| "invalid_attribution_store")?;
+            found = true;
+            if key == CREATE_KEY {
+                record.created_by_session = value.created_by_session;
+                record.parent_session = value.parent_session;
+                record.created_by_label = value.created_by_label;
+            } else {
+                record.first_delivered_by_session = value.first_delivered_by_session;
+            }
+        }
+        Ok(found.then_some(record))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(id: &str) -> DeliveryPeer {
+        DeliveryPeer {
+            host_id: "local".into(),
+            harness: "codex".into(),
+            native_session_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn scope_uses_only_visible_rows_and_terminates_on_cycles() {
+        let row = |id: &str, creator: Option<&str>, parent: Option<&str>| OwnedAttribution {
+            target: peer(id), session_ref: id.into(), record: AttributionRecord {
+                created_by_session: creator.map(peer), parent_session: parent.map(peer), ..Default::default()
+            },
+        };
+        let rows = [row("one",Some("a"),None), row("two",None,Some("one")),
+            row("a",None,Some("two")),row("unknown",None,None)];
+        for (scope,caller,expected) in [(Scope::Mine,Some("a"),vec!["one"]), (Scope::Tree,Some("a"),vec!["one","two"]),
+            (Scope::Mine,Some("b"),vec![]),(Scope::Mine,None,vec!["a","one","two","unknown"])] {
+            let found = selected(scope,caller.map(peer).as_ref(),&rows);
+            assert_eq!(found,expected.into_iter().map(String::from).collect());
+        }
+    }
+}

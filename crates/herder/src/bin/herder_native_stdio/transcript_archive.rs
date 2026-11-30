@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::{CString, OsStr},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Seek, SeekFrom, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::ffi::OsStrExt,
@@ -69,6 +69,40 @@ fn regular(dir: &File, name: &OsStr) -> io::Result<File> {
     Ok(f)
 }
 pub(super) fn rollout(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>> {
+    let source = rollout_file(home,path)?;
+    let mut bytes = Vec::new();
+        let before = source.metadata()?;
+        (&source).take(before.len()).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 != before.len()
+            || source.metadata()?.modified()? != before.modified()?
+        {
+            return Err(io::Error::other("rollout changed during snapshot"));
+        }
+        let meta: Value =
+            serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap_or_default())?;
+        if meta["type"] != "session_meta" || meta["payload"]["id"] != id {
+            return Err(io::Error::other("rollout identity mismatch"));
+        }
+    Ok(bytes)
+}
+
+/// Read a bounded tail for listing, after verifying the first record's native identity.
+pub(super) fn rollout_tail(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>> {
+    let mut file = rollout_file(home,path)?;
+    let mut first = Vec::new();
+    std::io::BufReader::new((&file).take(256 * 1024)).read_until(b'\n', &mut first)?;
+    let meta: Value = serde_json::from_slice(&first)?;
+    if meta["type"] != "session_meta" || meta["payload"]["id"] != id {
+        return Err(io::Error::other("rollout identity mismatch"));
+    }
+    let end = file.metadata()?.len();
+    let start = end.saturating_sub(128 * 1024);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(end-start).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+fn rollout_file(home: &Path,path: &Path) -> io::Result<File> {
     let rel = path.strip_prefix(home).map_err(io::Error::other)?;
     if !(rel.starts_with("sessions") || rel.starts_with("archived_sessions")) {
         return Err(io::Error::other("outside rollout directory"));
@@ -83,21 +117,7 @@ pub(super) fn rollout(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>>
             dir = open(&dir, name, libc::O_DIRECTORY)?;
             continue;
         }
-        let mut bytes = Vec::new();
-        let source = regular(&dir, name)?;
-        let before = source.metadata()?;
-        (&source).take(before.len()).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != before.len()
-            || source.metadata()?.modified()? != before.modified()?
-        {
-            return Err(io::Error::other("rollout changed during snapshot"));
-        }
-        let meta: Value =
-            serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap_or_default())?;
-        if meta["type"] != "session_meta" || meta["payload"]["id"] != id {
-            return Err(io::Error::other("rollout identity mismatch"));
-        }
-        return Ok(bytes);
+        return regular(&dir, name);
     }
     Err(io::Error::other("missing rollout"))
 }

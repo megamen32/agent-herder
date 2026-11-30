@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 /// The public cross-host delivery identity. The sender is attribution only;
 /// the owner path rechecks the target against its trusted profile and ACL.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryPeer {
     pub host_id: String,
@@ -32,7 +32,8 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
         branches.retain(|branch| {
             branch["properties"]["action"]["const"] != serde_json::Value::String("envelope".into())
         });
-        branches.push(serde_json::to_value(schemars::schema_for!(DeliveryEnvelope)).expect("schema serializes"));
+        branches.push(serde_json::to_value(schemars::schema_for!(DeliveryEnvelope)).expect("schema serializes"),
+        );
     }
     schema
 }
@@ -209,7 +210,7 @@ actions!(Sessions {
         node_ref: String, instance_ref: String, cwd: Option<String>, cursor: Option<String>,
         limit: Option<u32>, updated_since_ms: Option<i64>, archived: Option<bool>,
     },
-    List { project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String> },
+    List { project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String> },
 });
 /// An advertised working location. This declaration does not acquire filesystem
 /// ownership, change the delivery route, or prove the caller's session identity.
@@ -249,7 +250,7 @@ pub enum Create {
         prompt: String,
         attachments: Option<Vec<InlineAttachment>>,
         request_key: String,
-    }
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -286,13 +287,16 @@ pub enum Watch {
         target: DeliveryPeer,
     },
     List {
+        scope: Option<String>,
         list: Option<String>,
     },
     Status {
+        scope: Option<String>,
         list: Option<String>,
         stalled_minutes: Option<u32>,
     },
     MarkReported {
+        scope: Option<String>,
         list: Option<String>,
         targets: Option<Vec<DeliveryPeer>>,
     },
@@ -396,7 +400,8 @@ pub enum ProcessExecution {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ProcessLeaseExit { Release, Handback }
+pub enum ProcessLeaseExit { Release, Handback,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -534,12 +539,16 @@ mod tests {
         // Each declared action gets an input that must deserialize and carry the
         // intended access class; the schema must expose exactly those actions.
         let cases = [
-            ("session", json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read),
-            ("deliver", json!({"action":"receipt","session_ref":"session","request_key":"original"}), Access::Read),
-            ("automation", json!({"action":"wait_status","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read),
+            ("session", json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read,
+            ),
+            ("deliver", json!({"action":"receipt","session_ref":"session","request_key":"original"}), Access::Read,
+            ),
+            ("automation", json!({"action":"wait_status","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read,
+            ),
             ("discover", json!({"action":"nodes"}), Access::Read),
             ("discover", json!({"action":"instances"}), Access::Read),
-            ("discover", json!({"action":"projects","instance_ref":"i"}), Access::Read),
+            ("discover", json!({"action":"projects","instance_ref":"i"}), Access::Read,
+            ),
             (
                 "discover",
                 json!({"action":"models","instance_ref":"i"}),
@@ -586,7 +595,8 @@ mod tests {
                 Access::Read,
             ),
             ("session", json!({"action":"context"}), Access::Read),
-            ("session", json!({"action":"context","session_ref":"s"}), Access::Read),
+            ("session", json!({"action":"context","session_ref":"s"}), Access::Read,
+            ),
             (
                 "session",
                 json!({"action":"archive","session_ref":"s","request_key":"archive"}),
@@ -682,8 +692,10 @@ mod tests {
                 json!({"action":"reconcile","rule_ref":"r","child_ref":"child","event_id":"event"}),
                 Access::Mutate,
             ),
-            ("automation", json!({"action":"reconcile_process","rule_ref":"r"}), Access::Mutate),
-            ("automation", json!({"action":"cancel_execution","rule_ref":"r","request_key":"k"}), Access::Mutate),
+            ("automation", json!({"action":"reconcile_process","rule_ref":"r"}), Access::Mutate,
+            ),
+            ("automation", json!({"action":"cancel_execution","rule_ref":"r","request_key":"k"}), Access::Mutate,
+            ),
             ("resource", json!({"action":"list"}), Access::Read),
             (
                 "resource",
@@ -720,7 +732,8 @@ mod tests {
                 json!({"action":"declare","resource_ref":"r","declaration":{"operation":"remove","declaration_ref":"d"}}),
                 Access::Mutate,
             ),
-            ("resource", json!({"action":"bind","execution_ref":"e","binding":{"resource_ref":"r","claim_id":"c","revision":1,"ttl_seconds":60,"on_exit":"release"}}), Access::Mutate),
+            ("resource", json!({"action":"bind","execution_ref":"e","binding":{"resource_ref":"r","claim_id":"c","revision":1,"ttl_seconds":60,"on_exit":"release"}}), Access::Mutate,
+            ),
             (
                 "configure",
                 json!({"action":"get","target":{"type":"node","node_ref":"n"},"key":"k"}),
@@ -1001,9 +1014,12 @@ mod tests {
         let peer = json!({"hostId":"node","harness":"chatgpt","nativeSessionId":"native"});
         let tools = discovery();
         for (tool, mut args) in [
-            ("create", json!({"action":"create","instance_ref":"i","prompt":"","request_key":"k"})),
-            ("deliver", json!({"action":"session","session_ref":"s","message":"","mode":"queue","request_key":"k"})),
-            ("deliver", json!({"target":peer,"sender":peer,"inputId":"k","message":""})),
+            ("create", json!({"action":"create","instance_ref":"i","prompt":"","request_key":"k"}),
+            ),
+            ("deliver", json!({"action":"session","session_ref":"s","message":"","mode":"queue","request_key":"k"}),
+            ),
+            ("deliver", json!({"target":peer,"sender":peer,"inputId":"k","message":""}),
+            ),
         ] {
             args["attachments"] = json!([{"name":"file","mime_type":"text/plain","data_base64":"YQ=="}]);
             let schema = &tools.iter().find(|definition| definition.name == tool).unwrap().input_schema;
