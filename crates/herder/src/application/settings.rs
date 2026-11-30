@@ -329,3 +329,6 @@ mod tests {
         // There is deliberately no supported/applied boolean in this pure DTO.
     }
 }
+
+#[path = "operator_settings/indexing.rs"]
+pub mod indexing;
