@@ -112,6 +112,18 @@ impl ServerHandler for LegacyEdge {
                 Some(Value::String(kind)) if kind == "object" => {}
                 Some(_) => return Err(ErrorData::internal_error("Native tool input schema is not an object", None)),
             }
+            // Claude filters tools with a top-level union. A local reference
+            // keeps the complete variant schemas and their original $defs.
+            if let Some(variants) = schema.remove("oneOf") {
+                let definitions = schema.entry("$defs").or_insert_with(|| json!({}))
+                    .as_object_mut().ok_or_else(|| ErrorData::internal_error("Invalid native schema definitions", None))?;
+                let mut key = String::from("LegacyToolArguments");
+                while definitions.contains_key(&key) {
+                    key.push('_');
+                }
+                definitions.insert(key.clone(), json!({"oneOf": variants}));
+                schema.insert("$ref".into(), json!(format!("#/$defs/{key}")));
+            }
         }
         if listing.next_cursor.is_none() {
             listing.tools.extend(LEGACY_TOOLS.iter().filter(|name| self.helper_available(name)).map(|name| helper_tool(name)));
