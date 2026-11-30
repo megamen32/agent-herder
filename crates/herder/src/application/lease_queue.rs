@@ -117,6 +117,17 @@ impl Queue {
                 }
                 json!({"status":"released"})
             }
+            Operation::Renew(session, ttl) => {
+                if let Some(e) = &mut self.holder
+                    && e.session_id == session
+                {
+                    e.ttl = ttl;
+                    e.heartbeat_at = Some(now);
+                    disposition(e, 0, now)
+                } else {
+                    json!({"status":"absent"})
+                }
+            }
             Operation::Heartbeat(session) => {
                 if let Some((pos, e)) = self
                     .holder
@@ -169,6 +180,7 @@ fn disposition(e: &Entry, pos: usize, now: u64) -> Value {
 pub enum Operation {
     Acquire(Entry),
     Heartbeat(String),
+    Renew(String, u64),
     Release(String),
     Cancel(String),
     Status,
@@ -258,6 +270,17 @@ pub(super) fn apply_with(
     now: u64,
     decide: impl FnOnce(&mut Value) -> bool,
 ) -> Value {
+    apply_importing(dir, resource, op, now, None, decide)
+}
+
+fn apply_importing(
+    dir: &Path,
+    resource: &str,
+    op: Operation,
+    now: u64,
+    legacy: Option<Entry>,
+    decide: impl FnOnce(&mut Value) -> bool,
+) -> Value {
     let paths = files(dir, resource);
     let name = basename(resource);
     let mut warnings = Vec::new();
@@ -297,6 +320,9 @@ pub(super) fn apply_with(
         };
         let previous_holder = state.holder.clone();
         let previous_waiting = state.waiting.clone();
+        if !lease.try_exists()? {
+            state.holder = legacy;
+        }
         let mut result = state.run(op, now);
         if !decide(&mut result) {
             return Ok(result);
@@ -488,4 +514,37 @@ mod tests {
         assert_eq!(result["lease"], "unavailable_proceeding");
         assert_eq!(result["files"], files(&dir, "deploy"));
     }
+}
+
+/// Compatibility input is local stdin. The old ledger contributes only an
+/// initial holder, and an empty .lease file records a completed import.
+#[derive(Deserialize)]
+pub struct CompatibilityRequest {
+    resource: String,
+    action: String,
+    session: Option<String>,
+    ttl: u64,
+    now: u64,
+    id: String,
+    legacy: Option<Entry>,
+}
+pub fn compatibility(request: CompatibilityRequest) -> Value {
+    let session = request.session.unwrap_or_default();
+    let op = match request.action.as_str() {
+        "acquire" => Operation::Acquire(Entry::new(session, request.id, request.ttl, request.now)),
+        "release" => Operation::Release(session),
+        "renew" => Operation::Renew(session, request.ttl),
+        "check" | "status" => Operation::Status,
+        _ => {
+            return json!({"error":"invalid_request","files":files(&directory(),&request.resource)});
+        }
+    };
+    apply_importing(
+        &directory(),
+        &request.resource,
+        op,
+        request.now,
+        request.legacy,
+        |_| true,
+    )
 }
