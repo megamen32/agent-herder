@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { registerFleetNodeTools } from "../src/mesh/fleet-node.js";
 import { FleetCreateJournal } from "../src/mesh/fleet-create-journal.js";
 import { describe, expect, it, vi } from "vitest";
-import { decideCodexHealth, healthError, probeCodexHealth } from "../src/mesh/fleet-codex-health.js";
+import { decideCodexHealth, healthError, probeCodexHealth, readCodexHealth } from "../src/mesh/fleet-codex-health.js";
 import { lastModelTurn, observedModel } from "../src/mesh/codex-model-observation.js";
 import { createServer } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -22,8 +22,33 @@ describe("fleet Codex readiness", () => {
     expect(failure).toMatch(/codex_provider_unreachable.*node88.*proxy.example:8443.*502.*relay/i);
   });
   it("reports all missing prerequisites", () => {
-    expect(decideCodexHealth({...ready,version:null,providerHost:null,status:null,authPresent:false}).reasons)
-      .toEqual(["codex_binary_unavailable","codex_provider_unconfigured","codex_auth_env_missing"]);
+    expect(decideCodexHealth({...ready,version:null,binaryMissing:true,providerHost:null,status:null,authPresent:false}).reasons)
+      .toEqual(["codex_binary_unavailable","codex_auth_env_missing","codex_provider_unconfigured"]);
+  });
+  it("leaves missing configuration and failed probes inconclusive", async () => {
+    const health = await probeCodexHealth("node",process.execPath,join(tmpdir(),"nonexistent-config"),{});
+    expect(health.can_run).toBeNull();
+    expect(healthError(health)).toBeUndefined();
+    const thrown = await readCodexHealth(() => { throw new Error("private detail"); });
+    expect(thrown.can_run).toBeNull();
+    expect(JSON.stringify(thrown)).not.toContain("private detail");
+    const missing = await probeCodexHealth("node",join(tmpdir(),"nonexistent-codex-cli"),tmpdir(),{});
+    expect(missing.can_run).toBe(false);
+    expect(healthError(missing)).toContain("codex_binary_unavailable");
+  });
+  it("creates a native thread when the injected probe throws", async () => {
+    const dir = await mkdtemp(join(tmpdir(),"herder-probe-throws-"));
+    const probe = vi.fn(async () => { throw new Error("private probe detail"); });
+    const adapter = new CodexAppServerAdapter({
+      codexBin: process.execPath, args:[join(process.cwd(),"tests/fixtures/fake-codex-app-server.mjs")],
+      cwd:dir, codexDir:dir, fleetCodexHealth:probe,
+      quotaReader:async () => ({rateLimits:{primary:{usedPercent:0}}})
+    });
+    try {
+      const thread = await adapter.createSession({name:"unknown-probe",cwd:dir});
+      expect(thread.id).toMatch(/^thread-created-/);
+      expect(probe).toHaveBeenCalledOnce();
+    } finally { await adapter.dispose(); await rm(dir,{recursive:true,force:true}); }
   });
   it("refuses native create and delivery before the app-server starts", async () => {
     const adapter = new CodexAppServerAdapter({
@@ -91,7 +116,7 @@ env_key="PRIVATE_TEST_NAME"`);
       await config(url+"/v1");
       const probe = () => probeCodexHealth("node",process.execPath,dir,{PRIVATE_TEST_NAME:"private-test-value"});
       const result = await probe();
-      expect(result.can_run).toBe(false);
+      expect(result.can_run).toBeNull();
       expect(requests).toEqual([["/health",undefined]]);
       expect(JSON.stringify(result)).not.toMatch(/PRIVATE_TEST_NAME|private-test-value/);
       await config(url+"/v1?access_token=secret-fixture");

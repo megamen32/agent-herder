@@ -333,7 +333,7 @@ function configureAdapterRegistry(browserActions?: CanonicalBrowserActions): voi
   adapterFactories.set("claude", () => ENABLE_CLAUDE_SDK ? new ClaudeSDKAdapter() : new ClaudeCodeAdapter({ claudeBin: process.env.CLAUDE_BIN }));
   adapterFactories.set("codex", () => CODEX_TRANSPORT === "cli"
     ? new CodexAdapter({ codexBin: process.env.CODEX_BIN, codexDir: process.env.CODEX_DATA_DIR })
-    : new CodexAppServerAdapter({ ...createCodexAppServerConfig(trustedOperatorProfile, process.env), fleetCodexHealth: fleetPeers().some(peer => peer.hostId === hostname()) ? localCodexHealth : undefined }));
+    : new CodexAppServerAdapter({ ...createCodexAppServerConfig(trustedOperatorProfile, process.env), fleetCodexHealth: !process.env.CODEX_APP_SERVER_SOCKET && fleetPeers().some(peer => peer.hostId === hostname()) ? localCodexHealth : undefined }));
   adapterFactories.set("qoder", () => new AcpAdapter({
     profile: "qoder", harness: "qoder", command: process.env.QODER_BIN || "qodercli",
     args: [...parseArgs(process.env.QODER_ARGS, "QODER_ARGS"), "--acp", ...(process.env.QODER_MODEL ? ["--model", process.env.QODER_MODEL] : [])],

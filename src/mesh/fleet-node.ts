@@ -1,4 +1,4 @@
-import { CodexPreflightError } from "./fleet-codex-health.js";
+import { CodexPreflightError, readCodexHealth } from "./fleet-codex-health.js";
 import type { FleetCreateReceipt } from "./fleet-contract.js";
 import { taskOptions } from "../effort-tier-policy.js";
 import { taskFields } from "../mcp-tools/definitions.js";
@@ -142,9 +142,9 @@ export function registerFleetNodeTools(server:McpServer,deps:{adapters:Map<strin
    if(await getHumanStopStore().findHeldNamed(request.harness,request.name,cwd))return {state:'not_attempted',inputId:request.inputId,retryable:false,reason:'human_stop_held'};
    const existing = await findExisting?.().catch(async error => {
     // This read may need the CLI even before createSession gets control.
-    if (adapter.fleetCodexHealth) {
-      const health = await adapter.fleetCodexHealth();
-      if (!health.can_run) throw new CodexPreflightError(health);
+    if (request.harness === 'codex' && adapter.fleetCodexHealth) {
+      const health = await readCodexHealth(adapter.fleetCodexHealth);
+      if (health.can_run === false) throw new CodexPreflightError(health);
     }
     throw error;
    });
@@ -163,7 +163,7 @@ export function registerFleetNodeTools(server:McpServer,deps:{adapters:Map<strin
  server.registerTool('fleet_node_info',{annotations:{readOnlyHint:true},description:'Read actual local Herder host/user identity and configured session-creation capability; pass harness=codex to probe the executor before launch.',inputSchema:z.object({model:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional(),harness:z.literal('codex').optional(),project:z.string().trim().min(1).max(512).optional()}).strict()},async(request?:{project?:string;harness?:'codex';model?:string})=>{
   const project=request?.project;
   const probe=deps.adapters.get('codex')?.fleetCodexHealth;
-  const health=request?.harness==='codex' ? (await probe?.(request?.model) ?? {
+  const health=request?.harness==='codex' ? (deps.adapters.get('codex')?.createSession ? await readCodexHealth(probe, request.model) : {
     can_run:false, reasons:['codex_executor_unavailable'], fixes:['Configure the node-owned Codex app-server adapter.']
   }) : undefined;
   const snapshot={...(health && {health}),codexPreflight:!!probe,hostId:hostname(),nativeUser:userInfo().username,platform:platform(),generation,guardedNamedCreate:true,...(deps.browserInlineAttachments?{browserInlineAttachments:true}:{}),createHarnesses:fleetHarnesses.filter(h=>typeof deps.adapters.get(h)?.createSession==='function'),...(deps.launchPolicyRevision?{launchPolicy:await deps.launchPolicyRevision()}:{})};

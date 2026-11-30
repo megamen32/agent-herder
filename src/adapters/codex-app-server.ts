@@ -1,4 +1,4 @@
-import { CodexPreflightError, healthError, type FleetCodexProbe } from "../mesh/fleet-codex-health.js";
+import { CodexPreflightError, healthError, readCodexHealth, type FleetCodexProbe } from "../mesh/fleet-codex-health.js";
 import { identifiers, ids, parseCodexModelList } from "../model-catalog/parsers.js";
 import type { CodexTurnState } from "../session-completion.js";
 import { chooseSettings, classifyTask, type ModelCapability, type TaskOptions } from "../effort-tier-policy.js";
@@ -1220,8 +1220,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       throw new Error("effort, thinkingBudget and permissionMode require the Claude harness");
     }
     if (this.fleetCodexHealth) {
-      const health = await this.fleetCodexHealth();
-      if (!health.can_run) throw new CodexPreflightError(health);
+      const health = await readCodexHealth(this.fleetCodexHealth);
+      if (health.can_run === false) throw new CodexPreflightError(health);
     }
     await this.ensureReady();
     this.assertLifecycleActive();
@@ -1661,7 +1661,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       return { ok: false, nonRetryable: true, error: `project-scoped Codex is pinned to ${this.projectRuntimePolicy.modelId}` };
     }
     if (this.fleetCodexHealth) {
-      const error = healthError(await this.fleetCodexHealth());
+      const error = healthError(await readCodexHealth(this.fleetCodexHealth));
       if (error) return {ok:false, admitted:false, notSubmitted:true, error};
     }
     if (options.activeTurnOnly && !this.socketPath && !this.isReady()) return {ok:false,notSubmitted:true,nonRetryable:true,error:"Current-turn transport is unavailable; coordination was not delivered"};
