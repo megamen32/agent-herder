@@ -182,6 +182,11 @@ impl ApplicationPort for App {
                 };
             }
             let request = request.into_owner_read();
+            if self.harness == "claude"
+                && let Some(result) = super::owner_claude::inventory(identity, &self.policy, &self.adapter, &request)
+            {
+                return Some(result);
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
@@ -541,6 +546,10 @@ pub(super) fn open_adapter(
         // Expiry still poisons the runner and never retries a mutation.
         timeout: Duration::from_secs(if matches!(harness.as_str(), "chatgpt" | "zai") {
             120
+        } else if harness == "claude" {
+            // The SDK waits 30s for the queued user echo. Let it return its
+            // receipt timeout while the native turn continues to a terminal reply.
+            40
         } else {
             20
         }),
