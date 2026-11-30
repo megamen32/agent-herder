@@ -51,7 +51,7 @@ const QUOTA_SQL: &str = r#"
         k.expires_at, k.allowed_connections, k.allowed_models, cache.value
     FROM api_keys AS k
     JOIN provider_connections AS p ON p.id = ?3 AND p.provider = ?2 AND p.is_active = 1
-    JOIN key_value AS cache ON cache.namespace = 'providerLimitsCache' AND cache.key = p.id
+    LEFT JOIN key_value AS cache ON cache.namespace = 'providerLimitsCache' AND cache.key = p.id
     WHERE k.key_hash = ?1
 "#;
 
@@ -66,6 +66,33 @@ pub(super) fn available(
     reserve: u8,
     now: DateTime<Utc>,
 ) -> Option<bool> {
+    bound_quota(
+        database,
+        credential_sha256,
+        provider,
+        connection_id,
+        model,
+        reserve,
+        now,
+    )?
+    .available
+}
+
+pub(super) struct BoundQuota {
+    pub available: Option<bool>,
+}
+
+// Authorization and model/account binding remain mandatory for route substitution.
+// Missing usage observations do not invalidate a verified binding.
+pub(super) fn bound_quota(
+    database: &Path,
+    credential_sha256: &str,
+    provider: &str,
+    connection_id: &str,
+    model: &str,
+    reserve: u8,
+    now: DateTime<Utc>,
+) -> Option<BoundQuota> {
     if provider != "codex"
         || connection_id.trim().is_empty()
         || reserve > 100
@@ -104,7 +131,7 @@ pub(super) fn available(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
@@ -128,7 +155,11 @@ pub(super) fn available(
         return None;
     }
 
-    quota_decision(&serde_json::from_str(&cache).ok()?, model_id, reserve, now)
+    Some(BoundQuota {
+        available: cache
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|v| quota_decision(&v, model_id, reserve, now)),
+    })
 }
 
 fn codex_model_id(model: &str) -> Option<&str> {
@@ -350,6 +381,25 @@ mod tests {
             "fetchedAt": "2026-11-20T09:55:00Z", "source": "manual", "message": null,
             "limitReached": false, "quotas": { "weekly": window(25.5) }
         })
+    }
+
+    #[test]
+    fn missing_usage_preserves_only_the_authorized_route_binding() {
+        let fixture = Fixture::new();
+        fixture.db().execute("DELETE FROM key_value", []).unwrap();
+        let binding = |account| {
+            bound_quota(
+                &fixture.database,
+                KEY_HASH,
+                "codex",
+                account,
+                MODEL,
+                0,
+                timestamp(NOW).unwrap(),
+            )
+        };
+        assert!(binding(ACCOUNT).is_some_and(|q| q.available.is_none()));
+        assert!(binding(FOREIGN).is_none());
     }
 
     #[test]
