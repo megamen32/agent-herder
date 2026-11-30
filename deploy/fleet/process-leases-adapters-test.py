@@ -126,6 +126,87 @@ class MigrationFixture(unittest.TestCase):
             self.assertEqual(Path(path).read_bytes(), raw)
 
 
+class RemoteCodexReplacement(MigrationFixture):
+    migration_key = "native_profile_migration"
+
+    def setUp(self):
+        super().setUp()
+        self.remote = self.new / "remote"
+        (self.remote / "fixture").mkdir(parents=True, mode=0o700)
+        old_sha = "a" * 64
+        config = {"nodeRef": "remote-node", "kind": "codex", "model": "gpt-6.1-terra",
+                  "remoteRunner": "/remote/adapters/codex-" + old_sha + "/runner.mjs", "remoteRunnerSha256": old_sha}
+        companion = Path(str(self.wrapper) + ".json")
+        companion.chmod(0o600)
+        companion.write_bytes(candidate.encoded(config))
+        self.base["remote_ahap_wrappers"][0]["config_sha256"] = candidate.digest(companion)
+        self.seal_baseline()
+        runner = self.remote / "fixture/ahap-codex-runner.mjs"
+        wrapper = self.remote / "remote-ahap-ssh.mjs"
+        candidate.create(runner, b"new runner")
+        candidate.create(wrapper, b"new wrapper")
+        self.binding = dict(instance="codex-remote", config_sha256=candidate.digest(companion),
+                            runner_sha256=candidate.digest(runner), source_commit=self.source,
+                            wrapper_sha256=candidate.digest(wrapper))
+
+    def stage(self):
+        self.migration = candidate.stage_native_profile_migration(self.base, self.manifest, self.selection,
+            self.selector, self.new, self.source, [], {}, remote_binding=self.binding)
+        self.reseal()
+
+    def test_update_preserves_authority_and_rollback(self):
+        self.stage()
+        self.check()
+        with patch.object(candidate, "stage_remote_runner") as upload:
+            installed = candidate.install(self.install_args, guard=self.guard)
+        upload.assert_called_once()
+        row, = self.migration["profiles"]
+        prev = candidate.read_json(row["previous_path"])
+        updated = candidate.read_json(row["path"])
+        prev["owner"]["ahap_script"] = str(self.remote / "remote-ahap-ssh.mjs")
+        self.assertEqual(prev, updated)
+        candidate.rollback(argparse.Namespace(receipt=Path(installed["rollback_receipt"])), guard=self.guard)
+        self.assert_unchanged()
+
+    def test_remote_stage_is_content_addressed_and_replayable(self):
+        stage = load("stage_test_runner", "stage-remote-codex-runner.py").stage
+        root = self.root / "adapters"
+        payload = b"old runner"
+        old_sha = hashlib.sha256(payload).hexdigest()
+        previous = root / ("codex-" + old_sha) / "runner.mjs"
+        previous.parent.mkdir(mode=0o700, parents=True)
+        candidate.create(previous, payload, 0o400)
+        new_payload = b"new runner"
+        sha = hashlib.sha256(new_payload).hexdigest()
+        for _ in range(2):
+            stage(previous, old_sha, sha, new_payload)
+        self.assertEqual(previous.read_bytes(), payload)
+        target = root / ("codex-" + sha) / "runner.mjs"
+        self.assertEqual(target.read_bytes(), new_payload)
+        target.chmod(0o600)
+        target.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            stage(previous, old_sha, sha, new_payload)
+        self.assertEqual(target.read_bytes(), b"changed")
+
+    def test_changed_destination_is_refused_before_install(self):
+        self.stage()
+        companion = self.remote / "remote-ahap-ssh.mjs.json"
+        config = candidate.read_json(companion)
+        config["host"] = "other.example"
+        companion.chmod(0o600)
+        companion.write_bytes(candidate.encoded(config))
+        with self.assertRaisesRegex(ValueError, "destination"):
+            self.check()
+        self.assert_unchanged()
+
+    def test_stale_binding_refused(self):
+        self.binding["config_sha256"] = "1" * 64
+        with self.assertRaisesRegex(ValueError, "predecessor"):
+            self.stage()
+        self.assert_unchanged()
+
+
 class AdapterMigrationContracts(MigrationFixture):
     migration_key = "adapter_migration"
 

@@ -456,6 +456,36 @@ class CoordinatorContracts(unittest.TestCase):
                          original_pointer + b" ")
         self.assertEqual(checkpoint.read_bytes(), old_bytes)
 
+    def test_operator_rollback_restores_baseline_under_original_guard(self):
+        self.args.hold_for_acceptance = True
+        self.args.deadline_seconds = 8
+        def operator(_):
+            state = rollout.read_state(self.args.job_dir)
+            if state["phase"] == "awaiting_restart":
+                self.publish_receipts()
+            elif state["phase"] == "awaiting_acceptance":
+                with self.assertRaisesRegex(ValueError, "held acceptance"):
+                    rollout.decide(argparse.Namespace(job_dir=self.args.job_dir,
+                        challenge="stale", outcome="rollback", proof=self.proof))
+                rollout.decide(argparse.Namespace(job_dir=self.args.job_dir,
+                    challenge=state["challenge"], outcome="rollback", proof=self.proof))
+            elif state["phase"] == "awaiting_baseline_restart":
+                restart = dict(self.receipt(state, "restart"), compat_pid=401, core_pid=402,
+                               provider_operation_id="baseline-restart-fixture")
+                for kind, receipt in (("rollback-restart", restart),
+                        ("rollback-consumer", dict(self.receipt(state), provider_operation_id="baseline-tools-fixture")),
+                        ("rollback-scheduler", {"fixture": "baseline-preflight"})):
+                    path = self.root / (kind + ".json")
+                    candidate.create(path, candidate.encoded(receipt))
+                    rollout.record_receipt(argparse.Namespace(job_dir=self.args.job_dir, kind=kind, receipt=path))
+        with patch.object(rollout.time, "sleep", side_effect=operator):
+            result = rollout.run(self.args)
+        self.assertEqual(result["status"], "recovered_baseline")
+        self.assertEqual(result["occupancy"], "resolved")
+        self.assertEqual(self.fixture.selector.read_bytes(), self.fixture.before_selector)
+        self.assertEqual(self.events.count("guard-enter"), 1)
+        self.assertIn("runtime-402", self.events)
+
     def test_same_process_ack_is_not_restart_evidence(self):
         with patch.object(rollout.time, "sleep", side_effect=lambda _: self.publish_receipts(
                 restart_update={"compat_pid": 101, "core_pid": 102})):
