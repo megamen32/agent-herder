@@ -79,15 +79,86 @@ impl MultiOwner {
     }
 }
 impl ServerHandler for MultiOwner {
-    fn get_info(&self) -> ServerConfig { self.primary().server.get_info() }
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.primary().server.get_tool(name)
+    }
+    fn get_info(&self) -> ServerConfig {
+        self.primary().server.get_info()
+    }
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.primary().server.supported_protocol_versions()
     }
     async fn list_tools(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
         self.primary().server.list_tools(request, ctx).await
     }
-    async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "discover"
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|a| a.get("action") == Some(&json!("model_quotas")))
+        {
+            let args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if herder::mcp::catalog::dispatch("discover", args).is_err() {
+                return Ok(denied("invalid_request"));
+            }
+            return Ok(
+                CallToolResult::structured(herder::application::model_quotas::read().await).into(),
+            );
+        }
+        if request.name.as_ref() == "watch" {
+            return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
+        }
+        if self.bindings.len() == 1 {
+            return self.bindings[0].server.call_tool(request, ctx).await;
+        }
         let args = request.arguments.as_ref();
+        if request.name.as_ref() == "export" {
+            let Some(id) = args
+                .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
+                .and_then(Value::as_str)
+            else {
+                return Ok(denied("invalid_request"));
+            };
+            let host = args.and_then(|a| a.get("hostId")).and_then(Value::as_str);
+            let mut selected = None;
+            for binding in &self.bindings {
+                if host.is_some_and(|h| {
+                    canonical_host_id(h) != canonical_host_id(&binding.instance.node.0)
+                }) {
+                    continue;
+                }
+                match super::owner_reads::authorize_reference(
+                    &binding.identity,
+                    &binding.policy,
+                    &binding.instance,
+                    id,
+                ) {
+                    Ok(_) => {
+                        if selected.is_some() {
+                            return Ok(denied("ambiguous_native_identity"));
+                        }
+                        selected = Some(binding);
+                    }
+                    Err("unauthorized") => {}
+                    Err(code) => return Ok(denied(code)),
+                }
+            }
+            let Some(binding) = selected else {
+                return Ok(denied("session_unavailable"));
+            };
+            if !binding.adapter_available {
+                return Ok(CallToolResult::structured_error(
+                    json!({"code":"owner_adapter_unavailable","host":binding.instance.node.0}),
+                )
+                .into());
+            }
+            return binding.server.call_tool(request, ctx).await;
+        }
         if request.name.as_ref() == "deliver"
             && args.and_then(|a| a.get("action")).is_none()
             && let Some(target) = args.and_then(|a| a.get("target"))
@@ -143,14 +214,21 @@ impl ServerHandler for MultiOwner {
             let Ok(binding) = self.by_instance(instance) else { return Ok(denied("invalid_instance")); };
             return binding.server.call_tool(request, ctx).await;
         }
-        if let Some(session) = args.and_then(|a| a.get("session_ref")).and_then(Value::as_str) {
+        if let Some(session) = args
+            .and_then(|a| a.get("session_ref"))
+            .and_then(Value::as_str)
+        {
+            if request.name.as_ref() == "session"
+                && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("status")
+            {
+                return self.route_native_reference(request, ctx).await;
+            }
             if session.starts_with("ses_")
-                && ((request.name.as_ref() == "export")
-                    || (request.name.as_ref() == "session"
-                        && matches!(
-                            args.and_then(|a| a.get("action")).and_then(Value::as_str),
-                            Some("recent") | Some("context") | Some("messages")
-                        )))
+                && (request.name.as_ref() == "session"
+                    && matches!(
+                        args.and_then(|a| a.get("action")).and_then(Value::as_str),
+                        Some("recent") | Some("context") | Some("messages")
+                    ))
             {
                 return self.route_native_reference(request, ctx).await;
             }
@@ -318,7 +396,14 @@ impl ServerHandler for MultiOwner {
         }
         Ok(CallToolResult::structured(value).into())
     }
-    async fn get_task(&self, request: GetTaskParams, ctx: RequestContext<RoleServer>) -> Result<GetTaskResult, ErrorData> {
+    async fn get_task(
+        &self,
+        request: GetTaskParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<GetTaskResult, ErrorData> {
+        if self.bindings.len() == 1 {
+            return self.bindings[0].server.get_task(request, ctx).await;
+        }
         let mut owner = None;
         for binding in &self.bindings {
             if binding.server.has_task(&request.task_id).map_err(|_| unavailable())? {
@@ -373,6 +458,15 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
     }
     registry.configure(bindings.iter().map(|b|b.source.clone()).collect())?;
     herder::application::scoped_stop::automation_driver::start(bindings.iter().map(BoundOwner::driver_owner).collect())?;
-    MultiOwner { bindings }.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    serve_bindings(bindings).await
+}
+pub(super) async fn serve_bindings(
+    bindings: Vec<BoundOwner>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    MultiOwner { bindings }
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
     Ok(())
 }

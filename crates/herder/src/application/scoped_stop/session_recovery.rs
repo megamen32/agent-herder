@@ -32,7 +32,6 @@ use sha2::{Digest, Sha256};
 use stages::{RecoveryAttempt, RecoveryStage};
 use std::{
     future::Future,
-    io,
     path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
@@ -361,7 +360,7 @@ impl Default for QuotaPolicy {
     }
 }
 
-fn quota_policy(profile: &RecoveryProfile, harness: &str) -> Option<QuotaPolicy> {
+fn quota_policy(profile: &RecoveryProfile, harness: &str) -> QuotaPolicy {
     match private_json::<QuotaPolicyFile>(
         &profile
             .autopilot_state_dir
@@ -371,10 +370,9 @@ fn quota_policy(profile: &RecoveryProfile, harness: &str) -> Option<QuotaPolicy>
             if value.version == 1
                 && (0.0..=100.0).contains(&value.policy.min_remaining_percent) =>
         {
-            Some(value.policy)
+            value.policy
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(QuotaPolicy::default()),
-        _ => None,
+        _ => QuotaPolicy::default(),
     }
 }
 
@@ -388,7 +386,7 @@ fn select_route(
     stage: RecoveryStage,
 ) -> Option<RecoveryRoute> {
     let (wait, _) = settings.quota_options(native.harness(), &target.native_session_id);
-    let reserve = quota_policy.min_remaining_percent.ceil() as u8;
+    let reserve = 0; // Only exhaustion affects admission.
     let saved = RecoveryRoute {
         provider: boundary.provider.clone(),
         model: boundary.model.clone(),
@@ -410,7 +408,7 @@ fn select_route(
             (candidate != saved
                 && route.workspace == Path::new(&boundary.cwd)
                 && supports
-                && quota == Some(true))
+                && quota != Some(false))
             .then_some(candidate)
         })
     };
@@ -462,7 +460,7 @@ fn select_route(
     };
     if same_route_retry == Some(SameRouteRetry::UseQuotaPolicy) {
         // A typed capacity response means the saved model is unavailable even
-        // when its account still has quota; use a permitted, positive-quota
+        // when its account still has quota; use a permitted, non-exhausted
         // route before retrying the same model.
         return alternate.or_else(|| allowed.then_some(saved));
     }
@@ -633,9 +631,7 @@ impl SessionRecovery {
         {
             return Ok(false);
         }
-        let Some(quota_policy) = quota_policy(&self.profile, harness) else {
-            return Ok(false);
-        };
+        let quota_policy = quota_policy(&self.profile, harness);
         let now = utc_now().map_err(|_| GateError::Unavailable)?;
         let boundary_key = recovery_key(harness, &address, &boundary)?;
         let history = stages::RecoveryHistory::new(
@@ -953,12 +949,12 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
         }
         let current = private_json::<Autostart>(&self.settings_path)
             .ok()
-            .zip(quota_policy(self.profile, harness))
+            .map(|settings| (settings, quota_policy(self.profile, harness)))
             .filter(|(settings, _)| {
                 settings.admits(harness, &plan.target.native_session_id, &self.boundary)
             })
             .and_then(|(settings, policy)| {
-                let route = select_route(
+                select_route(
                     self.profile,
                     &settings,
                     &policy,
@@ -966,10 +962,10 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
                     &self.boundary,
                     native,
                     self.attempt.stage,
-                )?;
-                Some((route, policy.min_remaining_percent.ceil() as u8))
+                )
             });
-        let Some((_, reserve)) = current.filter(|(route, _)| *route == self.route) else {
+        let reserve = 0;
+        if current.as_ref() != Some(&self.route) {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Native recovery policy or quota changed before admission".into(),
             });
@@ -995,24 +991,29 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
         });
         let disarm_held = || self.profile.automation_disarmed(harness, &self.boundary);
         let still_available = || {
-            router
+            let bound = router
                 .zip(credential.as_ref())
                 .zip(self.route.model.as_deref())
                 .and_then(|((router, credential), model)| {
-                    router.available(credential, model, reserve)
-                })
-                == Some(true)
+                    if credential.endpoint != router.endpoint {
+                        return None;
+                    }
+                    recovery_omniroute::bound_quota(
+                        &router.database,
+                        &credential.sha256,
+                        &router.upstream_provider,
+                        &router.account,
+                        model,
+                        reserve,
+                        chrono::DateTime::<chrono::Utc>::from(SystemTime::now()),
+                    )
+                });
+            let switching = self.route.provider != self.boundary.provider
+                || self.route.model != self.boundary.model;
+            (!switching || bound.is_some())
+                && bound.and_then(|q| q.available) != Some(false)
                 && target_allowed() && !disarm_held()
         };
-        if router.is_some()
-            && credential.is_none()
-            && (self.attempt.stage == RecoveryStage::Fallback
-                || self.boundary.failure == RecoveryFailure::Quota)
-        {
-            return Err(SubmitError::DefinitelyNotSent {
-                reason: "Native recovery quota proof is unavailable before admission".into(),
-            });
-        }
         let quota_proof = credential.as_ref().map(|credential| RecoveryQuotaProof {
             credential,
             still_available: &still_available,
@@ -1283,7 +1284,7 @@ mod tests {
     }
 
     #[test]
-    fn capacity_prefers_an_allowed_fallback_with_positive_quota() {
+    fn capacity_uses_first_authorized_fallback_unless_exhausted() {
         let mut control = RouteControl {
             target: SessionAddress {
                 instance: InstanceRef {
@@ -1334,10 +1335,10 @@ mod tests {
             )
         };
         let selected = select(&control, &boundary, RecoveryStage::Primary).unwrap();
-        assert_eq!(selected.provider, "alternate");
+        assert_eq!(selected.provider, "unknown-quota");
         assert_eq!(selected.model.as_deref(), Some("replacement"));
         let alternate = select(&control, &boundary, RecoveryStage::Fallback).unwrap();
-        assert_eq!(alternate.provider, "alternate");
+        assert_eq!(alternate.provider, "unknown-quota");
         let mut unconfigured = profile.clone();
         unconfigured.fallback_routes.clear();
         assert_eq!(
@@ -1374,7 +1375,7 @@ mod tests {
                 select(&control, &boundary, RecoveryStage::Primary)
                     .unwrap()
                     .provider,
-                "alternate"
+                "unknown-quota"
             );
         }
         boundary.failure = RecoveryFailure::Quota;

@@ -108,6 +108,7 @@ where
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let catalog::Request::Create(catalog::Create::Create {
+                settings,
                 instance_ref,
                 project_ref, model, reasoning_effort, service_tier,
                 prompt,
@@ -167,6 +168,10 @@ where
                 return Some(input_error("invalid_cwd", "project_ref", "invalid working directory",
                     "absolute target directory", "Use an absolute existing path without traversal."));
             }
+            let flat = crate::domain::turn_settings::TurnSettings { model, reasoning_effort, service_tier };
+            let settings = settings.unwrap_or_default().overlay(&flat);
+            let crate::domain::turn_settings::TurnSettings { model, reasoning_effort, service_tier } = settings.clone();
+            let settings = (settings != Default::default()).then_some(settings);
             if model.as_deref().is_some_and(|s| owner.is_none() || s.is_empty() || s.len() > 128
                 || !s.as_bytes()[0].is_ascii_alphanumeric() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
                 return Some(input_error("invalid_model", "model", "invalid Codex model", "protected route model",
@@ -250,7 +255,8 @@ where
             let identity = identity.clone();
             let run = tokio::task::spawn_blocking(move || {
                 let payload = SendPayload::new(&prompt, &attachments)
-                    .map_err(GateError::InvalidAttachments)?;
+                    .map_err(GateError::InvalidAttachments)?
+                    .with_settings(settings.as_ref());
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -294,6 +300,9 @@ where
                 Ok(Err(GateError::InvalidAttachments(reason))) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::invalid_attachments(reason))),
                 ),
+                Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
+                    json!({"code":"turn_settings_unsupported","effect":"none"}),
+                )),
                 Ok(Err(GateError::AttachmentsUnsupported)) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
                 ),

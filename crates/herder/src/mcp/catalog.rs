@@ -19,6 +19,7 @@ pub struct DeliveryPeer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeliveryEnvelope {
+    pub settings: Option<crate::domain::turn_settings::TurnSettings>,
     pub target: DeliveryPeer,
     pub sender: DeliveryPeer,
     pub input_id: String,
@@ -40,13 +41,13 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        pub const TOOL_NAMES: [&str; 14] = [$($name),*];
+        pub const TOOL_NAMES: [&str; 15] = [$($name),*];
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),* }
         pub fn discovery() -> Vec<ToolDefinition> {
             vec![$(ToolDefinition { name: $name, input_schema: {
                 let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
-                if $name == "deliver" { delivery_schema(schema) } else { schema }
+                if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
             } }),*]
         }
         pub fn dispatch(name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
@@ -58,6 +59,7 @@ macro_rules! catalog {
                     .map_err(DispatchError::InvalidInput)?;
                 return Ok(Dispatched {
                     request: Request::Deliver(Deliver::Envelope {
+                        settings: envelope.settings,
                         target: envelope.target,
                         sender: envelope.sender,
                         input_id: envelope.input_id,
@@ -67,6 +69,8 @@ macro_rules! catalog {
                     access: Access::Mutate,
                 });
             }
+            let mut input = input;
+            if name == "export" && input.get("sessionId").is_some() && input.get("action").is_none() { input["action"] = serde_json::json!("export"); }
             let action = input.get("action").and_then(|v| v.as_str()).map(str::to_owned);
             match name {
                 $($name => {
@@ -108,18 +112,19 @@ pub enum DispatchError {
 }
 
 catalog! {
-    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects"], mutate: [] },
+    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas"], mutate: [] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
-    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve"], mutate: ["archive", "register", "workspace"] },
+    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot", "status"], mutate: ["archive", "register", "workspace"] },
     "create" => Create(Create) { read: [], mutate: ["create"] },
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
     "stop" => Stop(Stop) { read: [], mutate: ["stop"] },
     "search" => Search(Search) { read: ["search"], mutate: [] },
+    "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
     "resource" => Resource(Resource) { read: ["list", "get"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind"] },
-    "configure" => Configure(Configure) { read: ["get"], mutate: ["set"] },
+    "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
     "human_request" => HumanRequest(HumanRequest) { read: [], mutate: ["create"] },
 }
@@ -192,6 +197,7 @@ macro_rules! actions {
 }
 
 actions!(Discover {
+    ModelQuotas {},
     Nodes {},
     Instances { node_ref: Option<String> },
     Models { instance_ref: String },
@@ -216,6 +222,8 @@ pub struct SessionWorkspace {
     pub purpose: Option<String>,
 }
 actions!(Session {
+    Status {session_ref:String},
+    WatchSnapshot {session_ref:String},
     Resolve { harness: String, native_session_id: String, node_ref: Option<String> },
     Archive { session_ref: String, request_key: String },
     Recent { session_ref: String, cursor: Option<String> },
@@ -229,6 +237,7 @@ actions!(Session {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Create {
     Create {
+        settings: Option<crate::domain::turn_settings::TurnSettings>,
         instance_ref: String,
         #[serde(alias = "cwd")]
         project_ref: Option<String>,
@@ -251,12 +260,43 @@ pub enum DeliveryMode {
 }
 actions!(Deliver {
     Receipt { session_ref: String, request_key: String },
-    Session { session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
+    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
     ReplyTo { reply_to: String, message: String, mode: DeliveryMode, request_key: String },
-    Envelope { target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
+    Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
 actions!(Resume { Resume { session_ref: String, request_key: String } });
 actions!(Stop { Stop { session_ref: String, request_key: String } });
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum Watch {
+    Pin {
+        list: Option<String>,
+        target: Option<DeliveryPeer>,
+        session_id: Option<String>,
+        goal: String,
+        note: Option<String>,
+    },
+    Unpin {
+        list: Option<String>,
+        target: DeliveryPeer,
+    },
+    List {
+        list: Option<String>,
+    },
+    Status {
+        list: Option<String>,
+        stalled_minutes: Option<u32>,
+    },
+    MarkReported {
+        list: Option<String>,
+        targets: Option<Vec<DeliveryPeer>>,
+    },
+}
 actions!(Search { Search { query: String, project_ref: Option<String>, cursor: Option<String> } });
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -264,7 +304,67 @@ pub enum ExportFormat {
     Common,
     Native,
 }
-actions!(Export { Export { session_ref: String, format: ExportFormat } });
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportOptions {
+    pub host_id: Option<String>,
+    pub query: Option<String>,
+    pub max_tokens: Option<usize>,
+    #[serde(default)]
+    pub inline: bool,
+    #[serde(skip)]
+    pub observation_only: bool,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Export {
+    Export {
+        #[serde(alias = "sessionId")]
+        session_ref: String,
+        #[serde(default = "native_format")]
+        format: ExportFormat,
+        #[serde(flatten)]
+        options: ExportOptions,
+    },
+}
+impl Request {
+    /// Share native source access and its ACLs. The public export always archives.
+    pub fn into_owner_read(self) -> Self {
+        if let Self::Session(
+            Session::WatchSnapshot { session_ref } | Session::Status { session_ref },
+        ) = self
+        {
+            Self::Export(Export::Export {
+                session_ref,
+                format: ExportFormat::Native,
+                options: ExportOptions {
+                    observation_only: true,
+                    ..Default::default()
+                },
+            })
+        } else {
+            self
+        }
+    }
+}
+
+fn native_format() -> ExportFormat {
+    ExportFormat::Native
+}
+
+fn export_schema(mut schema: serde_json::Value) -> serde_json::Value {
+    let branches = schema["oneOf"]
+        .as_array_mut()
+        .expect("tagged export schema");
+    let mut addressed = branches[0].clone();
+    let properties = addressed["properties"].as_object_mut().unwrap();
+    properties.remove("action");
+    let id = properties.remove("session_ref").unwrap();
+    properties.insert("sessionId".into(), id);
+    addressed["required"] = serde_json::json!(["sessionId"]);
+    branches.push(addressed);
+    schema
+}
 
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -394,6 +494,7 @@ pub enum SettingTarget {
     Session { session_ref: String },
 }
 actions!(Configure {
+    SetSession { session_ref: String, settings: crate::domain::turn_settings::TurnSettings },
     Get { target: SettingTarget, key: String },
     Set { target: SettingTarget, key: String, value: serde_json::Value, revision: u64 },
 });
@@ -422,9 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exactly_fourteen_unique_names_and_no_legacy_workspace() {
+    fn catalog_has_exactly_fifteen_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
-        assert_eq!(names.len(), 14);
+        assert_eq!(names.len(), 15);
         assert!(names.contains(&"resource"));
         assert!(!names.contains(&"workspace"));
     }
@@ -444,7 +545,41 @@ mod tests {
                 json!({"action":"models","instance_ref":"i"}),
                 Access::Read,
             ),
+            (
+                "configure",
+                json!({"action":"set_session","session_ref":"s","settings":{"reasoningEffort":"low"}}),
+                Access::Mutate,
+            ),
+            (
+                "watch",
+                json!({"action":"pin","sessionId":"s","goal":"finish"}),
+                Access::Mutate,
+            ),
+            (
+                "watch",
+                json!({"action":"unpin","target":{"hostId":"h","harness":"codex","nativeSessionId":"s"}}),
+                Access::Mutate,
+            ),
+            (
+                "session",
+                json!({"action":"watch_snapshot","session_ref":"s"}),
+                Access::Read,
+            ),
+            ("discover", json!({"action":"model_quotas"}), Access::Read),
+            (
+                "session",
+                json!({"action":"status","session_ref":"s"}),
+                Access::Read,
+            ),
+            ("watch", json!({"action":"list"}), Access::Read),
+            ("watch", json!({"action":"status"}), Access::Read),
+            ("watch", json!({"action":"mark_reported"}), Access::Mutate),
             ("sessions", json!({"action":"list"}), Access::Read),
+            (
+                "sessions",
+                json!({"action":"inventory","node_ref":"n","instance_ref":"i"}),
+                Access::Read,
+            ),
             (
                 "session",
                 json!({"action":"recent","session_ref":"s"}),
@@ -613,7 +748,7 @@ mod tests {
             ),
         ];
         let tools = discovery();
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 15);
         for tool in &tools {
             let branches = tool.input_schema["oneOf"].as_array().expect(tool.name);
             let mut advertised = std::collections::BTreeSet::new();
@@ -625,7 +760,14 @@ mod tests {
                     tool.name
                 );
                 if branch["properties"].get("action").is_none() {
-                    assert_eq!(tool.name, "deliver", "unexpected non-action branch: {branch}");
+                    if tool.name == "export" {
+                        assert_eq!(branch["required"], json!(["sessionId"]));
+                        continue;
+                    }
+                    assert_eq!(
+                        tool.name, "deliver",
+                        "unexpected non-action branch: {branch}"
+                    );
                     let required: std::collections::BTreeSet<_> = branch["required"]
                         .as_array()
                         .unwrap()
@@ -885,7 +1027,14 @@ mod tests {
         let parsed = dispatch("deliver", input.clone()).expect("exact envelope dispatches");
         assert_eq!(parsed.access, Access::Mutate);
         match parsed.request {
-            Request::Deliver(Deliver::Envelope { target, sender, input_id, message, attachments }) => {
+            Request::Deliver(Deliver::Envelope {
+                target,
+                sender,
+                input_id,
+                message,
+                attachments,
+                ..
+            }) => {
                 assert_eq!(target.host_id, "roomhacker-server-100");
                 assert_eq!(target.harness, "opencode");
                 assert_eq!(target.native_session_id, "native-target");

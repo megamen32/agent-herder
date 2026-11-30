@@ -138,7 +138,7 @@ impl OpenCodeSessionControl {
         let deadline = self.recovery_deadline();
         let switch =
             route.provider != boundary.provider || Some(model) != boundary.model.as_deref();
-        let needs_quota = switch || boundary.failure == RecoveryFailure::Quota;
+        let needs_quota = switch;
         let before = self
             .recovery_observation(target, None, deadline)
             .await

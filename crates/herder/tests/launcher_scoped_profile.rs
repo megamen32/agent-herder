@@ -498,14 +498,20 @@ fn native_opencode_owner_profile_accepts_endpoint_without_ahap_runner() {
     assert!(opened.owner.ahap_script.is_none());
 }
 
-#[test]
-fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
-    use std::io::{BufRead, BufReader, Write};
-    let f = Fixture::new();
+#[path = "connector/contract.rs"]
+mod connector_contract;
+
+fn codex_fixture_profile(f: &Fixture, thread_id: &str) -> serde_json::Value {
     let fake = f.root.join("fake-codex");
     fs::write(&fake,r##"#!/usr/bin/python3
 import json,os,sys
 home=os.environ['CODEX_HOME']
+defaults=os.path.join(home,'native-defaults.json')
+def current():
+ return json.load(open(defaults)) if os.path.exists(defaults) else {}
+def update(values):
+ settings=current(); settings.update(values)
+ with open(defaults,'w') as out:json.dump(settings,out)
 experimental=False
 fresh=False
 for line in sys.stdin:
@@ -516,7 +522,15 @@ for line in sys.stdin:
  if m=='initialize':
   experimental=p.get('capabilities',{}).get('experimentalApi') is True
   v={'codexHome':os.path.realpath(home)}
+ elif m=='model/list':
+  v={'data':[{'model':'fixture','supportedReasoningEfforts':[{'reasoningEffort':e} for e in ['low','medium']]}],'nextCursor':None}
+ elif m=='thread/settings/update':
+  settings={'model':p.get('model','fixture'),'effort':p['effort'],'serviceTier':p['serviceTier']}
+  update({'model':settings['model'],'reasoningEffort':settings['effort'],'serviceTier':settings['serviceTier']})
+  print(json.dumps({'method':'thread/settings/updated','params':{'threadId':p['threadId'],'threadSettings':settings}}),flush=True)
+  v={}
  elif m=='thread/start':
+  if 'model_reasoning_effort' in p.get('config',{}):update({'reasoningEffort':p['config']['model_reasoning_effort']})
   fresh=True
   v={'thread':{'id':'fake-thread'}}
  elif m=='thread/read':
@@ -525,8 +539,10 @@ for line in sys.stdin:
   if fresh and not os.path.exists(os.path.join(home,'sent')) and p.get('includeTurns') is True:
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'includeTurns unavailable before first message'}}),flush=True);continue
   turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
-  v={'thread':{'id':'fake-thread','status':{'type':'idle'},'turns':turns}}
+  v={'thread':{'id':'fake-thread','status':{'type':'idle'},'path':os.path.join(home,'sessions','fixture.jsonl'),'turns':turns,**current()}}
  elif m=='turn/start':
+  update({k:p[n] for k,n in [('reasoningEffort','effort'),('model','model'),('serviceTier','serviceTier')] if n in p})
+  with open(os.path.join(home,'turn-efforts'),'a') as trace:trace.write(str(p.get('effort'))+'\n')
   open(os.path.join(home,'sent'),'w').write('1')
   v={'turn':{'id':'fake-turn'}}
  elif m=='thread/items/list' and not experimental:
@@ -534,9 +550,16 @@ for line in sys.stdin:
  elif m=='thread/items/list': v={'data':[{'turnId':'fake-turn','item':{'id':'fake-item','type':'userMessage','content':[{'type':'text','text':'unique test prompt'}]}}], 'nextCursor':None, 'backwardsCursor':None}
  else: raise Exception('unexpected '+m)
  print(json.dumps({'id':r['id'],'result':v}),flush=True)
-"##).unwrap();
+"##.replace("fake-thread", thread_id)).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
-    let p = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"local-owner","node":"local","instance":"codex-test","executable":fake,"ahap_script":fake,"ahap_env":{"AHAP_CODEX_BIN":fake,"CODEX_HOME":f.root,"AHAP_CODEX_CWD":f.root,"AGENT_HERDER_WORKLOAD_ISOLATION":"off"},"code_home":f.root,"cwd":f.root}});
+    serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"local-owner","node":"local","instance":"codex-test","executable":fake,"ahap_script":fake,"ahap_env":{"AHAP_CODEX_BIN":fake,"CODEX_HOME":f.root,"AHAP_CODEX_CWD":f.root,"AGENT_HERDER_WORKLOAD_ISOLATION":"off"},"code_home":f.root,"cwd":f.root}})
+}
+
+#[test]
+fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = Fixture::new();
+    let p = codex_fixture_profile(&f, "fake-thread");
     fs::write(&f.profile, p.to_string()).unwrap();
     if let Some(probe) = std::env::var_os("HERDER_OWNER_SDK_PROBE") {
         let result = Command::new(probe)

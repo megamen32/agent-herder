@@ -2,8 +2,10 @@
 use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::{
     adapters::codex::{
-        connection::CodexInstance, control::RequestReceiptLookup, create::CodexCreateControl,
-        read::CodexReader,
+        connection::CodexInstance,
+        control::RequestReceiptLookup,
+        create::CodexCreateControl,
+        read::{CodexReader, QuotaConfigReader},
     },
     application::{
         scoped_stop::{
@@ -40,7 +42,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use std::{
     fs::OpenOptions,
     io::{self, Read},
@@ -86,6 +87,29 @@ impl BoundedFreshRootCreate for Control {
     }
 }
 impl BoundedNativeHandoff for Control {
+    fn current_turn_settings(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<herder::domain::turn_settings::TurnSettings, SubmitError> {
+        self.create.native_control().current_settings(address)
+    }
+    fn codex_turn_settings(&self) -> bool {
+        true
+    }
+    fn submit_bounded_payload(
+        &self,
+        plan: DispatchPlan,
+        payload: herder::domain::adapter::SendPayload<'_>,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        self.create.native_control().submit_with_settings(
+            plan,
+            serde_json::json!([{"type":"text","text":payload.text}]),
+            key,
+            payload.decided(),
+        )
+    }
+
     fn submit_bounded(
         &self,
         p: DispatchPlan,
@@ -210,6 +234,9 @@ impl ScopedMessageReader for SharedRead {
     }
 }
 struct OwnerApp {
+    quota_config: QuotaConfigReader,
+    workspace: std::path::PathBuf,
+    code_home: std::path::PathBuf,
     metadata_inventory_home: Option<std::path::PathBuf>,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
@@ -230,6 +257,118 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            let request = request.into_owner_read();
+            if let catalog::Request::Export(catalog::Export::Export {
+                session_ref,
+                format,
+                options,
+            }) = &request
+            {
+                use rmcp::model::CallToolResult;
+                use serde_json::json;
+                let exported = (|| {
+                    super::transcript_archive::validate(options)?;
+                    if options
+                        .host_id
+                        .as_deref()
+                        .is_some_and(|host| host != self.instance.node.0)
+                    {
+                        return Err("owner_profile_mismatch");
+                    }
+                    let (canonical, address, _) = super::owner_reads::authorize_reference(
+                        identity,
+                        &self.policy,
+                        &self.instance,
+                        session_ref,
+                    )?;
+                    if *format == catalog::ExportFormat::Common {
+                        return Err("unsupported_format");
+                    }
+                    let thread = self
+                        .interrupt
+                        .create
+                        .native_control()
+                        .read_snapshot_thread(&address)
+                        .map_err(|_| "owner_read_unavailable")?;
+                    let path =
+                        std::path::Path::new(thread["path"].as_str().ok_or("rollout_unavailable")?);
+                    let bytes = super::transcript_archive::rollout(
+                        &self.code_home,
+                        path,
+                        &address.native_session_id,
+                    )
+                    .map_err(|_| "rollout_unavailable")?;
+                    let status = match thread["status"]["type"].as_str() {
+                        Some("active")
+                            if thread["status"]["activeFlags"].as_array().is_some_and(
+                                |flags| {
+                                    flags.iter().any(|v| {
+                                        v == "waitingOnApproval" || v == "waitingOnUserInput"
+                                    })
+                                },
+                            ) =>
+                        {
+                            "needs_input"
+                        }
+                        Some("active") => "running",
+                        Some("idle") => "idle",
+                        Some("systemError") if options.observation_only => "failed",
+                        Some("systemError") => "stopped",
+                        _ => "unknown",
+                    };
+                    let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
+                    let mut result = super::transcript_archive::Archive {
+                        workspace: &self.workspace,
+                        harness: "codex",
+                        host: &self.instance.node.0,
+                        id: &address.native_session_id,
+                        session_ref: &canonical.0,
+                    }
+                    .save(&bytes, &raw, status, options)?;
+                    if options.observation_only {
+                        result["ownerCwd"] = thread["cwd"].clone();
+                    }
+                    Ok(result)
+                })();
+                return Some(match exported {
+                    Ok(value) if value.get("code").is_some() => {
+                        CallToolResult::structured_error(value)
+                    }
+                    Ok(mut value) if options.observation_only => {
+                        let saved = value["provider"].as_str().map(str::to_owned);
+                        let cwd = value
+                            .as_object_mut()
+                            .and_then(|v| v.remove("ownerCwd"))
+                            .and_then(|v| v.as_str().map(std::path::PathBuf::from))
+                            .unwrap_or_else(|| self.workspace.clone());
+                        let model = value["model"].as_str().unwrap_or("");
+                        let (provider, origin) = self
+                            .quota_config
+                            .route(saved.clone(), cwd)
+                            .await
+                            .unwrap_or_else(|| {
+                                (
+                                    saved
+                                        .filter(|p| !matches!(p.as_str(), "openai" | "codex"))
+                                        .unwrap_or_default(),
+                                    None,
+                                )
+                            });
+                        value["interfaceQuota"] = herder::application::interface_quota::snapshot(
+                            &provider,
+                            model,
+                            origin,
+                            Some(self.code_home.clone()),
+                        )
+                        .await;
+                        CallToolResult::structured(value)
+                    }
+                    Ok(value) => CallToolResult::structured(value),
+                    Err(code) => CallToolResult::structured_error(
+                        json!({"code":code,"host":self.instance.node.0}),
+                    ),
+                });
+            }
             if let Some(result) = super::owner_reads::codex_registered_list(identity, &request, &self.policy, &self.messages) {
                 return Some(result);
             }
@@ -290,6 +429,9 @@ impl ApplicationPort for OwnerApp {
             }
             let session = match &request {
                 catalog::Request::Session(catalog::Session::Messages { session_ref, .. })
+                | catalog::Request::Configure(catalog::Configure::SetSession {
+                    session_ref, ..
+                })
                 | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
                     SessionRef(session_ref.clone())
                 }
@@ -329,6 +471,22 @@ impl ApplicationPort for OwnerApp {
                 )
             };
             match &request {
+                catalog::Request::Configure(catalog::Configure::SetSession {
+                    settings, ..
+                }) => {
+                    let result = self.authority.update_codex_defaults(
+                        identity,
+                        &grants,
+                        &session,
+                        &self.instance,
+                        self.interrupt.create.native_control(),
+                        settings,
+                    );
+                    Some(match result {
+                        Ok(value) => rmcp::model::CallToolResult::structured(value),
+                        Err(error) => rmcp::model::CallToolResult::structured_error(error),
+                    })
+                }
                 catalog::Request::Session(_) => match make_authority() {
                     Ok(a) => {
                         ScopedReadApplication::new(
@@ -372,9 +530,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     }
     let binding = build(opened, RecoveryRunner::Mcp)?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    let service = binding.server.serve(rmcp::transport::stdio()).await?;
-    service.waiting().await?;
-    Ok(())
+    super::owner_multi::serve_bindings(vec![binding]).await
 }
 
 /// Run the protected native owner under an OS supervisor without an MCP transport.
@@ -465,6 +621,9 @@ fn build_owner(
         instance_id: opened.owner.instance.clone(),
     };
     let process = codex_process(&opened.owner, &instance)?;
+    let workspace = process.cwd.clone();
+    let quota_config = QuotaConfigReader::new(process.clone());
+    let code_home = process.code_home.clone();
     let metadata_inventory_home = opened.owner.codex_metadata_inventory.then(|| process.code_home.clone());
     let timeout = Duration::from_secs(20);
     let reopened = Arc::new(NativeReader::open(
@@ -593,6 +752,9 @@ fn build_owner(
         None => None,
     };
     let app = Arc::new(OwnerApp {
+        quota_config,
+        workspace,
+        code_home,
         metadata_inventory_home,
         authority: authority.clone(),
         instance: instance.clone(),

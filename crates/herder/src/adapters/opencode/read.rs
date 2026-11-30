@@ -333,6 +333,83 @@ impl OpenCodeSessionReader {
         self.project_session(session)
     }
 
+    /// Capture verbatim API page bodies in ascending order. A newline separates successive pages.
+    pub async fn raw_transcript(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<(Vec<u8>, OpenCodeSession), ReadError> {
+        use std::collections::HashSet;
+        let before = self.get_session(address, "export-before").await?;
+        let route = format!("/api/session/{}/message", address.native_session_id);
+        let mut url = reqwest::Url::parse("http://localhost").expect("constant URL");
+        url.query_pairs_mut()
+            .append_pair("limit", "200")
+            .append_pair("order", "asc");
+        let mut seen = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut bytes = Vec::new();
+        for page in 0..1000 {
+            let path = format!("{route}?{}", url.query().unwrap_or_default());
+            let response = self
+                .connection
+                .request("export-page", Method::GET, &path)
+                .map_err(map_connection_error)?
+                .send()
+                .await
+                .map_err(|e| ReadError(e.to_string()))?;
+            if !response.status().is_success() {
+                return Err(ReadError("native page unavailable".into()));
+            }
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| ReadError(e.to_string()))?;
+            if bytes.len() + body.len() > 16 * 1024 * 1024 {
+                return Err(ReadError("native archive limit".into()));
+            }
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|e| ReadError(e.to_string()))?;
+            for row in envelope["data"]
+                .as_array()
+                .ok_or_else(|| ReadError("missing native messages".into()))?
+            {
+                let id = row["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| ReadError("missing native message identity".into()))?;
+                if !ids.insert(id.to_owned())
+                    || row
+                        .get("sessionID")
+                        .or_else(|| row.get("sessionId"))
+                        .is_some_and(|v| v != address.native_session_id.as_str())
+                {
+                    return Err(ReadError("inconsistent native history".into()));
+                }
+            }
+            if page > 0 {
+                bytes.push(b'\n')
+            }
+            bytes.extend_from_slice(&body);
+            match envelope["cursor"].get("next") {
+                Some(serde_json::Value::Null) => {
+                    let after = self.get_session(address, "export-after").await?;
+                    if before.time.updated != after.time.updated {
+                        return Err(ReadError("session changed during export".into()));
+                    }
+                    return Ok((bytes, after));
+                }
+                Some(serde_json::Value::String(cursor))
+                    if !cursor.is_empty() && seen.insert(cursor.clone()) =>
+                {
+                    url.set_query(None);
+                    url.query_pairs_mut().append_pair("cursor", cursor);
+                }
+                _ => return Err(ReadError("invalid native cursor".into())),
+            }
+        }
+        Err(ReadError("native page limit".into()))
+    }
+
     /// Read the native message page without filtering away roles or content.
     pub async fn get_session_messages(
         &self,

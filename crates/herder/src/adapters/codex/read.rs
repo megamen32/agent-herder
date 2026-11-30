@@ -127,6 +127,63 @@ pub struct CodexReader {
     receipt_cursors: HashMap<(String, String, String), ReceiptCursor>,
 }
 
+/// Independent read-only connection. Telemetry cannot hold a submit, receipt or health lock.
+#[derive(Clone)]
+pub struct QuotaConfigReader {
+    instance: CodexInstance,
+    connection: std::sync::Arc<tokio::sync::Mutex<Option<CodexConnection>>>,
+}
+impl QuotaConfigReader {
+    pub fn new(instance: CodexInstance) -> Self {
+        Self {
+            instance,
+            connection: Default::default(),
+        }
+    }
+    pub async fn route(
+        &self,
+        pinned: Option<String>,
+        cwd: PathBuf,
+    ) -> Option<(String, Option<String>)> {
+        let instance = self.instance.clone();
+        let deadline = Instant::now() + Duration::from_millis(650);
+        let mut slot = tokio::time::timeout(
+            Duration::from_millis(650),
+            self.connection.clone().lock_owned(),
+        )
+        .await
+        .ok()?;
+        tokio::task::spawn_blocking(move || {
+            if slot.is_none() {
+                *slot =
+                    open_connection(&instance, receipt_time_left(deadline).ok()?, Some(deadline))
+                        .ok();
+            }
+            let response = slot.as_mut()?.request(
+                "config/read",
+                json!({"cwd":cwd,"includeLayers":false}),
+                receipt_time_left(deadline).ok()?,
+            );
+            let Ok(reply) = response else {
+                *slot = None;
+                return None;
+            };
+            let config = &reply["config"];
+            let provider = pinned
+                .as_deref()
+                .or_else(|| config["model_provider"].as_str())?;
+            let url = config["model_providers"][provider]["base_url"].as_str();
+            let origin = match url {
+                None => None,
+                Some(s) => Some(reqwest::Url::parse(s).ok()?.origin().ascii_serialization()),
+            };
+            Some((provider.to_owned(), origin))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+}
 impl CodexReader {
     pub fn open(instance: CodexInstance, timeout: Duration) -> Result<Self, CodexReadError> {
         let connection = open_connection(&instance, timeout, None)?;

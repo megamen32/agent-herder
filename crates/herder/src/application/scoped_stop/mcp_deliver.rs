@@ -188,6 +188,15 @@ struct KeyBoundHandoff<'a, C> {
     sender: Option<&'a catalog::DeliveryPeer>,
 }
 impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
+    fn current_turn_settings(
+        &self,
+        address: &crate::domain::address::SessionAddress,
+    ) -> Result<crate::domain::turn_settings::TurnSettings, SubmitError> {
+        self.inner.current_turn_settings(address)
+    }
+    fn codex_turn_settings(&self) -> bool {
+        self.inner.codex_turn_settings()
+    }
     fn supports_attachments(&self) -> bool {
         self.inner.supports_attachments()
     }
@@ -281,6 +290,7 @@ where
                 });
             }
             let catalog::Request::Deliver(catalog::Deliver::Session {
+                settings,
                 session_ref,
                 message,
                 attachments,
@@ -399,7 +409,7 @@ where
                 use rusqlite::OptionalExtension;
                 let (address, _) = authority.resolve_session(&identity, &grants, &session, &instance)?;
                 let payload = SendPayload::new(&message, &attachments)
-                    .map_err(GateError::InvalidAttachments)?;
+                    .map_err(GateError::InvalidAttachments)?.with_settings(settings.as_ref());
                 let attachment_check = control.check_attachment_support(payload);
                 let expected = dispatch_payload_binding_with_sender(
                     &DispatchPlan { target: address.clone(), mode, expected_turn: None },
@@ -489,6 +499,9 @@ where
                 Ok(Err(GateError::InvalidAttachments(reason))) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::invalid_attachments(reason))),
                 ),
+                Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
+                    json!({"code":"turn_settings_unsupported","effect":"none"}),
+                )),
                 Ok(Err(GateError::AttachmentsUnsupported)) => Some(
                     CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
                 ),

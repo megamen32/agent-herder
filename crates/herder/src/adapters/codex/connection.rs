@@ -226,6 +226,10 @@ enum IncomingError {
     Malformed(String),
 }
 
+fn is_settings_event(value: &Value, thread: &str) -> bool {
+    value["method"] == "thread/settings/updated" && value["params"]["threadId"] == thread
+}
+
 impl CodexConnection {
     /// Start the official CLI for the selected instance, using its configured
     /// shared socket or a private stdio app-server.
@@ -425,6 +429,37 @@ impl CodexConnection {
             // A late response for a timed-out request, or an unrelated ID,
             // is discarded. It can never satisfy this request.
         }
+    }
+
+    pub(super) fn discard_thread_settings_notifications(&mut self, thread: &str) {
+        self.notifications.retain(|v| !is_settings_event(v, thread));
+    }
+
+    pub(super) fn wait_thread_settings(
+        &mut self,
+        thread: &str,
+        timeout: Duration,
+    ) -> Option<Value> {
+        if let Some(index) = self
+            .notifications
+            .iter()
+            .rposition(|v| is_settings_event(v, thread))
+        {
+            return Some(self.notifications.remove(index));
+        }
+        let deadline = Instant::now() + timeout;
+        while let Ok(Ok(message)) = self
+            .incoming
+            .recv_timeout(deadline.checked_duration_since(Instant::now())?)
+        {
+            if is_settings_event(&message, thread) {
+                return Some(message);
+            }
+            if message.get("method").is_some() {
+                self.notifications.push(message);
+            }
+        }
+        None
     }
 
     pub fn take_notifications(&mut self) -> Vec<Value> {

@@ -379,6 +379,17 @@ impl OpenCodeResponse {
         self.response.status()
     }
 
+    pub async fn bytes(self) -> Result<Vec<u8>, OpenCodeRequestError> {
+        self.response
+            .bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|_| OpenCodeRequestError {
+                request_id: self.request_id,
+                failure: OpenCodeRequestFailure::OutcomeUnknown,
+            })
+    }
+
     pub async fn json<T: DeserializeOwned>(self) -> Result<T, OpenCodeRequestError> {
         let request_id = self.request_id;
         self.response

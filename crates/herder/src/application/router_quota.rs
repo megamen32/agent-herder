@@ -1,0 +1,274 @@
+//! Router-local read-only telemetry. A cache entry does not prove membership of a model route.
+use super::interface_quota::{BackendQuota, Mode};
+use chrono::DateTime;
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    env,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub struct Pool {
+    pub mode: Mode,
+    pub accounts: Vec<BackendQuota>,
+    pub inventory_error: Option<&'static str>,
+}
+impl Pool {
+    pub fn known(mode: Mode, accounts: Vec<BackendQuota>) -> Self {
+        Self {
+            mode,
+            accounts,
+            inventory_error: None,
+        }
+    }
+    pub fn unknown(reason: &'static str) -> Self {
+        Self {
+            mode: Mode::Sum,
+            accounts: Vec::new(),
+            inventory_error: Some(reason),
+        }
+    }
+}
+const MAX_ACCOUNTS: usize = 128;
+fn backend_id(kind: &str, key: &str) -> String {
+    // Cache keys can be account labels. Publish a stable opaque identifier.
+    let hash = Sha256::digest(key.as_bytes());
+    format!(
+        "{kind}-{}",
+        hash[..8]
+            .iter()
+            .map(|n| format!("{n:02x}"))
+            .collect::<String>()
+    )
+}
+fn path(setting: &str, default: &str, file: &str) -> Option<PathBuf> {
+    env::var_os(setting)
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(default)))
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(file))
+}
+fn ocx(cache: &Path, now: i64) -> Result<Pool, &'static str> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = options
+        .open(cache)
+        .map_err(|_| "router_cache_unavailable")?;
+    if !f
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 4 * 1024 * 1024)
+    {
+        return Err("invalid_router_cache");
+    }
+    let mut bytes = vec![];
+    f.take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "router_cache_unavailable")?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("invalid_router_cache");
+    }
+    let data: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_router_cache")?;
+    let accounts = data["quotas"].as_object().ok_or("invalid_router_cache")?;
+    if accounts.len() > MAX_ACCOUNTS {
+        return Err("inventory_too_large");
+    }
+    let rows = accounts
+        .iter()
+        .map(|(id, data)| {
+            let mut row = BackendQuota::unknown("ocx", "window_unavailable");
+            row.backend_id = backend_id("ocx", id);
+            let Some(updated) = data["updatedAt"].as_i64() else {
+                return row;
+            };
+            if !(0..=300_000).contains(&now.saturating_sub(updated)) {
+                row.error_class = Some("stale_snapshot".into());
+                return row;
+            }
+            // Report the highest observed usage window once per cached account.
+            for (field, reset) in [
+                ("shortPercent", "shortResetAt"),
+                ("weeklyPercent", "weeklyResetAt"),
+                ("monthlyPercent", "monthlyResetAt"),
+            ] {
+                let Some(pct) = data[field].as_f64().filter(|p| (0.0..=100.0).contains(p)) else {
+                    continue;
+                };
+                let deadline = data[reset].as_i64().map(|ts| {
+                    if ts >= 1_000_000_000_000 {
+                        ts / 1000
+                    } else {
+                        ts
+                    }
+                });
+                if deadline.is_some_and(|ts| ts <= now / 1000)
+                    || row.used_percent.is_some_and(|p| p >= pct)
+                {
+                    continue;
+                }
+                row.used_percent = Some(pct);
+                row.reset_at = deadline;
+                row.state = "reported".into();
+                row.error_class = Some("call_count_unreported".into());
+            }
+            row
+        })
+        .collect();
+    Ok(Pool {
+        mode: Mode::Sum,
+        accounts: rows,
+        inventory_error: Some("model_pool_membership_unreported"),
+    })
+}
+fn omni(db: &Connection, model: &str, now: i64) -> Result<Pool, &'static str> {
+    // Only an exact named combo with explicit connection IDs establishes membership.
+    let combo:Option<(Option<String>,String)>=db.query_row("SELECT json_extract(data,'$.strategy'), json_extract(data,'$.models') FROM combos WHERE name=?1",[model],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(|_|"router_schema_unavailable")?;
+    let (strategy, models) = combo.ok_or("model_pool_membership_unreported")?;
+    let mode = match strategy.as_deref() {
+        Some("round-robin" | "weighted-round-robin") => Mode::Sum,
+        Some("fallback" | "priority" | "first-available") => Mode::FirstAvailable,
+        _ => return Err("routing_mode_unreported"),
+    };
+    let steps: Vec<Value> =
+        serde_json::from_str(&models).map_err(|_| "router_schema_unavailable")?;
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for step in steps {
+        if step["kind"] != "model" {
+            return Err("model_pool_membership_unreported");
+        }
+        let ids_for_step = if let Some(id) = step["connectionId"].as_str() {
+            vec![id]
+        } else if let Some(allowed) = step["allowedConnectionIds"].as_array() {
+            allowed
+                .iter()
+                .map(|v| v.as_str().ok_or("model_pool_membership_unreported"))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            return Err("model_pool_membership_unreported");
+        };
+        if ids_for_step.is_empty() {
+            return Err("model_pool_membership_unreported");
+        }
+        for id in ids_for_step {
+            if seen.insert(id.to_string()) {
+                ids.push(id.to_string());
+            }
+            if ids.len() > MAX_ACCOUNTS {
+                return Err("inventory_too_large");
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err("model_pool_membership_unreported");
+    }
+    let mut stmt=db.prepare("SELECT remaining_percentage,next_reset_at,created_at FROM quota_snapshots WHERE connection_id=?1 AND id IN (SELECT max(id) FROM quota_snapshots WHERE connection_id=?1 GROUP BY window_key) LIMIT 32").map_err(|_|"router_schema_unavailable")?;
+    let mut accounts = Vec::new();
+    for id in ids {
+        let mut row = BackendQuota::unknown("omniroute", "window_unavailable");
+        row.backend_id = backend_id("omni", &id);
+        let records = stmt
+            .query_map([id], |r| {
+                Ok((
+                    r.get::<_, Option<f64>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|_| "router_cache_unavailable")?;
+        for record in records {
+            let (Some(left), reset, stamp) = record.map_err(|_| "invalid_router_cache")? else {
+                continue;
+            };
+            let fresh = DateTime::parse_from_rfc3339(&stamp)
+                .ok()
+                .is_some_and(|t| (0..=300_000).contains(&now.saturating_sub(t.timestamp_millis())));
+            let reset = reset
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|t| t.timestamp());
+            if !fresh || reset.is_some_and(|s| s <= now / 1000) || !(0.0..=100.0).contains(&left) {
+                continue;
+            }
+            let used = 100. - left;
+            if row.used_percent.is_none_or(|p| p < used) {
+                row.used_percent = Some(used);
+                row.reset_at = reset;
+                row.state = "reported".into();
+                row.error_class = Some("call_count_unreported".into());
+            }
+        }
+        accounts.push(row)
+    }
+    Ok(Pool::known(mode, accounts))
+}
+pub async fn router_backends(router: &'static str, model: String) -> Pool {
+    tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let sample = (|| match router {
+            "ocx" => ocx(
+                &path("OPENCODEX_HOME", ".opencodex", "codex-quota-cache.json")
+                    .ok_or("router_cache_unavailable")?,
+                now,
+            ),
+            "omniroute" => {
+                let db = Connection::open_with_flags(
+                    path("OMNIROUTE_HOME", ".omniroute", "storage.sqlite")
+                        .ok_or("router_cache_unavailable")?,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .map_err(|_| "router_cache_unavailable")?;
+                db.busy_timeout(Duration::from_millis(150))
+                    .map_err(|_| "router_cache_unavailable")?;
+                omni(&db, &model, now)
+            }
+            _ => Err("unrecognized_provider"),
+        })();
+        sample.unwrap_or_else(Pool::unknown)
+    })
+    .await
+    .unwrap_or_else(|_| Pool::unknown("adapter_error"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ocx_cache_is_account_observation_not_model_inventory() {
+        let p = std::env::temp_dir().join(format!("hx-ocx-read-{}.json", std::process::id()));
+        std::fs::write(&p,r#"{"quotas":{"fixture":{"updatedAt":10000,"shortPercent":3,"weeklyPercent":19},"old":{"updatedAt":1,"weeklyPercent":55}}}"#).unwrap();
+        let q = ocx(&p, 310000).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(q.accounts.len(), 2);
+        assert!(q.inventory_error.is_some());
+        assert!(
+            q.accounts
+                .iter()
+                .any(|a| a.used_percent == Some(19.) && a.remaining.is_none())
+        );
+        assert!(q.accounts.iter().any(|a| a.state == "unknown"));
+    }
+    #[test]
+    fn omni_pinned_combo_preserves_members_without_snapshots() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(r#"CREATE TABLE combos(name TEXT,data TEXT); CREATE TABLE quota_snapshots(id INTEGER PRIMARY KEY,connection_id TEXT,window_key TEXT,remaining_percentage REAL,next_reset_at TEXT,created_at TEXT);
+        INSERT INTO combos VALUES('bundle','{"strategy":"round-robin","models":[{"kind":"model","allowedConnectionIds":["a","b"]},{"kind":"model","connectionId":"a"}]}');
+        INSERT INTO quota_snapshots VALUES(1,'a','weekly',97,NULL,'1970-01-01T00:00:05Z');"#).unwrap();
+        let q = omni(&db, "bundle", 6000).unwrap();
+        assert_eq!(q.accounts.len(), 2);
+        assert_eq!(q.accounts[0].used_percent, Some(3.));
+        assert_eq!(q.accounts[1].state, "unknown");
+        assert!(q.inventory_error.is_none());
+        assert!(omni(&db, "foreign", 6000).is_err());
+    }
+}

@@ -14,6 +14,8 @@ name = "compat-native-fixture"
 path = "src/bin/native_fixture.rs"
 
 [dependencies]
+herder = { path = "../herder" }
+futures-util = "0.3"
 rmcp = { version = "=3.9.0", default-features = false, features = ["client", "server", "transport-io", "transport-child-process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

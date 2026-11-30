@@ -76,7 +76,22 @@ pub trait BoundedNativeHandoff {
         false
     }
 
+    fn current_turn_settings(
+        &self,
+        _: &crate::domain::address::SessionAddress,
+    ) -> Result<crate::domain::turn_settings::TurnSettings, SubmitError> {
+        Err(SubmitError::DefinitelyNotSent {
+            reason: "Codex settings unavailable".into(),
+        })
+    }
+    fn codex_turn_settings(&self) -> bool {
+        false
+    }
+
     fn check_attachment_support(&self, payload: SendPayload<'_>) -> Result<(), GateError> {
+        if payload.settings.is_some() && !self.codex_turn_settings() {
+            return Err(GateError::SettingsUnsupported);
+        }
         if payload.attachments().is_empty() {
             return Ok(());
         }
@@ -220,6 +235,7 @@ pub enum GateError {
     Invalid,
     InvalidAttachments(&'static str),
     AttachmentsUnsupported,
+    SettingsUnsupported,
     IdempotencyConflict,
     Store,
 }
@@ -237,6 +253,7 @@ pub struct ScopedAuthority {
     migration_epoch: Option<String>,
 }
 mod index_snapshot;
+pub mod watchlist;
 impl ScopedAuthority {
     pub fn new(db: PathBuf, gate: PathBuf, generation: String) -> Result<Self, GateError> {
         if !db.is_absolute()
@@ -777,7 +794,11 @@ impl ScopedAuthority {
             }
             tx.commit().map_err(|_| GateError::Store)?;
         }
-        let outcome = control.submit_bounded_payload(plan, message, &RequestKey(b.request_key.into()));
+        let outcome = if control.codex_turn_settings() {
+            codex_settings::submit(&writer, b, plan, message, now, control)?
+        } else {
+            control.submit_bounded_payload(plan, message, &RequestKey(b.request_key.into()))
+        };
         if let Err(SubmitError::DefinitelyNotSent { reason }) = &outcome {
             let diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason}).to_string();
             let tx = writer
@@ -1045,3 +1066,5 @@ fn scope_held(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, 
     if wait_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true)}
     c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_scopes s JOIN humanstop_holds h ON h.scope_ref=s.scope_ref WHERE s.session_ref=?1 AND h.released_at IS NULL) OR EXISTS(SELECT 1 FROM holds h WHERE h.released_at IS NULL AND (h.session_ref=?1 OR h.session_ref IN (SELECT scope_ref FROM humanstop_scopes WHERE session_ref=?1)))",[b.target_ref],|r|r.get(0)).map_err(|_|GateError::Store)
 }
+
+mod codex_settings;

@@ -355,27 +355,12 @@ impl RecoveryControl for CodexControl {
             owned_threads,
         } = &mut *state;
 
-        // Switching routes or retrying explicit exhaustion requires fresh
-        // positive native quota for the configured route and workspace.
-        if !alternate && boundary.failure == RecoveryFailure::Quota {
-            let available = if route.provider == "openai" {
-                read_openai_quota(connection, reserve, Some(&boundary.cwd), deadline) == Some(true)
-            } else {
-                confirmed_static_route(
-                    connection,
-                    &route.provider,
-                    &boundary.cwd,
-                    None,
-                    quota_proof.as_ref(),
-                    deadline,
-                )
-                .is_some()
-            };
-            if !available {
-                return Err(not_sent(
-                    "available quota for the selected Codex route is unconfirmed",
-                ));
-            }
+        if !alternate
+            && boundary.failure == RecoveryFailure::Quota
+            && route.provider == "openai"
+            && read_openai_quota(connection, reserve, Some(&boundary.cwd), deadline) == Some(false)
+        {
+            return Err(not_sent("Codex account quota is exhausted"));
         }
 
         let child = !boundary.ancestors.is_empty();
@@ -491,7 +476,7 @@ impl RecoveryControl for CodexControl {
             ));
         }
 
-        if (alternate || quota_proof.is_some())
+        if alternate
             && confirmed_static_route(
                 connection,
                 &route.provider,
@@ -508,7 +493,7 @@ impl RecoveryControl for CodexControl {
         }
         if route.provider == "openai"
             && boundary.failure == RecoveryFailure::Quota
-            && read_openai_quota(connection, reserve, Some(&boundary.cwd), deadline) != Some(true)
+            && read_openai_quota(connection, reserve, Some(&boundary.cwd), deadline) == Some(false)
         {
             return Err(not_sent("Codex account quota changed after resume"));
         }

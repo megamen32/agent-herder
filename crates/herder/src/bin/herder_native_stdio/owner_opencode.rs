@@ -36,7 +36,6 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use std::{sync::Arc, time::Duration};
 struct Messages(Arc<AhapOpenCode>);
 impl ScopedMessageReader for Messages {
@@ -79,8 +78,18 @@ pub(super) async fn deliver_to_owner(
     use rmcp::model::CallToolResult;
     use serde_json::json;
 
-    let catalog::Deliver::Envelope { target, sender, input_id, message, attachments } = operation else {
-        return writer.call(identity, catalog::Request::Deliver(operation)).await;
+    let catalog::Deliver::Envelope {
+        target,
+        sender,
+        input_id,
+        message,
+        attachments,
+        settings,
+    } = operation
+    else {
+        return writer
+            .call(identity, catalog::Request::Deliver(operation))
+            .await;
     };
     if canonical_host_id(&target.host_id) != canonical_host_id(&policy.instance.node.0)
         || target.harness != policy.harness
@@ -117,6 +126,7 @@ pub(super) async fn deliver_to_owner(
         )),
     };
     let session = catalog::Deliver::Session {
+        settings,
         session_ref: session_ref.to_owned(), message, attachments, mode,
         request_key: input_id, sender: Some(sender),
     };
@@ -145,7 +155,11 @@ impl ApplicationPort for App {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if let Some(result) = self.policy.discover_instance(identity, &request, Some(self.adapter.capabilities())) {
+            let request = request.into_owner_read();
+            if let Some(result) =
+                self.policy
+                    .discover_instance(identity, &request, Some(self.adapter.capabilities()))
+            {
                 return Some(result);
             }
             if let catalog::Request::Automation(catalog::Automation::WaitStatus {
@@ -432,13 +446,7 @@ pub struct BoundOwner {
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let binding = build(opened)?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    binding
-        .server
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+    super::owner_multi::serve_bindings(vec![binding]).await
 }
 
 pub(super) fn open_adapter(

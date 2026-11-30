@@ -239,7 +239,7 @@ impl ScopedAuthority {
             params![snapshot.intent, raw, now],
         ).map_err(|_| GateError::Store)?;
         if changed != 1 { return Ok(Reconciliation::Unknown) }
-        let result = CallToolResult::structured(json!({
+        let mut body = json!({
             "outcome": "confirmed",
             "native_receipt_id": receipt.native_id,
             "reconciliation": {
@@ -252,7 +252,11 @@ impl ScopedAuthority {
                 "original_dispatch_phase": snapshot.dispatch_phase,
                 "dispatch_scope_generation": snapshot.dispatch_generation,
             },
-        }));
+        });
+        if let Some(decision) = super::codex_settings::stored_decision(&tx, &snapshot.intent)? {
+            body["settingsDecision"] = decision;
+        }
+        let result = CallToolResult::structured(body);
         let serialized = serde_json::to_string(&result).map_err(|_| GateError::Store)?;
         let changed = tx.execute(
             "UPDATE tasks SET status='completed',result_json=?2,updated_at=?3 WHERE task_id=?1 AND principal=?4",

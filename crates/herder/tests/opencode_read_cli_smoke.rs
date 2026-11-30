@@ -103,6 +103,8 @@ fn serve(mut stream: TcpStream, paths: &Arc<Mutex<Vec<String>>>) {
         "/openapi.json" => r#"{"openapi":"3.1.0","paths":{"/api/session":{"get":{}}}}"#.to_owned(),
         "/api/session" => json!({"data":[session()],"cursor":{"previous":null,"next":null}}).to_string(),
         "/api/session/ses_fixture_001" => session().to_string(),
+        "/api/session/ses_fixture_001/message?limit=200&order=asc" => PAGE_ONE.to_owned(),
+        "/api/session/ses_fixture_001/message?cursor=second" => PAGE_TWO.to_owned(),
         "/api/session/ses_fixture_001/message" => json!({"data":[
             {"type":"user","id":"msg_user_001","time":{"created":1700000000000.0},"text":"fixture question"},
             {"type":"assistant","id":"msg_assistant_001","time":{"created":1700000001000.0,"completed":1700000002000.0},"content":[{"type":"text","text":"fixture answer"}]}
@@ -214,4 +216,48 @@ impl ChildInput for std::process::Child {
             .unwrap();
         self
     }
+}
+
+const PAGE_ONE: &str =
+    r#"{ "data":[{"type":"user","id":"one","text":"привет"}],"cursor":{"next":"second"} }"#;
+const PAGE_TWO: &str =
+    r#"{"data":[{"type":"assistant","id":"two","content":[]}],"cursor":{"next":null}}"#;
+
+#[tokio::test]
+async fn native_export_preserves_every_http_page_body() {
+    use herder::{
+        adapters::opencode::{connection::OpenCodeConnection, read::OpenCodeSessionReader},
+        config::Profile,
+        domain::address::{InstanceRef, NodeRef, SessionAddress},
+    };
+    let f = Fixture::start();
+    let instance = InstanceRef {
+        node: NodeRef("fixture".into()),
+        instance_id: "opencode".into(),
+    };
+    let profile = Profile {
+        runtime_cwd: "/tmp".into(),
+        worktree_root: "/tmp".into(),
+        endpoint: Some(f.endpoint.clone()),
+        secret_ref: None,
+    };
+    let connection = OpenCodeConnection::open_read_only(instance.clone(), &profile, None)
+        .await
+        .unwrap();
+    let (bytes, session) = OpenCodeSessionReader::new(connection)
+        .raw_transcript(&SessionAddress {
+            instance,
+            native_session_id: SESSION_ID.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bytes, format!("{PAGE_ONE}\n{PAGE_TWO}").as_bytes());
+    assert_eq!(session.address.native_session_id, SESSION_ID);
+    assert_eq!(
+        f.finish()
+            .iter()
+            .filter(|p| p.as_str() == "/api/session/ses_fixture_001")
+            .count(),
+        2
+    );
 }

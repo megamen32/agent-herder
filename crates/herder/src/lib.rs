@@ -28,27 +28,32 @@ pub mod adapters {
 }
 pub mod application {
     pub mod delivery_keys;
+    pub mod interface_quota;
     pub mod list;
+    pub mod model_quotas;
     pub mod models;
-    pub mod recent;
-    pub mod resource;
-    pub mod settings;
-    pub mod workspace;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_diagnostics;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub mod project_release_bridge;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_evidence;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_resources;
-    pub mod target;
-    pub mod target_gate;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod project_release_bridge;
+    #[cfg(unix)]
+    pub mod provider_failure;
+    pub mod recent;
+    pub mod reconcile;
+    pub mod resource;
+    pub mod router_quota;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
-    pub mod reconcile;
+    pub mod settings;
+    pub mod target;
+    pub mod target_gate;
+    pub mod workspace;
 }
 pub mod auth {
     pub mod identity;
@@ -63,6 +68,7 @@ pub mod domain {
     pub mod recovery;
     pub mod resource;
     pub mod transcript;
+    pub mod turn_settings;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

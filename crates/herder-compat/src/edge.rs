@@ -17,11 +17,20 @@ use crate::{LEGACY_TOOLS, contract::{CompatChanges, CompatSkill, CompatTask}};
 #[derive(Clone)]
 pub struct LegacyEdge {
     upstream: Peer<RoleClient>,
+    mesh: Option<Arc<crate::export_mesh::Mesh>>,
 }
 
 impl LegacyEdge {
     pub fn new(upstream: Peer<RoleClient>) -> Self {
-        Self { upstream }
+        Self {
+            upstream,
+            mesh: None,
+        }
+    }
+
+    pub fn with_export_mesh(mut self, mesh: crate::export_mesh::Mesh) -> Self {
+        self.mesh = Some(Arc::new(mesh));
+        self
     }
 
     fn upstream_capabilities(&self) -> Option<rmcp::model::ServerCapabilities> {
@@ -122,7 +131,25 @@ impl ServerHandler for LegacyEdge {
 }
 
 impl LegacyEdge {
-    async fn forward_tool(&self, request: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
+    async fn forward_tool(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "watch"
+            && let Some(mesh) = &self.mesh
+            && let Some(result) = mesh.watch(&self.upstream, request.clone()).await
+        {
+            return Ok(result);
+        }
+        if request.name.as_ref() == "export"
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|a| a.contains_key("sessionId"))
+            && let Some(mesh) = &self.mesh
+        {
+            return Ok(mesh.export(&self.upstream, request).await);
+        }
         let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "compat_task" => {
@@ -169,7 +196,17 @@ impl LegacyEdge {
                 let mut params = CallToolRequestParams::new(Cow::Owned(name.to_owned())).with_arguments(args);
                 params.meta = Some(serde_json::from_value(json!({"task":{"ttl":60000}})).expect("valid task metadata"));
                 match self.upstream.call_tool_once(params).await.map_err(|_| ErrorData::internal_error("Native operation failed; reconcile its receipt before retrying", None))? {
-                    CallToolResponse::Task(task) => Ok(result(json!({"task_ref":task.task.task_id,"status":"working","native_task":true}))),
+                    CallToolResponse::Task(task) => {
+                        let mut handle = json!({"task_ref":task.task.task_id,"status":"working","native_task":true});
+                        if let Some(decision) = task
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("herder/settingsDecision"))
+                        {
+                            handle["settingsDecision"] = decision.clone();
+                        }
+                        Ok(result(handle))
+                    }
                     CallToolResponse::Complete(done) => Ok(CallToolResponse::Complete(done)),
                     CallToolResponse::InputRequired(input) => Ok(CallToolResponse::InputRequired(input)),
                     _ => Err(ErrorData::internal_error("Unsupported native response; reconcile its receipt before retrying", None)),
