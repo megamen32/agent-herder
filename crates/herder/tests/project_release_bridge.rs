@@ -252,6 +252,7 @@ impl Drop for Fixture {
 }
 fn call(executable: &Path, config: &Path, request: Value) -> Value {
     let mut child = Command::new(executable)
+        .env("HERDER_LEASE_DIR",config.parent().unwrap().join("leases"))
         .args(["--config"])
         .arg(config)
         .stdin(Stdio::piped())
@@ -270,7 +271,7 @@ fn call(executable: &Path, config: &Path, request: Value) -> Value {
         result.status
     );
     assert!(
-        result.stderr.is_empty(),
+        result.stderr.is_empty() || result.stderr == b"release lease unavailable_proceeding\n",
         "bridge must not echo proof into diagnostics"
     );
     serde_json::from_slice(&result.stdout).unwrap()
@@ -283,6 +284,7 @@ struct GuardProcess {
 impl GuardProcess {
     fn start(executable: &Path, config: &Path) -> Self {
         let mut child = Command::new(executable)
+        .env("HERDER_LEASE_DIR",config.parent().unwrap().join("leases"))
             .arg("--config")
             .arg(config)
             .stdin(Stdio::piped())
@@ -400,7 +402,9 @@ fn mismatched_token_owner_target_and_fence_never_authorize_effects() {
     changes.push(r);
     for request in changes {
         let response = f.call(request);
-        assert_eq!(response, json!({"ok":false,"error":"proof_mismatch"}));
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"], "proof_mismatch");
+        assert!(Path::new(response["files"]["lease"].as_str().unwrap()).is_absolute());
         assert!(!response.to_string().contains(&token));
     }
     let mut changed = f.acquire_request(0, &token);
@@ -709,3 +713,39 @@ mod reconciliation;
 
 #[path = "support/project_release_targets.rs"]
 mod targets;
+
+#[test]
+fn corrupt_claim_store_returns_advisory_result() {
+    let f = Fixture::new();
+    fs::write(f.resource_dir().join("owner.json"), b"broken").unwrap();
+    let response = f.call(f.acquire_request(0, &"f".repeat(64)));
+    assert_eq!(response["result"]["lease"], "unavailable_proceeding");
+}
+
+#[test]
+fn rollout_waiter_keeps_its_position_across_bridge_processes() {
+    let f = Fixture::new();
+    let first_token = "6".repeat(64);
+    let first = f.call(f.acquire_request(0, &first_token));
+    let mut second = f.acquire_request(0, &"7".repeat(64));
+    second["owner"]["nativeSessionId"] = json!("waiting-session");
+    let queued = f.call(second.clone());
+    assert_eq!(queued["result"]["status"], "queued");
+    assert_eq!(queued["result"]["ahead"], 1);
+    assert_eq!(
+        f.call(second.clone())["result"]["queue_id"],
+        queued["result"]["queue_id"]
+    );
+    let released = f.call(f.proof_request(
+        "release",
+        0,
+        &first_token,
+        first["result"]["lease"]["fence"].as_u64().unwrap(),
+    ));
+    assert_eq!(released["result"]["released"], true);
+    assert_eq!(
+        f.call(f.request("status", 0))["result"]["holder"]["session_id"],
+        "waiting-session"
+    );
+    assert_eq!(f.call(second)["result"]["acquired"], true);
+}

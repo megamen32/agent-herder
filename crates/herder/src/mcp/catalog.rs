@@ -124,7 +124,7 @@ catalog! {
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
-    "resource" => Resource(Resource) { read: ["list", "get"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind"] },
+    "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
     "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
     "human_request" => HumanRequest(HumanRequest) { read: [], mutate: ["create"] },
@@ -485,6 +485,11 @@ pub enum Declaration {
     },
 }
 actions!(Resource {
+    Acquire { resource_ref: ResourceRef, holder: String, ttl: Option<u64> },
+    Heartbeat { resource_ref: ResourceRef, holder: String },
+    LeaseRelease { resource_ref: ResourceRef, holder: String },
+    Status { resource_ref: ResourceRef },
+    Cancel { resource_ref: ResourceRef, queue_id: String },
     List { scope: Option<ResourceScope>, kind: Option<ResourceKind>, cursor: Option<String> },
     Get { resource_ref: ResourceRef },
     Register { resource_ref: ResourceRef, scope: ResourceScope, kind: ResourceKind, external_ref: String, authority_ref: String, attachment: Option<Attachment> },
