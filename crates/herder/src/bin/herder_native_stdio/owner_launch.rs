@@ -1,6 +1,7 @@
 //! Explicit single-principal local-owner composition. Never used by default.
 use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::{
+    application::automation_jobs::JobRegistry,
     adapters::codex::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
@@ -251,6 +252,7 @@ struct OwnerApp {
     interrupt: Arc<Control>,
     waits: Arc<WaitAutomationApplication>,
     autopilot: Option<Arc<SessionAutopilot>>,
+
 }
 impl ApplicationPort for OwnerApp {
     fn call<'a>(
@@ -260,6 +262,16 @@ impl ApplicationPort for OwnerApp {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if matches!(&request, catalog::Request::JobList(_) | catalog::Request::JobGet(_) | catalog::Request::JobCancel(_)) {
+                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal) {
+                    return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
+                }
+                let path = JobRegistry::owner_path(&self.policy.db, &self.policy.principal.0, &self.instance.node.0, &self.instance.instance_id);
+                return match JobRegistry::open(path) {
+                    Ok(jobs) => jobs.call(identity, request).await,
+                    Err(_) => Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"job_store_unavailable","effect":"none"}))),
+                };
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
@@ -796,6 +808,7 @@ fn build_owner(
         interrupt: control.clone(),
         waits: waits.clone(),
         autopilot: autopilot.clone(),
+
     });
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())

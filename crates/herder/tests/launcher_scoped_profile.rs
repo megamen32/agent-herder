@@ -2843,3 +2843,34 @@ assert (resource_dir/'owner.json').read_bytes()==preserved_owner
     assert!(trace.lines().count() >= 3);
     assert!(trace.lines().all(|line| line == "initialize"), "{trace}");
 }
+
+#[test]
+fn isolated_owner_reads_job_after_restart() {
+    use herder::application::automation_jobs::{JobRegistry, JobState};
+    let fixture = Fixture::new();
+    let profile = codex_fixture_profile(&fixture, "automation-fixture");
+    fs::write(&fixture.profile, profile.to_string()).unwrap();
+    let binary = fixture.root.join("herder-installed");
+    fs::copy(env!("CARGO_BIN_EXE_herder_native_stdio"), &binary).unwrap();
+    let jobs = JobRegistry::open(JobRegistry::owner_path(&fixture.db, "local-owner", "local", "codex-test")).unwrap();
+    let job = jobs.start("session-convert", "fixture-key", None).unwrap();
+    jobs.update(&job.id, |record| {
+        record.state = JobState::Completed;
+        record.result = Some(serde_json::json!({"receipt":"fixture-terminal"}));
+    }).unwrap();
+    drop(jobs);
+    for _ in 0..2 {
+        use std::io::Write;
+        let mut child = Command::new(&binary).arg("--trusted-owner-profile").arg(&fixture.profile)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+            "name":"job_get","arguments":{"jobId":job.id}
+        }});
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(response["result"]["structuredContent"]["job"]["result"]["receipt"], "fixture-terminal", "{response}");
+    }
+}

@@ -26,6 +26,7 @@ use herder::{
         task_reconcile::ScopedReceiptReconciler,
         wait_automation::{DependencyRegistry, DependencySource, WaitAutomationApplication},
     },
+    application::automation_jobs::JobRegistry,
     auth::identity::{
         Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
     },
@@ -158,6 +159,7 @@ struct App {
     waits: Arc<WaitAutomationApplication>,
     process: Option<Arc<ProcessAutomationApplication>>,
     resources: Option<Arc<dyn ApplicationPort>>,
+
 }
 impl ApplicationPort for App {
     fn call<'a>(
@@ -168,6 +170,16 @@ impl ApplicationPort for App {
         Box::pin(async move {
             if let catalog::Request::HumanRequest(op) = request {
                 return Some(human_request::call(identity, op, &self.policy, &self.authority, self.delivery_mode, self.deliver.as_ref(), self.adapter.as_ref()).await);
+            }
+            if matches!(&request, catalog::Request::JobList(_) | catalog::Request::JobGet(_) | catalog::Request::JobCancel(_)) {
+                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal) {
+                    return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
+                }
+                let path = JobRegistry::owner_path(&self.policy.db, &self.policy.principal.0, &self.instance.node.0, &self.instance.instance_id);
+                return match JobRegistry::open(path) {
+                    Ok(jobs) => jobs.call(identity, request).await,
+                    Err(_) => Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"job_store_unavailable","effect":"none"}))),
+                };
             }
             let request = request.into_owner_read();
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
@@ -808,6 +820,7 @@ pub fn build_with_registry(
         waits: waits.clone(),
         process: process.clone(),
         resources,
+
     });
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())
