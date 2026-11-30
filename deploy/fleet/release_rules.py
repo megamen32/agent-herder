@@ -48,7 +48,7 @@ MUTABLE_ENTRIES = (".vite", ".vite-temp", ".cache", ".turbo", ".eslintcache", ".
 
 def mutable_entry(name: str) -> bool:
     """Is this entry of a store a tool cache that is rewritten in place?"""
-    return name in MUTABLE_ENTRIES
+    return name in MUTABLE_ENTRIES or name.startswith(".accepts-")
 
 
 def sha256_file(path: Path) -> str:
