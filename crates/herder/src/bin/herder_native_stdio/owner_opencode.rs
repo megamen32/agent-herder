@@ -534,6 +534,10 @@ pub(super) fn open_adapter(
         // Expiry still poisons the runner and never retries a mutation.
         timeout: Duration::from_secs(if matches!(harness.as_str(), "chatgpt" | "zai") {
             120
+        } else if harness == "claude" {
+            // The SDK waits 30s for the queued user echo. Let it return its
+            // receipt timeout while the native turn continues to a terminal reply.
+            40
         } else {
             20
         }),
