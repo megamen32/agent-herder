@@ -51,3 +51,16 @@ a promoted holder before compacting the queue and recognizes a repeated queue
 ID after restart. A malformed waiting row is reported and skipped. If the
 holder file or directory cannot be used, the caller receives
 `lease: "unavailable_proceeding"` with the paths.
+
+The TS `project_release_lease` tool sends unsealed project requests to
+`herder_resource_bridge --advisory-queue` over stdin. The resource name is the
+canonical Git common directory. Set `HERDER_RESOURCE_BRIDGE_BIN` to the
+release's bridge executable (or install it on PATH). The fleet launcher exports
+the manifest path. Configure the same absolute `HERDER_LEASE_DIR` for the TS
+service and Rust owner when their accounts have different home directories.
+
+On first access the bridge imports the unexpired holder from the old ledger.
+Subsequent requests use the holder and FIFO files, including after restart.
+The old ledger retains proof metadata for existing rollout readers. The
+compatibility client returns the file paths and logs an advisory result if
+the bridge cannot start or answer.
