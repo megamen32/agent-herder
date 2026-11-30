@@ -53,8 +53,10 @@ it("sends thread and turn policy through native RPC and returns observed setting
     expect(session.meta).toMatchObject({settingsDecision:{reasoningEffort:"high"},effectiveSettings:{reasoningEffort:"low",serviceTier:"normal"}});
     native.getSession = async () => session;
     const sent = await adapter.sendMessage(thread.id,{message:"inspect files",origin:"human",queue:true,latencySensitive:true});
-    expect(sent).toMatchObject({ok:true,settingsDecision:{reasoningEffort:"low",serviceTier:"fast"}});
-    expect(calls.find(c => c.method === "turn/start")?.params).toMatchObject({effort:"low",serviceTierForTurn:"fast"});
+    expect(sent).toMatchObject({ok:true,settingsDecision:{reasoningEffort:"low",serviceTier:"normal",effortReason:"session-current",tierReason:"session-current"}});
+    expect(calls.find(c => c.method === "turn/start")?.params).toMatchObject({effort:"low",serviceTierForTurn:"default"});
+    const edit = await adapter.sendMessage(thread.id,{message:"edit",origin:"human",queue:true,taskClass:"edit"});
+    expect(edit.settingsDecision).toMatchObject({reasoningEffort:"low",effortReason:"session-current"});
     expect(await adapter.getSessionSettings(thread.id)).toEqual({model:"fixture",reasoningEffort:"low",serviceTier:"normal",sandbox:snapshot.sandbox,approvalPolicy:"never"});
     expect(await adapter.changeModel(thread.id,"other")).toMatchObject({ok:false,effectiveSettings:{model:"fixture"}});
   } finally { await adapter.dispose(); }
@@ -66,3 +68,32 @@ it("selects Fast automatically for incident triage and honors an explicit latenc
   expect(chooseSettings({}, task, model, true)).toMatchObject({taskClass:"triage",serviceTier:"fast"});
   expect(chooseSettings({latencySensitive:false}, task, model, true).serviceTier).toBe("normal");
 });
+
+
+it.each([["low", "low", "session-current"], [undefined, "medium", "policy:edit"]] as const)(
+  "delivers an edit after create at %s using the effective native effort", async (initial, expected, reason) => {
+    const adapter = new CodexAppServerAdapter({socketPath:"/unused"});
+    const native = adapter as any;
+    const thread = {id:"keep", model:"fixture", modelProvider:"openai", status:"idle",cwd:"/tmp"};
+    let current: string | undefined;
+    let turn: any;
+    native.ensureReady = async () => undefined;
+    native.isReady = () => true;
+    native.request = async (method:string, params:any) => {
+      switch (method) {
+        case "model/list": return {data:[{...model,supportedReasoningEfforts:["low","medium"].map(reasoningEffort=>({reasoningEffort}))}]};
+        case "thread/start": current=params.config?.model_reasoning_effort; return {thread,reasoningEffort:current};
+        case "thread/read": case "thread/resume": return {thread,reasoningEffort:current};
+        case "thread/name/set": return {};
+        case "turn/start": turn=params; return {turn:{id:"edit-turn"}};
+        default: throw new Error(method);
+      }
+    };
+    try {
+      const session = await adapter.createSession({name:"new",cwd:"/tmp",model:"fixture",reasoningEffort:initial});
+      native.getSession = async () => session;
+      const result = await adapter.sendMessage(thread.id,{message:"edit",origin:"human",queue:true,taskClass:"edit"});
+      expect(turn.effort).toBe(expected);
+      expect(result.settingsDecision).toMatchObject({reasoningEffort:expected,effortReason:reason});
+    } finally { await adapter.dispose(); }
+  });
