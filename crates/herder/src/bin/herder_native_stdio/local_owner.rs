@@ -9,6 +9,8 @@ pub mod owner_enroll;
 pub mod owner_launch;
 #[path = "owner_multi.rs"]
 pub mod owner_multi;
+#[path = "owner_zcode.rs"]
+mod owner_zcode;
 #[path = "owner_native_opencode.rs"]
 mod owner_native_opencode;
 #[path = "owner_opencode.rs"]
