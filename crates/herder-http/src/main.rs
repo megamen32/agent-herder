@@ -14,6 +14,7 @@ mod oidc;
 mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
+use herder_http::fleet_api;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -73,6 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let harness = profile.owner.kind.clone();
     let node = profile.owner.node.clone();
+    let sender = profile.owner.caller_session.clone();
+    let principal = profile.owner.principal.clone();
+    let instance = profile.owner.instance.clone();
+    let peer_profiles = profile.owner.fleet_peers.clone();
     let server = Arc::new(local_owner::server(profile).await?);
     let backend = server.clone();
     let service = StreamableHttpService::new(
@@ -85,8 +90,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_allowed_origins([origin.clone()]),
     );
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
+    let native = server.clone();
+    let mut peers = vec![fleet_api::Peer {
+        host: node.clone(),
+        instance: instance.clone(),
+        harness: harness.clone(),
+
+        call: Box::new(move |name, args| {
+            let native = native.clone();
+            Box::pin(async move {
+                let request =
+                    herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid_request")?;
+                let result = native.panel_call(request).await.ok_or("unsupported")?;
+                if result.is_error == Some(true) && name != "create" {
+                    return Err("fleet_owner_refused");
+                }
+                result.structured_content.ok_or("fleet_invalid_response")
+            })
+        }),
+    }];
+    for peer in peer_profiles {
+        peers.push(fleet_api::Peer::configured(peer));
+    }
+    let fleet = Arc::new(fleet_api::Fleet {
+        local_host: node.clone(),
+        profile: instance,
+        principal,
+        sender,
+        peers,
+    });
     let mut routes = Router::new()
         .nest_service("/mcp", service)
+        .merge(fleet_api::cabinet(fleet))
         .merge(operator::routes(home, node.clone(), server.clone()))
         .merge(panel::routes(panel::Panel {
             server,
