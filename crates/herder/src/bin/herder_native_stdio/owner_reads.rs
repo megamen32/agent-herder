@@ -493,7 +493,9 @@ pub(super) fn handle(
             if let Some(stages)=stages {
                 let bindings=allowed_rows.iter().filter(|(_,address)| allowed.contains(address))
                     .map(|(reference,address)|(address.native_session_id.as_str(),reference.0.as_str())).collect();
-                stages.combine(&mut result,bindings,&policy.harness,started.elapsed().as_millis()-semantic_ms,semantic_ms);
+                stages.combine(&mut result,bindings,&policy.harness,started.elapsed().as_millis()-semantic_ms,semantic_ms,
+                    |id,row|allowed.iter().find(|address|address.native_session_id==id)
+                        .is_some_and(|address|super::owner_rag::scoped_payload(&db,address,row)));
             }
             Ok(result)
         }

@@ -24,6 +24,21 @@ pub fn settings() -> Value {
     .and_then(|bytes| serde_json::from_slice(&bytes).ok())
     .unwrap_or(Value::Null)
 }
+/// UI projection of the existing opt-in, without exposing checkpoint keys.
+pub fn settings_view() -> Value {
+    let state = settings();
+    let background = indexing::background_enabled();
+    let mut run = state
+        .get("run")
+        .cloned()
+        .unwrap_or(json!({"status":"idle","processed":0,"indexed":0}));
+    if !background {
+        run["status"] = json!("paused");
+    }
+    json!({"enabled":state["options"]["enabled"]==true,"backgroundIndexing":background,
+        "harnesses":state["options"].get("harnesses").cloned().unwrap_or(json!({"codex":true,"zcode":true,"opencode":true})),
+        "collection":COLLECTION,"dimensions":DIMENSIONS,"model":MODEL,"run":run})
+}
 fn token() -> Option<String> {
     [
         "AGENT_HERDER_EMBEDDING_TOKEN",
@@ -86,7 +101,7 @@ impl VectorIndex {
             token: token()?,
         })
     }
-    async fn embed(&self, input: &[String]) -> Option<Vec<Vec<f32>>> {
+    async fn embed(&self, input: &[String]) -> Result<Vec<Vec<f32>>, String> {
         #[derive(Deserialize)]
         struct Row {
             embedding: Vec<f32>,
@@ -102,20 +117,24 @@ impl VectorIndex {
             .json(&json!({"model":MODEL,"input":input,"dimensions":DIMENSIONS}))
             .send()
             .await
-            .ok()?
-            .error_for_status()
-            .ok()?
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| failure("embeddings", e))?
             .json()
             .await
-            .ok()?;
+            .map_err(|e| failure("embedding response", e))?;
         if reply.data.len() != input.len()
             || reply.data.iter().any(|r| r.embedding.len() != DIMENSIONS)
         {
-            return None;
+            return Err("invalid embedding shape".into());
         }
-        Some(reply.data.into_iter().map(|row| row.embedding).collect())
+        Ok(reply.data.into_iter().map(|row| row.embedding).collect())
     }
-    pub async fn search(&self, query: &str, must: Vec<Value>, limit: usize) -> Option<Vec<Hit>> {
+    pub async fn search(
+        &self,
+        query: &str,
+        must: Vec<Value>,
+        limit: usize,
+    ) -> Result<Vec<Hit>, String> {
         #[derive(Deserialize)]
         struct Reply {
             result: Vec<Hit>,
@@ -124,16 +143,32 @@ impl VectorIndex {
             .get(&self.collection)
             .send()
             .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        let vector = self.embed(&[scrub(query)]).await?.pop()?;
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| failure("Qdrant collection", e))?;
+        let vector = self
+            .embed(&[scrub(query)])
+            .await?
+            .pop()
+            .ok_or("empty embedding")?;
         let reply: Reply = self.client.post(format!("{}/points/search",self.collection))
             .json(&json!({"vector":vector,"filter":{"must":must},"with_payload":true,"limit":(limit*10).min(100)}))
-            .send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
-        Some(reply.result)
+            .send().await.and_then(|r|r.error_for_status()).map_err(|e|failure("Qdrant search",e))?.json().await.map_err(|e|failure("Qdrant response",e))?;
+        Ok(reply.result)
     }
 }
+fn failure(stage: &str, error: reqwest::Error) -> String {
+    let reason = if let Some(status) = error.status() {
+        format!("HTTP {}", status.as_u16())
+    } else if error.is_timeout() {
+        "timeout".into()
+    } else if error.is_decode() {
+        "invalid response".into()
+    } else {
+        "unreachable".into()
+    };
+    format!("{stage}: {reason}")
+}
+
 pub fn scrub(text: &str) -> String {
     use regex::Regex;
     use std::sync::LazyLock;

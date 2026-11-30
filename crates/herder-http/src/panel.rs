@@ -1,5 +1,6 @@
 mod chats;
 mod events;
+mod rag;
 
 use axum::{
     Json, Router,
@@ -279,6 +280,9 @@ async fn message_status(
 }
 pub fn routes(panel: Panel) -> Router {
     Router::new()
+        .route("/api/rag/settings", get(|| async { Json(herder::rag::settings_view()) }))
+        .route("/api/rag/search", post(rag::search))
+        .route("/api/rag/search/stream", post(rag::subscribe))
         .route("/api/fleet/chats", get(chats::list))
         .route("/api/sessions/rescan", post(chats::rescan))
         .route("/api/events", get(events::list))

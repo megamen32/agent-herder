@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 pub(super) struct Stages {
     pub mode: SearchMode,
     pub limit: usize,
-    pub semantic: Option<Vec<rag::Hit>>,
+    pub semantic: Result<Vec<rag::Hit>, String>,
     pub run: Value,
 }
 impl Stages {
@@ -52,11 +52,11 @@ impl Stages {
         }
         let settings = rag::settings();
         let semantic = if input.mode == SearchMode::Exact || ids.is_empty() {
-            Some(vec![])
+            Ok(vec![])
         } else if settings["options"]["enabled"] != true
             || settings["options"]["harnesses"][harness] != true
         {
-            None
+            Err("semantic search disabled".into())
         } else {
             std::thread::scope(|scope| {
                 scope
@@ -64,27 +64,30 @@ impl Stages {
                         let rt = tokio::runtime::Builder::new_current_thread()
                             .enable_all()
                             .build()
-                            .ok()?;
+                            .map_err(|_| "semantic worker unavailable")?;
                         rt.block_on(async {
                             tokio::time::timeout(
                                 rag::SEARCH_TIMEOUT,
-                                VectorIndex::configured()?.search(&input.query, must, limit),
+                                VectorIndex::configured()
+                                    .ok_or("embedding settings unavailable")?
+                                    .search(&input.query, must, limit),
                             )
                             .await
-                            .ok()
-                            .flatten()
+                            .map_err(|_| "semantic search timeout")?
                         })
                     })
                     .join()
-                    .ok()
-                    .flatten()
+                    .unwrap_or_else(|_| Err("semantic worker unavailable".into()))
             })
         };
         Ok(Self {
             mode: input.mode,
             limit,
             semantic,
-            run: settings["run"].clone(),
+            run: settings.get("run").map_or(
+                Value::Null,
+                |r| json!({"status":r["status"],"processed":r["processed"],"indexed":r["indexed"]}),
+            ),
         })
     }
 
@@ -95,9 +98,10 @@ impl Stages {
         harness: &str,
         exact_ms: u128,
         semantic_ms: u128,
+        verify: impl Fn(&str, &mut Value) -> bool,
     ) {
         let mut results = Vec::new();
-        if self.mode != SearchMode::Semantic || self.semantic.is_none() {
+        if self.mode != SearchMode::Semantic || self.semantic.is_err() {
             for hit in output["hits"]
                 .as_array()
                 .into_iter()
@@ -112,19 +116,23 @@ impl Stages {
                 }
             }
         }
-        let available = self.semantic.is_some();
+        let available = self.semantic.is_ok();
+        if let Err(reason) = &self.semantic {
+            output["searchError"] = json!(reason);
+        }
         let mut seen = std::collections::HashSet::new();
         for hit in self.semantic.into_iter().flatten() {
             let mut row = hit.payload;
-            let Some(id) = row["session_id"].as_str() else {
+            let Some(id) = row["session_id"].as_str().map(str::to_owned) else {
                 continue;
             };
-            let Some(reference) = allowed.get(id) else {
+            let Some(reference) = allowed.get(id.as_str()) else {
                 continue;
             };
-            if row["harness"] != harness || !seen.insert(id.to_owned()) {
+            if row["harness"] != harness || seen.contains(&id) || !verify(&id, &mut row) {
                 continue;
             }
+            seen.insert(id);
             row["session_ref"] = json!(reference);
             row["source"] = json!("semantic");
             row["score"] = json!(hit.score);
@@ -158,6 +166,43 @@ impl Stages {
         );
         output["results"] = json!(results);
     }
+}
+
+/// TS points have no owner/node field. Project text only when it occurs in
+/// this exact registered address's snapshot, including JSON-escaped strings.
+pub(super) fn scoped_payload(
+    db: &rusqlite::Connection,
+    address: &herder::domain::address::SessionAddress,
+    row: &mut Value,
+) -> bool {
+    let Ok(key) = serde_json::to_string(address) else {
+        return false;
+    };
+    let Ok(content) = db.query_row(
+        "SELECT content FROM session_search_fts WHERE session_ref=?1",
+        [key],
+        |r| r.get::<_, String>(0),
+    ) else {
+        return false;
+    };
+    let present = |text: &str| {
+        let encoded = json!(text).to_string();
+        !text.is_empty()
+            && (content.contains(text) || content.contains(&encoded[1..encoded.len() - 1]))
+    };
+    if !row["text"].as_str().is_some_and(present) {
+        return false;
+    }
+    for key in ["title", "directory", "project"] {
+        if !row[key].as_str().is_some_and(present) {
+            row[key] = if key == "title" {
+                row["session_id"].clone()
+            } else {
+                json!("")
+            };
+        }
+    }
+    true
 }
 
 /// FTS indexes a whole snapshot. With a date filter, verify a matching message
@@ -226,10 +271,10 @@ mod tests {
         Stages {
             mode: SearchMode::Semantic,
             limit: 2,
-            semantic: None,
+            semantic: Err("Qdrant unreachable".into()),
             run: Value::Null,
         }
-        .combine(&mut exact, allowed.clone(), "codex", 1, 2);
+        .combine(&mut exact, allowed.clone(), "codex", 1, 2, |_, _| true);
         assert_eq!(exact["semantic"], "unavailable");
         assert_eq!(exact["hits"], base["hits"]);
         let hits = ["revoked", "local", "local"].map(|id| rag::Hit {
@@ -240,10 +285,10 @@ mod tests {
         Stages {
             mode: SearchMode::Semantic,
             limit: 2,
-            semantic: Some(Vec::from(hits)),
+            semantic: Ok(Vec::from(hits)),
             run: Value::Null,
         }
-        .combine(&mut semantic, allowed, "codex", 1, 2);
+        .combine(&mut semantic, allowed, "codex", 1, 2, |_, _| true);
         assert_eq!(semantic["results"].as_array().unwrap().len(), 1);
         assert_eq!(semantic["results"][0]["session_id"], "local");
         assert_eq!(semantic["results"][0]["source"], "semantic");

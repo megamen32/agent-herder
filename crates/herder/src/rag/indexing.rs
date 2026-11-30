@@ -34,6 +34,9 @@ fn enabled(harness: &str) -> bool {
     if config["options"]["enabled"] != true || config["options"]["harnesses"][harness] != true {
         return false;
     }
+    background_enabled()
+}
+pub(super) fn background_enabled() -> bool {
     match fs::read(path(
         "AGENT_HERDER_INDEXING_SETTINGS",
         ".local/state/agent-herder/indexing-settings.json",
@@ -115,7 +118,10 @@ impl VectorIndex {
             .iter()
             .map(|row| row["payload"]["text"].as_str().unwrap().to_owned())
             .collect();
-        let vectors = self.embed(&inputs).await.ok_or("embeddings unavailable")?;
+        let vectors = self
+            .embed(&inputs)
+            .await
+            .map_err(|_| "embeddings unavailable")?;
         if !enabled(harness) {
             return Err("indexing paused");
         }
