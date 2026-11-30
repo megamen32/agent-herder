@@ -384,7 +384,10 @@ export class FleetCabinetService {
    const node=this.cache.get(request.hostId);
    if(!node||node.host.state!=='ready'||(node.host.expiresAt??0)<=this.now()||!node.host.createHarnesses.includes(request.harness))return reject('native_create_unavailable');
    // One mutation only. A lost response is durable UNKNOWN, even if the native process completes later.
-   const raw=unwrapResult(await this.bounded(this.transport(request.hostId).call(node.target,'create_session',{harness:request.harness,name:request.name,cwd:request.cwd,...(request.model?{model:request.model}:{}),...(request.harness==='codex'?taskOptions(request):{}),...(request.project!==undefined?{project:request.project}:{})},createHash('sha256').update(JSON.stringify([this.deps.scope.profileId,this.deps.scope.userId,request.hostId,request.inputId])).digest('hex')),this.now()+(this.deps.createDeadlineMs??30000),this.deps.createDeadlineMs??30000));
+   const peerInputId=createHash('sha256').update(JSON.stringify([this.deps.scope.profileId,this.deps.scope.userId,request.hostId,request.inputId])).digest('hex');
+   const raw=unwrapResult(await this.bounded(this.transport(request.hostId).call(node.target,'create_session',{harness:request.harness,name:request.name,cwd:request.cwd,...(request.model?{model:request.model}:{}),...(request.harness==='codex'?taskOptions(request):{}),...(request.project!==undefined?{project:request.project}:{})},peerInputId),this.now()+(this.deps.createDeadlineMs??30000),this.deps.createDeadlineMs??30000));
+   if(raw.inputId===peerInputId && raw.ok===false && raw.created===false && raw.state==='not_attempted' && raw.retryable===true && validText(raw.reason,1024))
+    return reject(raw.reason);
    if(raw.ok===true&&raw.created===true&&raw.harness===request.harness&&typeof raw.sessionId==='string'&&validText(raw.sessionId,512)&&typeof raw.cwd==='string'&&validText(raw.cwd,4096)&&absolutePath(raw.cwd))return {state:'created',inputId:request.inputId,address:{hostId:request.hostId,harness:request.harness,nativeSessionId:raw.sessionId},launchCwd:raw.cwd,retryable:false};
    return {state:'unknown',inputId:request.inputId,retryable:false,reason:'native_creation_receipt_unverified'};
   });

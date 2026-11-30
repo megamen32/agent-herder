@@ -1,3 +1,4 @@
+import { CodexPreflightError, healthError, readCodexHealth, type FleetCodexProbe } from "../mesh/fleet-codex-health.js";
 import { identifiers, ids, parseCodexModelList } from "../model-catalog/parsers.js";
 import type { CodexTurnState } from "../session-completion.js";
 import { chooseSettings, classifyTask, type ModelCapability, type TaskOptions } from "../effort-tier-policy.js";
@@ -398,6 +399,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     events: true,
   };
 
+  readonly fleetCodexHealth?: FleetCodexProbe;
   private readonly codexBin: string;
   private readonly quotaReader?: QuotaReader;
   private readonly processArgs: string[];
@@ -499,6 +501,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   constructor(config: {
     /** Trusted dependency for embedding/tests; never populated from tool arguments. */
     quotaReader?: QuotaReader;
+    fleetCodexHealth?: FleetCodexProbe;
     codexBin?: string;
     /** Exact process arguments. Defaults to the native `app-server` command. */
     args?: string[];
@@ -524,6 +527,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     onMaterializationProgress?: (progress: CodexMaterializationProgress) => void;
     signal?: AbortSignal;
   } = {}) {
+    this.fleetCodexHealth = config.fleetCodexHealth;
     this.quotaReader = config.quotaReader;
     this.codexBin = config.codexBin || process.env.CODEX_BIN || "codex";
     this.projectRuntimePolicy = config.projectRuntimePolicy;
@@ -1215,6 +1219,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     if (options.effort !== undefined || options.thinkingBudget !== undefined || options.permissionMode !== undefined) {
       throw new Error("effort, thinkingBudget and permissionMode require the Claude harness");
     }
+    if (this.fleetCodexHealth) {
+      const health = await readCodexHealth(this.fleetCodexHealth);
+      if (health.can_run === false) throw new CodexPreflightError(health);
+    }
     await this.ensureReady();
     this.assertLifecycleActive();
     if (this.projectRuntimePolicy) {
@@ -1651,6 +1659,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
     if (this.projectRuntimePolicy && options.model && options.model !== this.projectRuntimePolicy.modelId) {
       return { ok: false, nonRetryable: true, error: `project-scoped Codex is pinned to ${this.projectRuntimePolicy.modelId}` };
+    }
+    if (this.fleetCodexHealth) {
+      const error = healthError(await readCodexHealth(this.fleetCodexHealth));
+      if (error) return {ok:false, admitted:false, notSubmitted:true, error};
     }
     if (options.activeTurnOnly && !this.socketPath && !this.isReady()) return {ok:false,notSubmitted:true,nonRetryable:true,error:"Current-turn transport is unavailable; coordination was not delivered"};
     await this.ensureReady();

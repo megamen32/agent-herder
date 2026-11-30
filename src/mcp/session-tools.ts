@@ -884,26 +884,39 @@ export function registerSessionTools(server: McpServer, deps: {
   });
   server.registerTool("create_session", { description: "Create one named Claude, OpenCode, Codex, ZCode, or Fast Agent session in an absolute canonical working directory. effort is Claude-only. reasoningEffort and serviceTier are Codex-only. Codex chooses effort and tier from the task, model capabilities and quota. Returns the decision, native settings and readiness.", inputSchema: CreateSessionSchema }, async (args) => {
     const hostId = normalizeHostId(args.hostId, hostname());
-    if (hostId.toLowerCase() !== hostname().toLowerCase()) {
-      const peer = selectedRemotePeer(hostId);
-      if (!peer) throw new Error(`host_target_unavailable:${hostId}`);
-      if (args.sourceSessionId || args.sourceHarness || args.sourceSessions?.length) throw new Error("remote_create_source_check_unavailable");
-      if (!["codex", "claude", "zcode", "opencode"].includes(args.harness)) throw new Error("remote_create_harness_unsupported");
-      const transport = peerTransport ?? new FleetDirectTransport([peer]);
-      const target = `mcp:shell:${peer.hostId}:AgentHerder`;
-      const info = unwrapResult(await transport.call(target, "fleet_node_info", {}));
-      if (info.hostId !== peer.hostId || info.guardedNamedCreate !== true) throw new Error("remote_named_create_guard_unavailable");
-      const request = { harness: args.harness, name: args.name, cwd: args.cwd, ...(args.effort !== undefined && { effort: args.effort }), ...(args.thinkingBudget !== undefined && { thinkingBudget: args.thinkingBudget }), ...(args.permissionMode !== undefined && { permissionMode: args.permissionMode }), ...(args.model ? { model: args.model } : {}), ...taskOptions(args) };
-      const intent = createHash("sha256").update(JSON.stringify(["named-session-v1", peer.hostId, args.harness, args.name, args.cwd])).digest("hex");
-      const remote = unwrapResult(await transport.call(target, "create_session", request, intent));
-      const result = { ...remote, hostId: peer.hostId };
-      publishSessionsChanged();
-      return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
+    let submitted = false;
+    try {
+      if (hostId.toLowerCase() !== hostname().toLowerCase()) {
+        const peer = selectedRemotePeer(hostId);
+        if (!peer) throw new Error(`host_target_unavailable:${hostId}`);
+        if (args.sourceSessionId || args.sourceHarness || args.sourceSessions?.length) throw new Error("remote_create_source_check_unavailable");
+        if (!["codex", "claude", "zcode", "opencode"].includes(args.harness)) throw new Error("remote_create_harness_unsupported");
+        const transport = peerTransport ?? new FleetDirectTransport([peer]);
+        const target = `mcp:shell:${peer.hostId}:AgentHerder`;
+        const info = unwrapResult(await transport.call(target, "fleet_node_info", {}).catch(error => {
+          if (args.harness !== "codex") throw error;
+          throw new Error(`codex_executor_unreachable on ${peer.hostId}. Check the registered executor and its peer connection.`);
+        }));
+        if (info.hostId !== peer.hostId || info.guardedNamedCreate !== true) throw new Error("remote_named_create_guard_unavailable");
+        const request = { harness: args.harness, name: args.name, cwd: args.cwd, ...(args.effort !== undefined && { effort: args.effort }), ...(args.thinkingBudget !== undefined && { thinkingBudget: args.thinkingBudget }), ...(args.permissionMode !== undefined && { permissionMode: args.permissionMode }), ...(args.model ? { model: args.model } : {}), ...taskOptions(args) };
+        const intent = createHash("sha256").update(JSON.stringify(["named-session-v1", peer.hostId, args.harness, args.name, args.cwd])).digest("hex");
+        submitted = true;
+        const remote = unwrapResult(await transport.call(target, "create_session", request, intent));
+        if (typeof remote.ok !== "boolean") throw new Error("remote_create_receipt_unavailable");
+        const result = { ...remote, hostId: peer.hostId };
+        publishSessionsChanged();
+        return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
+      }
+      await assertModelAllowedForDirectoryWithPolicy(deps.launchPolicy, args.cwd, args.model, args.harness);
+      submitted = true;
+      const result = await handleCreateSession(adapters, args); publishSessionsChanged();
+      deliverMcpIntroForNamedResult(deps.supervisor, result, "human");
+      return { content: [{ type: "text" as const, text: result }], structuredContent: JSON.parse(result) };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "create_session_failed";
+      const failure = {ok:false, hostId, state:submitted ? "unknown" : "not_attempted", reason};
+      return {isError:true, structuredContent:failure, content:[{type:"text" as const, text:JSON.stringify(failure)}]};
     }
-    await assertModelAllowedForDirectoryWithPolicy(deps.launchPolicy, args.cwd, args.model, args.harness);
-    const result = await handleCreateSession(adapters, args); publishSessionsChanged();
-    deliverMcpIntroForNamedResult(deps.supervisor, result, "human");
-    return { content: [{ type: "text" as const, text: result }] };
   });
   server.registerTool("new_or_resume", { description: "Reuse the exact named session for harness+CWD or create it, then deliver one message. Codex serviceTier applies only when this call creates a new session; existing named sessions are never changed. OpenCode GLM 5.3 Flash uses MiniMax M3.1 Flash as its default fallback after a pre-admission HTTP 429 or provider quota rejection; fallbackModels overrides that route. Unknown/accepted delivery and manual stops never trigger fallback. Call model_quotas to inspect current provider allowances.", inputSchema: NewOrResumeSchema }, async (args) => {
     const requestedHost = normalizeHostId(args.hostId, hostname());

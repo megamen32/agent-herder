@@ -1,3 +1,4 @@
+import { CodexPreflightError } from "./fleet-codex-health.js";
 import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile,rename} from 'node:fs/promises';
 import {dirname} from 'node:path';
@@ -29,7 +30,7 @@ export class FleetCreateJournal {
    if(Object.keys(entries).length>=2048)return reject('fleet_intent_capacity',true);
    const unknown:FleetCreateReceipt={state:'unknown',inputId:request.inputId,retryable:false};
    entries[key]={digest,receipt:unknown};await this.persist(entries);
-   let receipt:FleetCreateReceipt;try{receipt=await operation();}catch{receipt=unknown;}
+   let receipt:FleetCreateReceipt;try{receipt=await operation();}catch(error){receipt=error instanceof CodexPreflightError ? reject(error.message,true) : unknown;}
    if(receipt.state==='not_attempted'&&receipt.retryable)delete entries[key];else entries[key]!.receipt=receipt;
    await this.persist(entries);return receipt;
   }finally{await release();}

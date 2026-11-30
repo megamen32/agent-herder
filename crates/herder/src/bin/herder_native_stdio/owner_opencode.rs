@@ -609,8 +609,7 @@ pub fn build_with_registry(
         gate: opened.gate,
     });
     let authority = Arc::new(opened.authority);
-    let create = Arc::new(
-        ScopedCreateApplication::new(
+    let create = ScopedCreateApplication::new(
             authority.clone(),
             instance.instance_id.clone(),
             grants.clone(),
@@ -622,8 +621,10 @@ pub fn build_with_registry(
             policy.clone(),
             "9999-12-31T23:59:59Z".into(),
         )
-        .map_err(|_| "invalid create policy")?,
-    );
+        .map_err(|_| "invalid create policy")?;
+    let create = Arc::new(if harness == "codex" {
+        create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+    } else { create });
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),

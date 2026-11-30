@@ -168,6 +168,24 @@ pub struct NativeInterruptBinding {
     pub address: crate::domain::address::SessionAddress,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CodexCreateOptions {
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub service_tier: Option<String>,
+}
+
+impl CodexCreateOptions {
+    fn payload_hash(&self, instance: &crate::domain::address::InstanceRef, payload: SendPayload<'_>) -> String {
+        let legacy = create_payload_binding(instance, payload);
+        if *self == Self::default() { return legacy; }
+        let encoded = serde_json::to_vec(&(legacy, self)).expect("serializable create options");
+        crate::application::reconcile::binding_hash("create-v1:", &encoded)
+    }
+}
+
 /// Only a trusted native adapter that can prove an isolated root creation may
 /// implement this synchronous bounded seam. UNKNOWN must never be retried.
 pub trait BoundedFreshRootCreate {
@@ -177,6 +195,13 @@ pub trait BoundedFreshRootCreate {
         crate::domain::adapter::SendMode::Start
     }
     fn instance(&self) -> &crate::domain::address::InstanceRef;
+    fn create_root_with_options(&self, key: &str, specification: &str, options: &CodexCreateOptions)
+        -> Result<crate::domain::address::SessionAddress, SubmitError> {
+        if *options != CodexCreateOptions::default() {
+            return Err(SubmitError::DefinitelyNotSent { reason: "unsupported create options".into() });
+        }
+        self.create_root_bounded(key, specification)
+    }
     fn create_root_bounded(
         &self,
         request_key: &str,
@@ -297,7 +322,7 @@ impl ScopedAuthority {
         generations: &G,
         request: crate::application::target::CreateRequest<'_>,
     ) -> Result<crate::application::target::CreateResult, GateError> {
-        self.create_bound_root(identity, grants, control, issuer, generations, &request.into_payload_request())
+        self.create_bound_root(identity, grants, control, issuer, generations, &request.into_payload_request(), &CodexCreateOptions::default())
     }
 
     // Only the composite create path can introduce attachments, after checking
@@ -314,6 +339,7 @@ impl ScopedAuthority {
         issuer: &I,
         generations: &G,
         request: &crate::application::target::CreateRequest<'_, SendPayload<'_>>,
+        options: &CodexCreateOptions,
     ) -> Result<crate::application::target::CreateResult, GateError> {
         use crate::{
             application::target::CreateResult,
@@ -340,7 +366,7 @@ impl ScopedAuthority {
         if held {
             return Err(GateError::Invalid);
         }
-        let payload = create_payload_binding(instance, specification);
+        let payload = options.payload_hash(instance, specification);
         // Recovery of an existing exact request is observational. Quarantine
         // must prevent a fresh intent and native creation, never replay one.
         let existing: Option<String> = writer.connection().query_row(
@@ -407,7 +433,7 @@ impl ScopedAuthority {
         {
             return Ok(CreateResult::Existing);
         }
-        let address = match control.create_root_bounded(request.request_key, specification.text)
+        let address = match control.create_root_with_options(request.request_key, specification.text, options)
         {
             Err(SubmitError::DefinitelyNotSent { reason }) => {
                 writer

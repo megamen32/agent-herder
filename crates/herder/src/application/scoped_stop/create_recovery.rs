@@ -1,7 +1,6 @@
 //! Read the existing create outcome without reissuing native create.
 use super::{GateError, ScopedAuthority};
 use crate::{
-    application::reconcile::create_payload_binding,
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource},
     domain::adapter::SendPayload,
     domain::address::{InstanceRef, SessionAddress, SessionRef},
@@ -48,6 +47,19 @@ impl ScopedAuthority {
         request_key: &str,
         specification: impl Into<SendPayload<'a>>,
     ) -> Result<RecoveredCreate, GateError> {
+        self.recover_create_with_options(identity, grants, instance, request_key, specification,
+            &super::CodexCreateOptions::default())
+    }
+
+    pub(super) fn recover_create_with_options<'a>(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        instance: &InstanceRef,
+        request_key: &str,
+        specification: impl Into<SendPayload<'a>>,
+        options: &super::CodexCreateOptions,
+    ) -> Result<RecoveredCreate, GateError> {
         let target = serde_json::to_string(instance).map_err(|_| GateError::Invalid)?;
         identity
             .authorize(
@@ -63,7 +75,7 @@ impl ScopedAuthority {
         if request_key.is_empty() || specification.is_empty() {
             return Err(GateError::Invalid);
         }
-        let payload = create_payload_binding(instance, specification);
+        let payload = options.payload_hash(instance, specification);
         let (_guard, writer) = self.lock()?;
         let row:Option<(String,String,String,Option<String>,Option<String>)>=writer.connection().query_row(
             "SELECT i.payload_hash,i.state,i.task_id,i.native_receipt,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3",

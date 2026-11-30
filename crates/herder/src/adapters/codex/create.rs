@@ -51,18 +51,28 @@ impl CodexCreateControl {
     /// field. The specification remains bound in the core intent; this port
     /// never guesses that it should become an initial user message.
     fn create_address(&self, request_key: &str) -> Result<SessionAddress, SubmitError> {
+        self.create_with_options(request_key, &Default::default())
+    }
+
+    fn create_with_options(&self, request_key: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
         if request_key.is_empty() || request_key.len() > 4096 {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid create request key".into(),
             });
         }
-        let Some(cwd) = self.cwd.to_str() else {
+        if let Some(path) = &options.cwd {
+            let path = std::path::Path::new(path);
+            if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+                return Err(SubmitError::DefinitelyNotSent { reason: "canonical target directory required".into() });
+            }
+        }
+        let Some(cwd) = options.cwd.as_deref().or_else(|| self.cwd.to_str()) else {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid create working directory".into(),
             });
         };
 
-        let address = self.control.start_thread(cwd)?;
+        let address = self.control.start_thread_with_options(cwd, options)?;
         if address.instance != *self.control.instance()
             || address.native_session_id.is_empty()
             || address.native_session_id.len() > 4096
@@ -103,6 +113,9 @@ impl NativeCreateControl for CodexCreateControl {
 impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateControl {
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
+    }
+    fn create_root_with_options(&self, key: &str, _: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+        self.create_with_options(key, options)
     }
     fn create_root_bounded(
         &self,

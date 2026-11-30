@@ -3689,6 +3689,12 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
         fn instance(&self) -> &InstanceRef {
             &self.instance
         }
+        fn create_root_with_options(&self, key: &str, prompt: &str, options: &herder::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+            assert_eq!(options.cwd.as_deref(), Some("/work/approved-by-owner"));
+            assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(options.service_tier.as_deref(), Some("normal"));
+            self.create_root_bounded(key, prompt)
+        }
         fn create_root_bounded(
             &self,
             _: &str,
@@ -3876,7 +3882,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     policy.clone(),
                     "9999-12-31T23:59:59Z".into(),
                 )
-                .unwrap(),
+                .unwrap().with_codex_owner("alice".into(), false),
                 db: f.db.clone(),
                 gate: f.gate.clone(),
                 instance: target.instance,
@@ -3905,9 +3911,9 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
             let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","request_key":"key"}}});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","reasoningEffort":"low","serviceTier":"normal","request_key":"key"}}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","request_key":"key"}}})).await;
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","reasoningEffort":"low","serviceTier":"normal","request_key":"key"}}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
@@ -4019,7 +4025,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "confirmed"
                 );
             }
-            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"changed prompt","request_key":"key"}}})).await;
+            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","reasoningEffort":"low","serviceTier":"normal","request_key":"key"}}})).await;
             assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
             let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
             let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
@@ -4517,7 +4523,16 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
 }
 
 #[tokio::test]
-async fn create_wire_reports_actionable_input_errors_without_effect_or_echo() {
+async fn restricted_owner_create_reports_actionable_input_errors_without_effect_or_echo() {
+    check_restricted_create("alice", true).await;
+}
+
+#[tokio::test]
+async fn delegated_instance_writer_cannot_select_owner_cwd() {
+    check_restricted_create("other-owner", false).await;
+}
+
+async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     use herder::{
         application::scoped_stop::{
             create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
@@ -4576,7 +4591,7 @@ async fn create_wire_reports_actionable_input_errors_without_effect_or_echo() {
             Arc::new(NoAdditionalGrant),
             "9999-12-31T23:59:59Z".into(),
         )
-        .unwrap(),
+        .unwrap().with_codex_owner(owner.into(), restrict_cwd),
     );
     let server = ScopedTaskServer::new(identity(), grants(), authority.clone(), app.clone());
     let (client, io) = tokio::io::duplex(65536);

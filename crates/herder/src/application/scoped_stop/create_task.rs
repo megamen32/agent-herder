@@ -2,7 +2,7 @@
 //! This uses the existing tasks table, not a second store or queue.
 use super::{GateError, ScopedAuthority, create_prompt::CreatePromptOutcome};
 use crate::{
-    application::reconcile::{ReceiptBinding, StoredReceipt, create_payload_binding, load_native_receipt},
+    application::reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::address::{InstanceRef, NodeRef, SessionAddress},
     domain::adapter::SendPayload,
@@ -142,6 +142,7 @@ impl ScopedAuthority {
         delivery_task: &str,
         root_intent_id: &str,
         specification: SendPayload<'_>,
+        options: &super::CodexCreateOptions,
         outcome: CreatePromptOutcome,
     ) -> Result<String, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
@@ -155,7 +156,7 @@ impl ScopedAuthority {
                 Action::Write,
             )
             .map_err(|_| GateError::Invalid)?;
-        let payload_hash = create_payload_binding(instance, specification);
+        let payload_hash = options.payload_hash(instance, specification);
         let (status, session, child, body) = match outcome {
             CreatePromptOutcome::CreatePending => ("working", None, None, None),
             CreatePromptOutcome::CreateUnknown => (

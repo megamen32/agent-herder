@@ -769,6 +769,9 @@ fn transport_failure(e: AhapError) -> SubmitError {
         AhapError::BrowserSendUnconfirmed(diagnostic) => {
             SubmitError::BrowserOutcomeUnknown(diagnostic)
         }
+        AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
+            reason: "invalid target directory or Codex settings".into(),
+        },
         AhapError::CodexCreateQuotaNotSubmitted => SubmitError::DefinitelyNotSent {
             reason: "Codex quota guard rejected thread/start before native submission".into(),
         },
@@ -791,18 +794,32 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     fn initial_delivery_mode(&self) -> SendMode {
         self.policy.initial_delivery_mode
     }
-    fn create_root_bounded(&self, key: &str, _prompt: &str) -> Result<SessionAddress, SubmitError> {
+    fn create_root_bounded(&self, key: &str, prompt: &str) -> Result<SessionAddress, SubmitError> {
+        self.create_root_with_options(key, prompt, &Default::default())
+    }
+    fn create_root_with_options(&self, key: &str, _prompt: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
         if !self.mutation_ready() || !self.client.supports("createSession") || !valid_native_id(key)
         {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid request key".into(),
             });
         }
+        let mut native = json!({"name":self.name, "cwd":self.cwd});
+        let method = if *options != Default::default() {
+            if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
+                return Err(SubmitError::DefinitelyNotSent { reason:"Codex executor lacks create options support".into() });
+            }
+            if let Some(v) = &options.model { native["model"] = json!(v); }
+            if let Some(v) = &options.cwd { native["cwd"] = json!(v); }
+            if let Some(v) = &options.reasoning_effort { native["reasoningEffort"] = json!(v); }
+            if let Some(v) = &options.service_tier { native["serviceTier"] = json!(v); }
+            "createSessionWithOptions"
+        } else { "createSession" };
         let result = self
             .client
             .call(
-                "createSession",
-                json!({"options":{"name":self.name,"cwd":self.cwd}}),
+                method,
+                json!({"options":native}),
             )
             .map_err(transport_failure)?;
         let id = result
@@ -1276,6 +1293,9 @@ for line in sys.stdin:
  with open(os.environ['TRACE'],'a') as f:f.write(m+'\n')
  if m=='initialize':v={'harness':harness,'capabilities':{'methods':['init','sendMessage','getSession','getSessionMessages','getRecoveryBoundary']+([] if os.environ['MODE']=='no_create' else ['createSession']),'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
  elif m=='init':v=None
+ elif m=='createSessionWithOptions':
+  with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
+  v={'id':session,'harness':harness}
  elif m=='createSession':v={'id':session,'harness':harness}
  elif m=='getSession':v={'id':session,'harness':harness,'status':'idle'}
  elif m=='getRecoveryBoundary':v=({'id':session,'status':'failed','turnId':'failed-turn','inputItemId':'latest-user','startedAtMs':int(time.time()*1000)} if harness=='chatgpt' and os.environ['MODE']=='recovery' else None)
@@ -1303,6 +1323,7 @@ for line in sys.stdin:
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
+ if m=='initialize' and os.environ['MODE']=='owner-options':v['capabilities']['methods'].append('createSessionWithOptions')
  if m=='initialize' and automatic:v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
  if m=='initialize' and harness in ('chatgpt','zai'):v['capabilities']['nativeProtocol']='direct-cdp'
  if m=='initialize' and os.environ['MODE']=='upload-marker':v['capabilities'].update({'nativeProtocol':'direct-cdp','browserFeatures':{'attachments':True}})
@@ -1444,6 +1465,25 @@ for line in sys.stdin:
         assert!(!fs::read_to_string(fixture.0.join("trace")).unwrap().lines().any(|line| line == "sendMessage"));
     }
 
+    #[test]
+    fn remote_codex_create_options_reach_only_a_capable_executor() {
+        let options = crate::application::scoped_stop::CodexCreateOptions {
+            model: Some("gpt-6.2-sol".into()),
+            cwd: Some("/target/project".into()),
+            reasoning_effort: Some("low".into()),
+            service_tier: Some("normal".into()),
+        };
+        let (old, legacy) = setup_with_policy("success", "codex", SendMode::Queue, "thread").unwrap();
+        assert!(matches!(legacy.create_root_with_options("key", "", &options),
+            Err(SubmitError::DefinitelyNotSent { .. })));
+        assert!(!fs::read_to_string(old.0.join("trace")).unwrap().contains("createSession"));
+
+        let (current, adapter) = setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
+        let address = adapter.create_root_with_options("key", "", &options).unwrap();
+        assert_eq!(address.native_session_id, "thread");
+        let wire: Value = serde_json::from_slice(&fs::read(current.0.join("trace.create")).unwrap()).unwrap();
+        assert_eq!(wire, json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"}));
+    }
     #[tokio::test]
     async fn existing_session_send_does_not_require_create_capability() {
         let (f, b) = setup("no_create");

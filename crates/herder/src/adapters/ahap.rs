@@ -29,6 +29,7 @@ pub enum AhapError {
     /// Exact Codex createSession quota guard receipt before native thread/start.
     /// Carries no remote diagnostic text and grants no replay authority.
     CodexCreateQuotaNotSubmitted,
+    CodexInvalidCreateOptions,
     Protocol,
     Initialization {
         phase: &'static str,
@@ -159,7 +160,7 @@ fn writes(mut input: ChildStdin, rx: Receiver<(Vec<u8>, mpsc::SyncSender<Result<
 }
 fn codex_create_quota_not_submitted(harness: &str, method: &str, error: &Value) -> bool {
     // The method/harness are local call context, never selected by error.data.
-    if harness != "codex" || method != "createSession" {
+    if harness != "codex" || !matches!(method, "createSession" | "createSessionWithOptions") {
         return false;
     }
     let Some(error) = error.as_object() else {
@@ -178,7 +179,7 @@ fn codex_create_quota_not_submitted(harness: &str, method: &str, error: &Value) 
         && data.get("notSubmitted").and_then(Value::as_bool) == Some(true)
         && data.get("retryable").and_then(Value::as_bool) == Some(false)
         && data.get("code").and_then(Value::as_str) == Some("codex_quota_guard")
-        && data.get("method").and_then(Value::as_str) == Some("createSession")
+        && data.get("method").and_then(Value::as_str) == Some(method)
         && data.get("operation").and_then(Value::as_str) == Some("thread/start")
         && matches!(
             data.get("reason").and_then(Value::as_str),
@@ -308,6 +309,10 @@ fn rpc(
                     && codex_create_quota_not_submitted(harness, method, &object["error"])
                 {
                     AhapError::CodexCreateQuotaNotSubmitted
+                } else if harness == "codex" && method == "createSessionWithOptions"
+                    && object["error"]["code"] == -32602
+                    && matches!(object["error"]["message"].as_str(), Some("canonical target directory required" | "invalid Codex create settings")) {
+                    AhapError::CodexInvalidCreateOptions
                 } else if let Some(diagnostic) = browser_send_unconfirmed(harness, method, &object["error"]) {
                     AhapError::BrowserSendUnconfirmed(diagnostic)
                 } else {

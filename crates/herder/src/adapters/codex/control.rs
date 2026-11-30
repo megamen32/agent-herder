@@ -210,6 +210,10 @@ impl CodexControl {
     /// Create one empty native thread. `thread/start` has no request-key field;
     /// any uncertain result must remain UNKNOWN and must not be replayed.
     pub fn start_thread(&self, cwd: &str) -> Result<SessionAddress, SubmitError> {
+        self.start_thread_with_options(cwd, &Default::default())
+    }
+
+    pub(super) fn start_thread_with_options(&self, cwd: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
         if cwd.trim().is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Codex thread cwd is empty".into(),
@@ -221,9 +225,15 @@ impl CodexControl {
             .map_err(|_| SubmitError::DefinitelyNotSent {
                 reason: "Codex control connection is busy or unavailable".into(),
             })?;
-        let result = state
-            .connection
-            .request("thread/start", json!({"cwd": cwd}), self.timeout);
+        let mut params = json!({"cwd": cwd});
+        if let Some(model) = &options.model { params["model"] = json!(model); }
+        if let Some(effort) = &options.reasoning_effort {
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
+        if let Some(tier) = &options.service_tier {
+            params["serviceTier"] = json!(if tier == "normal" { "default" } else { tier.as_str() });
+        }
+        let result = state.connection.request("thread/start", params, self.timeout);
         let result = match result {
             Ok(result) => result,
             Err(error) => return Err(map_rpc_error(error)),

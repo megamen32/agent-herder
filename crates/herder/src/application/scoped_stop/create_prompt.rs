@@ -161,6 +161,31 @@ where
     D: BoundedNativeHandoff,
     P: FreshSessionGrantPolicy,
 {
+    create_with_options(authority, identity, grants, creator, issuer, generations, reader, delivery,
+        policy, request, &super::CodexCreateOptions::default()).await
+}
+
+pub(super) async fn create_with_options<'a, C, I, G, N, D, P>(
+    authority: &ScopedAuthority,
+    identity: &ConnectionIdentity,
+    grants: &[Grant],
+    creator: &C,
+    issuer: &I,
+    generations: &G,
+    reader: &N,
+    delivery: &D,
+    policy: &P,
+    request: CreateRequest<'a, impl Into<SendPayload<'a>>>,
+    options: &super::CodexCreateOptions,
+) -> Result<CreatePromptOutcome, GateError>
+where
+    C: BoundedFreshRootCreate,
+    I: SessionRefIssuer,
+    G: ScopeGenerationIssuer,
+    N: NativeSessionReader,
+    D: BoundedNativeHandoff,
+    P: FreshSessionGrantPolicy,
+{
     let Caller::Principal(principal) = identity.caller() else {
         return Err(GateError::Invalid);
     };
@@ -175,12 +200,12 @@ where
         delivery_identifiers(&principal.id, instance, request.request_key)?;
     // Recovery is read-only and is allowed even when a global hold prevents
     // new create. Only an absent record may enter the native create path.
-    let recovered = authority.recover_fresh_create(
+    let recovered = authority.recover_create_with_options(
         identity,
         grants,
         instance,
         request.request_key,
-        payload,
+        payload, options,
     )?;
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
@@ -198,7 +223,7 @@ where
                 creator,
                 issuer,
                 generations,
-                &request,
+                &request, options,
             ) {
                 Err(GateError::IdempotencyConflict) => return Ok(CreatePromptOutcome::Conflict),
                 result => result?,
@@ -209,12 +234,12 @@ where
                     return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
                 }
                 CreateResult::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
-                CreateResult::Existing => match authority.recover_fresh_create(
+                CreateResult::Existing => match authority.recover_create_with_options(
                     identity,
                     grants,
                     instance,
                     request.request_key,
-                    payload,
+                    payload, options,
                 )? {
                     RecoveredCreate::Created { session, .. } => session,
                     RecoveredCreate::DefinitelyNotSent { .. } => {

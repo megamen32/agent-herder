@@ -3,7 +3,7 @@ use crate::{
     application::{
         scoped_stop::{
             BoundedFreshRootCreate, BoundedNativeHandoff, GateError, ScopeGenerationIssuer, ScopedAuthority,
-            create_prompt::{FreshSessionGrantPolicy, create_with_prompt, delivery_identifiers},
+            create_prompt::{FreshSessionGrantPolicy, create_with_options, delivery_identifiers},
         },
         target::{CreateRequest, SessionRefIssuer},
     },
@@ -47,6 +47,7 @@ fn input_error(
 pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
+    owner: Option<(String, bool)>,
     grants: Vec<Grant>,
     creator: Arc<C>,
     issuer: Arc<I>,
@@ -57,6 +58,10 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     retain_until: String,
 }
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
+    pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
+        self.owner = Some((principal, restrict_cwd));
+        self
+    }
     pub fn new(
         authority: Arc<ScopedAuthority>,
         instance_ref: String,
@@ -73,6 +78,7 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
             return Err(());
         }
         Ok(Self {
+            owner: None,
             authority,
             instance_ref,
             grants,
@@ -103,7 +109,7 @@ where
         Box::pin(async move {
             let catalog::Request::Create(catalog::Create::Create {
                 instance_ref,
-                project_ref,
+                project_ref, model, reasoning_effort, service_tier,
                 prompt,
                 attachments,
                 request_key,
@@ -146,7 +152,8 @@ where
                     "Select the authorized instance reference from discovery and retry.",
                 ));
             }
-            if project_ref.is_some() {
+            let owner = self.owner.as_ref().filter(|(id, _)| id == &principal.id.0);
+            if project_ref.is_some() && !matches!(owner, Some((_, false))) {
                 return Some(input_error(
                     "project_unsupported",
                     "project_ref",
@@ -155,6 +162,25 @@ where
                     "Omit project_ref and retry, or select an application that supports project-scoped creation.",
                 ));
             }
+            if project_ref.as_ref().is_some_and(|p| !std::path::Path::new(p).is_absolute()
+                || p.len() > 4096 || p.chars().any(char::is_control) || p.split('/').any(|s| s == "..")) {
+                return Some(input_error("invalid_cwd", "project_ref", "invalid working directory",
+                    "absolute target directory", "Use an absolute existing path without traversal."));
+            }
+            if model.as_deref().is_some_and(|s| owner.is_none() || s.is_empty() || s.len() > 128
+                || !s.as_bytes()[0].is_ascii_alphanumeric() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
+                return Some(input_error("invalid_model", "model", "invalid Codex model", "protected route model",
+                    "Select the model supported by the owner binding."));
+            }
+            if reasoning_effort.as_deref().is_some_and(|s| owner.is_none() || !matches!(s, "none"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra")) {
+                return Some(input_error("invalid_reasoning_effort", "reasoningEffort", "unsupported reasoning effort",
+                    "Codex reasoning effort", "Choose a supported effort for the Codex owner."));
+            }
+            if service_tier.as_deref().is_some_and(|s| owner.is_none() || !matches!(s, "normal"|"fast")) {
+                return Some(input_error("invalid_service_tier", "serviceTier", "unsupported service tier",
+                    "normal or fast", "Choose a supported tier for the Codex owner."));
+            }
+            let options = super::CodexCreateOptions { cwd: project_ref, model, reasoning_effort, service_tier };
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
@@ -230,7 +256,7 @@ where
                     .build()
                     .map_err(|_| GateError::Unavailable)?;
                 let outcome = runtime
-                    .block_on(create_with_prompt(
+                    .block_on(create_with_options(
                         &authority,
                         &identity,
                         &grants,
@@ -247,7 +273,7 @@ where
                             specification: payload,
                             now: &now,
                             retain_until: &retain,
-                        },
+                        }, &options,
                     ))?;
                 authority
                     .record_create_task(
@@ -256,7 +282,7 @@ where
                         &instance,
                         &child,
                         &intent,
-                        payload,
+                        payload, &options,
                         outcome,
                     )
             })

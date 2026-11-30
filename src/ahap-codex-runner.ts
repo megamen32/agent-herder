@@ -1,4 +1,6 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
+import { realpath, stat } from "node:fs/promises";
+import { efforts } from "./effort-tier-policy.js";
 import { createInterface } from "node:readline";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +13,7 @@ type RpcId = string | number;
 interface RpcRequest { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown }
 type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose"> & Partial<Pick<CodexAppServerAdapter, "archiveSession">> & LegacyReadPort;
 
-const METHODS = ["init", "createSession", "sendMessage", "getSession", "getSessionMessages"];
+const METHODS = ["init", "createSession", "createSessionWithOptions", "sendMessage", "getSession", "getSessionMessages"];
 const CONTROL_CAPABILITIES = {
   cancelTurn: false, detach: false, resume: false, terminate: false,
   recover: false, fork: false, modelSwitch: false, subagents: false,
@@ -84,13 +86,27 @@ export async function serveCodexAhap(
       switch (request.method) {
         case "init":
           await adapter.init(); result = null; break;
-        case "createSession": {
+        case "createSession":
+        case "createSessionWithOptions": {
           if (!isCreateOptions(params.options)) {
             error(id, -32602, "createSession requires name, absolute cwd, and restricted permissions");
             continue;
           }
           if (instanceModel && params.options.model !== undefined && params.options.model !== instanceModel) {
             error(id, -32602, "model conflicts with protected instance route"); continue;
+          }
+          if (request.method === "createSessionWithOptions") {
+            const {cwd, reasoningEffort, serviceTier} = params.options;
+            if (reasoningEffort !== undefined && !efforts.includes(reasoningEffort)
+              || serviceTier !== undefined && serviceTier !== "normal" && serviceTier !== "fast") {
+              error(id, -32602, "invalid Codex create settings");
+              continue;
+            }
+            const canonical = await realpath(cwd).catch(() => undefined);
+            if (canonical !== cwd || !await stat(cwd).then(s => s.isDirectory()).catch(() => false)) {
+              error(id, -32602, "canonical target directory required");
+              continue;
+            }
           }
           result = await adapter.createSession({ ...params.options, ...(instanceModel ? { model: instanceModel } : {}), fullAccess: false });
           break;
@@ -141,11 +157,11 @@ export async function serveCodexAhap(
     } catch (cause) {
       // Only this typed pre-admission guard proves that thread creation was not sent.
       // Never infer safety from an error name, message, or duck-typed receipt.
-      if (request.method === "createSession" && cause instanceof CodexQuotaBlockedError
+      if ((request.method === "createSession" || request.method === "createSessionWithOptions") && cause instanceof CodexQuotaBlockedError
         && cause.operation === "thread/start" && QUOTA_DENIAL_REASONS.has(cause.decision.reason)) {
         error(id, -32000, "Codex quota guard blocked session creation before submission", {
           outcome: "not_submitted", admitted: false, notSubmitted: true, retryable: false,
-          code: "codex_quota_guard", method: "createSession", operation: "thread/start", reason: cause.decision.reason,
+          code: "codex_quota_guard", method: request.method, operation: "thread/start", reason: cause.decision.reason,
         });
         continue;
       }
@@ -153,7 +169,7 @@ export async function serveCodexAhap(
         error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "sendMessage" || request.method === "createSession") : undefined);
         continue;
       }
-      const mutation = request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession";
+      const mutation = request.method === "createSessionWithOptions" || request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession";
       error(id, -32000, "Codex adapter call failed", adapterFailureContext(request.method, mutation));
     }
   }
