@@ -202,6 +202,14 @@ def snapshot_dropin(path: Path, required: bool) -> dict | None:
 
 
 def live_restore_point(args: argparse.Namespace, rollout, owner, sha: str) -> dict:
+    deadline = time.monotonic() + 20
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise RuntimeError("restore_point_live_unhealthy:deadline")
+        return seconds
+
     def capture():
         entrypoint = release_entrypoint(args.catalog, sha)
         config, config_mode = read_snapshot_file(args.catalog / "node-config.json")
@@ -214,13 +222,11 @@ def live_restore_point(args: argparse.Namespace, rollout, owner, sha: str) -> di
         exec_start = [line for line in base64.b64decode(systemd["contentBase64"]).decode().splitlines()
                       if line.startswith("ExecStart=")]
         expected = [node.get("nodeBin"), str(entrypoint)]
-        identity = owner.owner_process_identity(args.unit)
+        identity = owner.owner_process_identity(args.unit, timeout=min(5, remaining()))
         if (not isinstance(expected[0], str) or not Path(expected[0]).is_absolute()
                 or not identity or list(identity[2]) != expected
                 or exec_start != ["ExecStart=", "ExecStart=" + " ".join(map(rollout.systemd_exec_argument, expected))]):
             raise RuntimeError("restore_point_systemd_process_mismatch")
-        if not owner.owner_listens(identity[0], args.port):
-            raise RuntimeError("restore_point_live_unhealthy")
         prior = previous_rollback_pair(args, sha)
         return identity, {"version": 1, "mode": "live-noop", "unit": args.unit, "sourceSha": sha,
                           "supersedesConfigBackup": prior["configBackup"], "previousRollback": prior,
@@ -228,12 +234,32 @@ def live_restore_point(args: argparse.Namespace, rollout, owner, sha: str) -> di
                           "systemd": systemd, "canonicalRuntimeDropIn": canonical}
 
     identity, snapshot = capture()
-    for endpoint in ("/api/sessions?quick=1&limit=1", "/api/automation/launch-policy"):
-        if rollout.http_status(f"http://127.0.0.1:{args.port}{endpoint}", timeout=5) != 200:
-            raise RuntimeError("restore_point_live_unhealthy")
-    if capture() != (identity, snapshot):
-        raise RuntimeError("restore_point_live_changed")
-    return snapshot
+    retryable_http = {0, 408, 425, 429, 500, 502, 503, 504}
+
+    def confirm_generation():
+        if capture() != (identity, snapshot):
+            raise RuntimeError("restore_point_live_changed")
+
+    for attempt in range(3):
+        if attempt:
+            time.sleep(min(0.5, remaining()))
+            confirm_generation()
+        reason = "main_pid_listener_missing"
+        if not owner.owner_listens(identity[0], args.port):
+            continue
+        for endpoint in ("/api/sessions?quick=1&limit=1", "/api/automation/launch-policy"):
+            status = rollout.http_status(f"http://127.0.0.1:{args.port}{endpoint}", timeout=min(5, remaining()))
+            if status != 200:
+                reason = f"http:{endpoint.split('?')[0]}:{status}"
+                if status not in retryable_http:
+                    raise RuntimeError(f"restore_point_live_unhealthy:{reason}")
+                break
+        else:
+            confirm_generation()
+            if owner.owner_listens(identity[0], args.port):
+                remaining()
+                return snapshot
+    raise RuntimeError(f"restore_point_live_unhealthy:{reason}")
 
 
 def owned_release_gate(args: argparse.Namespace):

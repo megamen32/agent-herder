@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -162,6 +163,67 @@ class RestorePointTests(unittest.TestCase):
         self.owner.side_effect = [identity, (42, "1235", identity[2])]
         with self.assertRaisesRegex(RuntimeError, "restore_point_live_changed"):
             self.refresh("--apply")
+        self.assertFalse(self.baseline.exists())
+
+    def test_listener_census_tolerates_an_unrelated_closed_fd(self):
+        fd = self.proc / "42/fd"
+        fd.mkdir(parents=True)
+        (fd / "3").symlink_to("socket:[12345]")
+        (fd / "4").symlink_to("socket:[67890]")
+        net = self.proc / "42/net"
+        net.mkdir()
+        (net / "tcp").write_text("header\n0: 0100007F:4963 00000000:0000 0A 0:0 0:0 0 0 0 12345\n")
+        readlink = os.readlink
+
+        def read_racing_fd(path):
+            if path == fd / "4":
+                raise FileNotFoundError(path)
+            return readlink(path)
+
+        # Exercise the real listener census, independently of the CLI fixture.
+        module = importlib.util.module_from_spec(owner.__spec__)
+        owner.__spec__.loader.exec_module(module)
+        with patch.object(module, "Path", return_value=self.proc), patch.object(module.os, "readlink", read_racing_fd):
+            self.assertTrue(module.owner_listens(42, 18787))
+
+    def test_flaky_listener_and_http_require_one_fully_healthy_attempt(self):
+        self.listener.side_effect = [False, True, True, True]
+        self.http.side_effect = [200, 503, 200, 200]
+        with patch.object(dev.time, "sleep") as sleep:
+            self.assertEqual(self.refresh("--apply")["state"], "recorded")
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.http.call_count, 4)
+
+    def test_persistently_unhealthy_retains_last_probe_diagnosis(self):
+        self.http.return_value = 503
+        with patch.object(dev.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "restore_point_live_unhealthy:http:/api/sessions:503"):
+                self.refresh("--apply")
+        self.assertEqual(self.http.call_count, 3)
+        self.assertFalse(self.baseline.exists())
+
+    def test_main_pid_change_after_transient_failure_is_never_retried(self):
+        pid, start, argv = self.owner.return_value
+        self.owner.side_effect = [(pid, start, argv), (pid + 1, start, argv)]
+        self.http.side_effect = [503, 200, 200]
+        with patch.object(dev.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "restore_point_live_changed"):
+                self.refresh("--apply")
+        self.assertEqual(self.http.call_count, 1)
+        self.assertFalse(self.baseline.exists())
+
+    def test_deadline_rejects_even_a_late_healthy_response(self):
+        clock = [100.0]
+        def slow_probe(url, *, timeout):
+            self.assertLessEqual(timeout, 5)
+            clock[0] = 121.0
+            return 200
+
+        self.http.side_effect = slow_probe
+        with patch.object(dev.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(RuntimeError, "restore_point_live_unhealthy:deadline"):
+                self.refresh("--apply")
+        self.assertEqual(self.http.call_count, 1)
         self.assertFalse(self.baseline.exists())
 
     def test_noop_rollback_then_normal_rollback_after_promotion(self):

@@ -556,11 +556,11 @@ def prepare_owner_area(catalog: Path, release: Path, working_directory: str) -> 
                if takeover.get("moved") else ""))
 
 
-def owner_process_identity(unit: str):
+def owner_process_identity(unit: str, *, timeout: float = 5):
     """Read the service's actual process, not its configured ExecStart."""
     try:
         result = subprocess.run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"],
-                                capture_output=True, text=True, timeout=5, check=False)
+                                capture_output=True, text=True, timeout=timeout, check=False)
         if result.returncode != 0:
             return None
         pid = int(result.stdout.strip())
@@ -579,7 +579,13 @@ def owner_listens(pid: int, port: int) -> bool:
     """An unrelated old HTTP listener must not certify the new generation."""
     try:
         proc = Path("/proc") / str(pid)
-        sockets = {os.readlink(fd) for fd in (proc / "fd").iterdir()}
+        sockets = set()
+        for fd in (proc / "fd").iterdir():
+            try:
+                sockets.add(os.readlink(fd))
+            except FileNotFoundError:
+                # A different request can close its socket during this census.
+                continue
         for table in ("tcp", "tcp6"):
             for row in (proc / "net" / table).read_text().splitlines()[1:]:
                 fields = row.split()
