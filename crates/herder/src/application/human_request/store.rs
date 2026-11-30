@@ -58,7 +58,7 @@ impl Store {
             .query_row(
                 "SELECT question,resolution,receipt,EXISTS(SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1) FROM requests WHERE scope=?1 AND id=?2",
                 params![namespace, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|_| "store_unavailable")?
