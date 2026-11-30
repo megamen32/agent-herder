@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+pub mod coordinator;
 pub mod notes;
 pub mod project_memory;
 
