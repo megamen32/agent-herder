@@ -25,8 +25,9 @@ pub(super) async fn call(
     authority: &ScopedAuthority,
     mode: SendMode,
     writer: &dyn ApplicationPort,
+    adapter: &impl herder::domain::adapter::NativeSessionReader,
 ) -> CallToolResult {
-    match handle(identity, op, policy, authority, mode, writer).await {
+    match handle(identity, op, policy, authority, mode, writer, adapter).await {
         Ok(value) => CallToolResult::structured(value),
         Err(code) => CallToolResult::structured_error(json!({"code":code})),
     }
@@ -39,6 +40,7 @@ async fn handle(
     authority: &ScopedAuthority,
     mode: SendMode,
     writer: &dyn ApplicationPort,
+    adapter: &impl herder::domain::adapter::NativeSessionReader,
 ) -> Result<Value> {
     let Caller::Principal(principal) = identity.caller() else {
         return Err("unauthorized");
@@ -177,13 +179,21 @@ async fn handle(
                     mode,
                     session_ref: scope.session_ref.clone(),
                     request_key: key.clone(),
-                    message: continuation(&id),
+                    message: continuation(&id, &scope.session_ref),
                     sender: None,
                     settings: None,
                     attachments: None,
                 }),
             )
             .await;
+        evidence = deliver(identity, writer, lookup.clone()).await?;
+    }
+    if evidence["found"] == true && evidence["state"] != "confirmed" {
+        let task = evidence["task_ref"].as_str().ok_or("receipt_unavailable")?;
+        authority
+            .reconcile_delivery_task(identity, &grants, task, adapter)
+            .await
+            .map_err(|_| "receipt_unavailable")?;
         evidence = deliver(identity, writer, lookup).await?;
     }
     if evidence["session_ref"] != scope.session_ref

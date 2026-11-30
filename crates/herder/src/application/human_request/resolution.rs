@@ -3,9 +3,10 @@ pub fn delivery_key(request_id: &str) -> String {
 }
 
 /// Neither the opaque provider handle nor a secret answer belongs in the transcript.
-pub fn continuation(request_id: &str) -> String {
+pub fn continuation(request_id: &str, session: &str) -> String {
+    let args = serde_json::json!({"action":"get","session_ref":session,"request_id":request_id,"include_answer":true});
     format!(
-        "Human request {request_id} has been answered. Read its canonical result with human_request.get for this session."
+        "Human request {request_id} has been answered. Continue the same task. Read the canonical answer with human_request({args})."
     )
 }
 
