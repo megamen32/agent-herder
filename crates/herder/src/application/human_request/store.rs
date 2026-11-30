@@ -51,6 +51,26 @@ impl Store {
         self.get(scope, &id)
     }
 
+    /// Preserve the TS identity and any resolution already made in Rust.
+    pub fn import_pending(&self, scope: &Scope, id: &str, question: &Question) -> Result<()> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let body = serde_json::to_string(question).map_err(|_| "invalid_question")?;
+        let changed = self
+            .0
+            .execute(
+                "INSERT INTO requests(id,scope,creation_key,question) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET creation_key=excluded.creation_key
+             WHERE scope=excluded.scope AND creation_key=excluded.creation_key
+               AND question=excluded.question",
+                params![id, namespace, format!("legacy-ts:{id}"), body],
+            )
+            .map_err(|_| "store_unavailable")?;
+        if changed != 1 {
+            return Err("idempotency_conflict");
+        }
+        Ok(())
+    }
+
     pub fn get(&self, scope: &Scope, id: &str) -> Result<Record> {
         let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
         let (body, resolution, receipt, expired): (String, Option<String>, Option<String>,bool) = self

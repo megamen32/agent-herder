@@ -246,6 +246,7 @@ struct OwnerApp {
     grants: Vec<Grant>,
     policy: Arc<OwnerPolicy>,
     messages: Arc<Mutex<CodexReader>>,
+    reader: Arc<OwnerNativeReader>,
     create: Arc<dyn ApplicationPort>,
     deliver: Arc<dyn ApplicationPort>,
     resources: Option<Arc<dyn ApplicationPort>>,
@@ -261,6 +262,12 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let catalog::Request::HumanRequest(op @ catalog::HumanRequest::Get { .. }) = request {
+                return Some(super::owner_opencode::human_request::call(
+                    identity, op, &self.policy, &self.authority, SendMode::Start,
+                    self.deliver.as_ref(), self.reader.as_ref(),
+                ).await);
+            }
             let request = request.into_owner_read();
             if matches!(&request, catalog::Request::JobList(_) | catalog::Request::JobGet(_) | catalog::Request::JobCancel(_)) {
                 if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal) {
@@ -803,6 +810,7 @@ fn build_owner(
         grants: grants.clone(),
         policy: policy.clone(),
         messages,
+        reader,
         create,
         deliver,
         resources,

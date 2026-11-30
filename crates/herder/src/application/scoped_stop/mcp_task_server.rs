@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use std::{borrow::Cow, sync::Arc};
 use sha2::{Digest, Sha256};
 
+#[derive(Clone)]
 pub struct ScopedTaskServer {
     inner: NativeServer,
     identity: ConnectionIdentity,
