@@ -15,6 +15,8 @@ mod owner_zcode;
 mod owner_native_opencode;
 #[path = "owner_opencode.rs"]
 mod owner_opencode;
+#[path = "owner_claude.rs"]
+mod owner_claude;
 #[path = "owner_policy.rs"]
 mod owner_policy;
 #[path = "owner_rag.rs"]
@@ -54,6 +56,8 @@ pub async fn server(
     let registry = Arc::new(DependencyRegistry::new());
     let binding = if owner_launch::has_native_opencode_binding(&opened.owner) {
         owner_native_opencode::build(opened, registry.clone()).await?
+    } else if opened.owner.kind == "claude" {
+        owner_claude::build_with_registry(opened, registry.clone())?
     } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
         owner_opencode::build_with_registry(opened, registry.clone())?
     } else {

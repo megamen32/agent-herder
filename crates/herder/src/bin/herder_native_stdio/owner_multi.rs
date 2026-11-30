@@ -1,6 +1,6 @@
 //! Several existing AHAP instances behind one native MCP process.
 //! Each binding retains its own trusted authority, account state and grants.
-use super::{owner_launch, owner_native_opencode, owner_opencode::{self, BoundOwner}, scoped_profile::OpenedOwner,
+use super::{owner_claude, owner_launch, owner_native_opencode, owner_opencode::{self, BoundOwner}, scoped_profile::OpenedOwner,
 };
 use herder::{application::scoped_stop::create_prompt::FreshSessionGrantPolicy,
     domain::address::SessionRef,
@@ -488,6 +488,8 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
                 owner_launch::build_with_registry(profile, registry)
             } else if owner_launch::has_native_opencode_binding(&profile.owner) {
                 runtime.block_on(owner_native_opencode::build(profile, registry))
+            } else if profile.owner.kind == "claude" {
+                owner_claude::build_with_registry(profile, registry)
             } else {
                 owner_opencode::build_with_registry(profile, registry)
             };
