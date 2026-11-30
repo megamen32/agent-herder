@@ -1,4 +1,4 @@
-use super::owner_policy::OwnerPolicy;
+use super::OwnerPolicy;
 use herder::{
     application::{
         human_request::{
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, &'static str>;
 
-pub(super) async fn call(
+pub(crate) async fn call(
     identity: &ConnectionIdentity,
     op: HumanRequest,
     policy: &OwnerPolicy,
