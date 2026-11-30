@@ -4,7 +4,7 @@ use rmcp::{
     ErrorData, Peer, RoleClient, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-        GetSkillRequestParams, GetTaskParams, Implementation, ListToolsResult,
+        GetSkillRequestParams, GetTaskParams, Implementation, ListResourcesResult, ListResourceTemplatesResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
         ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
     },
@@ -112,15 +112,40 @@ impl ServerHandler for LegacyEdge {
                 Some(Value::String(kind)) if kind == "object" => {}
                 Some(_) => return Err(ErrorData::internal_error("Native tool input schema is not an object", None)),
             }
+            // Claude filters tools with a top-level union. A local reference
+            // keeps the complete variant schemas and their original $defs.
+            if let Some(variants) = schema.remove("oneOf") {
+                let definitions = schema.entry("$defs").or_insert_with(|| json!({}))
+                    .as_object_mut().ok_or_else(|| ErrorData::internal_error("Invalid native schema definitions", None))?;
+                let mut key = String::from("LegacyToolArguments");
+                while definitions.contains_key(&key) {
+                    key.push('_');
+                }
+                definitions.insert(key.clone(), json!({"oneOf": variants}));
+                schema.insert("$ref".into(), json!(format!("#/$defs/{key}")));
+            }
         }
         if listing.next_cursor.is_none() {
             listing.tools.extend(LEGACY_TOOLS.iter().filter(|name| self.helper_available(name)).map(|name| helper_tool(name)));
         }
+        crate::contract::project_catalog(&mut listing.tools);
         Ok(listing)
     }
 
     async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         bounded(ctx, self.forward_tool(request)).await
+    }
+
+    async fn list_resources(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.list_resources(request).await.map_err(|_| ErrorData::internal_error("Resource listing failed", None))
+        }).await
+    }
+
+    async fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.list_resource_templates(request).await.map_err(|_| ErrorData::internal_error("Resource template listing failed", None))
+        }).await
     }
 
     async fn read_resource(&self, request: ReadResourceRequestParams, ctx: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {

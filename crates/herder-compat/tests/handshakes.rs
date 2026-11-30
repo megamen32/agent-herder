@@ -12,6 +12,23 @@ use rmcp::{
 };
 use tokio::process::Command;
 
+fn assert_legacy_schema(legacy: &Tool, native: &Tool) {
+    assert_eq!(legacy.name, native.name);
+    let mut actual = (*legacy.input_schema).clone();
+    assert!(!actual.contains_key("oneOf"));
+    let reference = actual.remove("$ref").unwrap();
+    let name = reference.as_str().unwrap().strip_prefix("#/$defs/").unwrap();
+    let defs = actual["$defs"].as_object_mut().unwrap();
+    let union = defs.remove(name).unwrap();
+    if defs.is_empty() && !native.input_schema.contains_key("$defs") {
+        actual.remove("$defs");
+    }
+    actual.insert("oneOf".into(), union["oneOf"].clone());
+    let mut expected = (*native.input_schema).clone();
+    expected.insert("type".into(), serde_json::json!("object"));
+    assert_eq!(actual, expected);
+}
+
 #[derive(Clone)]
 struct NativeProbe;
 
@@ -71,9 +88,7 @@ async fn native_and_legacy_handshakes_keep_their_explicit_protocol_versions() {
     assert_eq!(downstream_version, ProtocolVersion::V_2025_06_18);
     let original = native_client.peer().list_tools(None).await.unwrap();
     let forwarded = legacy_client.peer().list_tools(None).await.unwrap();
-    let mut expected = (*original.tools[0].input_schema).clone();
-    expected.insert("type".into(), serde_json::json!("object"));
-    assert_eq!(*forwarded.tools[0].input_schema, expected);
+    assert_legacy_schema(&forwarded.tools[0], &original.tools[0]);
     let record = serde_json::json!({
         "probe": "rmcp-3.9.0 in-memory wire handshake",
         "upstream_protocol": upstream_version.to_string(),
@@ -126,11 +141,7 @@ async fn real_native_stdio_endpoint_is_forwarded_without_legacy_downgrade() {
     assert!(listing.tools.iter().any(|tool| tool.name == "resource"));
     let native_listing = native_client.peer().list_tools(None).await.unwrap();
     for (legacy, native) in listing.tools.iter().zip(&native_listing.tools) {
-        assert_eq!(legacy.name, native.name);
-        let mut expected = (*native.input_schema).clone();
-        expected.insert("type".into(), serde_json::json!("object"));
-        assert_eq!(*legacy.input_schema, expected, "{}", legacy.name);
-        assert!(!legacy.input_schema["oneOf"].as_array().unwrap().is_empty());
+        assert_legacy_schema(legacy, native);
     }
 
     let record = serde_json::json!({

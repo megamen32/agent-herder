@@ -545,7 +545,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
 }
 
 /// Run the protected native owner under an OS supervisor without an MCP transport.
-pub(super) async fn run_recovery(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
+pub async fn run_recovery(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     use tokio::signal::unix::{SignalKind, signal};
 
     let owner = &opened.owner;
