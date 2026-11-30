@@ -225,9 +225,23 @@ actions!(Session {
     Register { instance_ref: String, native_session_id: String, workspace: Option<SessionWorkspace>, request_key: String },
     Workspace { session_ref: String, workspace: Option<SessionWorkspace>, request_key: String },
 });
-actions!(Create {
-    Create { instance_ref: String, project_ref: Option<String>, prompt: String, attachments: Option<Vec<InlineAttachment>>, request_key: String },
-});
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Create {
+    Create {
+        instance_ref: String,
+        #[serde(alias = "cwd")]
+        project_ref: Option<String>,
+        model: Option<String>,
+        #[serde(rename = "reasoningEffort")]
+        reasoning_effort: Option<String>,
+        #[serde(rename = "serviceTier")]
+        service_tier: Option<String>,
+        prompt: String,
+        attachments: Option<Vec<InlineAttachment>>,
+        request_key: String,
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {

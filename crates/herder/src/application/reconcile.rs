@@ -42,7 +42,7 @@ pub(crate) fn create_payload_binding(
     binding_hash("create-v1:", &bytes)
 }
 
-fn binding_hash(prefix: &str, bytes: &[u8]) -> String {
+pub(super) fn binding_hash(prefix: &str, bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(prefix.len() + 64);
     out.push_str(prefix);

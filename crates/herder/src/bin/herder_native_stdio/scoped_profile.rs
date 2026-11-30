@@ -34,6 +34,8 @@ pub struct OwnerProfile {
     pub codex_metadata_inventory: bool,
     #[serde(default)]
     pub fresh_remote_codex_authority: bool,
+    #[serde(default)]
+    pub restrict_cwd: bool,
     pub principal: String,
     pub node: String,
     pub instance: String,
@@ -713,6 +715,7 @@ mod enrollment_tests {
         OwnerProfile {
             codex_metadata_inventory: false,
             fresh_remote_codex_authority: false,
+            restrict_cwd: false,
             principal:"owner".into(),node:"node".into(),instance:"profile".into(),
             executable:"/usr/bin/node".into(),code_home:"/home/owner".into(),cwd:"/home/owner/project".into(),
             kind:"chatgpt".into(),ahap_script:Some("/opt/herder/browser.js".into()),ahap_base_url:None,

@@ -1,3 +1,4 @@
+import { observedModel } from "./codex-model-observation.js";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -12,6 +13,7 @@ interface Observations {
   providerHost: string | null;
   status: number | null;
   authPresent: boolean;
+  modelAvailability?: Awaited<ReturnType<typeof observedModel>>;
 }
 
 export function decideCodexHealth(o: Observations) {
@@ -38,7 +40,8 @@ export function healthError(health: ReturnType<typeof decideCodexHealth>) {
   }).join(" ");
 }
 
-export async function probeCodexHealth(node: string, binary: string, home: string, env: NodeJS.ProcessEnv) {
+export async function probeCodexHealth(node: string, binary: string, home: string, env: NodeJS.ProcessEnv, model?: string) {
+  let providerId = "";
   let url: URL | undefined;
   let authPresent = true;
   let healthPath = "/health";
@@ -47,6 +50,7 @@ export async function probeCodexHealth(node: string, binary: string, home: strin
     const providers = config.model_providers;
     if (config.model_provider === "opencodex") healthPath = "/readyz";
     if (providers && typeof providers === "object" && typeof config.model_provider === "string") {
+      providerId = config.model_provider;
       const provider = Object.hasOwn(providers, config.model_provider) ? Reflect.get(providers, config.model_provider) : undefined;
       if (provider && typeof provider === "object") {
         const key = provider.env_key;
@@ -65,15 +69,15 @@ export async function probeCodexHealth(node: string, binary: string, home: strin
     await response.body?.cancel();
     return response.status;
   }).catch(() => null) : null;
-  return decideCodexHealth({node,version:await versionProbe,providerHost:url?.host ?? null,status,authPresent});
+  return decideCodexHealth({...(model && {modelAvailability: await observedModel(home, providerId, model)}),node,version:await versionProbe,providerHost:url?.host ?? null,status,authPresent});
 }
 
-export type FleetCodexProbe = () => Promise<ReturnType<typeof decideCodexHealth>>;
+export type FleetCodexProbe = (model?: string) => Promise<ReturnType<typeof decideCodexHealth>>;
 export class CodexPreflightError extends Error {
   constructor(readonly health: ReturnType<typeof decideCodexHealth>) { super(healthError(health)); }
 }
 
 /** Match the ordinary app-server launcher allowlist. Never widen it to satisfy a probe. */
-export const localCodexHealth: FleetCodexProbe = () => probeCodexHealth(
-  hostname(), process.env.CODEX_BIN || "codex", process.env.CODEX_HOME || join(homedir(), ".codex"), harnessEnv(process.env)
+export const localCodexHealth: FleetCodexProbe = (model?: string) => probeCodexHealth(
+  hostname(), process.env.CODEX_BIN || "codex", process.env.CODEX_HOME || join(homedir(), ".codex"), harnessEnv(process.env), model
 );

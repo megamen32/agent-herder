@@ -78,6 +78,9 @@ impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
+    fn create_root_with_options(&self, k: &str, s: &str, options: &herder::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+        self.create.create_root_with_options(k, s, options)
+    }
     fn create_root_bounded(&self, k: &str, s: &str) -> Result<SessionAddress, SubmitError> {
         self.create.create_root_bounded(k, s)
     }
@@ -535,7 +538,8 @@ fn build_owner(
             policy.clone(),
             "9999-12-31T23:59:59Z".into(),
         )
-        .map_err(|_| "invalid create policy")?,
+        .map_err(|_| "invalid create policy")?
+        .with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
     );
     let reconciler = Arc::new(
         herder::application::scoped_stop::task_reconcile::ScopedReceiptReconciler::new(

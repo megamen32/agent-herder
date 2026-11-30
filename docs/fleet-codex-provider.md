@@ -10,7 +10,7 @@ On 30 November the protected wrapper on 100 was restored to its Terra pin. The w
 
 Today the pin enforces Terra on both session creation and message delivery. The TypeScript `create_session` accepts a model argument; the installed central Herder's `create` and `deliver` schemas expose no model argument for this route. Even if a different model reaches the AHAP runner, it rejects the request with `model conflicts with protected instance route`.
 
-Per-session selection would require an approved change to the protected binding and runner to express a three-model allow-list with Terra as the default. The central action would also need to pass the selected model through create, retain it on the session, and use it for delivery. This is a proposed change. The restoration changed only the existing binding's model field.
+Per-session selection would require an approved change to the protected binding and runner to express a three-model allow-list with Terra as the default. The branch forwards the requested model on create. A protected single-model binding still rejects another selection. Enabling all three on the installed route requires a reviewed binding and runner policy that preserves the chosen model through delivery. The restoration changed only the existing binding's model field.
 
 ## Node enrollment design
 
@@ -53,3 +53,20 @@ Backups taken before editing:
 - Server 88 account profile — /home/roomhacker/.codex/config.toml.before-ocx-astra-20261129T2144Z
 - Server 100 protected wrapper binding — /home/roomhacker/.herder-central-88-px3yalgu/remote-codex88.mjs.json.before-ocx-astra-20261129T2144Z
 - Server 100 prior documentation — /tmp/hx-fleet-codex-provider.before-88-approved-20261129T2144Z.md (also in Git at 12ccc676)
+
+## Candidate verification on 30 November
+
+The owner can supply a canonical absolute directory in `project_ref` (or `cwd`) on the Codex create action. The authenticated owner must hold the existing instance write grant. The executor checks the directory on the target node before starting the thread. Set `restrict_cwd: true` on the owner profile to require its configured directory. Delegated clients continue to create only at the configured directory.
+
+Select the task model with the create action's `model` argument. The candidate forwards it, `reasoningEffort` and `serviceTier` through the remote Codex runner. The installed codex-88 binding still pins Terra. Sol acceptance used a throwaway Sol binding, the branch runner and the existing roomhacker socket on 88.
+
+The isolated Herder created session `session:8e9e71a2ac402c591ed3a60c5a9b2ae8` on Sol with low effort and normal service tier. Its native thread was `01a229cf-c004-7a82-af97-40885df4a026`. Delivery and readback returned:
+
+```text
+PONG
+/srv/storage/projects/roomhacker/Airlock
+```
+
+For passive model evidence, call `fleet_node_info({"harness":"codex","model":"gpt-6.2-sol"})` on the selected TS executor. The probe reads bounded tails of up to four recently updated native threads for the configured provider and model. `health.modelAvailability.lastObserved` gives the latest correlated completion it found, or null when the bounded read yielded none. The observation on 88 for Sol was `answered` at 00:17:42.821 UTC. Earlier worker turns on Terra, Sol and Astra returned HTTP 503 from OpenCodex. A provider can return a healthy readiness response during a model outage. Historical model observations do not block new sessions and incur no generation charge.
+
+The production release needs the central create action and a capability-compatible runner on the executing node. The server 100 backup immediately before the earlier Terra restoration is `/home/roomhacker/.herder-central-88-px3yalgu/remote-codex88.mjs.json.before-terra-restore-20261130T000050Z`.

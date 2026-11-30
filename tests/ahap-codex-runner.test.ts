@@ -221,3 +221,26 @@ it('pins the configured Codex model for create and delivery and rejects conflict
  input.end([rpc(1,'initialize',{harness:'codex',ahapVersion:'0.1'}),rpc(2,'createSession',{options:{name:'worker',cwd:'/tmp'}}),rpc(3,'sendMessage',{id:'thread',options:{message:'work',queue:true,inputId:'once'}}),rpc(4,'createSession',{options:{name:'worker',cwd:'/tmp',model:'gpt-6.1-luna'}}),rpc(5,'sendMessage',{id:'thread',options:{message:'bad',queue:true,inputId:'other',model:'gpt-6.1-luna'}})].map(x=>JSON.stringify(x)).join('\n')+'\n');await serving;
  const replies=text.trim().split('\n').map(x=>JSON.parse(x));expect(calls).toHaveLength(2);expect(calls[0][1].model).toBe('gpt-6.1-terra');expect(calls[1][1].model).toBe('gpt-6.1-terra');expect(replies[3].error.code).toBe(-32602);expect(replies[4].error.code).toBe(-32602);
 });
+
+it("validates the requested directory on the executor before passing Codex settings to create", async () => {
+  const {mkdtemp, mkdir, symlink, rm, realpath} = await import("node:fs/promises");
+  const {tmpdir} = await import("node:os");
+  const {join} = await import("node:path");
+  const root = await realpath(await mkdtemp(join(tmpdir(),"ahap-owner-cwd-")));
+  try {
+    const cwd = join(root,"Airlock");
+    await mkdir(cwd);
+    await symlink(cwd,join(root,"alias"));
+    const options = {name:"qa", cwd, reasoningEffort:"low", serviceTier:"normal"};
+    const adapter = {createSession:vi.fn(async () => ({id:"qa",cwd,harness:"codex"}))};
+    const replies = await run(adapter,[
+      rpc(2,"createSessionWithOptions",{options:{...options,cwd:join(root,"missing")}}),
+      rpc(3,"createSessionWithOptions",{options:{...options,cwd:join(root,"alias")}}),
+      rpc(4,"createSessionWithOptions",{options})
+    ]);
+    expect(replies[0].result.capabilities.methods).toContain("createSessionWithOptions");
+    expect(replies.slice(1,3).map(r=>r.error.code)).toEqual([-32602,-32602]);
+    expect(adapter.createSession).toHaveBeenCalledExactlyOnceWith({...options,fullAccess:false});
+    expect(replies[3].result.cwd).toBe(cwd);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});

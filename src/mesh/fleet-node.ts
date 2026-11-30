@@ -160,10 +160,10 @@ export function registerFleetNodeTools(server:McpServer,deps:{adapters:Map<strin
   const resultWithReadiness=request.project===undefined?result:{...result,projectReadinessContract:'integrator-host-readiness-v1',projectExecution:receipt.state==='created'?receipt.projectExecution:undefined};
   return {structuredContent:resultWithReadiness,content:[{type:'text' as const,text:JSON.stringify(resultWithReadiness)}]};
  });
- server.registerTool('fleet_node_info',{annotations:{readOnlyHint:true},description:'Read actual local Herder host/user identity and configured session-creation capability; pass harness=codex to probe the executor before launch.',inputSchema:z.object({harness:z.literal('codex').optional(),project:z.string().trim().min(1).max(512).optional()}).strict()},async(request?:{project?:string;harness?:'codex'})=>{
+ server.registerTool('fleet_node_info',{annotations:{readOnlyHint:true},description:'Read actual local Herder host/user identity and configured session-creation capability; pass harness=codex to probe the executor before launch.',inputSchema:z.object({model:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional(),harness:z.literal('codex').optional(),project:z.string().trim().min(1).max(512).optional()}).strict()},async(request?:{project?:string;harness?:'codex';model?:string})=>{
   const project=request?.project;
   const probe=deps.adapters.get('codex')?.fleetCodexHealth;
-  const health=request?.harness==='codex' ? (await probe?.() ?? {
+  const health=request?.harness==='codex' ? (await probe?.(request?.model) ?? {
     can_run:false, reasons:['codex_executor_unavailable'], fixes:['Configure the node-owned Codex app-server adapter.']
   }) : undefined;
   const snapshot={...(health && {health}),codexPreflight:!!probe,hostId:hostname(),nativeUser:userInfo().username,platform:platform(),generation,guardedNamedCreate:true,...(deps.browserInlineAttachments?{browserInlineAttachments:true}:{}),createHarnesses:fleetHarnesses.filter(h=>typeof deps.adapters.get(h)?.createSession==='function'),...(deps.launchPolicyRevision?{launchPolicy:await deps.launchPolicyRevision()}:{})};

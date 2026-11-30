@@ -4,8 +4,9 @@ import { registerFleetNodeTools } from "../src/mesh/fleet-node.js";
 import { FleetCreateJournal } from "../src/mesh/fleet-create-journal.js";
 import { describe, expect, it, vi } from "vitest";
 import { decideCodexHealth, healthError, probeCodexHealth } from "../src/mesh/fleet-codex-health.js";
+import { lastModelTurn, observedModel } from "../src/mesh/codex-model-observation.js";
 import { createServer } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { CodexAppServerAdapter } from "../src/adapters/codex-app-server.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -100,5 +101,52 @@ env_key="PRIVATE_TEST_NAME"`);
       server.close();
       await rm(dir,{recursive:true,force:true});
     }
+  });
+});
+
+describe("passive model availability", () => {
+  const model = "gpt-6.1-terra";
+  const row = (type: string, payload: object, second = 0) => JSON.stringify({
+    type, timestamp: new Date(1000 * second).toISOString(), payload: {turn_id:"turn-a", ...payload}
+  });
+  const context = row("turn_context", {model});
+  const failure = row("event_msg", {type:"task_complete",error:{message:"unexpected status 503 Service Unavailable: private detail"}}, 1);
+  const success = row("event_msg", {type:"task_complete",last_agent_message:"private answer"}, 2);
+  it("reports the native 503 without disclosing provider prose or classifying it as quota", () => {
+    expect(lastModelTurn([context,failure].join("\n"), model)).toEqual({
+      at:new Date(1000).toISOString(), outcome:"model_unavailable", httpStatus:503
+    });
+  });
+  it("uses the newer answer and requires matching native model and turn identity", () => {
+    const lines = [context,success,failure].join("\n");
+    expect(lastModelTurn(lines,model)).toEqual({at:new Date(2000).toISOString(),outcome:"answered"});
+    expect(lastModelTurn(lines,"other")).toBeUndefined();
+    expect(lastModelTurn([context,success.replace("turn-a","turn-b")].join("\n"),model)).toBeUndefined();
+  });
+  it("queries only this provider and model and ignores paths outside the rollout roots", async () => {
+    const home = await mkdtemp(join(tmpdir(),"herder-native-observations-"));
+    try {
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(join(home,"state_5.sqlite"));
+      const sessions = join(home,"sessions");
+      await mkdir(sessions);
+      const matched = join(sessions,"matched.jsonl");
+      const other = join(sessions,"other.jsonl");
+      const outside = join(home,"outside.jsonl");
+      try {
+        db.exec("CREATE TABLE threads (model TEXT, model_provider TEXT, rollout_path TEXT, updated_at INTEGER)");
+        const add = db.prepare("INSERT INTO threads VALUES (?,?,?,?)");
+        add.run(model,"opencodex",matched,1);
+        add.run(model,"opencodex",outside,2);
+        add.run(model,"other",other,3);
+        await writeFile(matched,[context,failure].join("\n"));
+        await writeFile(other,[context,success].join("\n"));
+        await writeFile(outside,[context,success].join("\n"));
+      } finally { db.close(); }
+      expect(await observedModel(home,"opencodex",model)).toMatchObject({model,lastObserved:{outcome:"model_unavailable",httpStatus:503}});
+    } finally { await rm(home,{recursive:true,force:true}); }
+  });
+  it("returns unknown when native state is missing", async () => {
+    expect(await observedModel("/missing-codex-home","opencodex",model)).toEqual({model,lastObserved:null});
   });
 });
