@@ -119,6 +119,9 @@ pub(super) struct ReceiptCursor {
 #[path = "inventory_runtime.rs"]
 mod inventory_runtime;
 
+#[path = "models.rs"]
+mod models;
+
 pub struct CodexReader {
     connection: CodexConnection,
     instance: CodexInstance,
