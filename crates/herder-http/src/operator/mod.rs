@@ -6,6 +6,7 @@ mod connections;
 mod diagnostics;
 mod document;
 mod hooks;
+mod jobs;
 mod settings;
 use axum::{
     Json, Router,
@@ -20,7 +21,12 @@ use std::path::PathBuf;
 use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
 use std::sync::Arc;
 
-pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Router {
+pub fn routes(
+    home: PathBuf,
+    host: String,
+    server: Arc<ScopedTaskServer>,
+    harness: String,
+) -> Router {
     let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -31,9 +37,15 @@ pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Rou
             get(settings::get).put(settings::set),
         )
         .with_state(indexing_path)
-        .merge(automation::routes(home.clone(), host.clone()))
+        .merge(automation::routes(
+            home.clone(),
+            host.clone(),
+            server.clone(),
+            harness,
+        ))
         .merge(connection_settings::routes(home.clone(), host.clone()))
         .merge(hooks::routes(home.clone(), host.clone()))
+        .merge(jobs::routes(home.clone(), host.clone()))
         .merge(document::routes(home.clone(), host.clone()))
         .merge(common::routes(home.clone(), host.clone()))
         .merge(connections::routes(

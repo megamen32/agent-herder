@@ -1,6 +1,7 @@
 //! Optional owner diagnostics; provider failure carries no admission authority.
 mod activity;
 mod health;
+mod quota_store;
 use axum::{
     Json, Router,
     extract::{MatchedPath, Path, State},
@@ -25,7 +26,11 @@ fn configured_path(home: &std::path::Path, key: &str, default: &str) -> PathBuf 
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(default))
 }
-async fn quota(State(home): State<PathBuf>, Path(view): Path<String>) -> (StatusCode, Json<Value>) {
+async fn quota(
+    State(home): State<PathBuf>,
+    Path(view): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<quota_store::Filter>,
+) -> (StatusCode, Json<Value>) {
     let enabled = env::var("ENABLE_QUOTA_LENS").is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -47,10 +52,18 @@ async fn quota(State(home): State<PathBuf>, Path(view): Path<String>) -> (Status
         );
     }
     if view != "codex" {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"enabled":true,"available":false,"error":"quota_projection_unavailable"})),
-        );
+        return match tokio::task::spawn_blocking(move || quota_store::read(&home, &view, &query))
+            .await
+        {
+            Ok(Ok(data)) => (StatusCode::OK, Json(data)),
+            Ok(Err("unknown_view")) => {
+                (StatusCode::NOT_FOUND, Json(json!({"error":"unknown_view"})))
+            }
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"enabled":true,"available":false,"error":"quota_source_unavailable"})),
+            ),
+        };
     }
     let auth = home.join(".codex");
     let profile = env::var_os("QUOTA_LENS_CODEX_AUTH")

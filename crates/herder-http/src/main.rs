@@ -122,7 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(fleet_api::cabinet(fleet))
-        .merge(operator::routes(home, node.clone(), server.clone()))
+        .merge(operator::routes(
+            home,
+            node.clone(),
+            server.clone(),
+            harness.clone(),
+        ))
         .merge(panel::routes(panel::Panel {
             server,
             harness,

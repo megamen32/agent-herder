@@ -125,9 +125,6 @@ pub fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Rou
             post(unavailable),
         )
         .route("/api/rag/index", post(unavailable).delete(unavailable))
-        .route("/api/jobs", get(unavailable))
-        .route("/api/jobs/{id}", get(unavailable))
-        .route("/api/jobs/{id}/cancel", post(unavailable))
         .route("/api/scheduled-tasks", get(scheduled::list))
         .route("/api/scheduled-tasks/{kind}/{id}", post(scheduled::cancel))
         .with_state(Owner {
