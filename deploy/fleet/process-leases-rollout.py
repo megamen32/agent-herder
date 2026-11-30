@@ -251,6 +251,12 @@ def component_guard(git_dir, before, after, reviewed_profile=None):
             after["remote_ahap_wrappers"] = retained
         else:
             after.pop("remote_ahap_wrappers")
+    remote = (reviewed_profile or {}).get("remote_update")
+    if remote:
+        old, new = candidate.remote_codex_replacement(before, Path(after["native_profile_migration"]).parent, remote)
+        if after["remote_ahap_wrappers"] != candidate.remote_wrapper_manifest(before, old, new):
+            raise ValueError("unreviewed remote wrapper replacement")
+        after = dict(after, remote_ahap_wrappers=before["remote_ahap_wrappers"])
     migration = candidate.adapter_transition(before, after)
     if before.get("canonical_migration") is not None and after.get("canonical_migration") != before["canonical_migration"]:
         raise ValueError("existing canonical migration authority requires a separately reviewed transition")
@@ -282,6 +288,12 @@ def component_guard(git_dir, before, after, reviewed_profile=None):
     main_guard.fetch_main(base)
     main_guard.check_deployable(base, None, source, fetch=False)
     checked = []
+    if remote:
+        main_guard.check_deployable(base, source, remote["source_commit"], fetch=False)
+        wrapper = subprocess.check_output([*base, "show", remote["source_commit"] + ":deploy/fleet/remote-ahap-ssh.mjs"])
+        if hashlib.sha256(wrapper).hexdigest() != remote["wrapper_sha256"]:
+            raise ValueError("remote wrapper is not from the admitted main revision")
+        checked.append({"component": "remote-codex-runner", "source": remote["source_commit"]})
     for key in CHANGED_COMPONENTS:
         if key not in after:
             if key in before:
@@ -601,12 +613,112 @@ def validate_scheduler_consumer(state, receipt, minimum):
         job_id=state["job_id"], minimum=minimum)
 
 
+def baseline_receipt(state, kind, receipt):
+    if state["phase"] != "awaiting_baseline_restart":
+        raise ValueError("baseline rollback is not awaiting verification")
+    minimum = state["rollback_at_unix_ms"]
+    if kind == "rollback-restart":
+        validate_restart({**state, "awaiting_restart_at_unix_ms": minimum}, receipt)
+        if receipt["provider_operation_id"] == state["restart_operation_id"]:
+            raise ValueError("baseline restart requires a distinct operation")
+    elif kind == "rollback-consumer":
+        return validate_consumer(state, receipt, minimum, require_process=False)
+    else:
+        return scheduler.validate_receipt(receipt, state["scheduler_identity"]["runtime"]["source_commit"],
+            stage="preflight", expected=state["scheduler_identity"], challenge=state["challenge"], minimum=minimum)
+
+
+def decide(args):
+    state = read_state(args.job_dir)
+    if (state["phase"] not in ("awaiting_acceptance", "awaiting_rollback_decision")
+            or state["phase"] == "awaiting_rollback_decision" and args.outcome != "rollback"
+            or state["challenge"] != args.challenge
+            or candidate.private_file(args.proof) != Path(state["proof_path"])
+            or identity_state(state["coordinator"]) != "live"):
+        raise ValueError("decision requires the held acceptance transaction")
+    proof = candidate.read_json(args.proof)
+    if any(proof.get(k) != v for k, v in state["release_identity"].items()):
+        raise ValueError("decision requires the original release owner and fence")
+    path = Path(args.job_dir) / "decision.json"
+    data = candidate.encoded({"challenge": args.challenge, "outcome": args.outcome})
+    if not path.exists():
+        candidate.create(path, data, 0o400)
+    elif candidate.private_file(path).read_bytes() != data:
+        raise ValueError("a different acceptance decision is already recorded")
+    return {"status": "decision_recorded", "outcome": args.outcome}
+
+
+def await_acceptance(state, gate, *, readiness_failed=False):
+    root = Path(state["job_dir"])
+    save_state(state, phase="awaiting_rollback_decision" if readiness_failed else "awaiting_acceptance")
+    decision = root / "decision.json"
+    while now_ms() < state["deadline_unix_ms"]:
+        gate.check()
+        if decision.exists():
+            request = candidate.read_json(decision)
+            if request.get("challenge") != state["challenge"] or request.get("outcome") not in ("accept", "rollback"):
+                raise ValueError("invalid acceptance decision")
+            selected = state["restart_runtime_capture"]["runtime_pair"]
+            def current_pair(compat, core):
+                return runtime_pair(Path(state["selector"]), Path(state["launcher"]), compat, core,
+                                    expected_cwd=state["baseline_runtime"]["core"]["cwd"])
+            if (current_pair(selected["compat"]["pid"], selected["core"]["pid"]) != selected
+                    or candidate.digest(state["selector"]) != state["selector_after_sha256"]
+                    or candidate.digest(state["launcher"]) != state["launcher_after_sha256"]):
+                raise ValueError("candidate changed during acceptance")
+            scheduler.observe(state["scheduler_identity"])
+            if request["outcome"] == "accept":
+                if readiness_failed:
+                    raise ValueError("cannot accept a failed readiness check")
+                return "completed"
+            if state.get("native_drain") is not None:
+                raise ValueError("drained migration cannot reactivate the legacy native runtime")
+            receipt = candidate.private_file(state["install_receipt"])
+            if candidate.digest(receipt) != state["install_receipt_sha256"]:
+                raise ValueError("rollback receipt changed during acceptance")
+            gate.check()
+            save_state(state, phase="rolling_back")
+            candidate.rollback(argparse.Namespace(receipt=receipt), guard=MutationGuard(gate, state))
+            save_state(state, phase="awaiting_baseline_restart", rollback_at_unix_ms=now_ms())
+            break
+        time.sleep(0.25)
+    else:
+        raise TimeoutError("acceptance decision deadline expired")
+
+    while now_ms() < state["deadline_unix_ms"]:
+        gate.check()
+        kinds = ("rollback-restart", "rollback-consumer", "rollback-scheduler")
+        if all((root / (kind + ".json")).exists() for kind in kinds):
+            restart, consumer, proof = [candidate.read_json(root / (kind + ".json")) for kind in kinds]
+            baseline_receipt(state, kinds[0], restart)
+            pair = current_pair(restart["compat_pid"], restart["core_pid"])
+            for key in ("compat", "core"):
+                if (identity_state(exact_identity(selected[key])) != "dead"
+                        or pair[key]["exe_sha256"] != state["baseline_runtime"][key]["exe_sha256"]):
+                    raise ValueError("baseline process restoration is unproved")
+            minimum = max(state["rollback_at_unix_ms"], restart["observed_at_unix_ms"])
+            evidence = validate_consumer(state, consumer, minimum, require_process=False)
+            schedule = baseline_receipt({**state, "rollback_at_unix_ms": minimum}, kinds[2], proof)
+            gate.check()
+            if (current_pair(restart["compat_pid"], restart["core_pid"]) != pair
+                    or candidate.digest(state["selector"]) != state["selector_before_sha256"]
+                    or candidate.digest(state["launcher"]) != state["launcher_before_sha256"]):
+                raise ValueError("restored configuration changed during verification")
+            save_state(state, phase="recovery_verified", restored_runtime=pair, baseline_consumer=evidence,
+                       baseline_scheduler=schedule, baseline_restart_operation_id=restart["provider_operation_id"])
+            return "recovered_baseline"
+        time.sleep(0.25)
+    raise TimeoutError("baseline restart and consumer evidence deadline expired")
+
+
 def record_receipt(args):
     state = read_state(args.job_dir)
     receipt = candidate.read_json(args.receipt)
     if state["phase"] in TERMINAL:
         raise ValueError("rollout is already resolved")
-    if args.kind == "restart":
+    if args.kind.startswith("rollback-"):
+        baseline_receipt(state, args.kind, receipt)
+    elif args.kind == "restart":
         validate_restart(state, receipt)
     elif args.kind == "scheduler":
         validate_scheduler_consumer(state, receipt,
@@ -614,7 +726,7 @@ def record_receipt(args):
     else:
         validate_consumer(state, receipt, state.get("awaiting_restart_at_unix_ms", state["created_at_unix_ms"]),
                           require_process=args.kind != "baseline-consumer")
-    name = {"restart": "restart-ack.json", "consumer": "consumer-receipt.json",
+    name = args.kind + ".json" if args.kind.startswith("rollback-") else {"restart": "restart-ack.json", "consumer": "consumer-receipt.json",
             "scheduler": "scheduler-consumer.json",
             "baseline-consumer": "baseline-consumer-receipt.json"}[args.kind]
     path = Path(args.job_dir) / name
@@ -1056,9 +1168,20 @@ def run(args):
             result = candidate.install(args, guard=MutationGuard(gate, state))
             scheduler.observe(state["scheduler_identity"])
             save_state(state, phase="awaiting_restart", awaiting_restart_at_unix_ms=now_ms(),
-                       install_receipt=result["rollback_receipt"])
-            observe_completion(state, gate)
-        save_state(state, phase="completed", finished_at_unix_ms=now_ms())
+                       install_receipt=result["rollback_receipt"],
+                       install_receipt_sha256=candidate.digest(result["rollback_receipt"]))
+            held = getattr(args, "hold_for_acceptance", False)
+            try:
+                observe_completion(state, gate)
+            except (ValueError, RuntimeError) as error:
+                if not held or "restart_runtime_capture" not in state:
+                    raise
+                gate.check()
+                save_state(state, readiness_error_type=type(error).__name__)
+                outcome = await_acceptance(state, gate, readiness_failed=True)
+            else:
+                outcome = await_acceptance(state, gate) if held else "completed"
+        save_state(state, phase=outcome, finished_at_unix_ms=now_ms())
         resolve_occupancy(state)
         return status(args)
     except BaseException as error:
@@ -1162,11 +1285,17 @@ def main():
     r.add_argument("--drain-receipt", type=Path)
     r.add_argument("--drain-receipt-sha256")
     r.add_argument("--deadline-seconds", type=int, default=600, choices=range(10, 1801), metavar="10..1800")
+    r.add_argument("--hold-for-acceptance", action="store_true")
+    d = sub.add_parser("decide")
+    d.add_argument("--job-dir", type=Path, required=True)
+    d.add_argument("--challenge", required=True)
+    d.add_argument("--proof", type=Path, required=True)
+    d.add_argument("--outcome", choices=("accept", "rollback"), required=True)
     s = sub.add_parser("status")
     s.add_argument("--job-dir", type=Path, required=True)
     a = sub.add_parser("record")
     a.add_argument("--job-dir", type=Path, required=True)
-    a.add_argument("--kind", choices=("restart", "consumer", "baseline-consumer", "scheduler"), required=True)
+    a.add_argument("--kind", choices=("restart", "consumer", "baseline-consumer", "scheduler", "rollback-restart", "rollback-consumer", "rollback-scheduler"), required=True)
     a.add_argument("--receipt", type=Path, required=True)
     c = sub.add_parser("recover")
     for name in ("job-dir", "proof", "consumer-receipt", "scheduler-proof"):
@@ -1189,7 +1318,7 @@ def main():
         if args.command == "inspect":
             result = runtime_pair(args.selector, args.launcher, args.compat_pid, args.core_pid)
         else:
-            result = {"run": run, "status": status, "record": record_receipt, "recover": recover, "capture-drain": capture_drain}[args.command](args)
+            result = {"run": run, "decide": decide, "status": status, "record": record_receipt, "recover": recover, "capture-drain": capture_drain}[args.command](args)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (OSError, ValueError, KeyError, RuntimeError) as error:

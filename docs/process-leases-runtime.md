@@ -572,3 +572,31 @@ In canonical mode, src/resume-transport.ts and src/resume/core-transport.ts use 
 The standalone process fallback is retired. Old aliases are compatibility surfaces, not an independent Agent Resume deployment. Legacy mode exists only until the explicit writer drain and reviewed cutover; choosing canonical mode does not import or bulk-replay old work.
 
 Preserve the 47 legacy records whose metadata said running while both recorded process and watcher PIDs were absent. They need individual reconciliation. Do not mass-wake, relaunch or infer success. Existing profile databases also contain UNKNOWN operations; installation does not reset them. Bounded config inventory found no active standalone AgentResume entry in the inspected server-100 Codex, OpenCode and Hermes configs; it did not establish fleet-wide absence.
+
+### Keep the native transaction open for production acceptance
+
+Pass `--hold-for-acceptance` to `run`. Submit the usual restart, consumer and
+scheduler receipts. In `awaiting_acceptance`, run the live checks, then
+`decide --job-dir DIR --challenge CHALLENGE --proof PROOF --outcome accept`
+or select `rollback`. A readiness failure after capture of the exact candidate
+process pair permits only the rollback decision. Use the same proof and keeper
+throughout. The deadline covers acceptance and restoration.
+
+On rollback the coordinator checks the still-selected candidate and scheduler,
+pins the install receipt, enters `rolling_back`, and restores the original
+selector and launcher under its existing lease. At `awaiting_baseline_restart`
+restart only the previously admitted public child. Submit fresh
+`record --kind rollback-restart`, `rollback-consumer`, and `rollback-scheduler`
+receipts. They use the restart, consumer, and no-probe scheduler preflight
+formats respectively, with the same challenge. The coordinator checks the
+baseline hashes, actual parent/child processes, retirement of the candidate
+processes and fresh consumer observations before resolving occupancy.
+Expiry or lost evidence retains the reconciliation checkpoint.
+
+For the existing codex-88 owner, `build --update-remote-codex INSTANCE
+OLD_CONFIG_SHA256 RUNNER_REPO RUNNER_SHA` builds the runner from a clean
+checkout, preserves the protected SSH destination, and stages the model policy
+and new content-addressed runner as part of the native candidate. The existing
+owner profile is revised only at its wrapper path. The guarded install checks
+the predecessor on the executor and stages the new bytes before selector CAS.
+Both versions remain available to the guarded rollback.

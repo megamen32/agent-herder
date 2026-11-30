@@ -14,3 +14,15 @@ test('normalizes URL before constructing remote shell command',()=>fixture(d=>{c
 test('codex socket must be explicit and shell safe',()=>fixture(d=>{const p=path.join(d,'config');const {opencodeBaseUrl,...base}=good;writeFileSync(p,JSON.stringify({...base,kind:'codex',codexSocket:'/run/user/1000/codex.sock'}),{mode:0o600});const a=sshArgs(loadConfig(p));assert.ok(a.at(-1).includes('AHAP_CODEX_SOCKET=/run/user/1000/codex.sock'));writeFileSync(p,JSON.stringify({...base,kind:'codex',codexSocket:'/tmp/x;id'}),{mode:0o600});assert.throws(()=>loadConfig(p))}));
 
 test('optional Codex model is pinned exactly and unsafe models fail closed',()=>fixture(d=>{const p=path.join(d,'config');const {opencodeBaseUrl,...base}=good;const config={...base,kind:'codex',codexSocket:'/run/user/1000/codex.sock'};writeFileSync(p,JSON.stringify(config),{mode:0o600});assert.ok(!sshArgs(loadConfig(p)).at(-1).includes('AHAP_CODEX_MODEL='));writeFileSync(p,JSON.stringify({...config,model:'gpt-6.1-terra'}),{mode:0o600});assert.ok(sshArgs(loadConfig(p)).at(-1).includes(' AHAP_CODEX_MODEL=gpt-6.1-terra '));for(const model of ['gpt-6.1-terra;id','foo bar','',null,'$(id)','-bad']){writeFileSync(p,JSON.stringify({...config,model}),{mode:0o600});assert.throws(()=>loadConfig(p))}writeFileSync(p,JSON.stringify({...good,model:'gpt-6.1-terra'}),{mode:0o600});assert.throws(()=>loadConfig(p))}));
+
+test('Codex allow-list preserves the default and validates every SSH argument', () => fixture(d => {
+  const p = path.join(d, 'config');
+  const {opencodeBaseUrl, ...common} = good;
+  const config = {...common, kind: 'codex', codexSocket: '/run/user/1000/codex.sock', model: 'terra'};
+  for (const allowedModels of [['sol'], ['terra', 'sol;false'], ['terra', 'terra'], []]) {
+    writeFileSync(p, JSON.stringify({...config, allowedModels}), {mode: 0o600});
+    assert.throws(() => loadConfig(p));
+  }
+  writeFileSync(p, JSON.stringify({...config, allowedModels: ['terra', 'sol', 'astra']}), {mode: 0o600});
+  assert.match(sshArgs(loadConfig(p)).at(-1), / AHAP_CODEX_ALLOWED_MODELS=terra,sol,astra /);
+}));
