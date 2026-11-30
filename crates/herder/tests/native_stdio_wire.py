@@ -22,7 +22,7 @@ with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, s
     assert "result" in r, r
     assert "2026-07-28" in json.dumps(r), r
     r = request(2, "tools/list", {"_meta": meta})
-    assert len(r["result"]["tools"]) == 16, r
+    assert "coordination_note_list" in [tool["name"] for tool in r["result"]["tools"]], r
     assert "resource" in [x["name"] for x in r["result"]["tools"]]
     assert "workspace" not in [x["name"] for x in r["result"]["tools"]]
     assert "error" in request(3, "tools/call", {"name": "discover", "arguments": {"action": "nodes"}})

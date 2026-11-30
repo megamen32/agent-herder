@@ -56,19 +56,66 @@ pub struct JobCancel {
     pub job_id: String,
 }
 
+pub const COORDINATION_TOOLS: &[&str] = &[
+    "coordination_note",
+    "coordination_note_create",
+    "coordination_note_list",
+    "coordination_note_get",
+    "coordination_note_update",
+    "coordination_note_delete",
+    "coordination_ownership_read",
+    "coordination_ownership_claim",
+    "coordination_ownership_answer",
+    "project_memory",
+    "worker",
+    "message_reaction",
+    "human_messages",
+    "project_digest",
+    "project_integration",
+];
+
+pub fn coordination_is_read(name: &str, args: &Value) -> bool {
+    match name {
+        "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
+        "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
+        "project_memory" => args["action"] == "read",
+        "worker" => args["action"] == "list",
+        "project_integration" => matches!(args["action"].as_str(), Some("status" | "inventory")),
+        "message_reaction" => args.get("ack").is_none(),
+        _ => false,
+    }
+}
+
 // Discovery and input dispatch both come from this declaration. Dispatch only
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        pub const TOOL_NAMES: [&str; 20] = [$($name),*, "agent_herder_search"];
+        const CORE_TOOL_COUNT: usize = [$($name),*, "agent_herder_search"].len();
+        pub const TOOL_NAMES: [&str; CORE_TOOL_COUNT + COORDINATION_TOOLS.len()] = {
+            let core = [$($name),*, "agent_herder_search"];
+            let mut names = [""; CORE_TOOL_COUNT + COORDINATION_TOOLS.len()];
+            let mut index = 0;
+            while index < core.len() {
+                names[index] = core[index];
+                index += 1;
+            }
+            while index < names.len() {
+                names[index] = COORDINATION_TOOLS[index - core.len()];
+                index += 1;
+            }
+            names
+        };
         #[derive(Debug, Clone, PartialEq)]
-        pub enum Request { $($variant($ty)),* }
+        pub enum Request { $($variant($ty)),*, Coordination { name: &'static str, arguments: serde_json::Value } }
         pub fn discovery() -> Vec<ToolDefinition> {
             let mut tools = vec![$(ToolDefinition { name: $name, input_schema: {
                 let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
                 if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
             } }),*];
             tools.push(ToolDefinition { name: "agent_herder_search", input_schema: serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes") });
+            tools.extend(COORDINATION_TOOLS.iter().map(|&name| ToolDefinition {
+                name, input_schema: serde_json::json!({"type":"object"}),
+            }));
             tools
         }
         pub fn dispatch(name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
@@ -89,6 +136,13 @@ macro_rules! catalog {
                     }),
                     access: Access::Mutate,
                 });
+            }
+            if let Some(&name) = COORDINATION_TOOLS.iter().find(|&&tool| tool == name) {
+                if !input.is_object() {
+                    return Err(DispatchError::UnclassifiedAction);
+                }
+                let access = if coordination_is_read(name, &input) { Access::Read } else { Access::Mutate };
+                return Ok(Dispatched { request: Request::Coordination { name, arguments: input }, access });
             }
             let mut input = input;
             if name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed")) {
@@ -618,9 +672,10 @@ mod tests {
     }
 
     #[test]
-    fn catalog_has_exactly_fifteen_unique_names_and_no_legacy_workspace() {
+    fn catalog_has_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
-        assert_eq!(names.len(), 20);
+        assert_eq!(names.len(), TOOL_NAMES.len());
+        assert_eq!(names.len(), discovery().len());
         assert!(names.contains(&"resource"));
         assert!(!names.contains(&"workspace"));
     }

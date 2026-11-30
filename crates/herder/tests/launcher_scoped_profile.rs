@@ -2874,3 +2874,77 @@ fn isolated_owner_reads_job_after_restart() {
         assert_eq!(response["result"]["structuredContent"]["job"]["result"]["receipt"], "fixture-terminal", "{response}");
     }
 }
+
+#[test]
+fn coordination_wired_stdio_reads_shared_state_after_restart() {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+
+    let a = Fixture::new();
+    let b = Fixture::new();
+    let database = a.root.join("coordination.sqlite");
+    let nested = a.root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let start = |fixture: &Fixture, session: &str, cwd: &std::path::Path| {
+        fixture.migrate_v4();
+        let adapter = fixture.root.join("coord-adapter.py");
+        fs::write(&adapter, r#"import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['method'] == 'initialize':
+        value = {'harness':'chatgpt','capabilities':{'methods':['init','getSession','getSessionMessages','sendMessage'],'deliveryModes':['queue']}}
+    elif request['method'] == 'init':
+        value = None
+    else:
+        raise RuntimeError('coordination must not call the adapter')
+    print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':value}),flush=True)
+"#).unwrap();
+        fs::set_permissions(&adapter, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&fixture.profile, json!({
+            "database":fixture.db,"gate":fixture.gate,"generation":"generation","owner":{
+                "kind":"chatgpt","principal":session,"node":"node","instance":"coord-browser",
+                "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":adapter,
+                "code_home":fixture.root,"cwd":cwd,"ahap_env":{"AHAP_BROWSER_ACCOUNT_SCOPE":"b".repeat(64)},
+                "caller_session":{"hostId":"node","harness":"chatgpt","nativeSessionId":session}
+            }
+        }).to_string()).unwrap();
+    };
+    start(&a, "owner-a", &a.root);
+    start(&b, "owner-b", &nested);
+    let run = |fixture: &Fixture, calls: &[(&str, Value)]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .arg("--trusted-owner-profile").arg(&fixture.profile)
+            .env("AGENT_HERDER_COORDINATION_DB",&database)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut values = Vec::new();
+        for (id, (name, args)) in calls.iter().enumerate() {
+            writeln!(input,"{}",json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "name":name,"arguments":args,"_meta":{
+                    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities":{},
+                    "io.modelcontextprotocol/clientInfo":{"name":"coord-wired-test","version":"1"}
+                }
+            }})).unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap_or_else(|_|panic!("empty or invalid owner response"));
+            assert_eq!(response["result"]["isError"],false,"{response}");
+            values.push(response["result"]["structuredContent"].clone());
+        }
+        drop(input);
+        assert!(child.wait().unwrap().success());
+        values
+    };
+    let written = run(&a, &[
+        ("coordination_note_create",json!({"kind":"info","cwd":a.root,"message":"shared","authorSessionId":"owner-a"})),
+        ("project_memory",json!({"action":"write","project":"coord","ifMatch":0,"text":"saved"})),
+    ]);
+    let read = run(&b, &[
+        ("coordination_note_list",json!({"cwd":nested})),
+        ("project_memory",json!({"action":"read","project":"coord"})),
+    ]);
+    assert_eq!(read[0]["notes"],json!([written[0]["note"]]));
+    assert_eq!(read[1],json!({"ok":true,"revision":1,"text":"saved"}));
+}

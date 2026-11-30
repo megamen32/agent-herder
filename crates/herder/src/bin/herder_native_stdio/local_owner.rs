@@ -5,6 +5,8 @@ mod native_reader;
 mod owner_codex_inventory;
 #[path = "owner_enroll.rs"]
 pub mod owner_enroll;
+#[path = "owner_coordination.rs"]
+mod owner_coordination;
 #[path = "owner_launch.rs"]
 pub mod owner_launch;
 #[path = "owner_multi.rs"]

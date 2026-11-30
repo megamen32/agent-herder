@@ -3,40 +3,16 @@
 use herder::{
     application::coordination::{Error, Store, coordinator::Source, notes::Actor},
     auth::identity::{Caller, ConnectionIdentity},
+    mcp::{
+        catalog::{
+            COORDINATION_TOOLS as TOOLS, DeliveryPeer, Request, coordination_is_read as is_read,
+        },
+        transport::{ApplicationFuture, ApplicationPort},
+    },
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::path::PathBuf;
-
-pub const TOOLS: &[&str] = &[
-    "coordination_note",
-    "coordination_note_create",
-    "coordination_note_list",
-    "coordination_note_get",
-    "coordination_note_update",
-    "coordination_note_delete",
-    "coordination_ownership_read",
-    "coordination_ownership_claim",
-    "coordination_ownership_answer",
-    "project_memory",
-    "worker",
-    "message_reaction",
-    "human_messages",
-    "project_digest",
-    "project_integration",
-];
-
-pub fn is_read(name: &str, args: &Value) -> bool {
-    match name {
-        "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
-        "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
-        "project_memory" => args["action"] == "read",
-        "worker" => args["action"] == "list",
-        "project_integration" => matches!(args["action"].as_str(), Some("status" | "inventory")),
-        "message_reaction" => args.get("ack").is_none(),
-        _ => false,
-    }
-}
+use std::{path::PathBuf, sync::Arc};
 
 pub struct OwnerCoordination {
     store: Store,
@@ -142,5 +118,69 @@ impl OwnerCoordination {
                 CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
             }
         })
+    }
+}
+
+/// Mount on trusted owner profiles only. The database path comes from the
+/// launch environment, never from an MCP request.
+pub(super) fn mount(
+    inner: Arc<dyn ApplicationPort>,
+    host: &str,
+    caller: Option<&DeliveryPeer>,
+) -> Arc<dyn ApplicationPort> {
+    let Some(path) = std::env::var_os("AGENT_HERDER_COORDINATION_DB")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    else {
+        return inner;
+    };
+    let mut coordinator = OwnerCoordination::new(path, host.into());
+    if let Some(root) = std::env::var_os("AGENT_HERDER_COORDINATION_PROJECT_ROOT")
+        .and_then(|root| PathBuf::from(root).canonicalize().ok())
+    {
+        coordinator = coordinator.with_project(
+            root,
+            std::env::var_os("AGENT_HERDER_COORDINATION_BRIDGE_CONFIG").map(PathBuf::from),
+        );
+    }
+    Arc::new(Mounted {
+        inner,
+        coordinator,
+        caller: caller.cloned(),
+    })
+}
+
+struct Mounted {
+    inner: Arc<dyn ApplicationPort>,
+    coordinator: OwnerCoordination,
+    caller: Option<DeliveryPeer>,
+}
+
+impl ApplicationPort for Mounted {
+    fn call<'a>(
+        &'a self,
+        identity: &'a ConnectionIdentity,
+        request: Request,
+    ) -> ApplicationFuture<'a> {
+        if let Request::Coordination { name, arguments } = request {
+            Box::pin(async move {
+                self.coordinator.call(
+                    identity,
+                    self.caller
+                        .as_ref()
+                        .map(|peer| peer.native_session_id.as_str()),
+                    name,
+                    arguments,
+                    |source| {
+                        self.caller.as_ref().is_some_and(|peer| {
+                            source.harness == peer.harness
+                                && source.session_id == peer.native_session_id
+                        })
+                    },
+                )
+            })
+        } else {
+            self.inner.call(identity, request)
+        }
     }
 }
