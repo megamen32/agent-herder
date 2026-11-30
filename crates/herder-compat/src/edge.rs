@@ -4,7 +4,7 @@ use rmcp::{
     ErrorData, Peer, RoleClient, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-        GetSkillRequestParams, GetTaskParams, Implementation, ListToolsResult,
+        GetSkillRequestParams, GetTaskParams, Implementation, ListResourcesResult, ListResourceTemplatesResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
         ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
     },
@@ -121,6 +121,18 @@ impl ServerHandler for LegacyEdge {
 
     async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         bounded(ctx, self.forward_tool(request)).await
+    }
+
+    async fn list_resources(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.list_resources(request).await.map_err(|_| ErrorData::internal_error("Resource listing failed", None))
+        }).await
+    }
+
+    async fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.list_resource_templates(request).await.map_err(|_| ErrorData::internal_error("Resource template listing failed", None))
+        }).await
     }
 
     async fn read_resource(&self, request: ReadResourceRequestParams, ctx: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
