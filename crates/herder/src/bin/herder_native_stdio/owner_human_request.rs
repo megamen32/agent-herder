@@ -1,7 +1,9 @@
 use super::owner_policy::OwnerPolicy;
 use herder::{
     application::{
-        human_request::{Kind, Question, Record, Scope, Store, continuation, delivery_key},
+        human_request::{
+            Kind, Question, Record, Scope, Store, continuation, delivery_key, notice_answer,
+        },
         scoped_stop::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy},
     },
     auth::identity::{Caller, ConnectionIdentity},
@@ -74,7 +76,7 @@ async fn handle(
         principal: principal.id.0.clone(),
         generation,
         instance: policy.instance.instance_id.clone(),
-        session_ref: session.0,
+        session_ref: session.0.clone(),
         native_session_id: address.native_session_id,
     };
     let path = policy.db.with_extension("human-requests.sqlite");
@@ -103,10 +105,30 @@ async fn handle(
             include_answer,
             ..
         } => {
-            return Ok(view(
-                store.get(&scope, &request_id)?,
-                include_answer.unwrap_or(false),
-            ));
+            let record = store.get(&scope, &request_id)?;
+            let include = include_answer.unwrap_or(false);
+            let mut result = view(record.clone(), include);
+            if include {
+                let workspace = authority
+                    .session_workspace(identity, &grants, &session, &policy.instance)
+                    .map_err(|_| "scope_unavailable")?
+                    .workspace;
+                match notice_answer(
+                    &record,
+                    &policy.harness,
+                    &scope.native_session_id,
+                    workspace.as_ref().map(|w| w.path.as_str()),
+                )
+                .await
+                {
+                    Ok(answer) => result["answer"] = json!(answer),
+                    Err(code) => {
+                        result["complete"] = json!(false);
+                        result["answer_status"] = json!(code);
+                    }
+                }
+            }
+            return Ok(result);
         }
         HumanRequest::Resolve {
             request_id,

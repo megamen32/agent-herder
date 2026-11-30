@@ -36,7 +36,7 @@ impl Store {
         let id: String = tx
             .query_row(
                 "INSERT INTO requests(id,scope,creation_key,question)
-             VALUES(lower(hex(randomblob(16))),?1,?2,?3)
+             VALUES(lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),?1,?2,?3)
              ON CONFLICT(scope,creation_key) DO UPDATE SET creation_key=excluded.creation_key
              WHERE question=excluded.question RETURNING id",
                 params![namespace, key, body],
@@ -103,5 +103,71 @@ impl Store {
         self.0.execute("UPDATE requests SET receipt=?3 WHERE scope=?1 AND id=?2 AND resolution IS NOT NULL AND receipt IS NULL",
             params![namespace,id,receipt.to_string()]).map_err(|_| "store_unavailable")?;
         self.get(scope, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::human_request::Kind;
+    use serde_json::json;
+    #[test]
+    fn first_answer_and_exact_receipt_survive_restart_and_foreign_reads() {
+        let path = std::env::temp_dir().join(format!(
+            "herder-human-test-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let scope = Scope {
+            principal: "alice".into(),
+            generation: "g".into(),
+            instance: "i".into(),
+            session_ref: "s".into(),
+            native_session_id: "n".into(),
+        };
+        let question = Question {
+            kind: Kind::User,
+            question: "Continue?".into(),
+            incident_ref: Some("test-incident".into()),
+        };
+        let store = Store::open(&path).unwrap();
+        let id = store.create(&scope, "key", &question).unwrap().request_id;
+        assert_eq!(
+            store.create(&scope, "key", &question).unwrap().request_id,
+            id
+        );
+        let mut changed = question.clone();
+        changed.question = "Other?".into();
+        assert_eq!(
+            store.create(&scope, "key", &changed).unwrap_err(),
+            "idempotency_conflict"
+        );
+        let canonical = "6944969d-ac29-5003-fba0-a545f0c2891c";
+        store.admit(&scope, &id, canonical).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let foreign = Scope {
+            principal: "bob".into(),
+            ..scope.clone()
+        };
+        assert_eq!(store.get(&foreign, &id).unwrap_err(), "request_not_found");
+        assert_eq!(
+            store.admit(&foreign, &id, "different").unwrap_err(),
+            "request_not_found"
+        );
+        let pending = store.admit(&scope, &id, "different").unwrap();
+        assert_eq!(pending.status, "resuming");
+        assert_eq!(pending.resolution_ref.as_deref(), Some(canonical));
+        let receipt = json!({"native_id":"native-input","target":"n"});
+        store.confirm(&scope, &id, &receipt).unwrap();
+        drop(store);
+        let final_record = Store::open(&path).unwrap().get(&scope, &id).unwrap();
+        assert_eq!(final_record.status, "resumed");
+        assert_eq!(final_record.receipt, Some(receipt));
+        assert_eq!(final_record.question, question);
+        std::fs::remove_file(path).unwrap();
     }
 }
