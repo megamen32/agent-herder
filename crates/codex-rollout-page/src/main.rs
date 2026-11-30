@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn rewrites_before_a_cursor_invalidate_the_cursor_even_when_file_size_is_unchanged() {
         let mut lines = vec![json!({"type":"session_meta","payload":{"id":"s"}}).to_string()];
-        lines.extend((0..3).map(record));
+        lines.extend((0..64).map(record));
         let mut file = Cursor::new((lines.join("\n") + "\n").into_bytes());
         let first = page(&mut file, "s", "file", 1, None).unwrap();
         let token = first["nextCursor"].as_str().unwrap().to_owned();
