@@ -75,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sender = profile.owner.caller_session.clone();
     let principal = profile.owner.principal.clone();
     let instance = profile.owner.instance.clone();
+    let peer_profiles = profile.owner.fleet_peers.clone();
     let server = Arc::new(local_owner::server(profile).await?);
     let backend = server.clone();
     let service = StreamableHttpService::new(
@@ -86,58 +87,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_allowed_hosts([host.clone()])
             .with_allowed_origins([origin.clone()]),
     );
-    let creator = server.clone();
-    let target = instance.clone();
-    let named_create: Box<dyn Fn(serde_json::Value) -> fleet_api::Reply + Send + Sync> = Box::new(
-        move |input| {
-            let creator = creator.clone();
-            let target = target.clone();
-            Box::pin(async move {
-                use serde_json::json;
-                let mut args = json!({"action":"named","instance_ref":target,"name":input["name"],"cwd":input["cwd"]});
-                for (source, field) in [
-                    ("model", "model"),
-                    ("reasoningEffort", "reasoningEffort"),
-                    ("serviceTier", "serviceTier"),
-                ] {
-                    if let Some(value) = input.get(source) {
-                        args[field] = value.clone();
-                    }
-                }
-                let request = herder::mcp::catalog::dispatch("create", args)
-                    .map_err(|_| "invalid_request")?;
-                let result = creator.panel_call(request).await.ok_or("unsupported")?;
-                let row = result.structured_content.ok_or("missing_receipt")?;
-                if row["effect"] == "none" {
-                    return Ok(
-                        json!({"inputId":input["inputId"],"state":"not_attempted","reason":row["code"],"retryable":false}),
-                    );
-                }
-                Ok(
-                    json!({"inputId":input["inputId"],"state":row["state"],"address":{"hostId":input["hostId"],"harness":input["harness"],"nativeSessionId":row["address"]["native_session_id"]},"launchCwd":row["launchCwd"],"retryable":false}),
-                )
-            })
-        },
-    );
     let native = server.clone();
-    let peers = vec![fleet_api::Peer {
+    let mut peers = vec![fleet_api::Peer {
         host: node.clone(),
         instance: instance.clone(),
         harness: harness.clone(),
-        named_create: Some(named_create),
+
         call: Box::new(move |name, args| {
             let native = native.clone();
             Box::pin(async move {
                 let request =
                     herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid_request")?;
                 let result = native.panel_call(request).await.ok_or("unsupported")?;
-                if result.is_error == Some(true) {
+                if result.is_error == Some(true) && name != "create" {
                     return Err("fleet_owner_refused");
                 }
                 result.structured_content.ok_or("fleet_invalid_response")
             })
         }),
     }];
+    for peer in peer_profiles {
+        peers.push(fleet_api::Peer::configured(peer));
+    }
     let fleet = Arc::new(fleet_api::Fleet {
         local_host: node.clone(),
         profile: instance,

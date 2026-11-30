@@ -38,7 +38,6 @@ pub struct Peer {
     pub host: String,
     pub instance: String,
     pub harness: String,
-    pub named_create: Option<Box<dyn Fn(Value) -> Reply + Send + Sync>>,
     pub call: Box<dyn Fn(&'static str, Value) -> Reply + Send + Sync>,
 }
 pub struct Fleet {
@@ -59,6 +58,43 @@ fn invalid(reason: &'static str) -> ApiError {
 }
 
 impl Peer {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn configured(profile: herder::local_owner::scoped_profile::FleetPeerProfile) -> Self {
+        use herder::application::fleet::{owner_http::OwnerHttp, relay::Relay};
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+        let build = || {
+            let endpoint = profile.endpoint.parse().ok()?;
+            let mut headers = HeaderMap::new();
+            for (name, value) in &profile.headers {
+                headers.insert(
+                    HeaderName::from_bytes(name.as_bytes()).ok()?,
+                    HeaderValue::from_str(value).ok()?,
+                );
+            }
+            Some(match &profile.relay_target {
+                Some(target) => Self::native_relay(
+                    profile.host.clone(),
+                    profile.instance.clone(),
+                    profile.harness.clone(),
+                    target.clone(),
+                    Arc::new(Relay::new(endpoint, headers).ok()?),
+                ),
+                None => Self::owner_http(
+                    profile.host.clone(),
+                    profile.instance.clone(),
+                    profile.harness.clone(),
+                    Arc::new(OwnerHttp::new(endpoint, headers).ok()?),
+                ),
+            })
+        };
+        build().unwrap_or_else(|| Self {
+            host: profile.host,
+            instance: profile.instance,
+            harness: profile.harness,
+            call: Box::new(|_, _| Box::pin(async { Err("fleet_registry_invalid") })),
+        })
+    }
+
     pub fn owner_http(
         host: String,
         instance: String,
@@ -69,7 +105,6 @@ impl Peer {
             host,
             instance,
             harness,
-            named_create: None,
             call: Box::new(move |name, args| {
                 let owner = owner.clone();
                 Box::pin(async move { owner.call(name, args).await })
@@ -88,7 +123,6 @@ impl Peer {
             host,
             instance,
             harness,
-            named_create: None,
             call: Box::new(move |name, args| {
                 let relay = relay.clone();
                 let target = target.clone();
@@ -209,8 +243,7 @@ async fn directory(
         let methods = meta
             .pointer("/capabilities/methods")
             .and_then(Value::as_array);
-        if peer.named_create.is_some()
-            && matches!(peer.harness.as_str(), "codex" | "opencode" | "zcode")
+        if matches!(peer.harness.as_str(), "codex" | "opencode" | "zcode")
             && (meta.pointer("/capabilities/create") == Some(&Value::Bool(true))
                 || methods.is_some_and(|m| m.iter().any(|v| v == "createSession")))
             && !host.create.contains(&peer.harness)
@@ -670,7 +703,7 @@ async fn create(
     let mut selected = fleet
         .peers
         .iter()
-        .filter(|p| p.host == host && p.harness == harness && p.named_create.is_some());
+        .filter(|p| p.host == host && p.harness == harness);
     let Some(peer) = selected.next() else {
         return Ok(reject("native_create_unavailable"));
     };
@@ -680,9 +713,20 @@ async fn create(
     if peer.metadata().await.is_err() {
         return Ok(reject("native_preflight_read_failed"));
     }
-    let create = peer.named_create.as_ref().expect("selected named create");
-    // The named-create owner journals the request and returns the stored receipt on exact retry.
-    let result = create(request.clone()).await;
+    let mut args =
+        json!({"action":"named","instance_ref":peer.instance,"name":request["name"],"cwd":cwd});
+    for field in ["model", "reasoningEffort", "serviceTier"] {
+        if let Some(value) = request.get(field) {
+            args[field] = value.clone();
+        }
+    }
+    let result = (peer.call)("create",args).await.map(|row| {
+        if row["effect"] == "none" {
+            json!({"inputId":id,"state":"not_attempted","reason":row["code"],"retryable":false})
+        } else {
+            json!({"inputId":id,"state":row["state"],"address":{"hostId":host,"harness":harness,"nativeSessionId":row["address"]["native_session_id"]},"launchCwd":row["launchCwd"],"retryable":false})
+        }
+    });
     if let Ok(receipt) = result
         && receipt["inputId"] == id
     {

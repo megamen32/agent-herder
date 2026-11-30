@@ -28,7 +28,21 @@ struct Profile {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FleetPeerProfile {
+    pub host: String,
+    pub instance: String,
+    pub harness: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    pub relay_target: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
+    #[serde(default)]
+    pub fleet_peers: Vec<FleetPeerProfile>,
     /// Explicitly allow metadata inventory of this profile by its owning principal.
     #[serde(default)]
     pub codex_metadata_inventory: bool,
@@ -754,6 +768,7 @@ mod enrollment_tests {
     use herder::application::scoped_stop::enroll::ExistingSessionApproval;
     fn owner() -> OwnerProfile {
         OwnerProfile {
+            fleet_peers: Vec::new(),
             codex_metadata_inventory: false,
             fresh_remote_codex_authority: false,
             restrict_cwd: false,

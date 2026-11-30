@@ -258,7 +258,16 @@ actions!(Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Create {
-    Named { instance_ref:String, name:String, cwd:String, model:Option<String>, #[serde(rename="reasoningEffort")] reasoning_effort:Option<String>, #[serde(rename="serviceTier")] service_tier:Option<String> },
+    Named {
+        instance_ref: String,
+        name: String,
+        cwd: String,
+        model: Option<String>,
+        #[serde(rename = "reasoningEffort")]
+        reasoning_effort: Option<String>,
+        #[serde(rename = "serviceTier")]
+        service_tier: Option<String>,
+    },
     Create {
         /// Notify the authenticated parent after a terminal turn, or opt out with "none".
         on_complete: Option<OnComplete>,
@@ -678,6 +687,11 @@ mod tests {
                 "session",
                 json!({"action":"attachment","session_ref":"s","message_id":"m","attachment_id":"file"}),
                 Access::Read,
+            ),
+            (
+                "create",
+                json!({"action":"named","instance_ref":"i","name":"empty","cwd":"/work"}),
+                Access::Mutate,
             ),
             (
                 "create",
