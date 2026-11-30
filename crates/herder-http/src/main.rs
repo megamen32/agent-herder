@@ -78,7 +78,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let principal = profile.owner.principal.clone();
     let instance = profile.owner.instance.clone();
     let peer_profiles = profile.owner.fleet_peers.clone();
-    let server = Arc::new(local_owner::server(profile).await?);
+    let (server, _callback_bindings) = local_owner::server(profile).await?;
+    let server = Arc::new(server);
     let backend = server.clone();
     let service = StreamableHttpService::new(
         move || Ok(backend.clone()),

@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 pub async fn server(
     opened: scoped_profile::OpenedOwner,
-) -> Result<ScopedTaskServer, Box<dyn std::error::Error>> {
+) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let binding = if opened.owner.is_extra_harness() {
         owner_unavailable::build(opened, registry.clone())?
@@ -69,5 +69,7 @@ pub async fn server(
     };
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    Ok(binding.server)
+    let bindings = Arc::new(vec![binding]);
+    owner_callbacks::start(Arc::downgrade(&bindings));
+    Ok((bindings[0].server.clone(), bindings))
 }

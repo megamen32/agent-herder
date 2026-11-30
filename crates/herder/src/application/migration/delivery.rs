@@ -1,5 +1,8 @@
 //! Offline transition between a stopped TS writer's state copy and a staged Rust owner.
-use herder::application::scoped_stop::ScopedAuthority;
+use herder::application::{
+    human_request::{Question, Scope, Store},
+    scoped_stop::ScopedAuthority,
+};
 use herder::domain::address::{InstanceRef, NodeRef};
 use herder::store::{Writer, intents::SettingAdmission};
 use rusqlite::{Connection, OpenFlags, params};
@@ -8,6 +11,8 @@ use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 type Result<T> = std::result::Result<T, &'static str>;
 const INBOX: &str = "deferred-messages.json";
 const RECEIPTS: &str = "codex-delivery-receipts.json";
+const AUTOPILOT_RECEIPTS: &str = "autopilot-live/receipts.json";
+const HUMAN_REQUESTS: &str = "legacy-human-requests.json";
 fn field<'a>(row: &'a Value, name: &str) -> Result<&'a str> {
     row[name]
         .as_str()
@@ -48,6 +53,37 @@ fn skip(count: &mut usize, source: &str, index: usize, reason: &str) {
     *count += 1;
     eprintln!("{}", json!({"source":source,"record":index,"skip":reason}));
 }
+fn source(path: &Path, name: &str, default: Value, skipped: &mut usize) -> Value {
+    read(&path.join(name), default.clone()).unwrap_or_else(|reason| {
+        skip(skipped, name, 0, reason);
+        default
+    })
+}
+
+fn binding(
+    db: &Connection,
+    instance: &InstanceRef,
+    principal: &str,
+    generation: &str,
+    native: &str,
+) -> Result<(String, String)> {
+    db.query_row(
+        "SELECT b.session_ref,s.scope_generation FROM session_bindings b JOIN lineage l USING(session_ref)
+         JOIN humanstop_sessions s USING(session_ref)
+         WHERE b.node_ref=?1 AND b.instance_id=?2 AND b.native_session_id=?3
+           AND l.creator_ref=?4 AND s.authority_generation=?5",
+        params![
+            instance.node.0,
+            instance.instance_id,
+            native,
+            principal,
+            generation
+        ],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .map_err(|_| "missing_binding")
+}
+
 pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
     let p = read(profile, Value::Null)?;
     let owner = &p["owner"];
@@ -75,13 +111,107 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
         )
     );
     let inbox_path = copy.join(INBOX);
-    let mut inbox = read(&inbox_path, json!({"version":1,"messages":[]}))?;
-    if inbox["version"] != 1 {
-        return Err("unsupported_inbox");
-    }
-    let messages = inbox["messages"].as_array_mut().ok_or("invalid_inbox")?;
     let (mut pending, mut receipts, mut skipped, mut settled) = (0, 0, 0, 0);
+    let (mut human_requests, mut autopilot_receipts) = (0, 0);
+    let empty_inbox = json!({"version":1,"messages":[]});
+    let mut inbox = if reverse {
+        read(&inbox_path, empty_inbox.clone())?
+    } else {
+        source(copy, INBOX, empty_inbox.clone(), &mut skipped)
+    };
+    if inbox["version"] != 1 || !inbox["messages"].is_array() {
+        if reverse {
+            return Err("invalid_inbox");
+        }
+        skip(&mut skipped, INBOX, 0, "invalid_inbox");
+        inbox = empty_inbox;
+    }
+    let messages = inbox["messages"].as_array_mut().unwrap();
     if !reverse {
+        let legacy = source(
+            copy,
+            HUMAN_REQUESTS,
+            json!({"version":1,"requests":[]}),
+            &mut skipped,
+        );
+        if let Some(rows) = legacy["requests"]
+            .as_array()
+            .filter(|_| legacy["version"] == 1)
+        {
+            let store = Store::open(&dbpath.with_extension("human-requests.sqlite"))?;
+            for (index, row) in rows.iter().enumerate() {
+                let result = (|| {
+                    match field(row, "status")? {
+                        "pending" => (),
+                        "resuming" | "resumed" | "resume_failed" | "cancelled" => return Ok(false),
+                        _ => return Err("invalid_status"),
+                    }
+                    let id = field(row, "requestId")?;
+                    let target = &row["target"];
+                    if field(target, "harness")? != kind {
+                        return Err("other_harness");
+                    }
+                    if field(row, "continuation")? != "resume" {
+                        return Err("invalid_continuation");
+                    }
+                    let native = field(target, "sessionId")?;
+                    let question = Question {
+                        kind: serde_json::from_value(row["kind"].clone())
+                            .map_err(|_| "invalid_kind")?,
+                        // The TS registry retains metadata, while Notice owns the question text.
+                        question: String::new(),
+                        incident_ref: None,
+                    };
+                    let (session_ref, scope_generation) =
+                        binding(&db, &instance, principal, generation, native)?;
+                    store.import_pending(
+                        &Scope {
+                            principal: principal.into(),
+                            generation: scope_generation,
+                            instance: instance.instance_id.clone(),
+                            session_ref,
+                            native_session_id: native.into(),
+                        },
+                        id,
+                        &question,
+                    )?;
+                    Ok(true)
+                })();
+                match result {
+                    Ok(true) => human_requests += 1,
+                    Ok(false) => (),
+                    Err(reason) => skip(&mut skipped, HUMAN_REQUESTS, index, reason),
+                }
+            }
+        } else {
+            skip(&mut skipped, HUMAN_REQUESTS, 0, "invalid_registry");
+        }
+        let legacy_receipts = source(copy, AUTOPILOT_RECEIPTS, json!({}), &mut skipped);
+        if let Some(map) = legacy_receipts.as_object() {
+            for (index, (key, row)) in map.iter().enumerate() {
+                let result = if !key.is_empty()
+                    && matches!(
+                        row["kind"].as_str(),
+                        Some("continue" | "done" | "human" | "choice")
+                    ) {
+                    // Stop-hook decisions are separate from native Codex input admissions.
+                    put(
+                        &mut writer,
+                        &scope,
+                        &format!("autopilot-receipt:{}", super::digest(key.as_bytes())),
+                        &json!({"key":key,"row":row}),
+                    )
+                } else {
+                    Err("invalid_receipt")
+                };
+                match result {
+                    Ok(()) => autopilot_receipts += 1,
+                    Err(reason) => skip(&mut skipped, AUTOPILOT_RECEIPTS, index, reason),
+                }
+            }
+        } else {
+            skip(&mut skipped, AUTOPILOT_RECEIPTS, 0, "invalid_map");
+        }
         for (index, row) in messages.iter().enumerate() {
             let result = (|| {
                 let id = field(row, "id")?;
@@ -97,7 +227,7 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
                     field(t, "state")?;
                 }
                 row["message"].as_str().ok_or("missing_message")?;
-                let reference:String=db.query_row("SELECT b.session_ref FROM session_bindings b JOIN lineage l USING(session_ref) JOIN humanstop_sessions s USING(session_ref) WHERE b.node_ref=?1 AND b.instance_id=?2 AND b.native_session_id=?3 AND l.creator_ref=?4 AND s.authority_generation=?5",params![instance.node.0,instance.instance_id,native,principal,generation],|r|r.get(0)).map_err(|_|"missing_binding")?;
+                let (reference, _) = binding(&db, &instance, principal, generation, native)?;
                 put(
                     &mut writer,
                     &scope,
@@ -137,7 +267,7 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
                     || !key
                         .bytes()
                         .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-                    || !row["result"].is_object()
+                    || !row["result"]["ok"].is_boolean()
                     || !row["at"].is_number()
                 {
                     skip(&mut skipped, RECEIPTS, index, "invalid_receipt");
@@ -236,5 +366,8 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
         }
         publish(&inbox_path, &inbox)?;
     }
-    Ok(json!({"inputs":pending,"receipts":receipts,"settled":settled,"skipped":skipped}))
+    Ok(
+        json!({"inputs":pending,"receipts":receipts,"settled":settled,"skipped":skipped,
+        "human_requests":human_requests,"autopilot_receipts":autopilot_receipts}),
+    )
 }
