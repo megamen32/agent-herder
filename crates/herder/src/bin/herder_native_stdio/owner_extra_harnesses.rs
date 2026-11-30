@@ -1,99 +1,106 @@
-//! Read ports for explicitly selected additional harness profiles.
-#[path = "../../adapters/acp/mod.rs"]
-pub mod acp;
-#[path = "../../adapters/external/mod.rs"]
-pub mod external;
-#[path = "../../adapters/fast_agent/mod.rs"]
-pub mod fast_agent;
-#[path = "../../adapters/hermes/mod.rs"]
-pub mod hermes;
-#[path = "../../adapters/minimax_code/mod.rs"]
-pub mod minimax_code;
-#[path = "../../adapters/qoder/mod.rs"]
-pub mod qoder;
-#[path = "../../adapters/acp/stdio.rs"]
-mod stdio;
+//! Compose message and model readers from the same selected owner profile.
+use super::owner_models::{Reader, Source};
+use herder::domain::address::InstanceRef;
+use std::time::Duration;
 
-use herder::{
-    application::scoped_stop::mcp_read::ScopedMessageReader,
-    domain::address::{InstanceRef, SessionAddress},
-};
-use serde_json::Value;
-use std::{path::PathBuf, process::Command, time::Duration};
+#[path = "owner_extra_harnesses/ports.rs"]
+mod ports;
+pub use ports::{BoundMessages, Profile};
 
-/// Trusted owner selects the executable, cwd, environment and profile once.
-/// Request arguments never choose the account, command or filesystem root.
-pub enum Profile {
-    Acp {
-        profile: String,
-        cwd: PathBuf,
-        command: Command,
-    },
-    QoderArchive {
-        directory: PathBuf,
-    },
-    FastAgent {
-        home: PathBuf,
-    },
-    Hermes {
-        command: Command,
-    },
-    MiniMaxStore {
-        sessions: PathBuf,
-    },
-    External(herder::adapters::ahap::AhapConfig),
+pub struct Mounted {
+    pub models: Reader,
+    pub messages: Result<Option<BoundMessages>, ()>,
 }
 
-pub struct BoundMessages(Box<dyn ScopedMessageReader>);
-
-impl BoundMessages {
-    pub fn open(
-        instance: InstanceRef,
-        selected: Option<Profile>,
-        timeout: Duration,
-    ) -> Result<Option<Self>, ()> {
-        let Some(profile) = selected else {
-            return Ok(None);
+impl Mounted {
+    pub fn open(instance: InstanceRef, profile: Option<Profile>, timeout: Duration) -> Self {
+        let source = match profile.as_ref() {
+            Some(Profile::FastAgent { home }) => Source::FastAgent(home.join("fast-agent.yaml")),
+            _ => Source::Unavailable,
         };
-        let reader: Box<dyn ScopedMessageReader> = match profile {
-            Profile::Acp {
-                profile,
-                cwd,
-                command,
-            } => Box::new(acp::AcpReader::open(
-                instance, profile, cwd, command, timeout,
-            )?),
-            Profile::QoderArchive { directory } if directory.is_dir() => {
-                Box::new(qoder::QoderReader {
-                    instance,
-                    profile: directory,
-                })
-            }
-            Profile::FastAgent { home } if home.is_dir() => {
-                Box::new(fast_agent::FastAgentReader { instance, home })
-            }
-            Profile::Hermes { command } => {
-                Box::new(hermes::HermesReader::open(instance, command, timeout)?)
-            }
-            Profile::MiniMaxStore { sessions } if sessions.is_dir() => {
-                Box::new(minimax_code::StoredMessages { instance, sessions })
-            }
-            Profile::External(config) => {
-                let Some(reader) = external::ExternalMessages::configured(instance, Some(config))
-                    .map_err(|_| ())?
-                else {
-                    return Ok(None);
-                };
-                Box::new(reader)
-            }
-            _ => return Err(()),
-        };
-        Ok(Some(Self(reader)))
+        Self {
+            models: Reader::new(source),
+            messages: BoundMessages::open(instance, profile, timeout),
+        }
     }
 }
 
-impl ScopedMessageReader for BoundMessages {
-    fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
-        self.0.read_messages(address)
+#[cfg(test)]
+mod tests {
+    use super::super::owner_policy::OwnerPolicy;
+    use super::{Mounted, Profile};
+    use herder::{
+        auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+        domain::address::{InstanceRef, NodeRef},
+        mcp::catalog::{Discover, Request},
+    };
+    use std::fs;
+    #[tokio::test]
+    async fn selected_profile_models() {
+        let home = std::env::temp_dir().join(format!("extra-owner-models-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        std::fs::write(home.join("fast-agent.yaml"), "default_model: qa-selected\n").unwrap();
+        for (profile, expected) in [
+            (
+                Profile::FastAgent { home: home.clone() },
+                Some("qa-selected"),
+            ),
+            (
+                Profile::QoderArchive {
+                    directory: home.clone(),
+                },
+                None,
+            ),
+        ] {
+            let instance = InstanceRef {
+                node: NodeRef("local".into()),
+                instance_id: "qa".into(),
+            };
+            let mounted = Mounted::open(
+                instance.clone(),
+                Some(profile),
+                std::time::Duration::from_secs(1),
+            );
+            assert!(matches!(mounted.messages, Ok(Some(_))));
+            let reader = mounted.models;
+            let principal = PrincipalId("qa-owner".into());
+            let policy = OwnerPolicy {
+                principal: principal.clone(),
+                instance,
+                harness: if expected.is_some() {
+                    "fast-agent"
+                } else {
+                    "qoder"
+                }
+                .into(),
+                generation: "qa".into(),
+                db: home.join("unused.db"),
+                gate: home.join("unused.gate"),
+                existing_sessions: vec![],
+            };
+            let who = ConnectionIdentity::new(
+                Caller::Principal(VerifiedPrincipal { id: principal }),
+                None,
+            );
+            let req = Request::Discover(Discover::Models {
+                instance_ref: "qa".into(),
+            });
+            let reply = reader
+                .call(&who, &req, &policy)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(reply["models"][0].as_str(), expected);
+            assert_eq!(
+                reply["source"],
+                if expected.is_some() {
+                    "config"
+                } else {
+                    "unavailable"
+                }
+            );
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 }

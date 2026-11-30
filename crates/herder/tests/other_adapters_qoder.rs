@@ -1,4 +1,4 @@
-#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses.rs"]
+#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses/ports.rs"]
 mod owner_extra_harnesses;
 use herder::{
     application::scoped_stop::mcp_read::ScopedMessageReader,

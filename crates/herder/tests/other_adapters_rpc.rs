@@ -1,4 +1,4 @@
-#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses.rs"]
+#[path = "../src/bin/herder_native_stdio/owner_extra_harnesses/ports.rs"]
 mod ports;
 use herder::domain::address::{InstanceRef, NodeRef};
 use std::{path::PathBuf, process::Command, time::Duration};
