@@ -1,7 +1,7 @@
 import { CodexPreflightError, healthError, readCodexHealth, type FleetCodexProbe } from "../mesh/fleet-codex-health.js";
 import { identifiers, ids, parseCodexModelList } from "../model-catalog/parsers.js";
 import type { CodexTurnState } from "../session-completion.js";
-import { chooseSettings, classifyTask, type ModelCapability, type TaskOptions } from "../effort-tier-policy.js";
+import { chooseSettings, classifyTask, turnDecision, type ModelCapability, type TaskOptions } from "../effort-tier-policy.js";
 import { readCodexActiveRuntime, type CodexActiveReceipt } from "./codex-active-runtime.js";
 import { terminalQuotaFailure, type TerminalQuotaFailure } from "./quota-failure.js";
 import { execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -1259,6 +1259,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     if (!thread?.id) throw new Error("Codex thread/start did not return a thread id");
     if (typeof result.model === "string") thread.model = result.model;
     if (result.serviceTier !== undefined) thread.serviceTier = result.serviceTier;
+    if (result.reasoningEffort !== undefined) thread.reasoningEffort = result.reasoningEffort;
     observedThreadId = thread.id;
     materializationStage = "thread_start_observed";
     if (reservation) {
@@ -1751,13 +1752,13 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     const thread = this.threads.get(id);
     const model = this.projectRuntimePolicy?.modelId ?? options.model ?? thread?.model ?? session.model;
     const sessionTier = codexSessionServiceTier(thread?.serviceTier);
-    // Named and deliver tasks are classified at ingress. A new classified task
-    // chooses its own tier even when the preceding task used Fast.
-    const turnOptions = !options.taskClass && options.serviceTier === undefined && options.latencySensitive === undefined && sessionTier === "fast"
-      ? { ...options, serviceTier: sessionTier } : options;
     let decision;
     try {
-      decision = await this.chooseTaskSettings(model ?? undefined, turnOptions, options.message, false, id);
+      const policy = await this.chooseTaskSettings(model ?? undefined, options, options.message, false, id);
+      decision = turnDecision(policy, options, {
+        model: this.projectRuntimePolicy?.modelId ?? thread?.model ?? session.model,
+        reasoningEffort: thread?.reasoningEffort, serviceTier: sessionTier,
+      });
     } catch (error) {
       return { ok: false, notSubmitted: true, nonRetryable: true, error: (error as Error).message };
     }
@@ -1777,9 +1778,11 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         input: [{ type: "text", text: options.message }, ...(options.images ?? []).map((image) => image.kind === "file"
           ? { type: "mention", name: image.fileName, path: image.path }
           : { type: "localImage", path: image.path })],
-        model: model ?? null,
+        model: decision.model,
         ...(decision.reasoningEffort && { effort: decision.reasoningEffort }),
-        serviceTierForTurn: decision.serviceTier === "fast" ? "fast" : "default",
+        ...(options.serviceTier
+          ? {serviceTier: decision.serviceTier === "fast" ? "fast" : "default"}
+          : {serviceTierForTurn: decision.serviceTier === "fast" ? "fast" : "default"}),
         ...(this.projectRuntimePolicy ? codexProjectTurnParams(this.projectRuntimePolicy) : {}),
       }, "turn/start", this.requestTimeoutMs, options.origin === "human" && Number.isFinite(options.humanRequestedAt)) as { turn?: { id?: string; status?: string } };
       const turnId = result.turn?.id;
@@ -2229,6 +2232,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       if (!result.thread?.id) throw new Error("Codex thread/resume did not return a thread id");
       if (result.thread.id !== id) throw new Error(`Codex thread/resume returned a different thread id (${result.thread.id})`);
       if (result.serviceTier !== undefined) result.thread.serviceTier = result.serviceTier;
+      if (result.reasoningEffort !== undefined) result.thread.reasoningEffort = result.reasoningEffort;
       if (this.projectRuntimePolicy && !codexProjectPermissionObserved(result, this.projectRuntimePolicy)) {
         throw new Error("Codex resume did not confirm the project permission profile and exact runtime root");
       }

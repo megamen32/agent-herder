@@ -60,6 +60,26 @@ export function chooseSettings(options: TaskOptions, task: TaskClass, model: Mod
 }
 export type SettingsDecision = ReturnType<typeof chooseSettings>;
 
+/** A turn inherits each observed native default independently. */
+export function turnDecision(policy: SettingsDecision, explicit: TaskOptions & {model?: string},
+  current: {model?: string | null; reasoningEffort?: string | null; serviceTier?: "normal" | "fast"}) {
+  const reason = (caller: unknown, observed: unknown) =>
+    caller != null ? "caller" : observed != null ? "session-current" : `policy:${policy.taskClass}`;
+  const effort = efforts.find(value => value === current.reasoningEffort);
+  if (!explicit.reasoningEffort && current.reasoningEffort && !effort)
+    throw new Error("Unrecognized native reasoning effort; preserving the thread settings");
+  if (explicit.serviceTier && policy.serviceTier !== explicit.serviceTier)
+    throw new Error(`Requested service tier unavailable: ${policy.tierReason}`);
+  return {...policy,
+    model: explicit.model ?? current.model ?? policy.model,
+    reasoningEffort: explicit.reasoningEffort ?? effort ?? policy.reasoningEffort,
+    serviceTier: explicit.serviceTier ?? current.serviceTier ?? policy.serviceTier,
+    modelReason: reason(explicit.model, current.model),
+    effortReason: reason(explicit.reasoningEffort, effort),
+    tierReason: reason(explicit.serviceTier, current.serviceTier),
+  };
+}
+
 export function taskOptions(input: TaskOptions, message?: string): TaskOptions {
   const taskClass = input.taskClass ?? (message ? classifyTask(message) : undefined);
   return {
