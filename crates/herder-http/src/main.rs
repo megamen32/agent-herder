@@ -11,6 +11,8 @@ use herder::local_owner;
 mod access;
 mod oidc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod operator;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
 use herder_http::fleet_api;
 use rmcp::transport::streamable_http_server::{
@@ -87,6 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_allowed_hosts([host.clone()])
             .with_allowed_origins([origin.clone()]),
     );
+    let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
     let native = server.clone();
     let mut peers = vec![fleet_api::Peer {
         host: node.clone(),
@@ -119,6 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut routes = Router::new()
         .nest_service("/mcp", service)
         .merge(fleet_api::cabinet(fleet))
+        .merge(operator::routes(
+            home,
+            node.clone(),
+            server.clone(),
+            harness.clone(),
+        ))
         .merge(panel::routes(panel::Panel {
             server,
             harness,

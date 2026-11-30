@@ -20,6 +20,7 @@ ipnet = "2"
 tower-http = { version = "0.6", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
-[dev-dependencies]
 rusqlite = { version = "0.37", features = ["functions"] }
+
+[dev-dependencies]
 tempfile = "3"
