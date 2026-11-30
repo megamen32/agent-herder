@@ -1572,7 +1572,7 @@ async function main() {
       sessionObservationManagedExternally: true,
       mcpAuthToken: httpToken,
       allowOwnerLoopbackMcp: !httpToken && isManagedFleetNode() && isLoopbackHost(host),
-      fleetApiHandler: createConfiguredFleetApiHandler(),
+      fleetApiHandler: createConfiguredFleetApiHandler({catalog:()=>processSupervisor.listSessionsFast()}),
       fleetHttpGuard: createManagedFleetHttpGuard(httpToken),
       backgroundAutopilotStop,
       autopilotPolicyStore,
