@@ -38,6 +38,9 @@ mod owner_codex_inventory;
 mod owner_registration;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "herder_native_stdio/owner_models.rs"]
+mod owner_models;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "herder_native_stdio/owner_launch.rs"]
 mod owner_launch;
 
