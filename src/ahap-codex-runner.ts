@@ -11,7 +11,7 @@ import { CodexAppServerAdapter } from "./adapters/codex-app-server.js";
 
 type RpcId = string | number;
 interface RpcRequest { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown }
-type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose"> & Partial<Pick<CodexAppServerAdapter, "archiveSession">> & LegacyReadPort;
+type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose" | "getSessionSettings"> & Partial<Pick<CodexAppServerAdapter, "archiveSession">> & LegacyReadPort;
 
 const METHODS = ["init", "createSession", "createSessionWithOptions", "sendMessage", "getSession", "getSessionMessages"];
 const CONTROL_CAPABILITIES = {
@@ -31,8 +31,14 @@ export async function serveCodexAhap(
   input: Readable = process.stdin,
   output: Writable = process.stdout,
   instanceModel?: string,
+  allowedModels?: string[],
 ): Promise<void> {
   if (instanceModel !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(instanceModel)) throw new Error("invalid protected Codex instance model");
+  if (allowedModels && (!instanceModel || !allowedModels.includes(instanceModel)
+      || allowedModels.length > 16 || new Set(allowedModels).size !== allowedModels.length
+      || allowedModels.some(model => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model)))) {
+    throw new Error("invalid protected Codex model policy");
+  }
   const lines = createInterface({ input, crlfDelay: Infinity });
   let initialized = false;
   let stopped = false;
@@ -92,7 +98,8 @@ export async function serveCodexAhap(
             error(id, -32602, "createSession requires name, absolute cwd, and restricted permissions");
             continue;
           }
-          if (instanceModel && params.options.model !== undefined && params.options.model !== instanceModel) {
+          const model = params.options.model ?? instanceModel;
+          if (instanceModel && !(allowedModels ?? [instanceModel]).includes(model!)) {
             error(id, -32602, "model conflicts with protected instance route"); continue;
           }
           if (request.method === "createSessionWithOptions") {
@@ -108,7 +115,7 @@ export async function serveCodexAhap(
               continue;
             }
           }
-          result = await adapter.createSession({ ...params.options, ...(instanceModel ? { model: instanceModel } : {}), fullAccess: false });
+          result = await adapter.createSession({ ...params.options, ...(model ? { model } : {}), fullAccess: false });
           break;
         }
         case "sendMessage": {
@@ -116,10 +123,18 @@ export async function serveCodexAhap(
             error(id, -32602, "sendMessage requires exact session id, explicit queue boolean, message, and stable inputId");
             continue;
           }
-          if (instanceModel && params.options.model !== undefined && params.options.model !== instanceModel) {
+          let model = instanceModel;
+          if (allowedModels) {
+            const native = await adapter.getSessionSettings(params.id);
+            if (typeof native.model !== "string" || !allowedModels.includes(native.model)) {
+              error(id, -32602, "native session model is unavailable or outside protected policy"); continue;
+            }
+            model = native.model;
+          }
+          if (model && params.options.model !== undefined && params.options.model !== model) {
             error(id, -32602, "model conflicts with protected instance route"); continue;
           }
-          const options: SendMessageOptions = { ...params.options, ...(instanceModel ? { model: instanceModel } : {}) };
+          const options: SendMessageOptions = { ...params.options, ...(model ? { model } : {}) };
           const receipt: SendMessageResult = await adapter.sendMessage(params.id, options);
           // Keep the adapter's receipt fields verbatim. inputId remains the
           // caller correlation; nativeInputMessageId is present only when the
@@ -225,7 +240,8 @@ async function main(): Promise<void> {
     throw new Error("AHAP_VERSION=0.1 and AHAP_HARNESS=codex are required");
   }
   const adapter = makeConfiguredAdapter();
-  try { await serveCodexAhap(adapter, process.stdin, process.stdout, process.env.AHAP_CODEX_MODEL); } finally { await adapter.dispose(); }
+  try { await serveCodexAhap(adapter, process.stdin, process.stdout, process.env.AHAP_CODEX_MODEL,
+    process.env.AHAP_CODEX_ALLOWED_MODELS?.split(",")); } finally { await adapter.dispose(); }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

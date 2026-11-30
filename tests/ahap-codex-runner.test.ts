@@ -4,9 +4,9 @@ import { CodexQuotaBlockedError, type QuotaDecision } from "../src/codex-quota-g
 import { CodexAppServerAdapter } from "../src/adapters/codex-app-server.js";
 import { codexRunnerConfig, makeConfiguredAdapter, serveCodexAhap } from "../src/ahap-codex-runner.js";
 const rpc = (id:number,method:string,params={}) => ({jsonrpc:"2.0",id,method,params});
-async function run(adapter:any,calls:any[]) {
+async function run(adapter:any,calls:any[], model?:string, allowed?:string[]) {
   const input=new PassThrough(),output=new PassThrough();let text="";output.on("data",c=>{text+=c;});
-  const serving=serveCodexAhap(adapter,input,output);
+  const serving=serveCodexAhap(adapter,input,output,model,allowed);
   input.end([rpc(1,"initialize",{harness:"codex",ahapVersion:"0.1"}),...calls].map(x=>JSON.stringify(x)).join("\n")+"\n");
   await serving;return text.trim().split("\n").map(x=>JSON.parse(x));
 }
@@ -243,4 +243,19 @@ it("validates the requested directory on the executor before passing Codex setti
     expect(adapter.createSession).toHaveBeenCalledExactlyOnceWith({...options,fullAccess:false});
     expect(replies[3].result.cwd).toBe(cwd);
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("preserves the protected native session model across runner processes", async () => {
+  const models = ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"];
+  const adapter = {createSession: vi.fn(), sendMessage: vi.fn(), getSessionSettings: vi.fn().mockResolvedValue({model: models[1]})};
+  const options = {name: "fixture", cwd: "/tmp", model: models[1], reasoningEffort: "low"};
+  const send = {message: "fixture", queue: true, inputId: "one"};
+  const created = await run(adapter, [rpc(2,"createSessionWithOptions",{options})], models[0], models);
+  expect(created[1].error).toBeUndefined();
+  await run(adapter, [rpc(2,"sendMessage",{id:"thread",options:send})], models[0], models);
+  expect(adapter.sendMessage).toHaveBeenCalledExactlyOnceWith("thread",{...send,model:models[1]});
+  await run(adapter, [rpc(2,"sendMessage",{id:"thread",options:{...send,model:models[2]}}),
+    rpc(3,"createSessionWithOptions",{options:{...options,model:"outside"}})], models[0], models);
+  expect(adapter.sendMessage).toHaveBeenCalledTimes(1);
+  expect(adapter.createSession).toHaveBeenCalledExactlyOnceWith({...options,fullAccess:false});
 });
