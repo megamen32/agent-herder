@@ -1502,18 +1502,6 @@ impl CodexControl {
     }
 }
 
-impl CodexControl {
-    /// Read events on the configured profile without loading or resuming the thread.
-    pub fn callback_thread(&self, target: &SessionAddress) -> Result<Value, SubmitError> {
-        if target.instance != self.instance { return Err(not_sent("Wrong callback instance")); }
-        let id = &target.native_session_id;
-        let mut state = self.state.try_lock().map_err(|_| not_sent("Control busy"))?;
-        let mut read = state.connection.request("thread/read", json!({"threadId":id,"includeTurns":true}), self.timeout).map_err(map_rpc_error)?;
-        if read["thread"]["id"] != *id { return Err(not_sent("Wrong callback thread")); }
-        Ok(read["thread"].take())
-    }
-}
-
 #[cfg(test)]
 #[path = "recovery_lineage_tests.rs"]
 mod lineage_tests;

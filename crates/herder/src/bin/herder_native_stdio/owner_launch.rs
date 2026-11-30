@@ -789,7 +789,10 @@ fn build_owner(
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {
         callback_mode: Some(catalog::DeliveryMode::Start),
-        callback_control: Some(control.create.share_native_control()),
+        callback_control: Some(super::owner_opencode::CallbackCodex {
+            control: control.create.share_native_control(),
+            reader: control.reader.clone(),
+        }),
         adapter_available: true,
         autopilot,
         harness: "codex".into(),

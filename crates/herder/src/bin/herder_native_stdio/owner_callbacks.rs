@@ -51,13 +51,16 @@ impl ParentSink for AppServerParent<'_> {
 
 // This query is a read-only hint. Recheck the child and parent grants before
 // using either address. Unattributed roots require no adapter or gate call.
-fn tracked_children(
-    binding: &BoundOwner,
-) -> Result<Vec<(String, herder::mcp::catalog::DeliveryPeer)>, &'static str> {
+struct TrackedChild {
+    reference: String,
+    target: herder::mcp::catalog::DeliveryPeer,
+    parent: herder::mcp::catalog::DeliveryPeer,
+}
+fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static str> {
     use herder::application::scoped_stop::attribution::AttributionRecord;
     let db = read_store(&binding.policy)?;
     let mut statement = db.prepare(
-        "SELECT b.session_ref,s.value_json FROM session_bindings b
+        "SELECT b.session_ref,s.value_json,b.native_session_id FROM session_bindings b
          JOIN lineage l ON l.session_ref=b.session_ref
          JOIN humanstop_sessions h ON h.session_ref=b.session_ref
          JOIN settings s ON s.scope=json_array('attribution',b.session_ref) AND s.setting_key='created_by'
@@ -71,24 +74,62 @@ fn tracked_children(
                 binding.instance.instance_id,
                 binding.policy.generation
             ],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
         .map_err(|_| "callback_store_unavailable")?;
     let mut result = Vec::new();
     for row in rows {
-        let (reference, raw) = row.map_err(|_| "callback_store_unavailable")?;
+        let (reference, raw, native_session_id) = row.map_err(|_| "callback_store_unavailable")?;
         if let Ok(record) = serde_json::from_str::<AttributionRecord>(&raw)
             && !record.callback_disabled
             && let Some(parent) = record.created_by_session
         {
-            result.push((reference, parent));
+            result.push(TrackedChild {
+                reference,
+                parent,
+                target: herder::mcp::catalog::DeliveryPeer {
+                    host_id: binding.instance.node.0.clone(),
+                    harness: binding.harness.clone(),
+                    native_session_id,
+                },
+            });
         }
     }
     Ok(result)
 }
 
+fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collections::HashMap<T, T>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = root;
+    while let Some(parent) = parents.get(next) {
+        if !seen.insert(next) {
+            return true;
+        }
+        next = parent;
+    }
+    false
+}
+
 fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
-    for child_owner in bindings.iter().filter(|b| b.adapter_available) {
+    let groups: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.adapter_available)
+        .filter_map(|b| tracked_children(b).ok().map(|children| (b, children)))
+        .collect();
+    let mut edges = std::collections::HashMap::<_, std::collections::HashMap<_, _>>::new();
+    for (binding, children) in &groups {
+        let parents = edges.entry(&binding.policy.principal.0).or_default();
+        for child in children {
+            parents.insert(child.target.clone(), child.parent.clone());
+        }
+    }
+    for (child_owner, children) in groups {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
             policy.db.clone(),
@@ -97,10 +138,15 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
         ) else {
             continue;
         };
-        let Ok(children) = tracked_children(child_owner) else {
-            continue;
-        };
-        for (reference, parent) in children {
+        for TrackedChild {
+            reference,
+            parent,
+            target,
+        } in children
+        {
+            if cyclic(&target, &edges[&policy.principal.0]) {
+                continue;
+            }
             let Ok((child, address, _)) = authorize_reference(
                 &child_owner.identity,
                 policy,
@@ -194,4 +240,15 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             let _ = tokio::task::spawn_blocking(move || scan(&owners, &runtime)).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adopted_parents_cannot_wake_each_other_in_a_cycle() {
+        let parents = std::collections::HashMap::from([("a", "b"), ("b", "a"), ("leaf", "root")]);
+        assert!(cyclic(&"a", &parents));
+        assert!(!cyclic(&"leaf", &parents));
+    }
 }

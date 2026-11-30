@@ -39,8 +39,14 @@ impl BoundOwner {
                 cause: None,
             }]);
         };
+        if target.instance != self.instance {
+            return Err("child_instance_mismatch");
+        }
         let thread = control
-            .callback_thread(target)
+            .reader
+            .try_lock()
+            .map_err(|_| "observation_busy")?
+            .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
         Ok(terminal_turns(&thread))
     }

@@ -440,9 +440,13 @@ impl ApplicationPort for App {
         })
     }
 }
+pub(super) struct CallbackCodex {
+    pub control: Arc<herder::adapters::codex::control::CodexControl>,
+    pub reader: Arc<std::sync::Mutex<herder::adapters::codex::read::CodexReader>>,
+}
 pub struct BoundOwner {
     pub(super) callback_mode: Option<catalog::DeliveryMode>,
-    pub(super) callback_control: Option<Arc<herder::adapters::codex::control::CodexControl>>,
+    pub(super) callback_control: Option<CallbackCodex>,
     pub adapter_available: bool,
     pub autopilot: Option<Arc<herder::application::scoped_stop::session_autopilot::SessionAutopilot>>,
     pub harness: String,
@@ -825,7 +829,7 @@ impl BoundOwner {
         if authority.human_stop_held(&self.identity, &[read], &reference, &self.instance)
             .map_err(|_| "scope_unavailable")? { return Err("parent_stopped"); }
         if let Some(control) = &self.callback_control {
-            control.reattach_callback_parent(target).map_err(|_| "parent_reattach_unavailable")?;
+            control.control.reattach_callback_parent(target).map_err(|_| "parent_reattach_unavailable")?;
         }
         Ok(())
     }
