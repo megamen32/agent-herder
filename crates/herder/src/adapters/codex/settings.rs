@@ -15,6 +15,9 @@ impl CodexControl {
             return Err(refuse());
         }
         let mut state = self.state.try_lock().map_err(|_| refuse())?;
+        if let Some(initial) = state.initial_settings.get(&target.native_session_id) {
+            return Ok(initial.clone());
+        }
         let connection = &mut state.connection;
         let deadline = Instant::now() + self.timeout;
         let remaining = || deadline.saturating_duration_since(Instant::now());

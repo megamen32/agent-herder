@@ -5,7 +5,7 @@
 //! never permission to submit the same request again.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::Mutex,
@@ -133,6 +133,7 @@ struct ControlState {
     /// Only threads created by this control object may receive an ordinary turn/start.
     /// This is a local scope check, not a native concurrency fence.
     owned_threads: HashSet<String>,
+    initial_settings: HashMap<String, crate::domain::turn_settings::TurnSettings>,
     recovery_subscriptions: HashSet<String>,
 }
 
@@ -164,6 +165,7 @@ impl CodexControl {
             state: Mutex::new(ControlState {
                 connection,
                 owned_threads: HashSet::new(),
+                initial_settings: HashMap::new(),
                 recovery_subscriptions: HashSet::new(),
             }),
         })
@@ -253,6 +255,19 @@ impl CodexControl {
             });
         };
         let thread_id = thread_id.to_owned();
+        // Before the first turn Codex may not have persisted a rollout to resume.
+        // Its thread/start response already contains the effective initial settings.
+        let initial = crate::domain::turn_settings::TurnSettings {
+            model: result["model"].as_str().map(str::to_owned).or_else(|| options.model.clone()),
+            reasoning_effort: result["reasoningEffort"].as_str().map(str::to_owned)
+                .or_else(|| options.reasoning_effort.clone()),
+            service_tier: match result.get("serviceTier") {
+                Some(v) if v.is_null() || v == "default" || v == "normal" => Some("normal".into()),
+                Some(v) if v == "priority" || v == "fast" => Some("fast".into()),
+                _ => options.service_tier.clone(),
+            },
+        };
+        state.initial_settings.insert(thread_id.clone(), initial);
         state.owned_threads.insert(thread_id.clone());
         Ok(SessionAddress {
             instance: self.instance.clone(),
@@ -687,6 +702,7 @@ impl CodexControl {
                     reason: "Codex turn/start is allowed only on a thread created by this control instance".into(),
                 });
             }
+            state.initial_settings.remove(&plan.target.native_session_id);
             state.connection.request(method, params, self.timeout)
         }
         .map_err(map_rpc_error)?;

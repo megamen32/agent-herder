@@ -353,6 +353,7 @@ impl RecoveryControl for CodexControl {
             connection,
             recovery_subscriptions,
             owned_threads,
+            ..
         } = &mut *state;
 
         if !alternate
