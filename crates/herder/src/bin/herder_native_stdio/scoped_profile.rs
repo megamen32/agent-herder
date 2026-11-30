@@ -81,6 +81,10 @@ pub struct OwnerProfile {
 }
 
 impl OwnerProfile {
+    pub fn is_extra_harness(&self) -> bool {
+        herder::application::scoped_stop::registration::extra_harness_kind(&self.kind)
+    }
+
     /// The protected profile has already selected and validated the child.
     pub fn has_ahap_runner(&self) -> bool {
         self.ahap_script.is_some() || matches!(self.kind.as_str(), "chatgpt" | "zai")
@@ -498,6 +502,19 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
         return Err(invalid().into());
     }
     match owner.kind.as_str() {
+        _ if owner.is_extra_harness() => {
+            let external = matches!(owner.kind.as_str(), "external" | "external-ahap");
+            if owner.ahap_base_url.is_some() || (!external && owner.ahap_script.is_some())
+                || !owner.ahap_env.iter().all(|(k,v)| match (owner.kind.as_str(), k.as_str()) {
+                    ("fast-agent", "FAST_AGENT_HOME") => Path::new(v).is_absolute(),
+                    ("external" | "external-ahap", "AHAP_HARNESS") => !v.is_empty(),
+                    _ => false,
+                }) { return Err(invalid().into()); }
+            if external || matches!(owner.kind.as_str(), "acp" | "hermes") {
+                trusted_executable(&owner.executable)?;
+            }
+            if let Some(script) = &owner.ahap_script { trusted_executable(script)?; }
+        }
         "codex" if owner.ahap_script.is_none() && owner.ahap_base_url.is_none() && owner.ahap_env.is_empty() => {}
         "chatgpt" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
         "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {

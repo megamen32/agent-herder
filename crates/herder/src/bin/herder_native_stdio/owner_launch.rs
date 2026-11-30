@@ -553,6 +553,7 @@ impl ApplicationPort for OwnerApp {
     }
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
+    if opened.owner.is_extra_harness() { return super::owner_multi::serve(vec![opened]).await; }
     if has_native_opencode_binding(&opened.owner) {
         return super::owner_native_opencode::serve(opened).await;
     }
