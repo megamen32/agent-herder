@@ -51,8 +51,18 @@ fn terminal_turns(thread: &Value) -> Vec<ObservedTurn> {
         .as_str()
         .or_else(|| thread["preview"].as_str())
         .map(|s| excerpt(s, 96));
+    let Some(turns) = thread["turns"].as_array() else {
+        return Vec::new();
+    };
+    let waiting = thread["status"]["activeFlags"]
+        .as_array()
+        .is_some_and(|flags| {
+            flags
+                .iter()
+                .any(|f| matches!(f.as_str(), Some("waitingOnApproval" | "waitingOnUserInput")))
+        });
     let mut events = Vec::new();
-    for turn in thread["turns"].as_array().into_iter().flatten() {
+    for (index, turn) in turns.iter().enumerate() {
         let Some(id) = turn["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -62,6 +72,7 @@ fn terminal_turns(thread: &Value) -> Vec<ObservedTurn> {
             Some("failed") => "failed",
             Some("interrupted" | "stopped") => "stopped",
             Some("needsInput" | "needs_input") => "needs_input",
+            Some("inProgress") if waiting && index + 1 == turns.len() => "needs_input",
             _ => continue,
         };
         let assistant = turn["items"]
@@ -92,6 +103,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn native_wait_flags_apply_only_to_the_current_turn() {
+        for flag in ["waitingOnApproval", "waitingOnUserInput"] {
+            let events = terminal_turns(
+                &json!({"status":{"type":"active","activeFlags":[flag]},"turns":[
+                {"id":"older","status":"inProgress"},{"id":"current","status":"inProgress"}]}),
+            );
+            assert_eq!(events.len(), 1);
+            assert_eq!(
+                (&*events[0].turn_id, &*events[0].status),
+                ("current", "needs_input")
+            );
+        }
+    }
     #[test]
     fn terminal_events_keep_each_turn_and_its_own_result() {
         let events = terminal_turns(&json!({"name":"child","turns":[
