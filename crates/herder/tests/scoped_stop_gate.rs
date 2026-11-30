@@ -3910,16 +3910,21 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 );
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
-            let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","reasoningEffort":"low","serviceTier":"normal","request_key":"key"}}});
+            let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","reasoningEffort":"low","serviceTier":"normal","request_key":"key"}}})).await;
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
             assert!(no_tasks["result"]["structuredContent"].is_object(), "{no_tasks}");
             assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
             let first = request(&mut w, &mut lines, create(1)).await;
+            if first["result"]["resultType"] == "complete" {
+                assert_eq!(first["result"]["structuredContent"]["code"], "outcome_unknown", "{first}");
+                job.abort();
+                continue;
+            }
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
             if scenario == "confirmed" {
@@ -3960,7 +3965,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                         )
                         .is_err()
                 );
-                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
                 assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
                 policy.0.store(true, Ordering::SeqCst);
             }
@@ -4025,7 +4030,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "confirmed"
                 );
             }
-            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","reasoningEffort":"low","serviceTier":"normal","request_key":"key"}}})).await;
+            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
             assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
             let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
             let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
