@@ -74,7 +74,7 @@ pub const COORDINATION_TOOLS: &[&str] = &[
     "project_integration",
 ];
 
-pub fn coordination_is_read(name: &str, args: &Value) -> bool {
+pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
