@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
+import { legacyQueueCall } from "./project-release-queue.js";
 import lockfile from "proper-lockfile";
 import { execFileSync } from "node:child_process";
 import { canonicalAuthority, canonicalCall, readCanonicalAuthority, withCanonicalGuard, type CanonicalReleaseAuthority } from "./project-release-canonical.js";
@@ -13,7 +14,7 @@ export interface DeploymentTarget { fleetDir: string; unit: string }
 export interface ReleaseLease {
   project: string; deploymentTarget?: DeploymentTarget; owner: ReleaseOwner; fence: number; acquiredAt: number; expiresAt: number;
 }
-interface StoredLease extends ReleaseLease { tokenHash: string }
+interface StoredLease extends ReleaseLease { tokenHash: string; queueId?: string }
 export interface IntegrationSession { owner: ReleaseOwner; cwd: string; at: number; state: "active" | "ended" }
 export interface ProjectIntegration {
   id: string; fingerprint: string; state: "pending" | "claimed" | "blocked" | "done";
@@ -46,7 +47,7 @@ const sameOwner = (a: ReleaseOwner, b: ReleaseOwner) => a.hostId === b.hostId
   && JSON.stringify(processKey(a.process)) === JSON.stringify(processKey(b.process));
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const publicLease = (lease: StoredLease): ReleaseLease => {
-  const { tokenHash: _, ...safe } = lease; return safe;
+  const { tokenHash: _, queueId: _id, ...safe } = lease; return safe;
 };
 
 /** Version 1 remains intact until an explicit drained cutover. A sealed version 2
@@ -138,6 +139,56 @@ export class ProjectReleaseLeaseStore {
     requireDeploymentTarget(lease, proof.deploymentTarget);
     return lease;
   }
+  /** The Rust file owns admission. Keep proof metadata for legacy rollout readers. */
+  async legacyQueue(action: "status" | "acquire" | "check" | "release" | "renew", project: string,
+    owner?: ReleaseOwner, ttlSeconds = 300, target?: DeploymentTarget, proof?: ReleaseProof) {
+    return this.transaction(async state => {
+      const record = state.projects[project] ||= { fence: 0 };
+      const previous = record.lease;
+      if (proof) {
+        if (!previous || previous.fence !== proof.fence || !sameOwner(previous.owner, proof.owner)
+          || previous.tokenHash !== hash(proof.token)) throw new Error("release_lease_not_owned_or_expired");
+        requireDeploymentTarget(previous, target);
+      }
+      const now = this.now();
+      const acquired = Math.floor((previous?.acquiredAt ?? now) / 1000);
+      const legacy = previous && { queue_id: previous.queueId ?? "legacy-" + previous.fence, session_id: previous.owner.nativeSessionId,
+        enqueued_at: acquired, granted_at: acquired, ttl: Math.ceil(previous.expiresAt / 1000) - acquired };
+      const result = await legacyQueueCall({ action, resource: project, session: owner?.nativeSessionId,
+        now: Math.floor(now / 1000), ttl: ttlSeconds, id: randomBytes(16).toString("hex"), legacy });
+      if (result.lease === "unavailable_proceeding") return result;
+      if (action === "status" || action === "check") {
+        const lease = previous && previous.owner.nativeSessionId === result.holder?.session_id
+          ? { ...publicLease(previous), expiresAt: result.holder.expires_at * 1000 } : null;
+        if (lease) requireDeploymentTarget(lease, target);
+        if (action === "check") {
+          if (!lease) throw new Error("release_lease_not_owned_or_expired");
+          return { ...lease, files: result.files };
+        }
+        return { ...result, lease, nextFence: record.fence + 1, deploymentInProgress: this.deploying(previous),
+          remainingSeconds: Math.max(0, (result.holder?.expires_at ?? 0) - Math.floor(now / 1000)),
+          contact: lease && { tool: "SendMessage", hostId: lease.owner.hostId, harness: lease.owner.harness, sessionId: lease.owner.nativeSessionId } };
+      }
+      if (action === "release") {
+        delete record.lease;
+        return { ...result, released: true };
+      }
+      if (action === "renew" && previous) {
+        if (result.status !== "granted") throw new Error("release_lease_not_owned_or_expired");
+        previous.expiresAt = result.expires_at! * 1000;
+        return { ...publicLease(previous), files: result.files };
+      }
+      if (result.status !== "granted") return { ...result, acquired: false };
+      if (previous && result.queue_id === (previous.queueId ?? "legacy-" + previous.fence)) {
+        return { ...result, acquired: true, lease: publicLease(previous) };
+      }
+      const token = randomBytes(32).toString("hex");
+      const lease: StoredLease = { project, queueId: result.queue_id, owner: owner!, fence: ++record.fence, tokenHash: hash(token),
+        acquiredAt: now, expiresAt: result.expires_at! * 1000, ...(target && { deploymentTarget: target }) };
+      record.lease = lease;
+      return { ...result, acquired: true, token, lease: publicLease(lease) };
+    }, false);
+  }
   async acquire(project: string, owner: ReleaseOwner, ttlSeconds = 300, deploymentTarget?: DeploymentTarget): Promise<ReleaseAcquisition> {
     const authority = await readCanonicalAuthority(this.file);
     if (!liveReleaseOccupancyEnabled()) {
@@ -190,7 +241,15 @@ export class ProjectReleaseLeaseStore {
     const authority = await readCanonicalAuthority(this.file);
     if (await this.bypassProof(authority, project, proof)) return { released: false, bypassed: true, disabled: true, reason: "release_occupancy_disabled" };
     if (authority) return canonicalCall<{ released: boolean }>(authority, { action: "release", project, ...proof });
-    return this.transaction(state => { this.require(state, project, proof); this.retire(state.projects[project]!); return { released: true }; }, false);
+    return this.transaction(async state => {
+      const lease = this.require(state, project, proof);
+      if (lease.queueId) {
+        await legacyQueueCall({ action: "release", resource: project, session: lease.owner.nativeSessionId,
+          now: Math.floor(this.now() / 1000), ttl: 0, id: lease.queueId });
+      }
+      this.retire(state.projects[project]!);
+      return { released: true };
+    }, false);
   }
   async check(project: string, proof: ReleaseProof) {
     const authority = await readCanonicalAuthority(this.file);
