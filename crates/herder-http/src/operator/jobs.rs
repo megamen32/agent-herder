@@ -1,4 +1,4 @@
-//! Read-only view of the local HerderJobRegistry snapshot.
+//! Owner-backed jobs with a read-only compatibility path for TS history.
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -6,8 +6,13 @@ use axum::{
     routing::{get, post},
 };
 use herder::application::scoped_stop::migration_quarantine::digest;
+use herder::{
+    application::{automation_jobs::JobRecord, scoped_stop::mcp_task_server::ScopedTaskServer},
+    mcp::catalog,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{collections::HashMap, fs, io, path::PathBuf};
 
 type Failure = (StatusCode, Json<Value>);
@@ -15,6 +20,7 @@ type Reply = Result<Json<Value>, Failure>;
 
 #[derive(Clone)]
 struct Registry {
+    server: Arc<ScopedTaskServer>,
     path: PathBuf,
     host: String,
 }
@@ -123,6 +129,80 @@ fn strip_private(value: &mut Value) {
     }
 }
 
+// Only an absent capability permits fallback. A rejected call is authoritative.
+async fn owner(registry: &Registry, tool: &str, args: Value) -> Result<Option<Value>, Failure> {
+    let request = match catalog::dispatch(tool, args) {
+        Ok(request) => request,
+        Err(catalog::DispatchError::UnknownTool) => return Ok(None),
+        Err(_) => return Err(unavailable("Invalid scoped job request")),
+    };
+    let Some(result) = registry.server.panel_call(request).await else {
+        return Ok(None);
+    };
+    if result.is_error == Some(true) {
+        if result
+            .structured_content
+            .as_ref()
+            .is_some_and(|v| v["code"] == "unauthorized")
+        {
+            return Err((StatusCode::FORBIDDEN, Json(json!({"error":"unauthorized"}))));
+        }
+        return Err(unavailable("Scoped job owner unavailable"));
+    }
+    result
+        .structured_content
+        .map(Some)
+        .ok_or_else(|| unavailable("Invalid scoped job response"))
+}
+
+fn native_job(value: Value) -> Result<Value, Failure> {
+    let record: JobRecord =
+        serde_json::from_value(value).map_err(|_| unavailable("Invalid scoped job record"))?;
+    let timestamp = |ms: u64| {
+        i64::try_from(ms)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+            .ok_or_else(|| unavailable("Invalid job timestamp"))
+    };
+    let mut job = json!({"id":record.id,"kind":record.kind,"state":record.state,
+        "createdAt":timestamp(record.created_at_ms)?,"updatedAt":timestamp(record.updated_at_ms)?,
+        "resultRef":format!("herder://jobs/{}",record.id),"progress":f64::from(record.progress)/100.});
+    for (key, value) in [
+        ("ownerSessionId", record.owner_session_id),
+        ("statusMessage", record.status_message),
+        ("error", record.error),
+    ] {
+        if let Some(s) = value {
+            job[key] = json!(s);
+        }
+    }
+    if let Some(mut result) = record.result {
+        strip_private(&mut result);
+        job["result"] = result;
+    }
+    Ok(job)
+}
+fn owner_record(mut response: Value, id: &str) -> Result<Option<Value>, Failure> {
+    let value = response
+        .get_mut("job")
+        .ok_or_else(|| unavailable("Invalid scoped job response"))?
+        .take();
+    if value.is_null() {
+        return Ok(None);
+    }
+    if value["id"] != id {
+        return Err(unavailable("Scoped job identity mismatch"));
+    }
+    native_job(value).map(Some)
+}
+fn missing() -> Failure {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({"error":"Job not found"})),
+    )
+}
+
 type Params = HashMap<String, String>;
 async fn list(State(registry): State<Registry>, Query(params): Query<Params>) -> Reply {
     let limit = params
@@ -139,7 +219,17 @@ async fn list(State(registry): State<Registry>, Query(params): Query<Params>) ->
         .filter(|n| n.is_finite())
         .unwrap_or(100.)
         .clamp(1., 500.) as usize;
-    let mut jobs = records(registry).await?;
+    let mut jobs = match owner(&registry, "job_list", json!({})).await? {
+        Some(mut response) => {
+            let rows = response["jobs"]
+                .as_array_mut()
+                .ok_or_else(|| unavailable("Invalid scoped job list"))?;
+            rows.drain(..)
+                .map(native_job)
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        None => records(registry).await?,
+    };
     jobs.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
     jobs.truncate(limit);
     Ok(Json(json!({"jobs":jobs})))
@@ -188,6 +278,20 @@ async fn detail(
             return Err(unavailable("Владелец durable job недоступен."));
         }
     }
+    if let Some(response) = owner(&registry, "job_get", json!({"jobId":id})).await? {
+        if let Some(job) = owner_record(response, &id)? {
+            if !host.is_empty()
+                && (job["ownerSessionId"] != session
+                    || job["kind"] != "Возобновление очереди (zcode)")
+            {
+                return Err(missing());
+            }
+            return Ok(Json(json!({"job":job})));
+        }
+        if !id.starts_with("job_") {
+            return Err(missing());
+        }
+    }
     let job = records(registry)
         .await?
         .into_iter()
@@ -205,11 +309,31 @@ async fn detail(
         })?;
     Ok(Json(json!({"job":job})))
 }
-async fn cancel() -> Failure {
-    unavailable("Active job cancellation owner unavailable")
+async fn cancel(
+    State(registry): State<Registry>,
+    Path(id): Path<String>,
+    Query(params): Query<Params>,
+) -> Reply {
+    if ["hostId", "harness", "sessionId", "inputId"]
+        .iter()
+        .any(|key| params.contains_key(*key))
+    {
+        return Err(unavailable("Scoped queue cancellation is unavailable"));
+    }
+    let response = owner(&registry, "job_cancel", json!({"jobId":id}))
+        .await?
+        .ok_or_else(|| unavailable("Active job cancellation owner unavailable"))?;
+    let job = owner_record(response, &id)?.ok_or_else(|| {
+        if id.starts_with("job_") {
+            unavailable("Legacy job cancellation owner unavailable")
+        } else {
+            missing()
+        }
+    })?;
+    Ok(Json(json!({"job":job})))
 }
 
-pub(super) fn routes(home: PathBuf, host: String) -> Router {
+pub(super) fn routes(home: PathBuf, host: String, server: Arc<ScopedTaskServer>) -> Router {
     let path = std::env::var_os("AGENT_HERDER_JOBS_PATH")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
@@ -218,5 +342,5 @@ pub(super) fn routes(home: PathBuf, host: String) -> Router {
         .route("/api/jobs", get(list))
         .route("/api/jobs/{id}", get(detail))
         .route("/api/jobs/{id}/cancel", post(cancel))
-        .with_state(Registry { path, host })
+        .with_state(Registry { path, host, server })
 }

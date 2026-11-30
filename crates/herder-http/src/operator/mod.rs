@@ -45,7 +45,7 @@ pub fn routes(
         ))
         .merge(connection_settings::routes(home.clone(), host.clone()))
         .merge(hooks::routes(home.clone(), host.clone()))
-        .merge(jobs::routes(home.clone(), host.clone()))
+        .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
         .merge(document::routes(home.clone(), host.clone()))
         .merge(common::routes(home.clone(), host.clone()))
         .merge(connections::routes(
