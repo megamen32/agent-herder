@@ -1,5 +1,5 @@
 //! Compose message and model readers from the same selected owner profile.
-use super::owner_models::{Reader, Source};
+use super::owner_policy::models::{Reader, Source};
 use herder::domain::address::InstanceRef;
 use std::time::Duration;
 
