@@ -40,7 +40,7 @@ describe("session list settings", () => {
     storage.setItem(SESSION_LIST_SETTINGS_STORAGE_KEY, JSON.stringify({ showAll: false, sort: "unknown-sort" }));
     const partial = readSessionListSettings(storage);
     expect(partial.showAll).toBe(false);
-    expect(partial.sort).toBe("created");
+    expect(partial.sort).toBe(DEFAULT_SESSION_LIST_SETTINGS.sort);
 
     const blockedStorage = {
       getItem: () => { throw new Error("blocked"); },
