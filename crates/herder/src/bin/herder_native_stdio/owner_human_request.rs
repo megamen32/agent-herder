@@ -1,0 +1,204 @@
+use super::owner_policy::OwnerPolicy;
+use herder::{
+    application::{
+        human_request::{Kind, Question, Record, Scope, Store, continuation, delivery_key},
+        scoped_stop::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy},
+    },
+    auth::identity::{Caller, ConnectionIdentity},
+    domain::{adapter::SendMode, address::SessionRef},
+    mcp::{
+        catalog::{Deliver, DeliveryMode, HumanRequest, Request},
+        transport::ApplicationPort,
+    },
+};
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+pub(super) async fn call(
+    identity: &ConnectionIdentity,
+    op: HumanRequest,
+    policy: &OwnerPolicy,
+    authority: &ScopedAuthority,
+    mode: SendMode,
+    writer: &dyn ApplicationPort,
+) -> CallToolResult {
+    match handle(identity, op, policy, authority, mode, writer).await {
+        Ok(value) => CallToolResult::structured(value),
+        Err(code) => CallToolResult::structured_error(json!({"code":code})),
+    }
+}
+
+async fn handle(
+    identity: &ConnectionIdentity,
+    op: HumanRequest,
+    policy: &OwnerPolicy,
+    authority: &ScopedAuthority,
+    mode: SendMode,
+    writer: &dyn ApplicationPort,
+) -> Result<Value> {
+    let Caller::Principal(principal) = identity.caller() else {
+        return Err("unauthorized");
+    };
+    let session = SessionRef(match &op {
+        HumanRequest::Create { session_ref, .. }
+        | HumanRequest::Get { session_ref, .. }
+        | HumanRequest::Resolve { session_ref, .. }
+        | HumanRequest::ResolveInteractive { session_ref, .. } => session_ref.clone(),
+    });
+    let grant = policy
+        .session_read_grant(&principal.id, &policy.instance, &session)
+        .map_err(|_| "scope_unavailable")?
+        .ok_or("unauthorized")?;
+    let grants = [grant];
+    let (address, generation) = authority
+        .resolve_session_read(identity, &grants, &session, &policy.instance)
+        .map_err(|_| "unauthorized")?;
+    if !matches!(op, HumanRequest::Get { .. }) {
+        let write = policy
+            .session_write_grant(&principal.id, &policy.instance, &session)
+            .map_err(|_| "scope_unavailable")?
+            .ok_or("unauthorized")?;
+        authority
+            .resolve_session(identity, &[write], &session, &policy.instance)
+            .map_err(|_| "unauthorized")?;
+        if authority
+            .human_stop_held(identity, &grants, &session, &policy.instance)
+            .map_err(|_| "scope_unavailable")?
+        {
+            return Err("human_stop_held");
+        }
+    }
+    let scope = Scope {
+        principal: principal.id.0.clone(),
+        generation,
+        instance: policy.instance.instance_id.clone(),
+        session_ref: session.0,
+        native_session_id: address.native_session_id,
+    };
+    let path = policy.db.with_extension("human-requests.sqlite");
+    let store = Store::open(&path)?;
+    let (id, reference) = match op {
+        HumanRequest::Create {
+            request_key,
+            question,
+            kind,
+            incident_ref,
+            ..
+        } => {
+            let record = store.create(
+                &scope,
+                &request_key,
+                &Question {
+                    question,
+                    kind: kind.unwrap_or_default(),
+                    incident_ref,
+                },
+            )?;
+            return Ok(view(record, false));
+        }
+        HumanRequest::Get {
+            request_id,
+            include_answer,
+            ..
+        } => {
+            return Ok(view(
+                store.get(&scope, &request_id)?,
+                include_answer.unwrap_or(false),
+            ));
+        }
+        HumanRequest::Resolve {
+            request_id,
+            resolution_ref,
+            ..
+        } => (request_id, resolution_ref),
+        HumanRequest::ResolveInteractive {
+            request_id,
+            resolution_ref: Some(reference),
+            ..
+        } => (request_id, reference),
+        HumanRequest::ResolveInteractive {
+            request_id,
+            resolution_ref: None,
+            ..
+        } => {
+            store.get(&scope, &request_id)?;
+            return Ok(
+                json!({"status":"input_required","request_id":request_id,"fallback":"human_request.resolve"}),
+            );
+        }
+    };
+    let record = store.admit(&scope, &id, &reference)?;
+    if record.receipt.is_some() {
+        return Ok(view(record, false));
+    }
+    // Drop SQLite handle before invoking an async writer. The committed resolution
+    // and stable delivery key survive loss of the writer acknowledgement.
+    drop(store);
+    let key = delivery_key(&id);
+    let lookup = Deliver::Receipt {
+        session_ref: scope.session_ref.clone(),
+        request_key: key.clone(),
+    };
+    let mut evidence = deliver(identity, writer, lookup.clone()).await?;
+    if evidence["found"] == false {
+        let mode = match mode {
+            SendMode::Start => DeliveryMode::Start,
+            SendMode::Queue => DeliveryMode::Queue,
+            _ => return Err("unsupported_delivery_mode"),
+        };
+        let _ack = writer
+            .call(
+                identity,
+                Request::Deliver(Deliver::Session {
+                    mode,
+                    session_ref: scope.session_ref.clone(),
+                    request_key: key.clone(),
+                    message: continuation(&id),
+                    sender: None,
+                    settings: None,
+                    attachments: None,
+                }),
+            )
+            .await;
+        evidence = deliver(identity, writer, lookup).await?;
+    }
+    if evidence["session_ref"] != scope.session_ref
+        || evidence["request_key"] != key
+        || evidence["target"]["native_session_id"] != scope.native_session_id
+    {
+        return Err("receipt_binding_mismatch");
+    }
+    if evidence["native_receipt"]["native_id"].as_str().is_some() {
+        return Ok(view(
+            Store::open(&path)?.confirm(&scope, &id, &evidence["native_receipt"])?,
+            false,
+        ));
+    }
+    Ok(
+        json!({"request":view(record,false)["request"],"complete":false,"delivery_state":evidence["state"],"request_key":key}),
+    )
+}
+async fn deliver(
+    identity: &ConnectionIdentity,
+    writer: &dyn ApplicationPort,
+    lookup: Deliver,
+) -> Result<Value> {
+    writer
+        .call(identity, Request::Deliver(lookup))
+        .await
+        .filter(|r| r.is_error != Some(true))
+        .and_then(|r| r.structured_content)
+        .ok_or("receipt_unavailable")
+}
+fn view(record: Record, include_answer: bool) -> Value {
+    let answer = if include_answer && record.question.kind == Kind::User {
+        record.resolution_ref.as_deref()
+    } else {
+        None
+    };
+    json!({"request":{"request_id":record.request_id,"kind":record.question.kind,"question":record.question.question,
+        "incident_ref":record.question.incident_ref,"status":record.status,"receipt":record.receipt},
+        "answer_ref":answer,"resolution_event":record.resolution_ref.is_some().then(||json!({"event":"human_request.resolved","request_id":record.request_id,"request_key":delivery_key(&record.request_id)}))})
+}
