@@ -385,6 +385,7 @@ impl ScopedMessageReader for MessageReader {
 }
 
 struct OwnerApp {
+    models: super::owner_policy::models::Reader,
     workspace: std::path::PathBuf,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
@@ -470,6 +471,9 @@ impl ApplicationPort for OwnerApp {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if let Some(result) = self.models.call(identity, &request, &self.policy).await {
+                return Some(result);
+            }
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
                 format,
@@ -731,6 +735,7 @@ pub async fn build(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let app = Arc::new(OwnerApp {
+        models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::OpenCode(control.control.connection().clone())),
         workspace: opened.owner.cwd.clone(),
         authority: authority.clone(),
         instance: instance.clone(),

@@ -235,6 +235,7 @@ impl ScopedMessageReader for SharedRead {
     }
 }
 struct OwnerApp {
+    models: super::owner_policy::models::Reader,
     quota_config: QuotaConfigReader,
     workspace: std::path::PathBuf,
     code_home: std::path::PathBuf,
@@ -259,6 +260,9 @@ impl ApplicationPort for OwnerApp {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if let Some(result) = self.models.call(identity, &request, &self.policy).await {
+                return Some(result);
+            }
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
                 format,
@@ -768,6 +772,7 @@ fn build_owner(
         None => None,
     };
     let app = Arc::new(OwnerApp {
+        models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::Codex(messages.clone())),
         quota_config,
         workspace,
         code_home,

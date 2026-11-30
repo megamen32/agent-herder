@@ -141,6 +141,7 @@ pub(super) async fn deliver_to_owner(
 }
 
 struct App {
+    models: super::owner_policy::models::Reader,
     native_queue: Option<super::owner_zcode::NativeQueue>,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
@@ -164,6 +165,9 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if let Some(result) = self.models.call(identity, &request, &self.policy).await {
+                return Some(result);
+            }
             if let catalog::Request::SessionQueue(op) = &request {
                 return Some(super::owner_zcode::call(op, identity, &self.policy, &self.authority, self.native_queue.as_ref()).await);
             }
@@ -598,6 +602,7 @@ pub fn build_with_registry(
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
     };
+    let model_source = super::owner_policy::models::Source::profile(&opened.owner);
     let harness = opened.owner.kind.clone();
     let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
         Ok(adapter) => adapter,
@@ -782,6 +787,7 @@ pub fn build_with_registry(
         )) as Arc<dyn AutomationTick>
     });
     let app = Arc::new(App {
+        models: super::owner_policy::models::Reader::new(model_source),
         native_queue,
         authority: authority.clone(),
         instance: instance.clone(),

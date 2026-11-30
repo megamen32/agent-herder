@@ -1,6 +1,9 @@
 //! Membership evidence for an explicitly enabled local-owner policy.
 //! The caller must hold the pinned authority gate and validate the store before
 //! using this read-only resolver. A receipt is evidence, never itself a grant.
+#[path = "owner_models.rs"]
+pub(super) mod models;
+
 use herder::domain::address::{InstanceRef, SessionRef};
 use rusqlite::{Connection, params};
 /// True only for one consistent native-create or native-registration proof.
