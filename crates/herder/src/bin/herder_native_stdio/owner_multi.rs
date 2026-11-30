@@ -358,6 +358,9 @@ impl ServerHandler for MultiOwner {
             let Ok(binding) = self.by_session(child) else { return Ok(denied("session_unavailable")); };
             return binding.server.call_tool(request, ctx).await;
         }
+        if herder::mcp::catalog::COORDINATION_TOOLS.contains(&request.name.as_ref()) {
+            return self.primary().server.call_tool(request, ctx).await;
+        }
         // Only these read operations may fan out. Mutations never probe adapters.
         let action = args.and_then(|a| a.get("action")).and_then(Value::as_str).unwrap_or("");
         if request.name.as_ref() == "session" && action == "context" {

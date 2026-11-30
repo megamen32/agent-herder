@@ -771,6 +771,7 @@ pub async fn build(
         interrupt: control.clone(),
         waits: waits.clone(),
     });
+    let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
