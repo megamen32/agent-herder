@@ -170,6 +170,11 @@ impl ApplicationPort for App {
                 return Some(human_request::call(identity, op, &self.policy, &self.authority, self.delivery_mode, self.deliver.as_ref(), self.adapter.as_ref()).await);
             }
             let request = request.into_owner_read();
+            if self.harness == "claude"
+                && let Some(result) = super::owner_claude::inventory(identity, &self.policy, &self.adapter, &request)
+            {
+                return Some(result);
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }

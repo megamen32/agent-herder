@@ -1,6 +1,7 @@
 //! Claude Code's native boundary is the existing scoped AHAP transport.
 //! Claude-specific operations remain capability-driven by the runner handshake.
 
+pub mod inventory;
 pub const HARNESS: &str = "claude";
 
 pub fn supported_models(methods: &[String]) -> bool {

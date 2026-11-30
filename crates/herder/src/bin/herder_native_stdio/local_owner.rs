@@ -56,8 +56,6 @@ pub async fn server(
     let registry = Arc::new(DependencyRegistry::new());
     let binding = if owner_launch::has_native_opencode_binding(&opened.owner) {
         owner_native_opencode::build(opened, registry.clone()).await?
-    } else if opened.owner.kind == "claude" {
-        owner_claude::build_with_registry(opened, registry.clone())?
     } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
         owner_opencode::build_with_registry(opened, registry.clone())?
     } else {
