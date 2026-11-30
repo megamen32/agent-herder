@@ -453,11 +453,19 @@ pub fn open(path: &Path) -> Result<ScopedAuthority, Box<dyn std::error::Error>> 
 
 /// Explicit opt-in only; an ordinary scoped profile never establishes caller identity.
 pub fn open_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+    open_bound_owner(path, true)
+}
+
+pub fn open_http_owner(path: &Path) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
+    open_bound_owner(path, false)
+}
+
+fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std::error::Error>> {
     let (authority, profile) = open_profile(path)?;
     let mut owner = profile.owner.ok_or_else(invalid)?;
     // Local Codex supplies this process-scoped identity to its stdio children.
     // A shared server uses an explicit trusted profile instead.
-    if owner.caller_session.is_none()
+    if stdio && owner.caller_session.is_none()
         && let Some(id) = std::env::var("CODEX_THREAD_ID").ok().filter(|s| s.len() == 36 && s.bytes().enumerate().all(|(i,b)| {
             if matches!(i,8|13|18|23) { b == b'-' } else { b.is_ascii_hexdigit() }
         }))

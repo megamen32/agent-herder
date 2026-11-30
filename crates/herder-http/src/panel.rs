@@ -45,7 +45,7 @@ impl Panel {
             .as_array()
             .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
         let mut matches = rows.iter().filter(|r| {
-            r.pointer("/address/native_session_id")
+            r.get("id").or_else(|| r.pointer("/address/native_session_id"))
                 .and_then(Value::as_str)
                 == Some(id)
         });
@@ -59,10 +59,10 @@ impl Panel {
     }
     fn row(&self, row: &Value) -> Result<Value, Error> {
         let id = row
-            .pointer("/address/native_session_id")
+            .get("id").or_else(|| row.pointer("/address/native_session_id"))
             .and_then(Value::as_str)
             .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing native identity"))?;
-        let mut native = row["native"].as_object().cloned().unwrap_or_default();
+        let mut native = row["native"].as_object().or_else(|| row.as_object()).cloned().unwrap_or_default();
         native.insert("id".into(), json!(id));
         native.insert("harness".into(), json!(self.harness));
         native.insert("hostId".into(), json!(self.host));

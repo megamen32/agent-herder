@@ -66,7 +66,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("invalid origin")?
         .1
         .to_owned();
-    let profile = local_owner::scoped_profile::open_owner(
+    let profile = local_owner::scoped_profile::open_http_owner(
         &profile.ok_or("--trusted-owner-profile required")?,
     )?;
     let harness = profile.owner.kind.clone();
