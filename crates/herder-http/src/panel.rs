@@ -1,3 +1,6 @@
+mod chats;
+mod events;
+
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -45,7 +48,8 @@ impl Panel {
             .as_array()
             .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
         let mut matches = rows.iter().filter(|r| {
-            r.get("id").or_else(|| r.pointer("/address/native_session_id"))
+            r.get("id")
+                .or_else(|| r.pointer("/address/native_session_id"))
                 .and_then(Value::as_str)
                 == Some(id)
         });
@@ -59,10 +63,15 @@ impl Panel {
     }
     fn row(&self, row: &Value) -> Result<Value, Error> {
         let id = row
-            .get("id").or_else(|| row.pointer("/address/native_session_id"))
+            .get("id")
+            .or_else(|| row.pointer("/address/native_session_id"))
             .and_then(Value::as_str)
             .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing native identity"))?;
-        let mut native = row["native"].as_object().or_else(|| row.as_object()).cloned().unwrap_or_default();
+        let mut native = row["native"]
+            .as_object()
+            .or_else(|| row.as_object())
+            .cloned()
+            .unwrap_or_default();
         native.insert("id".into(), json!(id));
         native.insert("harness".into(), json!(self.harness));
         native.insert("hostId".into(), json!(self.host));
@@ -115,6 +124,46 @@ async fn list(
         json!({"sessions":rows,"total":total,"complete":value["complete"]}),
     ))
 }
+
+#[derive(Deserialize)]
+struct ModelQuery {
+    harness: String,
+}
+
+async fn models(
+    State(panel): State<Panel>,
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<Value>, Error> {
+    if query.harness != panel.harness {
+        return Err(error(StatusCode::NOT_FOUND, "unknown harness"));
+    }
+    let instances = panel
+        .call(
+            "discover",
+            json!({"action":"instances","node_ref":panel.host}),
+        )
+        .await?;
+    let mut matching = instances["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["harness"] == panel.harness && i["node_ref"] == panel.host);
+    let instance = matching
+        .next()
+        .and_then(|i| i["instance_ref"].as_str())
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown instance"))?;
+    if matching.next().is_some() {
+        return Err(error(StatusCode::CONFLICT, "ambiguous instance"));
+    }
+    Ok(Json(
+        panel
+            .call(
+                "discover",
+                json!({"action":"models","instance_ref":instance}),
+            )
+            .await?,
+    ))
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Detail {
@@ -149,8 +198,14 @@ async fn details(
         .and_then(Value::as_array)
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
     let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
+    let mut messages = messages[start..].to_vec();
+    for message in &mut messages {
+        if let Some(fields) = message.as_object_mut() {
+            fields.entry("parts").or_insert_with(|| json!([]));
+        }
+    }
     Ok(Json(
-        json!({"session":session,"messages":messages[start..],"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
+        json!({"session":session,"messages":messages,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
     ))
 }
 #[derive(Deserialize)]
@@ -165,6 +220,7 @@ struct Message {
 async fn message(
     State(panel): State<Panel>,
     Path((harness, id)): Path<(String, String)>,
+    axum::Extension(events): axum::Extension<events::Journal>,
     Json(input): Json<Message>,
 ) -> Result<Json<Value>, Error> {
     panel.target(&harness, input.host_id.as_deref())?;
@@ -185,6 +241,9 @@ async fn message(
         "mode": mode
     });
     let result = panel.call("deliver", args).await?;
+    if result["outcome"] == "confirmed" {
+        events.changed("herder://sessions");
+    }
     Ok(Json(
         json!({"ok":true,"inputId":input.input_id,"admitted":result["outcome"]=="confirmed","receipt":result}),
     ))
@@ -220,6 +279,11 @@ async fn message_status(
 }
 pub fn routes(panel: Panel) -> Router {
     Router::new()
+        .route("/api/fleet/chats", get(chats::list))
+        .route("/api/sessions/rescan", post(chats::rescan))
+        .route("/api/events", get(events::list))
+        .route("/api/events/stream", get(events::subscribe))
+        .route("/api/models", get(models))
         .route("/api/sessions", get(list))
         .route("/api/sessions/{harness}/{id}/details", get(details))
         .route("/api/sessions/{harness}/{id}/message", post(message))
@@ -227,5 +291,6 @@ pub fn routes(panel: Panel) -> Router {
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
         )
+        .layer(axum::Extension(events::Journal::new()))
         .with_state(panel)
 }
