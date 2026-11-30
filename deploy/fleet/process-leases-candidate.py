@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -1167,8 +1168,68 @@ def browser_profile_payload(raw, owner, core, binding, *, installed=False):
     return payload
 
 
+REMOTE_CODEX_MODELS = ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"]
+
+
+def remote_codex_replacement(base, bundle, binding, *, stage=False):
+    """Derive the only permitted change from the protected, selected predecessor."""
+    if set(binding) != {"instance", "config_sha256", "runner_sha256", "source_commit", "wrapper_sha256"}:
+        raise ValueError("invalid remote Codex replacement")
+    matches = [row for row in base.get("remote_ahap_wrappers", [])
+               if row["instance"] == binding["instance"] and row["kind"] == "codex"]
+    if len(matches) != 1:
+        raise ValueError("expected exactly one selected Codex wrapper")
+    old = matches[0]
+    script = private_file(old["script"])
+    companion = private_file(str(script) + ".json")
+    if (digest(script) != old["script_sha256"] or digest(companion) != old["config_sha256"]
+            or binding["config_sha256"] != old["config_sha256"]):
+        raise ValueError("protected remote Codex predecessor changed")
+    config = strict_json(companion.read_bytes())
+    runner = private_file(bundle / "remote" / "fixture" / "ahap-codex-runner.mjs")
+    sha = digest(runner)
+    remote = Path(config["remoteRunner"])
+    if (sha != binding["runner_sha256"] or not re.fullmatch("[0-9a-f]{40}", binding["source_commit"])
+            or config.get("nodeRef") != old["node"] or config.get("kind") != "codex"
+            or remote.name != "runner.mjs" or remote.parent.name != "codex-" + config["remoteRunnerSha256"]
+            or config.get("model") != REMOTE_CODEX_MODELS[0] or "allowedModels" in config):
+        raise ValueError("remote Codex model policy or runner pin mismatch")
+    next_config = dict(config, allowedModels=REMOTE_CODEX_MODELS, remoteRunnerSha256=sha,
+                       remoteRunner=str(remote.parent.parent / ("codex-" + sha) / "runner.mjs"))
+    new_script = private_file(bundle / "remote" / "remote-ahap-ssh.mjs")
+    if digest(new_script) != binding["wrapper_sha256"]:
+        raise ValueError("remote wrapper source changed")
+    new_companion = Path(str(new_script) + ".json")
+    if stage:
+        create(new_companion, encoded(next_config), 0o400)
+    if private_file(new_companion).read_bytes() != encoded(next_config):
+        raise ValueError("protected destination or remote policy changed")
+    return old, dict(old, script=str(new_script), script_sha256=binding["wrapper_sha256"],
+                     config_sha256=digest(new_companion))
+
+
+def stage_remote_runner(before, bundle, binding):
+    old, _ = remote_codex_replacement(before, bundle, binding)
+    config = read_json(str(old["script"]) + ".json")
+    if (not re.fullmatch(r"[a-z_][a-z0-9_-]*", config["user"])
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]*", config["host"])
+            or type(config["port"]) is not int or not 1 <= config["port"] <= 65535):
+        raise ValueError("invalid protected SSH destination")
+    program = Path(__file__).with_name("stage-remote-codex-runner.py").read_text()
+    command = shlex.join(["python3", "-c", program, config["remoteRunner"],
+                          config["remoteRunnerSha256"], binding["runner_sha256"]])
+    runner = private_file(bundle / "remote/fixture/ahap-codex-runner.mjs")
+    subprocess.run(["/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+                    "-oConnectTimeout=5", "-p", str(config["port"]), config["user"] + "@" + config["host"], command],
+                   input=runner.read_bytes(), check=True, timeout=90, stdout=subprocess.DEVNULL)
+
+
+def remote_wrapper_manifest(before, old, new):
+    return [new if row == old else row for row in before["remote_ahap_wrappers"]]
+
+
 def native_profile_plan(base, manifest, selection, output, source, kinds, bindings, *,
-                        recovery_profiles=(), installed=False, legacy_recovery_paths=False):
+                        recovery_profiles=(), installed=False, legacy_recovery_paths=False, remote_update=None):
     """Derive every sibling again from the old selector and independent pins."""
     if (not isinstance(kinds, (list, set, tuple)) or not all(isinstance(k, str) for k in kinds)
             or len(set(kinds)) != len(kinds) or not set(kinds) <= NATIVE_PROFILE_UPDATES
@@ -1195,7 +1256,8 @@ def native_profile_plan(base, manifest, selection, output, source, kinds, bindin
         native_browser = kind in BROWSER_KINDS and script is None
         identity = native_profile_identity(owner)
         recovering = bool(reviewed) and identity in reviewed
-        if not recovering:
+        rebinding = remote_update and (owner.get("node"), owner.get("instance"), kind) == tuple(remote_update[0][key] for key in ("node", "instance", "kind"))
+        if not recovering and not rebinding:
             if kind not in kinds and not native_browser:
                 continue
             if retained_remote_wrapper(owner, base):
@@ -1209,7 +1271,9 @@ def native_profile_plan(base, manifest, selection, output, source, kinds, bindin
         profile, checked = protected_profile(path)
         if checked != raw:
             raise ValueError("protected profile changed during migration")
-        if recovering:
+        if rebinding:
+            payload = profile_payload(raw, remote_update[0]["script"], remote_update[1]["script"])
+        elif recovering:
             if identity in matched:
                 raise ValueError("selected recovery profile identity is ambiguous")
             matched.add(identity)
@@ -1255,19 +1319,26 @@ def stage_native_payloads(planned):
 
 
 def stage_native_profile_migration(base, manifest, selection, selector, output, source, kinds, bindings=None, *,
-                                   recovery_profiles=()):
+                                   recovery_profiles=(), remote_binding=None):
     # Earlier callers supplied the recovery profile paths as the eighth positional argument.
     if isinstance(bindings, (list, tuple)) and not recovery_profiles:
         recovery_profiles, bindings = bindings, None
     bindings = {} if bindings is None else bindings
+    update = remote_codex_replacement(base, output, remote_binding, stage=True) if remote_binding else None
+    if update:
+        manifest["remote_ahap_wrappers"] = remote_wrapper_manifest(base, *update)
     snapshots, planned = native_profile_plan(base, manifest, selection, output, source, kinds, bindings,
-                                             recovery_profiles=recovery_profiles)
+                                             recovery_profiles=recovery_profiles, remote_update=update)
+    if update and sum(row["kind"] == "codex" for row, _ in planned) != 1:
+        raise ValueError("replacement must rebind exactly one selected Codex profile")
     if not planned:
         return None
     payload_dir = output / "profile-payloads"
     payload_dir.mkdir(mode=0o700)
     profiles = stage_native_payloads(planned)
-    if recovery_profiles:
+    if remote_binding:
+        version = {"schema": 5, "remote_update": remote_binding}
+    elif recovery_profiles:
         # Browsers and recovery siblings behind directory aliases also pin the resolved authority.
         pinned_authority = any("authority_directory" in row for row in profiles)
         version = {"schema": 3 if pinned_authority else 1, "kind": "recovery"}
@@ -1443,7 +1514,14 @@ def native_profile_transition(old, new, before, after, *, installed=False):
     if schema == 2 and "registration" in migration:
         return browser_registration_transition(old, new, before, after, migration_path, migration, installed=installed)
     recovering = schema in (1, 3) and migration.get("kind") == "recovery"
-    if recovering:
+    update = None
+    if schema == 5:
+        fields.add("remote_update")
+        kinds, bindings = [], {}
+        update = remote_codex_replacement(before, bundle, migration["remote_update"])
+        if after["remote_ahap_wrappers"] != remote_wrapper_manifest(before, *update):
+            raise ValueError("unreviewed remote wrapper replacement")
+    elif recovering:
         fields.add("kind")
         kinds, bindings = [], {}
     elif schema == 1 and migration.get("kind") == "opencode":
@@ -1463,7 +1541,7 @@ def native_profile_transition(old, new, before, after, *, installed=False):
     if (migration["base_manifest"] != old["manifest"] or migration["base_manifest_sha256"] != old["manifest_sha256"]
             or digest(private_file(old["manifest"])) != old["manifest_sha256"] or read_json(old["manifest"]) != before):
         raise ValueError("native profile migration baseline mismatch")
-    adapter_transition(before, after)
+    adapter_transition(before, dict(after, remote_ahap_wrappers=before["remote_ahap_wrappers"]) if update else after)
     recovery_profiles = []
     if recovering:
         payload_dir = private_directory(bundle / "profile-payloads")
@@ -1483,7 +1561,9 @@ def native_profile_transition(old, new, before, after, *, installed=False):
             raise ValueError("native recovery migration requires a reviewed recovery profile")
     snapshots, planned = native_profile_plan(before, after, old, bundle, source, kinds, bindings,
                                              recovery_profiles=recovery_profiles, installed=installed,
-                                             legacy_recovery_paths=recovering and schema == 1)
+                                             legacy_recovery_paths=recovering and schema == 1, remote_update=update)
+    if update and sum(row["kind"] == "codex" for row, _ in planned) != 1:
+        raise ValueError("missing protected Codex rebind")
     if snapshots != migration["profile_sha256"]:
         raise ValueError("previous protected profile changed or snapshot is incomplete")
     pinned_authority = any("authority_directory" in row for row, _ in planned)
@@ -1978,7 +2058,8 @@ def build(args):
         raise ValueError("select each reviewed adapter update once")
     if len(set(native_updates)) != len(native_updates) or not set(native_updates) <= NATIVE_PROFILE_UPDATES:
         raise ValueError("select each reviewed native profile update once")
-    if sum(map(bool, (updates, native_updates, recovery_profiles, restore))) > 1:
+    remote = getattr(args, "update_remote_codex", None)
+    if sum(map(bool, (updates, native_updates, recovery_profiles, restore, remote))) > 1:
         raise ValueError("select only one profile migration type")
     browser_bindings = {}
     for kind, path, sha256 in getattr(args, "browser_binding", []):
@@ -2061,6 +2142,21 @@ def build(args):
             raise ValueError("canonical migration configuration changed during build")
         manifest["canonical_migration"] = migration_binding
     migration = None
+    remote_binding = None
+    if remote:
+        instance, old_hash, runner_repo, runner_source = remote
+        runner_repo = canonical(runner_repo)
+        remote_dir = output / "remote"
+        remote_dir.mkdir(mode=0o700)
+        (remote_dir / "fixture").mkdir(mode=0o700)
+        artifacts, _ = bundle_adapters(runner_repo, remote_dir, runner_source, base, ["codex"])
+        wrapper = runner_repo / "deploy/fleet/remote-ahap-ssh.mjs"
+        pinned = subprocess.check_output(["git", "show", runner_source + ":deploy/fleet/remote-ahap-ssh.mjs"], cwd=runner_repo)
+        if wrapper.read_bytes() != pinned:
+            raise ValueError("remote wrapper differs from the runner source")
+        create(remote_dir / wrapper.name, pinned, 0o400)
+        remote_binding = dict(instance=instance, config_sha256=old_hash, source_commit=runner_source,
+                              runner_sha256=artifacts["codex"]["sha256"], wrapper_sha256=digest(wrapper))
     if restoration:
         migration = stage_retained_native_migration(base, manifest, selection, selector, output, sha, restoration)
     elif updates:
@@ -2068,7 +2164,7 @@ def build(args):
         migration = stage_adapter_migration(base, manifest, selection, selector, output, sha, adapters, adapter_build)
     else:
         migration = stage_native_profile_migration(base, manifest, selection, selector, output, sha,
-                                                  native_updates, browser_bindings, recovery_profiles=recovery_profiles)
+                                                  native_updates, browser_bindings, recovery_profiles=recovery_profiles, remote_binding=remote_binding)
     if (git("rev-parse", "HEAD") != sha or git("status", "--porcelain")
             or digest(selector) != before or digest(base_path) != selection["manifest_sha256"]
             or any(digest(private_file(path)) != value for path, value in profile_hashes.items())):
@@ -2174,6 +2270,9 @@ def install(args, *, guard=None):
         receipt["state_roots"] = state_roots(config, provision=not selector_only)
         receipt["status"] = "state_prepared"
         replace(receipt_path, encoded(receipt), digest(receipt_path), 0o600)
+        if migration and migration.get("remote_update"):
+            require_mutation_guard(guard, selector, "install")
+            stage_remote_runner(old_manifest, bundle, migration["remote_update"])
         if migration:
             # The durable intent above survives a partial creation. Never
             # overwrite or adopt pre-existing siblings on a repeated attempt.
@@ -2266,6 +2365,7 @@ def main():
     b.add_argument("--canonical-config-sha256", help="exact digest of the canonical migration configuration")
     b.add_argument("--adapter-update", action="append", default=[], choices=sorted(ADAPTER_UPDATES),
                    help="explicit reviewed AHAP update; may be repeated once per kind")
+    b.add_argument("--update-remote-codex", nargs=4, metavar=("INSTANCE", "OLD_CONFIG_SHA256", "RUNNER_REPO", "RUNNER_SHA"))
     b.add_argument("--native-update", action="append", default=[], choices=sorted(NATIVE_PROFILE_UPDATES),
                    help="explicit reviewed native owner profile update")
     b.add_argument("--native-recovery-profile", "--native-autopilot-profile", action="append", default=[], type=Path,
