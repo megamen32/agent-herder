@@ -70,24 +70,7 @@ async fn mounted_owner_settings() {
     let cfg = json!({"database": db,"gate": gate,"generation":"generation","owner":{"kind":"chatgpt","principal":"test-owner","node":"http-node","instance":"fixture","code_home":root.path(),"cwd":root.path(),"executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":root.path().join("adapter.py"),"ahap_env":{"AHAP_BROWSER_PAGE_ID":"fixture"}}});
     fs::write(&profile, cfg.to_string()).unwrap();
     fs::set_permissions(&profile, fs::Permissions::from_mode(0o600)).unwrap();
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_herder-http"))
-            .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
-            .arg(profile)
-            .env_remove("AGENT_HERDER_INDEXING_SETTINGS")
-            .env("HOME", root.path())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let mut line = String::new();
-    BufReader::new(server.0.stderr.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    let addr = line
-        .trim()
-        .strip_prefix("herder-http: listening on ")
-        .expect("fixture startup");
+    let (server, addr) = start(root.path());
     let response = reqwest::get(format!("http://{addr}/api/settings/background-indexing"))
         .await
         .unwrap();
@@ -128,4 +111,107 @@ async fn mounted_owner_settings() {
             enabled
         );
     }
+
+    let endpoint = format!("{origin}/api/settings");
+    let view = client
+        .get(&endpoint)
+        .send()
+        .await
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let etag = view["etag"].as_str().expect("initial revision");
+    let patch = json!({"environment":{"NOTIFY_CENTER_PROJECT":"fixture-project","NOTIFY_CENTER_TOKEN":"redaction-test-marker"}});
+    let response = client
+        .put(&endpoint)
+        .header("Origin", &origin)
+        .header("If-Match", etag)
+        .json(&patch)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(
+        !body.contains("redaction-test-marker"),
+        "settings mutation returned a secret"
+    );
+    let applied: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        applied["environment"]["values"]["NOTIFY_CENTER_PROJECT"]["value"],
+        "fixture-project"
+    );
+    assert_eq!(
+        client
+            .put(&endpoint)
+            .header("Origin", &origin)
+            .header("If-Match", etag)
+            .json(&patch)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        412
+    );
+    let audit = client
+        .get(format!("{endpoint}/audit"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !audit.contains("redaction-test-marker"),
+        "audit exposed a secret"
+    );
+    let result: serde_json::Value = serde_json::from_str(&audit).unwrap();
+    assert!(
+        result["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["key"] == "NOTIFY_CENTER_TOKEN")
+    );
+    drop(server);
+    let (_server, addr) = start(root.path());
+    let origin = format!("http://{addr}");
+    let endpoint = format!("{origin}/api/settings");
+    let rollback = client
+        .post(format!("{endpoint}/rollback"))
+        .header("Origin", &origin)
+        .json(&json!({"entity":"herder.env","key":"NOTIFY_CENTER_PROJECT"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rollback.status(), 200);
+    let view = rollback.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(
+        view["environment"]["values"]["NOTIFY_CENTER_PROJECT"]["present"],
+        false
+    );
+}
+
+fn start(home: &Path) -> (Server, String) {
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_herder-http"))
+            .args(["--listen", "127.0.0.1:0", "--trusted-owner-profile"])
+            .arg(home.join("owner.json"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", home)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let addr = line
+        .trim()
+        .strip_prefix("herder-http: listening on ")
+        .expect("fixture startup");
+    (server, addr.to_owned())
 }
