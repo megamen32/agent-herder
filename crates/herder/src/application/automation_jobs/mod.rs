@@ -4,6 +4,11 @@
 //! evidence, turns an interrupted non-terminal job into `interrupted` on the
 //! next open, and never replays work whose admission is ambiguous.
 
+use crate::{
+    auth::identity::{Caller, ConnectionIdentity},
+    mcp::catalog,
+};
+use rmcp::model::CallToolResult;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -64,6 +69,11 @@ pub struct JobRegistry {
 }
 
 impl JobRegistry {
+    pub fn owner_path(database: &Path, principal: &str, node: &str, instance: &str) -> PathBuf {
+        let scope = serde_json::to_vec(&(principal, node, instance)).expect("strings serialize");
+        database.with_extension(format!("{}.jobs.json", hex_digest(&scope)))
+    }
+
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let registry = Self {
             path: path.into(),
@@ -219,6 +229,41 @@ impl JobRegistry {
         std::io::Write::write_all(&mut file, &bytes)?;
         file.sync_all()?;
         fs::rename(temporary, &self.path)
+    }
+}
+
+impl JobRegistry {
+    pub async fn call(
+        &self,
+        identity: &ConnectionIdentity,
+        request: catalog::Request,
+    ) -> Option<CallToolResult> {
+        if !matches!(identity.caller(), Caller::Principal(_)) {
+            return Some(CallToolResult::structured_error(
+                serde_json::json!({"code":"unauthorized","effect":"none"}),
+            ));
+        }
+        let result = match request {
+            catalog::Request::JobList(input) => self.list().map(|mut jobs| {
+                if let Some(limit) = input.limit {
+                    jobs.truncate(limit as usize);
+                }
+                serde_json::json!({"jobs":jobs})
+            }),
+            catalog::Request::JobGet(input) => self
+                .get(&input.job_id)
+                .map(|job| serde_json::json!({"job":job})),
+            catalog::Request::JobCancel(input) => self
+                .cancel(&input.job_id)
+                .map(|job| serde_json::json!({"job":job})),
+            _ => return None,
+        };
+        Some(match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(_) => CallToolResult::structured_error(
+                serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
+            ),
+        })
     }
 }
 
