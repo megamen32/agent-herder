@@ -1,0 +1,79 @@
+//! Advisory coordination state. Release and execution ownership stay with resources.
+
+use rusqlite::{Connection, Transaction, TransactionBehavior};
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub mod notes;
+pub mod project_memory;
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug)]
+pub struct Error(pub &'static str);
+
+impl From<rusqlite::Error> for Error {
+    fn from(_: rusqlite::Error) -> Self {
+        Self("coordination_unavailable")
+    }
+}
+
+pub struct Store {
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn transaction<T>(&self, apply: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut db = Connection::open(&self.path)?;
+        db.busy_timeout(Duration::from_millis(150))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let result = apply(&tx)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp_millis()
+}
+
+fn timestamp(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .expect("bounded coordination timestamp")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(args: Value) -> Result<T> {
+    serde_json::from_value(args).map_err(|_| Error("invalid_arguments"))
+}
+
+fn required(value: &str, max: usize) -> Result<&str> {
+    let value = value.trim();
+    if value.is_empty() || value.encode_utf16().count() > max {
+        return Err(Error("invalid_arguments"));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+fn fixture_path() -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    std::env::temp_dir().join(format!(
+        "herder-coord-{}-{}-{}.sqlite",
+        std::process::id(),
+        now_ms(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ))
+}
