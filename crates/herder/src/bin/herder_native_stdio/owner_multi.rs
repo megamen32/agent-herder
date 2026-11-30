@@ -367,7 +367,10 @@ impl ServerHandler for MultiOwner {
                 "correction":"Register the exact native session and pass its session_ref to session.context."
             })).into());
         }
+        let indexed = request.name.as_ref()=="agent_herder_search" || request.name.as_ref()=="search" &&
+            (action=="indexed" || args.is_some_and(|a|a.contains_key("mode") || a.get("scope")==Some(&json!("indexed"))));
         let field = match (request.name.as_ref(), action) {
+            _ if indexed => "results",
             ("discover", "nodes") => "nodes", ("discover", "instances") => "instances",
             ("discover", "projects") => "projects", ("sessions", "list") => "sessions",
             ("search", "search") => "hits", ("automation", "list") => "rules", _ => return Ok(denied("instance_or_session_required")),
@@ -379,7 +382,7 @@ impl ServerHandler for MultiOwner {
         let mut total_hits = 0u64;
         let mut has_more = false;
         let reads = self.bindings.iter()
-            .filter(|binding| node.is_none_or(|node| node == binding.instance.node.0))
+            .filter(|binding| node.is_none_or(|node| node == binding.instance.node.0) && (!indexed || matches!(binding.harness.as_str(),"codex"|"zcode"|"opencode")))
             .map(|binding| {
                 let call = binding.server.call_tool(request.clone(), ctx.clone());
                 async move { (binding, call.await) }
@@ -417,7 +420,25 @@ impl ServerHandler for MultiOwner {
                 herder::application::process_diagnostics::list_gauges(&process_rows, complete));
         }
         value[field] = json!(rows);
-        if field == "hits" {
+        if indexed {
+            let limit=args.and_then(|a|a.get("limit")).and_then(Value::as_u64).unwrap_or(12) as usize;
+            let all=value["results"].as_array().unwrap();
+            let mut results=Vec::new();
+            for source in ["exact","semantic"] {
+                let mut stage:Vec<_>=all.iter().filter(|r|r["source"]==source).cloned().collect();
+                stage.sort_by(|a,b| b["score"].as_f64().partial_cmp(&a["score"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
+                if stage.len()>limit {has_more=true;complete=false;}
+                results.extend(stage.into_iter().take(limit));
+            }
+            value["mode"]=args.and_then(|a|a.get("mode")).cloned().unwrap_or(json!("hybrid"));
+            if value["mode"]!="exact" {
+                value["semantic"]=json!(if sources.iter().any(|r|r.get("error").is_some() || r["result"]["semantic"]=="unavailable") {"unavailable"}else{"available"});
+            }
+            value["hits"]=json!(results.iter().map(|r|json!({"session_ref":r["session_ref"],"excerpt":r["excerpt"]})).collect::<Vec<_>>());
+            value["results"]=json!(results);
+            value["complete"]=json!(complete);
+        }
+        if field == "hits" || indexed {
             value["total_hits"] = json!(total_hits); value["has_more"] = json!(has_more);
             value["coverage"] = json!(if complete {"complete"} else {"partial"});
         }

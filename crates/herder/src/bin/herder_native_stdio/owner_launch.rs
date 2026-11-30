@@ -374,6 +374,13 @@ impl ApplicationPort for OwnerApp {
                     ),
                 });
             }
+            if let Some(result)=super::owner_reads::native_search(identity,&request,&self.policy,&self.workspace,|address|{
+                let thread=self.interrupt.create.native_control().read_snapshot_thread(address)?;
+                let path=Path::new(thread["path"].as_str().ok_or_else(||ReadError("rollout unavailable".into()))?);
+                let bytes=super::transcript_archive::rollout(&self.code_home,path,&address.native_session_id)
+                    .map_err(|_|ReadError("rollout unavailable".into()))?;
+                Ok((bytes,"jsonl"))
+            }) { return Some(result); }
             if let Some(result) = super::owner_reads::codex_registered_list(identity,
                 self.authority.caller_session(),
                 &request, &self.policy, &self.messages,

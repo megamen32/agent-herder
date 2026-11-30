@@ -242,6 +242,11 @@ impl NativeServer {
         let identity = self.identity.clone();
         let runtime = tokio::runtime::Handle::current();
         let (_read_lifetime, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let read_timeout = match &request.request {
+            catalog::Request::Search(catalog::Search::Indexed(input)) if input.mode != catalog::SearchMode::Exact =>
+                isolation.read_timeout + crate::rag::SEARCH_TIMEOUT,
+            _ => isolation.read_timeout,
+        };
         let mut task = tokio::task::spawn_blocking(move || {
             // Keep admission until the actual work ends, even if its caller
             // times out. Dropping a JoinHandle cannot cancel blocking native I/O.
@@ -260,7 +265,7 @@ impl NativeServer {
             })
         });
         let result = if read {
-            match tokio::time::timeout(isolation.read_timeout, task).await {
+            match tokio::time::timeout(read_timeout, task).await {
                 Ok(result) => result,
                 Err(_) => {
                     *isolation.retry_after.lock().unwrap() = Some(std::time::Instant::now() + isolation.read_timeout);
