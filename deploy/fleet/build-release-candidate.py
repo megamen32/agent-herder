@@ -143,6 +143,12 @@ def materialize_packages(worktree: Path, package_root: Path = REPO):
         # An existing worktree may still carry a link to a tool cache of the
         # store. The build writes into that cache, so the store would change
         # and the bytes of every live release would change with it.
+        for entry in sorted(target.iterdir()):
+            if release_rules.mutable_entry(entry.name):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
         for entry in sorted(store.iterdir()):
             if not release_rules.mutable_entry(entry.name):
                 continue
