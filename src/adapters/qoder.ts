@@ -1,3 +1,5 @@
+import { ids } from "../model-catalog/parsers.js";
+import { discoverQoder } from "../model-catalog/qoder.js";
 import { execFile } from "node:child_process";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -178,21 +180,8 @@ export class QoderAdapter implements HarnessAdapter {
     return { ok: true };
   }
 
-  async listModels(): Promise<string[]> {
-    await this.init();
-    try {
-      const result = await execFileAsync(this.qoderBin, [...this.qoderArgs, "--list-models"], {
-        cwd: this.cwd,
-        env: this.env,
-        timeout: 30_000,
-      });
-      return result.stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line && !/^model$/i.test(line) && !/^[-_ ]+$/.test(line));
-    } catch (err) {
-      throw new Error(`Qoder model discovery failed: ${(err as Error).message}`);
-    }
+  async listModels() {
+    return ids(await discoverQoder(this.qoderBin, this.qoderArgs, this.cwd, this.env));
   }
 
   async resumeSession(id: string): Promise<{ ok: boolean; error?: string }> {

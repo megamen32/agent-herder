@@ -22,12 +22,28 @@ pub struct OpenCodeSessionTime {
     pub archived: Option<f64>,
 }
 
+impl OpenCodeSessionTime {
+    /// OpenCode keeps both transition timestamps after a turn completes.
+    pub fn is_busy(&self) -> Option<bool> {
+        match (self.busy, self.idle) {
+            (Some(busy), Some(idle)) => Some(busy > idle),
+            (Some(_), None) => Some(true),
+            (None, Some(_)) => Some(false),
+            (None, None) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OpenCodeSession {
     pub address: SessionAddress,
     pub parent_session_id: Option<String>,
     pub project_id: String,
     pub outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_permission: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub time: OpenCodeSessionTime,
     pub directory: String,
 }
@@ -59,8 +75,28 @@ struct SessionWire {
     #[serde(rename = "projectID")]
     project_id: String,
     outcome: Option<String>,
+    #[serde(rename = "needsPermission")]
+    needs_permission: Option<bool>,
+    model: Option<SessionModelWire>,
     time: SessionTimeWire,
     location: SessionLocationWire,
+}
+
+#[derive(Deserialize)]
+struct SessionModelWire {
+    #[serde(rename = "providerID")]
+    provider: String,
+    id: String,
+}
+
+impl SessionModelWire {
+    fn qualified_id(self) -> Option<String> {
+        let valid = |value: &str| !value.is_empty() && !value.chars().any(char::is_whitespace);
+        if !valid(&self.provider) || self.provider.contains('/') || !valid(&self.id) {
+            return None;
+        }
+        Some(format!("{}/{}", self.provider, self.id))
+    }
 }
 
 #[derive(Deserialize)]
@@ -105,6 +141,8 @@ enum MessageWire {
         id: String,
         time: AssistantTimeWire,
         content: Vec<AssistantContentWire>,
+        finish: Option<String>,
+        error: Option<serde_json::Value>,
     },
     #[serde(other)]
     Other,
@@ -139,6 +177,8 @@ pub struct OpenCodeMessage {
     pub created: f64,
     pub completed: Option<f64>,
     pub partial: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<&'static str>,
 }
 
 /// A bounded page returned by the native message-history route.
@@ -165,15 +205,63 @@ impl OpenCodeSessionReader {
         self.connection.instance()
     }
 
+    pub async fn confirms_missing_session(&self, id: &str) -> bool {
+        if !valid_native_session_id(id) {
+            return true;
+        }
+        let path = format!("/api/session/{id}");
+        let Ok(request) = self.connection.request("herder-recovery-presence", Method::GET, &path)
+        else {
+            return false;
+        };
+        let Ok(response) = request.send().await else {
+            return false;
+        };
+        response.status() == StatusCode::NOT_FOUND
+            && response.json::<serde_json::Value>().await.is_ok_and(|error| {
+                error["_tag"] == "SessionNotFoundError" && error["sessionID"] == id
+            })
+    }
+
     /// Read the native first page (OpenCode defaults to newest 50 sessions).
     /// Any returned cursor remains opaque and is passed through unchanged.
     pub async fn list_sessions(
         &self,
         request_id: impl Into<String>,
     ) -> Result<OpenCodeSessionPage, ReadError> {
+        self.session_page(request_id, "/api/session").await
+    }
+
+    pub async fn list_recent_sessions(
+        &self,
+        request_id: impl Into<String>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<OpenCodeSessionPage, ReadError> {
+        let mut url = self.connection.endpoint().clone();
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &limit.to_string());
+            if let Some(cursor) = cursor {
+                query.append_pair("cursor", cursor);
+            } else {
+                query
+                    .append_pair("order", "desc")
+                    .append_pair("archived", "false");
+            }
+        }
+        let path = format!("/api/session?{}", url.query().unwrap_or_default());
+        self.session_page(request_id, &path).await
+    }
+
+    async fn session_page(
+        &self,
+        request_id: impl Into<String>,
+        path: &str,
+    ) -> Result<OpenCodeSessionPage, ReadError> {
         let request = self
             .connection
-            .request(request_id, Method::GET, "/api/session")
+            .request(request_id, Method::GET, path)
             .map_err(map_connection_error)?;
         let response = request
             .send()
@@ -239,7 +327,87 @@ impl OpenCodeSessionReader {
             SessionResponseWire::Direct(session)
             | SessionResponseWire::Wrapped { data: session } => session,
         };
+        if session.id != address.native_session_id {
+            return Err(ReadError("OpenCode session read returned another identity".into()));
+        }
         self.project_session(session)
+    }
+
+    /// Capture verbatim API page bodies in ascending order. A newline separates successive pages.
+    pub async fn raw_transcript(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<(Vec<u8>, OpenCodeSession), ReadError> {
+        use std::collections::HashSet;
+        let before = self.get_session(address, "export-before").await?;
+        let route = format!("/api/session/{}/message", address.native_session_id);
+        let mut url = reqwest::Url::parse("http://localhost").expect("constant URL");
+        url.query_pairs_mut()
+            .append_pair("limit", "200")
+            .append_pair("order", "asc");
+        let mut seen = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut bytes = Vec::new();
+        for page in 0..1000 {
+            let path = format!("{route}?{}", url.query().unwrap_or_default());
+            let response = self
+                .connection
+                .request("export-page", Method::GET, &path)
+                .map_err(map_connection_error)?
+                .send()
+                .await
+                .map_err(|e| ReadError(e.to_string()))?;
+            if !response.status().is_success() {
+                return Err(ReadError("native page unavailable".into()));
+            }
+            let body = response
+                .bytes()
+                .await
+                .map_err(|e| ReadError(e.to_string()))?;
+            if bytes.len() + body.len() > 16 * 1024 * 1024 {
+                return Err(ReadError("native archive limit".into()));
+            }
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&body).map_err(|e| ReadError(e.to_string()))?;
+            for row in envelope["data"]
+                .as_array()
+                .ok_or_else(|| ReadError("missing native messages".into()))?
+            {
+                let id = row["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| ReadError("missing native message identity".into()))?;
+                if !ids.insert(id.to_owned())
+                    || row
+                        .get("sessionID")
+                        .or_else(|| row.get("sessionId"))
+                        .is_some_and(|v| v != address.native_session_id.as_str())
+                {
+                    return Err(ReadError("inconsistent native history".into()));
+                }
+            }
+            if page > 0 {
+                bytes.push(b'\n')
+            }
+            bytes.extend_from_slice(&body);
+            match envelope["cursor"].get("next") {
+                Some(serde_json::Value::Null) => {
+                    let after = self.get_session(address, "export-after").await?;
+                    if before.time.updated != after.time.updated {
+                        return Err(ReadError("session changed during export".into()));
+                    }
+                    return Ok((bytes, after));
+                }
+                Some(serde_json::Value::String(cursor))
+                    if !cursor.is_empty() && seen.insert(cursor.clone()) =>
+                {
+                    url.set_query(None);
+                    url.query_pairs_mut().append_pair("cursor", cursor);
+                }
+                _ => return Err(ReadError("invalid native cursor".into())),
+            }
+        }
+        Err(ReadError("native page limit".into()))
     }
 
     /// Read the native message page without filtering away roles or content.
@@ -351,7 +519,7 @@ impl OpenCodeSessionReader {
                 message_id: Some(id),
                 reply_to_input_id: None,
             }),
-            MessageWire::Assistant { id, time, content } => Some(SourceMessage {
+            MessageWire::Assistant { id, time, content, .. } => Some(SourceMessage {
                 text: content
                     .into_iter()
                     .filter_map(|part| match part {
@@ -399,6 +567,8 @@ impl OpenCodeSessionReader {
             parent_session_id: session.parent_id,
             project_id: session.project_id,
             outcome: session.outcome,
+            needs_permission: session.needs_permission,
+            model: session.model.and_then(SessionModelWire::qualified_id),
             time: OpenCodeSessionTime {
                 created: session.time.created,
                 updated: session.time.updated,
@@ -420,8 +590,9 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             created: time.created,
             completed: None,
             partial: None,
+            phase: None,
         }),
-        MessageWire::Assistant { id, time, content } => Some(OpenCodeMessage {
+        MessageWire::Assistant { id, time, content, finish, error } => Some(OpenCodeMessage {
             id,
             role: "assistant".into(),
             text: content
@@ -435,6 +606,10 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             created: time.created,
             completed: time.completed,
             partial: time.completed.map(|_| false),
+            phase: (finish.as_deref() == Some("stop")
+                && error.is_none()
+                && time.completed.is_some_and(|completed| completed >= time.created))
+                .then_some("stop"),
         }),
         MessageWire::Other => None,
     }
@@ -450,4 +625,17 @@ fn valid_native_session_id(value: &str) -> bool {
 
 fn map_connection_error(error: OpenCodeConnectionError) -> ReadError {
     ReadError(format!("OpenCode native read: {error}"))
+}
+
+#[test]
+fn latest_opencode_transition_determines_activity() {
+    let busy = Some(1795883278363.0);
+    let idle = Some(1795883281932.0);
+    for (busy, idle, expected) in [
+        (busy, idle, Some(false)), (idle, busy, Some(true)), (idle, idle, Some(false)),
+        (busy, None, Some(true)), (None, idle, Some(false)), (None, None, None),
+    ] {
+        let time = OpenCodeSessionTime { created: 0.0, updated: 0.0, busy, idle, archived: None };
+        assert_eq!(time.is_busy(), expected);
+    }
 }

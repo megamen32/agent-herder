@@ -470,14 +470,19 @@ function normalizeModelCatalogEntries(entries: OpenCodeModelCatalogEntry[]): Ope
   return normalized;
 }
 
-export function openCodeModelCatalogEntries(entries: OpenCodeModelCatalogEntry[]): string[] {
+export function parseOpenCodeModels(raw: unknown): { id: string }[] {
+  const entries: OpenCodeModelCatalogEntry[] = Array.isArray(raw) ? raw : [];
   const models: string[] = [];
   for (const entry of entries) {
     const provider = typeof entry?.providerID === "string" ? entry.providerID.trim() : "";
     const model = typeof entry?.modelID === "string" && entry.modelID.trim() ? entry.modelID.trim() : typeof entry?.id === "string" ? entry.id.trim() : "";
     if (provider && model) models.push(`${provider}/${model}`);
   }
-  return [...new Set(models)];
+  return [...new Set(models)].map(id => ({id}));
+}
+
+export function openCodeModelCatalogEntries(entries: OpenCodeModelCatalogEntry[]): string[] {
+  return parseOpenCodeModels(entries).map(entry => entry.id);
 }
 
 export function parseOpenCodeServerCommand(commandLine: string): string | undefined {
@@ -1420,18 +1425,25 @@ export class OpenCodeClient implements HarnessClient {
   }
 
   async listModels(): Promise<string[]> {
+    const catalog = await this.readModelCatalog();
+    return catalog.models.map(entry => entry.id);
+  }
+
+  async readModelCatalog(): Promise<{source: "live" | "config"; models: {id: string}[]}> {
     await this.probeProtocol();
     try {
-      const models = openCodeModelCatalogEntries(await this.fetchJson<OpenCodeModelCatalogEntry[]>(this.api("/model")));
-      if (models.length > 0) return models;
+      const entries = await this.fetchJson<OpenCodeModelCatalogEntry[]>(this.api("/model"));
+      const models = parseOpenCodeModels(entries);
+      if (models.length) return { source: "live", models };
     } catch { /* fall through to the config catalog */ }
-    if (this.isV22) return [];
+    if (this.isV22) return { source: "live", models: [] };
     try {
       const config = await this.fetchJson<{ model?: string; models?: string[] }>(this.api("/config"));
-      if (config.models?.length) return config.models;
-      if (config.model) return [config.model];
+      const ids = Array.isArray(config.models) && config.models.length ? config.models : [config.model];
+      const models = [...new Set(ids.filter((id): id is string => typeof id === "string" && !!id.trim()).map(id => id.trim()))];
+      return { source: "config", models: models.map(id => ({id})) };
     } catch { /* an unreadable catalog must not fabricate availability */ }
-    return [];
+    return { source: "live", models: [] };
   }
 
   /**
@@ -1440,7 +1452,7 @@ export class OpenCodeClient implements HarnessClient {
    * `listModels()` collapses the two into the gateway spelling only, so a
    * caller that must hand OpenCode an id it can actually dispatch needs both.
    *
-   * Unlike `listModels()` this never falls back to a static default list: an
+   * Unlike `listModels()` this requires the native /model endpoint: an
    * unreadable catalog throws, so the caller can fail closed instead of
    * guessing a dispatchable id.
    */

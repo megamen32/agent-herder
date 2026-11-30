@@ -4,7 +4,7 @@
 //! key is therefore bound only to this invocation; if its native response is
 //! uncertain, this adapter returns `Unknown` and never repeats the operation.
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use crate::{
     application::target::{NativeCreateControl, NativeCreateOutcome},
@@ -18,7 +18,7 @@ use super::{connection::CodexInstance, control::CodexControl};
 
 /// Create threads on exactly the Codex process/profile and cwd supplied here.
 pub struct CodexCreateControl {
-    control: CodexControl,
+    control: Arc<CodexControl>,
     cwd: PathBuf,
 }
 
@@ -30,12 +30,19 @@ impl CodexCreateControl {
     ) -> Result<Self, super::control::CodexControlOpenError> {
         let cwd = process.cwd.clone();
         let control = CodexControl::open(process, instance, timeout)?;
-        Ok(Self { control, cwd })
+        Ok(Self {
+            control: Arc::new(control),
+            cwd,
+        })
     }
 
     /// Reuse the same instance-bound connection for other native control ports.
     pub fn native_control(&self) -> &CodexControl {
         &self.control
+    }
+
+    pub fn share_native_control(&self) -> Arc<CodexControl> {
+        self.control.clone()
     }
 }
 
@@ -44,18 +51,28 @@ impl CodexCreateControl {
     /// field. The specification remains bound in the core intent; this port
     /// never guesses that it should become an initial user message.
     fn create_address(&self, request_key: &str) -> Result<SessionAddress, SubmitError> {
+        self.create_with_options(request_key, &Default::default())
+    }
+
+    fn create_with_options(&self, request_key: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
         if request_key.is_empty() || request_key.len() > 4096 {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid create request key".into(),
             });
         }
-        let Some(cwd) = self.cwd.to_str() else {
+        if let Some(path) = &options.cwd {
+            let path = std::path::Path::new(path);
+            if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
+                return Err(SubmitError::DefinitelyNotSent { reason: "canonical target directory required".into() });
+            }
+        }
+        let Some(cwd) = options.cwd.as_deref().or_else(|| self.cwd.to_str()) else {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid create working directory".into(),
             });
         };
 
-        let address = self.control.start_thread(cwd)?;
+        let address = self.control.start_thread_with_options(cwd, options)?;
         if address.instance != *self.control.instance()
             || address.native_session_id.is_empty()
             || address.native_session_id.len() > 4096
@@ -85,7 +102,9 @@ impl NativeCreateControl for CodexCreateControl {
             Err(SubmitError::DefinitelyNotSent { reason }) => {
                 NativeCreateOutcome::DefinitelyNotSent { reason }
             }
-            Err(SubmitError::OutcomeUnknown { .. } | SubmitError::BrowserOutcomeUnknown(_)) => NativeCreateOutcome::Unknown,
+            Err(SubmitError::OutcomeUnknown { .. } | SubmitError::BrowserOutcomeUnknown(_)) => {
+                NativeCreateOutcome::Unknown
+            }
         }
     }
 }
@@ -94,6 +113,9 @@ impl NativeCreateControl for CodexCreateControl {
 impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateControl {
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
+    }
+    fn create_root_with_options(&self, key: &str, _: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+        self.create_with_options(key, options)
     }
     fn create_root_bounded(
         &self,
@@ -150,6 +172,7 @@ mod tests {
                 executable,
                 code_home: home,
                 cwd,
+                socket_path: None,
             },
             instance,
             timeout,

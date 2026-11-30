@@ -82,15 +82,15 @@ async function connectHumanStopConsumer(session: AgentSession) {
 }
 
 describe("session tool DTOs", () => {
-  it("accepts the exact target envelope on ordinary deliver and keeps the trusted ingress guard", async () => {
+  it("accepts the exact target envelope and keeps remote delivery on the isolated peer transport", async () => {
     const client = await connect();
     const result = await client.callTool({ name: "deliver", arguments: {
-      target: { hostId: hostname(), harness: "opencode", nativeSessionId: "sess-1" },
+      target: { hostId: "server-44", harness: "opencode", nativeSessionId: "sess-1" },
       sender: { hostId: "sender-host", harness: "codex", nativeSessionId: "sender-session" },
       inputId: "target-envelope-1", message: "canonical delivery",
     } });
     expect(result.isError).toBeUndefined();
-    expect(JSON.parse(result.content[0]?.text ?? "{}")).toMatchObject({ state: "not_attempted", retryable: false, reason: "authenticated_mesh_ingress_required", inputId: "target-envelope-1" });
+    expect(JSON.parse(result.content[0]?.text ?? "{}")).toMatchObject({ state: "not_attempted", retryable: true, reason: "direct_ssh_refused", inputId: "target-envelope-1" });
   });
 
   it("routes exact scoped session sends through a per-call adapter and denies unresolved scope without ordinary fallback", async () => {

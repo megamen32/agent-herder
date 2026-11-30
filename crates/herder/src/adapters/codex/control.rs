@@ -5,7 +5,7 @@
 //! never permission to submit the same request again.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::Mutex,
@@ -23,6 +23,13 @@ use crate::domain::{
 };
 
 use super::connection::{CodexConnection, CodexInstance, OpenError, RpcError};
+
+#[path = "settings.rs"]
+mod settings;
+
+#[path = "recovery.rs"]
+mod recovery;
+pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
 
 const LOOKUP_PAGE_LIMIT: u32 = 200;
 const LOOKUP_MAX_PAGES: usize = 128;
@@ -123,14 +130,17 @@ impl std::error::Error for RequestLookupError {}
 
 struct ControlState {
     connection: CodexConnection,
-    /// Only threads created by this control object may receive turn/start.
+    /// Only threads created by this control object may receive an ordinary turn/start.
     /// This is a local scope check, not a native concurrency fence.
     owned_threads: HashSet<String>,
+    initial_settings: HashMap<String, crate::domain::turn_settings::TurnSettings>,
+    recovery_subscriptions: HashSet<String>,
 }
 
 /// A single native Codex app-server connection bound to one configured instance.
 pub struct CodexControl {
     instance: InstanceRef,
+    process: CodexInstance,
     timeout: Duration,
     state: Mutex<ControlState>,
 }
@@ -147,9 +157,27 @@ impl CodexControl {
         if process.instance_id != instance.instance_id {
             return Err(CodexControlOpenError::InstanceMismatch);
         }
+        let connection = Self::connect(&process, timeout)?;
+        Ok(Self {
+            instance,
+            process,
+            timeout,
+            state: Mutex::new(ControlState {
+                connection,
+                owned_threads: HashSet::new(),
+                initial_settings: HashMap::new(),
+                recovery_subscriptions: HashSet::new(),
+            }),
+        })
+    }
+
+    fn connect(
+        process: &CodexInstance,
+        timeout: Duration,
+    ) -> Result<CodexConnection, CodexControlOpenError> {
         let expected_profile =
             fs::canonicalize(&process.code_home).map_err(CodexControlOpenError::ProfilePath)?;
-        let mut connection = CodexConnection::open(process)?;
+        let mut connection = CodexConnection::open(process.clone())?;
         let initialized = connection.request(
             "initialize",
             json!({
@@ -177,14 +205,7 @@ impl CodexControl {
             });
         }
         connection.notify("initialized", json!({}))?;
-        Ok(Self {
-            instance,
-            timeout,
-            state: Mutex::new(ControlState {
-                connection,
-                owned_threads: HashSet::new(),
-            }),
-        })
+        Ok(connection)
     }
 
     pub fn instance(&self) -> &InstanceRef {
@@ -194,6 +215,10 @@ impl CodexControl {
     /// Create one empty native thread. `thread/start` has no request-key field;
     /// any uncertain result must remain UNKNOWN and must not be replayed.
     pub fn start_thread(&self, cwd: &str) -> Result<SessionAddress, SubmitError> {
+        self.start_thread_with_options(cwd, &Default::default())
+    }
+
+    pub(super) fn start_thread_with_options(&self, cwd: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
         if cwd.trim().is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Codex thread cwd is empty".into(),
@@ -205,9 +230,15 @@ impl CodexControl {
             .map_err(|_| SubmitError::DefinitelyNotSent {
                 reason: "Codex control connection is busy or unavailable".into(),
             })?;
-        let result = state
-            .connection
-            .request("thread/start", json!({"cwd": cwd}), self.timeout);
+        let mut params = json!({"cwd": cwd});
+        if let Some(model) = &options.model { params["model"] = json!(model); }
+        if let Some(effort) = &options.reasoning_effort {
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
+        if let Some(tier) = &options.service_tier {
+            params["serviceTier"] = json!(if tier == "normal" { "default" } else { tier.as_str() });
+        }
+        let result = state.connection.request("thread/start", params, self.timeout);
         let result = match result {
             Ok(result) => result,
             Err(error) => return Err(map_rpc_error(error)),
@@ -224,6 +255,23 @@ impl CodexControl {
             });
         };
         let thread_id = thread_id.to_owned();
+        if let Some(name)=&options.name{
+            state.connection.request("thread/name/set",json!({"threadId":thread_id,"name":name}),self.timeout)
+                .map_err(|_|SubmitError::OutcomeUnknown{receipt:None,reason:"thread name not confirmed".into()})?;
+        }
+        // Before the first turn Codex may not have persisted a rollout to resume.
+        // Its thread/start response already contains the effective initial settings.
+        let initial = crate::domain::turn_settings::TurnSettings {
+            model: result["model"].as_str().map(str::to_owned).or_else(|| options.model.clone()),
+            reasoning_effort: result["reasoningEffort"].as_str().map(str::to_owned)
+                .or_else(|| options.reasoning_effort.clone()),
+            service_tier: match result.get("serviceTier") {
+                Some(v) if v.is_null() || v == "default" || v == "normal" => Some("normal".into()),
+                Some(v) if v == "priority" || v == "fast" => Some("fast".into()),
+                _ => options.service_tier.clone(),
+            },
+        };
+        state.initial_settings.insert(thread_id.clone(), initial);
         state.owned_threads.insert(thread_id.clone());
         Ok(SessionAddress {
             instance: self.instance.clone(),
@@ -278,6 +326,13 @@ impl CodexControl {
         let mut state = self.state.lock().map_err(|_| {
             RequestLookupError::InvalidResponse("connection lock is poisoned".into())
         })?;
+        if self.process.socket_path.is_some() && state.connection.unavailable() {
+            // A lost submit ACK may close the proxy. Reconnect only to read the
+            // original clientUserMessageId from the same verified native profile.
+            state.connection = Self::connect(&self.process, self.timeout).map_err(|_| {
+                RequestLookupError::InvalidResponse("Codex receipt connection unavailable".into())
+            })?;
+        }
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
         let mut matched_turn: Option<String> = None;
@@ -548,6 +603,27 @@ impl CodexControl {
         message: &str,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
+        self.submit_bounded_input(plan, json!([{"type": "text", "text": message}]), key)
+    }
+
+    /// Submit validated native input parts without changing the durable
+    /// admission and no-replay rules of the text-only path.
+    pub fn submit_bounded_input(
+        &self,
+        plan: DispatchPlan,
+        input: Value,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        self.submit_with_settings(plan, input, key, None)
+    }
+
+    pub fn submit_with_settings(
+        &self,
+        plan: DispatchPlan,
+        input: Value,
+        key: &RequestKey,
+        settings: Option<&crate::domain::turn_settings::TurnSettings>,
+    ) -> Result<Admission, SubmitError> {
         if plan.target.instance != self.instance || plan.target.native_session_id.is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Codex dispatch target does not belong to this configured instance".into(),
@@ -558,12 +634,17 @@ impl CodexControl {
                 reason: "Codex request key is empty or too long".into(),
             });
         }
+        if !input.is_array() || input.as_array().is_some_and(Vec::is_empty) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "Codex input must be a non-empty array".into(),
+            });
+        }
         let method_and_params = match plan.mode {
             SendMode::Start if plan.expected_turn.is_none() => (
                 "turn/start",
                 json!({
                     "threadId": plan.target.native_session_id,
-                    "input": [{"type": "text", "text": message}],
+                    "input": input,
                     "clientUserMessageId": key.0,
                 }),
             ),
@@ -584,7 +665,7 @@ impl CodexControl {
                     json!({
                         "threadId": plan.target.native_session_id,
                         "expectedTurnId": expected_turn,
-                        "input": [{"type": "text", "text": message}],
+                        "input": input,
                         "clientUserMessageId": key.0,
                     }),
                 )
@@ -598,7 +679,24 @@ impl CodexControl {
             }
         };
 
-        let (method, params) = method_and_params;
+        let (method, mut params) = method_and_params;
+        if method == "turn/start"
+            && let Some(settings) = settings
+        {
+            if let Some(model) = &settings.model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = &settings.reasoning_effort {
+                params["effort"] = json!(effort);
+            }
+            if let Some(tier) = &settings.service_tier {
+                params["serviceTier"] = json!(if tier == "normal" {
+                    "default"
+                } else {
+                    tier.as_str()
+                });
+            }
+        }
         let result = {
             let mut state = self.state.try_lock().map_err(|_| SubmitError::DefinitelyNotSent {
                 reason: "Codex control connection is busy or unavailable".into(),
@@ -608,6 +706,7 @@ impl CodexControl {
                     reason: "Codex turn/start is allowed only on a thread created by this control instance".into(),
                 });
             }
+            state.initial_settings.remove(&plan.target.native_session_id);
             state.connection.request(method, params, self.timeout)
         }
         .map_err(map_rpc_error)?;
@@ -774,7 +873,7 @@ mod tests {
         FIXTURE_LOCK.lock().unwrap()
     }
 
-    fn fake_control(server_body: &str, timeout: Duration) -> (CodexControl, PathBuf) {
+    pub(super) fn fake_control(server_body: &str, timeout: Duration) -> (CodexControl, PathBuf) {
         use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
 
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -807,6 +906,7 @@ mod tests {
                 executable,
                 code_home: home.clone(),
                 cwd: root.clone(),
+                socket_path: None,
             },
             instance,
             timeout,

@@ -2,40 +2,7 @@
 use std::{env, io, sync::Arc};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_opencode.rs"]
-mod owner_opencode;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_multi.rs"]
-mod owner_multi;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_reads.rs"]
-mod owner_reads;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_registration.rs"]
-mod owner_registration;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_launch.rs"]
-mod owner_launch;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_policy.rs"]
-mod owner_policy;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/native_reader.rs"]
-mod native_reader;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/scoped_profile.rs"]
-mod scoped_profile;
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[path = "herder_native_stdio/owner_enroll.rs"]
-mod owner_enroll;
+use herder::local_owner::{owner_enroll, owner_launch, owner_multi, scoped_profile};
 
 use herder::{
     auth::identity::Caller,
@@ -48,6 +15,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
     match args.next() {
         None => transport::serve_stdio().await,
+        Some(flag) if flag == "--harness" => {
+            herder::adapters::browser::run(std::iter::once(flag).chain(args)).await
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(flag) if flag == "--run-codex-recovery" => {
+            let path = args.next().ok_or("--run-codex-recovery requires a trusted owner profile")?;
+            if args.next().is_some() {
+                return Err("unexpected arguments".into());
+            }
+            owner_launch::run_recovery(scoped_profile::open_owner(std::path::Path::new(&path))?).await
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(flag) if flag == "--trusted-owner-profile" => {
             let path = args.next().ok_or_else(|| {
@@ -136,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(_) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: herder_native_stdio [--config PATH [--scoped-profile PATH]] | --trusted-owner-profile PATH ... | --enroll-existing-owner-profile PATH (--request-key KEY | --all-approved)",
+            "usage: herder_native_stdio [--config PATH [--scoped-profile PATH]] | --trusted-owner-profile PATH ... | --run-codex-recovery PATH | --enroll-existing-owner-profile PATH (--request-key KEY | --all-approved)",
         )
         .into()),
     }

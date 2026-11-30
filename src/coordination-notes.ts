@@ -369,8 +369,8 @@ export class CoordinationNoteStore {
     const fallbackHost = session.hostId ?? this.localHostId;
     const boards = declared
       ? [{ scope: "workspace" as const, hostId: declared.hostId, cwd: declared.cwd }, ...this.boardsForSession(session.id, declared.cwd, declared.hostId).filter((board) => board.hostId === declared.hostId && !sameWorkspace(board.cwd, declared.cwd)).map((board) => ({ scope: "workspace" as const, ...board }))]
-      : this.boardsForSession(session.id, session.cwd, fallbackHost);
-    const workspaceBoards = boards.map((board) => "scope" in board ? board : { scope: "workspace" as const, ...board });
+      : [{ scope: "workspace" as const, hostId: fallbackHost, cwd: normalizeWorkspaceCwd(session.cwd, fallbackHost, this.localHostId), exact: true }];
+    const workspaceBoards = boards;
     for (const board of workspaceBoards) {
       const block = await this.renderBoard(session, board, "agent-herder-coordination");
       if (block) blocks.push(block);
@@ -390,10 +390,11 @@ export class CoordinationNoteStore {
 
   private async renderBoard(
     session: { id: string; harness: string },
-    board: { scope: CoordinationScope; hostId: string; cwd?: string },
+    board: { scope: CoordinationScope; hostId: string; cwd?: string; exact?: boolean },
     tag: string,
   ): Promise<string | null> {
-    const notes = (await this.list({ scope: board.scope, cwd: board.scope === "workspace" ? board.cwd : undefined, hostId: board.hostId })).filter((note) => note.authorSessionId !== session.id);
+    const notes = (await this.list({ scope: board.scope, cwd: board.scope === "workspace" ? board.cwd : undefined, hostId: board.hostId }))
+      .filter((note) => note.authorSessionId !== session.id && (!board.exact || note.cwd === board.cwd));
     const key = `${session.id}#${board.scope}#${workspaceKey(board.hostId, board.cwd ?? "")}`;
     const boardLabel = displayWorkspace(board, this.localHostId);
     const workspaceUri = board.scope === "workspace" && board.cwd ? coordinationWorkspaceResourceUri(workspaceResourcePath(board.hostId, board.cwd, this.localHostId)) : undefined;

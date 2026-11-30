@@ -951,6 +951,7 @@ fn real_codex_fresh_create_deliver_native_read_stop_next_denied() {
         executable: PathBuf::from(std::env::var("HERDER_TEST_CODEX_BIN").unwrap()),
         code_home: home,
         cwd: f.root.clone(),
+        socket_path: None,
     };
     let control = CodexCreateControl::open(
         native_instance.clone(),
@@ -2304,6 +2305,21 @@ async fn mcp_read_wire_requires_read_grant_and_exact_scoped_mapping() {
                 json!({"messages":[{"id":"fixture-message","text":"fixture-text"}],"coverage":"complete"}),
             )
         }
+        fn read_attachment(
+            &mut self,
+            address: &SessionAddress,
+            message: &str,
+            file: &str,
+        ) -> Result<herder::domain::attachment::InlineAttachment, ()> {
+            assert_eq!(*address, super_address());
+            assert_eq!((message, file), ("fixture-message", "f1"));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(herder::domain::attachment::InlineAttachment {
+                name: "bytes.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                data_base64: "AP8=".into(),
+            })
+        }
     }
     fn super_address() -> SessionAddress {
         address()
@@ -2311,8 +2327,7 @@ async fn mcp_read_wire_requires_read_grant_and_exact_scoped_mapping() {
     async fn read(
         identity: ConnectionIdentity,
         app: Arc<ScopedReadApplication<Reader>>,
-        session: &str,
-        cursor: Option<&str>,
+        arguments: Value,
     ) -> Value {
         let server = NativeServer::with_connection_identity(identity, app);
         let (client, io) = tokio::io::duplex(65536);
@@ -2321,7 +2336,7 @@ async fn mcp_read_wire_requires_read_grant_and_exact_scoped_mapping() {
         let (r, mut w) = tokio::io::split(client);
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":session,"cursor":cursor}}});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":arguments}});
         w.write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
@@ -2369,25 +2384,32 @@ async fn mcp_read_wire_requires_read_grant_and_exact_scoped_mapping() {
         }),
         None,
     );
+    let messages = |session: &str, cursor: Option<&str>| {
+        json!({"action":"messages","session_ref":session,"cursor":cursor})
+    };
+    let attachment = |session: &str| {
+        json!({"action":"attachment","session_ref":session,"message_id":"fixture-message","attachment_id":"f1"})
+    };
+    for request in [messages("issued", None), attachment("issued")] {
+        assert_eq!(read(bob.clone(), app.clone(), request).await["result"]["structuredContent"]["code"], "unauthorized");
+    }
     assert_eq!(
-        read(bob, app.clone(), "issued", None).await["result"]["structuredContent"]["code"],
-        "unauthorized"
-    );
-    assert_eq!(
-        read(identity(), app.clone(), "issued", Some("foreign-cursor")).await["result"]["structuredContent"]
+        read(identity(), app.clone(), messages("issued", Some("foreign-cursor"))).await["result"]["structuredContent"]
             ["code"],
         "unsupported_cursor"
     );
-    assert_eq!(
-        read(identity(), app.clone(), "imported", None).await["result"]["structuredContent"]["code"],
-        "scope_unavailable"
-    );
-    let result = read(identity(), app, "issued", None).await;
+    for request in [messages("imported", None), attachment("imported")] {
+        assert_eq!(read(identity(), app.clone(), request).await["result"]["structuredContent"]["code"], "scope_unavailable");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let result = read(identity(), app.clone(), messages("issued", None)).await;
     assert_eq!(
         result["result"]["structuredContent"]["page"]["messages"][0]["text"],
         "fixture-text"
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let result = read(identity(), app, attachment("issued")).await;
+    assert_eq!(result["result"]["structuredContent"]["data_base64"], "AP8=");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
@@ -2869,7 +2891,7 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
-        assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
         assert_eq!(sender.0.load(Ordering::SeqCst), if unknown { 0 } else { 1 });
     }
 }
@@ -3667,6 +3689,12 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
         fn instance(&self) -> &InstanceRef {
             &self.instance
         }
+        fn create_root_with_options(&self, key: &str, prompt: &str, options: &herder::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+            assert_eq!(options.cwd.as_deref(), Some("/work/approved-by-owner"));
+            assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(options.service_tier.as_deref(), Some("normal"));
+            self.create_root_bounded(key, prompt)
+        }
         fn create_root_bounded(
             &self,
             _: &str,
@@ -3854,7 +3882,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     policy.clone(),
                     "9999-12-31T23:59:59Z".into(),
                 )
-                .unwrap(),
+                .unwrap().with_codex_owner("alice".into(), false),
                 db: f.db.clone(),
                 gate: f.gate.clone(),
                 instance: target.instance,
@@ -3882,16 +3910,21 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 );
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
-            let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","request_key":"key"}}});
+            let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","request_key":"key"}}})).await;
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
             assert!(no_tasks["result"]["structuredContent"].is_object(), "{no_tasks}");
-            assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
             let first = request(&mut w, &mut lines, create(1)).await;
+            if first["result"]["resultType"] == "complete" {
+                assert_eq!(first["result"]["structuredContent"]["code"], "outcome_unknown", "{first}");
+                job.abort();
+                continue;
+            }
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
             if scenario == "confirmed" {
@@ -3932,7 +3965,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                         )
                         .is_err()
                 );
-                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
                 assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
                 policy.0.store(true, Ordering::SeqCst);
             }
@@ -3997,7 +4030,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "confirmed"
                 );
             }
-            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"changed prompt","request_key":"key"}}})).await;
+            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
             assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
             let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
             let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
@@ -4495,7 +4528,16 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
 }
 
 #[tokio::test]
-async fn create_wire_reports_actionable_input_errors_without_effect_or_echo() {
+async fn restricted_owner_create_reports_actionable_input_errors_without_effect_or_echo() {
+    check_restricted_create("alice", true).await;
+}
+
+#[tokio::test]
+async fn delegated_instance_writer_cannot_select_owner_cwd() {
+    check_restricted_create("other-owner", false).await;
+}
+
+async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     use herder::{
         application::scoped_stop::{
             create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
@@ -4554,7 +4596,7 @@ async fn create_wire_reports_actionable_input_errors_without_effect_or_echo() {
             Arc::new(NoAdditionalGrant),
             "9999-12-31T23:59:59Z".into(),
         )
-        .unwrap(),
+        .unwrap().with_codex_owner(owner.into(), restrict_cwd),
     );
     let server = ScopedTaskServer::new(identity(), grants(), authority.clone(), app.clone());
     let (client, io) = tokio::io::duplex(65536);
@@ -4837,8 +4879,10 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     .unwrap();
     let req = || {
         catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
             session_ref: "issued".into(),
             message: "hi".into(),
+            attachments: None,
             mode: catalog::DeliveryMode::Queue,
             request_key: "queue-key".into(),
             sender: None,
@@ -5034,4 +5078,35 @@ fn migration_fixture_connection(f:&Fixture)->Connection{
     connection.create_scalar_function("herder_writer_version",0,
         FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,|_|Ok(3)).unwrap();
     connection
+}
+
+#[test]
+fn zcode_queue_resume_recovers_only_its_own_intent_and_obeys_human_stop() {
+    use herder::application::scoped_stop::zcode_queue::QueueAdmission;
+    let f = Fixture::new();
+    create(&f);
+    let authority = f.authority();
+    let session = SessionRef("issued".into());
+    let prepare = |key, rev, addr: &SessionAddress| authority.prepare_zcode_queue(
+        &identity(), &grants()[0], &session, addr, "scope-1", key, rev,
+    );
+    let mut foreign = address();
+    foreign.instance.node.0 = "other".into();
+    assert!(prepare("resume", 9, &foreign).is_err());
+    {
+        let QueueAdmission::Pending(mut first) = prepare("resume", 9, &address()).unwrap() else { panic!("expected admission") };
+        assert!(first.allow_send);
+        assert_eq!(first.dispatch_epoch, None);
+        first.mark_dispatch("epoch").unwrap();
+    }
+    assert!(prepare("resume", 10, &address()).is_err());
+    let QueueAdmission::Pending(mut replay) = prepare("resume", 9, &address()).unwrap() else { panic!("expected reconciliation") };
+    assert_eq!(replay.dispatch_epoch.as_deref(), Some("epoch"));
+    assert!(replay.mark_dispatch("other").is_err());
+    let result = serde_json::json!({"outcome":"accepted"});
+    replay.finish(&result, true).unwrap();
+    assert!(matches!(prepare("resume", 9, &address()),Ok(QueueAdmission::Stored(v)) if v == result));
+    authority.stop(&identity(), &grants(), "session:issued", "manual", "later").unwrap();
+    let QueueAdmission::Pending(stopped) = prepare("second", 11, &address()).unwrap() else { panic!("expected guarded attempt") };
+    assert!(!stopped.allow_send);
 }

@@ -1,3 +1,5 @@
+import { ids, identifiers } from "../model-catalog/parsers.js";
+import { discoverQoder } from "../model-catalog/qoder.js";
 import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { Readable, Writable } from "node:stream";
 import { readFile, writeFile } from "node:fs/promises";
@@ -40,6 +42,7 @@ export interface AcpAgentConfig {
   cwd?: string;
   env?: Record<string, string>;
   modelIds?: string[];
+  catalogArgs?: string[];
 }
 
 interface CachedSession {
@@ -286,10 +289,18 @@ export class AcpAdapter implements HarnessAdapter {
     }
   }
 
-  async listModels(): Promise<string[]> {
-    await this.init();
-    return [...this.modelIds];
+  async readModelCatalog() {
+    if (this.config.catalogArgs) {
+      try {
+        const models = await discoverQoder(this.config.command, this.config.catalogArgs, this.config.cwd,
+          {...process.env, ...this.config.env});
+        if (models.length) return { source: "live" as const, models };
+      } catch { /* Fall back to explicit operator configuration. */ }
+    }
+    return { source: "config" as const, models: identifiers(this.modelIds) };
   }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
 
   async getTranscript(id: string): Promise<string | null> {
     await this.init();

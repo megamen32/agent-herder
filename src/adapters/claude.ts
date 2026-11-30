@@ -1,3 +1,5 @@
+import { ids } from "../model-catalog/parsers.js";
+import { discoverClaude } from "../model-catalog/claude.js";
 import { HarnessAdapter, AgentSession, CreateSessionOptions, RawTranscriptExport, SendMessageOptions, SetPermissionsOptions, localSessionHostId } from "../types/index.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -123,6 +125,10 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   }
 
   async createSession(options: CreateSessionOptions): Promise<AgentSession> {
+    if (options.reasoningEffort !== undefined || options.serviceTier !== undefined) {
+      throw new Error("reasoningEffort and serviceTier require the Codex harness");
+    }
+    if (options.effort || options.thinkingBudget !== undefined || options.permissionMode) throw new Error("Claude creation settings require ENABLE_CLAUDE_SDK");
     const id = randomUUID();
     const cwd = resolve(options.cwd);
     const args = [
@@ -216,16 +222,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     };
   }
 
-  async listModels(): Promise<string[]> {
-    // Claude Code supports these common models
-    return [
-      "claude-sonnet-4-20250514",
-      "claude-opus-4-20250115",
-      "claude-3-7-sonnet-20250219",
-      "claude-3-5-sonnet-20241022",
-      "claude-3-5-haiku-20241022",
-      "claude-3-haiku-20240307",
-    ];
+  async listModels() {
+    return ids(await discoverClaude(this.claudeBin, process.env.CLAUDE_CONFIG_DIR || this.claudeDir));
   }
 
   /**
@@ -246,6 +244,33 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       source: { kind: "native-file", location: filePath, format: "jsonl" },
       timestampCoverage: "native",
     };
+  }
+
+  /** Only a bounded native tail is needed to monitor a closed session. */
+  async readProgress(id: string) {
+    const file = await this.findSessionFile(id);
+    if (!file) return {};
+    const handle = await open(file, "r");
+    let lastTool: string | undefined;
+    let lastAssistantLine: string | undefined;
+    try {
+      const { size } = await handle.stat();
+      const tail = Buffer.alloc(Math.min(size, 65536));
+      const { bytesRead } = await handle.read(tail, 0, tail.length, size - tail.length);
+      for (const line of tail.toString("utf8", 0, bytesRead).split("\n")) {
+        try {
+          const entry = JSON.parse(line);
+          if (entry.type !== "assistant" || !Array.isArray(entry.message?.content)) continue;
+          for (const block of entry.message.content) {
+            if (block.type === "tool_use" && typeof block.name === "string") lastTool = block.name;
+            if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
+              lastAssistantLine = block.text.trim().split(/\r?\n/).at(-1)?.slice(0, 240);
+            }
+          }
+        } catch { /* A tail can begin mid-record. */ }
+      }
+    } finally { await handle.close(); }
+    return { lastTool, lastAssistantLine };
   }
 
   // ---- Internal helpers ----
@@ -490,6 +515,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   }
 
   private async findSessionFile(id: string): Promise<string | null> {
+    if (!id || /[\\/\x00]/.test(id)) return null;
     const projectsDir = join(this.claudeDir, "projects");
     try {
       for (const hash of await readdir(projectsDir)) {

@@ -1,5 +1,5 @@
 //! Native MCP stdio boundary. The default server has no application attached.
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc};
+use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::{
     auth::identity::{
@@ -132,10 +132,19 @@ impl ApplicationPort for ConfigApplication {
     }
 }
 
+struct OwnerIsolation {
+    slots: Arc<tokio::sync::Semaphore>,
+    read_timeout: Duration,
+    mutation_timeout: Duration,
+    retry_after: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
 #[derive(Clone)]
 pub struct NativeServer {
     identity: ConnectionIdentity,
     application: Option<Arc<dyn ApplicationPort>>,
+    isolation: Option<Arc<OwnerIsolation>>,
+    node_slots: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl Default for NativeServer {
@@ -143,6 +152,8 @@ impl Default for NativeServer {
         Self {
             identity: ConnectionIdentity::new(Caller::Unknown, None),
             application: None,
+            isolation: None,
+            node_slots: None,
         }
     }
 }
@@ -161,6 +172,127 @@ impl NativeServer {
         Self {
             identity,
             application: Some(application),
+            isolation: None,
+            node_slots: None,
+        }
+    }
+
+    /// Each trusted owner gets its own admission limit. Synchronous adapter I/O
+    /// must never run on the MCP executor, including a current-thread runtime.
+    pub fn with_owner_isolation(mut self) -> Self {
+        self.isolation = Some(Arc::new(OwnerIsolation {
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            retry_after: Default::default(),
+            mutation_timeout: Duration::from_secs(135),
+            read_timeout: Duration::from_secs(20),
+        }));
+        self
+    }
+
+    pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
+        self.node_slots = Some(slots);
+    }
+
+    /// Narrow internal entry for a trusted application-internal caller.
+    /// Same isolation, admission and fence as ordinary tool calls; never
+    /// exposed through the public MCP surface.
+    pub(crate) async fn call_application_entry(
+        &self,
+        request: catalog::Dispatched,
+    ) -> Option<CallToolResult> {
+        let application = self.application.as_ref()?;
+        self.call_application(application, request).await
+    }
+
+    async fn call_application(
+        &self,
+        application: &Arc<dyn ApplicationPort>,
+        request: catalog::Dispatched,
+    ) -> Option<CallToolResult> {
+        // These owner-policy operations use verified configuration only, so
+        // discovery remains available even when this owner's adapter is busy.
+        let local_discovery = matches!(
+            &request.request,
+            catalog::Request::Discover(
+                catalog::Discover::Nodes {} | catalog::Discover::Instances { .. }
+            )
+        );
+        let Some(isolation) = self.isolation.as_ref().filter(|_| !local_discovery) else {
+            return application.call(&self.identity, request.request).await;
+        };
+        let read = request.access == catalog::Access::Read;
+        if read && isolation.retry_after.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t) {
+            return Some(CallToolResult::structured_error(
+                json!({"code":"owner_read_cooling_down","effect":"none"}),
+            ));
+        }
+        let node_permit = match self.node_slots.clone().map(|slots| slots.try_acquire_owned()).transpose() {
+            Ok(permit) => permit,
+            Err(_) => return Some(CallToolResult::structured_error(
+                json!({"code":"node_busy","effect":"none"}),
+            )),
+        };
+        let permit = match isolation.slots.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return Some(CallToolResult::structured_error(
+                json!({"code":"owner_busy","effect":"none","message":"This owner has too many active requests"}),
+            )),
+        };
+        let application = application.clone();
+        let identity = self.identity.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let (_read_lifetime, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let read_timeout = match &request.request {
+            catalog::Request::Search(catalog::Search::Indexed(input)) if input.mode != catalog::SearchMode::Exact =>
+                isolation.read_timeout + crate::rag::SEARCH_TIMEOUT,
+            _ => isolation.read_timeout,
+        };
+        let mut task = tokio::task::spawn_blocking(move || {
+            // Keep admission until the actual work ends, even if its caller
+            // times out. Dropping a JoinHandle cannot cancel blocking native I/O.
+            let _permits = (permit, node_permit);
+            runtime.block_on(async {
+                let call = application.call(&identity, request.request);
+                if read {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled => None,
+                        result = call => result,
+                    }
+                } else {
+                    call.await
+                }
+            })
+        });
+        let result = if read {
+            match tokio::time::timeout(read_timeout, task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    *isolation.retry_after.lock().unwrap() = Some(std::time::Instant::now() + isolation.read_timeout);
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"owner_read_timeout","effect":"none","message":"Owner read exceeded its response deadline"}),
+                    ));
+                }
+            }
+        } else {
+            // Submitted mutations retain their durable receipt and execution
+            // guard until the adapter reports its bounded outcome. Never replay.
+            match tokio::time::timeout(isolation.mutation_timeout, &mut task).await {
+                Ok(result) => result,
+                Err(_) => {
+                    task.abort(); // Cancels only work that has not started.
+                    return Some(CallToolResult::structured_error(json!({
+                        "code":"owner_response_timeout","effect":"unknown","retry":"read_receipt",
+                        "message":"Reconcile the original request key with the ledger and native state"
+                    })));
+                }
+            }
+        };
+        match result {
+            Ok(result) => result,
+            Err(_) => Some(CallToolResult::structured_error(
+                json!({"code":"owner_execution_unavailable","effect":if read {"none"} else {"unknown"},"retryable":false}),
+            )),
         }
     }
 }
@@ -192,8 +324,14 @@ fn tools() -> Vec<Tool> {
             Tool::new(
                 definition.name,
                 match definition.name {
+                    "create" | "deliver" => format!("Herder {}. For Codex use settings with model, reasoningEffort or serviceTier on create or deliver.session. Explicit values win per field; otherwise keep current native settings. Task policy supplies missing fields. Read settingsDecision in the terminal delivery result. Create automatically attributes children to a known caller session. on_complete=none opts out of parent notifications.",definition.name),
+                    "configure" => "Change an existing Codex session with action=set_session, session_ref and settings containing model, reasoningEffort or serviceTier. Validates against the session model catalog, returns observed settings, and applies from the next turn without sending or interrupting a turn.".to_owned(),
+                    "discover" => "Discover nodes, instances, models and projects. model_quotas reads official GLM, MiniMax and Codex account plan windows. Unknown allowance is display-only.".into(),
+                    "session" => "Read or manage an owner-scoped session. Use status with session_ref for its last provider failure and model-interface quota breakdown.".into(),
+                    "watch" => "Report sessions created by the caller and optional owner-private pins. Use scope mine, tree or all on list/status. Use mark_reported to acknowledge results.".into(),
+                    "export" => "Export by sessionId. The owner archives the full native transcript. Read digest and handle, pass query for BM25-ranked excerpts, or maxTokens (512–8192, default 1500). Use hostId to disambiguate. Explicit inline=true supports up to 8192 source bytes.".to_owned(),
                     "automation" => "Herder automation. For long commands use create with rule.kind=process_completion and existing resource claim bindings. After durable armed admission, end the agent turn; Herder renews leases and resumes the same session after completion. Inspect or reconcile the returned rule on an uncertain ACK. Do not poll with model turns, replay the command, or use HumanStop as sleep.".to_owned(),
-                    "resource" => "Herder canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
+                    "resource" => "FIFO rollout leases: acquire(resource_ref, holder=session ID, ttl=seconds), heartbeat, lease_release, cancel(queue_id), status. Each result identifies JSONL files ~/.herder/leases/<resource>.lease and .queue (HERDER_LEASE_DIR override). A queued session receives a grant callback. Canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
                     _ => format!("Herder {} operation", definition.name),
                 },
                 definition
@@ -237,12 +375,11 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
-        if request.input_responses.is_some() || request.request_state.is_some() {
-            return Err(ErrorData::invalid_params(
-                "request continuation is unsupported",
-                None,
-            ));
-        }
+        let mut request = request;
+        crate::application::human_request::accept_input(&mut request)?;
+        let interactive = request.name == "human_request"
+            && request.arguments.as_ref().and_then(|a| a.get("action")) == Some(&json!("resolve_interactive"))
+            && ctx.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.form.is_some());
         let input = Value::Object(request.arguments.unwrap_or_default());
         let parsed = catalog::dispatch(&request.name, input)
             .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
@@ -268,13 +405,26 @@ impl ServerHandler for NativeServer {
                 .into());
             }
         }
+        if self.application.is_none() && let catalog::Request::SessionQueue(op) = &parsed.request {
+            return Ok(CallToolResult::structured(op.unavailable()).into());
+        }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
                 && !matches!(self.identity.caller(), Caller::Principal(_))
             {
                 return Ok(CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})).into());
             }
-            if let Some(result) = application.call(&self.identity, parsed.request).await {
+            let read = parsed.access == catalog::Access::Read;
+            let result = tokio::select! {
+                biased;
+                _ = ctx.ct.cancelled(), if read => return Err(ErrorData::internal_error("Read cancelled", None)),
+                result = self.call_application(application, parsed) => result,
+            };
+            if let Some(result) = result {
+                if interactive && let Some(content) = result.structured_content.as_ref()
+                    && content["status"] == "input_required" && let Some(id) = content["request_id"].as_str() {
+                    return Ok(crate::application::human_request::elicit(id)?.into());
+                }
                 return Ok(result.into());
             }
         }
@@ -307,6 +457,79 @@ mod wire_tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+
+    struct SlowApplication {
+        calls: AtomicUsize,
+    }
+    impl ApplicationPort for SlowApplication {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            _: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                Some(CallToolResult::structured(json!({"completed":true})))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() {
+        let concrete = Arc::new(SlowApplication { calls: AtomicUsize::new(0) });
+        let app: Arc<dyn ApplicationPort> = concrete.clone();
+        let mut server = NativeServer::with_application(Caller::Unknown, app.clone())
+            .with_owner_isolation();
+        server.isolation = Some(Arc::new(OwnerIsolation {
+            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            retry_after: Default::default(),
+            mutation_timeout: Duration::from_secs(135),
+            read_timeout: Duration::from_millis(20),
+        }));
+        let read = || catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
+        let started = std::time::Instant::now();
+        let result = server.call_application(&app, read()).await.unwrap();
+        assert_eq!(result.structured_content.unwrap()["code"], "owner_read_timeout");
+        assert!(started.elapsed() < Duration::from_millis(150));
+        assert_eq!(server.isolation.as_ref().unwrap().slots.available_permits(), 3);
+        let result = server.call_application(&app, read()).await.unwrap();
+        assert_eq!(result.structured_content.unwrap()["code"], "owner_read_cooling_down");
+        assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        let mutation = catalog::dispatch("stop", json!({
+            "action":"stop","session_ref":"fixture","request_key":"fixture"
+        })).unwrap();
+        let result = server.call_application(&app, mutation).await.unwrap();
+        assert_eq!(result.structured_content.unwrap()["completed"], true);
+        assert_eq!(concrete.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn mutation_deadline_keeps_node_slot_until_worker_finishes() {
+        let concrete = Arc::new(SlowApplication { calls: AtomicUsize::new(0) });
+        let app: Arc<dyn ApplicationPort> = concrete.clone();
+        let mut owner = NativeServer::with_application(Caller::Unknown, app.clone())
+            .with_owner_isolation();
+        let node = Arc::new(tokio::sync::Semaphore::new(1));
+        owner.set_node_slots(node.clone());
+        Arc::get_mut(owner.isolation.as_mut().unwrap()).unwrap().mutation_timeout = Duration::from_millis(60);
+        let mut sibling = NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        sibling.set_node_slots(node.clone());
+        let mutation = catalog::dispatch("stop", json!({
+            "action":"stop","session_ref":"fixture","request_key":"fixture"
+        })).unwrap();
+        let result = owner.call_application(&app, mutation).await.unwrap();
+        assert_eq!(result.structured_content.unwrap()["retry"], "read_receipt");
+        let read = catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
+        let result = sibling.call_application(&app, read).await.unwrap();
+        assert_eq!(result.structured_content.unwrap()["code"], "node_busy");
+        // The worker returns the slot when the submitted operation finishes.
+        let _permit = tokio::time::timeout(Duration::from_secs(2), node.acquire()).await.unwrap().unwrap();
+        assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+    }
 
     #[tokio::test]
     async fn configured_nodes_require_verified_principal_and_exact_read_grant() {

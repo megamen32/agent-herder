@@ -46,6 +46,7 @@ const matches = (left: string, right: string) => {
 
 /** Existing native consumer credentials stay on the owner host, never in a browser or another node. */
 export function createConfiguredFleetApiHandler(options: {
+  catalog?:()=>ReturnType<import("../session-supervisor.js").SessionSupervisor["listSessionsFast"]>;
   clientConfigPath?: string;
   userId?: string;
   stateRoot?: string;
@@ -160,7 +161,7 @@ export function createConfiguredFleetApiHandler(options: {
       if (isDirectOwnerRequest(request)) {
         const localUser=userInfo().username;
         if (localUser!==userId) return reject(403,"Локальный владелец не совпадает");
-        return createFleetApiHandler(direct(localUser,'ssh-native-owner'),hostname())(request,response);
+        return createFleetApiHandler(direct(localUser,'ssh-native-owner'),hostname(),options.catalog)(request,response);
       }
       // Public cabinets reuse the verified cookie over the maintained TLS peer routes.
       // They need no extra SSH key, central100 relay, or caller-supplied identity header.
@@ -190,7 +191,7 @@ export function createConfiguredFleetApiHandler(options: {
             directServices.set(key,service);
           }
         }else service=direct('roomhacker','haos-sso-owner');
-        return publicOwnerContext.run(context,()=>createFleetApiHandler(service,hostname())(request,response));
+        return publicOwnerContext.run(context,()=>createFleetApiHandler(service,hostname(),options.catalog)(request,response));
       }
       const binding = await readBinding();
       const configuredBearer = Object.entries(binding.headers).find(([key]) => key.toLowerCase() === "authorization")![1];

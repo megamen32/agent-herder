@@ -1,3 +1,5 @@
+import {latestHistoryHarnesses} from "../core/history/older-history.js";
+import {MAX_NATIVE_TRANSCRIPT_SNAPSHOT_BYTES} from "../integrator-transcript.js";
 import {meshDiscoveryTimeoutMs} from "./discovery-timeout.js";
 import {assertRemoteCodexAdmission} from "../codex-quota-guard.js";
 import {request as httpsRequest,type RequestOptions} from 'node:https';
@@ -5,6 +7,7 @@ import type {ClientRequest,IncomingMessage,IncomingHttpHeaders} from 'node:http'
 import {randomUUID} from 'node:crypto';
 import {hostname} from 'node:os';
 import {unwrapResult} from './protocol.js';
+import {supportsFleetChatDetails} from './fleet-contract.js';
 import type {GptAdminTransport} from './gptadmin.js';
 import {fleetSessionControlSchema,type FleetSessionControl,type FleetSessionResponse} from './fleet-session-control.js';
 
@@ -72,7 +75,8 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
   const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeout);
   try{return await run(state,controller.signal);}finally{clearTimeout(timer);state.inflight--;this.inflight--;}
  }
- private http(state:Connection,signal:AbortSignal,method:'GET'|'POST',path:string,payload?:string,id?:string):Promise<HttpResult>{
+ private http(state:Connection,signal:AbortSignal,method:'GET'|'POST',path:string,
+  {payload,id,maxResponseBytes=1024*1024}:{payload?:string;id?:string;maxResponseBytes?:number}={}):Promise<HttpResult>{
   signal.throwIfAborted();
   return new Promise((resolve,reject)=>{
    let req:ClientRequest|undefined,res:IncomingMessage|undefined,finished=false,length=0;
@@ -100,7 +104,7 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
      const sse=message.headers['content-type']?.includes('text/event-stream');
      message.on('data',(data:Buffer|string)=>{
       if(finished)return;const chunk=Buffer.isBuffer(data)?data:Buffer.from(data);length+=chunk.length;
-      if(length>1048576){finish(new Error('owner_http_response_limit'));return;}chunks.push(chunk);
+      if(length>maxResponseBytes){finish(new Error('owner_http_response_limit'));return;}chunks.push(chunk);
       if(sse&&id){const envelope=ownEnvelope(Buffer.concat(chunks).toString('utf8'),id);if(envelope)finish(undefined,envelope);}
      });
      message.once('end',()=>{
@@ -119,7 +123,7 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
   const notify=method.startsWith('notifications/'),id=notify?undefined:randomUUID();
   const payload=JSON.stringify({jsonrpc:'2.0',...(id?{id}:{}),method,params});
   if(Buffer.byteLength(payload)>16384)throw new Error('owner_http_request_limit');
-  const response=await this.http(state,signal,'POST','/mcp',payload,id);
+  const response=await this.http(state,signal,'POST','/mcp',{payload,id});
   if(response.status<200||response.status>=300){
    if([401,404].includes(response.status)){state.initialized=false;state.sessionId=undefined;}
    throw new Error('owner_http_http_'+response.status);
@@ -145,8 +149,8 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
    .catch(error=>{state.initialized=false;state.sessionId=undefined;throw error;}).finally(()=>{state.initializing=undefined;});
   return state.initializing;
  }
- private async info(state:Connection,signal:AbortSignal):Promise<Record<string,any>>{
-  const result=await this.rpc(state,signal,'tools/call',{name:'fleet_node_info',arguments:{}}),info=unwrapResult(result);
+ private async info(state:Connection,signal:AbortSignal,args:Record<string,unknown>={}):Promise<Record<string,any>>{
+  const result=await this.rpc(state,signal,'tools/call',{name:'fleet_node_info',arguments:args}),info=unwrapResult(result);
   if(info.hostId!==state.peer.hostId||info.nativeUser!==state.peer.nativeUser)throw new Error('owner_http_native_identity_mismatch');return result;
  }
  async discover():Promise<unknown>{
@@ -155,13 +159,13 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
  }
  schema(target:string):Promise<unknown>{return this.operation(target,10000,async(state,signal)=>{await this.connect(state,signal);await this.info(state,signal);return this.rpc(state,signal,'tools/list',{});});}
  call(target:string,tool:string,args:Record<string,unknown>,idempotencyKey?:string):Promise<unknown>{
-  if(!['model_quotas','fleet_node_info','mesh_snapshot','create_session','fleet_session_page','session_search_local'].includes(tool))return Promise.reject(new Error('owner_http_tool_not_authorized'));
+  if(!['model_quotas','session_settings','fleet_node_info','mesh_snapshot','create_session','fleet_session_page','session_search_local'].includes(tool))return Promise.reject(new Error('owner_http_tool_not_authorized'));
   if(tool==='create_session'&&(!idempotencyKey||!/^[a-f0-9]{64}$/.test(idempotencyKey)))return Promise.reject(new Error('owner_http_create_identity_missing'));
   // Flat native tool args are frozen as a serialized snapshot before any handshake.
   let captured:Record<string,unknown>;
   try{const text=JSON.stringify(args);if(Buffer.byteLength(text)>12000||!record(args))throw new Error();captured=JSON.parse(text);}catch{return Promise.reject(new Error('owner_http_arguments_invalid'));}
   return this.operation(target,tool==='create_session'?30000:tool==='mesh_snapshot'?meshDiscoveryTimeoutMs()+5000:10000,async(state,signal)=>{
-   await this.connect(state,signal);if(tool==='fleet_node_info')return this.info(state,signal);
+   await this.connect(state,signal);if(tool==='fleet_node_info')return this.info(state,signal,captured);
    if(tool==='create_session'||tool==='fleet_session_page')await this.info(state,signal);
    await assertRemoteCodexAdmission(tool,captured,()=>this.rpc(state,signal,'tools/call',{name:'model_quotas',arguments:{}}));
    const result=await this.rpc(state,signal,'tools/call',{name:tool,arguments:tool==='create_session'?{...captured,variant:'fleet',inputId:idempotencyKey}:captured});
@@ -184,11 +188,23 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
    let response:HttpResult;
    stage=captured.operation==='details'?'details':captured.operation==='message-status'?'message_status':'action';
    if(captured.operation==='details')response=await this.http(state,signal,'GET',path+'/details?limit=40&quick=1');
+   else if(captured.operation==='transcript'){
+    if(!latestHistoryHarnesses.has(harness))throw new Error('owner_http_session_invalid');
+    stage='transcript';
+    const query=new URLSearchParams({limit:String(captured.limit??100),order:'latest'});
+    if(captured.cursor!==undefined)query.set('cursor',captured.cursor);
+    response=await this.http(state,signal,'GET',path+'/transcript?'+query,{maxResponseBytes:MAX_NATIVE_TRANSCRIPT_SNAPSHOT_BYTES});
+    if(response.status===200){
+     const transcript=record(record(response.data)?.transcript),scope=record(transcript?.scope);
+     if(transcript?.order!=='latest'||scope?.hostId!==state.peer.hostId||scope.harness!==harness||scope.nativeSessionId!==sessionId)
+      throw new Error('owner_http_session_identity_mismatch');
+    }
+   }
    else if(captured.operation==='message-status')response=await this.http(state,signal,'GET',path+'/message-status?inputId='+encodeURIComponent(captured.inputId!));
    else {
     const body=JSON.stringify({humanRequested:true,...(captured.inputId?{inputId:captured.inputId}:{}),...(captured.message?{message:captured.message}:{}),...(captured.operation==='message'?{mode:captured.mode??'queue'}:{})});
     // Exactly one call to the existing owner API/UDM. Lost replies are not retried.
-    response=await this.http(state,signal,'POST',path+'/'+captured.operation,body);
+    response=await this.http(state,signal,'POST',path+'/'+captured.operation,{payload:body});
    }
    if(captured.operation==='details'&&response.status===200){const received=record(record(response.data)?.session);if(received?.id!==sessionId||received.harness!==harness)throw new Error('owner_http_session_identity_mismatch');}
    if(captured.operation==='message-status'&&response.status===200&&record(response.data)?.inputId!==captured.inputId)throw new Error('owner_http_input_identity_mismatch');
@@ -196,7 +212,10 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
   }).catch(error=>{diagnosticLog(stage,diagnosticCategory(error));throw error;});
  }
  readSession(target:string,harness:string,sessionId:string):Promise<unknown>{
-  if(!['codex','zcode','opencode','minimax-code'].includes(harness)||typeof sessionId!=='string'||!sessionId||sessionId.length>512||/[\x00-\x1f\x7f]/.test(sessionId))return Promise.reject(new Error('owner_http_session_invalid'));
+  return this.readSessionDetails(target,harness,sessionId);
+ }
+ readSessionDetails(target:string,harness:string,sessionId:string):Promise<unknown>{
+  if(!(supportsFleetChatDetails(harness)||harness==='minimax-code')||typeof sessionId!=='string'||!sessionId||sessionId.length>512||/[\x00-\x1f\x7f]/.test(sessionId))return Promise.reject(new Error('owner_http_session_invalid'));
   return this.operation(target,10000,async(state,signal)=>{
    await this.connect(state,signal);await this.info(state,signal);
    const path=`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(sessionId)}`;
@@ -204,7 +223,7 @@ export class FleetOwnerHttpTransport implements GptAdminTransport {
    if(unavailable)response=await this.http(state,signal,'GET',path);
    if(response.status!==200)throw new Error('owner_http_http_'+response.status);
    const details=record(response.data),session=record(details?.session);
-   if(session?.id!==sessionId||session.harness!==harness)throw new Error('owner_http_session_identity_mismatch');
+   if(session?.id!==sessionId||session.harness!==harness||(session.hostId!==undefined&&session.hostId!==state.peer.hostId))throw new Error('owner_http_session_identity_mismatch');
    return {hostId:state.peer.hostId,details:{...details,...(unavailable?{history:{source:'unavailable',complete:false}}:{}),
     ...(unavailable||details?.history?.source==='unavailable'?{historyUnavailable:true}:{})}};
   });

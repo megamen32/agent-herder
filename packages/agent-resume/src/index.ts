@@ -26,6 +26,7 @@ export type {
   openCodeConnectedProviders,
   openCodeMessageParts,
   openCodeModelCatalogEntries,
+  parseOpenCodeModels,
   openCodeSnapshotFingerprint,
   parseOpenCodeServerCommand,
   unwrapEnvelope,

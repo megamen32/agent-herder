@@ -1,0 +1,247 @@
+//! Optional owner diagnostics; provider failure carries no admission authority.
+mod activity;
+mod health;
+mod quota_store;
+use axum::{
+    Json, Router,
+    extract::{MatchedPath, Path, State},
+    http::{StatusCode, header},
+    routing::{get, post},
+};
+use herder::application::{model_quotas, scoped_stop::mcp_task_server::ScopedTaskServer};
+use serde_json::{Value, json};
+use std::{env, path::PathBuf, sync::Arc};
+
+async fn unavailable(route: MatchedPath) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(
+            json!({"available":false,"ok":false,"error":"owner_capability_unavailable","route":route.as_str()}),
+        ),
+    )
+}
+fn configured_path(home: &std::path::Path, key: &str, default: &str) -> PathBuf {
+    env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(default))
+}
+async fn quota(
+    State(home): State<PathBuf>,
+    Path(view): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<quota_store::Filter>,
+) -> (StatusCode, Json<Value>) {
+    let enabled = env::var("ENABLE_QUOTA_LENS").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
+    if !enabled {
+        return (
+            StatusCode::OK,
+            Json(json!({"enabled":false,"hint":"set ENABLE_QUOTA_LENS=1 to opt in"})),
+        );
+    }
+    if view == "status" {
+        return (
+            StatusCode::OK,
+            Json(
+                json!({"enabled":true,"omniroute_db":configured_path(&home,"QUOTA_LENS_DB",".omniroute/storage.sqlite").is_file(),"codex_auth":configured_path(&home,"QUOTA_LENS_CODEX_AUTH",".codex/auth.json").is_file(),"fast_agent_home":configured_path(&home,"QUOTA_LENS_FAST_AGENT_HOME",".fast-agent/sessions").is_dir(),"history":configured_path(&home,"QUOTA_LENS_HISTORY",".local/share/quota-lens/history.jsonl")}),
+            ),
+        );
+    }
+    if view != "codex" {
+        return match tokio::task::spawn_blocking(move || quota_store::read(&home, &view, &query))
+            .await
+        {
+            Ok(Ok(data)) => (StatusCode::OK, Json(data)),
+            Ok(Err("unknown_view")) => {
+                (StatusCode::NOT_FOUND, Json(json!({"error":"unknown_view"})))
+            }
+            _ => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"enabled":true,"available":false,"error":"quota_source_unavailable"})),
+            ),
+        };
+    }
+    let auth = home.join(".codex");
+    let profile = env::var_os("QUOTA_LENS_CODEX_AUTH")
+        .filter(|v| !v.is_empty())
+        .is_none()
+        .then_some(auth.as_path());
+    let reading = model_quotas::read_provider("codex", profile).await;
+    if reading["state"] != "reported" {
+        return (
+            StatusCode::OK,
+            Json(json!({"available":false,"error":"quota_unavailable","advisory":true})),
+        );
+    }
+    let mut result = json!({"available":true,"advisory":true,"allowed":reading["allowed"],"limit_reached":reading["limit_reached"]});
+    for name in ["primary", "secondary"] {
+        let key = format!("{name}_window");
+        let window = reading["windows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["window"] == key.as_str()));
+        result[&key] = Value::Null;
+        if let Some(w) = window {
+            let mut selected = json!({});
+            for (field, suffix) in [
+                ("used_percent", "used"),
+                ("reset_at", "reset_at"),
+                ("reset_after_seconds", "reset_s"),
+                ("limit_window_seconds", "window_seconds"),
+            ] {
+                if w[field].is_number() {
+                    selected[field] = w[field].clone();
+                    result[format!("{name}_{suffix}")] = w[field].clone();
+                }
+            }
+            result[key] = selected;
+        }
+    }
+    (StatusCode::OK, Json(result))
+}
+async fn lease() -> Json<Value> {
+    let at: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
+    let mut result = json!({"resource":"s21","resourceHost":"roomhacker-server-100","status":"unavailable","actor":null,"expiresAt":null,"remainingSeconds":null,"observedAt":at.to_rfc3339(),"message":"Не удалось проверить аренду телефона на сервере управления."});
+    if let Ok(Some(v)) = tokio::task::spawn_blocking(lease_status).await {
+        if v["status"] == "free" {
+            result["status"] = json!("free");
+            result["message"] = Value::Null;
+        } else if let Some(actor) = lease_actor(&v) {
+            result["status"] = json!("held");
+            result["actor"] = actor;
+            result["expiresAt"] = v["expires_at"].clone();
+            result["remainingSeconds"] = v["remaining_seconds"].clone();
+            result["message"] = Value::Null;
+        }
+    }
+    Json(result)
+}
+fn lease_status() -> Option<Value> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    let local = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .is_some_and(|s| s.trim() == "roomhacker-server-100");
+    let mut cmd = Command::new("/usr/bin/timeout");
+    cmd.args(["-k", "1", "5"]);
+    if local {
+        cmd.args(["/usr/local/bin/s21-lease", "status"]);
+    } else {
+        cmd.args([
+            "/usr/bin/ssh",
+            "-oBatchMode=yes",
+            "-oConnectTimeout=3",
+            "roomhacker@192.168.2.100",
+            r#"test "$(hostname)" = roomhacker-server-100 && exec /usr/local/bin/s21-lease status"#,
+        ]);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut bytes = Vec::new();
+    let read = child.stdout.take()?.take(16385).read_to_end(&mut bytes);
+    if !child.wait().ok()?.success() || read.is_err() || bytes.len() > 16384 {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+fn lease_actor(v: &Value) -> Option<Value> {
+    if v["status"] != "held" || v["remaining_seconds"].as_u64()? > 14400 {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(v["expires_at"].as_str()?).ok()?;
+    let text = |v: &Value, n: usize| {
+        v.as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= n)
+            .map(str::to_owned)
+    };
+    let a = &v["actor"];
+    let kind = if a.is_null() {
+        "legacy"
+    } else {
+        a["type"].as_str()?
+    };
+    let mut actor = json!({"type":kind,"task":text(&v["owner"],100)?,"purpose":text(&v["purpose"],200)?,"sessionUrl":null,"sessionId":null,"harness":null,"systemUnit":null,"invocationId":null});
+    match kind {
+        "legacy" => (),
+        "agent" => {
+            let h = a["harness"].as_str()?;
+            let id = text(&a["session_id"], 160)?;
+            if !matches!(
+                h,
+                "codex"
+                    | "claude"
+                    | "opencode"
+                    | "hermes"
+                    | "zcode"
+                    | "fast-agent"
+                    | "qoder"
+                    | "chatgpt"
+                    | "zai"
+            ) || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+            {
+                return None;
+            }
+            actor["sessionUrl"] = json!(format!(
+                "https://agent.bezrabotnyi.com/#/session/{h}%3A{}",
+                id.replace(':', "%3A")
+            ));
+            actor["harness"] = json!(h);
+            actor["sessionId"] = json!(id);
+        }
+        "system" => {
+            let unit = text(&a["system_unit"], 200)?;
+            let id = text(&a["invocation_id"], 32)?;
+            if !unit.ends_with(".service")
+                || !unit
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.:@-".contains(&c))
+                || id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            {
+                return None;
+            }
+            actor["systemUnit"] = json!(unit);
+            actor["invocationId"] = json!(id);
+        }
+        _ => return None,
+    }
+    Some(actor)
+}
+pub fn routes(home: PathBuf, _host: String, _server: Arc<ScopedTaskServer>) -> Router {
+    Router::new()
+        .route("/api/quota-lens/{view}", get(quota))
+        .route("/api/resources/s21-lease", get(lease))
+        .route("/api/codex-quota-guard", get(unavailable).put(unavailable))
+        .route("/api/quota-recovery/waits", get(unavailable))
+        .route(
+            "/api/quota-recovery/operator-cohort/enroll",
+            post(unavailable),
+        )
+        .route("/api/health/remediation", post(health::remediate))
+        .route("/api/state-separation", get(unavailable))
+        .route("/api/logs", get(activity::logs))
+        .route("/api/statistics/activity", get(activity::stats))
+        .layer(axum::middleware::map_response(
+            |mut r: axum::response::Response| async move {
+                r.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("private, no-store"),
+                );
+                r
+            },
+        ))
+        .with_state(home)
+}

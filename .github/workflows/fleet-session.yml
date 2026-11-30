@@ -8,6 +8,7 @@ on:
       - '.cargo/**'
       - 'Cargo.*'
       - 'packages/**'
+      - 'integrations/chrome/**'
       - 'tests/**'
       - 'deploy/**'
       - 'scripts/**'
@@ -65,6 +66,70 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_installed_smoke_helper.py
           python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
           node --test tests/native/ci-browser-fixture.test.mjs
+
+  native-recovery:
+    name: Native Codex and OpenCode recovery with a fake model
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the Linux fixture tools and pinned harness binaries
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 python3-websocket
+          # Ubuntu's hosted image may restrict unprivileged network namespaces.
+          # The fixtures require a new namespace containing only loopback.
+          if ! unshare --user --map-root-user --net -- true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund \
+            'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
+      - name: Build the Rust owner
+        run: |
+          cargo build --locked --manifest-path crates/herder/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/herder-recovery-core" --bin herder_native_stdio --bin herder-browser
+      - name: Verify Codex recovery after 429, fallback and restart
+        shell: bash
+        run: |
+          codex_bin="$RUNNER_TEMP/herder-recovery-cli/node_modules/codex-native/vendor/x86_64-unknown-linux-musl/bin/codex"
+          owner_bin="$RUNNER_TEMP/herder-recovery-core/debug/herder_native_stdio"
+          /usr/bin/python3 -uB tests/native/codex_recovery_stand.py --codex "$codex_bin" --owner "$owner_bin" --same-route-429
+          /usr/bin/python3 -uB tests/native/codex_recovery_stand.py --codex "$codex_bin" --owner "$owner_bin"
+      - name: Verify OpenCode crash recovery and quota-bound fallback
+        shell: bash
+        run: |
+          opencode_bin="$RUNNER_TEMP/herder-recovery-cli/node_modules/@opencode/cli-linux-x64/bin/opencode"
+          owner_bin="$RUNNER_TEMP/herder-recovery-core/debug/herder_native_stdio"
+          schema_dir="$PWD/crates/herder/src/store"
+          /usr/bin/python3 -uB tests/native/launch.py --ro-bind "$owner_bin" --ro-bind "$schema_dir" -- \
+            /usr/bin/python3 -uB "$PWD/tests/native/opencode_recovery_stand.py" \
+            --opencode "$opencode_bin" --core "$owner_bin" --schema-dir "$schema_dir"
+      - name: Verify browser delivery and ChatGPT recovery through the Herder extension
+        shell: bash
+        run: |
+          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/herder-recovery-core"
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
+          node --test crates/herder/src/adapters/chatgpt/native.test.mjs
+          for harness in chatgpt zai; do
+            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
+              --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension \
+              --harness "$harness" --surface mcp --content text --iterations 1 \
+              --output "$RUNNER_TEMP/browser-delivery-$harness"
+          done
+          for scenario in success failed-retry lost-receipt lost-ack stale zai-refusal; do
+            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
+              --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension --recovery "$scenario" \
+              --output "$RUNNER_TEMP/browser-recovery-$scenario"
+          done
 
   installed-browser:
     name: Installed Vibe functional smoke

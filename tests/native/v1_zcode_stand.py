@@ -399,7 +399,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
             raise RuntimeError('second native answer not confirmed; do not replay')
         evidence.update(phase='both_read', messages=messages, second_outcome=outcome, model_after=stats())
         persist_evidence(evidence_path,evidence)
-        for name,arguments in [('export',{'action':'export','session_ref':session,'format':'native'}),
+        for name,arguments in [('export',{'action':'export','session_ref':session,'format':'native','inline':True}),
                                ('search',{'action':'search','query':marker}),
                                ('discover',{'action':'projects','instance_ref':instance})]:
             result=rpc_tool(client,name,arguments)

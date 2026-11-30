@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import time
 import uuid
@@ -235,10 +236,27 @@ def verify_native_drain_state(state):
         raise ValueError("durable native drain does not match the admitted baseline")
 
 
-def component_guard(git_dir, before, after):
+def component_guard(git_dir, before, after, reviewed_profile=None):
     """Preserve composite components and apply main ancestry to each replacement."""
     if os.environ.get(main_guard.EMERGENCY_ENV):
         raise RuntimeError("this coordinator does not admit an emergency main override")
+    if reviewed_profile and set(reviewed_profile.get("registration", {})) == {"remote_codex_binding"}:
+        # profile_migration verified the appended wrapper. Keep checking every retained entry.
+        proposed = after.get("remote_ahap_wrappers", [])
+        retained = before.get("remote_ahap_wrappers", [])
+        if len(proposed) != len(retained) + 1 or proposed[:-1] != retained:
+            raise ValueError("unreviewed remote wrapper replacement")
+        after = after.copy()
+        if "remote_ahap_wrappers" in before:
+            after["remote_ahap_wrappers"] = retained
+        else:
+            after.pop("remote_ahap_wrappers")
+    remote = (reviewed_profile or {}).get("remote_update")
+    if remote:
+        old, new = candidate.remote_codex_replacement(before, Path(after["native_profile_migration"]).parent, remote)
+        if after["remote_ahap_wrappers"] != candidate.remote_wrapper_manifest(before, old, new):
+            raise ValueError("unreviewed remote wrapper replacement")
+        after = dict(after, remote_ahap_wrappers=before["remote_ahap_wrappers"])
     migration = candidate.adapter_transition(before, after)
     if before.get("canonical_migration") is not None and after.get("canonical_migration") != before["canonical_migration"]:
         raise ValueError("existing canonical migration authority requires a separately reviewed transition")
@@ -270,6 +288,12 @@ def component_guard(git_dir, before, after):
     main_guard.fetch_main(base)
     main_guard.check_deployable(base, None, source, fetch=False)
     checked = []
+    if remote:
+        main_guard.check_deployable(base, source, remote["source_commit"], fetch=False)
+        wrapper = subprocess.check_output([*base, "show", remote["source_commit"] + ":deploy/fleet/remote-ahap-ssh.mjs"])
+        if hashlib.sha256(wrapper).hexdigest() != remote["wrapper_sha256"]:
+            raise ValueError("remote wrapper is not from the admitted main revision")
+        checked.append({"component": "remote-codex-runner", "source": remote["source_commit"]})
     for key in CHANGED_COMPONENTS:
         if key not in after:
             if key in before:
@@ -589,12 +613,112 @@ def validate_scheduler_consumer(state, receipt, minimum):
         job_id=state["job_id"], minimum=minimum)
 
 
+def baseline_receipt(state, kind, receipt):
+    if state["phase"] != "awaiting_baseline_restart":
+        raise ValueError("baseline rollback is not awaiting verification")
+    minimum = state["rollback_at_unix_ms"]
+    if kind == "rollback-restart":
+        validate_restart({**state, "awaiting_restart_at_unix_ms": minimum}, receipt)
+        if receipt["provider_operation_id"] == state["restart_operation_id"]:
+            raise ValueError("baseline restart requires a distinct operation")
+    elif kind == "rollback-consumer":
+        return validate_consumer(state, receipt, minimum, require_process=False)
+    else:
+        return scheduler.validate_receipt(receipt, state["scheduler_identity"]["runtime"]["source_commit"],
+            stage="preflight", expected=state["scheduler_identity"], challenge=state["challenge"], minimum=minimum)
+
+
+def decide(args):
+    state = read_state(args.job_dir)
+    if (state["phase"] not in ("awaiting_acceptance", "awaiting_rollback_decision")
+            or state["phase"] == "awaiting_rollback_decision" and args.outcome != "rollback"
+            or state["challenge"] != args.challenge
+            or candidate.private_file(args.proof) != Path(state["proof_path"])
+            or identity_state(state["coordinator"]) != "live"):
+        raise ValueError("decision requires the held acceptance transaction")
+    proof = candidate.read_json(args.proof)
+    if any(proof.get(k) != v for k, v in state["release_identity"].items()):
+        raise ValueError("decision requires the original release owner and fence")
+    path = Path(args.job_dir) / "decision.json"
+    data = candidate.encoded({"challenge": args.challenge, "outcome": args.outcome})
+    if not path.exists():
+        candidate.create(path, data, 0o400)
+    elif candidate.private_file(path).read_bytes() != data:
+        raise ValueError("a different acceptance decision is already recorded")
+    return {"status": "decision_recorded", "outcome": args.outcome}
+
+
+def await_acceptance(state, gate, *, readiness_failed=False):
+    root = Path(state["job_dir"])
+    save_state(state, phase="awaiting_rollback_decision" if readiness_failed else "awaiting_acceptance")
+    decision = root / "decision.json"
+    while now_ms() < state["deadline_unix_ms"]:
+        gate.check()
+        if decision.exists():
+            request = candidate.read_json(decision)
+            if request.get("challenge") != state["challenge"] or request.get("outcome") not in ("accept", "rollback"):
+                raise ValueError("invalid acceptance decision")
+            selected = state["restart_runtime_capture"]["runtime_pair"]
+            def current_pair(compat, core):
+                return runtime_pair(Path(state["selector"]), Path(state["launcher"]), compat, core,
+                                    expected_cwd=state["baseline_runtime"]["core"]["cwd"])
+            if (current_pair(selected["compat"]["pid"], selected["core"]["pid"]) != selected
+                    or candidate.digest(state["selector"]) != state["selector_after_sha256"]
+                    or candidate.digest(state["launcher"]) != state["launcher_after_sha256"]):
+                raise ValueError("candidate changed during acceptance")
+            scheduler.observe(state["scheduler_identity"])
+            if request["outcome"] == "accept":
+                if readiness_failed:
+                    raise ValueError("cannot accept a failed readiness check")
+                return "completed"
+            if state.get("native_drain") is not None:
+                raise ValueError("drained migration cannot reactivate the legacy native runtime")
+            receipt = candidate.private_file(state["install_receipt"])
+            if candidate.digest(receipt) != state["install_receipt_sha256"]:
+                raise ValueError("rollback receipt changed during acceptance")
+            gate.check()
+            save_state(state, phase="rolling_back")
+            candidate.rollback(argparse.Namespace(receipt=receipt), guard=MutationGuard(gate, state))
+            save_state(state, phase="awaiting_baseline_restart", rollback_at_unix_ms=now_ms())
+            break
+        time.sleep(0.25)
+    else:
+        raise TimeoutError("acceptance decision deadline expired")
+
+    while now_ms() < state["deadline_unix_ms"]:
+        gate.check()
+        kinds = ("rollback-restart", "rollback-consumer", "rollback-scheduler")
+        if all((root / (kind + ".json")).exists() for kind in kinds):
+            restart, consumer, proof = [candidate.read_json(root / (kind + ".json")) for kind in kinds]
+            baseline_receipt(state, kinds[0], restart)
+            pair = current_pair(restart["compat_pid"], restart["core_pid"])
+            for key in ("compat", "core"):
+                if (identity_state(exact_identity(selected[key])) != "dead"
+                        or pair[key]["exe_sha256"] != state["baseline_runtime"][key]["exe_sha256"]):
+                    raise ValueError("baseline process restoration is unproved")
+            minimum = max(state["rollback_at_unix_ms"], restart["observed_at_unix_ms"])
+            evidence = validate_consumer(state, consumer, minimum, require_process=False)
+            schedule = baseline_receipt({**state, "rollback_at_unix_ms": minimum}, kinds[2], proof)
+            gate.check()
+            if (current_pair(restart["compat_pid"], restart["core_pid"]) != pair
+                    or candidate.digest(state["selector"]) != state["selector_before_sha256"]
+                    or candidate.digest(state["launcher"]) != state["launcher_before_sha256"]):
+                raise ValueError("restored configuration changed during verification")
+            save_state(state, phase="recovery_verified", restored_runtime=pair, baseline_consumer=evidence,
+                       baseline_scheduler=schedule, baseline_restart_operation_id=restart["provider_operation_id"])
+            return "recovered_baseline"
+        time.sleep(0.25)
+    raise TimeoutError("baseline restart and consumer evidence deadline expired")
+
+
 def record_receipt(args):
     state = read_state(args.job_dir)
     receipt = candidate.read_json(args.receipt)
     if state["phase"] in TERMINAL:
         raise ValueError("rollout is already resolved")
-    if args.kind == "restart":
+    if args.kind.startswith("rollback-"):
+        baseline_receipt(state, args.kind, receipt)
+    elif args.kind == "restart":
         validate_restart(state, receipt)
     elif args.kind == "scheduler":
         validate_scheduler_consumer(state, receipt,
@@ -602,7 +726,7 @@ def record_receipt(args):
     else:
         validate_consumer(state, receipt, state.get("awaiting_restart_at_unix_ms", state["created_at_unix_ms"]),
                           require_process=args.kind != "baseline-consumer")
-    name = {"restart": "restart-ack.json", "consumer": "consumer-receipt.json",
+    name = args.kind + ".json" if args.kind.startswith("rollback-") else {"restart": "restart-ack.json", "consumer": "consumer-receipt.json",
             "scheduler": "scheduler-consumer.json",
             "baseline-consumer": "baseline-consumer-receipt.json"}[args.kind]
     path = Path(args.job_dir) / name
@@ -619,6 +743,8 @@ def record_receipt(args):
 def status(args):
     state = read_state(args.job_dir)
     pointer = read_occupancy(Path(state["selector"]))
+    if pointer and pointer["job_id"] != state["job_id"]:
+        pointer = None
     selector_hash = candidate.digest(candidate.private_file(state["selector"]))
     launcher_hash = candidate.digest(candidate.private_file(state["launcher"]))
     actual = (selector_hash, launcher_hash)
@@ -639,6 +765,228 @@ def status(args):
                if canonical_reconciliation_valid(state) else {})}
 
 
+def scheduler_source(git_dir, proposed, migration, receipt):
+    source = proposed["process_leases_build"]["source_commit"]
+    kinds = migration.get("kinds") if migration is not None else None
+    browser_migration = (
+        migration is not None and migration.get("schema") == 2
+        and migration.get("type") == "herder-native-profile-rebind"
+        and kinds and set(kinds) <= candidate.BROWSER_KINDS
+    )
+    remote_registration = (
+        migration is not None and migration.get("schema") == 2
+        and migration.get("type") == "herder-native-profile-rebind"
+        and kinds == ["codex"]
+        and set(migration.get("registration", {})) == {"remote_codex_binding"}
+    )
+    # profile_migration has re-derived each protected profile from its predecessor.
+    # An existing native browser must follow the core executable on a Rust-only build.
+    core_rebind = (
+        migration is not None and migration.get("schema") == 2
+        and migration.get("type") == "herder-native-profile-rebind"
+        and kinds == [] and migration.get("bindings") == {} and "registration" not in migration
+        and migration.get("profiles")
+        and all(row.get("kind") in candidate.BROWSER_KINDS for row in migration["profiles"])
+    )
+    # A browser-only rebind retains the existing authority and uses the same
+    # scheduler compatibility proof as a Rust recovery update.
+    if migration is not None and migration.get("kind") != "recovery" and not (browser_migration or remote_registration or core_rebind):
+        return source
+    installed = receipt.get("response", {}).get("runtime", {}).get("source_commit")
+    if installed == source or (installed is None and migration is None):
+        # Without a pin to compare, require evidence for the candidate SHA.
+        return source
+    if not isinstance(installed, str) or not main_guard.SHA_RE.fullmatch(installed):
+        raise ValueError("missing installed scheduler source")
+    git = ["git", "--git-dir", str(git_dir)]
+    # A Rust-only rollout can retain the separately pinned, running scheduler.
+    # Require identical inputs outside native code, its release tools and tests.
+    excluded = ["crates/herder", "tests", "docs", "bugs.md", "AGENTS.md",
+                "skills/native-recovery/SKILL.md",
+                "deploy/fleet/process-leases-candidate.py", "deploy/fleet/process-leases-rollout.py",
+                "deploy/fleet/rollout-node.py", "deploy/fleet/process-leases-ts-runtime.py",
+                "deploy/fleet/process-leases-adapters-test.py", "deploy/fleet/process-leases-rollout-test.py",
+                # Operator tools added by #118 are outside the scheduler build.
+                "deploy/fleet/rollout-recovery", "deploy/fleet/recovery_owner_update.py",
+                "deploy/fleet/test_recovery_owner_update.py", "deploy/fleet/README.md"]
+    if browser_migration:
+        excluded.extend((".github/workflows/fleet-session.yml", "deploy/fleet/launch-v1-core.py",
+                         "deploy/fleet/process-leases-migration-launcher-test.py",
+                         "integrations/chrome/agent-herder"))
+    paths = [":(top,exclude)" + path for path in excluded]
+    if (subprocess.run(git + ["merge-base", "--is-ancestor", installed, source]).returncode
+            or subprocess.run(git + ["diff", "--quiet", "--no-ext-diff", installed, source, "--", *paths]).returncode):
+        raise ValueError("native recovery candidate changes installed scheduler inputs")
+    return installed
+
+
+def check_supersede_pointer(pointer, old_job):
+    active = pointer and pointer["phase"] == "active"
+    if old_job is None:
+        if active:
+            raise RuntimeError("unresolved rollout occupancy requires reconciliation")
+    elif not active or str(old_job) != pointer["job_dir"]:
+        raise ValueError("supersede requires the exact active rollout occupancy")
+
+
+def supersede_provider(read, path, receipt):
+    job = read(path)
+    operation = receipt["provider_operation_id"]
+    response = job.get("response", {})
+    envelope = response.get("structuredContent", {})
+    result = envelope.get("result", {})
+    payload = result.get("structuredContent", {})
+    if (job.get("status") != "completed" or job.get("server_id") != CONTROLLER
+            or job.get("job_id") != operation or job.get("task_id") != operation
+            or envelope.get("server") != CONTROLLER.removeprefix("shell:")
+            or response.get("isError") or result.get("isError")
+            or result.get("resultType") not in (None, "complete")):
+        raise ValueError("supersede requires an exact completed typed provider operation")
+    if receipt["kind"] == "restart":
+        if payload.get("ref") != CHILD or payload.get("action") != receipt["action"]:
+            raise ValueError("supersede provider did not settle the original restart")
+    elif (payload.get("ref", CHILD) != CHILD
+          or payload.get("tools") != receipt["tools"]):
+        raise ValueError("supersede provider schemas differ from the original consumer receipt")
+
+
+def archived_release_guard(read, gate, old, old_proof):
+    ledger = str(candidate.private_file(gate.state_path))
+    marker = gate._canonical
+    config = read(marker["config"])
+    project, target = gate.proof["project"], gate.target
+    mappings = [m for m in config["mappings"]
+                if m["project"] == project and m.get("deployment_target") == target]
+    if config["ledger"] != ledger or config["seal_id"] != marker["seal_id"] or len(mappings) != 1:
+        raise ValueError("supersede canonical mapping is not exact")
+    mapping = mappings[0]
+    resource = mapping["resource_ref"]
+    if Path(resource).name != resource or resource in (".", ".."):
+        raise ValueError("supersede has an invalid resource reference")
+    root = Path(read(config["process_config"])["resources"]["root"]) / "resources" / resource
+    token = old_proof.get("token", "")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", token):
+        raise ValueError("supersede original canonical claim proof is invalid")
+    # Same stable nonce as ProjectReleaseBridge::token_claim_id.
+    claim_id = str(uuid.UUID(bytes=hashlib.sha256(token.encode()).digest()[:16], version=5))
+    archive = read(root / "unresolved-executions" / (claim_id + ".json"))
+    binding = archive["binding"]
+    execution = binding.get("execution_ref", "")
+    context = {"resource_ref": resource, "claim_id": claim_id, "principal_ref": config["principal_ref"]}
+    if (archive.get("version") != 1 or archive.get("kind") != "herder-unresolved-execution-quarantine-v1"
+            or archive.get("reason") != "expired-owner-generation-with-free-target-lock"
+            or archive.get("claim_id") != claim_id or archive.get("resource_ref") != resource
+            or not re.fullmatch(r"release-guard-[a-f0-9]{32}", execution)
+            or any(binding.get(key) != value for key, value in context.items())
+            or binding.get("resource_revision") != mapping["revision"]
+            or "resolved_receipt" not in binding or binding["resolved_receipt"] is not None):
+        raise ValueError("supersede original binding was not archived as unresolved")
+    guard_id = execution.removeprefix("release-")
+    guard_dir = root / "compat-guards"
+    intent = read(guard_dir / (guard_id + ".intent.json"))
+    if (intent.get("version") != 1 or intent.get("guard_id") != guard_id
+            or intent.get("execution_ref") != execution or intent.get("revision") != mapping["revision"]
+            or any(intent.get(key) != value for key, value in context.items())
+            or intent.get("fence") != old["release_identity"]["fence"]
+            or intent.get("finished_at_seconds") is not None
+            or os.path.lexists(guard_dir / (guard_id + ".receipt.json"))):
+        raise ValueError("supersede archived guard does not bind the original fence")
+    return {"claim_id": claim_id, "execution_ref": execution, "fence": intent["fence"]}
+
+
+def supersede_evidence(args, gate, pointer, selector, launcher, selection, baseline, proposed, current_pair):
+    if gate._bridge is None or gate._canonical is None or gate.target is None:
+        raise ValueError("supersede requires a continuously held canonical target guard")
+    lease = gate.check()
+    project, owner, fence = (gate.proof[key] for key in ("project", "owner", "fence"))
+    if not isinstance(lease, dict) or any(lease.get(key) != value for key, value in
+            (("project", project), ("owner", owner), ("fence", fence), ("deploymentTarget", gate.target))):
+        raise ValueError("supersede guard did not check the exact new target lease")
+    old_dir = candidate.private_directory(args.supersede_job)
+    pins = {}
+
+    def read(path):
+        raw = candidate.private_file(path).read_bytes()
+        pins[str(path)] = hashlib.sha256(raw).hexdigest()
+        return json.loads(raw)
+
+    old = read(old_dir / "state.json")
+    prior = old["release_identity"]
+    if (old["phase"] != "unknown" or old["job_id"] != pointer["job_id"]
+            or old["job_dir"] != str(old_dir) or identity_state(old["coordinator"]) != "dead"
+            or old.get("native_drain") is not None or old.get("canonical_reconciliation") is not None):
+        raise ValueError("supersede requires an exact UNKNOWN job with a dead coordinator")
+    if (prior["project"] != project or type(prior["fence"]) is not int or type(fence) is not int
+            or fence <= prior["fence"] or old["release_state"] != str(candidate.private_file(gate.state_path))
+            or old["deployment_target"] != gate.target):
+        raise ValueError("supersede requires the same authority and a higher fence")
+    if (old["selector"] != str(selector) or old["launcher"] != str(launcher)
+            or current_pair["core"]["cwd"] != old["baseline_runtime"]["core"]["cwd"]
+            or old["selector_after_sha256"] != args.expected_selector_sha256
+            or candidate.digest(selector) != old["selector_after_sha256"]
+            or candidate.digest(launcher) != old["launcher_after_sha256"]
+            or selection["manifest"] != old["candidate_manifest"]
+            or selection["manifest_sha256"] != old["candidate_manifest_sha256"]):
+        raise ValueError("supersede baseline is not the fully installed old candidate")
+    if (args.candidate == Path(old["candidate"]) or candidate.digest(args.candidate) == old["selector_after_sha256"]
+            or proposed["process_leases_build"]["source_commit"] == baseline["process_leases_build"]["source_commit"]):
+        raise ValueError("supersede requires a distinct new release plan")
+    build = read(Path(args.candidate).parent / "process-leases-build.json")
+    if (build.get("base_selector") != str(selector)
+            or build.get("base_selector_sha256") != old["selector_after_sha256"]
+            or build.get("base_manifest_sha256") != old["candidate_manifest_sha256"]):
+        raise ValueError("supersede new build was not prepared from the installed candidate")
+    backup = Path(args.backup)
+    if not backup.is_absolute() or backup.parent.resolve(strict=True) != backup.parent or os.path.lexists(backup):
+        raise ValueError("supersede requires a fresh backup path")
+    install = read(old["install_receipt"])
+    if (install.get("status") != "configured_pending_restart"
+            or any(install.get(key) != old[key] for key in
+                   ("selector", "launcher", "candidate", "selector_after_sha256", "launcher_after_sha256"))):
+        raise ValueError("supersede old installation receipt does not bind the selected candidate")
+    restart_path = old_dir / "restart-ack.json"
+    restart = read(restart_path)
+    validate_restart(old, restart)
+    capture = old.get("restart_runtime_capture")
+    if capture is not None:
+        if capture["restart_receipt_sha256"] != pins[str(restart_path)]:
+            raise ValueError("supersede original restart capture disagrees with the ACK")
+        for role, current in current_pair.items():
+            process = capture["runtime_pair"][role]
+            changing = {"pid", "ppid", "boot_id", "start_ticks"} if current["pid"] != restart[role + "_pid"] else set()
+            if (process["pid"] != restart[role + "_pid"]
+                    or {k: v for k, v in process.items() if k not in changing}
+                    != {k: v for k, v in current.items() if k not in changing}):
+                raise ValueError("supersede runtime differs from the captured installed identity")
+    for role in ("compat", "core"):
+        original_pid = restart[role + "_pid"]
+        if original_pid != current_pair[role]["pid"]:
+            try:
+                identity(original_pid)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            else:
+                raise ValueError("supersede original restart PID still exists outside the verified baseline")
+    for process in old["baseline_runtime"].values():
+        if identity_state(exact_identity(process)) != "dead":
+            raise ValueError("supersede pre-release runtime is not proven dead")
+    consumer = read(old_dir / "consumer-receipt.json")
+    validate_consumer(old, consumer, restart["observed_at_unix_ms"])
+    if (old.get("restart_operation_id") != restart["provider_operation_id"]
+            or consumer["provider_operation_id"] == restart["provider_operation_id"]):
+        raise ValueError("supersede receipts do not bind the old restart checkpoint")
+    supersede_provider(read, args.supersede_restart_provider, restart)
+    supersede_provider(read, args.supersede_consumer_provider, consumer)
+    old_proof = read(old["proof_path"])
+    if (any(old_proof.get(key) != prior[key] for key in ("project", "owner", "fence"))
+            or old_proof.get("deploymentTarget", gate.target) != gate.target):
+        raise ValueError("supersede original proof does not bind the checkpoint")
+    guard = archived_release_guard(read, gate, old, old_proof)
+    # Keep the proof pin only in memory until admission has validated it.
+    proof_pin = (old["proof_path"], pins.pop(old["proof_path"]))
+    return {"pointer": pointer, "archived_guard": guard, "evidence_sha256": pins}, proof_pin
+
+
 def admit(args, gate):
     selector = candidate.private_file(args.selector)
     launcher = candidate.private_file(args.launcher)
@@ -648,26 +996,39 @@ def admit(args, gate):
     drained = drained_baseline(args)
     before_pair = drained["pair"] if drained is not None else runtime_pair(selector, launcher, args.compat_pid, args.core_pid)
     gate.check()
-    ancestry = component_guard(gate.proof["project"], baseline, proposed)
+    migration = candidate.profile_migration(selection, new_selection, baseline, proposed)
+    ancestry = component_guard(gate.proof["project"], baseline, proposed, migration)
     gate.check()
     drained_again = drained_baseline(args) if drained is not None else None
     before_pair_again = drained_again["pair"] if drained_again is not None else runtime_pair(selector, launcher, args.compat_pid, args.core_pid)
     if drained_again != drained or before_pair_again != before_pair:
         raise ValueError("running baseline changed during admission")
-    candidate.profile_transition(selection, new_selection, baseline, proposed)
     # This proof is fresh but needs no native call: a newly installed canonical
     # TS service may safely fail closed while the old core lacks wait_status.
     proof_bytes, _ = scheduler.read_file(str(args.scheduler_proof))
     scheduler_receipt = json.loads(proof_bytes)
     scheduler_evidence = scheduler.validate_receipt(scheduler_receipt,
-        proposed["process_leases_build"]["source_commit"], stage="preflight")
+        scheduler_source(gate.proof["project"], proposed, migration, scheduler_receipt), stage="preflight")
     root = Path(args.job_dir)
     if not root.is_absolute() or root.parent.resolve(strict=True) != root.parent or root.exists():
         raise ValueError("new private job directory must have a canonical existing parent")
     with candidate.selector_lock(selector):
+        path = occupancy_path(selector)
+        pointer_bytes = candidate.private_file(path).read_bytes() if path.exists() else None
         existing = read_occupancy(selector)
-        if existing and existing["phase"] != "resolved":
-            raise RuntimeError("unresolved rollout occupancy requires reconciliation")
+        if (json.loads(pointer_bytes) if pointer_bytes is not None else None) != existing:
+            raise ValueError("rollout occupancy changed during admission")
+        old_job = getattr(args, "supersede_job", None)
+        check_supersede_pointer(existing, old_job)
+        superseded = None
+        if old_job is not None:
+            if drained is not None:
+                raise ValueError("supersede requires the currently running candidate baseline")
+            superseded, old_proof_pin = supersede_evidence(
+                args, gate, existing, selector, launcher, selection, baseline, proposed, before_pair)
+            superseded["pointer_sha256"] = hashlib.sha256(pointer_bytes).hexdigest()
+            if runtime_pair(selector, launcher, args.compat_pid, args.core_pid) != before_pair:
+                raise ValueError("supersede running baseline changed before admission")
         if candidate.digest(selector) != args.expected_selector_sha256:
             raise ValueError("installed selector changed before admission")
         if drained is not None and drained_baseline(args) != drained:
@@ -686,7 +1047,7 @@ def admit(args, gate):
                  "baseline_manifest": selection["manifest"], "baseline_manifest_sha256": selection["manifest_sha256"],
                  "candidate_manifest": new_selection["manifest"], "candidate_manifest_sha256": checked["manifest_sha256"],
                  "baseline_runtime": before_pair, "component_ancestry": ancestry,
-                 "adapter_migration_sha256": checked.get("adapter_migration_sha256"),
+                 "profile_migration_sha256": checked.get("profile_migration_sha256"),
                  "scheduler_identity": scheduler_evidence["identity"],
                  "scheduler_preflight_evidence": scheduler_evidence,
                  "scheduler_preflight_sha256": hashlib.sha256(proof_bytes).hexdigest(),
@@ -702,12 +1063,23 @@ def admit(args, gate):
                                      "receipt": {"path": str(receipt_copy), "sha256": drained["receipt"]["sha256"]},
                                      "provider_operation_id": drained["provider_operation_id"]}
         candidate.create(root / "scheduler-preflight.json", proof_bytes, 0o400)
+        if superseded is not None:
+            state["superseded_occupancy"] = superseded
+            candidate.create(root / "superseded-selector-pointer.json", pointer_bytes, 0o400)
         candidate.create(root / "state.json", candidate.encoded(state))
+        if superseded is not None:
+            candidate.sync_dir(root)
+            candidate.sync_dir(root.parent)
+            gate.check()
+            if (any(candidate.digest(candidate.private_file(file)) != digest
+                    for file, digest in [*superseded["evidence_sha256"].items(), old_proof_pin])
+                    or candidate.digest(selector) != state["selector_before_sha256"]
+                    or candidate.digest(launcher) != state["launcher_before_sha256"]):
+                raise ValueError("supersede evidence changed before pointer CAS")
         pointer = {"schema": 1, "job_id": state["job_id"], "job_dir": str(root),
                    "selector": str(selector), "phase": "active"}
-        path = occupancy_path(selector)
         if existing:
-            candidate.replace(path, candidate.encoded(pointer), candidate.digest(path), 0o600)
+            candidate.replace(path, candidate.encoded(pointer), hashlib.sha256(pointer_bytes).hexdigest(), 0o600)
         else:
             candidate.create(path, candidate.encoded(pointer))
         return state
@@ -720,7 +1092,8 @@ def observe_completion(state, gate):
         restart_path, consumer_path = root / "restart-ack.json", root / "consumer-receipt.json"
         scheduler_path = root / "scheduler-consumer.json"
         if restart_path.exists():
-            restart = candidate.read_json(restart_path)
+            restart_bytes = candidate.private_file(restart_path).read_bytes()
+            restart = json.loads(restart_bytes)
             validate_restart(state, restart)
             if state["phase"] == "awaiting_restart":
                 save_state(state, phase="awaiting_consumer", restart_operation_id=restart["provider_operation_id"])
@@ -734,6 +1107,13 @@ def observe_completion(state, gate):
             if (candidate.digest(state["selector"]) != state["selector_after_sha256"]
                     or candidate.digest(state["launcher"]) != state["launcher_after_sha256"]):
                 raise RuntimeError("installed configuration changed while waiting for readiness")
+            capture = {"restart_receipt_sha256": hashlib.sha256(restart_bytes).hexdigest(),
+                       "runtime_pair": pair}
+            if "restart_runtime_capture" not in state:
+                gate.check()
+                save_state(state, restart_runtime_capture=capture)
+            elif state["restart_runtime_capture"] != capture:
+                raise RuntimeError("restart receipt or runtime changed after the first verified observation")
             if consumer_path.exists():
                 receipt = candidate.read_json(consumer_path)
                 consumer = validate_consumer(state, receipt, restart["observed_at_unix_ms"])
@@ -763,22 +1143,45 @@ def run(args):
     candidate.private_file(args.proof)
     with candidate.selector_lock(selector):
         occupied = read_occupancy(selector)
-        if occupied and occupied["phase"] != "resolved":
-            raise RuntimeError("unresolved rollout occupancy requires reconciliation")
+        old_job = getattr(args, "supersede_job", None)
+        check_supersede_pointer(occupied, old_job)
+    backup = Path(args.backup)
+    if not backup.is_absolute() or backup.parent.resolve(strict=True) != backup.parent:
+        raise ValueError("backup parent must exist and be canonical")
+    if os.path.lexists(backup):
+        raise FileExistsError(f"backup path already exists: {backup}")
+    if old_job is not None and not (getattr(args, "supersede_restart_provider", None)
+                                    and getattr(args, "supersede_consumer_provider", None)):
+        raise ValueError("supersede requires both original typed provider receipts")
     target = candidate.read_json(args.target) if args.target else None
+    if old_job is not None and (target is None or args.release_state is None
+            or ReleaseGate._canonical_authority(candidate.read_json(args.release_state)) is None):
+        raise ValueError("supersede requires an explicit sealed canonical ledger and target")
     state = None
     try:
         # __exit__ sends canonical finished only when the entire readiness path
         # completes normally. Any uncertain exit deliberately retains occupancy.
-        with ReleaseGate(args.proof, args.release_state, target=target) as gate:
+        guard_options = {"require_target_lease": True} if old_job is not None else {}
+        with ReleaseGate(args.proof, args.release_state, target=target, **guard_options) as gate:
             state = admit(args, gate)
             save_state(state, phase="installing")
             result = candidate.install(args, guard=MutationGuard(gate, state))
             scheduler.observe(state["scheduler_identity"])
             save_state(state, phase="awaiting_restart", awaiting_restart_at_unix_ms=now_ms(),
-                       install_receipt=result["rollback_receipt"])
-            observe_completion(state, gate)
-        save_state(state, phase="completed", finished_at_unix_ms=now_ms())
+                       install_receipt=result["rollback_receipt"],
+                       install_receipt_sha256=candidate.digest(result["rollback_receipt"]))
+            held = getattr(args, "hold_for_acceptance", False)
+            try:
+                observe_completion(state, gate)
+            except (ValueError, RuntimeError) as error:
+                if not held or "restart_runtime_capture" not in state:
+                    raise
+                gate.check()
+                save_state(state, readiness_error_type=type(error).__name__)
+                outcome = await_acceptance(state, gate, readiness_failed=True)
+            else:
+                outcome = await_acceptance(state, gate) if held else "completed"
+        save_state(state, phase=outcome, finished_at_unix_ms=now_ms())
         resolve_occupancy(state)
         return status(args)
     except BaseException as error:
@@ -870,6 +1273,9 @@ def main():
     for name in ("candidate", "selector", "launcher", "backup", "job-dir", "proof", "scheduler-proof"):
         r.add_argument("--" + name, type=Path, required=True)
     r.add_argument("--release-state", type=Path)
+    r.add_argument("--supersede-job", type=Path, help="exact active UNKNOWN checkpoint directory")
+    r.add_argument("--supersede-restart-provider", type=Path, help="original completed GPTAdmin restart job")
+    r.add_argument("--supersede-consumer-provider", type=Path, help="original completed GPTAdmin tools job")
     r.add_argument("--target", type=Path, help="existing private deploymentTarget JSON")
     r.add_argument("--expected-selector-sha256", required=True)
     r.add_argument("--compat-pid", type=int, required=True)
@@ -879,11 +1285,17 @@ def main():
     r.add_argument("--drain-receipt", type=Path)
     r.add_argument("--drain-receipt-sha256")
     r.add_argument("--deadline-seconds", type=int, default=600, choices=range(10, 1801), metavar="10..1800")
+    r.add_argument("--hold-for-acceptance", action="store_true")
+    d = sub.add_parser("decide")
+    d.add_argument("--job-dir", type=Path, required=True)
+    d.add_argument("--challenge", required=True)
+    d.add_argument("--proof", type=Path, required=True)
+    d.add_argument("--outcome", choices=("accept", "rollback"), required=True)
     s = sub.add_parser("status")
     s.add_argument("--job-dir", type=Path, required=True)
     a = sub.add_parser("record")
     a.add_argument("--job-dir", type=Path, required=True)
-    a.add_argument("--kind", choices=("restart", "consumer", "baseline-consumer", "scheduler"), required=True)
+    a.add_argument("--kind", choices=("restart", "consumer", "baseline-consumer", "scheduler", "rollback-restart", "rollback-consumer", "rollback-scheduler"), required=True)
     a.add_argument("--receipt", type=Path, required=True)
     c = sub.add_parser("recover")
     for name in ("job-dir", "proof", "consumer-receipt", "scheduler-proof"):
@@ -906,7 +1318,7 @@ def main():
         if args.command == "inspect":
             result = runtime_pair(args.selector, args.launcher, args.compat_pid, args.core_pid)
         else:
-            result = {"run": run, "status": status, "record": record_receipt, "recover": recover, "capture-drain": capture_drain}[args.command](args)
+            result = {"run": run, "decide": decide, "status": status, "record": record_receipt, "recover": recover, "capture-drain": capture_drain}[args.command](args)
         print(json.dumps(result, sort_keys=True))
         return 0
     except (OSError, ValueError, KeyError, RuntimeError) as error:

@@ -13,6 +13,18 @@ path = "src/main.rs"
 name = "herder-opencode-read"
 path = "src/bin/herder_opencode_read.rs"
 
+[[bin]]
+name = "herder-opencode"
+path = "src/bin/herder_opencode.rs"
+
+[[bin]]
+name = "herder-codex"
+path = "src/bin/herder_codex.rs"
+
+[[bin]]
+name = "herder-browser"
+path = "src/bin/herder_browser.rs"
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 base64 = "0.22"
@@ -20,14 +32,16 @@ libc = "0.2"
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+regex = "1"
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-io"] }
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sha2 = "0.11"
 serde_path_to_error = "0.1"
-tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio = { version = "1", features = ["io-std", "macros", "net", "rt", "signal", "sync", "time"] }
 
 [dev-dependencies]
 jsonschema = { version = "0.60.2", default-features = false }

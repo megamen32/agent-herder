@@ -156,8 +156,12 @@ describe("Codex app-server adapter", () => {
     const adapter = new CodexAppServerAdapter({ quotaReader: async () => ({rateLimits:{primary:{usedPercent:0}}}), codexBin: process.execPath, cwd: root });
     const { internals } = stubScopedCollectionReads(adapter, { root, ready: true, listedThreads: [] });
     const originalRequest = internals.request;
+    let attempts = 0;
     internals.request = async (method: string, params?: Record<string, unknown>) => {
-      if (method === "thread/list") throw new Error("Codex app-server timed out during thread/list");
+      if (method === "thread/list") {
+        attempts++;
+        throw new Error("Codex app-server timed out during thread/list");
+      }
       return originalRequest(method, params);
     };
     internals.rawTranscriptAdapter.listSessions = async () => [
@@ -167,6 +171,8 @@ describe("Codex app-server adapter", () => {
     ];
     try {
       await expect(adapter.listSessions({ limit: 2 })).resolves.toMatchObject([{ id: "index-a" }, { id: "index-b" }]);
+      await expect(adapter.listSessions({ limit: 2 })).resolves.toHaveLength(2);
+      expect(attempts).toBe(1);
       const receipt = adapter.getSessionSnapshotReceipt();
       expect(receipt.reason).toBe("app_server_thread_list_deadline");
       expect(receipt.exhaustive).toBe(false);
@@ -1218,7 +1224,7 @@ describe("Codex app-server adapter", () => {
       const runningPids = vi.spyOn(transcript, "getRunningCodexPids").mockResolvedValue(new Map());
       const rolloutWriters = vi.spyOn(transcript, "getOpenCodexRolloutPaths").mockResolvedValue(new Set());
       restoreProcessProbes.push(() => runningPids.mockRestore(), () => rolloutWriters.mockRestore());
-      const unsubscribe = adapter.subscribeEvents((event) => events.push({ kind: event.kind, data: event.data }));
+      const unsubscribe = adapter.subscribeEvents((event) => events.push(event));
       await adapter.init();
       expect(adapter.isReady()).toBe(true);
       const sessions = await adapter.listSessions();
@@ -1297,11 +1303,11 @@ describe("Codex app-server adapter", () => {
       };
       const terminalEventsStart = events.length;
       publishTerminalTurn("turn-external-interrupted", "interrupted");
-      for (let attempt = 0; attempt < 100 && events.length === terminalEventsStart; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
-      publishTerminalTurn("turn-normal-completed", "completed");
       for (let attempt = 0; attempt < 100 && events.length < terminalEventsStart + 2; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      publishTerminalTurn("turn-normal-completed", "completed");
+      for (let attempt = 0; attempt < 100 && events.length < terminalEventsStart + 4; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       publishTerminalTurn("turn-normal-failed", "failed");
-      for (let attempt = 0; attempt < 100 && events.length < terminalEventsStart + 3; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
+      for (let attempt = 0; attempt < 100 && events.length < terminalEventsStart + 6; attempt += 1) await new Promise((resolve) => setTimeout(resolve, 5));
       expect(events.slice(terminalEventsStart)).toEqual([
         expect.objectContaining({
           kind: "turn.completed",
@@ -1312,8 +1318,11 @@ describe("Codex app-server adapter", () => {
             turnId: "turn-external-interrupted",
           } },
         }),
+        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-external-interrupted", outcome: "stopped" }) }),
         expect.objectContaining({ kind: "turn.completed", data: { turnId: "turn-normal-completed" } }),
+        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-normal-completed", outcome: "completed" }) }),
         expect.objectContaining({ kind: "turn.failed", data: { turnId: "turn-normal-failed" } }),
+        expect.objectContaining({ kind: "session.updated", completionState: expect.objectContaining({ turnId: "turn-normal-failed", outcome: "failed" }) }),
       ]);
       expect(methods).toEqual(expect.arrayContaining([
         "initialize",
@@ -2030,7 +2039,7 @@ describe("Codex app-server adapter", () => {
       ]));
       expect(await adapter.cancelTurn("thread-1")).toEqual({ ok: true });
       expect(await adapter.resumeSession("thread-1")).toEqual({ ok: true });
-      expect(await adapter.changeModel("thread-1", "gpt-test-2")).toEqual({ ok: true });
+      expect(await adapter.changeModel("thread-1", "gpt-test-2")).toMatchObject({ ok: true, effectiveSettings: { model: "gpt-test-2", approvalPolicy: "never" } });
 
       const forked = await adapter.forkSession("thread-1", "continue in a child");
       expect(forked.ok).toBe(true);
@@ -2077,8 +2086,9 @@ describe("Codex app-server adapter", () => {
     const message = "generated continuation text";
     try {
       await store.hold({ harness: "codex", id: "thread-1" }, {
-        id: "explicit-stop:test", at: new Date(Date.now() - 60_000).toISOString(), reason: "interrupted", turnId: "prior-turn",
+        id: "explicit-stop:test", at: new Date(Date.now() - 60_000).toISOString(), reason: "explicit-stop", turnId: "prior-turn",
       });
+      await expect(store.isHeld("codex", "thread-1")).resolves.toBe(true);
       await expect(adapter.sendMessage("thread-1", { message, queue: true, origin: "automation" })).resolves.toMatchObject({ ok: true, admitted: true, turnId: expect.any(String) });
 
       const nativePrompt = {
@@ -2306,8 +2316,7 @@ describe("Codex app-server adapter", () => {
       expect(matches).toMatchObject([{ id: "thread-zero-turn", title: name, cwd }]);
       expect(matches).not.toEqual(expect.arrayContaining([expect.objectContaining({ id: "thread-archived" })]));
       const duplicate = await createNamedSession(new Map([["codex", adapter]]), { harness: "codex", name, cwd });
-      expect(duplicate).toMatchObject({ ok: false, created: false });
-      expect(duplicate.error).toMatch(/already exists/i);
+      expect(duplicate).toMatchObject({ ok: true, created: false, alreadyExisted: true, ready: false, sessionId: "thread-zero-turn" });
       expect(methods.filter((method) => method === "thread/read")).toHaveLength(2);
       expect(createdThreads).toBe(0);
       expect(methods).not.toContain("thread/start");
@@ -2367,6 +2376,16 @@ it("sends a local image through Codex native turn/start", async () => {
   await expect(adapter.sendMessage("thread-1",{message:"describe",images:[{id:"a".repeat(64),path:"/protected/image.png",fileName:"figure.png",mimeType:"image/png",bytes:90}]})).resolves.toMatchObject({ok:true,admitted:true});
   const requests=(await readFile(logPath,"utf8")).trim().split("\n").map(line=>JSON.parse(line));
   expect(requests.find(row=>row.kind==="request"&&row.method==="turn/start").params.input).toEqual([{type:"text",text:"describe"},{type:"localImage",path:"/protected/image.png"}]);
+ }finally {await adapter.dispose();await rm(codexDir,{recursive:true,force:true});}
+});
+
+it("sends a generic file as a native Codex mention", async () => {
+ const codexDir=await mkdtemp(join(tmpdir(),"herder-codex-file-")), logPath=join(codexDir,"rpc.log");
+ const adapter=new CodexAppServerAdapter({ quotaReader: async () => ({rateLimits:{primary:{usedPercent:0}}}),codexBin:process.execPath,args:fixtureArgs({ log: logPath }),codexDir});
+ try {
+  await expect(adapter.sendMessage("thread-1",{message:"read it",images:[{id:"b".repeat(64),path:"/protected/notes.txt",fileName:"notes.txt",mimeType:"text/plain",bytes:10,kind:"file"}]})).resolves.toMatchObject({ok:true,admitted:true});
+  const requests=(await readFile(logPath,"utf8")).trim().split("\n").map(line=>JSON.parse(line));
+  expect(requests.find(row=>row.kind==="request"&&row.method==="turn/start").params.input).toEqual([{type:"text",text:"read it"},{type:"mention",name:"notes.txt",path:"/protected/notes.txt"}]);
  }finally {await adapter.dispose();await rm(codexDir,{recursive:true,force:true});}
 });
 

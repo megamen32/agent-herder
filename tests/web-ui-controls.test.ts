@@ -17,6 +17,7 @@ import { readSessionQueueProcessing, submitSessionQueueProcessing } from "../src
 
 const main = readFileSync(new URL("../src/web-ui/main.tsx", import.meta.url), "utf8");
 const composerControls = readFileSync(new URL("../src/web-ui/composer-controls.tsx", import.meta.url), "utf8");
+const serviceTier = readFileSync(new URL("../src/web-ui/service-tier-control.tsx", import.meta.url), "utf8");
 const remoteComposer = readFileSync(new URL("../src/web-ui/fleet/RemoteSessionView.tsx", import.meta.url), "utf8");
 const polish = readFileSync(new URL("../src/web-ui/interface-polish.css", import.meta.url), "utf8");
 const styles = readFileSync(new URL("../src/web-ui/styles.css", import.meta.url), "utf8");
@@ -57,7 +58,7 @@ describe("mobile chat and session controls", () => {
     expect(main).toContain("setSessions(nextSessions);");
     expect(main).toContain('aria-label="Прокрутить к последним"');
     expect(main).toContain('label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"}');
-    expect(composerControls).toContain('aria-label={busy ? "Отправляю сообщение" : label}');
+    expect(composerControls).toContain('aria-label={stopping ? (stop?.busy ? "Останавливаю сессию" : "Остановить сессию") : busy ? "Отправляю сообщение" : label}');
     expect(main).toContain('className="send-open-icon"');
     expect(main).toContain('title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии"');
     expect(main).toContain("details?.children?.length");
@@ -129,6 +130,19 @@ describe("mobile chat and session controls", () => {
     expect(main).not.toContain("composer-hint");
     expect(main).not.toContain(">+ Фото</button>");
     expect(main).toContain('aria-label="Прикрепить изображение"');
+    expect(main).toContain('aria-label="Прикрепить файл"');
+    expect(main).toContain('aria-label="Прикрепить файл или изображение"');
+    expect(main).toContain('className="composer-attachment-menu"');
+    expect(main).toContain('<ServiceTierPanel embedded');
+    expect(serviceTier).toContain('className="service-tier-spark"');
+    expect(main).toContain('void runAction("stop")');
+    expect(main).toContain('stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined}');
+    expect(main).toContain('&& activeSession?.status !== "running"');
+    expect(main).toContain('effectiveDeliveryMode === "queue" ? "↳" : "↪"');
+    expect(main).not.toContain('className="stop-button composer-stop" aria-label={stopSending ?');
+    expect(composerControls).toContain('className={`send-button ${stopping ? "stop-button composer-stop" : ""} ${className}`}');
+    expect(composerControls).toContain('send-stop-icon');
+    expect(composerControls).toContain('aria-label={stopping ? (stop?.busy ? "Останавливаю сессию" : "Остановить сессию")');
     expect(main).toContain("isComposerSubmitShortcut(event)");
     expect(composerControls).toMatch(/\/mac\|iphone\|ipad\|ipod\/i\.test\(os\) \? event\.metaKey : event\.ctrlKey/);
     expect(composerControls).toContain("}, 550);");
@@ -563,11 +577,10 @@ describe("две темы оформления", () => {
   it("держит тёмную палитру Codex по умолчанию и светлую как переопределение", () => {
     const darkBlock = themeCss.slice(themeCss.indexOf(":root {"), themeCss.indexOf(':root[data-theme="light"]'));
     const lightBlock = themeCss.slice(themeCss.indexOf(':root[data-theme="light"]'), themeCss.indexOf("body {"));
-    // палитра снята с референса: холст не чёрный, панели светлее, текст светлый
-    expect(darkBlock).toContain("--bg: #282a36");
-    expect(darkBlock).toContain("--surface-1: #2c2c38");
-    expect(darkBlock).toContain("--bubble: #323440");
-    expect(darkBlock).toContain("--text: #f2f2f7");
+    expect(darkBlock).toContain("--bg: #121315");
+    expect(darkBlock).toContain("--surface-1: #18191c");
+    expect(darkBlock).toContain("--bubble: #202428");
+    expect(darkBlock).toContain("--text: #eceef0");
     // светлая палитра сохранена как второй вариант
     expect(lightBlock).toContain("--bg: #ffffff");
     expect(lightBlock).toContain("--text: #1c1c1e");

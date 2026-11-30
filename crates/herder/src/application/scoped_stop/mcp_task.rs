@@ -69,6 +69,7 @@ impl ScopedAuthority {
             request_key: &key,
             address: &address,
         };
+        let decision = super::codex_settings::stored_decision(&tx, &intent_id)?;
         let payload = if status == "completed" {
             let value: Value = serde_json::from_str(stored.as_deref().ok_or(GateError::Store)?)
                 .map_err(|_| GateError::Store)?;
@@ -135,7 +136,17 @@ impl ScopedAuthority {
                 "prepared" | "dispatching" | "admitted" => None,
                 _ => return Err(GateError::Store),
             };
-            if let Some(result) = terminal {
+            if let Some(mut result) = terminal {
+                if let (Some(decision), Some(mut body)) =
+                    (&decision, result.structured_content.clone())
+                {
+                    body["settingsDecision"] = decision.clone();
+                    result = if result.is_error == Some(true) {
+                        CallToolResult::structured_error(body)
+                    } else {
+                        CallToolResult::structured(body)
+                    };
+                }
                 let value = serde_json::to_value(result).map_err(|_| GateError::Store)?;
                 let object = value.as_object().cloned().ok_or(GateError::Store)?;
                 let serialized = serde_json::to_string(&value).map_err(|_| GateError::Store)?;
@@ -152,9 +163,16 @@ impl ScopedAuthority {
             }
         };
         tx.commit().map_err(|_| GateError::Store)?;
-        Ok(Some(GetTaskResult::new(DetailedTask::new(
+        let mut result = GetTaskResult::new(DetailedTask::new(
             Task::new(task_id, TaskStatus::Working, created, updated),
             payload,
-        ))))
+        ));
+        if let Some(decision) = decision {
+            result
+                .meta
+                .get_or_insert_with(Default::default)
+                .insert("herder/settingsDecision".into(), decision);
+        }
+        Ok(Some(result))
     }
 }

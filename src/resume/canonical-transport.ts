@@ -5,6 +5,7 @@ import {
 } from "../canonical-herder.js";
 import type { ResumeReceipt, ResumeTransport, ResumeTransportRequest } from "../resume-transport.js";
 import { readRetainedResumeReceipts, retainedResumeReceipt } from "./canonical-receipts.js";
+import type { MeshInlineAttachment } from "../mesh/delivery-schema.js";
 
 export interface CanonicalResumeTransport extends ResumeTransport {
   queryReceipt(request: ResumeTransportRequest): Promise<ResumeReceipt>;
@@ -39,10 +40,24 @@ export function canonicalResumeMessage(request: ResumeTransportRequest): string 
 }
 
 /** Byte-compatible with Rust dispatch_payload_binding; native mode is authority-owned. */
-export function canonicalResumePayloadHash(target: CanonicalSessionRef, mode: "queue" | "start", message: string): string {
+export function canonicalResumePayloadHash(target: CanonicalSessionRef, mode: "queue" | "start", message: string,
+  attachments?: readonly MeshInlineAttachment[]): string {
+  // Rust SendPayload binds the byte length of each UTF-8 field in network order.
+  let payload: string | { text: string; attachments_sha256: number[] } = message;
+  if (attachments?.length) {
+    const digest = createHash("sha256");
+    const length = Buffer.alloc(8);
+    for (const file of attachments) {
+      for (const field of [file.name, file.mime_type, file.data_base64]) {
+        length.writeBigUInt64BE(BigInt(Buffer.byteLength(field)));
+        digest.update(length).update(field);
+      }
+    }
+    payload = { text: message, attachments_sha256: Array.from(digest.digest()) };
+  }
   return "sha256-dispatch-v1:" + sha(JSON.stringify([1, {
     instance: { node: target.nodeRef, instance_id: target.instanceRef }, native_session_id: target.nativeSessionId,
-  }, mode, null, message]));
+  }, mode, null, payload]));
 }
 
 function outcome(request: ResumeTransportRequest, status: "ambiguous" | "rejected", reason: string, detail?: string): ResumeReceipt {
@@ -52,16 +67,18 @@ function outcome(request: ResumeTransportRequest, status: "ambiguous" | "rejecte
   };
 }
 
-function validateProjection(value: ObjectValue, target: CanonicalSessionRef, key: string, message: string): "queue" | "start" {
+export function canonicalDeliveryReceiptMode(value: ObjectValue, target: CanonicalSessionRef, key: string, message: string,
+  attachments?: readonly MeshInlineAttachment[]): "queue" | "start" {
   const address = object(value.target);
   if (value.version !== 1 || value.complete !== true || typeof value.found !== "boolean"
     || value.session_ref !== target.sessionRef || value.request_key !== key || !exact(value.task_ref)
     || !address || address.node_ref !== target.nodeRef || address.instance_ref !== target.instanceRef
-    || address.native_session_id !== target.nativeSessionId || !["queue", "start"].includes(String(value.delivery_mode))) {
+    || address.native_session_id !== target.nativeSessionId || (value.delivery_mode !== "queue" && value.delivery_mode !== "start")) {
     throw new Error("canonical_receipt_binding_invalid");
   }
-  const mode = value.delivery_mode as "queue" | "start";
-  const expectedHash = canonicalResumePayloadHash(target, mode, message);
+  const mode = value.delivery_mode;
+  const expectedHash = canonicalResumePayloadHash(target, mode, message, attachments);
+  if (value.found && typeof value.payload_hash !== "string") throw new Error("canonical_receipt_binding_invalid");
   if (value.found && value.payload_hash !== expectedHash) throw new Error("idempotency_conflict");
   if (value.reserved_payload_hash !== undefined && value.reserved_payload_hash !== null
     && value.reserved_payload_hash !== expectedHash) throw new Error("idempotency_conflict");
@@ -111,14 +128,13 @@ export function createCanonicalResumeTransport(options: CanonicalResumeTransport
       const retained = await readRetainedResumeReceipts(authority);
       const previous = Object.hasOwn(retained.records, request.idempotency_key) ? retained.records[request.idempotency_key] : undefined;
       if (previous) return retainedResumeReceipt(previous, request);
-      if (request.target.agent === "claude") return outcome(request, "rejected", "harness_disabled");
       const nativeId = request.target.agent === "hermes" ? request.target.locator.session_key : request.target.session_id;
       const target = await authority.resolveNative(request.target.agent, nativeId);
       const key = canonicalResumeKey(request.idempotency_key);
       const message = canonicalResumeMessage(request);
       const read = async (): Promise<ObjectValue> => {
         const value = await authority.call("deliver", { action: "receipt", session_ref: target.sessionRef, request_key: key });
-        validateProjection(value, target, key, message);
+        canonicalDeliveryReceiptMode(value, target, key, message);
         return value;
       };
       let projection = await read();

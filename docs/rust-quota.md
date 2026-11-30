@@ -1,0 +1,33 @@
+# Model interface quota
+
+Quota describes the ability of the session's configured model interface to accept more calls. A plan can report a usage percentage without reporting its capacity in calls. Backend IDs in router snapshots are stable hashes of the local IDs.
+
+| Adapter | Read source | Evidence available |
+| --- | --- | --- |
+| OpenAI / direct Codex | Codex subscription usage endpoint, using the configured local account | Primary and secondary usage windows, reset times, allowance and explicit limit flags |
+| GLM | Z.AI Coding Plan usage endpoint | Reported plan windows, usage and resets |
+| MiniMax | Token Plan remains endpoint | Reported plan windows, usage and resets |
+| OCX / OpenCodex | `$OPENCODEX_HOME/codex-quota-cache.json`, defaulting to `~/.opencodex` | Per-account short, weekly and monthly percentages. The cache does not identify which accounts serve the selected model. |
+| OmniRoute | `$OMNIROUTE_HOME/storage.sqlite`, defaulting to `~/.omniroute`, opened read-only | Exact named combos with concrete connection IDs or allowlists establish membership. Remaining percentages come from the latest snapshot for each member/window. |
+
+Herder selects the adapter using the observed provider and configured endpoint. Unknown routes return a reason. OCX and OmniRoute snapshots have a five-minute freshness limit in Herder. Each account appears once, with its highest fresh usage percentage and the associated reset time. Router-local admin endpoints may require separate credentials. These adapters read the local telemetry stores directly.
+
+OmniRoute's writer records a snapshot when a window changes. A stale row can therefore mean unchanged usage. Herder has no evidence to distinguish this from a stopped collector. An unrecognized combo strategy, dynamic target or unresolved membership leaves inventory unknown. OCX exposes cached accounts separately in `observed_accounts`. On the example host there were four such accounts. Neither source established a positive call-count sum.
+
+For call counts, round-robin and combo routes sum reported capacity. Minimum and first-available policies preserve their own selection semantics. Unknown capacity in a pool produces an explicit partial observation when another backend has a known value. Percentages, time windows and token balances cannot be added as calls.
+
+Router source references are OpenCodex's `src/codex/quota.ts` and `quota-types.ts`, and OmniRoute's `src/lib/db/quotaSnapshots.ts`, `src/lib/db/core.ts` and `src/lib/combos/steps.ts`.
+
+## MCP reads and admission
+
+`discover {"action":"model_quotas"}` returns the launcher's direct GLM Coding Plan, MiniMax Token Plan and Codex subscription observations. Each provider reports its own state, windows, usage percentage, reset time (Unix seconds), limit flag and allowance when available. Missing measurements are null. The Codex headline percentage uses the primary window. Its weekly window remains separately available.
+
+`session {"action":"status","session_ref":"…"}` resolves an authorized session, reads its last turn and returns a normalized `interfaceQuota` with its backend breakdown. Native Codex uses the rollout's provider and last recorded model, then asks an independent app-server connection for the effective configuration in the thread's working directory. Native OpenCode uses the provider-qualified session model. Ambiguous or unrecognized providers yield an unknown interface. Direct plan percentages alone cannot establish a remaining number of model calls.
+
+`watch {"action":"status"}` includes compact launcher plan observations in `quotas`, and the observed model interfaces in `interfaces`. A pin's `quotaRef` is its zero-based index into that array. Interface snapshots can be reused for ten seconds within the same owner process, profile, model and endpoint. A partial sum reports `known_remaining`, `partial: true` and the number of unknown backends. The total `remaining` stays null.
+
+Failed turns include the raw provider `class` when available, HTTP status, a redacted first message line, and `cause`. Causes are `quota_exhausted`, `model_unavailable`, `provider_unreachable`, `auth`, and `other`. A terminal Codex `task_complete` containing an error is a failed turn. A model-specific HTTP 503 is a model outage regardless of the subscription percentage. A failure classification describes that turn. The interface's current routing hint derives separately from observed capacity.
+
+Quota reads are read-only, bounded operations. A missing credential, timeout, unsupported router or adapter error produces an unknown observation. Create, deliver and health never call these display adapters. A confirmed exhausted route can suggest an alternate. A failed quota lookup cannot veto admission.
+
+Recovery can switch from a confirmed exhausted route. When an owner-authorized route has no usage reading, recovery can attempt it. Substituting a different OmniRoute credential still requires an exact route, model and account binding. Human stops, identity checks and the owner's recovery opt-in remain mandatory.

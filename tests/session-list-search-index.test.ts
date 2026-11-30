@@ -47,18 +47,12 @@ describe("статус индекса поиска", () => {
 });
 
 describe("панель списка сессий", () => {
-  it("берёт счётчик из отрисованных строк, а не из серверного окна", () => {
-    expect(main).toContain("sessionListCounts(entries.length,windowSize,total)");
-    expect(main).toContain("sessionListCounterRu(counts,searchQuery)");
-    expect(main).not.toContain("показано {shownCount} из {total}");
+  it("показывает число строк и полный размер серверной выборки", () => {
+    expect(main).toContain("показано ${Math.min(entries.length,windowSize)} из ${total}");
   });
 
-  it("показывает причину пустого списка и кнопку «показать завершённые»", () => {
-    expect(main).toContain("sessionListEmptyReason(");
-    expect(main).toContain('quickStatus === "working" && settings.harness');
-    expect(main).toContain(": empty.title");
-    expect(main).toContain("Показать завершённые сессии");
-    expect(main).not.toContain("<div className=\"empty-list\">Нет сессий по этим настройкам.</div>");
+  it("ждёт серверной выборки перед пустым состоянием", () => {
+    expect(main).toContain('pending || total!==0 ? "Загрузка…" : "Нет сессий"');
   });
 
   it("подписывает переключатель прямо и объясняет значение по умолчанию", () => {
@@ -69,7 +63,7 @@ describe("панель списка сессий", () => {
   });
 
   it("говорит владельцу, по чему идёт поиск", () => {
-    expect(main).toContain("Поиск идёт по загруженному списку");
+    expect(main).toContain("Поиск по всем сессиям выбранной области");
   });
 });
 

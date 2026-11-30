@@ -66,10 +66,77 @@ class MigrationLauncherContracts(unittest.TestCase):
         self.assertEqual(receipt["canonical_migration"], {
             "config": str(self.config), "config_sha256": launcher.digest(self.config), "epoch": "reviewed-epoch"})
 
+    def test_private_profile_parent_alias_is_readable(self):
+        alias = self.root / "profile-artifact-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.selector.write_text(json.dumps({
+            "manifest": str(self.root / "manifest.json"),
+            "manifest_sha256": launcher.digest(self.root / "manifest.json"),
+            "profiles": [str(alias / self.profile.name)],
+        }) + "\n")
+        self.selector.chmod(0o600)
+
+        argv, _, _ = launcher.prepare(self.selector)
+        self.assertEqual(argv[1:], ["--trusted-owner-profile", str(alias / self.profile.name)])
+
     def test_config_mutation_after_manifest_seal_blocks_launch(self):
         self.bind()
         self.save(self.config, {"version": 1, "mode": "canonical", "epoch": "replaced-epoch"})
         with self.assertRaisesRegex(ValueError, "digest mismatched"):
+            launcher.prepare(self.selector)
+
+    def test_browser_account_added_after_migration_uses_its_own_authority(self):
+        self.manifest["adapters"]["zai"] = self.manifest["adapters"]["codex"]
+        self.manifest["sha256"]["adapters"]["zai"] = self.manifest["sha256"]["adapters"]["codex"]
+        config = json.loads(self.config.read_bytes())
+        config["quarantine"] = {"snapshots": [
+            {"node_ref": "local", "instance_ref": "existing", "authority_generation": "original"},
+        ]}
+        self.save(self.config, config)
+        self.bind()
+        selector = json.loads(self.selector.read_bytes())
+        for instance, generation in [("existing", "changed"), ("relocated", "original"), ("new", "fresh")]:
+            profile = self.root / (instance + ".json")
+            self.save(profile, {"generation": generation, "owner": {
+                "kind": "zai", "node": "local", "instance": instance, "executable": self.manifest["core"],
+                "ahap_env": {"AHAP_BROWSER_TRANSPORT": "herder-extension"},
+            }})
+            selector["profiles"].append(str(profile))
+        self.save(self.selector, selector)
+        with patch.dict(os.environ, {"AGENT_HERDER_MIGRATION_NEW_AUTHORITIES": '[["local","existing","changed"]]'}):
+            _, env, _ = launcher.prepare(self.selector)
+        self.assertEqual(json.loads(env["AGENT_HERDER_MIGRATION_NEW_AUTHORITIES"]), [["local", "new", "fresh"]])
+        self.assertEqual(env["AGENT_HERDER_MIGRATION_EPOCH"], "reviewed-epoch")
+
+    def test_only_fresh_pinned_remote_codex_gets_a_new_authority_scope(self):
+        script = self.root / "remote-runner.js"
+        companion = Path(str(script) + ".json")
+        self.save(script, b"isolated wrapper")
+        self.save(companion, {"nodeRef": "remote", "kind": "codex"})
+        self.manifest["remote_ahap_wrappers"] = [{
+            "node": "remote", "instance": "new", "kind": "codex", "script": str(script),
+            "script_sha256": launcher.digest(script), "config_sha256": launcher.digest(companion),
+        }]
+        config = json.loads(self.config.read_bytes())
+        config["quarantine"] = {"snapshots": [
+            {"node_ref": "local", "instance_ref": "one", "authority_generation": "original"},
+        ]}
+        self.save(self.config, config)
+        self.bind()
+        owner = {"kind": "codex", "node": "remote", "instance": "new",
+                 "executable": self.manifest["node"], "ahap_script": str(script),
+                 "fresh_remote_codex_authority": True}
+        self.save(self.profile, {"generation": "fresh", "owner": owner})
+        _, env, _ = launcher.prepare(self.selector)
+        self.assertEqual(json.loads(env["AGENT_HERDER_MIGRATION_NEW_AUTHORITIES"]), [["remote", "new", "fresh"]])
+        self.assertEqual(env["AGENT_HERDER_MIGRATION_EPOCH"], "reviewed-epoch")
+        self.save(self.profile, {"generation": "original", "owner": owner})
+        _, env, _ = launcher.prepare(self.selector)
+        self.assertNotIn("AGENT_HERDER_MIGRATION_NEW_AUTHORITIES", env)
+        self.save(self.profile, {"generation": "fresh", "owner": {
+            **owner, "ahap_script": self.manifest["adapters"]["codex"],
+        }})
+        with self.assertRaisesRegex(ValueError, "requires a pinned wrapper"):
             launcher.prepare(self.selector)
 
     def test_old_launcher_cannot_pass_candidate_preflight_with_new_migration(self):

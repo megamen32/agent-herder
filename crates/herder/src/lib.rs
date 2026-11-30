@@ -2,9 +2,12 @@
 pub mod adapters {
     pub mod ahap;
     pub mod ahap_opencode;
+    pub mod claude;
+    pub mod browser;
     pub mod cdp;
     pub mod codex {
         pub mod connection;
+        pub mod inventory;
         pub mod control;
         pub mod create;
         pub mod read;
@@ -14,6 +17,7 @@ pub mod adapters {
         pub mod control;
         pub mod create;
         pub mod read;
+        mod recovery_quota;
     }
     pub mod chatgpt;
     pub mod zai;
@@ -24,28 +28,42 @@ pub mod adapters {
     }
 }
 pub mod application {
+    pub mod automation_jobs;
+    pub mod human_request;
+    pub mod coordination;
+    pub mod claude_web_parent;
+    pub mod completion_message;
+    pub mod completion;
     pub mod delivery_keys;
+    pub mod interface_quota;
+    pub mod fleet;
     pub mod list;
+    pub mod model_quotas;
     pub mod models;
-    pub mod recent;
-    pub mod resource;
-    pub mod settings;
-    pub mod workspace;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_diagnostics;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub mod project_release_bridge;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_evidence;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_resources;
-    pub mod target;
-    pub mod target_gate;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_queue;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod project_release_bridge;
+    #[cfg(unix)]
+    pub mod provider_failure;
+    pub mod recent;
+    pub mod reconcile;
+    pub mod resource;
+    pub mod router_quota;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod scoped_stop;
-    pub mod reconcile;
+    pub mod settings;
+    pub mod target;
+    pub mod target_gate;
+    pub mod workspace;
 }
 pub mod auth {
     pub mod identity;
@@ -55,9 +73,12 @@ pub mod cli;
 pub mod domain {
     pub mod adapter;
     pub mod address;
+    pub mod attachment;
     pub mod completion;
+    pub mod recovery;
     pub mod resource;
     pub mod transcript;
+    pub mod turn_settings;
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -80,3 +101,9 @@ pub mod mcp {
     pub mod catalog;
     pub mod transport;
 }
+
+extern crate self as herder;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "bin/herder_native_stdio/local_owner.rs"]
+pub mod local_owner;
+pub mod rag;

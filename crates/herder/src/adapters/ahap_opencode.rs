@@ -1,25 +1,36 @@
 //! Generic client of existing TypeScript AHAP adapters (historical OpenCode name).
 //! This module owns no ledger; the scoped authority persists intents/receipts.
+mod browser_interrupt;
+#[path = "zcode/recovery.rs"]
+mod admission_readback;
+
 use crate::{
-    adapters::ahap::{AhapClient, AhapError},
+    adapters::{ahap::{AhapClient, AhapError}, browser::RecoveryInput},
     application::{
-        scoped_stop::{BoundedFreshRootCreate, BoundedNativeHandoff},
+        scoped_stop::{
+            BoundedFreshRootCreate, BoundedNativeHandoff,
+            session_recovery::{RecoveryListing, RecoveryPage},
+        },
         target::RegistryUnavailable,
     },
     domain::{
         adapter::{
             Admission, DispatchPlan, NativeReceipt, NativeSessionReader, Observation, ReadError,
-            RequestKey, SendMode, SessionActivity, SessionSnapshot, SubmitError,
+            RequestKey, SendMode, SendPayload, SessionActivity, SessionSnapshot, SubmitError,
         },
         address::{
             Authorization, Availability, Capability, CapabilityVersion, InstanceRef,
             SessionAddress, Support,
         },
+        recovery::{
+            RecoveryBoundary, RecoveryControl, RecoveryCredential, RecoveryPermit,
+            RecoveryRoute, SameRouteRetry,
+        },
     },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{borrow::Cow, path::PathBuf, sync::Arc};
 
 #[derive(Clone)]
 pub struct AhapOpenCode {
@@ -52,6 +63,160 @@ impl crate::application::scoped_stop::registration::BoundedSessionProbe for Ahap
             native_session_id: native_session_id.to_owned(),
         })
         .map_err(|_| ())
+    }
+}
+
+// Keep the shared recovery owner on the existing AHAP wrapper. ChatGPT has a
+// typed current-branch failure read; Z.ai exposes its structured limitation.
+impl RecoveryControl for AhapOpenCode {
+    fn harness(&self) -> &'static str {
+        match self.policy.harness.as_str() {
+            "chatgpt" => "chatgpt",
+            "zai" => "zai",
+            "opencode" => "opencode",
+            _ => "unknown",
+        }
+    }
+
+    fn instance(&self) -> &InstanceRef {
+        &self.instance
+    }
+
+    fn mode(&self) -> SendMode {
+        SendMode::Queue
+    }
+
+    fn read_boundary(
+        &self,
+        target: &SessionAddress,
+    ) -> Result<Option<RecoveryBoundary>, ReadError> {
+        if !self.matches(target) {
+            return Err(ReadError("invalid AHAP recovery target".into()));
+        }
+        // A successful ordinary snapshot is not proof of a failed turn. In
+        // particular, don't treat idle/unknown activity or assistant text as
+        // a terminal failure.
+        if self.native_browser() {
+            let snapshot = self.read_snapshot(target)?;
+            if snapshot.human_stop || snapshot.activity != SessionActivity::Idle {
+                return Ok(None);
+            }
+            let evidence = self.raw_call(
+                "getRecoveryBoundary",
+                json!({"id": target.native_session_id}),
+            )?;
+            if evidence.is_null() {
+                return Ok(None);
+            }
+            if evidence["id"].as_str() != Some(target.native_session_id.as_str())
+                || evidence["status"].as_str() != Some("failed")
+                || evidence["turnId"].as_str().is_none_or(|id| !valid_native_id(id))
+                || evidence["inputItemId"].as_str().is_none_or(|id| !valid_native_id(id))
+            {
+                return Err(ReadError("invalid AHAP typed recovery boundary".into()));
+            }
+            let timestamp = evidence["startedAtMs"].as_u64().ok_or_else(|| {
+                ReadError("AHAP recovery boundary timestamp unavailable".into())
+            })?;
+            return Ok(Some(RecoveryBoundary {
+                turn_id: evidence["turnId"].as_str().unwrap().to_owned(),
+                input_item_id: evidence["inputItemId"].as_str().unwrap().to_owned(),
+                cwd: self.cwd.to_string_lossy().into_owned(),
+                provider: self.policy.harness.clone(),
+                model: None,
+                started_at_ms: timestamp,
+                failure: crate::domain::recovery::RecoveryFailure::Retryable,
+                ancestors: vec![],
+            }));
+        }
+        let session = self.raw_call("getSession", json!({"id": target.native_session_id}))?;
+        if session.get("id").and_then(Value::as_str)
+            != Some(target.native_session_id.as_str())
+            || session.get("harness").and_then(Value::as_str)
+                != Some(self.policy.harness.as_str())
+        {
+            return Err(ReadError("AHAP recovery session identity mismatch".into()));
+        }
+        Ok(None)
+    }
+
+    fn quota(&self, _provider: &str, _cwd: &str, _reserve: u8) -> Option<bool> {
+        None
+    }
+
+    fn credential(&self, _provider: &str, _model: &str, _cwd: &str) -> Option<RecoveryCredential> {
+        None
+    }
+
+    fn same_route_retry(
+        &self,
+        _target: &SessionAddress,
+        _boundary: &RecoveryBoundary,
+    ) -> SameRouteRetry {
+        SameRouteRetry::Hold
+    }
+
+    fn supports_alternate(
+        &self,
+        _target: &SessionAddress,
+        _boundary: &RecoveryBoundary,
+        _route: &RecoveryRoute,
+    ) -> bool {
+        false
+    }
+
+    fn submit(
+        &self,
+        target: &SessionAddress,
+        boundary: &RecoveryBoundary,
+        route: &RecoveryRoute,
+        permit: RecoveryPermit<'_>,
+        message: &str,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        let refuse = || SubmitError::DefinitelyNotSent {
+            reason: "The browser recovery target or latest failed input changed".into(),
+        };
+        if !self.guarded_recovery_supported()
+            || !self.matches(target)
+            || route.provider != boundary.provider
+            || route.provider != self.policy.harness
+            || route.model != boundary.model
+            || message.trim().is_empty()
+            || !valid_native_id(&key.0)
+            || self.read_boundary(target).map_err(|_| refuse())?.as_ref() != Some(boundary)
+            || !(permit.still_allowed)()
+        {
+            return Err(refuse());
+        }
+        let guard = RecoveryInput {
+            turn_id: boundary.turn_id.clone(),
+            input_item_id: boundary.input_item_id.clone(),
+        };
+        let options = json!({"message":message,"queue":true,"activeTurnOnly":false,"inputId":key.0});
+        self.send_message(target.clone(), options, key, Some(&guard))
+    }
+
+    fn receipt_id<'a>(&self, boundary: &'a RecoveryBoundary) -> Cow<'a, str> {
+        Cow::Owned(ReceiptReference::Message(boundary.input_item_id.clone()).encode())
+    }
+}
+
+impl RecoveryListing for AhapOpenCode {
+    fn list_recent(&self, cursor: Option<&str>, limit: u32) -> Result<RecoveryPage, ReadError> {
+        if cursor.is_some() || !(1..=32).contains(&limit) {
+            return Err(ReadError("invalid AHAP recovery listing page".into()));
+        }
+        // Browser adapters do not expose trustworthy chronological session
+        // metadata yet. An empty terminal page must not imply absence.
+        Ok(RecoveryPage {
+            sessions: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn confirms_absence(&self, _native_id: &str) -> bool {
+        false
     }
 }
 impl AhapOpenCode {
@@ -102,8 +267,30 @@ impl AhapOpenCode {
         })
     }
     /// Unmodified initialize capabilities from this exact configured instance.
+    pub fn workspace(&self) -> &std::path::Path {
+        &self.cwd
+    }
+
     pub fn capabilities(&self) -> &Value {
         self.client.capabilities()
+    }
+
+    fn native_browser(&self) -> bool {
+        matches!(self.policy.harness.as_str(), "chatgpt" | "zai")
+            && matches!(
+                self.capabilities()["nativeProtocol"].as_str(),
+                Some("direct-cdp" | "herder-extension")
+            )
+    }
+
+    pub fn guarded_recovery_supported(&self) -> bool {
+        self.native_browser()
+            && self
+                .capabilities()
+                .pointer("/browserFeatures/guardedRecovery")
+                == Some(&Value::Bool(true))
+            && self.client.supports("getRecoveryBoundary")
+            && self.mutation_ready()
     }
 
     /// Invoke only a method advertised by the existing TypeScript port.
@@ -212,7 +399,9 @@ impl AhapOpenCode {
             || result
                 .pointer("/meta/automationStop")
                 .is_some_and(Value::is_object);
-        let observed_status = if result
+        let unloaded_zcode = self.policy.harness == "zcode"
+            && result.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false);
+        let observed_status = if unloaded_zcode || result
             .pointer("/meta/nativeStateObserved")
             .and_then(Value::as_bool)
             == Some(false)
@@ -296,6 +485,37 @@ impl AhapOpenCode {
             return Err(ReadError("AHAP messages incomplete or unavailable".into()));
         }
         Ok(result)
+    }
+
+    pub fn attachment(
+        &self,
+        address: &SessionAddress,
+        message: &str,
+        file: &str,
+    ) -> Result<super::browser::BrowserAttachment, ReadError> {
+        if !self.matches(address) || !valid_native_id(message) || !valid_native_id(file) {
+            return Err(ReadError("invalid attachment address".into()));
+        }
+        let result = self.raw_call(
+            "getMessageAttachment",
+            json!({"id":address.native_session_id,"messageId":message,"attachmentId":file}),
+        )?;
+        let Value::Object(mut fields) = result else {
+            return Err(ReadError("invalid attachment result".into()));
+        };
+        for (key, expected) in [
+            ("sessionId", address.native_session_id.as_str()),
+            ("messageId", message),
+            ("attachmentId", file),
+        ] {
+            if fields.remove(key).as_ref().and_then(Value::as_str) != Some(expected) {
+                return Err(ReadError("attachment address mismatch".into()));
+            }
+        }
+        let data: super::browser::BrowserAttachment = serde_json::from_value(Value::Object(fields))
+            .map_err(|_| ReadError("invalid attachment data".into()))?;
+        data.validate().map_err(|e| ReadError(e.into()))?;
+        Ok(data)
     }
 }
 
@@ -557,6 +777,9 @@ fn transport_failure(e: AhapError) -> SubmitError {
         AhapError::BrowserSendUnconfirmed(diagnostic) => {
             SubmitError::BrowserOutcomeUnknown(diagnostic)
         }
+        AhapError::CodexInvalidCreateOptions => SubmitError::DefinitelyNotSent {
+            reason: "invalid target directory or Codex settings".into(),
+        },
         AhapError::CodexCreateQuotaNotSubmitted => SubmitError::DefinitelyNotSent {
             reason: "Codex quota guard rejected thread/start before native submission".into(),
         },
@@ -579,18 +802,32 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     fn initial_delivery_mode(&self) -> SendMode {
         self.policy.initial_delivery_mode
     }
-    fn create_root_bounded(&self, key: &str, _prompt: &str) -> Result<SessionAddress, SubmitError> {
+    fn create_root_bounded(&self, key: &str, prompt: &str) -> Result<SessionAddress, SubmitError> {
+        self.create_root_with_options(key, prompt, &Default::default())
+    }
+    fn create_root_with_options(&self, key: &str, _prompt: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
         if !self.mutation_ready() || !self.client.supports("createSession") || !valid_native_id(key)
         {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid request key".into(),
             });
         }
+        let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
+        let method = if options.name.is_none() && *options != Default::default() || options.model.is_some() || options.reasoning_effort.is_some() || options.service_tier.is_some() {
+            if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
+                return Err(SubmitError::DefinitelyNotSent { reason:"Codex executor lacks create options support".into() });
+            }
+            if let Some(v) = &options.model { native["model"] = json!(v); }
+            if let Some(v) = &options.cwd { native["cwd"] = json!(v); }
+            if let Some(v) = &options.reasoning_effort { native["reasoningEffort"] = json!(v); }
+            if let Some(v) = &options.service_tier { native["serviceTier"] = json!(v); }
+            "createSessionWithOptions"
+        } else { "createSession" };
         let result = self
             .client
             .call(
-                "createSession",
-                json!({"options":{"name":self.name,"cwd":self.cwd}}),
+                method,
+                json!({"options":native}),
             )
             .map_err(transport_failure)?;
         let id = result
@@ -612,15 +849,41 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     }
 }
 impl BoundedNativeHandoff for AhapOpenCode {
+    fn requires_attachment_caption(&self) -> bool {
+        self.capabilities()
+            .pointer("/browserFeatures/attachmentCaptionRequired")
+            .and_then(Value::as_bool) == Some(true)
+    }
+
+    fn supports_attachments(&self) -> bool {
+        let caps = self.capabilities();
+        self.native_browser()
+            && self.mutation_ready()
+            && caps
+                .pointer("/browserFeatures/attachments")
+                .and_then(Value::as_bool)
+                == Some(true)
+    }
+
     fn submit_bounded(
         &self,
         plan: DispatchPlan,
         message: &str,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
+        self.submit_bounded_payload(plan, message.into(), key)
+    }
+
+    fn submit_bounded_payload(
+        &self,
+        plan: DispatchPlan,
+        payload: SendPayload<'_>,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
         if !self.mutation_ready()
             || !self.matches(&plan.target)
-            || message.is_empty()
+            || payload.is_empty()
+            || self.check_attachment_support(payload).is_err()
             || !valid_native_id(&key.0)
         {
             return Err(SubmitError::DefinitelyNotSent {
@@ -653,6 +916,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 reason: "AHAP native turn changed".into(),
             });
         }
+        let message = payload.text;
         let mut options = match plan.mode {
             // The TS "sync" mode starts an idle session without the special
             // fresh-only OpenCode start flag. It is an explicit wire mapping.
@@ -669,19 +933,31 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 json!({"message":message,"queue":false,"steer":true,"activeTurnOnly":true,"inputId":key.0})
             }
         };
+        if !payload.attachments().is_empty() {
+            options["attachments"] = json!(payload.attachments());
+        }
         if let Some(turn) = &plan.expected_turn {
             options["expectedTurnId"] = json!(turn);
         }
         if self.automatic_delivery {
             options["origin"] = json!("automation");
         }
-        let result = self
-            .client
-            .call(
-                "sendMessage",
-                json!({"id":plan.target.native_session_id,"options":options}),
-            )
-            .map_err(transport_failure)?;
+        self.send_message(plan.target, options, key, None)
+    }
+}
+impl AhapOpenCode {
+    fn send_message(
+        &self,
+        target: SessionAddress,
+        options: Value,
+        key: &RequestKey,
+        recovery: Option<&RecoveryInput>,
+    ) -> Result<Admission, SubmitError> {
+        let mut params = json!({"id":target.native_session_id,"options":options});
+        if let Some(guard) = recovery {
+            params["expectedRecovery"] = json!(guard);
+        }
+        let result = self.client.call("sendMessage", params).map_err(transport_failure)?;
         let admitted = result.get("admitted").and_then(Value::as_bool) == Some(true)
             || matches!(
                 result.get("admission").and_then(Value::as_str),
@@ -695,13 +971,13 @@ impl BoundedNativeHandoff for AhapOpenCode {
             || result.get("admission").and_then(Value::as_str) == Some("unknown");
         let correlated = result
             .get("inputId")
-            .is_none_or(|v| v.as_str() == Some(key.0.as_str()))
+            .map_or(recovery.is_none(), |v| v.as_str() == Some(key.0.as_str()))
             && result
                 .get("sessionId")
-                .is_none_or(|v| v.as_str() == Some(plan.target.native_session_id.as_str()))
+                .map_or(recovery.is_none(), |v| v.as_str() == Some(target.native_session_id.as_str()))
             && result
                 .get("harness")
-                .is_none_or(|v| v.as_str() == Some(self.policy.harness.as_str()));
+                .map_or(recovery.is_none(), |v| v.as_str() == Some(self.policy.harness.as_str()));
         if correlated
             && !admitted
             && !unknown
@@ -715,11 +991,11 @@ impl BoundedNativeHandoff for AhapOpenCode {
         let id = result
             .get("nativeInputMessageId")
             .and_then(Value::as_str)
-            .filter(|s| valid_native_id(s))
+            .filter(|s| valid_native_id(s) && recovery.is_none_or(|guard| *s != guard.input_item_id && *s != guard.turn_id))
             .map(|id| ReceiptReference::Message(id.into()).encode())
             .or_else(|| {
                 // A turn ID without explicit admission is not evidence of a send.
-                (result.get("admitted").and_then(Value::as_bool) == Some(true)
+                (recovery.is_none() && result.get("admitted").and_then(Value::as_bool) == Some(true)
                     && result.get("admissionKind").and_then(Value::as_str)
                         != Some("current_turn_context"))
                 .then(|| {
@@ -739,16 +1015,16 @@ impl BoundedNativeHandoff for AhapOpenCode {
         if !admitted || unknown || conflicting || id.is_none() {
             return Err(SubmitError::OutcomeUnknown {
                 receipt: id.filter(|_| correlated).map(|native_id| NativeReceipt {
-                    target: plan.target.clone(),
-                    native_id: native_id.into(),
+                    target: target.clone(),
+                    native_id,
                 }),
                 reason: "native input receipt unavailable or invalid".into(),
             });
         }
         Ok(Admission {
             receipt: NativeReceipt {
-                target: plan.target,
-                native_id: id.unwrap().into(),
+                target,
+                native_id: id.unwrap(),
             },
         })
     }
@@ -765,13 +1041,7 @@ impl NativeSessionReader for AhapOpenCode {
         if !self.matches(target) || !valid_native_id(&key.0) {
             return Err(ReadError("invalid admission recovery binding".into()));
         }
-        let session = self.raw_call("getSession", json!({"id": target.native_session_id}))?;
-        if session.get("id").and_then(Value::as_str) != Some(target.native_session_id.as_str())
-            || session.get("harness").and_then(Value::as_str) != Some(self.policy.harness.as_str())
-        {
-            return Err(ReadError("AHAP session identity mismatch".into()));
-        }
-        let messages = self.messages(target, 200)?;
+        let messages = admission_readback::read_messages(self, target, key)?;
         Ok(recovered_message_id(
             &messages,
             &target.native_session_id,
@@ -917,6 +1187,68 @@ mod tests {
             "turn-7"
         ));
     }
+
+    #[test]
+    fn browser_recovery_composes_but_does_not_infer_failure_or_absence() {
+        for harness in ["chatgpt", "zai"] {
+            let (_fixture, adapter) = setup_with_policy(
+                "normal",
+                harness,
+                SendMode::Queue,
+                "browser-session",
+            )
+            .unwrap();
+            let target = SessionAddress {
+                instance: adapter.instance.clone(),
+                native_session_id: "browser-session".into(),
+            };
+            assert_eq!(adapter.read_boundary(&target).unwrap(), None);
+            assert!(!adapter.supports_alternate(
+                &target,
+                &RecoveryBoundary {
+                    turn_id: "turn".into(),
+                    input_item_id: "input".into(),
+                    cwd: "/tmp".into(),
+                    provider: harness.into(),
+                    model: None,
+                    started_at_ms: 1,
+                    failure: crate::domain::recovery::RecoveryFailure::Retryable,
+                    ancestors: vec![],
+                },
+                &RecoveryRoute { provider: "other".into(), model: None },
+            ));
+            assert!(adapter.list_recent(None, 32).unwrap().sessions.is_empty());
+            assert!(!adapter.confirms_absence("missing-session"));
+        }
+    }
+
+    #[test]
+    fn chatgpt_typed_failure_boundary_is_pinned_to_exact_latest_input() {
+        let (_fixture, adapter) = setup_with_policy(
+            "recovery",
+            "chatgpt",
+            SendMode::Queue,
+            "browser-session",
+        )
+        .unwrap();
+        let target = SessionAddress {
+            instance: adapter.instance.clone(),
+            native_session_id: "browser-session".into(),
+        };
+        let boundary = adapter.read_boundary(&target).unwrap().unwrap();
+        assert_eq!(boundary.turn_id, "failed-turn");
+        assert_eq!(boundary.input_item_id, "latest-user");
+        assert_eq!(boundary.provider, "chatgpt");
+        assert_eq!(boundary.model, None);
+        assert!(adapter.submit(
+            &target,
+            &boundary,
+            &RecoveryRoute { provider: "chatgpt".into(), model: None },
+            RecoveryPermit { reserve: 0, quota_proof: None, still_allowed: &|| true },
+            "resume",
+            &RequestKey("a".repeat(64)),
+        ).is_err());
+    }
     struct Temp(PathBuf);
     impl Drop for Temp {
         fn drop(&mut self) {
@@ -951,15 +1283,20 @@ if automatic:native_id='msg_herderauto'+hashlib.sha256(json.dumps(['herder-openc
 for line in sys.stdin:
  r=json.loads(line);m=r['method'];p=r.get('params',{})
  with open(os.environ['TRACE'],'a') as f:f.write(m+'\n')
- if m=='initialize':v={'harness':harness,'capabilities':{'methods':['init','sendMessage','getSession','getSessionMessages']+([] if os.environ['MODE']=='no_create' else ['createSession']),'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
+ if m=='initialize':v={'harness':harness,'capabilities':{'methods':['init','sendMessage','getSession','getSessionMessages','getRecoveryBoundary']+([] if os.environ['MODE']=='no_create' else ['createSession']),'deliveryModes':['start'] if harness=='opencode' else ['queue']}}
  elif m=='init':v=None
+ elif m=='createSessionWithOptions':
+  with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
+  v={'id':session,'harness':harness}
  elif m=='createSession':v={'id':session,'harness':harness}
  elif m=='getSession':v={'id':session,'harness':harness,'status':'idle'}
+ elif m=='getRecoveryBoundary':v=({'id':session,'status':'failed','turnId':'failed-turn','inputItemId':'latest-user','startedAtMs':int(time.time()*1000)} if harness=='chatgpt' and os.environ['MODE']=='recovery' else None)
  elif m=='getQueuedContinuationState':
   mode=os.environ['MODE'];stamp=int(time.time()*1000)
   if mode=='cold_catalog_stale':stamp-=60000
   if mode=='cold_catalog_future':stamp+=60000
   v={'id':session,'harness':harness,'status':'stopped' if mode.startswith('cold_catalog_') else 'error','meta':{'nativeLoaded':mode=='cold_catalog_loaded','nativeStateObserved':mode=='cold_catalog_observed','humanStop':mode in ('cold_stopped','cold_catalog_human_stop'),'nativeColdContinuation':{'contract':'cold-queue-subscription-v1','state':'cold_preparable','sessionId':session if mode not in ('cold_invalid','cold_catalog_invalid') else 'wrong','fingerprint':'a'*64,'observedAtMs':stamp}}}
+  if mode=='cold_unloaded_idle':v={'id':session,'harness':harness,'status':'idle','meta':{'nativeLoaded':False}}
   if mode=='cold_catalog_user_cancelled':v['meta']['nativeLastTurn']={'cancelledByUser':True}
   if mode=='cold_catalog_automation_stop':v['meta']['automationStop']=True
   if mode=='cold_catalog_automation_hold':v['meta']['automationStop']={'reason':'user'}
@@ -969,17 +1306,21 @@ for line in sys.stdin:
   with open(os.environ['TRACE']+'.wire','a') as f:f.write(json.dumps(p)+'\n')
   if harness=='opencode' and not automatic:assert p['options']['start'] and p['options']['queue'] is False
   else:assert p['options']['queue'] is True and 'start' not in p['options']
+  if os.environ['MODE']=='zcode_eof':sys.exit(0)
   if os.environ['MODE']=='cold_unknown':v={'ok':False,'admissionUnknown':True,'inputId':'key'}
   elif os.environ['MODE']=='runner_receipt':v={'ok':True,'admitted':True,'pending':True,'inputId':'agent-herder:auto:key'}
   elif os.environ['MODE']=='missing':v={'ok':True,'admitted':True}
   else:v={'ok':True,'admitted':True,'nativeInputMessageId':native_id}
  elif m=='getSessionMessages':
   v=[{'id':native_id,'role':'user','text':'hi','inputId':'key'}]
-  if os.environ['MODE']=='recovery':v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
+  if os.environ['MODE']=='recovery' or os.environ['MODE']=='zcode_eof' and os.path.exists(os.environ['TRACE']+'.wire'):v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
+ if m=='initialize' and os.environ['MODE']=='owner-options':v['capabilities']['methods'].append('createSessionWithOptions')
  if m=='initialize' and automatic:v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
+ if m=='initialize' and harness in ('chatgpt','zai'):v['capabilities']['nativeProtocol']='direct-cdp'
+ if m=='initialize' and os.environ['MODE']=='upload-marker':v['capabilities'].update({'nativeProtocol':'direct-cdp','browserFeatures':{'attachments':True}})
  if m=='initialize' and cold:v['capabilities']['methods'].append('getQueuedContinuationState');v['capabilities']['nativeAutomaticContinuation']='cold-queue-subscription-v1'
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##).unwrap();
@@ -1088,6 +1429,23 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn attachments_marker_on_a_non_browser_harness_cannot_enable_uploads() {
+        use crate::domain::attachment::InlineAttachment;
+        let (fixture, adapter) = setup("upload-marker");
+        assert!(!adapter.supports_attachments());
+        let files = [InlineAttachment { name: "x".into(), mime_type: "text/plain".into(), data_base64: "eA==".into() }];
+        let payload = SendPayload::new("caption", &files).unwrap();
+        let plan = DispatchPlan {
+            target: SessionAddress { instance: adapter.instance.clone(), native_session_id: "sesABC".into() },
+            mode: SendMode::Start,
+            expected_turn: None,
+        };
+        assert!(matches!(adapter.submit_bounded_payload(plan, payload, &RequestKey("key".into())),
+            Err(SubmitError::DefinitelyNotSent { .. })));
+        assert!(!fs::read_to_string(fixture.0.join("trace")).unwrap().lines().any(|m| m == "sendMessage"));
+    }
+
+    #[test]
     fn automatic_clone_refuses_without_the_explicit_native_capability() {
         let (fixture, adapter) = setup("success");
         let plan = DispatchPlan {
@@ -1101,6 +1459,25 @@ for line in sys.stdin:
         assert!(!fs::read_to_string(fixture.0.join("trace")).unwrap().lines().any(|line| line == "sendMessage"));
     }
 
+    #[test]
+    fn remote_codex_create_options_reach_only_a_capable_executor() {
+        let options = crate::application::scoped_stop::CodexCreateOptions {
+            name:None, model: Some("gpt-6.2-sol".into()),
+            cwd: Some("/target/project".into()),
+            reasoning_effort: Some("low".into()),
+            service_tier: Some("normal".into()),
+        };
+        let (old, legacy) = setup_with_policy("success", "codex", SendMode::Queue, "thread").unwrap();
+        assert!(matches!(legacy.create_root_with_options("key", "", &options),
+            Err(SubmitError::DefinitelyNotSent { .. })));
+        assert!(!fs::read_to_string(old.0.join("trace")).unwrap().contains("createSession"));
+
+        let (current, adapter) = setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
+        let address = adapter.create_root_with_options("key", "", &options).unwrap();
+        assert_eq!(address.native_session_id, "thread");
+        let wire: Value = serde_json::from_slice(&fs::read(current.0.join("trace.create")).unwrap()).unwrap();
+        assert_eq!(wire, json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"}));
+    }
     #[tokio::test]
     async fn existing_session_send_does_not_require_create_capability() {
         let (f, b) = setup("no_create");
@@ -1445,6 +1822,26 @@ for line in sys.stdin:
             ),
             Some("msg_mwfieii0_d643363f-cb40-4f1d-a28f-570d5ee3a54c".into())
         );
+    }
+
+    #[tokio::test]
+    async fn zcode_unloaded_idle_requires_cold_proof() {
+        let (_fixture, port) = setup_with_policy("cold_unloaded_idle", "zcode", SendMode::Queue, "cold").unwrap();
+        let address = SessionAddress { instance: port.instance.clone(), native_session_id: "cold".into() };
+        assert_eq!(port.snapshot(&address).await.unwrap().activity, SessionActivity::Unknown);
+    }
+
+    #[tokio::test]
+    async fn zcode_recovers_original_queue_after_runner_eof() {
+        let (fixture, port) = setup_with_policy("zcode_eof", "zcode", SendMode::Queue, "existing").unwrap();
+        let address = SessionAddress { instance: port.instance.clone(), native_session_id: "existing".into() };
+        let key = RequestKey("key".into());
+        let plan = DispatchPlan { target: address.clone(), mode: SendMode::Queue, expected_turn: None };
+        assert!(matches!(port.submit_bounded(plan, "hi", &key), Err(SubmitError::OutcomeUnknown { .. })));
+        let receipt = port.recover_admission(&address, &key).await.unwrap().unwrap();
+        assert!(matches!(port.reconcile(&receipt).await.unwrap(), Observation::Confirmed { .. }));
+        let trace = fs::read_to_string(fixture.0.join("trace")).unwrap();
+        assert_eq!(trace.lines().filter(|method| *method == "sendMessage").count(), 1);
     }
 
     #[tokio::test]

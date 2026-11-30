@@ -10,7 +10,8 @@ use crate::{
     },
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::{
-        adapter::{BrowserSendDiagnostic, NativeReceipt, NativeSessionReader, SendCommand, SendMode},
+        adapter::{BrowserSendDiagnostic, NativeReceipt, NativeSessionReader, SendCommand, SendMode, SendPayload,
+        },
         address::{InstanceRef, SessionRef},
     },
     error::{Diagnostic, Effect, Retry, stored_browser_send_diagnostic},
@@ -114,24 +115,29 @@ pub(super) fn delivery_identifiers(
 
 /// A recovered root may still have no prompt intent. Bind that later effect to
 /// its original create key while holding the actual native handoff gate.
-pub(super) fn migration_origin_key(c:&rusqlite::Connection,b:&crate::application::reconcile::ReceiptBinding<'_>)
+pub(super) fn migration_origin_key(c:&rusqlite::Connection,b:&crate::application::reconcile::ReceiptBinding<'_>,
+)
     ->Result<Option<String>,GateError>{
-    if !b.request_key.starts_with("create-prompt:"){return Ok(None)}
+    if !b.request_key.starts_with("create-prompt:"){return Ok(None);
+    }
     let target=serde_json::to_string(&b.address.instance).map_err(|_|GateError::Invalid)?;
     let mut query=c.prepare("SELECT request_key,native_receipt FROM intents WHERE principal=?1 AND target=?2 AND native_receipt IS NOT NULL AND json_extract(native_receipt,'$.session_ref')=?3")
         .map_err(|_|GateError::Store)?;
-    let rows=query.query_map(rusqlite::params![b.principal,target,b.target_ref],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))
+    let rows=query.query_map(rusqlite::params![b.principal,target,b.target_ref],|r| {
+            Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))
+        })
         .map_err(|_|GateError::Store)?;
     let mut original=None;
     for row in rows{
         let (key,raw)=row.map_err(|_|GateError::Store)?;
         let receipt:serde_json::Value=serde_json::from_str(&raw).map_err(|_|GateError::Store)?;
         let derived=delivery_identifiers(&PrincipalId(b.principal.into()),&b.address.instance,&key)?.0;
-        if derived!=b.request_key{continue}
+        if derived!=b.request_key{continue;
+        }
         if original.is_some() || receipt["session_ref"]!=b.target_ref || receipt["request_key"]!=key
             || receipt["native_session_id"]!=b.address.native_session_id
             || receipt["instance"]!=serde_json::to_value(&b.address.instance).map_err(|_|GateError::Invalid)?{
-            return Err(GateError::Invalid)
+            return Err(GateError::Invalid);
         }
         original=Some(key);
     }
@@ -141,7 +147,7 @@ pub(super) fn migration_origin_key(c:&rusqlite::Connection,b:&crate::application
 /// The request and exact grants are supplied by trusted application policy.
 /// Native create never sends the prompt. A separate durable delivery key is
 /// derived from the principal, exact instance, and original create key.
-pub async fn create_with_prompt<C, I, G, N, D, P>(
+pub async fn create_with_prompt<'a, C, I, G, N, D, P>(
     authority: &ScopedAuthority,
     identity: &ConnectionIdentity,
     grants: &[Grant],
@@ -151,7 +157,34 @@ pub async fn create_with_prompt<C, I, G, N, D, P>(
     reader: &N,
     delivery: &D,
     policy: &P,
-    request: CreateRequest<'_>,
+    request: CreateRequest<'a, impl Into<SendPayload<'a>>>,
+) -> Result<CreatePromptOutcome, GateError>
+where
+    C: BoundedFreshRootCreate,
+    I: SessionRefIssuer,
+    G: ScopeGenerationIssuer,
+    N: NativeSessionReader,
+    D: BoundedNativeHandoff,
+    P: FreshSessionGrantPolicy,
+{
+    create_with_options(authority, identity, grants, creator, issuer, generations, reader, delivery,
+        policy, request, &super::CodexCreateOptions::default(), false,
+    ).await
+}
+
+pub(super) async fn create_with_options<'a, C, I, G, N, D, P>(
+    authority: &ScopedAuthority,
+    identity: &ConnectionIdentity,
+    grants: &[Grant],
+    creator: &C,
+    issuer: &I,
+    generations: &G,
+    reader: &N,
+    delivery: &D,
+    policy: &P,
+    request: CreateRequest<'a, impl Into<SendPayload<'a>>>,
+    options: &super::CodexCreateOptions,
+    callback_disabled: bool,
 ) -> Result<CreatePromptOutcome, GateError>
 where
     C: BoundedFreshRootCreate,
@@ -165,6 +198,8 @@ where
         return Err(GateError::Invalid);
     };
     let instance = creator.instance();
+    let request = request.into_payload_request();
+    let payload = request.specification;
     let delivery_mode = creator.initial_delivery_mode();
     if !matches!(delivery_mode, SendMode::Start | SendMode::Queue) {
         return Err(GateError::Invalid);
@@ -173,12 +208,12 @@ where
         delivery_identifiers(&principal.id, instance, request.request_key)?;
     // Recovery is read-only and is allowed even when a global hold prevents
     // new create. Only an absent record may enter the native create path.
-    let recovered = authority.recover_fresh_create(
+    let recovered = authority.recover_create_with_options(
         identity,
         grants,
         instance,
         request.request_key,
-        request.specification,
+        payload, options,
     )?;
     let session = match recovered {
         RecoveredCreate::Created { session, .. } => session,
@@ -189,33 +224,34 @@ where
         RecoveredCreate::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
         RecoveredCreate::Conflict => return Ok(CreatePromptOutcome::Conflict),
         RecoveredCreate::Missing => {
-            let create = authority.create_fresh_root(
+            delivery.check_attachment_support(payload)?;
+            let create = match authority.create_bound_root(
                 identity,
                 grants,
                 creator,
                 issuer,
                 generations,
-                CreateRequest {
-                    intent_id: request.intent_id,
-                    task_id: request.task_id,
-                    request_key: request.request_key,
-                    specification: request.specification,
-                    now: request.now,
-                    retain_until: request.retain_until,
-                },
-            )?;
+                &request, options,
+            ) {
+                Err(GateError::IdempotencyConflict) => return Ok(CreatePromptOutcome::Conflict),
+                result => result?,
+            };
             match create {
-                CreateResult::Created(session) => session,
+                CreateResult::Created(session) => {
+                    let caller = authority.caller_session().cloned();
+                    let _ = authority.record_attribution(&session.0, caller.as_ref(), None, callback_disabled);
+                    session
+                }
                 CreateResult::DefinitelyNotSent => {
                     return Ok(CreatePromptOutcome::CreateDefinitelyNotSent);
                 }
                 CreateResult::Unknown => return Ok(CreatePromptOutcome::CreateUnknown),
-                CreateResult::Existing => match authority.recover_fresh_create(
+                CreateResult::Existing => match authority.recover_create_with_options(
                     identity,
                     grants,
                     instance,
                     request.request_key,
-                    request.specification,
+                    payload, options,
                 )? {
                     RecoveredCreate::Created { session, .. } => session,
                     RecoveredCreate::DefinitelyNotSent { .. } => {
@@ -284,7 +320,7 @@ where
                 mode: delivery_mode,
                 expected_turn: None,
             },
-            request.specification,
+            payload,
         );
         let (_guard, writer) = authority.lock()?;
         let row:Option<(String,String,String,Option<String>,String,Option<String>)> = writer.connection().query_row(
@@ -341,7 +377,8 @@ where
             }
         }
         if state == "unknown" && raw_receipt.is_none() {
-            if let Some(diagnostic) = stored_browser_send_diagnostic(raw_diagnostic.as_deref(), task_status == "completed") {
+            if let Some(diagnostic) = stored_browser_send_diagnostic(raw_diagnostic.as_deref(), task_status == "completed",
+            ) {
                 return Ok(Some(CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
                     session: session.clone(),
                     diagnostic,
@@ -375,7 +412,7 @@ where
             intent_id: &intent_id,
             task_id: &task_id,
             request_key: &delivery_key,
-            message: request.specification,
+            message: payload,
             sender: None,
             command: SendCommand {
                 mode: delivery_mode,
@@ -392,11 +429,24 @@ where
         Ok(DurableDispatch::DefinitelyNotSent) => {
             CreatePromptOutcome::DeliveryDefinitelyNotSent { session }
         }
+        Err(crate::application::target::TargetError::AttachmentsUnsupported) => {
+            CreatePromptOutcome::DeliveryNotSent {
+                session,
+                diagnostic: Diagnostic::attachments_unsupported(),
+            }
+        }
+        Err(crate::application::target::TargetError::InvalidAttachments(reason)) => {
+            CreatePromptOutcome::DeliveryNotSent {
+                session,
+                diagnostic: Diagnostic::invalid_attachments(reason),
+            }
+        }
         Ok(DurableDispatch::StoppedBeforeHandoff) => {
             CreatePromptOutcome::StoppedBeforeHandoff { session }
         }
         Ok(DurableDispatch::BrowserOutcomeUnknown(diagnostic)) => {
-            CreatePromptOutcome::DeliveryBrowserOutcomeUnknown { session, diagnostic }
+            CreatePromptOutcome::DeliveryBrowserOutcomeUnknown { session, diagnostic,
+            }
         }
         Ok(DurableDispatch::Unknown | DurableDispatch::NotClaimed) | Err(_) => {
             CreatePromptOutcome::DeliveryUnknownOrBlocked { session }

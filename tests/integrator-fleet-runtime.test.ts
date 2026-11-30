@@ -347,11 +347,12 @@ describe("integrator Fleet runtime", () => {
     });
     const fake = fakeScopedFactory(f.bindingStore, f.nativeHome);
     const runtime = new IntegratorFleetRuntime({ policyStore: f.policyStore, bindingStore: f.bindingStore,
+      readRouteModels: async () => ["actual-route-model"],
       codexDataHome: f.nativeHome, createScopedAdapter: fake.factory, createHarnessAdapter: vi.fn() as any });
     // The opencode route reports its own harness and its own model: no codex constant.
     const opencode = await runtime.readiness("project-alpha");
     expect(opencode).toMatchObject({ state: "ready", harness: "opencode", model, projectRoot: f.projectRoot,
-      requiredTools: [], availableTools: [], resourceReady: true });
+      requiredTools: [], availableTools: [], availableModels: ["actual-route-model"], resourceReady: true });
     // The codex route keeps the codex snapshot: the same harness, the same model, the same probe.
     const codex = await runtime.readiness("Олег и Никита");
     expect(codex).toMatchObject({ state: "ready", harness: "codex", model: CODEX_PROJECT_MODEL_ID,

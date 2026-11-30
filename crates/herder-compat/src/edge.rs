@@ -4,7 +4,7 @@ use rmcp::{
     ErrorData, Peer, RoleClient, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, CancelTaskParams,
-        GetSkillRequestParams, GetTaskParams, Implementation, ListToolsResult,
+        GetSkillRequestParams, GetTaskParams, Implementation, ListResourcesResult, ListResourceTemplatesResult, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
         ReadResourceResponse, ServerCapabilities, ServerConfig, Tool,
     },
@@ -17,11 +17,20 @@ use crate::{LEGACY_TOOLS, contract::{CompatChanges, CompatSkill, CompatTask}};
 #[derive(Clone)]
 pub struct LegacyEdge {
     upstream: Peer<RoleClient>,
+    mesh: Option<Arc<crate::export_mesh::Mesh>>,
 }
 
 impl LegacyEdge {
     pub fn new(upstream: Peer<RoleClient>) -> Self {
-        Self { upstream }
+        Self {
+            upstream,
+            mesh: None,
+        }
+    }
+
+    pub fn with_export_mesh(mut self, mesh: crate::export_mesh::Mesh) -> Self {
+        self.mesh = Some(Arc::new(mesh));
+        self
     }
 
     fn upstream_capabilities(&self) -> Option<rmcp::model::ServerCapabilities> {
@@ -35,6 +44,22 @@ impl LegacyEdge {
             "compat_changes" => capabilities.resources.is_some(),
             _ => false,
         })
+    }
+}
+
+// Browser owners allow 120 seconds for a composed native operation. Leave
+// room for the receipt, but never wait indefinitely on a stalled native peer.
+async fn bounded<T>(
+    ctx: RequestContext<RoleServer>,
+    call: impl std::future::Future<Output = Result<T, ErrorData>>,
+) -> Result<T, ErrorData> {
+    tokio::select! {
+        biased;
+        _ = ctx.ct.cancelled() => Err(ErrorData::internal_error(
+            "MCP request cancelled; reconcile submitted operations by request key", None)),
+        result = tokio::time::timeout(std::time::Duration::from_secs(150), call) =>
+            result.unwrap_or_else(|_| Err(ErrorData::internal_error(
+                "Native response deadline exceeded; reconcile submitted operations by request key", None))),
     }
 }
 
@@ -72,8 +97,10 @@ impl ServerHandler for LegacyEdge {
         (LEGACY_TOOLS.contains(&name) && self.helper_available(name)).then(|| helper_tool(name))
     }
 
-    async fn list_tools(&self, cursor: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        let mut listing = self.upstream.list_tools(cursor).await.map_err(|_| ErrorData::internal_error("Native tool discovery failed", None))?;
+    async fn list_tools(&self, cursor: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        let mut listing = bounded(ctx, async {
+            self.upstream.list_tools(cursor).await.map_err(|_| ErrorData::internal_error("Native tool discovery failed", None))
+        }).await?;
         let names = listing.tools.iter().map(|tool| tool.name.to_string()).collect::<HashSet<_>>();
         if names.iter().any(|name| LEGACY_TOOLS.contains(&name.as_str())) {
             return Err(ErrorData::internal_error("Native discovery collides with a reserved compatibility tool", None));
@@ -85,14 +112,69 @@ impl ServerHandler for LegacyEdge {
                 Some(Value::String(kind)) if kind == "object" => {}
                 Some(_) => return Err(ErrorData::internal_error("Native tool input schema is not an object", None)),
             }
+            // Claude filters tools with a top-level union. A local reference
+            // keeps the complete variant schemas and their original $defs.
+            if let Some(variants) = schema.remove("oneOf") {
+                let definitions = schema.entry("$defs").or_insert_with(|| json!({}))
+                    .as_object_mut().ok_or_else(|| ErrorData::internal_error("Invalid native schema definitions", None))?;
+                let mut key = String::from("LegacyToolArguments");
+                while definitions.contains_key(&key) {
+                    key.push('_');
+                }
+                definitions.insert(key.clone(), json!({"oneOf": variants}));
+                schema.insert("$ref".into(), json!(format!("#/$defs/{key}")));
+            }
         }
         if listing.next_cursor.is_none() {
             listing.tools.extend(LEGACY_TOOLS.iter().filter(|name| self.helper_available(name)).map(|name| helper_tool(name)));
         }
+        crate::contract::project_catalog(&mut listing.tools);
         Ok(listing)
     }
 
-    async fn call_tool(&self, request: CallToolRequestParams, _: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+    async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        bounded(ctx, self.forward_tool(request)).await
+    }
+
+    async fn list_resources(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListResourcesResult, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.list_resources(request).await.map_err(|_| ErrorData::internal_error("Resource listing failed", None))
+        }).await
+    }
+
+    async fn list_resource_templates(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>) -> Result<ListResourceTemplatesResult, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.list_resource_templates(request).await.map_err(|_| ErrorData::internal_error("Resource template listing failed", None))
+        }).await
+    }
+
+    async fn read_resource(&self, request: ReadResourceRequestParams, ctx: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
+        bounded(ctx, async {
+            self.upstream.read_resource_once(request).await.map_err(|_| ErrorData::internal_error("Resource read failed", None))
+        }).await
+    }
+}
+
+impl LegacyEdge {
+    async fn forward_tool(
+        &self,
+        request: CallToolRequestParams,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "watch"
+            && let Some(mesh) = &self.mesh
+            && let Some(result) = mesh.watch(&self.upstream, request.clone()).await
+        {
+            return Ok(result);
+        }
+        if request.name.as_ref() == "export"
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|a| a.contains_key("sessionId"))
+            && let Some(mesh) = &self.mesh
+        {
+            return Ok(mesh.export(&self.upstream, request).await);
+        }
         let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "compat_task" => {
@@ -139,16 +221,22 @@ impl ServerHandler for LegacyEdge {
                 let mut params = CallToolRequestParams::new(Cow::Owned(name.to_owned())).with_arguments(args);
                 params.meta = Some(serde_json::from_value(json!({"task":{"ttl":60000}})).expect("valid task metadata"));
                 match self.upstream.call_tool_once(params).await.map_err(|_| ErrorData::internal_error("Native operation failed; reconcile its receipt before retrying", None))? {
-                    CallToolResponse::Task(task) => Ok(result(json!({"task_ref":task.task.task_id,"status":"working","native_task":true}))),
+                    CallToolResponse::Task(task) => {
+                        let mut handle = json!({"task_ref":task.task.task_id,"status":"working","native_task":true});
+                        if let Some(decision) = task
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("herder/settingsDecision"))
+                        {
+                            handle["settingsDecision"] = decision.clone();
+                        }
+                        Ok(result(handle))
+                    }
                     CallToolResponse::Complete(done) => Ok(CallToolResponse::Complete(done)),
                     CallToolResponse::InputRequired(input) => Ok(CallToolResponse::InputRequired(input)),
                     _ => Err(ErrorData::internal_error("Unsupported native response; reconcile its receipt before retrying", None)),
                 }
             }
         }
-    }
-
-    async fn read_resource(&self, request: ReadResourceRequestParams, _: RequestContext<RoleServer>) -> Result<ReadResourceResponse, ErrorData> {
-        self.upstream.read_resource_once(request).await.map_err(|_| ErrorData::internal_error("Resource read failed", None))
     }
 }

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import time
+from urllib.parse import quote
 import subprocess
 import re
 import sys
@@ -46,7 +47,7 @@ def release_occupancy_enabled():
 
 
 class ReleaseGate:
-    def __init__(self, proof_path, state_path=None, now=None, target=None):
+    def __init__(self, proof_path, state_path=None, now=None, target=None, *, require_target_lease=False):
         self.proof = json.loads(Path(proof_path).read_text())
         self.state_path = Path(state_path or os.environ.get(
             "AGENT_HERDER_RELEASE_LEASES",
@@ -55,11 +56,13 @@ class ReleaseGate:
         self.fd = None
         self.target_fd = None
         self.target = target
+        self.require_target_lease = require_target_lease
         self._bridge = None
         self._bridge_buffer = b""
         self._canonical = None
         self._legacy_admitted = False
         self._occupancy_disabled = False
+        self._lease_warning = None
 
     @staticmethod
     def _contains_lease(value):
@@ -157,7 +160,42 @@ class ReleaseGate:
         finally:
             bridge.stdout.close()
 
+    def _coordination_failure(self, error):
+        # A healthy competing holder, wrong target, or invalid proof remains
+        # a real refusal. Only observation/storage/transport failures bypass.
+        if isinstance(error, BlockingIOError):
+            raise error
+        if not isinstance(error, (OSError, json.JSONDecodeError, UnicodeError)) and str(error) not in {
+                "release_canonical_bridge_unavailable", "release_canonical_bridge_closed",
+                "release_canonical_bridge_timeout", "release_canonical_bridge_invalid_response",
+                "release_ledger_transaction_busy", "io_unavailable"}:
+            raise error
+        root = Path(os.environ.get("HERDER_LEASE_DIR") or Path.home() / ".herder/leases")
+        resource = str(self.proof["project"])
+        if self._canonical:
+            try:
+                mappings = json.loads(Path(self._canonical["config"]).read_text())["mappings"]
+                candidates = [m for m in mappings if m["project"] == resource and
+                              (self.target is None or m.get("deployment_target") == self.target)]
+                if len(candidates) == 1:
+                    resource = candidates[0]["resource_ref"]
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        name = quote(resource, safe="").replace("~", "%7E")
+        self._lease_warning = {"lease": "unavailable_proceeding",
+                               "files": {k: str(root.absolute() / (name + "." + k)) for k in ("lease", "queue")}}
+        print(json.dumps(self._lease_warning), file=sys.stderr)
+        return self._lease_warning
+
     def check(self, cleanup=False):
+        if self._lease_warning:
+            return self._lease_warning
+        try:
+            return self._check(cleanup)
+        except (RuntimeError, OSError, ValueError) as error:
+            return self._coordination_failure(error)
+
+    def _check(self, cleanup=False):
         if self._occupancy_disabled:
             return {"releaseOccupancyEnabled": False, "disabled": True}
         state = json.loads(self.state_path.read_text())
@@ -188,7 +226,16 @@ class ReleaseGate:
         return lease
 
     def __enter__(self):
+        try:
+            return self._enter()
+        except (RuntimeError, OSError, ValueError) as error:
+            self._coordination_failure(error)
+            return self
+
+    def _enter(self):
         if not release_occupancy_enabled():
+            if self.require_target_lease:
+                raise RuntimeError("release_shared_target_lease_required")
             self._occupancy_disabled = True
             return self
         marker = self._canonical_authority(json.loads(self.state_path.read_text()))
@@ -196,8 +243,17 @@ class ReleaseGate:
             self._start_bridge(marker)
             try:
                 result = self._exchange(self._request("guard"))
+                if isinstance(result, dict) and result.get("lease") == "unavailable_proceeding":
+                    self._lease_warning = result
+                    print(json.dumps({"lease": result["lease"], "files": result.get("files")}), file=sys.stderr)
+                    self._close_bridge()
+                    return self
                 if not isinstance(result, dict) or result.get("guarded") is not True:
                     raise RuntimeError("release_canonical_guard_not_acquired")
+                if self.require_target_lease:
+                    lease = result.get("lease")
+                    if not isinstance(lease, dict) or lease.get("deploymentTarget") != self.target:
+                        raise RuntimeError("release_shared_target_lease_required")
             except BaseException:
                 self._close_bridge()
                 raise
@@ -241,7 +297,10 @@ class ReleaseGate:
                 # Only a completed effect declares terminal evidence. On an
                 # exception or interrupted channel the Rust guard retains UNKNOWN.
                 if not args or args[0] is None:
-                    self._exchange({"action": "finished"})
+                    try:
+                        self._exchange({"action": "finished"})
+                    except (RuntimeError, OSError, ValueError) as error:
+                        self._coordination_failure(error)
             finally:
                 self._close_bridge()
             return

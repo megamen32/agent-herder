@@ -4,6 +4,8 @@
 
 Этот документ определяет, что должен делать Agent Herder и как принимается готовый результат. Он не является планом LHC и не зависит от LHC runtime, публичной страницы LHC, plan.json или очереди LHC leaves.
 
+Текущее устройство систем, разбор противоречий и целевые контракты собраны в [карте систем Agent Herder](system/README.md).
+
 Исторические документы под .agents/tasks/20261107-herder-native-mcp-breaking/ сохраняются как источник происхождения решений и доказательств. Их оценки, волны и статусы не являются текущим планом исполнения. Текущий результат принимается по исходникам, тестам, immutable artifact, установленному runtime и независимому consumer readback.
 
 ## Цель
@@ -21,7 +23,7 @@ Agent Herder — единый MCP/application control plane для незави�
 - OpenCode V1 не поддерживается.
 - Незавершённые Go adapters не входят в active registry.
 - ChatGPT, Z.ai и browser lanes не считаются готовыми по наличию в каталоге. После закрытого общего Rust-контракта их реальные adapter lanes являются P0: каждый должен получить отдельный capability и consumer proof.
-- Agent Herder не зависит от UserIO. Browser automation использует отдельный bezbrowser/direct-CDP core и браузерные extensions по соответствующей конфигурации.
+- Целевой browser runtime использует собственное расширение Agent Herder с прямой связью с Herder. Bezbrowser — необязательный инструмент разработки и отладки; UserIO сохраняется для legacy compatibility.
 
 ## Текущий приоритет исполнения
 
@@ -54,7 +56,9 @@ GPTAdmin modern stdio — отдельная consumer/infrastructure lane. Он�
 
 Одна application boundary обслуживает MCP, CLI и Web. Один Herder process может содержать несколько HarnessInstance, у каждого свой profile, endpoint, authority и native connection. Session identity состоит из node_id + instance_id + native_session_id. session_ref — непрозрачный адрес durable записи.
 
-Нода-владелец владеет session и её intents. Proxy маршрутизирует к owner и не создаёт вторую Task database или второй controller. Runtime cwd и Git worktree — разные поля.
+Центральный Rust Herder на server-100 владеет MCP, задачами, журналом намерений, квитанциями, маршрутизацией и восстановлением. Нативная сессия и её история остаются в соответствующем harness. Server-44, server-88 и Mac предоставляют нативные API или исполнителей с ограниченной областью доступа. Идентификатор узла в адресе сессии определяет, к какому нативному экземпляру обращается центральный Herder. Runtime cwd и Git worktree — разные поля.
+
+Для переключения подтвердить через обычный MCP-клиент двустороннюю доставку между QA-сессиями на 100 и 44, квитанции с точными адресами и чтение нативной истории после перезапуска. Проверить, что недоступность 44 оставляет рабочими операции на 100. На каждом удалённом узле перевести потребителей старых регистраций и сверить незавершённые операции до отключения локального Herder. Сохранить прежнее состояние и обратимый маршрут на время переключения.
 
 Не добавляются distributed database, общий message bus, plugin framework, универсальный workflow DAG, автоматический NAT discovery или новый daemon только ради адаптера.
 
@@ -114,7 +118,7 @@ Rust native endpoint обязан принять этот смысловой к�
 1. Один и тот же principal/target/key и тот же payload возвращает прежний receipt.
 2. Тот же key с другим payload даёт idempotency_conflict до эффекта.
 3. Потеря ответа после dispatching означает unknown, если точный native reconcile не доказал результат.
-4. unknown нельзя повторять вслепую. Сначала читается receipt, native history, audit или provider state.
+4. unknown остаётся техническим исходом продолжения. Herder передаёт следующее намерение в обычный контур доставки harness, а receipt, native history, audit и provider state остаются наблюдением и диагностикой.
 5. TTL Task не удаляет dedup tombstone/receipt раньше безопасного срока.
 6. accepted, Task terminal, MCP isError и ответ модели — разные факты и возвращаются раздельно.
 
@@ -183,7 +187,11 @@ Durable message хранит message_ref, sender, recipient, project/session ide
 
 ## Browser and external adapter boundaries
 
-ChatGPT и Z.ai используют direct Chrome CDP и отдельную account/context изоляцию. Vibe/Chrome DevTools MCP не являются runtime dependency Agent Herder. Browser extensions должны идти через bezbrowser core.
+Маршрут ChatGPT и Z.ai через расширение использует уже авторизованный профиль Chrome. На server100 используется профиль сервера, а при доступном loopback расширение подключается к Rust по локальному WebSocket. Расширение Agent Herder само читает сайт и выполняет действия на нём. Bezbrowser используется при разработке и отладке. UserIO сохранён как совместимый маршрут для существующих профилей.
+
+Единый Rust `SessionRecovery` решает, когда восстанавливать сессию, учитывает HumanStop и ожидающий запрос человека, сохраняет тот же чат и модель и не допускает fallback без явной capability. Расширение перед действием сверяет точный account, chat, failed turn и input. Любая техническая ошибка, включая unknown и потерянное подтверждение, передаётся в обычный контур доставки harness. Herder не вводит отдельный блокирующий gate для дублей.
+
+CI для fake 429 должен проходить через собственное расширение и проверять HumanStop, pending request, устаревшую привязку, потерянное подтверждение и неудачный retry. Прямой CDP остаётся изолированным fixture. Это целевой контракт, а не подтверждение публикации; критерии выпуска описаны в [Browser chat adapters](browser-chat-adapters.md#production-route-through-the-extension).
 
 Go adapters, незавершённые provider lanes и browser profiles без доказанного owner scope не входят в active registry. Capability без native evidence остаётся unsupported или unknown; имя harness само по себе capability не создаёт.
 

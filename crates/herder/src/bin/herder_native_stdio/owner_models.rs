@@ -1,0 +1,113 @@
+use super::{OwnerPolicy, super::scoped_profile::OwnerProfile};
+use herder::{
+    adapters::{codex::read::CodexReader, opencode::connection::OpenCodeConnection},
+    application::models::{self, CatalogCache, ObservedModel},
+    auth::identity::{Caller, ConnectionIdentity},
+    mcp::catalog::{Discover, Request},
+};
+use rmcp::model::CallToolResult;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+pub enum Source {
+    Codex(Arc<Mutex<CodexReader>>),
+    OpenCode(OpenCodeConnection),
+    Zcode(PathBuf, Option<String>),
+    FastAgent(PathBuf),
+    Unavailable,
+}
+
+impl Source {
+    pub fn profile(owner: &OwnerProfile) -> Self {
+        match owner.kind.as_str() {
+            "zcode" => Self::Zcode(
+                owner.code_home.join(".zcode/cli/config.json"),
+                owner.ahap_env.get("AHAP_ZCODE_CREATE_MODEL").cloned(),
+            ),
+            "fast-agent" => Self::FastAgent(
+                owner
+                    .ahap_env
+                    .get("FAST_AGENT_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| owner.code_home.join(".fast-agent"))
+                    .join("fast-agent.yaml"),
+            ),
+            _ => Self::Unavailable,
+        }
+    }
+
+    async fn read(&self) -> Option<Vec<ObservedModel>> {
+        match self {
+            Self::Codex(handle) => {
+                let handle = handle.clone();
+                tokio::task::spawn_blocking(move || handle.try_lock().ok()?.observed_models())
+                    .await
+                    .ok()?
+            }
+            Self::OpenCode(peer) => models::opencode::read(peer).await,
+            Self::Zcode(path, pinned) => {
+                let path = path.clone();
+                let pinned = pinned.clone();
+                tokio::task::spawn_blocking(move || {
+                    let config = std::fs::read(path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or(Value::Null);
+                    models::zcode::configured(&config, pinned.as_deref())
+                })
+                .await
+                .ok()
+            }
+            Self::FastAgent(path) => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || {
+                    let config = serde_yaml_ng::from_slice(&std::fs::read(path).ok()?).ok()?;
+                    Some(models::fast_agent_config(&config))
+                })
+                .await
+                .ok()?
+            }
+            Self::Unavailable => None,
+        }
+    }
+}
+
+pub struct Reader(Source, CatalogCache);
+impl Reader {
+    pub fn new(source: Source) -> Self {
+        Self(source, CatalogCache::default())
+    }
+
+    pub async fn call(
+        &self,
+        identity: &ConnectionIdentity,
+        request: &Request,
+        policy: &OwnerPolicy,
+    ) -> Option<CallToolResult> {
+        let Request::Discover(Discover::Models { instance_ref }) = request else {
+            return None;
+        };
+        if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
+            return Some(CallToolResult::structured_error(
+                json!({"code":"unauthorized","effect":"none"}),
+            ));
+        }
+        if instance_ref != &policy.instance.instance_id {
+            return Some(CallToolResult::structured_error(
+                json!({"code":"owner_profile_mismatch","effect":"none"}),
+            ));
+        }
+        let source = if matches!(self.0, Source::Zcode(..) | Source::FastAgent(..)) {
+            "config"
+        } else {
+            "live"
+        };
+        let mut value = self.1.observe(&policy.harness, source, self.0.read()).await;
+        value["instance_ref"] = json!(instance_ref);
+        value["node_ref"] = json!(policy.instance.node.0);
+        Some(CallToolResult::structured(value))
+    }
+}

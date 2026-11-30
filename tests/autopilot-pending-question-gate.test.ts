@@ -139,7 +139,7 @@ describe("UnfinishedSessionLauncher pending-question gate", () => {
       lastActivity: new Date().toISOString(), needsPermission: false,
     };
     await humanRequests.create({ kind: "user", target: question });
-    await humanStops.hold(session, { id: "stop-1", at: new Date().toISOString(), reason: "explicit-stop" });
+    await humanStops.hold(session, { id: "explicit-stop:zcode-pending", at: new Date().toISOString(), reason: "explicit-stop" });
 
     await expect(launcher.armSession(session)).resolves.toBe(false);
     await expect(humanStops.isHeld("zcode", question.sessionId)).resolves.toBe(true);
