@@ -38,11 +38,29 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
     schema
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobList {
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobGet {
+    pub job_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobCancel {
+    pub job_id: String,
+}
+
 // Discovery and input dispatch both come from this declaration. Dispatch only
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        pub const TOOL_NAMES: [&str; 17] = [$($name),*, "agent_herder_search"];
+        pub const TOOL_NAMES: [&str; 20] = [$($name),*, "agent_herder_search"];
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),* }
         pub fn discovery() -> Vec<ToolDefinition> {
@@ -92,7 +110,12 @@ macro_rules! catalog {
                 input["action"] = serde_json::json!("indexed");
                 if let Some(project) = input.as_object_mut().unwrap().remove("project_ref") { input["project"] = project; }
             }
-            let action = input.get("action").and_then(|v| v.as_str()).map(str::to_owned);
+            let action = match name {
+                "job_list" => Some("list"),
+                "job_get" => Some("get"),
+                "job_cancel" => Some("cancel"),
+                _ => input.get("action").and_then(|v| v.as_str()),
+            }.map(str::to_owned);
             match name {
                 $($name => {
                     let request = serde_json::from_value::<$ty>(input)
@@ -149,6 +172,9 @@ catalog! {
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
     "session_queue" => SessionQueue(crate::application::scoped_stop::zcode_queue::SessionQueue) { read: ["get"], mutate: ["resume"] },
     "human_request" => HumanRequest(HumanRequest) { read: ["get"], mutate: ["create", "resolve", "resolve_interactive"] },
+    "job_list" => JobList(JobList) { read: ["list"], mutate: [] },
+    "job_get" => JobGet(JobGet) { read: ["get"], mutate: [] },
+    "job_cancel" => JobCancel(JobCancel) { read: [], mutate: ["cancel"] },
 }
 
 // Schema mirrors for domain types owned outside the MCP module. Serde remains
@@ -594,7 +620,7 @@ mod tests {
     #[test]
     fn catalog_has_exactly_fifteen_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 20);
         assert!(names.contains(&"resource"));
         assert!(!names.contains(&"workspace"));
     }
@@ -603,6 +629,9 @@ mod tests {
         // Each declared action gets an input that must deserialize and carry the
         // intended access class; the schema must expose exactly those actions.
         let cases = [
+            ("job_list", json!({"limit":5}), Access::Read),
+            ("job_get", json!({"jobId":"test"}), Access::Read),
+            ("job_cancel", json!({"jobId":"test"}), Access::Mutate),
             ("session_queue", json!({"action":"get","hostId":"n","harness":"zcode","sessionId":"s"}), Access::Read),
             ("session_queue", json!({"action":"resume","hostId":"n","harness":"zcode","sessionId":"s","inputId":"k","expectedRevision":2}), Access::Mutate),
             ("session", json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read,
@@ -841,8 +870,12 @@ mod tests {
             ("human_request", json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}), Access::Mutate),
         ];
         let tools = discovery();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 20);
         for tool in tools.iter().filter(|t|t.name!="agent_herder_search") {
+            if matches!(tool.name, "job_list" | "job_get" | "job_cancel") {
+                assert_eq!(tool.input_schema["additionalProperties"], false);
+                continue;
+            }
             let branches = tool.input_schema["oneOf"].as_array().expect(tool.name);
             let mut advertised = std::collections::BTreeSet::new();
             let mut envelope_branches = 0;
