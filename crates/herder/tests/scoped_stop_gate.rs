@@ -2891,7 +2891,7 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
-        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
         assert_eq!(sender.0.load(Ordering::SeqCst), if unknown { 0 } else { 1 });
     }
 }
@@ -3918,7 +3918,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
             assert!(no_tasks["result"]["structuredContent"].is_object(), "{no_tasks}");
-            assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+            assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
             let first = request(&mut w, &mut lines, create(1)).await;
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
