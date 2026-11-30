@@ -44,4 +44,4 @@ with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, s
     assert json.loads(p.stdout.readline())["error"]["code"] == -32022
     p.stdin.close()
     p.wait(timeout=10)
-print("native stdio wire: discover, 16 tools, metadata/version, strict input, unsupported, EOF OK")
+print("native stdio wire: discover, coordination tools, metadata/version, strict input, unsupported, EOF OK")
