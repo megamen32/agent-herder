@@ -4,6 +4,9 @@ use std::{env, io, sync::Arc};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "herder_native_stdio/owner_opencode.rs"]
 mod owner_opencode;
+#[cfg(unix)]
+#[path = "herder_native_stdio/owner_zcode.rs"]
+mod owner_zcode;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "herder_native_stdio/owner_unavailable.rs"]
 mod owner_unavailable;

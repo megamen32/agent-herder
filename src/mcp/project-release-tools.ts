@@ -5,6 +5,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/server";
+import { leaseFiles, mappedLeaseFiles } from "../project-release-queue.js";
+import { readCanonicalAuthority } from "../project-release-canonical.js";
 import { projectReleaseLeases, type ProjectReleaseLeaseStore } from "../project-release-lease.js";
 import { callerSessionFromMcpContext, type CallerSession } from "./caller-session.js";
 
@@ -76,33 +78,47 @@ async function bindOwner(owner: z.infer<typeof ownerSchema> | undefined, caller:
 }
 
 export async function executeProjectRelease(input: unknown, store: ProjectReleaseLeaseStore, caller: CallerSession | null = null) {
-    const args = schema.parse(input);
-    const project = await releaseProject(args.cwd);
-    const owner = await bindOwner(args.owner, caller);
+  const args = schema.parse(input);
+  const owner = await bindOwner(args.owner, caller);
+  if (args.action !== "status" && !owner) throw new Error("release_lease_owner_required");
+  if (owner && args.action !== "status" && owner.hostId !== hostname()) throw new Error("release_lease_use_owner_authority_host");
+  const needsProof = ["renew", "release", "check"].includes(args.action);
+  if (needsProof && (!args.token || !args.fence)) throw new Error("release_lease_proof_required");
+  let project = resolve(args.cwd);
+  let files = leaseFiles(project);
+  try {
+    project = await releaseProject(args.cwd);
+    files = leaseFiles(project);
     const deploymentTarget = args.deploymentTarget && {
       fleetDir: await realpath(args.deploymentTarget.fleetDir), unit: args.deploymentTarget.unit,
     };
+    const proof = needsProof ? { owner: owner!, token: args.token!, fence: args.fence!, deploymentTarget } : undefined;
+    const authority = await readCanonicalAuthority(store.file);
     let result: unknown;
-    if (args.action === "status") result = await store.status(project, deploymentTarget);
-    else {
-      if (!owner) throw new Error("release_lease_owner_required");
-      if (owner.hostId !== hostname()) throw new Error("release_lease_use_owner_authority_host");
-      if (args.action === "acquire") {
-        result = await store.acquire(project, owner, args.ttlSeconds, deploymentTarget);
+    if (authority) {
+      files = await mappedLeaseFiles(authority.config, project, deploymentTarget);
+      switch (args.action) {
+        case "status": result = await store.status(project, deploymentTarget); break;
+        case "acquire": result = await store.acquire(project, owner!, args.ttlSeconds, deploymentTarget); break;
+        case "check": result = await store.check(project, proof!); break;
+        case "release": result = await store.release(project, proof!); break;
+        case "renew": result = await store.renew(project, proof!, args.ttlSeconds); break;
       }
-      else {
-        if (!args.token || !args.fence) throw new Error("release_lease_proof_required");
-        const proof = { owner, token: args.token, fence: args.fence, ...(deploymentTarget && { deploymentTarget }) };
-        result = args.action === "renew" ? await store.renew(project, proof, args.ttlSeconds)
-          : args.action === "release" ? await store.release(project, proof) : await store.check(project, proof);
-      }
+    } else {
+      result = await store.legacyQueue(args.action, project, owner, args.ttlSeconds, deploymentTarget, proof);
     }
-    return { authorityHost: hostname(), project, ...result as object };
+    return { authorityHost: hostname(), project, files, ...result as object };
+  } catch (error) {
+    if (error instanceof Error && ["proof_mismatch", "permission_denied", "release_lease_target_mismatch",
+      "release_lease_not_owned_or_expired"].includes(error.message)) throw error;
+    console.warn("project_release_lease unavailable_proceeding", files);
+    return { authorityHost: hostname(), project, files, lease: "unavailable_proceeding", bypassed: true };
+  }
 }
 
 export function registerProjectReleaseTools(server: McpServer, store: ProjectReleaseLeaseStore = projectReleaseLeases) {
   server.registerTool("project_release_lease", {
-    description: "Compatibility facade for project release ownership. A reviewed sealed authority maps the canonical Git common directory and exact deployment target to one generic Herder resource; all claims and renewals then use the Rust resource store. An unsealed existing ledger keeps its prior behavior until reviewed migration. Worktrees share one project key. Owner is attribution under existing MCP authorization, not authentication. New owner records may include process:{pid,bootId,startTicks} alongside the native session; when release occupancy is explicitly enabled that identity is required and checked. Disabled occupancy prevents acquisition. The sealed authority decides whether a proof may be bypassed. A lease grants no command, merge or deployment authorization.",
+    description: "Compatibility facade for project release ownership. A reviewed sealed authority maps the canonical Git common directory and exact deployment target to one generic Herder resource; all claims and renewals then use the Rust resource store. Unsealed holders are imported on first use into the Rust FIFO. Read files.lease and files.queue for offline status. Service failures return unavailable_proceeding. Worktrees share one project key. Owner is attribution under existing MCP authorization, not authentication. New owner records may include process:{pid,bootId,startTicks} alongside the native session; when release occupancy is explicitly enabled that identity is required and checked. Disabled occupancy prevents acquisition. The sealed authority decides whether a proof may be bypassed. A lease grants no command, merge or deployment authorization.",
     inputSchema: schema,
   }, async (args, context) => {
     const result = await executeProjectRelease(args, store, callerSessionFromMcpContext(context));

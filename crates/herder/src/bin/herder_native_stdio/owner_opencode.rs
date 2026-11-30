@@ -143,6 +143,7 @@ pub(super) async fn deliver_to_owner(
 }
 
 struct App {
+    native_queue: Option<super::owner_zcode::NativeQueue>,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
     harness: String,
@@ -168,6 +169,9 @@ impl ApplicationPort for App {
                 return Some(human_request::call(identity, op, &self.policy, &self.authority, self.delivery_mode, self.deliver.as_ref(), self.adapter.as_ref()).await);
             }
             let request = request.into_owner_read();
+            if let catalog::Request::SessionQueue(op) = &request {
+                return Some(super::owner_zcode::call(op, identity, &self.policy, &self.authority, self.native_queue.as_ref()).await);
+            }
             if let Some(result) =
                 self.policy
                     .discover_instance(identity, &request, Some(self.adapter.capabilities()))
@@ -607,6 +611,7 @@ pub fn build_with_registry(
         }
         Err(error) => return Err(error),
     };
+    let native_queue = super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
     let recovery = opened.owner.browser_recovery;
     if recovery.is_some() && !adapter.guarded_recovery_supported() {
         return Err("browser recovery requires the guarded native send capability".into());
@@ -782,6 +787,7 @@ pub fn build_with_registry(
         )) as Arc<dyn AutomationTick>
     });
     let app = Arc::new(App {
+        native_queue,
         authority: authority.clone(),
         instance: instance.clone(),
         harness: harness.clone(),

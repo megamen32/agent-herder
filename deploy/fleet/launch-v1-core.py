@@ -216,6 +216,8 @@ def prepare(selector):
     if new_authorities:
         env['AGENT_HERDER_MIGRATION_NEW_AUTHORITIES'] = json.dumps(sorted(new_authorities), separators=(',', ':'))
     env.update(process_env)
+    if 'resource_bridge' in manifest:
+        env['HERDER_RESOURCE_BRIDGE_BIN'] = manifest['resource_bridge']
     env['HERDER_NATIVE_COMMAND'] = manifest['core']
     return argv, env, {
         'manifest': str(manifest_path), 'manifest_sha256': config['manifest_sha256'],
