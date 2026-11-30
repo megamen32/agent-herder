@@ -1,0 +1,241 @@
+use super::{Question, Record, Result, Scope};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use std::path::Path;
+
+pub struct Store(Connection);
+
+impl Store {
+    /// Independent package database alongside the protected owner authority.
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path).map_err(|_| "human_request_store_unavailable")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS requests (
+            id TEXT PRIMARY KEY, scope TEXT NOT NULL, creation_key TEXT NOT NULL,
+            question TEXT NOT NULL, resolution TEXT, receipt TEXT,
+            UNIQUE(scope, creation_key));
+            CREATE TABLE IF NOT EXISTS request_waits(
+                request_id TEXT PRIMARY KEY, wait_id TEXT NOT NULL, timed_out INTEGER NOT NULL DEFAULT 0)",
+        )
+        .map_err(|_| "human_request_store_unavailable")?;
+        Ok(Self(db))
+    }
+
+    pub fn create(&self, scope: &Scope, key: &str, question: &Question) -> Result<Record> {
+        if key.is_empty()
+            || key.len() > 4096
+            || question.question.trim().is_empty()
+            || question.question.len() > 4096
+        {
+            return Err("invalid_request");
+        }
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let body = serde_json::to_string(question).map_err(|_| "invalid_question")?;
+        let tx = self
+            .0
+            .unchecked_transaction()
+            .map_err(|_| "store_unavailable")?;
+        let id: String = tx
+            .query_row(
+                "INSERT INTO requests(id,scope,creation_key,question)
+             VALUES(lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-8'||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6))),?1,?2,?3)
+             ON CONFLICT(scope,creation_key) DO UPDATE SET creation_key=excluded.creation_key
+             WHERE question=excluded.question RETURNING id",
+                params![namespace, key, body],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| "store_unavailable")?
+            .ok_or("idempotency_conflict")?;
+        tx.commit().map_err(|_| "store_unavailable")?;
+        self.get(scope, &id)
+    }
+
+    pub fn get(&self, scope: &Scope, id: &str) -> Result<Record> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let (body, resolution, receipt, expired): (String, Option<String>, Option<String>,bool) = self
+            .0
+            .query_row(
+                "SELECT question,resolution,receipt,EXISTS(SELECT 1 FROM request_waits WHERE request_id=id AND timed_out=1) FROM requests WHERE scope=?1 AND id=?2",
+                params![namespace, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(|_| "store_unavailable")?
+            .ok_or("request_not_found")?;
+        Ok(Record {
+            request_id: id.into(),
+            question: serde_json::from_str(&body).map_err(|_| "store_unavailable")?,
+            status: if expired {
+                "cancelled"
+            } else if receipt.is_some() {
+                "resumed"
+            } else if resolution.is_some() {
+                "resuming"
+            } else {
+                "pending"
+            }
+            .into(),
+            resolution_ref: resolution,
+            receipt: receipt
+                .map(|s| serde_json::from_str(&s))
+                .transpose()
+                .map_err(|_| "store_unavailable")?,
+        })
+    }
+
+    /// Commit the first opaque reference before attempting keyed delivery.
+    pub fn admit(&self, scope: &Scope, id: &str, reference: &str) -> Result<Record> {
+        if reference.trim().is_empty()
+            || reference.len() > 512
+            || reference.chars().any(char::is_control)
+        {
+            return Err("invalid_resolution_ref");
+        }
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        self.0
+            .execute(
+                "UPDATE requests SET resolution=?3 WHERE scope=?1 AND id=?2 AND resolution IS NULL AND NOT EXISTS(SELECT 1 FROM request_waits WHERE request_id=?2 AND timed_out=1)",
+                params![namespace, id, reference],
+            )
+            .map_err(|_| "store_unavailable")?;
+        let record = self.get(scope, id)?;
+        if record.status == "cancelled" {
+            return Err("request_cancelled");
+        }
+        Ok(record)
+    }
+
+    /// Automation binds an exact scoped wait before it can claim a timeout.
+    pub fn bind_wait(&self, scope: &Scope, id: &str, wait: &str) -> Result<()> {
+        if wait.is_empty() {
+            return Err("invalid_wait");
+        }
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let changed=self.0.execute("INSERT INTO request_waits(request_id,wait_id)
+            SELECT id,?3 FROM requests WHERE scope=?1 AND id=?2
+            ON CONFLICT(request_id) DO UPDATE SET wait_id=excluded.wait_id WHERE wait_id=excluded.wait_id",
+            params![namespace,id,wait]).map_err(|_|"store_unavailable")?;
+        if changed != 1 {
+            return Err("wait_binding_conflict");
+        }
+        Ok(())
+    }
+
+    /// Returns true only when this wait owns the timeout, including its replay.
+    pub fn timeout_wait(&self, scope: &Scope, id: &str, wait: &str) -> Result<bool> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        let tx = self
+            .0
+            .unchecked_transaction()
+            .map_err(|_| "store_unavailable")?;
+        tx.execute(
+            "UPDATE request_waits SET timed_out=1 WHERE request_id=?2 AND wait_id=?3
+            AND EXISTS(SELECT 1 FROM requests WHERE scope=?1 AND id=?2 AND resolution IS NULL)",
+            params![namespace, id, wait],
+        )
+        .map_err(|_| "store_unavailable")?;
+        let won = tx
+            .query_row(
+                "SELECT w.timed_out FROM request_waits w JOIN requests r ON r.id=w.request_id
+            WHERE r.scope=?1 AND r.id=?2 AND w.wait_id=?3",
+                params![namespace, id, wait],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|_| "store_unavailable")?
+            .ok_or("wait_not_bound")?;
+        tx.commit().map_err(|_| "store_unavailable")?;
+        Ok(won)
+    }
+
+    pub fn confirm(&self, scope: &Scope, id: &str, receipt: &Value) -> Result<Record> {
+        let namespace = serde_json::to_string(scope).map_err(|_| "invalid_scope")?;
+        self.0.execute("UPDATE requests SET receipt=?3 WHERE scope=?1 AND id=?2 AND resolution IS NOT NULL AND receipt IS NULL",
+            params![namespace,id,receipt.to_string()]).map_err(|_| "store_unavailable")?;
+        self.get(scope, id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::human_request::Kind;
+    use serde_json::json;
+    #[test]
+    fn first_answer_and_exact_receipt_survive_restart_and_foreign_reads() {
+        let path = std::env::temp_dir().join(format!(
+            "herder-human-test-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let scope = Scope {
+            principal: "alice".into(),
+            generation: "g".into(),
+            instance: "i".into(),
+            session_ref: "s".into(),
+            native_session_id: "n".into(),
+        };
+        let question = Question {
+            kind: Kind::User,
+            question: "Continue?".into(),
+            incident_ref: Some("test-incident".into()),
+        };
+        let store = Store::open(&path).unwrap();
+        let id = store.create(&scope, "key", &question).unwrap().request_id;
+        assert_eq!(
+            store.create(&scope, "key", &question).unwrap().request_id,
+            id
+        );
+        let mut changed = question.clone();
+        changed.question = "Other?".into();
+        assert_eq!(
+            store.create(&scope, "key", &changed).unwrap_err(),
+            "idempotency_conflict"
+        );
+        store.bind_wait(&scope, &id, "wait-a").unwrap();
+        assert_eq!(
+            store.bind_wait(&scope, &id, "foreign").unwrap_err(),
+            "wait_binding_conflict"
+        );
+        let expired = store
+            .create(&scope, "second", &question)
+            .unwrap()
+            .request_id;
+        store.bind_wait(&scope, &expired, "wait-b").unwrap();
+        assert!(store.timeout_wait(&scope, &expired, "wait-b").unwrap());
+        assert!(store.timeout_wait(&scope, &expired, "wait-b").unwrap());
+        assert_eq!(
+            store.admit(&scope, &expired, "late").unwrap_err(),
+            "request_cancelled"
+        );
+        let canonical = "6944969d-ac29-5003-fba0-a545f0c2891c";
+        store.admit(&scope, &id, canonical).unwrap();
+        assert!(!store.timeout_wait(&scope, &id, "wait-a").unwrap());
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let foreign = Scope {
+            principal: "bob".into(),
+            ..scope.clone()
+        };
+        assert_eq!(store.get(&foreign, &id).unwrap_err(), "request_not_found");
+        assert_eq!(
+            store.admit(&foreign, &id, "different").unwrap_err(),
+            "request_not_found"
+        );
+        let pending = store.admit(&scope, &id, "different").unwrap();
+        assert_eq!(pending.status, "resuming");
+        assert_eq!(pending.resolution_ref.as_deref(), Some(canonical));
+        let receipt = json!({"native_id":"native-input","target":"n"});
+        store.confirm(&scope, &id, &receipt).unwrap();
+        drop(store);
+        let final_record = Store::open(&path).unwrap().get(&scope, &id).unwrap();
+        assert_eq!(final_record.status, "resumed");
+        assert_eq!(final_record.receipt, Some(receipt));
+        assert_eq!(final_record.question, question);
+        std::fs::remove_file(path).unwrap();
+    }
+}

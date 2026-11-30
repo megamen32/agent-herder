@@ -1,4 +1,6 @@
 //! Trusted owner composition for one pinned AHAP subprocess.
+#[path = "owner_human_request.rs"]
+pub(super) mod human_request;
 use super::{
     owner_launch::Ids,
     owner_policy::OwnerPolicy,
@@ -164,6 +166,9 @@ impl ApplicationPort for App {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let catalog::Request::HumanRequest(op) = request {
+                return Some(human_request::call(identity, op, &self.policy, &self.authority, self.delivery_mode, self.deliver.as_ref(), self.adapter.as_ref()).await);
+            }
             let request = request.into_owner_read();
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
