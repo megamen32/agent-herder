@@ -1981,7 +1981,7 @@ finally:
  os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
 "#).unwrap();
     let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
-    let result = Command::new("/usr/bin/python3").arg(driver).arg(binary)
+    let result = Command::new("/usr/bin/python3").env_remove("CODEX_THREAD_ID").arg(driver).arg(binary)
         .arg(&hung.profile).arg(&healthy.profile).arg(mode).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
 }
@@ -2120,7 +2120,7 @@ finally:
  p.wait(timeout=5)
 "#).unwrap();
     let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
-    let result = Command::new("/usr/bin/python3").arg(driver).arg(binary)
+    let result = Command::new("/usr/bin/python3").env_remove("CODEX_THREAD_ID").arg(driver).arg(binary)
         .arg(failure.unwrap_or("hang"))
         .args(fixtures.iter().map(|f| &f.profile)).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -2170,7 +2170,7 @@ for line in sys.stdin:
     let mut sessions=Vec::new(); let mut tasks=Vec::new();
     for restart in [false,true] {
         for f in [&a, &b] { let _ = fs::remove_file(f.root.join("parent-pid")); }
-        let mut child=Command::new(&binary).arg("--trusted-owner-profile").arg(&a.profile)
+        let mut child=Command::new(&binary).env_remove("CODEX_THREAD_ID").arg("--trusted-owner-profile").arg(&a.profile)
             .arg("--trusted-owner-profile").arg(&b.profile)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
         let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
@@ -2189,7 +2189,7 @@ for line in sys.stdin:
         for i in 0..2 {
             if !restart {
                 let create=call("tools/call",serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":format!("chatgpt-{i}"),"prompt":format!("account-{i}"),"request_key":"same-key"}}));
-                let task=create["result"]["taskId"].as_str().expect("create task").to_owned();
+                let task=create["result"]["taskId"].as_str().unwrap_or_else(|| panic!("missing create task: {create}")).to_owned();
                 let receipt=call("tasks/get",serde_json::json!({"taskId":task}));
                 assert_eq!(receipt["result"]["status"],"completed","{receipt}");
                 sessions.push(receipt["result"]["result"]["structuredContent"]["create"]["session_ref"].as_str().unwrap().to_owned());tasks.push(task);
@@ -2466,7 +2466,7 @@ for line in sys.stdin:
     assert_eq!(receipt,serde_json::from_slice::<serde_json::Value>(&second.stdout).unwrap());
     let session=receipt["session_ref"].as_str().unwrap();
     let read=|expected_visible:bool| {
-        let mut child=Command::new(binary).arg("--trusted-owner-profile").arg(&f.profile)
+        let mut child=Command::new(binary).env_remove("CODEX_THREAD_ID").arg("--trusted-owner-profile").arg(&f.profile)
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
         let meta=serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"enrollment-fixture","version":"1"}});

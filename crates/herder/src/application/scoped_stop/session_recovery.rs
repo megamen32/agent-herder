@@ -413,17 +413,6 @@ fn select_route(
         })
     };
     let alternate = find_alternate();
-    if stage == RecoveryStage::Fallback {
-        if alternate.is_none()
-            && native.same_route_retry(target, boundary) == SameRouteRetry::Hold
-        {
-            // Browser adapters expose no provider-switch capability and hold
-            // their own retry policy. Do not synthesize a fallback delivery.
-            return None;
-        }
-        return Some(alternate.unwrap_or(saved));
-    }
-
     let from_quota_failure = boundary.failure == RecoveryFailure::Quota;
     let throttled = boundary.failure == RecoveryFailure::Throttled;
     let same_route_retry = throttled.then(|| native.same_route_retry(target, boundary));
@@ -438,6 +427,23 @@ fn select_route(
     } else {
         Some(true)
     };
+    // The native turn itself positively reported exhaustion. An unknown
+    // observation cannot establish that the exhausted route has reset.
+    // A different authorized route still fails open on missing telemetry.
+    if from_quota_failure && primary != Some(true) {
+        return alternate;
+    }
+    if stage == RecoveryStage::Fallback {
+        if alternate.is_none()
+            && native.same_route_retry(target, boundary) == SameRouteRetry::Hold
+        {
+            // Browser adapters expose no provider-switch capability and hold
+            // their own retry policy. Do not synthesize a fallback delivery.
+            return None;
+        }
+        return Some(alternate.unwrap_or(saved));
+    }
+
     if primary == Some(false) {
         // A known exhausted primary route skips an unusable same-route probe
         // and uses a permitted alternate immediately. If none exists, the
@@ -445,9 +451,7 @@ fn select_route(
         return alternate;
     }
     let allowed = if from_quota_failure {
-        // An unknown quota is one permitted probe. A known exhausted quota
-        // still follows the configured wait policy.
-        wait && primary == Some(true) || primary.is_none()
+        wait && primary == Some(true)
     } else if throttled {
         match native.same_route_retry(target, boundary) {
             SameRouteRetry::Hold => false,
@@ -1384,7 +1388,7 @@ mod tests {
             select(&control, &boundary, RecoveryStage::Primary)
                 .unwrap()
                 .provider,
-            "saved"
+            "unknown-quota"
         );
         control.quota = Some(true);
         assert_eq!(
