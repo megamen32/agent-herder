@@ -662,7 +662,8 @@ pub fn build_with_registry(
             policy.clone(),
             "9999-12-31T23:59:59Z".into(),
         )
-        .map_err(|_| "invalid create policy")?;
+        .map_err(|_| "invalid create policy")?
+        .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
     let create = Arc::new(if harness == "codex" {
         create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
     } else { create });

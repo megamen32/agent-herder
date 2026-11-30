@@ -255,6 +255,10 @@ impl CodexControl {
             });
         };
         let thread_id = thread_id.to_owned();
+        if let Some(name)=&options.name{
+            state.connection.request("thread/name/set",json!({"threadId":thread_id,"name":name}),self.timeout)
+                .map_err(|_|SubmitError::OutcomeUnknown{receipt:None,reason:"thread name not confirmed".into()})?;
+        }
         // Before the first turn Codex may not have persisted a rollout to resume.
         // Its thread/start response already contains the effective initial settings.
         let initial = crate::domain::turn_settings::TurnSettings {

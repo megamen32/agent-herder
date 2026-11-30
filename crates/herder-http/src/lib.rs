@@ -2,6 +2,7 @@
 //! configured here; the embedding owner must supply both over trusted channels.
 #[cfg(unix)]
 pub mod authority_channel;
+pub mod fleet_api;
 use axum::{
     Router,
     extract::{Request, State},
@@ -204,6 +205,7 @@ pub fn router(
     let challenge = bearer_challenge(&policy).unwrap_or_else(|| HeaderValue::from_static("Bearer"));
     Router::new()
         .nest_service("/mcp", service)
+        .merge(fleet_api::routes())
         .layer(middleware::from_fn_with_state(
             AuthState {
                 authority,

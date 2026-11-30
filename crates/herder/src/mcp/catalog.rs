@@ -136,7 +136,7 @@ catalog! {
     "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas"], mutate: [] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
     "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot", "status"], mutate: ["archive", "register", "workspace"] },
-    "create" => Create(Create) { read: [], mutate: ["create"] },
+    "create" => Create(Create) { read: [], mutate: ["create","named"] },
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
     "stop" => Stop(Stop) { read: [], mutate: ["stop"] },
@@ -258,6 +258,7 @@ actions!(Session {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Create {
+    Named { instance_ref:String, name:String, cwd:String, model:Option<String>, #[serde(rename="reasoningEffort")] reasoning_effort:Option<String>, #[serde(rename="serviceTier")] service_tier:Option<String> },
     Create {
         /// Notify the authenticated parent after a terminal turn, or opt out with "none".
         on_complete: Option<OnComplete>,
