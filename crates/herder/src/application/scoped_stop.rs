@@ -3,6 +3,8 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("scoped HumanStop gate requires supported Unix inode semantics");
 
+#[path = "../adapters/zcode/control.rs"]
+pub mod zcode_queue;
 pub mod archive;
 pub mod attribution;
 pub mod automation;
