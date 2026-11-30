@@ -27,6 +27,9 @@ pub mod adapters {
     }
 }
 pub mod application {
+    pub mod claude_web_parent;
+    pub mod completion_message;
+    pub mod completion;
     pub mod delivery_keys;
     pub mod interface_quota;
     pub mod list;

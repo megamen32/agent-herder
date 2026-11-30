@@ -14,7 +14,7 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt,
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
-struct MultiOwner { bindings: Vec<BoundOwner>,
+struct MultiOwner { bindings: Arc<Vec<BoundOwner>>,
 }
 fn unavailable() -> ErrorData { ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None) }
 fn denied(code: &str) -> CallToolResponse {
@@ -38,7 +38,7 @@ impl MultiOwner {
     }
     fn by_session(&self, session: &str) -> Result<&BoundOwner, ErrorData> {
         let mut found = None;
-        for binding in &self.bindings {
+        for binding in self.bindings.iter() {
             let policy = &binding.policy;
             if policy.session_read_grant(&policy.principal, &binding.instance, &SessionRef(session.into()),
                 )
@@ -64,7 +64,7 @@ impl MultiOwner {
         // every owner still applies its own exact ACL and authority checks.
         let mut winner = None;
         let mut first_error = None;
-        for binding in &self.bindings {
+        for binding in self.bindings.iter() {
             let response = binding.server.call_tool(request.clone(), ctx.clone()).await?;
             let successful = matches!(
                 &response,
@@ -133,7 +133,7 @@ impl ServerHandler for MultiOwner {
             };
             let host = args.and_then(|a| a.get("hostId")).and_then(Value::as_str);
             let mut selected = None;
-            for binding in &self.bindings {
+            for binding in self.bindings.iter() {
                 if host.is_some_and(|h| {
                     canonical_host_id(h) != canonical_host_id(&binding.instance.node.0)
                 }) {
@@ -252,7 +252,7 @@ impl ServerHandler for MultiOwner {
             };
             let mut mapped=Vec::new();let mut count=0usize;let mut observed=None;let mut blocking_unmapped=None;
             let mut migration_authorities=Vec::new();
-            for binding in &self.bindings{
+            for binding in self.bindings.iter(){
                 if binding.harness!=harness || node_ref.as_ref().is_some_and(|n|n!=&binding.instance.node.0){continue;
                 }
                 count+=1;
@@ -300,7 +300,7 @@ impl ServerHandler for MultiOwner {
             if let Some(rule_ref)=args.and_then(|a|a.get("rule_ref")).and_then(Value::as_str) {
                 if rule_ref.starts_with("process-rule:") || rule_ref.starts_with("wait-rule:") || rule_ref.starts_with("autopilot-rule:") {
                     let mut selected=None;
-                    for binding in &self.bindings {
+                    for binding in self.bindings.iter() {
                         if let Some(pilot)=&binding.autopilot
                             && pilot.owns_rule(rule_ref).map_err(|_|unavailable())? {
                             if selected.is_some(){return Ok(denied("ambiguous_automation_rule"));
@@ -430,7 +430,7 @@ impl ServerHandler for MultiOwner {
             return self.bindings[0].server.get_task(request, ctx).await;
         }
         let mut owner = None;
-        for binding in &self.bindings {
+        for binding in self.bindings.iter() {
             if binding.server.has_task(&request.task_id).map_err(|_| unavailable())? {
                 if owner.is_some() { return Err(unavailable()); }
                 owner = Some(binding);
@@ -490,6 +490,8 @@ pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error:
 pub(super) async fn serve_bindings(
     bindings: Vec<BoundOwner>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let bindings = Arc::new(bindings);
+    super::owner_callbacks::start(Arc::downgrade(&bindings));
     MultiOwner { bindings }
         .serve(rmcp::transport::stdio())
         .await?

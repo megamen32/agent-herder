@@ -168,7 +168,7 @@ where
     P: FreshSessionGrantPolicy,
 {
     create_with_options(authority, identity, grants, creator, issuer, generations, reader, delivery,
-        policy, request, &super::CodexCreateOptions::default(),
+        policy, request, &super::CodexCreateOptions::default(), false,
     ).await
 }
 
@@ -184,6 +184,7 @@ pub(super) async fn create_with_options<'a, C, I, G, N, D, P>(
     policy: &P,
     request: CreateRequest<'a, impl Into<SendPayload<'a>>>,
     options: &super::CodexCreateOptions,
+    callback_disabled: bool,
 ) -> Result<CreatePromptOutcome, GateError>
 where
     C: BoundedFreshRootCreate,
@@ -238,7 +239,7 @@ where
             match create {
                 CreateResult::Created(session) => {
                     let caller = authority.caller_session().cloned();
-                    let _ = authority.record_attribution(&session.0, caller.as_ref(), None);
+                    let _ = authority.record_attribution(&session.0, caller.as_ref(), None, callback_disabled);
                     session
                 }
                 CreateResult::DefinitelyNotSent => {

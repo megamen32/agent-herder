@@ -788,6 +788,8 @@ fn build_owner(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {
+        callback_mode: Some(catalog::DeliveryMode::Start),
+        callback_control: Some(control.create.share_native_control()),
         adapter_available: true,
         autopilot,
         harness: "codex".into(),

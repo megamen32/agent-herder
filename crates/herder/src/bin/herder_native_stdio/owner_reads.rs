@@ -634,7 +634,7 @@ fn session_read_grant(
 /// Open a read snapshot only from the pinned, private authoritative store.
 /// Its SQL rows are candidates, not grants; every returned binding is resolved
 /// again by the existing policy and scoped authority before any native fetch.
-fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
+pub(super) fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
     let dm = std::fs::symlink_metadata(&policy.db).map_err(|_| "scope_unavailable")?;
     let gm = std::fs::symlink_metadata(&policy.gate).map_err(|_| "scope_unavailable")?;
     if !dm.is_file()

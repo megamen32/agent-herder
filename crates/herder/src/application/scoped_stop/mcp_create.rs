@@ -108,7 +108,7 @@ where
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let catalog::Request::Create(catalog::Create::Create {
-                settings,
+                on_complete, settings,
                 instance_ref,
                 project_ref, model, reasoning_effort, service_tier,
                 prompt,
@@ -279,7 +279,7 @@ where
                             specification: payload,
                             now: &now,
                             retain_until: &retain,
-                        }, &options,
+                        }, &options, on_complete == Some(catalog::OnComplete::None),
                     ))?;
                 authority
                     .record_create_task(

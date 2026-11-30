@@ -164,6 +164,8 @@ pub(super) fn build(
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        callback_mode: None,
+        callback_control: None,
         adapter_available: false,
         autopilot: None,
         harness,

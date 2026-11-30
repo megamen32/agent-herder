@@ -238,6 +238,8 @@ actions!(Session {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Create {
     Create {
+        /// Notify the authenticated parent after a terminal turn, or opt out with "none".
+        on_complete: Option<OnComplete>,
         settings: Option<crate::domain::turn_settings::TurnSettings>,
         instance_ref: String,
         #[serde(alias = "cwd")]
@@ -252,6 +254,9 @@ pub enum Create {
         request_key: String,
     },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OnComplete { NotifyParent, None }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {

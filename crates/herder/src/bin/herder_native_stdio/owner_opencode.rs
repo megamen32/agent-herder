@@ -441,6 +441,8 @@ impl ApplicationPort for App {
     }
 }
 pub struct BoundOwner {
+    pub(super) callback_mode: Option<catalog::DeliveryMode>,
+    pub(super) callback_control: Option<Arc<herder::adapters::codex::control::CodexControl>>,
     pub adapter_available: bool,
     pub autopilot: Option<Arc<herder::application::scoped_stop::session_autopilot::SessionAutopilot>>,
     pub harness: String,
@@ -789,6 +791,8 @@ pub fn build_with_registry(
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        callback_mode: automatic_continuation.then_some(if delivery_mode == SendMode::Start { catalog::DeliveryMode::Start } else { catalog::DeliveryMode::Queue }),
+        callback_control: None,
         adapter_available: true,
         autopilot: None,
         session_recovery,
@@ -805,6 +809,27 @@ pub fn build_with_registry(
 }
 
 impl BoundOwner {
+    pub(super) fn prepare_callback_parent(&self, target: &SessionAddress) -> Result<(), &'static str> {
+        if target.instance != self.instance || !self.adapter_available { return Err("parent_unavailable"); }
+        let (reference, resolved, _) = super::owner_reads::authorize_reference(
+            &self.identity, &self.policy, &self.instance, &target.native_session_id)?;
+        if resolved != *target { return Err("parent_mismatch"); }
+        let read = self.policy.session_read_grant(&self.policy.principal, &self.instance, &reference)
+            .map_err(|_| "policy_unavailable")?.ok_or("unauthorized")?;
+        let write = self.policy.session_write_grant(&self.policy.principal, &self.instance, &reference)
+            .map_err(|_| "policy_unavailable")?.ok_or("unauthorized")?;
+        self.identity.authorize(&[write], &PrivateResource::Session(reference.clone()), Action::Write)
+            .map_err(|_| "unauthorized")?;
+        let authority = ScopedAuthority::new(self.policy.db.clone(), self.policy.gate.clone(), self.policy.generation.clone())
+            .map_err(|_| "scope_unavailable")?;
+        if authority.human_stop_held(&self.identity, &[read], &reference, &self.instance)
+            .map_err(|_| "scope_unavailable")? { return Err("parent_stopped"); }
+        if let Some(control) = &self.callback_control {
+            control.reattach_callback_parent(target).map_err(|_| "parent_reattach_unavailable")?;
+        }
+        Ok(())
+    }
+
     pub fn driver_owner(&self) -> AutomationOwner {
         if !self.adapter_available {
             return AutomationOwner::new(self.identity.clone(), vec![]);

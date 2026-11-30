@@ -1,5 +1,7 @@
 //! SEP-2663 bridge around the ordinary NativeServer; no independent task store.
 use crate::{
+    mcp::catalog,
+    domain::address::SessionRef,
     application::scoped_stop::ScopedAuthority,
     auth::identity::{ConnectionIdentity, Grant},
     mcp::transport::{ApplicationPort, NativeServer},
@@ -15,6 +17,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use std::{borrow::Cow, sync::Arc};
+use sha2::{Digest, Sha256};
 
 pub struct ScopedTaskServer {
     inner: NativeServer,
@@ -74,6 +77,87 @@ impl ScopedTaskServer {
     ) -> Self {
         self.create_policy = Some(policy);
         self
+    }
+
+    /// Deliver one parent wake through the same authorized application path
+    /// used by ordinary clients. The stable key is derived from the child
+    /// event and parent identity so a crashed attempt never replays; the
+    /// ledger already rejects changed content under a reused key.
+    pub async fn callback_deliver(
+        &self,
+        parent: &SessionRef,
+        key: &str,
+        message: &str,
+        mode: catalog::DeliveryMode,
+    ) -> Result<Value, &'static str> {
+        let request_key = format!(
+            "callback:{}",
+            Sha256::digest(key.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+        let request = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            attachments: None,
+            session_ref: parent.0.clone(),
+            message: message.to_owned(),
+            mode,
+            request_key,
+            sender: None,
+        });
+        let dispatched = catalog::Dispatched {
+            request,
+            access: catalog::Access::Mutate,
+        };
+        // Reuse the same isolated application path the inner server uses,
+        // including the owner admission slots, timeouts and no-replay fence.
+        let result = match self.inner.call_application_entry(dispatched).await {
+            Some(result) => result,
+            None => return Err("delivery_unavailable"),
+        };
+        if result.is_error == Some(true) {
+            let code = result
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("delivery_refused");
+            return Err(match code {
+                "idempotency_conflict" => "idempotency_conflict",
+                "delivery_blocked" => "delivery_blocked",
+                "legacy_migration_quarantined" => "legacy_migration_quarantined",
+                _ => "delivery_refused",
+            });
+        }
+        let handle = result.structured_content.as_ref().ok_or("missing_delivery_task")?;
+        let (id, false) = Self::task_id(handle).ok_or("missing_delivery_task")? else {
+            return Err("invalid_delivery_task");
+        };
+        self.reconcile_task(id).await;
+        let Some(task) = self.task_result(id, false).map_err(|_| "task_unavailable")? else {
+            return Err("task_unavailable");
+        };
+        let TaskPayload::Completed { result } = task.task.payload else {
+            return Err("delivery_unconfirmed");
+        };
+        let result = serde_json::from_value::<CallToolResult>(Value::Object(result))
+            .map_err(|_| "invalid_delivery_result")?;
+        result.structured_content.filter(|receipt| result.is_error != Some(true) && receipt["outcome"] == "confirmed")
+            .ok_or("delivery_unconfirmed")
+    }
+
+    async fn reconcile_task(&self, id: &str) {
+        if let Some(reconciler) = &self.reconciler {
+            let reconciler = reconciler.clone();
+            let identity = self.identity.clone();
+            let grants = self.grants.clone();
+            let task_id = id.to_owned();
+            let policy = self.create_policy.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                reconciler.reconcile(identity, grants, task_id, policy)
+            }).await;
+        }
     }
 
     fn task_id(content: &Value) -> Option<(&str, bool)> {
@@ -202,17 +286,7 @@ impl ServerHandler for ScopedTaskServer {
         // durable task before returning, then project its completed tool
         // result into the normal `tools/call` envelope. The reconciler only
         // reads native evidence and never submits a second mutation.
-        if let Some(reconciler) = &self.reconciler {
-            let reconciler = reconciler.clone();
-            let identity = self.identity.clone();
-            let grants = self.grants.clone();
-            let task_id = id.to_owned();
-            let policy = self.create_policy.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                reconciler.reconcile(identity, grants, task_id, policy)
-            })
-            .await;
-        }
+        self.reconcile_task(id).await;
         Ok(Self::ordinary_result(
             self.task_result(id, is_create).ok().flatten(),
             id,
@@ -223,17 +297,7 @@ impl ServerHandler for ScopedTaskServer {
         request: GetTaskParams,
         _ctx: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
-        if let Some(reconciler) = &self.reconciler {
-            let reconciler = reconciler.clone();
-            let identity = self.identity.clone();
-            let grants = self.grants.clone();
-            let task_id = request.task_id.clone();
-            let policy = self.create_policy.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                reconciler.reconcile(identity, grants, task_id, policy)
-            })
-            .await;
-        }
+        self.reconcile_task(&request.task_id).await;
         match self.authority.current_task_read_grants(
             &self.identity,
             &self.grants,

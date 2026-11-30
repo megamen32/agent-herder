@@ -18,6 +18,8 @@ pub const MAX_SESSIONS: usize = 512;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AttributionRecord {
+    #[serde(default)]
+    pub callback_disabled: bool,
     pub created_by_session: Option<DeliveryPeer>,
     pub parent_session: Option<DeliveryPeer>,
     pub first_delivered_by_session: Option<DeliveryPeer>,
@@ -93,6 +95,7 @@ impl ScopedAuthority {
         session_ref: &str,
         caller: Option<&DeliveryPeer>,
         fallback_label: Option<&str>,
+        callback_disabled: bool,
     ) -> Result<(), ()> {
         if session_ref.is_empty()
             || session_ref.len() > 4096
@@ -104,6 +107,7 @@ impl ScopedAuthority {
         }
         let created = caller.cloned();
         let record = AttributionRecord {
+            callback_disabled,
             created_by_session: created.clone(),
             parent_session: created,
             first_delivered_by_session: None,
@@ -170,6 +174,7 @@ impl ScopedAuthority {
                 parent_session: caller.cloned(),
                 first_delivered_by_session: None,
                 created_by_label: None,
+            callback_disabled: false,
             };
             connection
                 .execute(
@@ -200,6 +205,7 @@ impl ScopedAuthority {
             parent_session: None,
             first_delivered_by_session: caller,
             created_by_label: None,
+            callback_disabled: false,
         };
         connection
             .execute(
@@ -243,6 +249,7 @@ impl ScopedAuthority {
             parent_session: None,
             first_delivered_by_session: None,
             created_by_label: None,
+            callback_disabled: false,
         };
         let mut found = false;
         for key in [CREATE_KEY, DELIVER_KEY] {
@@ -259,6 +266,7 @@ impl ScopedAuthority {
                 serde_json::from_str(&raw).map_err(|_| "invalid_attribution_store")?;
             found = true;
             if key == CREATE_KEY {
+                record.callback_disabled = value.callback_disabled;
                 record.created_by_session = value.created_by_session;
                 record.parent_session = value.parent_session;
                 record.created_by_label = value.created_by_label;
@@ -296,5 +304,14 @@ mod tests {
             let found = selected(scope,caller.map(peer).as_ref(),&rows);
             assert_eq!(found,expected.into_iter().map(String::from).collect());
         }
+    }
+}
+
+impl ScopedAuthority {
+    /// Fence each short outbox transaction with the configured generation.
+    /// No network or harness call may run while this closure holds the gate.
+    pub fn callback_store<T>(&self, f: impl FnOnce(crate::store::Writer) -> T) -> Result<T, &'static str> {
+        let (_gate, writer) = self.lock().map_err(|_| "callback_store_busy")?;
+        Ok(f(writer))
     }
 }
