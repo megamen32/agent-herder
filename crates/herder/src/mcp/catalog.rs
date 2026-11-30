@@ -721,6 +721,11 @@ mod tests {
             ("automation", json!({"action":"cancel_execution","rule_ref":"r","request_key":"k"}), Access::Mutate,
             ),
             ("resource", json!({"action":"list"}), Access::Read),
+            ("resource", json!({"action":"acquire","resource_ref":"r","holder":"owner"}), Access::Mutate),
+            ("resource", json!({"action":"heartbeat","resource_ref":"r","holder":"owner"}), Access::Mutate),
+            ("resource", json!({"action":"lease_release","resource_ref":"r","holder":"owner"}), Access::Mutate),
+            ("resource", json!({"action":"status","resource_ref":"r"}), Access::Read),
+            ("resource", json!({"action":"cancel","resource_ref":"r","queue_id":"q"}), Access::Mutate),
             (
                 "resource",
                 json!({"action":"get","resource_ref":"r"}),
