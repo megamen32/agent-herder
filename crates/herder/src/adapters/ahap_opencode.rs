@@ -1,6 +1,8 @@
 //! Generic client of existing TypeScript AHAP adapters (historical OpenCode name).
 //! This module owns no ledger; the scoped authority persists intents/receipts.
 mod browser_interrupt;
+#[path = "zcode/recovery.rs"]
+mod admission_readback;
 
 use crate::{
     adapters::{ahap::{AhapClient, AhapError}, browser::RecoveryInput},
@@ -397,7 +399,9 @@ impl AhapOpenCode {
             || result
                 .pointer("/meta/automationStop")
                 .is_some_and(Value::is_object);
-        let observed_status = if result
+        let unloaded_zcode = self.policy.harness == "zcode"
+            && result.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false);
+        let observed_status = if unloaded_zcode || result
             .pointer("/meta/nativeStateObserved")
             .and_then(Value::as_bool)
             == Some(false)
@@ -1037,23 +1041,7 @@ impl NativeSessionReader for AhapOpenCode {
         if !self.matches(target) || !valid_native_id(&key.0) {
             return Err(ReadError("invalid admission recovery binding".into()));
         }
-        let session = self.raw_call("getSession", json!({"id": target.native_session_id}))?;
-        if session.get("id").and_then(Value::as_str) != Some(target.native_session_id.as_str())
-            || session.get("harness").and_then(Value::as_str) != Some(self.policy.harness.as_str())
-        {
-            return Err(ReadError("AHAP session identity mismatch".into()));
-        }
-        let messages = if self.policy.harness == "claude"
-            || (self.native_browser() && (self.policy.harness == "zai"
-                || self.capabilities()["nativeProtocol"] == "herder-extension"))
-        {
-            self.raw_call(
-                "getSessionMessages",
-                json!({"id":target.native_session_id, "limit":200, "recoverInputId":key.0}),
-            )?
-        } else {
-            self.messages(target, 200)?
-        };
+        let messages = admission_readback::read_messages(self, target, key)?;
         Ok(recovered_message_id(
             &messages,
             &target.native_session_id,
@@ -1308,6 +1296,7 @@ for line in sys.stdin:
   if mode=='cold_catalog_stale':stamp-=60000
   if mode=='cold_catalog_future':stamp+=60000
   v={'id':session,'harness':harness,'status':'stopped' if mode.startswith('cold_catalog_') else 'error','meta':{'nativeLoaded':mode=='cold_catalog_loaded','nativeStateObserved':mode=='cold_catalog_observed','humanStop':mode in ('cold_stopped','cold_catalog_human_stop'),'nativeColdContinuation':{'contract':'cold-queue-subscription-v1','state':'cold_preparable','sessionId':session if mode not in ('cold_invalid','cold_catalog_invalid') else 'wrong','fingerprint':'a'*64,'observedAtMs':stamp}}}
+  if mode=='cold_unloaded_idle':v={'id':session,'harness':harness,'status':'idle','meta':{'nativeLoaded':False}}
   if mode=='cold_catalog_user_cancelled':v['meta']['nativeLastTurn']={'cancelledByUser':True}
   if mode=='cold_catalog_automation_stop':v['meta']['automationStop']=True
   if mode=='cold_catalog_automation_hold':v['meta']['automationStop']={'reason':'user'}
@@ -1317,13 +1306,14 @@ for line in sys.stdin:
   with open(os.environ['TRACE']+'.wire','a') as f:f.write(json.dumps(p)+'\n')
   if harness=='opencode' and not automatic:assert p['options']['start'] and p['options']['queue'] is False
   else:assert p['options']['queue'] is True and 'start' not in p['options']
+  if os.environ['MODE']=='zcode_eof':sys.exit(0)
   if os.environ['MODE']=='cold_unknown':v={'ok':False,'admissionUnknown':True,'inputId':'key'}
   elif os.environ['MODE']=='runner_receipt':v={'ok':True,'admitted':True,'pending':True,'inputId':'agent-herder:auto:key'}
   elif os.environ['MODE']=='missing':v={'ok':True,'admitted':True}
   else:v={'ok':True,'admitted':True,'nativeInputMessageId':native_id}
  elif m=='getSessionMessages':
   v=[{'id':native_id,'role':'user','text':'hi','inputId':'key'}]
-  if os.environ['MODE']=='recovery':v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
+  if os.environ['MODE']=='recovery' or os.environ['MODE']=='zcode_eof' and os.path.exists(os.environ['TRACE']+'.wire'):v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
@@ -1832,6 +1822,26 @@ for line in sys.stdin:
             ),
             Some("msg_mwfieii0_d643363f-cb40-4f1d-a28f-570d5ee3a54c".into())
         );
+    }
+
+    #[tokio::test]
+    async fn zcode_unloaded_idle_requires_cold_proof() {
+        let (_fixture, port) = setup_with_policy("cold_unloaded_idle", "zcode", SendMode::Queue, "cold").unwrap();
+        let address = SessionAddress { instance: port.instance.clone(), native_session_id: "cold".into() };
+        assert_eq!(port.snapshot(&address).await.unwrap().activity, SessionActivity::Unknown);
+    }
+
+    #[tokio::test]
+    async fn zcode_recovers_original_queue_after_runner_eof() {
+        let (fixture, port) = setup_with_policy("zcode_eof", "zcode", SendMode::Queue, "existing").unwrap();
+        let address = SessionAddress { instance: port.instance.clone(), native_session_id: "existing".into() };
+        let key = RequestKey("key".into());
+        let plan = DispatchPlan { target: address.clone(), mode: SendMode::Queue, expected_turn: None };
+        assert!(matches!(port.submit_bounded(plan, "hi", &key), Err(SubmitError::OutcomeUnknown { .. })));
+        let receipt = port.recover_admission(&address, &key).await.unwrap().unwrap();
+        assert!(matches!(port.reconcile(&receipt).await.unwrap(), Observation::Confirmed { .. }));
+        let trace = fs::read_to_string(fixture.0.join("trace")).unwrap();
+        assert_eq!(trace.lines().filter(|method| *method == "sendMessage").count(), 1);
     }
 
     #[tokio::test]

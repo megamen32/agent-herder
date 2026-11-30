@@ -5074,3 +5074,34 @@ fn migration_fixture_connection(f:&Fixture)->Connection{
         FunctionFlags::SQLITE_UTF8|FunctionFlags::SQLITE_DETERMINISTIC,|_|Ok(3)).unwrap();
     connection
 }
+
+#[test]
+fn zcode_queue_resume_recovers_only_its_own_intent_and_obeys_human_stop() {
+    use herder::application::scoped_stop::zcode_queue::QueueAdmission;
+    let f = Fixture::new();
+    create(&f);
+    let authority = f.authority();
+    let session = SessionRef("issued".into());
+    let prepare = |key, rev, addr: &SessionAddress| authority.prepare_zcode_queue(
+        &identity(), &grants()[0], &session, addr, "scope-1", key, rev,
+    );
+    let mut foreign = address();
+    foreign.instance.node.0 = "other".into();
+    assert!(prepare("resume", 9, &foreign).is_err());
+    {
+        let QueueAdmission::Pending(mut first) = prepare("resume", 9, &address()).unwrap() else { panic!("expected admission") };
+        assert!(first.allow_send);
+        assert_eq!(first.dispatch_epoch, None);
+        first.mark_dispatch("epoch").unwrap();
+    }
+    assert!(prepare("resume", 10, &address()).is_err());
+    let QueueAdmission::Pending(mut replay) = prepare("resume", 9, &address()).unwrap() else { panic!("expected reconciliation") };
+    assert_eq!(replay.dispatch_epoch.as_deref(), Some("epoch"));
+    assert!(replay.mark_dispatch("other").is_err());
+    let result = serde_json::json!({"outcome":"accepted"});
+    replay.finish(&result, true).unwrap();
+    assert!(matches!(prepare("resume", 9, &address()),Ok(QueueAdmission::Stored(v)) if v == result));
+    authority.stop(&identity(), &grants(), "session:issued", "manual", "later").unwrap();
+    let QueueAdmission::Pending(stopped) = prepare("second", 11, &address()).unwrap() else { panic!("expected guarded attempt") };
+    assert!(!stopped.allow_send);
+}

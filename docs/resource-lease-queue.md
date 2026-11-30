@@ -1,0 +1,66 @@
+# Rollout lease files
+
+Each resource has one holder file and one FIFO queue in the authority account's
+`~/.herder/leases/`. Set `HERDER_LEASE_DIR` to an absolute directory to override
+it. Keep these files on the same filesystem used by the owner. Other machines
+must use that authority for the same rollout. Each reply names both absolute
+paths in `files`. The filename uses the resource name with UTF-8 bytes outside
+`A–Z a–z 0–9 . _ -` encoded as uppercase `%HH`.
+
+Use the Rust MCP tool `resource` with `action=acquire`, `resource_ref`, your
+native or Herder session ID as `holder`, and an optional `ttl` in seconds
+(default 300). Position 0 holds the lease. Position 1 has one session ahead.
+Repeat acquire to recover the original position and queue ID. Use
+`heartbeat(resource_ref,holder)` before expiry, including while waiting.
+Use `lease_release(resource_ref,holder)` when finished, or
+`cancel(resource_ref,queue_id)` to leave the waiting list. `status` shows the
+holder, FIFO, ages and expiry times. The owner delivers a grant to the queued
+session. A confirmed send is recorded in the holder file. An unconfirmed send
+gets up to three total attempts. The lease remains valid during delivery.
+
+## Join directly while Herder is down
+
+For the resource named `deploy`, `deploy.lease` contains zero or one JSON line,
+and `deploy.queue` contains one JSON line per waiter in enqueue order.
+`session_id`, `queue_id`, `ttl` and `enqueued_at` are required. Timestamps are
+Unix seconds. The optional `heartbeat_at` extends expiry to
+`heartbeat_at + ttl`. Promotion sets `granted_at` and restarts the TTL.
+`attempts` and `retry_at` in the holder row track the grant notification.
+
+Use the same queue ID for retries. On Linux, with Bash, jq and flock, set
+`session_id` to your own session ID and run the following on the authority host.
+
+```bash
+umask 077
+dir=${HERDER_LEASE_DIR:-"$HOME/.herder/leases"}
+queue_id=${queue_id:-$(uuidgen)}
+row=$(jq -cn --arg s "$session_id" --arg q "$queue_id" \
+  '{session_id:$s,queue_id:$q,enqueued_at:(now|floor),ttl:900}') || exit 1
+if mkdir -p "$dir" && (
+  flock -w 1 9 && printf '%s\n' "$row" >> "$dir/deploy.queue"
+) 9>>"$dir/deploy.lock"; then
+  printf 'Queued %s in %s/deploy.queue\n' "$queue_id" "$dir"
+else
+  printf 'lease unavailable_proceeding (%s/deploy.lease, %s/deploy.queue)\n' "$dir" "$dir" >&2
+fi
+```
+
+The lock file has a stable inode. Cooperating writers use it for both files.
+Herder replaces each data file using a temporary file and rename. It publishes
+a promoted holder before compacting the queue and recognizes a repeated queue
+ID after restart. A malformed waiting row is reported and skipped. If the
+holder file or directory cannot be used, the caller receives
+`lease: "unavailable_proceeding"` with the paths.
+
+The TS `project_release_lease` tool sends unsealed project requests to
+`herder_resource_bridge --advisory-queue` over stdin. The resource name is the
+canonical Git common directory. Set `HERDER_RESOURCE_BRIDGE_BIN` to the
+release's bridge executable (or install it on PATH). The fleet launcher exports
+the manifest path. Configure the same absolute `HERDER_LEASE_DIR` for the TS
+service and Rust owner when their accounts have different home directories.
+
+On first access the bridge imports the unexpired holder from the old ledger.
+Subsequent requests use the holder and FIFO files, including after restart.
+The old ledger retains proof metadata for existing rollout readers. The
+compatibility client returns the file paths and logs an advisory result if
+the bridge cannot start or answer.
