@@ -14,6 +14,9 @@ use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt,
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
+#[path = "owner_fleet.rs"]
+mod owner_fleet;
+
 struct MultiOwner { bindings: Arc<Vec<BoundOwner>>,
 }
 fn unavailable() -> ErrorData { ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None) }
@@ -393,12 +396,9 @@ impl ServerHandler for MultiOwner {
             if result.is_error == Some(true) {
                 let code = result.structured_content.as_ref()
                     .and_then(|error| error.get("code")).and_then(Value::as_str);
-                let unavailable = matches!(code, Some("node_busy" | "owner_busy" |
-                    "owner_read_timeout" | "owner_read_cooling_down"))
-                    || (field == "sessions" && code == Some("source_unavailable"));
-                if !binding.adapter_available || unavailable {
+                if owner_fleet::optional_read_error(code) {
                     complete = false;
-                    sources.push(json!({"instance_ref":binding.instance.instance_id,"error":result.structured_content}));
+                    sources.push(owner_fleet::unavailable_source(binding,code.unwrap_or("source_unavailable")));
                     continue;
                 }
                 return Ok(result.into());
@@ -406,7 +406,7 @@ impl ServerHandler for MultiOwner {
             let Some(data) = result.structured_content else { return Err(unavailable()); };
             let Some(items) = data.get(field).and_then(Value::as_array) else { return Err(unavailable()); };
             for item in items { if !rows.contains(item) { rows.push(item.clone()); } }
-            complete &= data.get("complete") == Some(&Value::Bool(true));
+            complete &= binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
