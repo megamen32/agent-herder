@@ -8,6 +8,20 @@ fn main() -> ExitCode {
         [command, flag, path] if command == "inventory" && flag == "--source" => {
             migration::inventory(Path::new(path))
         }
+        [command, flag, copy, profile_flag, profile]
+            if command == "import-stops"
+                && flag == "--copy"
+                && profile_flag == "--trusted-owner-profile" =>
+        {
+            migration::holds::apply(Path::new(copy), Path::new(profile))
+        }
+        [command, flag, copy, profile_flag, profile]
+            if command == "reverse-stops"
+                && flag == "--copy"
+                && profile_flag == "--trusted-owner-profile" =>
+        {
+            migration::holds::reverse(Path::new(copy), Path::new(profile))
+        }
         _ => Err("expected_inventory_source"),
     };
     match result {
