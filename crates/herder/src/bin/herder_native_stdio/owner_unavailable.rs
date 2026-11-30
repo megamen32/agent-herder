@@ -63,7 +63,7 @@ impl ApplicationPort for RefuseNative {
     }
 }
 struct App {
-    models: super::owner_models::Reader,
+    models: super::owner_policy::models::Reader,
     policy: Arc<OwnerPolicy>,
     waits: Arc<WaitAutomationApplication>,
     refuse: Arc<RefuseNative>,
@@ -126,7 +126,7 @@ pub(super) fn build(
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
     // Offline transport must not suppress validation of static runtime policy.
     herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
-    let model_source = super::owner_models::Source::profile(&opened.owner);
+    let model_source = super::owner_policy::models::Source::profile(&opened.owner);
     let instance = InstanceRef {
         node: NodeRef(opened.owner.node),
         instance_id: opened.owner.instance,
@@ -165,7 +165,7 @@ pub(super) fn build(
     ).with_automatic_continuation(false),
     );
     let app = Arc::new(App {
-        models: super::owner_models::Reader::new(model_source),
+        models: super::owner_policy::models::Reader::new(model_source),
         policy: policy.clone(), waits: waits.clone(), refuse,
     });
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)

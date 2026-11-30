@@ -235,7 +235,7 @@ impl ScopedMessageReader for SharedRead {
     }
 }
 struct OwnerApp {
-    models: super::owner_models::Reader,
+    models: super::owner_policy::models::Reader,
     quota_config: QuotaConfigReader,
     workspace: std::path::PathBuf,
     code_home: std::path::PathBuf,
@@ -772,7 +772,7 @@ fn build_owner(
         None => None,
     };
     let app = Arc::new(OwnerApp {
-        models: super::owner_models::Reader::new(super::owner_models::Source::Codex(messages.clone())),
+        models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::Codex(messages.clone())),
         quota_config,
         workspace,
         code_home,

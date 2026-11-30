@@ -1,4 +1,4 @@
-use super::{owner_policy::OwnerPolicy, scoped_profile::OwnerProfile};
+use super::{OwnerPolicy, super::scoped_profile::OwnerProfile};
 use herder::{
     adapters::{codex::read::CodexReader, opencode::connection::OpenCodeConnection},
     application::models::{self, CatalogCache, ObservedModel},

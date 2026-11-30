@@ -385,7 +385,7 @@ impl ScopedMessageReader for MessageReader {
 }
 
 struct OwnerApp {
-    models: super::owner_models::Reader,
+    models: super::owner_policy::models::Reader,
     workspace: std::path::PathBuf,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
@@ -735,7 +735,7 @@ pub async fn build(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let app = Arc::new(OwnerApp {
-        models: super::owner_models::Reader::new(super::owner_models::Source::OpenCode(control.control.connection().clone())),
+        models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::OpenCode(control.control.connection().clone())),
         workspace: opened.owner.cwd.clone(),
         authority: authority.clone(),
         instance: instance.clone(),

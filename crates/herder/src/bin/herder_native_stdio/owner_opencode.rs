@@ -141,7 +141,7 @@ pub(super) async fn deliver_to_owner(
 }
 
 struct App {
-    models: super::owner_models::Reader,
+    models: super::owner_policy::models::Reader,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
     harness: String,
@@ -598,7 +598,7 @@ pub fn build_with_registry(
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
     };
-    let model_source = super::owner_models::Source::profile(&opened.owner);
+    let model_source = super::owner_policy::models::Source::profile(&opened.owner);
     let harness = opened.owner.kind.clone();
     let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
         Ok(adapter) => adapter,
@@ -782,7 +782,7 @@ pub fn build_with_registry(
         )) as Arc<dyn AutomationTick>
     });
     let app = Arc::new(App {
-        models: super::owner_models::Reader::new(model_source),
+        models: super::owner_policy::models::Reader::new(model_source),
         authority: authority.clone(),
         instance: instance.clone(),
         harness: harness.clone(),
