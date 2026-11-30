@@ -128,6 +128,7 @@ impl ServerHandler for LegacyEdge {
         if listing.next_cursor.is_none() {
             listing.tools.extend(LEGACY_TOOLS.iter().filter(|name| self.helper_available(name)).map(|name| helper_tool(name)));
         }
+        crate::contract::project_catalog(&mut listing.tools);
         Ok(listing)
     }
 
