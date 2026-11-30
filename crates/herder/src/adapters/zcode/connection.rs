@@ -26,6 +26,11 @@ use tokio_tungstenite::{
 
 use crate::domain::address::InstanceRef;
 
+#[path = "queue.rs"]
+pub mod queue;
+#[path = "workspace.rs"]
+pub mod workspace;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_STATUS_BYTES: u64 = 64 * 1024;
 const MAX_TOKEN_BYTES: u64 = 4 * 1024;

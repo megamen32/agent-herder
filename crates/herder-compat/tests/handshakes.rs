@@ -137,7 +137,7 @@ async fn real_native_stdio_endpoint_is_forwarded_without_legacy_downgrade() {
     let downstream_version = legacy_client.peer().peer_info().unwrap().protocol_version.clone();
     assert_eq!(downstream_version, ProtocolVersion::V_2025_06_18);
     let listing = legacy_client.peer().list_tools(None).await.unwrap();
-    assert_eq!(listing.tools.len(), 15);
+    assert_eq!(listing.tools.len(), 16);
     assert!(listing.tools.iter().any(|tool| tool.name == "resource"));
     let native_listing = native_client.peer().list_tools(None).await.unwrap();
     for (legacy, native) in listing.tools.iter().zip(&native_listing.tools) {

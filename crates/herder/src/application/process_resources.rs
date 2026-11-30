@@ -158,6 +158,25 @@ impl ApplicationPort for ProcessResourceApplication {
             let catalog::Request::Resource(request)=request else {return None};
             // The process application verifies execution ownership and handles Bind.
             if matches!(request,Resource::Bind{..}) {return None}
+            use super::lease_queue::{self, Operation};
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            let queue_op = match &request {
+                Resource::Acquire {resource_ref, holder, ttl} => Some((resource_ref, Operation::Acquire(
+                    lease_queue::Entry::new(holder.clone(), format!("q-{}-{}",std::process::id(),now.as_nanos()), ttl.unwrap_or(300), now.as_secs())))),
+                Resource::Status {resource_ref} => Some((resource_ref, Operation::Status)),
+                Resource::Cancel {resource_ref,queue_id} => Some((resource_ref, Operation::Cancel(queue_id.clone()))),
+                Resource::LeaseRelease {resource_ref,holder} => Some((resource_ref, Operation::Release(holder.clone()))),
+                Resource::Heartbeat {resource_ref,holder} => Some((resource_ref, Operation::Heartbeat(holder.clone()))),
+                _ => None,
+            };
+            if let Some((resource, op)) = queue_op {
+                let dir = lease_queue::directory();
+                return Some(if self.administrator(identity).is_err() {
+                    CallToolResult::structured_error(json!({"code":"unauthorized","files":lease_queue::files(&dir,&resource.0)}))
+                } else {
+                    CallToolResult::structured(lease_queue::apply(&dir,&resource.0,op,now.as_secs()))
+                });
+            }
             let principal=match self.administrator(identity) {Ok(p)=>p,Err(e)=>return Some(error_result(e))};
             let result = match request {
                 Resource::List {scope,kind,cursor} => {

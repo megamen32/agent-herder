@@ -68,6 +68,13 @@ if guard:
         self.assertEqual(self.ledger.read_bytes(), before)
         self.assertEqual(list(self.root.glob("deploy-*.lock")), [])
 
+    def test_missing_bridge_proceeds_and_reports_files(self):
+        self.bridge.unlink()
+        with patch.object(MODULE, "release_occupancy_enabled", return_value=True), self.gate() as gate:
+            result = gate.check()
+            self.assertEqual(result["lease"], "unavailable_proceeding")
+            self.assertTrue(all(Path(path).is_absolute() for path in result["files"].values()))
+
     def test_exception_leaves_unresolved_guard_and_never_declares_finished(self):
         with self.assertRaisesRegex(RuntimeError, "unknown effect"):
             with self.gate():

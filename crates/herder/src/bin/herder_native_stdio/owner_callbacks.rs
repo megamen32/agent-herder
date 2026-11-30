@@ -228,7 +228,90 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
     }
 }
 
+// A grant is recorded before delivery. An unknown ACK leaves it eligible
+// for a bounded retry, including when the owner process restarts.
+fn scan_leases(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
+    use herder::application::lease_queue::{self, Operation};
+    let dir = lease_queue::directory();
+    let Ok(resources) = lease_queue::resources(&dir) else {
+        return;
+    };
+    for resource in resources {
+        let snapshot = lease_queue::apply(&dir, &resource, Operation::Status, now() / 1000);
+        let entry = &snapshot["holder"];
+        if entry["notification_pending"] != true {
+            continue;
+        }
+        let (Some(id), Some(session)) = (entry["queue_id"].as_str(), entry["session_id"].as_str())
+        else {
+            continue;
+        };
+        let mut routes = bindings
+            .iter()
+            .filter(|b| b.adapter_available)
+            .filter_map(|b| {
+                authorize_reference(&b.identity, &b.policy, &b.instance, session)
+                    .ok()
+                    .map(|(reference, address, _)| (b, reference, address))
+            });
+        let Some((binding, reference, address)) = routes.next() else {
+            continue;
+        };
+        if routes.next().is_some() {
+            continue;
+        }
+        // Multiple stdio processes may observe the same files. Leave a
+        // grant for the serving owner when this adapter cannot reattach.
+        if binding.prepare_callback_parent(&address).is_err() {
+            continue;
+        }
+        let result = lease_queue::apply(
+            &dir,
+            &resource,
+            Operation::TakeNotification(id.into()),
+            now() / 1000,
+        );
+        let Some(ttl) = result["grant"]["ttl"].as_u64() else {
+            continue;
+        };
+        let minutes = ttl as f64 / 60.0;
+        let message = format!(
+            "lease {resource} granted to you; you are now the holder; release when done (TTL {minutes} min, heartbeat to extend)"
+        );
+        let item = OutboxItem {
+            parent: reference.clone(),
+            child: reference,
+            event_id: "grant".into(),
+            request_key: format!("lease-grant:{resource}:{id}"),
+            payload: json!({"message":message}),
+        };
+        let sink = AppServerParent {
+            binding,
+            address: &address,
+            runtime,
+        };
+        match sink.send(&item) {
+            Ok(_) => {
+                lease_queue::apply(&dir, &resource, Operation::Confirm(id.into()), now() / 1000);
+            }
+            Err(e) => eprintln!("lease grant callback unconfirmed: {}", e.code),
+        }
+    }
+}
+
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
+    let lease_bindings = bindings.clone();
+    let lease_runtime = tokio::runtime::Handle::current();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(owners) = lease_bindings.upgrade() else {
+                break;
+            };
+            let runtime = lease_runtime.clone();
+            let _ = tokio::task::spawn_blocking(move || scan_leases(&owners, &runtime)).await;
+        }
+    });
     let runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
         loop {
