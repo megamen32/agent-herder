@@ -22,6 +22,17 @@ fn main() -> ExitCode {
         {
             migration::holds::reverse(Path::new(copy), Path::new(profile))
         }
+        [command, flag, copy, profile_flag, profile]
+            if (command == "import-pending-receipts" || command == "reverse-pending-receipts")
+                && flag == "--copy"
+                && profile_flag == "--trusted-owner-profile" =>
+        {
+            migration::delivery::transfer(
+                Path::new(copy),
+                Path::new(profile),
+                command == "reverse-pending-receipts",
+            )
+        }
         _ => Err("expected_inventory_source"),
     };
     match result {
