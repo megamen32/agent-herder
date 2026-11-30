@@ -2891,7 +2891,7 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
-        assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
         assert_eq!(sender.0.load(Ordering::SeqCst), if unknown { 0 } else { 1 });
     }
 }
