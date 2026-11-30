@@ -124,7 +124,8 @@ impl ServerHandler for MultiOwner {
             return self.bindings[0].server.call_tool(request, ctx).await;
         }
         let args = request.arguments.as_ref();
-        if request.name.as_ref() == "export" {
+        let queue = matches!(request.name.as_ref(), "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume");
+        if queue || request.name.as_ref() == "export" {
             let Some(id) = args
                 .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
                 .and_then(Value::as_str)
@@ -134,6 +135,7 @@ impl ServerHandler for MultiOwner {
             let host = args.and_then(|a| a.get("hostId")).and_then(Value::as_str);
             let mut selected = None;
             for binding in self.bindings.iter() {
+                if queue && binding.harness != "zcode" { continue; }
                 if host.is_some_and(|h| {
                     canonical_host_id(h) != canonical_host_id(&binding.instance.node.0)
                 }) {
