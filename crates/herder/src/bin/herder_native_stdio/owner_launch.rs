@@ -2,8 +2,10 @@
 use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::{
     adapters::codex::{
-        connection::CodexInstance, control::RequestReceiptLookup, create::CodexCreateControl,
-        read::CodexReader,
+        connection::CodexInstance,
+        control::RequestReceiptLookup,
+        create::CodexCreateControl,
+        read::{CodexReader, QuotaConfigReader},
     },
     application::{
         scoped_stop::{
@@ -236,6 +238,7 @@ impl ScopedMessageReader for SharedRead {
     }
 }
 struct OwnerApp {
+    quota_config: QuotaConfigReader,
     workspace: std::path::PathBuf,
     code_home: std::path::PathBuf,
     metadata_inventory_home: Option<std::path::PathBuf>,
@@ -318,18 +321,51 @@ impl ApplicationPort for OwnerApp {
                         _ => "unknown",
                     };
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
-                    super::transcript_archive::Archive {
+                    let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
                         harness: "codex",
                         host: &self.instance.node.0,
                         id: &address.native_session_id,
                         session_ref: &canonical.0,
                     }
-                    .save(&bytes, &raw, status, options)
+                    .save(&bytes, &raw, status, options)?;
+                    if options.observation_only {
+                        result["ownerCwd"] = thread["cwd"].clone();
+                    }
+                    Ok(result)
                 })();
                 return Some(match exported {
                     Ok(value) if value.get("code").is_some() => {
                         CallToolResult::structured_error(value)
+                    }
+                    Ok(mut value) if options.observation_only => {
+                        let saved = value["provider"].as_str().map(str::to_owned);
+                        let cwd = value
+                            .as_object_mut()
+                            .and_then(|v| v.remove("ownerCwd"))
+                            .and_then(|v| v.as_str().map(std::path::PathBuf::from))
+                            .unwrap_or_else(|| self.workspace.clone());
+                        let model = value["model"].as_str().unwrap_or("");
+                        let (provider, origin) = self
+                            .quota_config
+                            .route(saved.clone(), cwd)
+                            .await
+                            .unwrap_or_else(|| {
+                                (
+                                    saved
+                                        .filter(|p| !matches!(p.as_str(), "openai" | "codex"))
+                                        .unwrap_or_default(),
+                                    None,
+                                )
+                            });
+                        value["interfaceQuota"] = herder::application::interface_quota::snapshot(
+                            &provider,
+                            model,
+                            origin,
+                            Some(self.code_home.clone()),
+                        )
+                        .await;
+                        CallToolResult::structured(value)
                     }
                     Ok(value) => CallToolResult::structured(value),
                     Err(code) => CallToolResult::structured_error(
@@ -590,6 +626,7 @@ fn build_owner(
     };
     let process = codex_process(&opened.owner, &instance)?;
     let workspace = process.cwd.clone();
+    let quota_config = QuotaConfigReader::new(process.clone());
     let code_home = process.code_home.clone();
     let metadata_inventory_home = opened.owner.codex_metadata_inventory.then(|| process.code_home.clone());
     let timeout = Duration::from_secs(20);
@@ -718,6 +755,7 @@ fn build_owner(
         None => None,
     };
     let app = Arc::new(OwnerApp {
+        quota_config,
         workspace,
         code_home,
         metadata_inventory_home,

@@ -134,18 +134,29 @@ pub(super) async fn call(
             let observations = pins.into_iter().map(|pin| {
                 let ctx = ctx.clone();
                 async move {
-                    let data = herder::application::scoped_stop::watchlist::observation_result(
-                        observe(bindings, &pin.target, ctx).await,
-                    );
+                    let mut snapshot = observe(bindings, &pin.target, ctx.clone()).await;
+                    for delay in [20, 50, 100] {
+                        if snapshot.as_ref().err().map(String::as_str) != Some("scope_busy") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        snapshot = observe(bindings, &pin.target, ctx.clone()).await;
+                    }
+                    let data =
+                        herder::application::scoped_stop::watchlist::observation_result(snapshot);
                     (pin, data)
                 }
             });
-            Ok(report(
-                list,
-                futures_util::future::join_all(observations).await,
-                minutes,
-                now,
-            ))
+            let (observations, plans) = tokio::join!(
+                futures_util::future::join_all(observations),
+                herder::application::model_quotas::read()
+            );
+            Ok(
+                herder::application::scoped_stop::watchlist::with_plan_summary(
+                    report(list, observations, minutes, now),
+                    &plans,
+                ),
+            )
         } else {
             Ok(json!({"list":list,"pins":pins}))
         }

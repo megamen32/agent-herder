@@ -30,6 +30,11 @@ pub mod application {
     pub mod delivery_keys;
     pub mod list;
     pub mod models;
+    pub mod model_quotas;
+    pub mod interface_quota;
+    pub mod router_quota;
+    #[cfg(unix)]
+    pub mod provider_failure;
     pub mod recent;
     pub mod resource;
     pub mod settings;

@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 pub(super) struct Records {
     rows: Vec<(usize, usize, String, String)>,
     activity: Option<i64>,
+    failure: Option<Value>,
+    provider: Option<String>,
+    model: Option<String>,
     event: Option<&'static str>,
     finished: Option<i64>,
     malformed: usize,
@@ -37,6 +40,12 @@ impl Records {
             return;
         }
         let payload = row.get("payload").unwrap_or(row);
+        if row["type"] == "session_meta" {
+            self.provider = payload["model_provider"].as_str().map(str::to_owned);
+        }
+        if row["type"] == "turn_context" {
+            self.model = payload["model"].as_str().map(str::to_owned);
+        }
         let kind = payload["type"].as_str().unwrap_or("");
         let completed = payload["time"]["completed"].as_f64().map(|t| t as i64);
         let stamp = row["timestamp"]
@@ -47,6 +56,7 @@ impl Records {
             .or_else(|| payload["time"]["created"].as_f64().map(|t| t as i64));
         self.activity = self.activity.max(stamp);
         let event = match kind {
+            "task_complete" | "turn_completed" if !payload["error"].is_null() => Some("failed"),
             "task_started" | "turn_started" | "user_message" => Some("running"),
             "user" => Some("running"),
             "assistant" if !payload["error"].is_null() => Some("failed"),
@@ -59,6 +69,14 @@ impl Records {
         };
         if let Some(event) = event {
             self.event = Some(event);
+            self.failure = (event == "failed").then(|| {
+                herder::application::provider_failure::describe(
+                    payload
+                        .get("error")
+                        .filter(|v| !v.is_null())
+                        .unwrap_or(payload),
+                )
+            });
             self.finished = if event == "running" { None } else { stamp };
         }
         // Codex event_msg user_message/agent_message mirror response_item messages.
@@ -159,7 +177,8 @@ pub(super) fn observation(bytes: &[u8], raw: &Value, status: &str) -> Value {
         .iter()
         .rev()
         .find(|(_, _, role, _)| role == "assistant");
-    json!({"status":status,"event":records.event,"finishedAt":raw["finishedAt"].as_i64().or(records.finished),"lastActivityAt":records.activity.or_else(||raw["lastActivityAt"].as_i64()),
+    let state = herder::application::scoped_stop::watchlist::classify(status, records.event);
+    json!({"status":state,"failure":records.failure,"provider":records.provider,"model":records.model.as_deref().or_else(||raw["model"].as_str()),"event":records.event,"finishedAt":raw["finishedAt"].as_i64().or(records.finished),"lastActivityAt":records.activity.or_else(||raw["lastActivityAt"].as_i64()),
         "assistant":last.map(|(_,_,_,s)|herder::application::scoped_stop::watchlist::excerpt(s,160)),
         "counts":{"messages":messages,"toolCalls":records.tools,"errors":records.errors}})
 }

@@ -96,6 +96,20 @@ impl ServerHandler for MultiOwner {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        if request.name.as_ref() == "discover"
+            && request
+                .arguments
+                .as_ref()
+                .is_some_and(|a| a.get("action") == Some(&json!("model_quotas")))
+        {
+            let args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if herder::mcp::catalog::dispatch("discover", args).is_err() {
+                return Ok(denied("invalid_request"));
+            }
+            return Ok(
+                CallToolResult::structured(herder::application::model_quotas::read().await).into(),
+            );
+        }
         if request.name.as_ref() == "watch" {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
@@ -200,7 +214,15 @@ impl ServerHandler for MultiOwner {
             let Ok(binding) = self.by_instance(instance) else { return Ok(denied("invalid_instance")); };
             return binding.server.call_tool(request, ctx).await;
         }
-        if let Some(session) = args.and_then(|a| a.get("session_ref")).and_then(Value::as_str) {
+        if let Some(session) = args
+            .and_then(|a| a.get("session_ref"))
+            .and_then(Value::as_str)
+        {
+            if request.name.as_ref() == "session"
+                && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("status")
+            {
+                return self.route_native_reference(request, ctx).await;
+            }
             if session.starts_with("ses_")
                 && (request.name.as_ref() == "session"
                     && matches!(

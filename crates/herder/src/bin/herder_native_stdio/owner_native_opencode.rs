@@ -439,14 +439,25 @@ impl OwnerApp {
             }
         };
         let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-api","location":format!("/api/session/{}/message",address.native_session_id),"format":"json-pages"},"finishedAt":session.time.archived.map(|t|t as i64),"lastActivityAt":session.time.updated as i64,"timestampCoverage":"partial","complete":true});
-        super::transcript_archive::Archive {
+        let mut projection = super::transcript_archive::Archive {
             workspace: &self.workspace,
             harness: "opencode",
             host: &self.instance.node.0,
             id: &address.native_session_id,
             session_ref: &canonical.0,
         }
-        .save(&bytes, &raw, status, options)
+        .save(&bytes, &raw, status, options)?;
+        if options.observation_only {
+            let (provider, model) = session
+                .model
+                .as_deref()
+                .and_then(|m| m.split_once('/'))
+                .unwrap_or(("", ""));
+            projection["model"] = json!(model);
+            projection["interfaceQuota"] =
+                herder::application::interface_quota::snapshot(provider, model, None, None).await;
+        }
+        Ok(projection)
     }
 }
 

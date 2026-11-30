@@ -112,9 +112,9 @@ pub enum DispatchError {
 }
 
 catalog! {
-    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects"], mutate: [] },
+    "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas"], mutate: [] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
-    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot"], mutate: ["archive", "register", "workspace"] },
+    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot", "status"], mutate: ["archive", "register", "workspace"] },
     "create" => Create(Create) { read: [], mutate: ["create"] },
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
@@ -197,6 +197,7 @@ macro_rules! actions {
 }
 
 actions!(Discover {
+    ModelQuotas {},
     Nodes {},
     Instances { node_ref: Option<String> },
     Models { instance_ref: String },
@@ -221,6 +222,7 @@ pub struct SessionWorkspace {
     pub purpose: Option<String>,
 }
 actions!(Session {
+    Status {session_ref:String},
     WatchSnapshot {session_ref:String},
     Resolve { harness: String, native_session_id: String, node_ref: Option<String> },
     Archive { session_ref: String, request_key: String },
@@ -313,7 +315,10 @@ pub enum Export {
 impl Request {
     /// Share native source access and its ACLs. The public export always archives.
     pub fn into_owner_read(self) -> Self {
-        if let Self::Session(Session::WatchSnapshot { session_ref }) = self {
+        if let Self::Session(
+            Session::WatchSnapshot { session_ref } | Session::Status { session_ref },
+        ) = self
+        {
             Self::Export(Export::Export {
                 session_ref,
                 format: ExportFormat::Native,
@@ -543,6 +548,12 @@ mod tests {
             (
                 "session",
                 json!({"action":"watch_snapshot","session_ref":"s"}),
+                Access::Read,
+            ),
+            ("discover", json!({"action":"model_quotas"}), Access::Read),
+            (
+                "session",
+                json!({"action":"status","session_ref":"s"}),
                 Access::Read,
             ),
             ("watch", json!({"action":"list"}), Access::Read),

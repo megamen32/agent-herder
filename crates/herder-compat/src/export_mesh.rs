@@ -268,12 +268,24 @@ impl Mesh {
                         ),
                     )
                 });
-                let rows = futures_util::future::join_all(rows).await;
+                let (rows, plans) = tokio::join!(
+                    futures_util::future::join_all(rows),
+                    read(local, "discover", json!({"action":"model_quotas"}))
+                );
+                let plans = plans.unwrap_or(Value::Null);
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .ok()?
                     .as_millis() as i64;
-                Some(CallToolResult::structured(report(list, rows, minutes, now)).into())
+                Some(
+                    CallToolResult::structured(
+                        herder::application::scoped_stop::watchlist::with_plan_summary(
+                            report(list, rows, minutes, now),
+                            &plans,
+                        ),
+                    )
+                    .into(),
+                )
             }
             _ => None,
         }

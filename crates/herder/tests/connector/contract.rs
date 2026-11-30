@@ -21,6 +21,14 @@ impl Client {
         Self::open_with_peers(f, transcript, None)
     }
     fn open_with_peers(f: &Fixture, transcript: Option<File>, peers: Option<Value>) -> Self {
+        Self::open_configured(f, transcript, peers, None)
+    }
+    fn open_configured(
+        f: &Fixture,
+        transcript: Option<File>,
+        peers: Option<Value>,
+        quota_proxy: Option<std::net::SocketAddr>,
+    ) -> Self {
         let mut command = Command::new("timeout");
         command
             .args(["--kill-after=2", "45"])
@@ -36,6 +44,15 @@ impl Client {
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        if let Some(cache) = std::env::var_os("HERDER_WATCH_EXAMPLE_OCX_HOME") {
+            command.env("OPENCODEX_HOME", cache);
+        }
+        if let Some(proxy) = quota_proxy {
+            assert!(proxy.ip().is_loopback());
+            command
+                .env("HTTPS_PROXY", format!("http://{proxy}"))
+                .env("MINIMAX_API_KEY", "synthetic-fixture");
+        }
         if let Some(peers) = peers {
             command.env("HERDER_EXPORT_PEERS", peers.to_string());
         }
@@ -145,6 +162,63 @@ impl Drop for Client {
 
 #[test]
 #[ignore = "requires separately built HERDER_COMPAT_BINARY"]
+fn quota_transport_error_and_timeout_allow_create_and_deliver() {
+    use std::net::TcpListener;
+    for (stall, reason) in [(false, "provider_unreachable"), (true, "timeout")] {
+        let f = Fixture::new();
+        let profile = codex_fixture_profile(&f, "fake-thread");
+        fs::write(&f.profile, profile.to_string()).unwrap();
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = proxy.local_addr().unwrap();
+        let (done, stop) = std::sync::mpsc::channel::<()>();
+        proxy.set_nonblocking(true).unwrap();
+        let listener = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            loop {
+                if let Ok((socket, _)) = proxy.accept() {
+                    if stall {
+                        let _ = stop.recv_timeout(std::time::Duration::from_secs(4));
+                    }
+                    drop(socket);
+                    return true;
+                }
+                if started.elapsed().as_secs() >= 5 {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        let mut c = Client::open_configured(&f, None, None, Some(address));
+        let quotas = c.call("discover", json!({"action":"model_quotas"}), false);
+        drop(done);
+        assert!(
+            listener.join().unwrap(),
+            "usage request did not reach the loopback fixture"
+        );
+        let mm = quotas["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["provider"] == "minimax")
+            .unwrap();
+        assert_eq!(mm["state"], "unknown");
+        assert_eq!(mm["error_class"], reason);
+        let session = c.create("codex-test", "create-after-quota");
+        let task=c.call("deliver",json!({"action":"session","session_ref":session,"mode":"start","request_key":"deliver-after-quota","message":"continue"}),false);
+        let receipt = c.call(
+            "compat_task",
+            json!({"action":"get","task_ref":task["task_ref"]}),
+            false,
+        );
+        assert_eq!(
+            receipt["result"]["structuredContent"]["outcome"],
+            "confirmed"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires separately built HERDER_COMPAT_BINARY"]
 fn claude_stdio_connector_contract() {
     let a = Fixture::new();
     let mut profile = codex_fixture_profile(&a, "fake-thread");
@@ -211,6 +285,14 @@ fn claude_stdio_connector_contract() {
     );
     assert_eq!(counts(), before);
     assert!(!a.root.join("sent").exists());
+    let quotas = client.call("discover", json!({"action":"model_quotas"}), false);
+    assert!(
+        quotas["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["state"] == "unknown")
+    );
     let own = client.create("codex-test", "a-create");
     let list = client.call("sessions", json!({"action":"list"}), false);
     assert_eq!(list["sessions"][0]["session_ref"], own);
@@ -527,10 +609,20 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
 #[test]
 #[ignore = "requires two explicitly selected local rollouts and an isolated native Codex executable"]
 fn watchlist_read_only_rollout_example() {
+    real_rollout_status("completed");
+}
+
+#[test]
+#[ignore = "requires four explicitly selected failed Codex rollouts"]
+fn watchlist_failed_rollout_example() {
+    real_rollout_status("failed");
+}
+
+fn real_rollout_status(expected: &str) {
     use std::path::PathBuf;
     let paths: Vec<PathBuf> =
         serde_json::from_str(&std::env::var("HERDER_WATCH_EXAMPLE_FILES").unwrap()).unwrap();
-    assert!((2..=3).contains(&paths.len()));
+    assert!((2..=4).contains(&paths.len()));
     let f = Fixture::new();
     let exe = std::env::var("HERDER_TEST_CODEX_BIN").unwrap();
     let host = std::env::var("HERDER_WATCH_EXAMPLE_HOST").unwrap();
@@ -560,10 +652,55 @@ fn watchlist_read_only_rollout_example() {
     let mut c = Client::open(&f, None);
     for (i, id) in ids.iter().enumerate() {
         c.call("session",json!({"action":"register","instance_ref":"local-snapshot","native_session_id":id,"request_key":format!("example-{i}")}),false);
-        c.call("watch",json!({"action":"pin","sessionId":id,"goal":"Review completed local session","note":"Read-only rollout snapshot"}),false);
+        c.call("watch",json!({"action":"pin","sessionId":id,"goal":"Review local session","note":"Read-only rollout snapshot"}),false);
     }
     let status = c.call("watch", json!({"action":"status"}), false);
-    assert_eq!(status["counts"]["completed"], ids.len());
+    for row in status["pins"].as_array().unwrap() {
+        if row["state"] == "unknown" {
+            eprintln!(
+                "snapshot {}: {}",
+                row["target"]["nativeSessionId"], row["observationError"]
+            );
+        }
+    }
+    assert_eq!(
+        status["counts"][expected],
+        ids.len(),
+        "observed counts: {}",
+        status["counts"]
+    );
+    if expected == "failed" {
+        for row in status["pins"].as_array().unwrap() {
+            assert_eq!(row["failure"]["cause"], "model_unavailable");
+            assert_eq!(row["failure"]["class"], "http_connection_failed");
+        }
+        let session = c.call(
+            "session",
+            json!({"action":"status","session_ref":ids[0]}),
+            false,
+        );
+        assert_eq!(session["failure"], status["pins"][0]["failure"]);
+        assert_eq!(session["status"], "failed");
+        if std::env::var_os("HERDER_WATCH_EXAMPLE_OCX_HOME").is_some() {
+            assert_eq!(session["interfaceQuota"]["interface"], "ocx");
+            assert!(
+                session["interfaceQuota"]["observed_accounts"]
+                    .as_array()
+                    .is_some_and(|r| !r.is_empty())
+            );
+            let output =
+                std::path::PathBuf::from(std::env::var("HERDER_WATCH_EXAMPLE_OUTPUT").unwrap())
+                    .with_file_name("ocx-interface.json");
+            fs::write(
+                output,
+                serde_json::to_vec_pretty(&session["interfaceQuota"]).unwrap(),
+            )
+            .unwrap();
+        }
+        let quotas = c.call("discover", json!({"action":"model_quotas"}), false);
+        assert_eq!(quotas["providers"].as_array().unwrap().len(), 3);
+        assert_eq!(status["quotas"]["codex"]["state"], "unknown");
+    }
     fs::write(
         std::env::var("HERDER_WATCH_EXAMPLE_OUTPUT").unwrap(),
         serde_json::to_vec_pretty(&status).unwrap(),

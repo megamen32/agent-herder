@@ -175,12 +175,29 @@ pub fn observation_result(observation: Result<Value, String>) -> Value {
             }
             _ => "unknown",
         };
-        json!({"status": state})
+        let reason = match code.as_str() {
+            "scope_busy"
+            | "scope_unavailable"
+            | "rollout_unavailable"
+            | "invalid_owner_response"
+            | "session_unavailable"
+            | "invalid_watch_request"
+            | "write_unavailable"
+            | "owner_unreachable"
+            | "owner_adapter_unavailable"
+            | "owner_read_unavailable"
+            | "unauthorized"
+            | "source_unavailable"
+            | "native_transcript_unavailable" => code.as_str(),
+            _ => "observation_unavailable",
+        };
+        json!({"status": state, "observationError":reason})
     })
 }
 
 pub fn report(list: &str, observations: Vec<(Pin, Value)>, minutes: u32, now: i64) -> Value {
     let mut counts = BTreeMap::new();
+    let mut interfaces = Vec::new();
     let mut rows = Vec::with_capacity(observations.len());
     for (pin, snapshot) in observations {
         let state = classify(
@@ -198,9 +215,30 @@ pub fn report(list: &str, observations: Vec<(Pin, Value)>, minutes: u32, now: i6
                     .is_some_and(|t| t > reported)
             });
         *counts.entry(state).or_insert(0usize) += 1;
-        let row = json!({
+        let interface = &snapshot["interfaceQuota"];
+        let backends = interface["backends"].as_array();
+        let name = interface["interface"]
+            .as_str()
+            .map(|s| excerpt(s, 24))
+            .unwrap_or_else(|| "unknown".into());
+        let quota = json!({
+            "host":pin.target.host_id,"harness":excerpt(&pin.target.harness,24),"interface":name,
+            "model":snapshot["model"].as_str().map(|m|excerpt(m,64)),
+            "remaining":interface["remaining"].as_u64(),"known_remaining":interface["known_remaining"].as_u64(),
+            "partial":interface["partial"].as_bool(),"unknown_backends":interface["unknown_backends"].as_u64(),
+            "observed_accounts":interface["observed_accounts"].as_array().map(Vec::len),"backends":backends.map(Vec::len),"state":interface["state"].as_str().unwrap_or("unknown"),
+            "reason":interface["error_class"].as_str().or_else(||backends.and_then(|b|b.iter().find_map(|v|v["error_class"].as_str()))).map(|s|excerpt(s,48))
+        });
+        let quota_index = interfaces
+            .iter()
+            .position(|q| q == &quota)
+            .unwrap_or_else(|| {
+                interfaces.push(quota);
+                interfaces.len() - 1
+            });
+        let mut row = json!({
             "target": pin.target, "goal": excerpt(&pin.goal, 96), "note": excerpt(&pin.note, 96),
-            "state": state, "lastActivityAt": activity, "ageSeconds": age,
+            "quotaRef":quota_index,"interfaceQuota":{"interface":name,"remaining":interface["remaining"].as_u64(),"partial":interface["partial"].as_bool()}, "state": state, "lastActivityAt": activity, "ageSeconds": age,
             "stalled": stalled, "finishedUnreported": finished,
             "lastResult": {
                 "assistant": snapshot["assistant"].as_str().map(|s| excerpt(s, 160)),
@@ -212,6 +250,14 @@ pub fn report(list: &str, observations: Vec<(Pin, Value)>, minutes: u32, now: i6
                 }
             }
         });
+        if let Some(reason) = snapshot["observationError"].as_str() {
+            row["observationError"] = json!(excerpt(reason, 48));
+        }
+        if snapshot["failure"].is_object() {
+            let f = &snapshot["failure"];
+            row["failure"] = json!({"cause":f["cause"].as_str().map(|v|excerpt(v,24)),"class":f["class"].as_str().map(|v|excerpt(v,48)),
+                "httpStatus":f["httpStatus"].as_u64(),"message":f["message"].as_str().map(|v|excerpt(v,256))});
+        }
         rows.push((stalled || finished || state == "failed", row));
     }
     rows.sort_by_key(|(attention, _)| !*attention);
@@ -231,9 +277,84 @@ pub fn report(list: &str, observations: Vec<(Pin, Value)>, minutes: u32, now: i6
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let result = json!({"list":list,"summary":summary,"counts":counts,"attention":attention,"pins":rows.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
+    let mut result = json!({"list":list,"interfaces":interfaces,"summary":summary,"counts":counts,"attention":attention,"pins":rows.into_iter().map(|(_,v)|v).collect::<Vec<_>>()});
+    bound_report(&mut result);
     debug_assert!(result.to_string().len() <= STATUS_BYTES);
     result
+}
+// Keep a complete row for each pin even when every identifier and error needs JSON escaping.
+fn bound_report(report: &mut Value) {
+    if report.to_string().len() <= STATUS_BYTES {
+        return;
+    }
+    for interface in report["interfaces"].as_array_mut().into_iter().flatten() {
+        for key in ["host", "model", "reason"] {
+            if let Some(s) = interface[key].as_str() {
+                interface[key] = json!(excerpt(s, 32))
+            }
+        }
+    }
+    for pin in report["pins"].as_array_mut().into_iter().flatten() {
+        for field in ["note", "goal"] {
+            if let Some(s) = pin[field].as_str() {
+                pin[field] = json!(excerpt(s, 24));
+            }
+        }
+        for path in ["/lastResult/assistant", "/failure/message"] {
+            if let Some(v) = pin.pointer_mut(path)
+                && let Some(s) = v.as_str()
+            {
+                *v = json!(excerpt(s, 48));
+            }
+        }
+    }
+}
+pub fn with_plan_summary(mut report: Value, plans: &Value) -> Value {
+    let mut quotas = serde_json::Map::new();
+    for provider in ["glm", "minimax", "codex"] {
+        let row = plans["providers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["provider"] == provider));
+        let row = row.unwrap_or(&Value::Null);
+        quotas.insert(provider.into(),json!({"state":row["state"].as_str().unwrap_or("unknown"),"used_percent":row["used_percent"].as_f64(),
+            "limit_reached":row["limit_reached"].as_bool(),"allowed":row["allowed"].as_bool(),"error_class":row["error_class"].as_str().or_else(||row.is_null().then_some("adapter_unavailable")).map(|s|excerpt(s,48))}));
+    }
+    report["quotas"] = Value::Object(quotas);
+    let mut summary = report["summary"].as_str().unwrap_or("").to_string();
+    for q in report["interfaces"].as_array().into_iter().flatten() {
+        let name = q["interface"].as_str().unwrap_or("unknown");
+        let text = if let Some(n) = q["remaining"].as_u64() {
+            format!("{n} calls left")
+        } else if q["partial"] == true {
+            format!(
+                "{} known calls left, {} unknown",
+                q["known_remaining"], q["unknown_backends"]
+            )
+        } else {
+            "calls left unknown".into()
+        };
+        let harness = q["harness"].as_str().unwrap_or("unknown");
+        summary.push_str(&format!("; {harness} via {name}: {text}"));
+        if let Some(n) = q["backends"].as_u64() {
+            summary.push_str(&format!(" across {n} backends"));
+        } else if let Some(n) = q["observed_accounts"].as_u64() {
+            summary.push_str(&format!(
+                " ({n} cached account observations, membership unknown)"
+            ));
+        }
+    }
+    let codex = &report["quotas"]["codex"];
+    if codex["state"] == "reported"
+        && let Some(pct) = codex["used_percent"].as_f64()
+    {
+        summary.push_str(&format!("; Codex plan {pct}% used"));
+        if codex["limit_reached"] == false {
+            summary.push_str(", not limited");
+        }
+    }
+    report["summary"] = json!(summary);
+    bound_report(&mut report);
+    report
 }
 #[cfg(test)]
 mod tests {
@@ -292,6 +413,28 @@ mod tests {
         );
     }
     #[test]
+    fn provider_percent_and_router_capacity_are_independent() {
+        let q = json!({"providers":[{"provider":"codex","state":"reported","used_percent":3,"limit_reached":false,"allowed":true}]});
+        let report = with_plan_summary(
+            report(
+                "default",
+                vec![(
+                    pin(0),
+                    json!({"status":"failed","interfaceQuota":{
+            "interface":"ocx","state":"unknown","partial":true,"known_remaining":12,"unknown_backends":1,"backends":[{},{}]}}),
+                )],
+                30,
+                10,
+            ),
+            &q,
+        );
+        let line = report["summary"].as_str().unwrap();
+        assert!(line.contains("Codex plan 3% used, not limited"));
+        assert!(line.contains("12 known calls left, 1 unknown"));
+        assert_eq!(report["pins"][0]["quotaRef"], 0);
+        assert!(report["interfaces"][0]["remaining"].is_null());
+    }
+    #[test]
     fn whole_list_budget_includes_escaped_notes_and_attention() {
         let text = "\u{1}\"\\🌱".repeat(100);
         let rows = (0..PIN_LIMIT)
@@ -300,10 +443,12 @@ mod tests {
                 p.target.native_session_id = "\\".repeat(180);
                 p.goal = text.clone();
                 p.note = text.clone();
-                (p, json!({"status":"failed","assistant":text}))
+                (p, json!({"status":"failed","assistant":text,"model":format!("{i}{}",text),
+                    "failure":{"class":"http_connection_failed","message":text,"cause":"model_unavailable","httpStatus":503},
+                    "interfaceQuota":{"interface":"omniroute","partial":true,"unknown_backends":3,"known_remaining":127}}))
             })
             .collect();
-        let r = report("default", rows, 30, 1000);
+        let r = with_plan_summary(report("default", rows, 30, 1000), &Value::Null);
         assert_eq!(r["pins"].as_array().unwrap().len(), PIN_LIMIT);
         assert!(r.to_string().len() <= STATUS_BYTES);
         assert!(r["pins"][0]["note"].as_str().unwrap().ends_with('…'));

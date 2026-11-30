@@ -85,6 +85,7 @@ pub async fn call(
                 && session["id"] == params["id"]
             {
                 raw["status"] = session["status"].clone();
+                raw["model"] = session["model"].clone();
                 raw["lastActivityAt"] = session["lastActivity"]
                     .as_str()
                     .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
@@ -95,6 +96,21 @@ pub async fn call(
             Ok(raw)
         },
     );
+    if matches!(request,catalog::Request::Export(catalog::Export::Export{options,..}) if options.observation_only)
+        && let Some(r) = result.as_mut()
+        && r.is_error != Some(true)
+        && let Some(mut value) = r.structured_content.take()
+    {
+        let model = value["model"].as_str().unwrap_or("");
+        let (provider, model) = value["provider"]
+            .as_str()
+            .map(|p| (p, model))
+            .or_else(|| model.split_once('/'))
+            .unwrap_or(("", model));
+        value["interfaceQuota"] =
+            herder::application::interface_quota::snapshot(provider, model, None, None).await;
+        *r = CallToolResult::structured(value);
+    }
     if matches!(
         request,
         catalog::Request::Session(catalog::Session::Context { .. })
@@ -493,7 +509,10 @@ fn authorize(
     authority
         .resolve_session_read(identity, &[grant], session, instance)
         .map(|(address, _)| address)
-        .map_err(|_| "scope_unavailable")
+        .map_err(|err| match err {
+            herder::application::scoped_stop::GateError::Busy => "scope_busy",
+            _ => "scope_unavailable",
+        })
 }
 
 pub(super) fn export_lineage(
