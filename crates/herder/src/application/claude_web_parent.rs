@@ -3,6 +3,7 @@
 //! adapter confirm the exact remote session before acknowledging the callback.
 use super::completion::{OutboxItem, ParentSink, ParentSinkError};
 use serde_json::Value;
+use std::process::Command;
 
 pub trait CloudSessionSender {
     fn send_message(
@@ -11,6 +12,32 @@ pub trait CloudSessionSender {
         message: &str,
         input_id: &str,
     ) -> Result<Value, ParentSinkError>;
+}
+
+/// Sends a follow-up through the locally authenticated Claude Code client.
+/// The CLI owns credentials and endpoint selection, so they never enter the
+/// Herder process or its logs.
+pub struct ClaudeCliCloudSessionSender {
+    pub executable: String,
+}
+
+impl CloudSessionSender for ClaudeCliCloudSessionSender {
+    fn send_message(
+        &self,
+        session: &str,
+        message: &str,
+        _input_id: &str,
+    ) -> Result<Value, ParentSinkError> {
+        let output = Command::new(&self.executable)
+            .args(["-p", "--cloud", session, "--output-format", "json", message])
+            .output()
+            .map_err(|_| ParentSinkError::unknown("cloud_sender_unreachable"))?;
+        if !output.status.success() {
+            return Err(ParentSinkError::unknown("cloud_send_failed"));
+        }
+        serde_json::from_slice(&output.stdout)
+            .map_err(|_| ParentSinkError::unknown("cloud_send_invalid_receipt"))
+    }
 }
 
 pub struct ClaudeWebParent<'a, S> {
@@ -86,5 +113,27 @@ mod tests {
             send("cmsg_01fake").unwrap_err().code,
             "invalid_cloud_session"
         );
+    }
+
+    #[test]
+    fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
+        let script = std::env::temp_dir().join(format!(
+            "herder-claude-sender-{}",
+            std::process::id()
+        ));
+        std::fs::write(&script, "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_test\"}'\n")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let receipt = ClaudeCliCloudSessionSender {
+            executable: script.to_string_lossy().into_owned(),
+        }
+        .send_message("session_test", "done", "stable")
+        .unwrap();
+        assert_eq!(receipt["session_id"], "session_test");
+        std::fs::remove_file(script).unwrap();
     }
 }
