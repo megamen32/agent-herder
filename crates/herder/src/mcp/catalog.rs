@@ -42,14 +42,16 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        pub const TOOL_NAMES: [&str; 16] = [$($name),*];
+        pub const TOOL_NAMES: [&str; 17] = [$($name),*, "agent_herder_search"];
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),* }
         pub fn discovery() -> Vec<ToolDefinition> {
-            vec![$(ToolDefinition { name: $name, input_schema: {
+            let mut tools = vec![$(ToolDefinition { name: $name, input_schema: {
                 let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
                 if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
-            } }),*]
+            } }),*];
+            tools.push(ToolDefinition { name: "agent_herder_search", input_schema: serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes") });
+            tools
         }
         pub fn dispatch(name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
             if name == "deliver"
@@ -71,6 +73,12 @@ macro_rules! catalog {
                 });
             }
             let mut input = input;
+            if name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed")) {
+                let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
+                fields.remove("scope");
+                let filters = serde_json::from_value(input).map_err(DispatchError::InvalidInput)?;
+                return Ok(Dispatched { request: Request::Search(Search::Indexed(filters)), access: Access::Read });
+            }
             let name = match name {
                 "session_queue_processing_get" | "session_queue_processing_resume" => {
                     if input.get("action").is_some() || !input.is_object() { return Err(DispatchError::UnclassifiedAction); }
@@ -80,6 +88,10 @@ macro_rules! catalog {
                 other => other,
             };
             if name == "export" && input.get("sessionId").is_some() && input.get("action").is_none() { input["action"] = serde_json::json!("export"); }
+            if name == "search" && input["action"] == "search" && input.get("mode").is_some() {
+                input["action"] = serde_json::json!("indexed");
+                if let Some(project) = input.as_object_mut().unwrap().remove("project_ref") { input["project"] = project; }
+            }
             let action = input.get("action").and_then(|v| v.as_str()).map(str::to_owned);
             match name {
                 $($name => {
@@ -128,7 +140,7 @@ catalog! {
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
     "stop" => Stop(Stop) { read: [], mutate: ["stop"] },
-    "search" => Search(Search) { read: ["search"], mutate: [] },
+    "search" => Search(Search) { read: ["search","indexed"], mutate: [] },
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
@@ -315,7 +327,27 @@ pub enum Watch {
         targets: Option<Vec<DeliveryPeer>>,
     },
 }
-actions!(Search { Search { query: String, project_ref: Option<String>, cursor: Option<String> } });
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="lowercase")]
+pub enum SearchMode { Exact, Semantic, #[default] Hybrid }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IndexedSearch {
+    pub query: String,
+    pub project: Option<String>,
+    pub harnesses: Option<Vec<String>>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub mode: SearchMode,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
+pub enum Search {
+    Search { query: String, project_ref: Option<String>, cursor: Option<String> },
+    Indexed(IndexedSearch),
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
@@ -552,7 +584,7 @@ mod tests {
     #[test]
     fn catalog_has_exactly_fifteen_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
-        assert_eq!(names.len(), 16);
+        assert_eq!(names.len(), 17);
         assert!(names.contains(&"resource"));
         assert!(!names.contains(&"workspace"));
     }
@@ -671,6 +703,7 @@ mod tests {
                 json!({"action":"stop","session_ref":"s","request_key":"k"}),
                 Access::Mutate,
             ),
+            ("search", json!({"action":"indexed","query":"literal text","mode":"exact"}), Access::Read),
             (
                 "search",
                 json!({"action":"search","query":"q"}),
@@ -793,8 +826,8 @@ mod tests {
             ("human_request", json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}), Access::Mutate),
         ];
         let tools = discovery();
-        assert_eq!(tools.len(), 16);
-        for tool in &tools {
+        assert_eq!(tools.len(), 17);
+        for tool in tools.iter().filter(|t|t.name!="agent_herder_search") {
             let branches = tool.input_schema["oneOf"].as_array().expect(tool.name);
             let mut advertised = std::collections::BTreeSet::new();
             let mut envelope_branches = 0;

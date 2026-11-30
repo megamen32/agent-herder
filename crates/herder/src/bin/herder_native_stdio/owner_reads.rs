@@ -131,6 +131,22 @@ pub async fn call(
     result
 }
 
+/// Native owners already have an exact-address transcript reader.
+pub(super) fn native_search(
+    identity: &ConnectionIdentity, request: &catalog::Request, policy: &OwnerPolicy,
+    workspace: &std::path::Path,
+    read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
+) -> Option<CallToolResult> {
+    if !matches!(request,catalog::Request::Search(_)) { return None }
+    handle(identity,None,request,policy,&policy.instance,workspace,&|method,params|{
+        if method=="listSessions" { return Ok(json!([])) } // Registered workspace is authoritative.
+        let id=params["id"].as_str().ok_or_else(||ReadError("missing native id".into()))?;
+        let (bytes,format)=read(&SessionAddress{instance:policy.instance.clone(),native_session_id:id.into()})?;
+        Ok(json!({"bytes_base64":STANDARD.encode(bytes),"complete":true,"timestampCoverage":"native",
+            "source":{"kind":"native","format":format,"location":id}}))
+    })
+}
+
 fn error(code: &str) -> CallToolResult {
     let (message, expected, correction) = match code {
         "unauthorized" => (
@@ -188,7 +204,7 @@ fn error(code: &str) -> CallToolResult {
         "expected":expected,"correction":correction}))
 }
 
-fn handle(
+pub(super) fn handle(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
@@ -345,11 +361,12 @@ fn handle(
             scope.as_deref(),
             |corpus| observe(corpus, native),
         ),
-        Request::Search(Search::Search {
-            query,
-            project_ref,
-            cursor,
-        }) => {
+        Request::Search(search) => {
+            let (query,project_ref,cursor,rag) = match search {
+                Search::Search {query,project_ref,cursor} => (query,project_ref,cursor.as_ref(),None),
+                Search::Indexed(input) => (&input.query,&input.project,None,Some(input)),
+            };
+            let started=std::time::Instant::now();
             if query.trim().is_empty() || query.len() > 4096 {
                 return Err("invalid_query");
             }
@@ -368,7 +385,7 @@ fn handle(
                 .sessions
                 .iter()
                 .filter(|(session, a)| {
-                    project_ref.as_deref().is_none_or(|p| {
+                    rag.is_none_or(|r|r.harnesses.as_ref().is_none_or(|h|h.is_empty() || h.contains(&policy.harness))) && project_ref.as_deref().is_none_or(|p| {
                         let workspace = registration::read_workspace(&db, session).ok();
                         registration::nested_project_matches(
                             p,
@@ -409,6 +426,9 @@ fn handle(
                     Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
                 }
             }
+            let stage_start=std::time::Instant::now();
+            let stages=rag.map(|input| super::owner_rag::Stages::fetch(input,&policy.harness,allowed_rows.iter().map(|(_,a)|a.native_session_id.as_str()).collect())).transpose()?;
+            let semantic_ms=stage_start.elapsed().as_millis();
             let db = read_store(policy)?;
             // Refresh may outlive a membership revocation. Bind the final ACL
             // and exact addresses to THIS read transaction: search_page retains
@@ -434,32 +454,48 @@ fn handle(
                 && failures.is_empty()
                 && refreshed == allowed.len()
                 && !partial_snapshot;
+            let literal;
+            let fts=if rag.is_some() {literal=format!("\"{}\"", query.replace('"',"\"\"")); &literal} else {query};
             let page = index::search_page(
                 &db,
-                query,
+                fts,
                 &allowed,
                 fresh_complete,
                 0,
-                NonZeroUsize::new(PAGE_SIZE).unwrap(),
+                NonZeroUsize::new(rag.and_then(|r|r.limit).unwrap_or(if rag.is_some(){12}else{PAGE_SIZE})).unwrap(),
             )
             .map_err(|_| "search_unavailable_or_invalid_query")?;
-            let hits: Vec<_> =
-                page.hits
-                    .iter()
-                    .filter_map(|hit| {
-                        corpus.sessions.iter().find(|(_, a)| a == &hit.session)
-                    .map(|(reference, _)| json!({"session_ref":reference.0,"excerpt":hit.excerpt}))
-                    })
-                    .collect();
-            Ok(
-                json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
+            let dated=rag.filter(|r|r.from.is_some() || r.to.is_some());
+            let mut hits=Vec::new();
+            for hit in &page.hits {
+                let Some((reference,_))=corpus.sessions.iter().find(|(_,a)|a==&hit.session) else {continue};
+                let excerpt=if let Some(input)=dated {
+                    let key=serde_json::to_string(&hit.session).map_err(|_|"scope_unavailable")?;
+                    let content:String=db.query_row("SELECT content FROM session_search_fts WHERE session_ref=?1",[key],|row|row.get(0))
+                        .map_err(|_|"search_index_unavailable")?;
+                    let Some(excerpt)=super::owner_rag::dated_excerpt(&content,query,input.from.as_deref(),input.to.as_deref()) else {continue};
+                    excerpt
+                } else {hit.excerpt.clone()};
+                hits.push(json!({"session_ref":reference.0,"excerpt":excerpt}));
+            }
+            let mut result=json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
                 "complete":page.coverage==index::SearchCoverage::Complete && page.next_offset.is_none(),
                 "has_more":page.next_offset.is_some(),"next_cursor":null,"source":"existing_session_search_index",
                 "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                 "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
                 "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial.",
-                    "Only the first 50 matches are returned; snapshot-bound pagination is not available."]}),
-            )
+                    "Only the first 50 matches are returned; snapshot-bound pagination is not available."]});
+            if dated.is_some() {
+                result["coverage"]=json!("partial");
+                result["complete"]=json!(false);
+                result["total_hits"]=json!(hits.len());
+            }
+            if let Some(stages)=stages {
+                let bindings=allowed_rows.iter().filter(|(_,address)| allowed.contains(address))
+                    .map(|(reference,address)|(address.native_session_id.as_str(),reference.0.as_str())).collect();
+                stages.combine(&mut result,bindings,&policy.harness,started.elapsed().as_millis()-semantic_ms,semantic_ms);
+            }
+            Ok(result)
         }
         Request::Discover(Discover::Projects { instance_ref }) => {
             if instance_ref
