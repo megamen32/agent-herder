@@ -172,7 +172,7 @@ async fn handle(
             SendMode::Queue => DeliveryMode::Queue,
             _ => return Err("unsupported_delivery_mode"),
         };
-        let _ack = writer
+        let ack = writer
             .call(
                 identity,
                 Request::Deliver(Deliver::Session {
@@ -187,6 +187,17 @@ async fn handle(
             )
             .await;
         evidence = deliver(identity, writer, lookup.clone()).await?;
+        if evidence["found"] == false {
+            let code = ack
+                .and_then(|response| response.structured_content)
+                .and_then(|content| content["code"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "delivery_unavailable".into());
+            let mut result = view(record, false);
+            result["complete"] = json!(false);
+            result["delivery_status"] = json!(code);
+            result["request_key"] = json!(key);
+            return Ok(result);
+        }
     }
     if evidence["found"] == true && evidence["state"] != "confirmed" {
         let task = evidence["task_ref"].as_str().ok_or("receipt_unavailable")?;
