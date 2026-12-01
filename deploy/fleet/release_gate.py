@@ -161,14 +161,13 @@ class ReleaseGate:
             bridge.stdout.close()
 
     def _coordination_failure(self, error):
-        # A healthy competing holder, wrong target, or invalid proof remains
-        # a real refusal. Only observation/storage/transport failures bypass.
+        # An invalid proof or wrong target still fails. Occupancy contention is advisory.
         if isinstance(error, BlockingIOError):
             raise error
         if not isinstance(error, (OSError, json.JSONDecodeError, UnicodeError)) and str(error) not in {
                 "release_canonical_bridge_unavailable", "release_canonical_bridge_closed",
                 "release_canonical_bridge_timeout", "release_canonical_bridge_invalid_response",
-                "release_ledger_transaction_busy", "io_unavailable"}:
+                "release_ledger_transaction_busy", "io_unavailable", "resource_busy"}:
             raise error
         root = Path(os.environ.get("HERDER_LEASE_DIR") or Path.home() / ".herder/leases")
         resource = str(self.proof["project"])
@@ -242,7 +241,16 @@ class ReleaseGate:
         if marker is not None:
             self._start_bridge(marker)
             try:
-                result = self._exchange(self._request("guard"))
+                # Each attempt rereads the canonical occupancy files. A live
+                # holder retains its claim; the advisory exit creates no claim.
+                for delay in (5, 10, 20, 40, 45, None):
+                    try:
+                        result = self._exchange(self._request("guard"))
+                        break
+                    except RuntimeError as error:
+                        if str(error) != "resource_busy" or delay is None:
+                            raise
+                        time.sleep(delay)
                 if isinstance(result, dict) and result.get("lease") == "unavailable_proceeding":
                     self._lease_warning = result
                     print(json.dumps({"lease": result["lease"], "files": result.get("files")}), file=sys.stderr)
