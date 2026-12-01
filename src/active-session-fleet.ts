@@ -24,10 +24,12 @@ export function startActiveFleetInventoryOwner(options:{path?:string;peers?:read
  const readOwner=options.readOwner??(async(peer:Peer)=>peer.hostId===hostname()?readActiveInventory():transport.call(peer.target,'list_active_sessions_local',{}));
  let closed=false;const file:RecordFile={version:1,owners:{},errors:{}};const pending=new Set<string>();let publishing=Promise.resolve();
  const publish=()=>{publishing=publishing.catch(()=>{}).then(async()=>{if(closed)return;await mkdir(dirname(path),{recursive:true});const tmp=path+'.'+randomUUID()+'.tmp';await writeFile(tmp,JSON.stringify(file),{mode:0o600});await rename(tmp,path);});};
- const refresh=()=>{if(closed)return;for(const peer of peers){if(pending.has(peer.hostId))continue;pending.add(peer.hostId);
-  void Promise.resolve().then(()=>readOwner(peer)).then(raw=>{if(closed)return;file.owners[peer.hostId]=validate(unwrapResult(raw)as unknown as ActiveInventory,peer.hostId);delete file.errors[peer.hostId];}).catch(error=>{if(!closed)file.errors[peer.hostId]=error instanceof Error&&/^[a-z_]+$/.test(error.message)?error.message:'activity_owner_transport_failed';}).finally(()=>{pending.delete(peer.hostId);if(!closed)publish();});
+ const nextAttemptAt=new Map<string,number>();
+ const failures=new Map<string,number>();
+ const refresh=(force=false)=>{if(closed)return;const now=Date.now();for(const peer of peers){if(pending.has(peer.hostId)||(!force&&(nextAttemptAt.get(peer.hostId)??0)>now))continue;pending.add(peer.hostId);
+  void Promise.resolve().then(()=>readOwner(peer)).then(raw=>{if(closed)return;file.owners[peer.hostId]=validate(unwrapResult(raw)as unknown as ActiveInventory,peer.hostId);delete file.errors[peer.hostId];failures.delete(peer.hostId);nextAttemptAt.set(peer.hostId,Date.now()+(options.intervalMs??30000));}).catch(error=>{if(!closed){file.errors[peer.hostId]=error instanceof Error&&/^[a-z_]+$/.test(error.message)?error.message:'activity_owner_transport_failed';const failure=Math.min((failures.get(peer.hostId)??0)+1,8);failures.set(peer.hostId,failure);nextAttemptAt.set(peer.hostId,Date.now()+Math.min(300000,Math.max(options.intervalMs??30000,2000)*2**failure));}}).finally(()=>{pending.delete(peer.hostId);if(!closed)publish();});
  }};
  // Preserve last success across process restarts, including its original evidence timestamps.
  void readFile(path,'utf8').then(raw=>{const stored=JSON.parse(raw);if(stored.version===1&&stored.owners)for(const peer of peers){try{file.owners[peer.hostId]=validate(stored.owners[peer.hostId],peer.hostId);}catch{}}}).catch(()=>{}).finally(refresh);
- const timer=setInterval(refresh,options.intervalMs??2000);timer.unref();return Object.assign(()=>{closed=true;clearInterval(timer);},{refresh});
+ const timer=setInterval(()=>refresh(),options.intervalMs??30000);timer.unref();return Object.assign(()=>{closed=true;clearInterval(timer);},{refresh:()=>refresh(true)});
 }
