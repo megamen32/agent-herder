@@ -491,6 +491,7 @@ def main():
         parser.add_argument(name)
     parser.add_argument('--zcode-local-runtime')
     parser.add_argument('--zcode-local-runtime-sha256')
+    parser.add_argument('--skip-zcode', action='store_true')
     args = parser.parse_args()
     release, sha, codex, opencode, receipt = (getattr(args, key) for key in ('release', 'sha', 'codex', 'opencode', 'receipt'))
     invalidate_receipt(receipt)
@@ -510,12 +511,15 @@ def main():
             from zcode_candidate_local import run_zcode_candidate as run_local_zcode_candidate
             evidence = Path(receipt).resolve().with_name(Path(receipt).name + '.zcode-' + str(time.time_ns()))
             zcode_report, digest = run_local_zcode_candidate(release, sha, mode, evidence_directory=evidence)
+        elif args.skip_zcode:
+            zcode_report = {'status': 'SKIPPED', 'reason': 'component excluded from this release'}
         else:
             zcode_report, digest = run_zcode_candidate(release, sha)
-        validate_zcode_candidate(zcode_report, digest)
+        if not args.skip_zcode:
+            validate_zcode_candidate(zcode_report, digest)
     except (ValueError, TypeError) as error:
         raise ValueError(f'CLI candidate gate failed: {error}; {result.stderr[-1200:]}') from error
-    output['zcode_candidate'] = 'PASS'
+    output['zcode_candidate'] = 'SKIPPED' if args.skip_zcode else 'PASS'
     output['zcode_report'] = zcode_report
     output['native_candidate_gate'] = mode or {'mode': 'remote'}
     output['elapsed_seconds'] = round(time.monotonic() - start, 3)
