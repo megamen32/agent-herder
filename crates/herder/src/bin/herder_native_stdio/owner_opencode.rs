@@ -870,7 +870,7 @@ impl BoundOwner {
         if authority.human_stop_held(&self.identity, &[read], &reference, &self.instance)
             .map_err(|_| "scope_unavailable")? { return Err("parent_stopped"); }
         if let Some(control) = &self.callback_control {
-            control.control.reattach_callback_parent(target).map_err(|_| "parent_reattach_unavailable")?;
+            control.control.reattach_idle_thread(target).map_err(|_| "parent_reattach_unavailable")?;
         }
         Ok(())
     }
