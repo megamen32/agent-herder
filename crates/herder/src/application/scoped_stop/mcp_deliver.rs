@@ -492,11 +492,14 @@ where
                 let result = runtime.block_on(deliver_scoped(
                     &authority, &instance, &identity, &grants, &restricted, &fenced, request,
                 ));
-                if matches!(&result, Ok(crate::application::reconcile::DurableDispatch::Admitted(_))) {
-                    let _ = authority.record_first_delivery(
-                        &session.0,
-                        delivery_caller.as_ref(),
-                    );
+                if let Ok(crate::application::reconcile::DurableDispatch::Admitted(receipt)) = &result {
+                    let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());
+                    if let Some(parent) = sender.as_ref().filter(|peer| crate::application::claude_web_parent::is_claude_web(peer)) {
+                        let callback = crate::application::claude_web_parent::CloudCompletion {
+                            sender: parent.clone(), turn_id: receipt.native_id.clone(), name: None,
+                        };
+                        let _ = authority.callback_store(|mut writer| callback.enroll(&mut writer, &session, &now));
+                    }
                 }
                 match lookup()? {
                     Some(hash) if hash!=expected=>Ok("conflict"),

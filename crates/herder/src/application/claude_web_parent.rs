@@ -1,13 +1,60 @@
-//! Claude Code 2.1.202 has no `--cloud` flag. This sink is unusable until
-//! a supported API can deliver into an existing Claude Web session.
-//! Claude Web consumers can pull results using `session_await` long polling.
-//!
-//! Cloud session delivery requires an owner-configured sender. The current
-//! launcher has no authenticated cloud binding. This seam lets an installed
-//! adapter confirm the exact remote session before acknowledging the callback.
+//! Claude Web completion routing uses Claude Code 2.1.333 or newer with an
+//! isolated claude.ai CLI profile. Older builds without `--cloud` cannot send.
 use super::completion::{OutboxItem, ParentSink, ParentSinkError};
+use crate::{
+    domain::address::SessionRef,
+    mcp::catalog::DeliveryPeer,
+    store::{Writer, intents::SettingAdmission},
+};
 use serde_json::Value;
-use std::process::Command;
+use std::{
+    io::Read,
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudCompletion {
+    pub sender: DeliveryPeer,
+    pub turn_id: String,
+    pub name: Option<String>,
+}
+
+pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
+    peer.host_id == "claude-web"
+        && peer.harness == "claude"
+        && valid_session(&peer.native_session_id)
+}
+
+fn valid_session(session: &str) -> bool {
+    session
+        .strip_prefix("session_")
+        .or_else(|| session.strip_prefix("cse_"))
+        .is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix.len() < 128
+                && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+impl CloudCompletion {
+    pub fn enroll(&self, writer: &mut Writer, child: &SessionRef, now: &str) -> Result<(), ()> {
+        if !is_claude_web(&self.sender) || self.turn_id.is_empty() || self.turn_id.len() > 512 {
+            return Err(());
+        }
+        let scope = serde_json::json!(["cloud-completion", child.0]).to_string();
+        let value = serde_json::to_string(self).map_err(|_| ())?;
+        match writer
+            .put_setting_once(&scope, &self.turn_id, &value, now)
+            .map_err(|_| ())?
+        {
+            SettingAdmission::Stored | SettingAdmission::Existing => Ok(()),
+            SettingAdmission::Conflict => Err(()),
+        }
+    }
+}
 
 pub trait CloudSessionSender {
     fn send_message(
@@ -23,6 +70,7 @@ pub trait CloudSessionSender {
 /// Herder process or its logs.
 pub struct ClaudeCliCloudSessionSender {
     pub executable: String,
+    pub config_dir: PathBuf,
 }
 
 impl CloudSessionSender for ClaudeCliCloudSessionSender {
@@ -32,15 +80,84 @@ impl CloudSessionSender for ClaudeCliCloudSessionSender {
         message: &str,
         _input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        let output = Command::new(&self.executable)
-            .args(["-p", "--cloud", session, "--output-format", "json", message])
-            .output()
-            .map_err(|_| ParentSinkError::unknown("cloud_sender_unreachable"))?;
-        if !output.status.success() {
-            return Err(ParentSinkError::unknown("cloud_send_failed"));
+        self.send_with_timeout(session, message, Duration::from_secs(45))
+    }
+}
+
+impl Default for ClaudeCliCloudSessionSender {
+    fn default() -> Self {
+        Self {
+            executable: std::env::var("HERDER_CLAUDE_WEB_CLI")
+                .unwrap_or_else(|_| "/home/roomhacker/.local/bin/claude".into()),
+            config_dir: std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "/home/roomhacker/.claude-web".into()),
         }
-        serde_json::from_slice(&output.stdout)
-            .map_err(|_| ParentSinkError::unknown("cloud_send_invalid_receipt"))
+    }
+}
+
+impl ClaudeCliCloudSessionSender {
+    fn send_with_timeout(
+        &self,
+        session: &str,
+        message: &str,
+        timeout: Duration,
+    ) -> Result<Value, ParentSinkError> {
+        let mut command = Command::new(&self.executable);
+        command
+            .args(["-p", "--cloud", session, "--output-format", "json", message])
+            .current_dir(std::env::temp_dir())
+            .env_remove("ANTHROPIC_BASE_URL")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_API_KEY")
+            .env("CLAUDE_CONFIG_DIR", &self.config_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|_| ParentSinkError::unknown("cloud_sender_unreachable"))?;
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let result = stdout.read_to_end(&mut output).map(|_| output);
+            let _ = send.send(result);
+        });
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => {
+                    return Err(ParentSinkError::unknown("cloud_send_failed"));
+                }
+                Ok(Some(_)) => match receive.recv_timeout(remaining) {
+                    Ok(Ok(output)) => {
+                        return serde_json::from_slice(&output)
+                            .map_err(|_| ParentSinkError::unknown("cloud_send_invalid_receipt"));
+                    }
+                    Ok(Err(_)) => return Err(ParentSinkError::unknown("cloud_send_failed")),
+                    Err(_) => break,
+                },
+                Ok(None) if !remaining.is_zero() => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)))
+                }
+                _ => break,
+            }
+        }
+        #[cfg(unix)]
+        // Also close any inherited pipes held by CLI helpers.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err(ParentSinkError::unknown("cloud_send_timeout"))
     }
 }
 
@@ -51,16 +168,7 @@ pub struct ClaudeWebParent<'a, S> {
 
 impl<S: CloudSessionSender> ParentSink for ClaudeWebParent<'_, S> {
     fn send(&self, item: &OutboxItem) -> Result<Option<Value>, ParentSinkError> {
-        let valid = self
-            .session_id
-            .strip_prefix("session_")
-            .or_else(|| self.session_id.strip_prefix("cse_"))
-            .is_some_and(|suffix| {
-                !suffix.is_empty()
-                    && suffix.len() < 128
-                    && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
-            });
-        if !valid {
+        if !valid_session(self.session_id) {
             return Err(ParentSinkError::unknown("invalid_cloud_session"));
         }
         let message = item.payload["message"]
@@ -120,13 +228,119 @@ mod tests {
     }
 
     #[test]
-    fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
-        let script = std::env::temp_dir().join(format!(
-            "herder-claude-sender-{}",
-            std::process::id()
-        ));
-        std::fs::write(&script, "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_test\"}'\n")
+    fn enrolled_completion_reopens_from_disk_and_retries_the_same_callback() {
+        use crate::{
+            application::completion::{Admission, CompletionCore},
+            domain::completion::ChildCompletion,
+        };
+        use std::cell::{Cell, RefCell};
+        struct Sender(RefCell<Vec<String>>);
+        impl CloudSessionSender for Sender {
+            fn send_message(
+                &self,
+                id: &str,
+                message: &str,
+                key: &str,
+            ) -> Result<Value, ParentSinkError> {
+                assert_eq!((id, message), ("session_test", "done"));
+                let mut keys = self.0.borrow_mut();
+                keys.push(key.into());
+                if keys.len() == 1 {
+                    return Err(ParentSinkError::unknown("cloud_send_timeout"));
+                }
+                Ok(json!({"ok":true,"session_id":id}))
+            }
+        }
+        let path =
+            std::env::temp_dir().join(format!("herder-cloud-outbox-{}.sqlite", std::process::id()));
+        let mut writer = Writer::create_file(&path).unwrap();
+        let child = SessionRef("child".into());
+        let registration = CloudCompletion {
+            sender: DeliveryPeer {
+                host_id: "claude-web".into(),
+                harness: "claude".into(),
+                native_session_id: "session_test".into(),
+            },
+            turn_id: "turn".into(),
+            name: Some("hx_cb_test".into()),
+        };
+        registration.enroll(&mut writer, &child, "0").unwrap();
+        drop(writer);
+        let writer = Writer::open_file(&path).unwrap();
+        let raw = writer
+            .get_setting(&json!(["cloud-completion", child.0]).to_string(), "turn")
+            .unwrap()
             .unwrap();
+        let enrolled: CloudCompletion = serde_json::from_str(&raw).unwrap();
+        let event = ChildCompletion {
+            event_id: enrolled.turn_id,
+            child,
+            parent: Some(SessionRef("claude-web:session_test".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let clock = Cell::new(0);
+        let sender = Sender(RefCell::new(Vec::new()));
+        let sink = ClaudeWebParent {
+            session_id: &enrolled.sender.native_session_id,
+            sender: &sender,
+        };
+        let mut core = CompletionCore::new(writer, || clock.get());
+        assert_eq!(
+            core.accept_payload(&event, json!({"message":"done"}))
+                .unwrap(),
+            Admission::Accepted
+        );
+        let attempt = core.acquire_lease(&event, 120_000).unwrap();
+        assert_eq!(
+            sink.send(&attempt.item).unwrap_err().code,
+            "cloud_send_timeout"
+        );
+        assert!(core.release(&event, attempt).unwrap());
+        drop(core);
+        let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || clock.get());
+        assert!(core.acquire_lease(&event, 120_000).is_err());
+        clock.set(1000);
+        let attempt = core.acquire_lease(&event, 120_000).unwrap();
+        let receipt = sink.send(&attempt.item).unwrap();
+        assert!(core.complete(&event, attempt, receipt).unwrap());
+        assert!(core.acquire_lease(&event, 120_000).is_err());
+        assert_eq!(sender.0.borrow()[0], sender.0.borrow()[1]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_sender_kills_a_stalled_noninteractive_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let script =
+            std::env::temp_dir().join(format!("herder-claude-timeout-{}", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nread ignored && exit 42\nexec sleep 10\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = Instant::now();
+        let result = ClaudeCliCloudSessionSender {
+            executable: script.to_string_lossy().into_owned(),
+            config_dir: "/tmp".into(),
+        }
+        .send_with_timeout("session_test", "done", Duration::from_millis(100));
+        assert_eq!(result.unwrap_err().code, "cloud_send_timeout");
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::fs::remove_file(script).unwrap();
+    }
+
+    #[test]
+    fn cli_sender_keeps_the_cloud_command_receipt_as_json() {
+        let script =
+            std::env::temp_dir().join(format!("herder-claude-sender-{}", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_test\"}'\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -134,6 +348,7 @@ mod tests {
         }
         let receipt = ClaudeCliCloudSessionSender {
             executable: script.to_string_lossy().into_owned(),
+            config_dir: std::env::temp_dir(),
         }
         .send_message("session_test", "done", "stable")
         .unwrap();

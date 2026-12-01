@@ -964,6 +964,31 @@ export function registerSessionTools(server: McpServer, deps: {
     await (scheduled ? boundedScheduledTarget(policy, deadline) : policy);
     if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.resumeAfter,route.args,deadline);return {content:[{type:"text" as const,text:result}]}; }
     const result=await handleDeliver(route.adapters,route.args);
+    if (args.sender && args.harness === "codex") {
+      const http = ctx && typeof ctx === "object" && "http" in ctx
+        ? (ctx as { http?: { authInfo?: unknown } }).http
+        : undefined;
+      const ingress = http ? trustedMeshIngressFromMcpAuthInfo(http.authInfo) : trustedMeshIngressForOwnerStdio();
+      const receipt = JSON.parse(result);
+      const client = deps.canonicalClient;
+      const profiles = client?.config.quarantine?.snapshots.filter(
+        profile => profile.harness === "codex" && profile.node_ref === hostId,
+      );
+      if (ingress && client && profiles?.length === 1 && (receipt.ok || receipt.admitted)
+          && !receipt.admissionUnknown && receipt.sessionId && receipt.turnId) {
+        try {
+          const enrolled = await client.call("session", {
+            action: "register", instance_ref: profiles[0].instance_ref,
+            native_session_id: receipt.sessionId,
+            request_key: `cloud-completion:${receipt.sessionId}:${receipt.turnId}`,
+            cloud_completion: { sender: args.sender, turn_id: receipt.turnId, name: args.name },
+          });
+          if (enrolled.cloud_completion_enrolled !== true) console.error("Claude Web callback enrollment failed");
+        } catch {
+          console.error("Claude Web callback enrollment failed");
+        }
+      }
+    }
     if(args.project && args.name && args.harness){
       const receipt=JSON.parse(result);
       if(receipt.ok && receipt.sessionId) trackWorker(args.project,args.harness,receipt.sessionId,args.name);

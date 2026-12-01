@@ -169,7 +169,7 @@ where
                 });
             }
             let catalog::Request::Create(catalog::Create::Create {
-                on_complete, settings,
+                on_complete, sender, settings,
                 instance_ref,
                 project_ref, model, reasoning_effort, service_tier,
                 prompt,
@@ -342,6 +342,15 @@ where
                             retain_until: &retain,
                         }, &options, on_complete == Some(catalog::OnComplete::None),
                     ))?;
+                if on_complete != Some(catalog::OnComplete::None)
+                    && let Some(sender) = sender.filter(crate::application::claude_web_parent::is_claude_web)
+                    && let super::create_prompt::CreatePromptOutcome::Admitted { session, receipt } = &outcome
+                {
+                    let callback = crate::application::claude_web_parent::CloudCompletion {
+                        sender, turn_id: receipt.native_id.clone(), name: None,
+                    };
+                    let _ = authority.callback_store(|mut writer| callback.enroll(&mut writer, session, &now));
+                }
                 authority
                     .record_create_task(
                         &identity,
