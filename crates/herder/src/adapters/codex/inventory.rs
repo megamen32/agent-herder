@@ -223,6 +223,12 @@ pub fn list_metadata(
     )
 }
 
+/// Read an exact thread's archived state from the selected Codex profile.
+pub fn archived_state(home: &Path, id: &str) -> Result<Option<bool>, String> {
+    open_state(home)?.query_row("SELECT archived FROM threads WHERE id=?", [id], |row| row.get(0))
+        .optional().map_err(|_| "inventory_read_failed".into())
+}
+
 /// Filter a live controller snapshot through the same DB without opening rollout files.
 pub fn unindexed_ids(home: &Path, ids: &[String]) -> Result<Vec<String>, String> {
     if ids.is_empty() {

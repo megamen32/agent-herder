@@ -521,6 +521,7 @@ impl<P: ListInventoryPort> crate::mcp::transport::ApplicationPort for ListApplic
                 instance_ref,
                 cursor,
                 scope,
+                archived: _,
             }) = request
             else {
                 return None;

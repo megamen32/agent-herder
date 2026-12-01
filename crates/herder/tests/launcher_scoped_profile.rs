@@ -533,6 +533,13 @@ for line in sys.stdin:
   if 'model_reasoning_effort' in p.get('config',{}):update({'reasoningEffort':p['config']['model_reasoning_effort']})
   fresh=True
   v={'thread':{'id':'fake-thread'}}
+ elif m in ('thread/archive','thread/unarchive'):
+  import sqlite3
+  db=sqlite3.connect(os.path.join(home,'state_5.sqlite'))
+  db.execute('CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY,archived INTEGER,cwd TEXT)')
+  db.execute('INSERT OR REPLACE INTO threads VALUES(?,?,?)',(p['threadId'],int(m=='thread/archive'),home))
+  db.commit();db.close()
+  v={}
  elif m=='thread/read':
   if not fresh and not os.path.exists(os.path.join(home,'sent')):
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'thread not yet persisted for another process'}}),flush=True);continue
@@ -655,6 +662,18 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         "unique test prompt",
         "{response}"
     );
+    let archived = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}));
+    assert_eq!(archived["result"]["structuredContent"]["archived"], true, "{archived}");
+    let repeat = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}));
+    assert_eq!(repeat["result"]["structuredContent"], archived["result"]["structuredContent"]);
+    let list_args = serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-test"});
+    let listed = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":list_args}}));
+    assert_eq!(listed["result"]["structuredContent"]["sessions"],serde_json::json!([]),"{listed}");
+    let listed = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test","archived":true}}}));
+    assert_eq!(listed["result"]["structuredContent"]["sessions"][0]["session_ref"], session,"{listed}");
+    let restored = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"unarchive","session_ref":session,"request_key":"unarchive-fixture"}}}));
+    assert_eq!(restored["result"]["structuredContent"]["archived"],false,"{restored}");
+    fs::remove_file(f.root.join("state_5.sqlite")).unwrap();
     let resolved = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"resolve","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}));
     assert_eq!(resolved["result"]["structuredContent"]["session_ref"], session, "{resolved}");
     let instances = call(&mut input, &mut out, serde_json::json!({
@@ -2960,4 +2979,49 @@ fn trusted_extra_owner_profiles_open() {
         fs::write(&fixture.profile, profile.to_string()).unwrap();
         assert!(scoped_profile::open_owner(&fixture.profile).unwrap().owner.is_extra_harness(), "{kind}");
     }
+}
+
+#[test]
+#[ignore = "requires a disposable persisted real Codex thread"]
+fn real_codex_owner_archive_and_filtered_readback() {
+    use std::io::{BufRead, BufReader, Write};
+    let home = PathBuf::from(std::env::var_os("HERDER_ARCHIVE_QA_HOME").unwrap());
+    let native = std::env::var("HERDER_ARCHIVE_QA_THREAD").unwrap();
+    let f = Fixture::new();
+    f.migrate_v4();
+    let executable = fs::canonicalize("/home/roomhacker/.opencodex/bin/codex").unwrap();
+    fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "kind":"codex","principal":"archive-qa","node":"local","instance":"codex-qa",
+        "executable":executable,"code_home":home,"cwd":home
+    }}).to_string()).unwrap();
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let mut child = Command::new(binary)
+        .arg("--trusted-owner-profile").arg(&f.profile)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}});
+    let mut call = |id, name, args: serde_json::Value| {
+        writeln!(input,"{}",serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":args}})).unwrap();
+        input.flush().unwrap();
+        let mut line = String::new(); output.read_line(&mut line).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        println!("QA {id} {value}");
+        assert_eq!(value["result"]["isError"],false,"{value}");
+        value["result"]["structuredContent"].clone()
+    };
+    let registered = call(1,"session",serde_json::json!({"action":"register","instance_ref":"codex-qa","native_session_id":native,"request_key":"archive-qa-register"}));
+    let session = registered["session_ref"].as_str().unwrap();
+    let before = call(2,"sessions",serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}));
+    assert!(before["sessions"].as_array().unwrap().iter().any(|row| row["session_ref"]==session));
+    let archive = call(3,"session",serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}));
+    assert_eq!(archive["archived"],true);
+    let again = call(4,"session",serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}));
+    assert_eq!(again,archive);
+    let after = call(5,"sessions",serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}));
+    assert!(!after["sessions"].as_array().unwrap().iter().any(|row| row["session_ref"]==session));
+    let archived = call(6,"sessions",serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all","archived":true}));
+    assert!(archived["sessions"].as_array().unwrap().iter().any(|row| row["session_ref"]==session && row["archived"]==true));
+    drop(input);
+    assert!(child.wait().unwrap().success());
 }

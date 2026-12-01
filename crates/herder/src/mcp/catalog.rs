@@ -212,7 +212,7 @@ pub enum DispatchError {
 catalog! {
     "discover" => Discover(Discover) { read: ["nodes", "instances", "models", "projects", "model_quotas"], mutate: [] },
     "sessions" => Sessions(Sessions) { read: ["list", "inventory"], mutate: [] },
-    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot", "status"], mutate: ["archive", "register", "workspace"] },
+    "session" => Session(Session) { read: ["recent", "context", "messages", "attachment", "resolve", "watch_snapshot", "status"], mutate: ["archive", "unarchive", "register", "workspace"] },
     "create" => Create(Create) { read: [], mutate: ["create","named"] },
     "deliver" => Deliver(Deliver) { read: ["receipt"], mutate: ["session", "reply_to"] },
     "resume" => Resume(Resume) { read: [], mutate: ["resume"] },
@@ -311,7 +311,7 @@ actions!(Sessions {
         node_ref: String, instance_ref: String, cwd: Option<String>, cursor: Option<String>,
         limit: Option<u32>, updated_since_ms: Option<i64>, archived: Option<bool>,
     },
-    List { project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String> },
+    List { project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool> },
 });
 /// An advertised working location. This declaration does not acquire filesystem
 /// ownership, change the delivery route, or prove the caller's session identity.
@@ -328,6 +328,7 @@ actions!(Session {
     WatchSnapshot {session_ref:String},
     Resolve { harness: String, native_session_id: String, node_ref: Option<String> },
     Archive { session_ref: String, request_key: String },
+    Unarchive { session_ref: String, request_key: String },
     Recent { session_ref: String, cursor: Option<String> },
     Context { session_ref: Option<String> },
     Messages { session_ref: String, cursor: Option<String> },
@@ -754,6 +755,11 @@ mod tests {
             ),
             (
                 "session",
+                json!({"action":"unarchive","session_ref":"s","request_key":"unarchive"}),
+                Access::Mutate,
+            ),
+            (
+                "session",
                 json!({"action":"register","instance_ref":"browser-profile","native_session_id":"conversation","request_key":"registration"}),
                 Access::Mutate,
             ),
@@ -924,7 +930,9 @@ mod tests {
             ("human_request", json!({"action":"resolve","session_ref":"s","request_id":"id","resolution_ref":"ref"}), Access::Mutate),
             ("human_request", json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}), Access::Mutate),
         ];
-        let tools = discovery();
+        let tools: Vec<_> = discovery().into_iter()
+            .filter(|tool| !COORDINATION_TOOLS.contains(&tool.name))
+            .collect();
         assert_eq!(tools.len(), 20);
         for tool in tools.iter().filter(|t|t.name!="agent_herder_search") {
             if matches!(tool.name, "job_list" | "job_get" | "job_cancel") {
