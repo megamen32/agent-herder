@@ -621,10 +621,24 @@ impl CodexControl {
         input: Value,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
-        self.submit_with_settings(plan, input, key, None)
+        self.submit_input(plan, input, key, None)
     }
 
+    /// The scoped owner has already authorized this registered session.
     pub fn submit_with_settings(
+        &self,
+        plan: DispatchPlan,
+        input: Value,
+        key: &RequestKey,
+        settings: Option<&crate::domain::turn_settings::TurnSettings>,
+    ) -> Result<Admission, SubmitError> {
+        if plan.mode == SendMode::Start && plan.expected_turn.is_none() {
+            self.reattach_idle_thread(&plan.target)?;
+        }
+        self.submit_input(plan, input, key, settings)
+    }
+
+    fn submit_input(
         &self,
         plan: DispatchPlan,
         input: Value,
@@ -966,6 +980,27 @@ mod tests {
                 native_id: "turn-1".into(),
             })
         );
+    }
+
+    #[test]
+    fn idle_wake_reattaches_a_persisted_thread_after_owner_restart() {
+        let _fixture = fixture_lock();
+        let server = r#"thread={'id':'thread-existing','status':{'type':'idle'},'cwd':'/tmp','modelProvider':'openai','turns':[{'id':'prior','status':'completed'}]}
+ if m == 'thread/read': result={'thread':thread}
+ if m == 'thread/resume': result={'thread':thread,'modelProvider':'openai'}; globals()['resumed']=True
+ if m == 'turn/start': assert globals().get('resumed') and p['clientUserMessageId']=='wake-key'"#;
+        let (control, _root) = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let target = SessionAddress {
+            instance: control.instance().clone(),
+            native_session_id: "thread-existing".into(),
+        };
+        let result = control.submit_with_settings(
+            DispatchPlan { target, mode: SendMode::Start, expected_turn: None },
+            json!([{"type":"text","text":"wake"}]),
+            &RequestKey("wake-key".into()),
+            None,
+        );
+        assert_eq!(result.unwrap().receipt.native_id, "turn-1");
     }
 
     #[tokio::test]
