@@ -111,7 +111,8 @@ def green_command(args: argparse.Namespace, sha: str) -> list[str]:
     return [sys.executable, str(CANDIDATE_GATE), str(candidate_path(args.catalog, sha)), sha,
             str(Path(codex).resolve()) if Path(codex).exists() else codex,
             str(Path(opencode).resolve()) if Path(opencode).exists() else opencode,
-            str(receipt_path(args.catalog, sha))]
+            str(receipt_path(args.catalog, sha)),
+            *(('--skip-zcode',) if args.skip_zcode else ())]
 
 
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
