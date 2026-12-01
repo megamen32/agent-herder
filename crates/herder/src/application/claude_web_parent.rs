@@ -1,3 +1,7 @@
+//! Claude Code 2.1.202 has no `--cloud` flag. This sink is unusable until
+//! a supported API can deliver into an existing Claude Web session.
+//! Claude Web consumers can pull results using `session_await` long polling.
+//!
 //! Cloud session delivery requires an owner-configured sender. The current
 //! launcher has no authenticated cloud binding. This seam lets an installed
 //! adapter confirm the exact remote session before acknowledging the callback.
