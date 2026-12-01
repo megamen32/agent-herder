@@ -370,13 +370,24 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
     """
     rollback_root.mkdir(parents=True, exist_ok=True)
     moved = {}
+
+    def archive(release: Path) -> None:
+        destination = rollback_root / release.name
+        suffix = 0
+        while os.path.lexists(destination):
+            suffix += 1
+            destination = rollback_root / f"{release.name}-{suffix}"
+        if suffix:
+            print(f"warning: archive already exists for {release.name}; using {destination}", file=sys.stderr)
+        move_release(release, destination)
+        moved[release.name] = str(destination)
+        print("trimmed", release.name, "->", destination)
+
     if keep_only:
         for release in release_dirs(releases_root):
             if release.name == keep:
                 continue
-            move_release(release, rollback_root / release.name)
-            moved[release.name] = str(rollback_root / release.name)
-            print("trimmed", release.name, "-> rollback/")
+            archive(release)
         print("releases:", [item.name for item in release_dirs(releases_root)])
         print("rollback:", sorted(item.name for item in rollback_root.iterdir()))
         print("budget bytes:", release_bytes(releases_root))
@@ -388,9 +399,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         for release in release_dirs(releases_root):
             if release.name in (keep, prefer):
                 continue
-            move_release(release, rollback_root / release.name)
-            moved[release.name] = str(rollback_root / release.name)
-            print("trimmed", release.name, "-> rollback/")
+            archive(release)
         print("releases:", [item.name for item in release_dirs(releases_root)])
         print("rollback:", sorted(item.name for item in rollback_root.iterdir()))
         print("budget bytes:", release_bytes(releases_root))
@@ -406,9 +415,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         if not movable:
             break
         oldest = movable[0]
-        move_release(oldest, rollback_root / oldest.name)
-        moved[oldest.name] = str(rollback_root / oldest.name)
-        print("trimmed", oldest.name, "-> rollback/")
+        archive(oldest)
     print("releases:", [item.name for item in release_dirs(releases_root)])
     print("rollback:", sorted(item.name for item in rollback_root.iterdir()) if rollback_root.is_dir() else [])
     print("budget bytes:", release_bytes(releases_root))
