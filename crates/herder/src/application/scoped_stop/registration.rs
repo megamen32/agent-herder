@@ -154,6 +154,14 @@ pub fn membership_source(
     membership_source_inner(db, principal, instance, generation, session, None)
 }
 
+pub fn extra_harness_kind(kind: &str) -> bool {
+    matches!(kind, "qoder" | "acp" | "hermes" | "fast-agent" | "minimax" | "minimax-code" | "external" | "external-ahap")
+}
+
+fn registration_harness(kind: &str) -> bool {
+    extra_harness_kind(kind) || matches!(kind, "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "zai")
+}
+
 pub fn membership_source_for_harness(
     db: &Connection,
     principal: &str,
@@ -162,7 +170,7 @@ pub fn membership_source_for_harness(
     session: &SessionRef,
     harness: &str,
 ) -> rusqlite::Result<Option<&'static str>> {
-    if !matches!(harness, "codex" | "opencode" | "zcode" | "chatgpt" | "zai") {
+    if !registration_harness(harness) {
         return Ok(None);
     }
     membership_source_inner(db, principal, instance, generation, session, Some(harness))
@@ -291,10 +299,7 @@ fn membership_source_inner(
                         && proof.native_session_id == native
                         && proof.session_ref == session.0
                         && proof.authority_generation == generation
-                        && matches!(
-                            proof.harness.as_str(),
-                            "codex" | "opencode" | "zcode" | "chatgpt" | "zai"
-                        )
+                        && registration_harness(&proof.harness)
                         && validate_workspace(proof.workspace.as_ref()).is_ok()
                         && registration_payload(
                             instance,
@@ -320,7 +325,7 @@ fn membership_source_inner(
             if expected_harness.is_none_or(|expected| {
                 observed_harness
                     .as_deref()
-                    .is_none_or(|observed| observed == expected)
+                    .map_or_else(|| !extra_harness_kind(expected), |observed| observed == expected)
             }) =>
         {
             Ok(Some(source))
@@ -580,7 +585,7 @@ impl ScopedAuthority {
     /// Observe once through the configured adapter, then atomically retain one
     /// distinct registration proof with immutable route and sealed stop scopes.
     /// An existing valid create/registration route is reused verbatim.
-    pub fn register_existing<P: BoundedSessionProbe>(
+    pub fn register_existing<P: BoundedSessionProbe + ?Sized>(
         &self,
         identity: &ConnectionIdentity,
         grants: &[Grant],
@@ -598,7 +603,7 @@ impl ScopedAuthority {
         ]
         .into_iter()
         .any(|s| !valid(s))
-            || !matches!(harness, "codex" | "opencode" | "zcode" | "chatgpt" | "zai")
+            || !registration_harness(harness)
         {
             return Err(RegistrationError::InvalidInput);
         }

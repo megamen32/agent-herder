@@ -395,3 +395,185 @@ mod tests {
         );
     }
 }
+
+/// Consumer-facing model fields. Only provider observations populate optional fields.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObservedModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing)]
+    pub is_default: bool,
+}
+
+impl ObservedModel {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.trim().into(),
+            context_tokens: None,
+            output_tokens: None,
+            is_default: false,
+        }
+    }
+}
+
+pub const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Owned by one bound profile. Replacing the binding drops its observations.
+#[derive(Default)]
+pub struct CatalogCache(tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>);
+
+impl CatalogCache {
+    pub async fn observe(
+        &self,
+        harness: &str,
+        source: &str,
+        read: impl std::future::Future<Output = Option<Vec<ObservedModel>>>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        use std::time::{Duration, Instant, SystemTime};
+        let mut slot = self.0.lock().await;
+        if let Some((time, value)) = &*slot
+            && time.elapsed() < Duration::from_secs(60)
+        {
+            return value.clone();
+        }
+        let read = tokio::time::timeout(MODEL_TIMEOUT, read).await;
+        let timeout = read.is_err();
+        let mut rows = read.ok().flatten().unwrap_or_default();
+        rows.sort_by_key(|row| !row.is_default);
+        let mut seen = HashSet::new();
+        rows.retain(|row| !row.id.is_empty() && seen.insert(row.id.clone()));
+        let millis = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let stamp = chrono::DateTime::from_timestamp_millis(millis).unwrap_or_default();
+        let mut value = json!({"harness":harness,"name":harness,
+            "observedAtMs":stamp.timestamp_millis(),
+            "observedAt":stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+            "models":rows.iter().map(|m| &m.id).collect::<Vec<_>>(),
+            "modelDetails":rows, "source":source});
+        if rows.is_empty() {
+            value["source"] = json!("unavailable");
+            value["error"] = json!(if timeout {
+                "Model catalog timed out"
+            } else {
+                "No current model catalog available"
+            });
+        } else if let Some(row) = rows.iter().find(|m| m.is_default) {
+            value["defaultModel"] = json!(row.id);
+        }
+        *slot = Some((Instant::now(), value.clone()));
+        value
+    }
+}
+
+#[path = "../adapters/opencode/models.rs"]
+pub mod opencode;
+#[path = "../adapters/zcode/models.rs"]
+pub mod zcode;
+
+/// Projection for the Fast Agent adapter's parsed, profile-local configuration.
+pub fn fast_agent_config(config: &serde_json::Value) -> Vec<ObservedModel> {
+    let mut entries = Vec::new();
+    let mut add = |value: &serde_json::Value| {
+        if let Some(id) = value.as_str() {
+            entries.push(ObservedModel::new(id));
+        }
+    };
+    add(&config["default_model"]);
+    if let Some(refs) = config["model_references"].as_object() {
+        for (namespace, group) in refs {
+            if let Some(fields) = group.as_object() {
+                for (name, value) in fields {
+                    if namespace != "system" || name != "last_used" {
+                        add(value);
+                    }
+                }
+            } else {
+                add(group);
+            }
+        }
+    }
+    entries
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        future::pending,
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    #[tokio::test]
+    async fn catalog_contract_per_profile() {
+        let cache = CatalogCache::default();
+        let reads = AtomicUsize::new(0);
+        let read = || async {
+            reads.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+            Some(fast_agent_config(
+                &json!({"default_model":"provider.one","model_references":{
+                "project":{"duplicate":"provider.one","choice":"provider/alias$high"},
+                "system":{"last_used":"history"}}}),
+            ))
+        };
+        let (a, b) = tokio::join!(
+            cache.observe("fast-agent", "config", read()),
+            cache.observe("fast-agent", "config", read())
+        );
+        assert_eq!(a, b);
+        assert_eq!(a["models"], json!(["provider.one", "provider/alias$high"]));
+        assert_eq!(a["source"], "config");
+        assert_eq!(
+            a["observedAtMs"].as_i64(),
+            Some(
+                chrono::DateTime::parse_from_rfc3339(a["observedAt"].as_str().unwrap())
+                    .unwrap()
+                    .timestamp_millis()
+            )
+        );
+        assert!(a["modelDetails"][0].get("outputTokens").is_none());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        cache.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(61);
+        let expired = cache.observe("fast-agent", "config", async { None }).await;
+        assert_eq!(expired["models"], json!([]));
+        assert_eq!(expired["source"], "unavailable");
+        let replacement = CatalogCache::default()
+            .observe("fast-agent", "config", read())
+            .await;
+        assert_eq!(replacement["models"], a["models"]);
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn timeout_is_local_and_logged_out_peer_returns_empty() {
+        let slow = CatalogCache::default();
+        let offline = CatalogCache::default();
+        let healthy = CatalogCache::default();
+        let (s, ()) = tokio::join!(slow.observe("opencode", "live", pending()), async {
+            let q = offline.observe("qoder", "live", async { None }).await;
+            assert_eq!(q["source"], "unavailable");
+            assert_eq!(q["models"], json!([]));
+            let z = healthy
+                .observe("zcode", "config", async {
+                    Some(zcode::configured(
+                        &json!({"model":{"main":"wire/a$high"},
+                    "provider":{"key":{"name":"exact","models":{"wire.b":{}}}}}),
+                        None,
+                    ))
+                })
+                .await;
+            assert_eq!(z["models"], json!(["wire/a$high", "exact/wire.b"]));
+            assert_eq!(z["source"], "config");
+        });
+        assert_eq!(s["error"], "Model catalog timed out");
+    }
+}

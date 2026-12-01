@@ -2,6 +2,14 @@
 fn main() {
     let mut args = std::env::args_os().skip(1);
     let path = match (args.next(), args.next(), args.next()) {
+        (Some(flag), None, None) if flag == "--advisory-queue" => {
+            use herder::application::lease_queue::{CompatibilityRequest, compatibility};
+            match serde_json::from_reader::<_, CompatibilityRequest>(std::io::stdin().lock()) {
+                Ok(request) => println!("{}", compatibility(request)),
+                Err(_) => std::process::exit(2),
+            }
+            return;
+        }
         (Some(flag), Some(path), None) if flag == "--config" => std::path::PathBuf::from(path),
         _ => {
             println!("{{\"ok\":false,\"error\":\"invalid_request\"}}");

@@ -1,3 +1,4 @@
+import type { TaskOptions, SettingsDecision } from "../effort-tier-policy.js";
 // ===== Shared types for all agent harness adapters =====
 
 import { hostname } from "node:os";
@@ -81,6 +82,17 @@ export interface SessionMessageView {
   parts: SessionMessagePart[];
 }
 
+/** A native item and its containing turn from thread/items/list. */
+export interface CodexHistoryItem {
+  turnId: string;
+  item: { id: string; type: string; [field: string]: unknown };
+  startedAtMs?: number | null;
+  completedAtMs?: number | null;
+}
+export type CodexHistoryPage =
+  | { data: CodexHistoryItem[]; nextCursor?: string | null }
+  | { events: Omit<import("../integrator-transcript.js").NativeTranscriptEvent, "sequence">[]; nextCursor: string | null };
+
 /** A native history page whose completeness is backed by its owner store. */
 export interface SessionMessageHistoryPage {
   sessionId: string;
@@ -117,6 +129,7 @@ export type HarnessEventKind =
   | "process.disconnected";
 
 export interface HarnessEvent {
+  completionState?: import("../session-completion.js").CodexTurnState;
   kind: HarnessEventKind;
   harness: HarnessType;
   sessionId?: string;
@@ -137,7 +150,10 @@ export interface HarnessEventSourceHealth {
 }
 
 export interface HarnessCapabilities {
+  /** Send and stop require the caller's stable inputId. */
+  stableInputIdRequired?: boolean;
   imageInput?: boolean;
+  fileInput?: boolean;
   steer?: boolean;
   cancelTurn: boolean;
   detach: boolean;
@@ -153,7 +169,26 @@ export interface HarnessCapabilities {
   projects?: boolean;
 }
 
+export interface NativeSessionSettings {
+  model: string | null;
+  reasoningEffort: string | null;
+  serviceTier: CodexServiceTier | null;
+  sandbox: unknown;
+  approvalPolicy: unknown;
+}
+
+export interface ClaudeEffectiveSettings {
+  model?: string;
+  effort?: string;
+  permissionMode?: string;
+  thinkingBudget: number | null;
+}
+
+export type EffectiveSessionSettings = NativeSessionSettings | ClaudeEffectiveSettings;
+
 export interface SendMessageResult {
+  settingsDecision?: SettingsDecision;
+  effectiveSettings?: NativeSessionSettings;
   /** Explicit native admission state; accepted IDs dominate contradictory flags. */
   admission?: "not_submitted" | "accepted" | "pending" | "unknown";
   /** Explicit provider quota proof, usable for fallback only before admission. */
@@ -188,6 +223,8 @@ export interface SendMessageResult {
 
 export interface ControlResult extends SendMessageResult {
   sessionId?: string;
+  held?: boolean;
+  nativeInterrupt?: "acknowledged" | "not_sent" | "not_attempted_no_known_handoff" | "required_or_reconcile";
 }
 
 /**
@@ -257,7 +294,7 @@ export interface AgentSession {
   /** Stable short reference (for example z3f9a) derived from harness and native id; presentation layers fill it. */
   shortId?: string;
   /** Harness-specific extra data */
-  meta?: Record<string, unknown>;
+  meta?: Record<string, unknown> & { effectiveSettings?: EffectiveSessionSettings; settingsDecision?: SettingsDecision };
 }
 
 export interface PermissionRequest {
@@ -268,7 +305,7 @@ export interface PermissionRequest {
   details?: string;     // full input or command
 }
 
-export interface SendMessageOptions {
+export interface SendMessageOptions extends TaskOptions {
   /** Explicit model for this native turn; do not replace it with older archive metadata. */
   model?: string;
   /** Internal opted-in Stop judge delivery; separate from one-off fleet recovery. */
@@ -303,7 +340,9 @@ export interface SendMessageOptions {
   durableUserDelivery?: { jobId: string; inputId: string; requestFingerprint: string; harness: string; sessionId: string; targetHostId?: string; mode: "queue" | "steer" | "sync"; actor: { kind: "human" } | { kind: "agent"; principal: "agent-herder-owner-mcp"; senderAssertion: { hostId: string; harness: string; nativeSessionId: string }; senderVerified: false }; minimaxExecPolicy?: { mode: "unset" | "smart" | "full" | "off"; revision: number }; nonce: string; signature: string };
 }
 
-export interface MessageImage { id: string; path: string; fileName: string; mimeType: string; bytes: number }
+/** A browser attachment staged for one exact native session. Images retain
+ * the historical wire name because durable delivery already persists them. */
+export interface MessageImage { id: string; path: string; fileName: string; mimeType: string; bytes: number; kind?: "image" | "file" }
 
 export interface MessageAdmissionResult {
   /** Technical admission is not model-observed delivery. */
@@ -316,7 +355,13 @@ export interface MessageAdmissionResult {
 
 export type CodexServiceTier = "normal" | "fast";
 
-export interface CreateSessionOptions {
+export interface ClaudeCreateSettings {
+  effort?: "low" | "medium" | "high" | "xhigh" | "max";
+  thinkingBudget?: number;
+  permissionMode?: "default" | "plan" | "acceptEdits" | "dontAsk";
+}
+
+export interface CreateSessionOptions extends ClaudeCreateSettings, TaskOptions {
   /** Dedicated bounded health recovery worker, never a general chat. */
   healthRecovery?: boolean;
   /** Stable human-readable identity within a harness and canonical CWD. */
@@ -390,6 +435,8 @@ export interface SessionSnapshotReceipt {
 }
 
 export interface HarnessAdapter {
+  readonly fleetCodexHealth?: import("../mesh/fleet-codex-health.js").FleetCodexProbe;
+  readCompletionState?(id: string): Promise<import("../session-completion.js").CodexTurnState | null>;
   /** Harness type identifier */
   readonly type: HarnessType;
   /** Human-readable name */
@@ -481,10 +528,10 @@ export interface HarnessAdapter {
 
   /** Abort / stop a running session */
   /** Legacy alias retained for callers that still mean terminate. */
-  stopSession(id: string): Promise<ControlResult>;
+  stopSession(id: string, inputId?: string): Promise<ControlResult>;
 
   /** Cancel the active turn while keeping the native session resumable. */
-  cancelTurn?(id: string): Promise<ControlResult>;
+  cancelTurn?(id: string, inputId?: string): Promise<ControlResult>;
 
   /** Release this adapter's live transport without terminating the native session. */
   detach?(id: string): Promise<ControlResult>;
@@ -525,12 +572,13 @@ export interface HarnessAdapter {
   setPermissions(sessionId: string, options: SetPermissionsOptions): Promise<{ ok: boolean; error?: string }>;
 
   /** Exact native session tier; unknown is never inferred as Normal. */
+  getSessionSettings?(sessionId: string): Promise<NativeSessionSettings>;
   getServiceTier?(sessionId: string): Promise<SessionServiceTierState>;
   /** Change subsequent-turn tier only, preserving model and current work. */
   setServiceTier?(sessionId: string, tier: "normal" | "fast"): Promise<SessionServiceTierResult>;
 
   /** Change the model used by a session or globally for this harness */
-  changeModel?(sessionId: string, model: string): Promise<{ ok: boolean; error?: string }>;
+  changeModel?(sessionId: string, model: string): Promise<ControlResult>;
 
   /** Persist the session's native pinned state when the harness exposes one. */
   setSessionPinned?(sessionId: string, pinned: boolean): Promise<ControlResult>;
@@ -540,6 +588,8 @@ export interface HarnessAdapter {
 
   /** Export adapter-owned source material for the canonical archive. */
   getRawTranscript?(id: string, signal?: AbortSignal): Promise<RawTranscriptExport | null>;
+  /** Newest-first native items or chronological rollout events. nextCursor always selects older history. */
+  getCodexHistoryPage?(id: string, limit: number, cursor?: string): Promise<CodexHistoryPage | null>;
 
   /** Get structured recent messages from the adapter-owned transport, when available. */
   getSessionMessages?(id: string, limit?: number): Promise<SessionMessageView[] | null>;
@@ -575,6 +625,7 @@ export interface HarnessAdapter {
   }>;
 
   /** List available models for this harness */
+  readModelCatalog?(signal: AbortSignal, forceRefresh?: boolean): Promise<import("../model-catalog/parsers.js").ModelObservation>;
   listModels?(): Promise<string[]>;
 }
 
@@ -622,6 +673,8 @@ export function getHarnessCapabilities(adapter: HarnessAdapter): HarnessCapabili
         (key === "terminate" && (typeof adapter.terminate === "function" || typeof adapter.stopSession === "function")),
   ])) as unknown as HarnessCapabilities;
   if (adapter.controlCapabilities?.imageInput) capabilities.imageInput = true;
+  if (adapter.controlCapabilities?.stableInputIdRequired) capabilities.stableInputIdRequired = true;
+  if (adapter.controlCapabilities?.fileInput) capabilities.fileInput = true;
   if (adapter.controlCapabilities?.steer) capabilities.steer = true;
   if (adapter.controlCapabilities?.projects) capabilities.projects = true;
   return capabilities;

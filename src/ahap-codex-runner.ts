@@ -1,4 +1,6 @@
 import { writeAhapFrame, AHAP_MAX_FRAME_BYTES, legacyReadMethods, legacyRead, AhapReadError, adapterFailureContext, type LegacyReadPort } from "./ahap-legacy-read.js";
+import { realpath, stat } from "node:fs/promises";
+import { efforts } from "./effort-tier-policy.js";
 import { createInterface } from "node:readline";
 import { isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -9,9 +11,9 @@ import { CodexAppServerAdapter } from "./adapters/codex-app-server.js";
 
 type RpcId = string | number;
 interface RpcRequest { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: unknown }
-type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose"> & Partial<Pick<CodexAppServerAdapter, "archiveSession">> & LegacyReadPort;
+type CodexAhapPort = Pick<CodexAppServerAdapter, "init" | "createSession" | "sendMessage" | "getSession" | "getSessionMessages" | "dispose" | "getSessionSettings"> & Partial<Pick<CodexAppServerAdapter, "archiveSession">> & LegacyReadPort;
 
-const METHODS = ["init", "createSession", "sendMessage", "getSession", "getSessionMessages"];
+const METHODS = ["init", "createSession", "createSessionWithOptions", "sendMessage", "getSession", "getSessionMessages"];
 const CONTROL_CAPABILITIES = {
   cancelTurn: false, detach: false, resume: false, terminate: false,
   recover: false, fork: false, modelSwitch: false, subagents: false,
@@ -29,8 +31,14 @@ export async function serveCodexAhap(
   input: Readable = process.stdin,
   output: Writable = process.stdout,
   instanceModel?: string,
+  allowedModels?: string[],
 ): Promise<void> {
   if (instanceModel !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(instanceModel)) throw new Error("invalid protected Codex instance model");
+  if (allowedModels && (!instanceModel || !allowedModels.includes(instanceModel)
+      || allowedModels.length > 16 || new Set(allowedModels).size !== allowedModels.length
+      || allowedModels.some(model => !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(model)))) {
+    throw new Error("invalid protected Codex model policy");
+  }
   const lines = createInterface({ input, crlfDelay: Infinity });
   let initialized = false;
   let stopped = false;
@@ -84,15 +92,30 @@ export async function serveCodexAhap(
       switch (request.method) {
         case "init":
           await adapter.init(); result = null; break;
-        case "createSession": {
+        case "createSession":
+        case "createSessionWithOptions": {
           if (!isCreateOptions(params.options)) {
             error(id, -32602, "createSession requires name, absolute cwd, and restricted permissions");
             continue;
           }
-          if (instanceModel && params.options.model !== undefined && params.options.model !== instanceModel) {
+          const model = params.options.model ?? instanceModel;
+          if (instanceModel && !(allowedModels ?? [instanceModel]).includes(model!)) {
             error(id, -32602, "model conflicts with protected instance route"); continue;
           }
-          result = await adapter.createSession({ ...params.options, ...(instanceModel ? { model: instanceModel } : {}), fullAccess: false });
+          if (request.method === "createSessionWithOptions") {
+            const {cwd, reasoningEffort, serviceTier} = params.options;
+            if (reasoningEffort !== undefined && !efforts.includes(reasoningEffort)
+              || serviceTier !== undefined && serviceTier !== "normal" && serviceTier !== "fast") {
+              error(id, -32602, "invalid Codex create settings");
+              continue;
+            }
+            const canonical = await realpath(cwd).catch(() => undefined);
+            if (canonical !== cwd || !await stat(cwd).then(s => s.isDirectory()).catch(() => false)) {
+              error(id, -32602, "canonical target directory required");
+              continue;
+            }
+          }
+          result = await adapter.createSession({ ...params.options, ...(model ? { model } : {}), fullAccess: false });
           break;
         }
         case "sendMessage": {
@@ -100,10 +123,18 @@ export async function serveCodexAhap(
             error(id, -32602, "sendMessage requires exact session id, explicit queue boolean, message, and stable inputId");
             continue;
           }
-          if (instanceModel && params.options.model !== undefined && params.options.model !== instanceModel) {
+          let model = instanceModel;
+          if (allowedModels) {
+            const native = await adapter.getSessionSettings(params.id);
+            if (typeof native.model !== "string" || !allowedModels.includes(native.model)) {
+              error(id, -32602, "native session model is unavailable or outside protected policy"); continue;
+            }
+            model = native.model;
+          }
+          if (model && params.options.model !== undefined && params.options.model !== model) {
             error(id, -32602, "model conflicts with protected instance route"); continue;
           }
-          const options: SendMessageOptions = { ...params.options, ...(instanceModel ? { model: instanceModel } : {}) };
+          const options: SendMessageOptions = { ...params.options, ...(model ? { model } : {}) };
           const receipt: SendMessageResult = await adapter.sendMessage(params.id, options);
           // Keep the adapter's receipt fields verbatim. inputId remains the
           // caller correlation; nativeInputMessageId is present only when the
@@ -141,11 +172,11 @@ export async function serveCodexAhap(
     } catch (cause) {
       // Only this typed pre-admission guard proves that thread creation was not sent.
       // Never infer safety from an error name, message, or duck-typed receipt.
-      if (request.method === "createSession" && cause instanceof CodexQuotaBlockedError
+      if ((request.method === "createSession" || request.method === "createSessionWithOptions") && cause instanceof CodexQuotaBlockedError
         && cause.operation === "thread/start" && QUOTA_DENIAL_REASONS.has(cause.decision.reason)) {
         error(id, -32000, "Codex quota guard blocked session creation before submission", {
           outcome: "not_submitted", admitted: false, notSubmitted: true, retryable: false,
-          code: "codex_quota_guard", method: "createSession", operation: "thread/start", reason: cause.decision.reason,
+          code: "codex_quota_guard", method: request.method, operation: "thread/start", reason: cause.decision.reason,
         });
         continue;
       }
@@ -153,7 +184,7 @@ export async function serveCodexAhap(
         error(id, cause.code, cause.message, cause.code === -32001 ? adapterFailureContext(request.method, request.method === "sendMessage" || request.method === "createSession") : undefined);
         continue;
       }
-      const mutation = request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession";
+      const mutation = request.method === "createSessionWithOptions" || request.method === "createSession" || request.method === "sendMessage" || request.method === "archiveSession";
       error(id, -32000, "Codex adapter call failed", adapterFailureContext(request.method, mutation));
     }
   }
@@ -209,7 +240,8 @@ async function main(): Promise<void> {
     throw new Error("AHAP_VERSION=0.1 and AHAP_HARNESS=codex are required");
   }
   const adapter = makeConfiguredAdapter();
-  try { await serveCodexAhap(adapter, process.stdin, process.stdout, process.env.AHAP_CODEX_MODEL); } finally { await adapter.dispose(); }
+  try { await serveCodexAhap(adapter, process.stdin, process.stdout, process.env.AHAP_CODEX_MODEL,
+    process.env.AHAP_CODEX_ALLOWED_MODELS?.split(",")); } finally { await adapter.dispose(); }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

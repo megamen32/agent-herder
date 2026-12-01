@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("canonical_release_gate", ROOT / "deploy/fleet/release_gate.py")
@@ -67,6 +68,24 @@ if guard:
         self.assertEqual(self.ledger.read_bytes(), before)
         self.assertEqual(list(self.root.glob("deploy-*.lock")), [])
 
+    def test_busy_guard_retries_then_proceeds_without_releasing_another_owner(self):
+        gate = self.gate()
+        with patch.object(MODULE, "release_occupancy_enabled", return_value=True), \
+                patch.object(gate, "_start_bridge"), patch.object(gate, "_close_bridge"), \
+                patch.object(MODULE.time, "sleep") as sleep, \
+                patch.object(gate, "_exchange", side_effect=RuntimeError("resource_busy")) as exchange:
+            with gate:
+                self.assertEqual(gate.check()["lease"], "unavailable_proceeding")
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10, 20, 40, 45])
+            self.assertEqual([call.args[0]["action"] for call in exchange.call_args_list], ["guard"] * 6)
+
+    def test_missing_bridge_proceeds_and_reports_files(self):
+        self.bridge.unlink()
+        with patch.object(MODULE, "release_occupancy_enabled", return_value=True), self.gate() as gate:
+            result = gate.check()
+            self.assertEqual(result["lease"], "unavailable_proceeding")
+            self.assertTrue(all(Path(path).is_absolute() for path in result["files"].values()))
+
     def test_exception_leaves_unresolved_guard_and_never_declares_finished(self):
         with self.assertRaisesRegex(RuntimeError, "unknown effect"):
             with self.gate():
@@ -78,6 +97,20 @@ if guard:
         with self.assertRaisesRegex(RuntimeError, "release_canonical_cleanup_requires_guard"):
             self.gate().check(cleanup=True)
         self.assertEqual(self.history(), [])
+
+    def test_shared_fleet_target_requires_its_lease_before_admission(self):
+        gate = MODULE.ReleaseGate(self.proof, self.ledger, target=self.target, require_target_lease=True)
+        with patch.object(MODULE, "release_occupancy_enabled", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "release_shared_target_lease_required"), gate:
+                self.fail("disabled shared fleet rollout")
+        self.assertEqual(self.history(), [])
+        with patch.object(MODULE, "release_occupancy_enabled", return_value=True):
+            for lease in (None, {"deploymentTarget": {**self.target, "unit": "owner.service"}}):
+                with self.subTest(lease=lease), patch.object(gate, "_exchange", return_value={"guarded": True, "lease": lease}):
+                    with self.assertRaisesRegex(RuntimeError, "release_shared_target_lease_required"), gate:
+                        self.fail("unbound shared fleet rollout")
+            with patch.object(gate, "_exchange", return_value={"guarded": True, "lease": {"deploymentTarget": self.target}}), gate:
+                self.assertIsNotNone(gate._bridge)
 
     def test_mixed_seal_is_rejected_without_starting_any_bridge(self):
         self.state["projects"]["project"]["lease"] = None

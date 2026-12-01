@@ -1,0 +1,343 @@
+//! Durable, cooperative background jobs for the native owner runtime.
+//!
+//! The registry is deliberately small. It persists ownership and terminal
+//! evidence, turns an interrupted non-terminal job into `interrupted` on the
+//! next open, and never replays work whose admission is ambiguous.
+
+use crate::{
+    auth::identity::{Caller, ConnectionIdentity},
+    mcp::catalog,
+};
+use rmcp::model::CallToolResult;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs::{self, File, OpenOptions, TryLockError},
+    io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Waiting,
+    Cancelling,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl JobState {
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRecord {
+    pub id: String,
+    pub kind: String,
+    pub request_key: String,
+    pub state: JobState,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub owner_session_id: Option<String>,
+    pub progress: u8,
+    pub status_message: Option<String>,
+    pub result: Option<serde_json::Value>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct Store {
+    jobs: Vec<JobRecord>,
+}
+
+pub struct JobRegistry {
+    path: PathBuf,
+    owned: Mutex<HashMap<String, File>>,
+}
+
+impl JobRegistry {
+    pub fn owner_path(database: &Path, principal: &str, node: &str, instance: &str) -> PathBuf {
+        let scope = serde_json::to_vec(&(principal, node, instance)).expect("strings serialize");
+        database.with_extension(format!("{}.jobs.json", hex_digest(&scope)))
+    }
+
+    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let registry = Self {
+            path: path.into(),
+            owned: Mutex::default(),
+        };
+        fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
+        let (_guard, mut store) = registry.load()?;
+        let mut changed = false;
+        for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
+            let owner = registry.owner_file(&job.id)?;
+            match owner.try_lock() {
+                Ok(()) => {
+                    job.state = JobState::Interrupted;
+                    job.updated_at_ms = now_ms();
+                    job.error = Some("owner exited before job completion".into());
+                    changed = true;
+                }
+                Err(TryLockError::WouldBlock) => (),
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        if changed {
+            registry.persist(&store)?
+        }
+        Ok(registry)
+    }
+
+    fn owner_file(&self, id: &str) -> io::Result<File> {
+        let suffix = hex_digest(id.as_bytes());
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension(format!("owner-{suffix}")))
+    }
+
+    fn load(&self) -> io::Result<(File, Store)> {
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("lock"))?;
+        guard.lock()?;
+        let store = match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Store::default(),
+            Err(e) => return Err(e),
+        };
+        Ok((guard, store))
+    }
+
+    pub fn start(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+    ) -> io::Result<JobRecord> {
+        let kind = kind.into();
+        let request_key = request_key.into();
+        if kind.is_empty() || kind.len() > 128 || request_key.is_empty() || request_key.len() > 256
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid job identity",
+            ));
+        }
+        let (_guard, mut store) = self.load()?;
+        if let Some(existing) = store
+            .jobs
+            .iter()
+            .find(|job| job.kind == kind && job.request_key == request_key)
+        {
+            return Ok(existing.clone());
+        }
+        let now = now_ms();
+        let job = JobRecord {
+            id: format!(
+                "job-{}",
+                hex_digest(&serde_json::to_vec(&(&kind, &request_key)).map_err(invalid_store)?)
+            ),
+            kind,
+            request_key,
+            state: JobState::Queued,
+            created_at_ms: now,
+            updated_at_ms: now,
+            owner_session_id,
+            progress: 0,
+            status_message: None,
+            result: None,
+            error: None,
+        };
+        let owner = self.owner_file(&job.id)?;
+        owner.try_lock().map_err(io::Error::from)?;
+        store.jobs.push(job.clone());
+        self.persist(&store)?;
+        self.owned
+            .lock()
+            .map_err(lock_error)?
+            .insert(job.id.clone(), owner);
+        Ok(job)
+    }
+
+    pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        let (_guard, store) = self.load()?;
+        Ok(store.jobs.iter().find(|job| job.id == id).cloned())
+    }
+
+    pub fn list(&self) -> io::Result<Vec<JobRecord>> {
+        let (_guard, store) = self.load()?;
+        Ok(store.jobs.clone())
+    }
+
+    pub fn cancel(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        self.update(id, |job| {
+            if !job.state.terminal() {
+                job.state = JobState::Cancelling;
+                job.status_message = Some("cancellation requested".into());
+            }
+        })
+    }
+
+    pub fn update<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.state.terminal() {
+            return Ok(Some(job.clone()));
+        }
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        self.persist(&store)?;
+        if result.state.terminal() {
+            self.owned.lock().map_err(lock_error)?.remove(id);
+        }
+        Ok(Some(result))
+    }
+
+    fn persist(&self, store: &Store) -> io::Result<()> {
+        let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
+        let temporary = self.path.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary)?;
+        std::io::Write::write_all(&mut file, &bytes)?;
+        file.sync_all()?;
+        fs::rename(temporary, &self.path)
+    }
+}
+
+impl JobRegistry {
+    pub async fn call(
+        &self,
+        identity: &ConnectionIdentity,
+        request: catalog::Request,
+    ) -> Option<CallToolResult> {
+        if !matches!(identity.caller(), Caller::Principal(_)) {
+            return Some(CallToolResult::structured_error(
+                serde_json::json!({"code":"unauthorized","effect":"none"}),
+            ));
+        }
+        let result = match request {
+            catalog::Request::JobList(input) => self.list().map(|mut jobs| {
+                if let Some(limit) = input.limit {
+                    jobs.truncate(limit as usize);
+                }
+                serde_json::json!({"jobs":jobs})
+            }),
+            catalog::Request::JobGet(input) => self
+                .get(&input.job_id)
+                .map(|job| serde_json::json!({"job":job})),
+            catalog::Request::JobCancel(input) => self
+                .cancel(&input.job_id)
+                .map(|job| serde_json::json!({"job":job})),
+            _ => return None,
+        };
+        Some(match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(_) => CallToolResult::structured_error(
+                serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
+            ),
+        })
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn invalid_store(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, "job registry unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_client_observes_running_job() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-peer-{}", std::process::id()));
+        let path = root.join("jobs.json");
+        let owner = JobRegistry::open(&path).unwrap();
+        let job = owner.start("session-convert", "peer-read", None).unwrap();
+        owner
+            .update(&job.id, |job| job.state = JobState::Running)
+            .unwrap();
+        let peer = JobRegistry::open(path).unwrap();
+        let observed = peer.get(&job.id).unwrap().unwrap().state;
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(observed, JobState::Running);
+    }
+
+    #[test]
+    fn restart_marks_non_terminal_job_interrupted_and_keeps_terminal_receipt() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-{}", now_ms()));
+        let path = root.join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry
+            .start("session-convert", "same-key", Some("session".into()))
+            .unwrap();
+        registry
+            .update(&job.id, |job| {
+                job.state = JobState::Completed;
+                job.progress = 100;
+                job.result = Some(serde_json::json!({"complete": true}));
+            })
+            .unwrap();
+        let pending = registry.start("browser-wake", "pending", None).unwrap();
+        drop(registry);
+        let reopened = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .start("session-convert", "same-key", None)
+                .unwrap()
+                .state,
+            JobState::Completed
+        );
+        assert_eq!(
+            reopened.get(&pending.id).unwrap().unwrap().state,
+            JobState::Interrupted
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -1,19 +1,28 @@
+import { latestHistoryHarnesses, prependHistory, shouldLoadOlder, validHistoryCursor } from "../../core/history/older-history.js";
+import {useHistoryUpdates,useHistoryScroll} from "../use-history-scroll.js";
 import { verifiedDetailAttributes } from '../session-detail-identity.js';
 import {useEffect,useMemo,useRef,useState,type ReactNode} from 'react';
 import type {MeshAddress} from '../../mesh/protocol.js';
 import type {FleetHost} from '../../mesh/fleet-contract.js';
-import type {SessionMessageView} from '../../types/index.js';
+import type {CodexHistoryItem,SessionMessageView} from '../../types/index.js';
+import {codexHistoryEvent,codexHistoryImage,type CodexHistoryEvent} from '../codex-history.js';
 import type {NativeTranscriptEvent} from '../../integrator-transcript.js';
 import {createFleetClient} from './client.js';
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut,type QueueProcessingRead,type QueueProcessingResumeResult,type QueueProcessingState,type QueueProcessingTarget} from '../composer-controls.js';
 import type {SessionViewCache} from './view-cache.js';
 import {fleetSessionLink} from './session-link.js';
-import {remoteSessionStorage} from './session-control.js';
+import {remoteReadQuery,remoteSessionStorage} from './session-control.js';
 import {fleetSessionStatus} from './session-labels.js';
 import {readStoredOutbox,writeStoredOutbox,appendOutboxEntry,updateOutboxEntry,newInputId,classifyMessageDelivery,reconcileMessageStatus,deliveryConnectionFailure,outboxStatusLabel,readDefaultDeliveryMode,type OutboxEntry,type DeliveryMode} from '../composer-delivery.js';
 import {projectDeliveredChat} from '../delivered-chat.js';
-type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string};historyUnavailable?:boolean;messages?:SessionMessageView[]}};
-export type TranscriptView={scope:{hostId:string;harness:string;nativeSessionId:string};events:NativeTranscriptEvent[];totalEvents:number;nextCursor:string|null;complete:boolean;source:string};
+type View={hostId:string;details:{session:{id:string;harness:string;hostId?:string;title?:string;cwd?:string;model?:string;status?:string};historyUnavailable?:boolean;readOnly?:boolean;messages?:SessionMessageView[]}};
+function matchesOwnerSession(address:MeshAddress,session:View['details']['session']|undefined):boolean {
+ return session?.id===address.nativeSessionId&&session.harness===address.harness
+  &&(session.hostId===undefined||session.hostId===address.hostId);
+}
+type DisplayTranscriptEvent = Omit<NativeTranscriptEvent,'sequence'> & {sequence?:number; displayMessage?:SessionMessageView};
+export type TranscriptView={scope:{hostId:string;harness:string;nativeSessionId:string};events:(DisplayTranscriptEvent|CodexHistoryEvent)[];totalEvents?:number;unknownRoleCount?:number;order?:'latest';nextCursor:string|null;complete:boolean;source:string};
+export type TranscriptUpdate = 'replace' | 'older' | 'refresh';
 type TranscriptRouteResponse={session:{id:string;harness:string;status:string;lastActivity:string};transcript:TranscriptView;steerEndpoint:string};
 type DisplayMessage={message:SessionMessageView;attribution:string;visualRole:string};
 type NativeQueueProcessingState={autoDrain:boolean;baseRevision:number;pendingCount:number;oldestQueueItemId:string|null;nativeState:string;loaded:true;capability:'setAutoDrain'};
@@ -80,7 +89,7 @@ export async function submitSessionQueueProcessing(
  }
  throw new Error('Команда всё ещё выполняется или не получила подтверждения. Её inputId сохранён; повтор не выполняется.');
 }
-const LOCAL_TRANSCRIPT_HARNESSES = new Set(["codex", "claude", "qoder"]);
+const LOCAL_TRANSCRIPT_HARNESSES = new Set([...latestHistoryHarnesses, "qoder"]);
 export function localTranscriptAddressFor(hostId:string|undefined,session:{harness:string;id:string;remote?:boolean}|undefined,remoteSelection?:MeshAddress):MeshAddress|undefined{
  if(!hostId||!session||session.remote||remoteSelection||!LOCAL_TRANSCRIPT_HARNESSES.has(session.harness))return undefined;
  return {hostId,harness:session.harness,nativeSessionId:session.id};
@@ -102,11 +111,19 @@ export class TranscriptRequestOwner{
  finish(token:TranscriptRequestToken):boolean{if(!this.isCurrent(token)||this.active!==token)return false;this.active=undefined;return true;}
  cancel(sessionKey:string):void{if(this.sessionKey!==sessionKey)return;this.generation++;this.active=undefined;}
 }
-export function mergeTranscriptPageIfCurrent(current:TranscriptView|undefined,incoming:TranscriptView,owner:TranscriptRequestOwner,token:TranscriptRequestToken,reset:boolean):TranscriptView|undefined{
+export function mergeTranscriptPageIfCurrent(current:TranscriptView|undefined,incoming:TranscriptView,owner:TranscriptRequestOwner,token:TranscriptRequestToken,update:TranscriptUpdate):TranscriptView|undefined{
  if(!owner.isCurrent(token))return current;
- if(reset||!current||current.scope.hostId!==incoming.scope.hostId||current.scope.harness!==incoming.scope.harness||current.scope.nativeSessionId!==incoming.scope.nativeSessionId)return incoming;
+ if(update==='replace'||!current||current.scope.hostId!==incoming.scope.hostId||current.scope.harness!==incoming.scope.harness||current.scope.nativeSessionId!==incoming.scope.nativeSessionId)return incoming;
+ if(update==='refresh'){
+  const first=incoming.events[0]?.eventId;
+  const boundary=current.events.findIndex(event=>event.eventId===first);
+  if(incoming.source!==current.source||incoming.complete||boundary<=0)return incoming;
+  return {...current,events:[...current.events.slice(0,boundary),...incoming.events]};
+ }
+ if(incoming.order==="latest")return {...incoming,events:prependHistory(current.events,incoming.events)};
  const seen=new Set(current.events.map(event=>event.eventId));
- return {...incoming,events:[...current.events,...incoming.events.filter(event=>!seen.has(event.eventId))]};
+ const extra=incoming.events.filter(event=>!seen.has(event.eventId));
+ return {...incoming,events:[...current.events,...extra]};
 }
 export function transcriptValueIfCurrent<T>(current:T,incoming:T,owner:TranscriptRequestOwner,token:TranscriptRequestToken):T{
  return owner.isCurrent(token)?incoming:current;
@@ -119,7 +136,20 @@ function payloadText(value:unknown):string|undefined{
  try{return JSON.stringify(value);}catch{return '[native payload unavailable]';}
 }
 
-export function integratorEventDisplay(event:NativeTranscriptEvent):DisplayMessage{
+export function integratorEventDisplay(event:DisplayTranscriptEvent|CodexHistoryEvent):DisplayMessage{
+ if(event.kind==='codex-item'){
+  const {message}=event;
+  return {message,attribution:message.role==='user'?'Пользователь':fallbackSessionAttribution(message.role),visualRole:message.role};
+ }
+ if (event.displayMessage) {
+  const message = event.displayMessage;
+  if (event.author.kind === "unknown" && message.role === "system") {
+    const label = "Неизвестная роль";
+    const visible = !message.text && !message.parts.length ? {...message, text: label} : message;
+    return {message: visible, attribution: label, visualRole: "unknown"};
+  }
+  return {message, attribution:fallbackSessionAttribution(message.role),visualRole:message.role};
+ }
  const {author}=event;
  let attribution='Неизвестный автор';
  if(event.kind==='tool_call')attribution=`Вызов инструмента · ${event.toolName??'неизвестный инструмент'}`;
@@ -128,14 +158,24 @@ export function integratorEventDisplay(event:NativeTranscriptEvent):DisplayMessa
  else if(author.kind==='system')attribution='Система';
  else if(author.kind==='human')attribution='Пользователь';
  else if(author.kind==='tool')attribution=author.id?`Инструмент · ${author.id}`:'Инструмент';
- else if(author.sourceRole)attribution=`Неизвестный автор · ${author.sourceRole}`;
+ else if(author.sourceRole)attribution=author.sourceRole==='user'?'Пользователь':`Неизвестный автор · ${author.sourceRole}`;
  const role:SessionMessageView['role']=event.kind==='tool_result'||author.kind==='tool'?'tool':author.kind==='assistant'||event.kind==='tool_call'?'assistant':author.kind==='system'?'system':'user';
  const parts:SessionMessageView['parts']=event.kind==='tool_call'
   ?[{type:'tool_call',name:event.toolName,input:{callId:event.toolCallId,arguments:event.payload}}]
   :event.kind==='tool_result'
    ?[{type:'tool_result',name:event.toolName,input:{callId:event.toolCallId},output:payloadText(event.payload)}]
    :event.text!==undefined?[{type:'text',text:event.text}]:[];
- return {message:{id:event.eventId,role,...(event.turnId?{turnId:event.turnId}:{}),...(event.timestamp?{timestamp:event.timestamp}:{}),...(event.text!==undefined?{text:event.text}:{}),parts},attribution,visualRole:author.kind==='unknown'?'unknown':author.kind};
+ if(event.kind==='message'&&event.payload&&typeof event.payload==='object'&&'content' in event.payload&&Array.isArray(event.payload.content)){
+  for(const part of event.payload.content){
+   const image=part?.type==='input_image'?codexHistoryImage(part.image_url):undefined;
+   if(image)parts.push(image);
+  }
+ }
+ return {message:{id:event.eventId,role,...(event.turnId?{turnId:event.turnId}:{}),...(event.timestamp?{timestamp:event.timestamp}:{}),...(event.text!==undefined?{text:event.text}:{}),parts},attribution,visualRole:author.kind==='unknown'?(role==='user'?'user':'unknown'):author.kind};
+}
+
+export function HistoryRoleWarning({count}: {count?: number}) {
+ return count ? <p role="status">Записей с неизвестной ролью: {count}. Они показаны с нейтральной подписью.</p> : null;
 }
 
 export function fallbackSessionAttribution(role:SessionMessageView['role']):string{
@@ -147,24 +187,44 @@ export function transcriptForAddress(transcript:TranscriptView|undefined,address
 }
 
 /** Finds only an exact native turn ID; never substitutes a nearby event. */
-export function firstEventIndexForTurn(events:readonly NativeTranscriptEvent[],turnId:string|undefined):number|undefined{
+export function firstEventIndexForTurn(events:readonly {turnId?:string}[],turnId:string|undefined):number|undefined{
  if(!turnId)return undefined;
  const index=events.findIndex(event=>event.turnId===turnId);
  return index<0?undefined:index;
 }
 
-export async function fetchIntegratorTranscriptPage(input:{address:MeshAddress;expectedHostId:string;cursor?:string;fetcher?:typeof fetch}):Promise<TranscriptRouteResponse>{
- const query=new URLSearchParams({limit:'50'});if(input.cursor!==undefined)query.set('cursor',input.cursor);
- const path=`/api/sessions/${encodeURIComponent(input.address.harness)}/${encodeURIComponent(input.address.nativeSessionId)}/transcript?${query}`;
+export async function fetchIntegratorTranscriptPage(input:{
+ address:MeshAddress;expectedHostId:string;cursor?:string;latest?:boolean;remote?:boolean;fetcher?:typeof fetch;
+}):Promise<TranscriptRouteResponse>{
+ const {address,cursor,latest,remote}=input;
+ const limit=latest?100:50;
+ const query=new URLSearchParams({limit:String(limit)});
+ if(latest)query.set('order','latest');
+ if(cursor!==undefined)query.set('cursor',cursor);
+ const path=remote
+  ? '/api/fleet/control?'+remoteReadQuery(address,{operation:'transcript',limit,cursor})
+  : `/api/sessions/${encodeURIComponent(address.harness)}/${encodeURIComponent(address.nativeSessionId)}/transcript?${query}`;
  const response=await (input.fetcher??fetch)(path,{credentials:'same-origin',cache:'no-store'});
- const payload=await response.json().catch(()=>undefined) as TranscriptRouteResponse & {error?:string}|undefined;
- if(!response.ok)throw new Error(typeof payload?.error==='string'?payload.error:'Свежая история сессии недоступна. Обновите страницу истории.');
- const value=payload as TranscriptRouteResponse;
- if(value.session?.id!==input.address.nativeSessionId||value.session.harness!==input.address.harness
-  ||value.transcript?.scope?.hostId!==input.expectedHostId||value.transcript.scope.harness!==input.address.harness
-  ||value.transcript.scope.nativeSessionId!==input.address.nativeSessionId||!Array.isArray(value.transcript.events)){
+ const value=await response.json().catch(()=>undefined);
+ if(!response.ok)throw new Error(typeof value?.error==='string'?value.error:'Свежая история сессии недоступна. Обновите страницу истории.');
+ const page=value?.transcript;
+ if(value?.session?.id!==address.nativeSessionId||value.session.harness!==address.harness
+  ||page?.scope?.hostId!==input.expectedHostId||page.scope.harness!==address.harness
+  ||page.scope.nativeSessionId!==address.nativeSessionId){
   throw new Error('Ответ истории не относится к выбранной сессии и машине.');
  }
+ if(latest){
+  const nativeExport=address.harness!=='codex' && page.source==='native-complete-export';
+  const eventPage=nativeExport || (address.harness==='codex' && page.source==='codex-rollout');
+  const rows=eventPage?page.events:page.items;
+  if(page.order!=='latest'||(!eventPage&&(address.harness!=='codex'||page.source!=='codex-app-server'))||!Array.isArray(rows)||rows.length>limit
+   ||(page.nextCursor!==null&&(!validHistoryCursor(page.nextCursor)||page.nextCursor===cursor||!rows.length))||page.complete!==(page.nextCursor===null)){
+   throw new Error('Машина не вернула запрошенную страницу последних событий.');
+  }
+  const events=eventPage?page.events:(page.items as CodexHistoryItem[]).map(codexHistoryEvent).reverse();
+  return {...value,transcript:{scope:page.scope,order:'latest',nextCursor:page.nextCursor,complete:page.complete,source:page.source,unknownRoleCount:page.unknownRoleCount,events}};
+ }
+ if(!Array.isArray(page.events))throw new Error('Машина вернула некорректную историю сессии.');
  return value;
 }
 
@@ -177,30 +237,31 @@ export function RemoteSessionView({address,host,scope,cache,onClose,renderMessag
  const [localHostId,setLocalHostId]=useState(''),[transcript,setTranscript]=useState<TranscriptView>(),[transcriptError,setTranscriptError]=useState(''),[loadingMore,setLoadingMore]=useState(false);
  const [entries,setEntries]=useState(()=>readStoredOutbox(storage)),[sending,setSending]=useState(false),[action,setAction]=useState<string>(),[actionUnknown,setActionUnknown]=useState(()=>storage.getItem('control-intent')!==null);
  const alive=useRef(true),busy=useRef(false),values=useRef(entries),reading=useRef(false),scroll=useRef<HTMLDivElement>(null);
+ const currentTranscript=transcriptForAddress(transcript,captured);
+ const {rememberPosition,scrolledUp}=useHistoryScroll(scroll,currentTranscript);
+ const latest=latestHistoryHarnesses.has(captured.harness);
+ const currentView=view?.hostId===captured.hostId&&matchesOwnerSession(captured,view.details?.session)?view:undefined;
+ const readOnly=currentView?.details.readOnly===true;
+ const canReadTranscript=localHostId===captured.hostId||Boolean(latest&&currentView&&!readOnly);
  const put=(next:OutboxEntry[])=>{if(!writeStoredOutbox(storage,next))throw new Error('Не удалось сохранить отправку.');values.current=next;if(alive.current)setEntries(next);};
  const fresh=async()=>{
   if(reading.current)return;reading.current=true;
   try{const response=await client.control!(captured,{operation:'details'});if(response.status!==200)throw new Error('Свежая история выбранной сессии пока недоступна.');
-   const details=response.body as View['details'];if(details?.session?.id!==captured.nativeSessionId||details.session.harness!==captured.harness||(details.session.hostId!==undefined&&details.session.hostId!==captured.hostId))throw new Error('Не удалось подтвердить выбранную сессию.');
+   const details=response.body as View['details'];if(!matchesOwnerSession(captured,details?.session))throw new Error('Не удалось подтвердить выбранную сессию.');
    if(alive.current){const next={hostId:captured.hostId,details};setView(next);setCached(false);setError('');void cache.put(scope,captured,next);}
   }catch{if(alive.current){setCached(true);setError('Нет свежего подключения. Сохранённая история доступна, команды не отправляются.');}}
   finally{reading.current=false;if(alive.current)setLoading(false);}
  };
- const readTranscript=async(cursor?:string,reset=false)=>{
-  if(!localHostId||localHostId!==captured.hostId)return;
+ const readTranscript=async(cursor?:string,update:TranscriptUpdate=cursor===undefined?'replace':'older')=>{
+  if(!latest&&localHostId!==captured.hostId)return;
   const owner=transcriptOwner.current!,token=owner.begin(key);if(!token)return;
   const ownsRequest=()=>alive.current&&owner.isCurrent(token);
-  if(!cursor)setTranscriptError('');if(cursor)setLoadingMore(true);
+  setTranscriptError('');setLoadingMore(true);
   try{
-   const result=await fetchIntegratorTranscriptPage({address:captured,expectedHostId:localHostId,cursor});
+   const result=await fetchIntegratorTranscriptPage({address:captured,expectedHostId:captured.hostId,cursor,latest,remote:latest&&captured.hostId!==localHostId});
    if(!ownsRequest())return;
-   setTranscript(current=>{
-    if(!ownsRequest())return current;
-    if(reset||!current||current.scope.hostId!==result.transcript.scope.hostId)return result.transcript;
-    const seen=new Set(current.events.map(event=>event.eventId));
-    const appended=result.transcript.events.filter(event=>!seen.has(event.eventId));
-    return {...result.transcript,events:[...current.events,...appended]};
-   });
+   if(latest&&(cursor||update==='refresh'))rememberPosition(update==='refresh');
+   setTranscript(current=>mergeTranscriptPageIfCurrent(current,result.transcript,owner,token,update));
   }catch(e){if(ownsRequest()){const message=e instanceof Error?e.message:'История сессии недоступна.';setTranscriptError(current=>ownsRequest()?message:current);}}
   finally{if(owner.finish(token)&&alive.current)setLoadingMore(false);}
  };
@@ -210,23 +271,27 @@ export function RemoteSessionView({address,host,scope,cache,onClose,renderMessag
  useEffect(()=>{let active=true;client.hosts().then(result=>{if(active)setLocalHostId(result.defaultHostId);}).catch(()=>{});return()=>{active=false;};},[]);
  useEffect(()=>{
   setTranscript(undefined);setTranscriptError('');
-  if(localHostId===captured.hostId)void readTranscript(undefined,true);
+  if(localHostId&&canReadTranscript)void readTranscript();
   return()=>transcriptOwner.current?.cancel(key);
- },[localHostId,captured]);
+ },[localHostId,captured,canReadTranscript]);
  useEffect(()=>{
-  alive.current=true;void cache.get<View>(scope,captured).then(r=>{if(alive.current&&reading.current&&r?.value.hostId===captured.hostId&&r.value.details?.session.id===captured.nativeSessionId&&r.value.details.session.harness===captured.harness){setView(r.value);setCached(true);}});void fresh();
+  alive.current=true;void cache.get<View>(scope,captured).then(r=>{if(alive.current&&reading.current&&r?.value.hostId===captured.hostId&&matchesOwnerSession(captured,r.value.details?.session)){setView(r.value);setCached(true);}});void fresh();
   const timer=setInterval(()=>{void fresh();for(const entry of values.current)if(['sending','accepted','deferred','pending','unknown'].includes(entry.status))void check(entry);},5000);
   return()=>{alive.current=false;clearInterval(timer);};
  },[captured,scope,storage,localHostId]);
- const currentView=view?.hostId===captured.hostId&&view.details.session.id===captured.nativeSessionId&&view.details.session.harness===captured.harness?view:undefined;
+ useHistoryUpdates(latest&&canReadTranscript?key:'',currentView&&!cached?(currentView.details.messages?.at(-1)?.id??''):undefined,
+  !!currentTranscript&&!loadingMore,()=>void readTranscript(undefined,'refresh'));
  const projection=projectDeliveredChat(currentView?.details.messages??[],entries,key);
- const currentTranscript=transcriptForAddress(transcript,captured);
  const transcriptMessages=currentTranscript?.events.map(integratorEventDisplay);
  const detailsMessages=projection.messages.map(message=>({message,attribution:fallbackSessionAttribution(message.role),visualRole:message.role==='user'?'unknown':message.role}));
- const displayMessages=localHostId===captured.hostId&&currentTranscript&&transcriptMessages?transcriptMessages:detailsMessages;
- useEffect(()=>{scroll.current?.scrollTo({top:scroll.current.scrollHeight});},[displayMessages.length,entries.length]);
- const available=Boolean(currentView&&!cached&&!loading&&(!currentView.details.historyUnavailable||localHostId===captured.hostId&&!!currentTranscript));
- const refresh=()=>{void fresh();if(localHostId===captured.hostId)void readTranscript(undefined,true);};
+ const displayMessages=transcriptMessages??detailsMessages;
+ useEffect(()=>{if(!latest||!currentTranscript)scroll.current?.scrollTo({top:scroll.current.scrollHeight});},[latest,currentTranscript,displayMessages.length,entries.length]);
+ const freshHistory=Boolean(currentView&&!cached&&!loading&&(!currentView.details.historyUnavailable||localHostId===captured.hostId&&!!currentTranscript));
+ const available=freshHistory&&!readOnly;
+ const readOlder=(top=0)=>{
+  if(currentTranscript?.order==='latest'&&currentTranscript.nextCursor&&shouldLoadOlder(top,currentTranscript.nextCursor,loadingMore))void readTranscript(currentTranscript.nextCursor);
+ };
+ const refresh=()=>{void fresh();if(canReadTranscript)void readTranscript();};
  const submit=async(nextMode:DeliveryMode=mode)=>{
   if(!available||busy.current||!text.trim())return;
   const entry:OutboxEntry={inputId:newInputId(),sessionKey:key,text:text.trim(),mode:nextMode,createdAt:Date.now(),status:'sending'};
@@ -249,11 +314,14 @@ export function RemoteSessionView({address,host,scope,cache,onClose,renderMessag
   finally{busy.current=false;if(alive.current){setAction(undefined);void fresh();}}
  };
  const link=fleetSessionLink(host,captured),session=currentView?.details.session;
- return <section className="chat-pane remote-chat-pane" {...verifiedDetailAttributes({id:captured.nativeSessionId,harness:captured.harness,hostId:captured.hostId},currentView?.details.session,available&&!error)} aria-label="Чат удалённой сессии">
+ return <section className="chat-pane remote-chat-pane" {...verifiedDetailAttributes({id:captured.nativeSessionId,harness:captured.harness,hostId:captured.hostId},currentView?.details.session,freshHistory&&!error)} aria-label="Чат удалённой сессии">
   <header className="chat-header"><button className="quiet-button mobile-back" type="button" onClick={onClose}>← Сессии</button><div className="chat-heading"><h2>{session?.title??captured.nativeSessionId}</h2><span className="chat-session-state" title={session?.cwd}>{host.label} · {captured.harness} · {fleetSessionStatus(session?.status??'unknown')} {session?.model?`· ${session.model}`:''}</span></div><div className="header-actions"><button type="button" className="quiet-button" onClick={refresh}>Обновить</button><button type="button" className="quiet-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('resume')}>{action==='resume'?'Продолжаю…':'Продолжить'}</button><button type="button" className="danger-button" disabled={!available||!!action||actionUnknown} onClick={()=>void control('stop')}>{action==='stop'?'Останавливаю…':'Остановить'}</button>{link&&<details><summary aria-label="Дополнительно">•••</summary><a href={link}>Отдельный кабинет ↗</a></details>}</div></header>
-  {cached&&<p className="cached-view-notice" role="status">Сохранённая история · команды доступны после восстановления связи</p>}{error&&<p role="alert" className="remote-chat-error">{error}</p>}{actionUnknown&&<p role="status" className="remote-chat-error">Результат предыдущей команды не подтверждён. Повторные команды управления заблокированы; история и проверка доставки доступны.</p>}
-  <div className="chat-scroll" ref={scroll}>{loading&&!currentView&&<div className="session-loading-chat" role="status" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю историю сессии</strong><small>Читаю переписку выбранной машины; сохранённая история откроется сразу, свежие сообщения подтянутся сами.</small></div>}{displayMessages.length===0&&currentView?.details.historyUnavailable&&<p>История пока недоступна.</p>}{transcriptError&&<p role="alert" className="remote-chat-error">{transcriptError}</p>}{displayMessages.map(({message:m,attribution,visualRole},i)=>{const body=renderMessage?renderMessage(m):<div className="message-body"><pre>{m.text??payloadText(m.parts.map(part=>part.input??part.output).find(value=>value!==undefined)??'')??''}</pre></div>;if(body==null)return null;return <article className={`message ${visualRole}`} key={m.id??i}><div className="message-meta"><strong>{attribution}</strong>{m.timestamp&&<time>{new Date(m.timestamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>}</div>{body}</article>;})}{currentTranscript?.nextCursor&&<button type="button" className="quiet-button" disabled={loadingMore} onClick={()=>void readTranscript(currentTranscript.nextCursor??undefined)}>{loadingMore?'Загружаю…':'Загрузить следующую страницу истории'}</button>}</div>
+  {cached&&<p className="cached-view-notice" role="status">{readOnly?'Сохранённая история · только чтение':'Сохранённая история · команды доступны после восстановления связи'}</p>}{error&&<p role="alert" className="remote-chat-error">{error}</p>}{actionUnknown&&<p role="status" className="remote-chat-error">Результат предыдущей команды не подтверждён. Повторные команды управления заблокированы; история и проверка доставки доступны.</p>}
+  <div className="chat-scroll" ref={scroll}
+   onScroll={event=>{if(scrolledUp(event.currentTarget))readOlder(event.currentTarget.scrollTop);}}
+   onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlder();}}>
+   {latest&&currentTranscript?.nextCursor&&<button type="button" className="quiet-button" disabled={loadingMore} onClick={()=>readOlder()}>Загрузить более ранние события</button>}{loading&&!currentView&&<div className="session-loading-chat" role="status" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю историю сессии</strong><small>Читаю переписку выбранной машины; сохранённая история откроется сразу, свежие сообщения подтянутся сами.</small></div>}{displayMessages.length===0&&currentView?.details.historyUnavailable&&<p>История пока недоступна.</p>}<HistoryRoleWarning count={currentTranscript?.unknownRoleCount}/>{transcriptError&&<p role="alert" className="remote-chat-error">{transcriptError}</p>}{displayMessages.map(({message:m,attribution,visualRole},i)=>{const body=renderMessage?renderMessage(m):<div className="message-body"><pre>{m.text??payloadText(m.parts.map(part=>part.input??part.output).find(value=>value!==undefined)??'')??''}</pre></div>;if(body==null)return null;return <article className={`message ${visualRole}`} key={m.id??i} data-event-id={m.id} data-turn-id={m.turnId}><div className="message-meta"><strong>{attribution}</strong>{m.timestamp&&<time>{new Date(m.timestamp).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</time>}</div>{body}</article>;})}{!latest&&currentTranscript?.nextCursor&&<button type="button" className="quiet-button" disabled={loadingMore} onClick={()=>void readTranscript(currentTranscript.nextCursor??undefined)}>{loadingMore?'Загружаю…':'Загрузить следующую страницу истории'}</button>}</div>
   <div className="composer-stack">{captured.harness==='zcode'&&<QueueProcessingControl target={{hostId:captured.hostId,harness:captured.harness,sessionId:captured.nativeSessionId}} readState={readSessionQueueProcessing} resume={submitSessionQueueProcessing}/>}{projection.pending.map(entry=><article className={`composer-outbox-entry status-${entry.status}`} key={entry.inputId}><div className="composer-outbox-meta"><span>{outboxStatusLabel(entry.status)}</span>{entry.status==='unknown'&&<button type="button" onClick={()=>void check(entry)}>Проверить доставку</button>}</div><div className="composer-outbox-text">{entry.text}</div>{entry.error&&<small>{entry.error}</small>}</article>)}
-  <form className="composer" onSubmit={e=>e.preventDefault()}><div className="composer-left"><select aria-label="Режим отправки" value={mode} onChange={e=>setMode(e.target.value as DeliveryMode)}><option value="queue">После ответа</option><option value="steer">В текущий ход</option></select></div><textarea aria-label="Сообщение удалённой сессии" placeholder={available?'Работайте с агентом':'Подключаю выбранную сессию…'} value={text} disabled={!available} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(isComposerSubmitShortcut(e)){e.preventDefault();void submit();}}}/><VoiceComposerControl key={key} sessionKey={key} disabled={!available||sending} onTranscript={transcript=>setText(current=>current?`${current}${current.endsWith('\n')?'':'\n'}${transcript}`:transcript)}/><ComposerSendControl disabled={!available||!text.trim()} busy={sending} onSend={nextMode=>{if(nextMode)setMode(nextMode);void submit(nextMode??mode);}} title={mode==='queue'?'Отправить после ответа агента':'Передать в текущий ход агента'}/></form></div>
+  <form className="composer" onSubmit={e=>e.preventDefault()}><div className="composer-left"><select aria-label="Режим отправки" value={mode} onChange={e=>setMode(e.target.value as DeliveryMode)}><option value="queue">После ответа</option><option value="steer">В текущий ход</option></select></div><textarea aria-label="Сообщение удалённой сессии" placeholder={readOnly?'История доступна только для чтения':available?'Работайте с агентом':'Подключаю выбранную сессию…'} value={text} disabled={!available} onChange={e=>setText(e.target.value)} onKeyDown={e=>{if(isComposerSubmitShortcut(e)){e.preventDefault();void submit();}}}/><VoiceComposerControl key={key} sessionKey={key} disabled={!available||sending} onTranscript={transcript=>setText(current=>current?`${current}${current.endsWith('\n')?'':'\n'}${transcript}`:transcript)}/><ComposerSendControl disabled={!available||!text.trim()} busy={sending} onSend={nextMode=>{if(nextMode)setMode(nextMode);void submit(nextMode??mode);}} title={mode==='queue'?'Отправить после ответа агента':'Передать в текущий ход агента'}/></form></div>
  </section>;
 }

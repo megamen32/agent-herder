@@ -1,3 +1,5 @@
+import { sessionMessagesResourceUri } from "../herder-resource-uris.js";
+import { LOCAL_RECOVERY_WAIT_PATH, observeInstalledRecoveryWait } from "../process-wait-gate.js";
 import { CANONICAL_RUNTIME_STATUS_PATH, CanonicalRuntimeStatusError, parseCanonicalRuntimeStatusRequest, type CanonicalRuntimeStatusSource } from "../canonical-runtime-status.js";
 import {incidentSessionPolicy} from '../automation/incident-session-router.js';
 import { recordProjectLifecycle, type IntegrationWake } from "../project-integration.js";
@@ -7,6 +9,9 @@ import {startActiveFleetInventoryOwner} from '../active-session-fleet.js';
 import {sessionQuickDetailsCache} from "./session-details-cache.js";
 import { isLeafAllowedByOwnerRule } from "../model-launch-policy.js";
 import {startActiveInventoryOwner} from "../active-session-inventory.js";
+import {sessionListWindow} from "./session-list-window.js";
+import {chatInventory} from "./chat-inventory.js";
+import {rescanChats} from "./chat-rescan.js";
 import {listActiveSessions} from "../mcp/active-session-tools.js";
 import {readMinimaxThreadGoals} from "../adapters/minimax-code-thread-goals.js";
 import {orderSessionListForPanel} from "../session-listing.js";
@@ -15,6 +20,7 @@ import type { AutopilotRunnerInput } from "../autopilot-runner.js";
 import { projectSessionInventory } from "./session-inventory.js";
 import { isRestrictedProjectPath } from "../web-ui/model-status.js";
 import { SessionImageStore } from "../session-images.js";
+import { validBrowserInputId } from "../adapters/canonical-browser-actions.js";
 import { getDefaultMcpClientTokenStore } from "../mcp/client-token-store.js";
 import { getDefaultMcpOAuthTokenStore, MCP_OAUTH_OWNER_SCOPE, type McpOAuthTokenStore } from "../mcp/oauth-token-store.js";
 import { MCP_OAUTH_ISSUER, MCP_OAUTH_PRM_URL, MCP_OAUTH_RESOURCE } from "../mcp/oauth-constants.js";
@@ -68,11 +74,14 @@ import { parseNoticeIncident, readIncidentBinding, NoticeIncidentBindingError, i
 import { noticeplaceAttemptOutcome } from '../automation/noticeplace-attempt-outcome.js';
 import { resolveAutopilotStateDir } from "../autopilot/state-dir.js";
 import { HarnessRuntimeSettingsError, HarnessRuntimeSettingsStore, harnessRuntimeView, type HarnessRuntimeView } from "../harness-runtime-settings.js";
-import { AutopilotSessionStore, parseNoticeAttempt, type AutopilotHarness } from "../autopilot/session-store.js";
+import { AutopilotSessionStore, isAutopilotHarness, parseNoticeAttempt, readGoalSnapshot, type AutopilotHarness } from "../autopilot/session-store.js";
+import { GoalStore } from "../autopilot/goal-store.js";
+import type { CanonicalAutomationClient } from "../canonical-herder.js";
+import { nativeAutopilotCommand } from "../autopilot/native-command.js";
 import { parseChatCommand, type ChatCommandPipeline } from "../autopilot/chat-commands.js";
 import { browserChatInventorySummary } from "../adapters/browser-chat-inventory-cache.js";
 import { autopilotGoalApi, recordGoalHumanInput, stopGoalForSession } from "./autopilot-goal-api.js";
-import { isMcpConnectionOwnerRequest as isGoalControlOwnerRequest } from "./fleet-wiring.js";
+import { isMcpConnectionOwnerRequest as isPanelOwnerRequest } from "./fleet-wiring.js";
 import { codexSelectorKey, createCodexSelectorFromStopSession, effectivePolicyAllowsTarget } from "../autopilot/policy.js";
 import type { AutoCompactService, AutoCompactStore } from "../autocontinue/auto-compact.js";
 import type { OperatorCohortEnrollmentTarget, OperatorContinuationEnrollmentTarget, SessionAutostartStore } from "../autopilot/unfinished-session-launcher.js";
@@ -120,6 +129,7 @@ import {
   writeSessionLabel,
   SESSION_LABEL_LIMITS,
 } from "../session-labels.js";
+import { completionStatus, refreshCodexTurn } from "../session-completion.js";
 import { publishHealthRefusal, type HerderEventBus } from "../herder-events.js";
 import type { HerderJobRegistry } from "../herder-jobs.js";
 import { checkCodexQuota, loadCodexQuotaPolicy, saveCodexQuotaPolicy } from "../codex-quota-guard.js";
@@ -165,6 +175,7 @@ export interface WebDependencies {
   allowOwnerLoopbackMcp?: boolean;
   /** Read-only proof from the process-owned canonical scheduler and wait gate. */
   canonicalRuntimeStatus?: CanonicalRuntimeStatusSource;
+  canonicalClient?: CanonicalAutomationClient;
   herderEvents?: HerderEventBus;
   choiceRegistry?: ChoiceRegistry;
   choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>;
@@ -955,41 +966,11 @@ const MAX_SESSION_LIST_WINDOW = 500;
  */
 const DEFAULT_SESSION_LIST_WINDOW = 100;
 
-/**
- * The budget of the answer of the list, in bytes.
- *
- * The size of a session is not uniform: a session with a long history is
- * much heavier than a fresh one. The window is bounded by the bytes as well
- * as by the count, so the answer of the panel stays inside the budget
- * whatever the data of the node looks like.
- */
-const SESSION_LIST_BYTE_BUDGET = 300 * 1024;
-
 function sessionListLimit(raw: string | null): number | undefined {
   if (raw === null || raw.trim() === "") return undefined;
   const value = Number(raw);
   if (!Number.isFinite(value) || value <= 0) return undefined;
   return Math.min(Math.floor(value), MAX_SESSION_LIST_WINDOW);
-}
-
-/**
- * The window of the list that the panel receives.
- *
- * The window is at most the asked count of sessions and at most the byte
- * budget: a session that does not fit ends the window, and the rest of the
- * list is loaded by the next request.
- */
-function sessionListWindow<T>(sessions: T[], limit: number): T[] {
-  const visible: T[] = [];
-  let bytes = 0;
-  for (const session of sessions) {
-    if (visible.length >= limit) break;
-    const size = Buffer.byteLength(JSON.stringify(session) ?? "");
-    if (visible.length > 0 && bytes + size > SESSION_LIST_BYTE_BUDGET) break;
-    visible.push(session);
-    bytes += size;
-  }
-  return visible;
 }
 
 /** How a native session is reached: ordinary, project-scoped or refused. */
@@ -1041,7 +1022,7 @@ export function createWebServer(dependencies: WebDependencies): Server {
   const manualChoiceResume = dependencies.choiceResume ?? ((request: ResumeTransportRequest) => resumeSelectedTarget(request, supervisor, "human"));
   const ownsUserMessageDelivery=!dependencies.userMessageDelivery;
   const userMessageDelivery = dependencies.userMessageDelivery ?? (dependencies.jobs ? new UserMessageDelivery(dependencies.adapters, supervisor, dependencies.jobs) : undefined);
-  const sessionImages = dependencies.sessionImageStore ?? new SessionImageStore(join(homedir(), ".local/state/agent-herder/session-images"));
+  const sessionImages = dependencies.sessionImageStore ?? new SessionImageStore();
   const rag = agentHerderRag();
   const stopActiveFleetInventory = process.env.VITEST ? undefined : startActiveFleetInventoryOwner();
   const stopActiveInventory = process.env.VITEST ? undefined : startActiveInventoryOwner(()=>supervisor.nativeInventorySnapshot(),dependencies.adapters);
@@ -1230,7 +1211,7 @@ export function createWebServer(dependencies: WebDependencies): Server {
       // checks the owner of the request itself.
       if (await settingsApi(request, response)) return;
       if (await rag.handleHttp(request, response, async (harness, id) => (await dependencies.adapters.get(harness)?.getSession(id)) || undefined)) return;
-      await route(request, response, supervisor, dependencies.adapters, dependencies.humanRequests, dependencies.projectLaunchDispatch, mcpNodeHandler, dependencies.adapterRegistry, mcpAuthToken, dependencies.allowOwnerLoopbackMcp === true, dependencies.choiceRegistry, selectedResume, dependencies.humanResume, manualChoiceResume, dependencies.choiceQuery, dependencies.autopilotSessionStore, dependencies.autopilotPolicyStore, dependencies.sessionAutostartStore, dependencies.automationLaunchPolicyStore, sessionVisualizer, dependencies.jobs, dependencies.herderEvents, userMessageDelivery, dependencies.autoCompactService, dependencies.autoCompactStore, sessionImages, dependencies.backgroundAutopilotStop, dependencies.integratorRuntime, dependencies.scopedSupervisorFactory, noticeplaceHealthObserver, launchHealthPlans, dependencies.automationDisarmStore, dependencies.automationDisarmTransport, dependencies.noticeAnswerFetch, dependencies.composerTranscriber, dependencies.sessionQueueControl, dependencies.mcpOAuthTokenStore, dependencies.humanRequestJoin, dependencies.projectIntegrationWake, dependencies.chatCommands, dependencies.canonicalRuntimeStatus, dependencies.resumeAfter, dependencies.cadence);
+      await route(request, response, supervisor, dependencies.adapters, dependencies.humanRequests, dependencies.projectLaunchDispatch, mcpNodeHandler, dependencies.adapterRegistry, mcpAuthToken, dependencies.allowOwnerLoopbackMcp === true, dependencies.choiceRegistry, selectedResume, dependencies.humanResume, manualChoiceResume, dependencies.choiceQuery, dependencies.autopilotSessionStore, dependencies.autopilotPolicyStore, dependencies.sessionAutostartStore, dependencies.automationLaunchPolicyStore, sessionVisualizer, dependencies.jobs, dependencies.herderEvents, userMessageDelivery, dependencies.autoCompactService, dependencies.autoCompactStore, sessionImages, dependencies.backgroundAutopilotStop, dependencies.integratorRuntime, dependencies.scopedSupervisorFactory, noticeplaceHealthObserver, launchHealthPlans, dependencies.automationDisarmStore, dependencies.automationDisarmTransport, dependencies.noticeAnswerFetch, dependencies.composerTranscriber, dependencies.sessionQueueControl, dependencies.mcpOAuthTokenStore, dependencies.humanRequestJoin, dependencies.projectIntegrationWake, dependencies.chatCommands, dependencies.canonicalRuntimeStatus, dependencies.resumeAfter, dependencies.cadence, dependencies.canonicalClient);
     } catch (err) {
       // A cancelled/streaming response cannot receive a second JSON status.
       // Re-throwing from this async listener would terminate the singleton.
@@ -1687,7 +1668,7 @@ export async function computeModelLaunchVerdicts(input: {
   return Object.fromEntries(entries);
 }
 
-async function route(request: IncomingMessage, response: ServerResponse, supervisor: SessionSupervisor, adapters: Map<string, HarnessAdapter>, humanRequests?: HumanRequestRegistry, projectLaunchDispatch?: ProjectLaunchDispatcher, mcpNodeHandler?: NodeMcpRequestHandler, adapterRegistry?: AdapterRegistry, mcpAuthToken?: string, allowOwnerLoopbackMcp=false, choiceRegistry?: ChoiceRegistry, choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceManualResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, autopilotSessionStore?: AutopilotSessionStore, autopilotPolicyStore?: AutopilotPolicyStore, sessionAutostartStore?: SessionAutostartStore, automationLaunchPolicyStore?: AutomationLaunchPolicyStore, sessionVisualizer?: (details: SessionDetails) => Promise<string>, jobs?: HerderJobRegistry, events?: HerderEventBus, userMessageDelivery?: UserMessageDelivery, autoCompactService?: AutoCompactService, autoCompactStore?: AutoCompactStore, sessionImages?: SessionImageStore, backgroundAutopilotStop?: BackgroundAutopilotStop, integratorRuntime?: Pick<IntegratorFleetRuntime, "adapterForSession">, scopedSupervisorFactory?: (adapters: Map<string, HarnessAdapter>) => SessionSupervisor, noticeplaceHealthObserver?: NoticeplaceHealthObserver, launchHealthPlans?: LaunchHealthPlans, automationDisarmStore?: AutomationDisarmStore, automationDisarmTransport?: FleetDisarmTransport, noticeAnswerFetch?: typeof fetch, composerTranscriber?: ComposerTranscriber, sessionQueueControl?: SessionQueueControlGateway, mcpOAuthTokenStore?: McpOAuthTokenStore, humanRequestJoin?: (requestId: string, reason: string) => Promise<number>, projectIntegrationWake?: IntegrationWake, chatCommands?: ChatCommandPipeline, canonicalRuntimeStatus?: CanonicalRuntimeStatusSource, resumeAfter?: ResumeAfterBackend, cadence?: CadenceScheduler): Promise<void> {
+async function route(request: IncomingMessage, response: ServerResponse, supervisor: SessionSupervisor, adapters: Map<string, HarnessAdapter>, humanRequests?: HumanRequestRegistry, projectLaunchDispatch?: ProjectLaunchDispatcher, mcpNodeHandler?: NodeMcpRequestHandler, adapterRegistry?: AdapterRegistry, mcpAuthToken?: string, allowOwnerLoopbackMcp=false, choiceRegistry?: ChoiceRegistry, choiceResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, humanResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceManualResume?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, choiceQuery?: (request: ResumeTransportRequest) => Promise<ResumeReceipt>, autopilotSessionStore?: AutopilotSessionStore, autopilotPolicyStore?: AutopilotPolicyStore, sessionAutostartStore?: SessionAutostartStore, automationLaunchPolicyStore?: AutomationLaunchPolicyStore, sessionVisualizer?: (details: SessionDetails) => Promise<string>, jobs?: HerderJobRegistry, events?: HerderEventBus, userMessageDelivery?: UserMessageDelivery, autoCompactService?: AutoCompactService, autoCompactStore?: AutoCompactStore, sessionImages?: SessionImageStore, backgroundAutopilotStop?: BackgroundAutopilotStop, integratorRuntime?: Pick<IntegratorFleetRuntime, "adapterForSession">, scopedSupervisorFactory?: (adapters: Map<string, HarnessAdapter>) => SessionSupervisor, noticeplaceHealthObserver?: NoticeplaceHealthObserver, launchHealthPlans?: LaunchHealthPlans, automationDisarmStore?: AutomationDisarmStore, automationDisarmTransport?: FleetDisarmTransport, noticeAnswerFetch?: typeof fetch, composerTranscriber?: ComposerTranscriber, sessionQueueControl?: SessionQueueControlGateway, mcpOAuthTokenStore?: McpOAuthTokenStore, humanRequestJoin?: (requestId: string, reason: string) => Promise<number>, projectIntegrationWake?: IntegrationWake, chatCommands?: ChatCommandPipeline, canonicalRuntimeStatus?: CanonicalRuntimeStatusSource, resumeAfter?: ResumeAfterBackend, cadence?: CadenceScheduler, canonicalClient?: CanonicalAutomationClient): Promise<void> {
   const url = new URL(request.url || "/", "http://localhost");
   if (await handleMcpOAuthRequest(request, response, { store: mcpOAuthTokenStore })) return;
   if (await handleMcpConnectionRequest(request, response, { configured: !!mcpAuthToken, enabled: !!mcpNodeHandler })) return;
@@ -2290,7 +2271,7 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
   }
   const goalMatch = url.pathname.match(/^\/api\/autopilot\/goals\/([^/]+)\/([^/]+)$/);
   if (goalMatch && (request.method === "GET" || request.method === "PUT")) {
-    if (!await isGoalControlOwnerRequest(request)) return sendJson(response, 401, { available: false, error: "Управление целью доступно владельцу выбранной сессии." });
+    if (!await isPanelOwnerRequest(request)) return sendJson(response, 401, { available: false, error: "Управление целью доступно владельцу выбранной сессии." });
     const body = request.method === "PUT" ? await readJson(request) : undefined;
     const harness = decodeURIComponent(goalMatch[1]);
     const sessionId = decodeURIComponent(goalMatch[2]);
@@ -2312,6 +2293,29 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     const harness = decodeURIComponent(autopilotSessionMatch[1]);
     const sessionId = decodeURIComponent(autopilotSessionMatch[2]);
     if (!isAutopilotHarness(harness) || sessionId.trim().length === 0) return sendJson(response, 400, { error: "unsupported harness or empty session id" });
+    const body: Record<string, unknown> = request.method === "PUT" ? await readJson(request)
+      : { enabled: false, cwd: url.searchParams.get("cwd") || "/" };
+    if (typeof body.enabled !== "boolean" || typeof body.cwd !== "string" || !body.cwd.trim())
+      return sendJson(response, 400, { error: "enabled and cwd are required" });
+    let resetNative = false;
+    if (harness === "codex" && body.noticeIncident === undefined && body.noticeAttempt === undefined) {
+      if (canonicalClient) {
+        const authorized = request.headers.authorization
+          ? !!mcpAuthToken && sameSecret(request.headers.authorization, "Bearer " + mcpAuthToken)
+          : await isPanelOwnerRequest(request);
+        if (!authorized) return sendJson(response, 401, { error: "Autopilot session control requires the panel owner" });
+      }
+      const command = request.method === "GET" ? "status" : request.method === "DELETE" ? "reset" : body.enabled ? "on" : "off";
+      try {
+        if (command === "on" && await getHumanStopStore().isHeld(harness, sessionId))
+          return sendJson(response, 200, { harness, sessionId, enabled: false, source: "session", human_stop_held: true });
+        const result = await nativeAutopilotCommand(canonicalClient, command, { harness, sessionId, cwd: body.cwd }, autopilotSessionStore, autopilotPolicyStore);
+        if (result && command !== "reset") return sendJson(response, 200, result);
+        resetNative = !!result;
+      } catch (error) {
+        return sendJson(response, 503, { error: (error as Error).message });
+      }
+    }
     if (request.method === "GET") {
       const record = await autopilotSessionStore.get(harness, sessionId);
       const effective = autopilotPolicyStore ? await autopilotPolicyStore.readEffective() : undefined;
@@ -2319,16 +2323,21 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       const inheritedEnabled = effective
         ? effectivePolicyAllowsTarget(effective, { harness, sessionId, cwd })
         : harness === "codex";
+      const goal = harness === "codex" ? await readGoalSnapshot(new GoalStore(autopilotSessionStore.stateDir), { harness, sessionId, cwd }) : undefined;
+      const goalOptIn = record?.enabled !== false && goal?.armed === true;
       return sendJson(response, 200, {
         harness,
         sessionId,
-        enabled: record?.enabled ?? inheritedEnabled,
+        enabled: goalOptIn || (record?.enabled ?? inheritedEnabled),
         source: record?.enabled !== undefined ? "session" : effective ? "policy" : harness === "codex" ? "plugin-default" : "default",
+        ...(harness === "codex" && { command_source: goalOptIn ? "goal-session" : record?.enabled !== undefined ? "session" : effective?.source,
+          goal_opt_in: goalOptIn, goal_revision: goal?.goalRevision, goal_completed: goal?.completed,
+          human_stop_held: await getHumanStopStore().isHeld(harness, sessionId) }),
         ...(record ? { cwd: record.cwd, updatedAt: record.updatedAt } : {}),
       });
     }
     if (request.method === "DELETE") {
-      await autopilotSessionStore.delete(harness, sessionId);
+      if (!resetNative) await autopilotSessionStore.delete(harness, sessionId);
       // The incident binding of this session is gone: its card must not keep
       // receiving progress from this session.
       noticeplaceHealthObserver?.stopTarget({ harness, sessionId });
@@ -2341,10 +2350,6 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
         enabled: effective ? effectivePolicyAllowsTarget(effective, { harness, sessionId, cwd }) : harness === "codex",
         source: effective ? "policy" : harness === "codex" ? "plugin-default" : "default",
       });
-    }
-    const body = await readJson(request);
-    if (typeof body.enabled !== "boolean" || typeof body.cwd !== "string" || body.cwd.trim().length === 0) {
-      return sendJson(response, 400, { error: "enabled and cwd are required" });
     }
     try {
       const previous = await autopilotSessionStore.get(harness, sessionId);
@@ -2359,6 +2364,8 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       const noticeIncident = requested === undefined ? undefined : { ...requested, ...(planId ? { planId } : {}) };
       const record = await autopilotSessionStore.set({ harness, sessionId, cwd: body.cwd, ...(noticeIncident === undefined ? {} : { noticeIncident }),
         ...(body.noticeAttempt === undefined ? {} : { noticeAttempt: parseNoticeAttempt(body.noticeAttempt) }) }, body.enabled);
+      if (body.enabled && harness === "codex" && !record.noticeIncident && !record.noticeAttempt)
+        await autopilotSessionStore.resumeGoalIfPresent(record);
       if (body.enabled && record.noticeIncident) {
         // The center armed this session for one original incident: watch it
         // until it ends and keep that incident's card truthful meanwhile.
@@ -2595,10 +2602,21 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       const harness = body.harness as string, sessionId = body.sessionId as string;
       if (!adapters.get(harness)?.controlCapabilities?.imageInput) throw new Error("Эта среда пока не принимает изображения.");
       if (!await supervisor.getSession(harness, sessionId)) return sendJson(response, 404, { error: "Чат не найден." });
-      return sendJson(response, 200, await sessionImages.upload(body as unknown as Parameters<SessionImageStore["upload"]>[0]));
+      return sendJson(response, 200, await sessionImages.upload({ ...body, kind: "image" } as unknown as Parameters<SessionImageStore["upload"]>[0]));
     } catch (error) { return sendJson(response, 400, { error: error instanceof Error ? error.message : String(error) }); }
   }
-  const imageMatch = url.pathname.match(/^\/api\/session-images\/([a-f0-9]{64})$/);
+  if (url.pathname === "/api/session-files" && request.method === "POST") {
+    if (!sessionImages) return sendJson(response, 503, { error: "Прикрепление файлов недоступно." });
+    try {
+      const body = await readJson(request, 24 * 1024 * 1024);
+      for (const key of ["harness", "sessionId", "fileName", "mimeType", "dataBase64"]) if (typeof body[key] !== "string") throw new Error("Некорректный файл.");
+      const harness = body.harness as string, sessionId = body.sessionId as string;
+      if (!adapters.get(harness)?.controlCapabilities?.fileInput) throw new Error("Эта среда пока не принимает файлы.");
+      if (!await supervisor.getSession(harness, sessionId)) return sendJson(response, 404, { error: "Чат не найден." });
+      return sendJson(response, 200, await sessionImages.upload({ ...body, kind: "file" } as unknown as Parameters<SessionImageStore["upload"]>[0]));
+    } catch (error) { return sendJson(response, 400, { error: error instanceof Error ? error.message : String(error) }); }
+  }
+  const imageMatch = url.pathname.match(/^\/api\/(?:session-images|session-files)\/([a-f0-9]{64})$/);
   if (imageMatch && request.method === "GET") {
     try {
       const image = await sessionImages!.content(imageMatch[1]);
@@ -3065,7 +3083,7 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       return sendJson(response, 404, { error: (error as Error).message });
     }
   }
-  if (url.pathname === "/mcp" || url.pathname === CANONICAL_RUNTIME_STATUS_PATH) {
+  if (url.pathname === "/mcp" || url.pathname === CANONICAL_RUNTIME_STATUS_PATH || url.pathname === LOCAL_RECOVERY_WAIT_PATH) {
     const authorization = request.headers.authorization;
     let authenticatedToken: string | undefined;
     let oauthPrincipal: Awaited<ReturnType<ReturnType<typeof getDefaultMcpOAuthTokenStore>["verifyAccessToken"]>>;
@@ -3084,7 +3102,7 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       response.setHeader("Cache-Control", "no-store");
       return sendJson(response, 401, { error: "unauthorized" });
     }
-    if (url.pathname === CANONICAL_RUNTIME_STATUS_PATH) {
+    if (url.pathname === CANONICAL_RUNTIME_STATUS_PATH || url.pathname === LOCAL_RECOVERY_WAIT_PATH) {
       response.setHeader("Cache-Control", "no-store");
       response.setHeader("X-Content-Type-Options", "nosniff");
       if (request.method !== "GET") {
@@ -3093,6 +3111,11 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       }
       try {
         const query = parseCanonicalRuntimeStatusRequest(url.searchParams);
+        if (url.pathname === LOCAL_RECOVERY_WAIT_PATH) {
+          if (!query.probe) return sendJson(response, 400, { error: "invalid_runtime_probe" });
+          return sendJson(response, 200, { challenge: query.challenge, pid: process.pid,
+            decision: await observeInstalledRecoveryWait(query.probe) });
+        }
         if (!canonicalRuntimeStatus) throw new CanonicalRuntimeStatusError("canonical_runtime_unavailable");
         return sendJson(response, 200, await canonicalRuntimeStatus.observe(query));
       } catch (error) {
@@ -3401,6 +3424,22 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     return;
   }
 
+  const completionMatch = url.pathname.match(/^\/api\/sessions\/codex\/([^/]+)\/status$/u);
+  if (request.method === "GET" && completionMatch) {
+    if (!events) return sendJson(response, 503, { error: "Event journal is disabled" });
+    const id = decodeURIComponent(completionMatch[1]);
+    if (id.length > 512) return sendJson(response, 400, { error: "Invalid session ID" });
+    const route = await resolveSessionRoute("codex", id);
+    if (route.kind === "deny") return sendJson(response, 409, { error: "Project-scoped session binding could not be verified." });
+    await refreshCodexTurn(events, route.adapters.get("codex"), id).catch(() => {});
+    response.setHeader("cache-control", "no-store");
+    const status = completionStatus(events,id);
+    if(url.searchParams.get("includeMessages")==="1"){
+      return sendJson(response,200,{...status,messageRevision:events.revision(sessionMessagesResourceUri("codex",id))});
+    }
+    return sendJson(response, 200, status);
+  }
+
   if (request.method === "GET" && url.pathname === "/api/events") {
     if (!events) return sendJson(response, 503, { error: "Event journal is disabled" });
     const afterSequence = Math.max(0, Number.parseInt(url.searchParams.get("after") || "0", 10) || 0);
@@ -3539,6 +3578,7 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
   // one chat without copying its full native id.
   const withSessionShortIds = (rows: AgentSession[]) => rows.map((row) => ({ ...row, shortId: sessionShortId(row.harness, row.id) }));
   if (request.method === "GET" && url.pathname === "/api/sessions") {
+    if(url.searchParams.get("panel")==="1")return sendJson(response,200,await chatInventory(url.searchParams,supervisor.listSessionsFast()));
     const filters = {
       harness: url.searchParams.get("harness") || undefined,
       status: url.searchParams.get("status") || undefined,
@@ -3849,6 +3889,11 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     try { return sendJson(response, 200, await adapter.moveToProject({ chatId: sessionId, projectId: body.projectId })); }
     catch (error) { return sendJson(response, 502, { error: error instanceof Error ? error.message : String(error) }); }
   }
+  if(request.method==="POST" && url.pathname==="/api/sessions/rescan"){
+    const results=await rescanChats(adapters,supervisor);
+    events?.publish({kind:"sessions",uri:"herder://sessions",action:"changed"});
+    return sendJson(response,200,{results});
+  }
   // Full paginated rescan of every ChatGPT conversation (Web UI button / Ctrl+Shift+R).
   const rescanMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/rescan$/);
   if (rescanMatch && request.method === "POST") {
@@ -3989,6 +4034,11 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     if (route.kind === "scoped" && !route.supervisor) return sendJson(response, 503, { ok: false, state: "not_attempted", nonRetryable: true, error: "Scoped session control port is unavailable." });
     if (route.kind === "scoped" && !["message", "resume", "stop"].includes(action)) return sendJson(response, 409, { ok: false, state: "not_attempted", nonRetryable: true, error: "This project-scoped control is not supported." });
     const sessionSupervisor = route.kind === "scoped" ? route.supervisor! : supervisor;
+    const capabilities = (route.kind === "scoped" ? route.adapter : adapters.get(harness))?.controlCapabilities;
+    if (capabilities?.stableInputIdRequired && ["message", "stop", "cancel"].includes(action)) {
+      if (body.hostId !== undefined && body.hostId !== hostname()) return sendJson(response, 409, { error: "browser_session_host_mismatch" });
+      if (!validBrowserInputId(body.inputId)) return sendJson(response, 400, { error: "browser_input_id_required" });
+    }
     if (["stop", "cancel", "terminate"].includes(action)) {
       const localRecord = route.kind !== "scoped" && isAutopilotHarness(harness) ? await autopilotSessionStore?.get(harness, id) : undefined;
       if (localRecord) await stopGoalForSession({ harness, sessionId: id, cwd: localRecord.cwd });
@@ -4002,13 +4052,13 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
       return sendOperationResult(response, await sessionSupervisor.resumeSession(harness, id, optionalString(body.message), body.humanRequested === true, optionalString(body.inputId)));
     }
     if (action === "stop") {
-      return sendOperationResult(response, await sessionSupervisor.stopSession(harness, id));
+      return sendOperationResult(response, await sessionSupervisor.stopSession(harness, id, optionalString(body.inputId)));
     }
     if (action === "terminate") {
       return sendOperationResult(response, await supervisor.terminateSession(harness, id));
     }
     if (action === "cancel") {
-      return sendOperationResult(response, await supervisor.cancelTurn(harness, id));
+      return sendOperationResult(response, await supervisor.cancelTurn(harness, id, optionalString(body.inputId)));
     }
     if (action === "compact") {
       if (typeof body.inputId !== "string" || !body.inputId.trim() || body.inputId.length > 512) return sendJson(response, 400, { error: "compact requires a stable inputId" });
@@ -4058,16 +4108,19 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
         body.remember === true,
       ));
     }
-    if (typeof body.message !== "string" || body.message.trim().length === 0) {
+    const attachmentIds = body.attachmentIds ?? body.imageIds;
+    const attachmentOnly = harness === "chatgpt" && capabilities?.stableInputIdRequired && Array.isArray(attachmentIds) && attachmentIds.length > 0;
+    if (typeof body.message !== "string" || (body.message.trim().length === 0 && !attachmentOnly)) {
       return sendJson(response, 400, { error: "message must be a non-empty string" });
     }
     if (body.mode !== undefined && (typeof body.mode !== "string" || !["queue", "steer", "sync"].includes(body.mode))) return sendJson(response, 400, { error: "invalid delivery mode" });
     if (body.inputId !== undefined && (typeof body.inputId !== "string" || !body.inputId.trim() || body.inputId.length > 512)) return sendJson(response, 400, { error: "invalid inputId" });
     // A chat command is the owner talking to the herder, not to the agent: it
     // is executed here and never delivered to the harness chat as a message.
-    if (body.imageIds === undefined && typeof body.message === "string" && parseChatCommand(body.message)) {
+    const chatCommand = attachmentIds === undefined ? parseChatCommand(body.message) : null;
+    if (chatCommand) {
       if (!chatCommands) return sendJson(response, 503, { ok: false, error: "Команды чата недоступны" });
-      const outcome = await chatCommands.handleDirect(parseChatCommand(body.message)!, harness, id);
+      const outcome = await chatCommands.handleDirect(chatCommand, harness, id);
       return sendJson(response, outcome.ok ? 200 : 409, {
         ok: outcome.ok,
         admitted: true,
@@ -4086,14 +4139,19 @@ async function route(request: IncomingMessage, response: ServerResponse, supervi
     }
     let images: import("../types/index.js").MessageImage[];
     try {
-      if (body.imageIds !== undefined && !(route.kind === "scoped" ? route.adapter : adapters.get(harness))?.controlCapabilities?.imageInput) throw new Error("Эта среда пока не принимает изображения.");
-      images = await sessionImages!.resolve(harness, id, body.imageIds);
+      if (body.imageIds !== undefined && !capabilities?.imageInput) throw new Error("Эта среда пока не принимает изображения.");
+      if (body.attachmentIds !== undefined && !capabilities?.fileInput) throw new Error("Эта среда пока не принимает файлы.");
+      images = await sessionImages!.resolve(harness, id, attachmentIds);
     } catch (error) { return sendJson(response, 400, { error: error instanceof Error ? error.message : String(error) }); }
     if (body.humanRequested === true && route.kind !== "scoped" && isAutopilotHarness(harness)) {
       const target = await adapters.get(harness)?.getSession(id);
       if (!target || target.id !== id || target.harness !== harness) return sendJson(response, 409, { error: "Точная сессия для уточнения цели не подтверждена." });
-      await recordGoalHumanInput({ harness, sessionId: id, cwd: target.cwd, text: body.message,
-        inputId: typeof body.inputId === "string" ? body.inputId : undefined, hasImages: images.length > 0 });
+      try {
+        await recordGoalHumanInput({ harness, sessionId: id, cwd: target.cwd, text: body.message,
+          inputId: typeof body.inputId === "string" ? body.inputId : undefined, hasImages: images.length > 0 });
+      } catch (error) {
+        return sendJson(response, 400, { error: error instanceof Error ? error.message : String(error) });
+      }
     }
     if (route.kind === "scoped" || (body.humanRequested === true && (body.mode === "queue" || body.mode === "steer") && body.inputId !== undefined)) {
       if (!userMessageDelivery) return sendJson(response, 503, { error: "Надёжная очередь сообщений недоступна" });
@@ -4253,10 +4311,6 @@ function validSourceSessionFields(value: Record<string, unknown>): boolean {
 
 function hasControlCharacters(value: string): boolean {
   return /[\u0000-\u001f\u007f]/u.test(value);
-}
-
-function isAutopilotHarness(value: string): value is AutopilotHarness {
-  return value === "codex" || value === "opencode" || value === "claude" || value === "hermes" || value === "zcode" || value === "chatgpt" || value === "zai";
 }
 
 /**

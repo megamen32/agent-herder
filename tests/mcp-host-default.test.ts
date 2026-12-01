@@ -91,7 +91,7 @@ describe("work machine defaults", () => {
       adapters: new Map([["codex", adapter as never]]), jobs: new HerderJobRegistry(events), events, routingPeers: [],
     });
     await expect(callbacks.get("create_session")!({ harness: "codex", name: "remote-test", cwd: "/tmp", hostId: "server-44", model: "gpt-6-luna" }))
-      .rejects.toThrow("host_target_unavailable:server-44");
+      .resolves.toMatchObject({isError:true,structuredContent:{ok:false,state:"not_attempted",reason:"host_target_unavailable:server-44"}});
     expect(localCreates).toBe(0);
   });
 
@@ -100,7 +100,7 @@ describe("work machine defaults", () => {
     const callbacks = new Map<string, (args: any) => Promise<any>>();
     const events = new HerderEventBus();
     const peer = { hostId: "server-44", sshHost: "example.invalid", nativeUser: "user", port: 1, python: "/usr/bin/python3" };
-    const transport = { call: async (...args: any[]) => { calls.push(args); return args[1] === "fleet_node_info" ? { structuredContent: { hostId: "server-44", guardedNamedCreate: true } } : { structuredContent: { ok: true, created: true, harness: "codex", sessionId: "remote-id", cwd: "/tmp" } }; } };
+    const transport = { call: async (...args: any[]) => { calls.push(args); return args[1] === "fleet_node_info" ? { structuredContent: { hostId: "server-44", guardedNamedCreate: true, codexPreflight: true } } : { structuredContent: { ok: true, created: true, harness: "codex", sessionId: "remote-id", cwd: "/tmp" } }; } };
     registerSessionTools({ registerTool: (name: string, _schema: unknown, cb: any) => callbacks.set(name, cb) } as never, {
       adapters: new Map(), jobs: new HerderJobRegistry(events), events, routingPeers: [peer], transport: transport as never,
     });
@@ -122,7 +122,7 @@ describe("work machine defaults", () => {
     registerSessionTools({ registerTool: (name: string, _schema: unknown, cb: any) => callbacks.set(name, cb) } as never, {
       adapters: new Map(), jobs: new HerderJobRegistry(events), events, routingPeers: [peer], transport: transport as never,
     });
-    await expect(callbacks.get("create_session")!({ harness: "codex", name: "held", cwd: "/tmp", hostId: "server-44" })).rejects.toThrow("remote_named_create_guard_unavailable");
+    await expect(callbacks.get("create_session")!({ harness: "codex", name: "held", cwd: "/tmp", hostId: "server-44" })).resolves.toMatchObject({isError:true,structuredContent:{state:"not_attempted",reason:"remote_named_create_guard_unavailable"}});
     expect(calls).toEqual(["fleet_node_info"]);
   });
 

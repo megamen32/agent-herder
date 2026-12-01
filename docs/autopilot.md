@@ -51,11 +51,15 @@ completion hook for that exact session.
 ## Explicit stops in Codex and ZCode
 
 A stop through Herder persists a fence for that native session before the
-transport is interrupted. Native Codex interrupted turns and ZCode cancelled
-turns also pause automation; a plain completed/stopped status is not sufficient
-evidence. Codex does not identify the interrupting actor, so an external native
-interruption is treated conservatively. Herder's own transport interruptions
-are recorded separately and cannot erase an existing human stop.
+transport is interrupted. The Rust recovery owner respects the explicit stop
+and owner-scope stop records from the compatibility service. If an old
+record obscures an owner command, recovery waits for its release.
+
+The Codex observer also records individual turns as `interrupted`. Rust
+checks the latest native turn for a retryable failure, including HTTP 429,
+even when an earlier turn has such a record. For crash recovery, an abort
+record for the exact turn rules out treating it as unclosed. A terminal
+native abort and a pending human question both prevent a continuation.
 
 The fence survives restarts and blocks automatic delivery, retries, watchdogs,
 handoffs and replacement sessions. Creating a related session accepts
@@ -141,6 +145,84 @@ Normal completion supersedes that evidence. Running sessions, pending human
 input or approvals, human-stop holds, non-retryable admissions, and native
 Codex subagent threads are excluded. The supervisor delegates recovery to this
 single owner, so a second retry loop cannot bypass these settings.
+
+### Native Rust Codex owner
+
+Set `runner` to `service` in the trusted profile's `owner.codex_recovery`
+section, bind the existing shared app-server socket and provide an explicit
+recovery handoff. Start it with `herder_native_stdio --run-codex-recovery PATH`.
+The service owns recovery for this profile and retains the same receipts and
+stop checks. MCP remains available for session operations. Existing profiles
+default to scheduling recovery through MCP. The service holds an exclusive
+lock in the private Codex home until its active tick finishes on shutdown.
+Transfer ownership before arming the service. On macOS the
+[`launchd` template](../deploy/fleet/mac-codex-recovery.plist.in) starts it
+on login and retries startup if the shared socket is still unavailable.
+
+The Rust owner uses the existing automation driver to continue interrupted
+turns in their original Codex threads. In its trusted owner profile, set `owner.codex_recovery`
+with `autopilot_state_dir` pointing to the owner's existing
+`session-autostart.json` and `codex-quota-guard.json` directory. Set this
+binding where this owner controls the Codex runtime. For a shared Codex
+app-server, bind the existing socket through `owner.ahap_env.AHAP_CODEX_SOCKET`
+to observe its active and queued turns.
+
+For a staged handoff, set `legacy_handoff.native_sessions` to the exact
+thread IDs being transferred. To cover future Codex threads in a handed-over
+workspace, add its exact native directory and provider to
+`legacy_handoff.workspaces`, for example
+`[{"cwd":"/work/project","provider":"opencodex"}]`. A profile can use both
+selectors. Once every project on the instance has been
+handed over, `legacy_handoff.instance_wide: true` enables discovery for the
+whole instance. The owner reads recent native sessions in descending order
+of activity and follows the cursor across polling cycles. Bind the existing
+`human_stops`, `human_requests`, `choices` and `unfinished_sessions` files.
+Start with the private `activation_file` absent. A wait-status decision of
+`rust_recovery_handoff` fences the compatibility writer for that thread.
+Stage the profile with the release coordinator's
+`process-leases-candidate.py build --native-recovery-profile` option. This
+build reuses the installed remote bridge pin and compiles the Rust binaries.
+Verify this decision through the installed gate and reconcile outstanding
+admissions from the previous owner, then atomically publish JSON `true` at
+the activation path. Rust rereads existing holds and pending admissions
+before submission.
+
+The owner preserves the saved provider and model when continuing the same thread.
+Codex can mark a native goal blocked when its last provider request fails.
+The owner matches that goal update to the failed turn and checks the native
+turn trigger. This also covers a goal turn with no user message. Clearing or
+pausing the goal, an outstanding question, or a newer active turn holds recovery.
+When a configured custom Responses provider exhausts its HTTP retries on a
+generic 429, the owner rechecks the same failed turn after 30 seconds. It can
+continue once on the saved provider and model, including after Codex unloads
+the thread. A second 429 on the recovery turn retains its original receipt.
+This also covers an explicitly configured Responses proxy that uses the Codex
+login for authentication.
+Built-in OpenAI and native subscription quota errors still use the configured
+account quota policy.
+The optional `fallback_routes` list accepts exact `workspace`, `provider`
+and `model` triples. A provider switch requires the quota fallback setting
+and fresh positive quota for that route. On Codex 0.170, an unloaded thread
+with an overridable custom Responses provider can use the alternate endpoint
+and bearer through its resume configuration. The thread keeps its native
+provider ID. A thread using built-in OpenAI waits for its bound ChatGPT
+account's native quota. A local OmniRoute Codex route uses
+`omniroute` with its exact `endpoint`, SQLite `database`, `upstream_provider`
+and `account`. The native bearer must be restricted to the selected account
+and model. The quota observation must be at most five minutes old with an
+unexpired usage window above the reserve. A lost acknowledgement is reconciled
+against the same native thread using the stored request key.
+
+### Native Rust OpenCode owner
+
+Set `owner.opencode_recovery` on a trusted OpenCode v2 HTTP profile with
+the same settings and optional handoff fields. Verify the handoff for
+the selected OpenCode sessions through the installed wait gate. Rust checks the native
+active list, inbox, forms and permissions before it submits a continuation.
+For an approved alternate route, it selects the model in the existing
+session and verifies the selection and account quota before enqueueing.
+The native synthetic inbox item carries the durable request identity through
+to transcript reconciliation.
 
 After a restart, ZCode recovery also reads the newest durable native error
 receipt without starting its transport. It must belong to a root session and
@@ -485,8 +567,10 @@ does not repeat native admission. A distinct continuation after a new failure
 uses a distinct operation ID, even when its message text is identical.
 No implicit 24-hour message-hash dedupe is introduced for legacy requests.
 A timeout, disconnect, or unverifiable turn ID returns
-`admissionUnknown/nonRetryable`: reconcile native state and hold rather than
-blindly submitting the message again.
+`admissionUnknown/nonRetryable` to the caller for reconciliation. Automatic
+technical recovery keeps the continuation eligible and passes it through the
+normal harness delivery path. HumanStop is the only manual stop for that
+recovery cycle.
 
 
 ## Independent pages and idle-context maintenance
@@ -508,9 +592,10 @@ to **35% of the native model context window** and **5 real human messages**.
 Both are configurable; generated continuation prompts and synthetic/model-only
 messages do not count toward human engagement. Native SQLite turn receipts are
 used when the live snapshot omits terminal event history. Human stops, pending input,
-permissions and active turns postpone it. Admission is durable and deduplicated;
-unknown admission is never automatically replayed. Completion is confirmed by a
-smaller observed native context, rather than the acknowledgement alone.
+permissions and active turns postpone it. Admission is durable and handled by
+the normal harness delivery path. Unknown admission remains eligible for
+automatic technical continuation. Completion is confirmed by a smaller observed
+native context, rather than the acknowledgement alone.
 
 The start target subtracts the measured recent maximum compact duration (at
 least 60 seconds), a 30-second finish margin and one 15-second poll from the cache
@@ -778,9 +863,11 @@ POST /api/automation/project-launch
   limits and uncertain probes keep the explicit OpenCode policy. Unconfigured
   defaults do not probe or change provider. Accepted or unknown business input
   never falls back based on a later model failure.
-- `accepted`, `admission_unknown` and `human_hold` stop the chain. A pending
-  human answer or a semantic repair failure is never a launch outcome, so no
-  second executor can appear.
+- For new-session route selection, `accepted`, `admission_unknown` and
+  `human_hold` stop that launch chain. This rule belongs to business-input
+  admission. Native technical recovery uses the separate invariant
+  `technical_error -> continue`, and a pending human answer or HumanStop is
+  handled by its own recovery gate.
 - `mode: "handoff_required"` means the project already has a live session on
   another harness. The caller must use the existing context-preserving handoff;
   Herder does not clone a running session.

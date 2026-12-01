@@ -134,10 +134,9 @@ describe("подпись переключателя", () => {
   it("читается прямо и объясняет значение по умолчанию", () => {
     expect(SESSION_LIST_SHOW_COMPLETED_LABEL).toBe("Показывать завершённые");
     expect(SESSION_LIST_SHOW_COMPLETED_ARIA).toBe("Показывать завершённые сессии");
-    expect(SESSION_LIST_SHOW_COMPLETED_HINT).toContain("живые");
     expect(SESSION_LIST_SHOW_COMPLETED_HINT).toContain("завершённые");
     expect(SESSION_LIST_SHOW_COMPLETED_LABEL).not.toMatch(/только живые/i);
-    expect(DEFAULT_SESSION_LIST_SETTINGS.showAll).toBe(false);
+    expect(DEFAULT_SESSION_LIST_SETTINGS.showAll).toBe(true);
   });
 });
 

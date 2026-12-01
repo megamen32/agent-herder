@@ -14,9 +14,10 @@ import {createWebServer} from '../src/web/server.js';
 // Focused integration: lost workspace CLI while SDK lives, missing legacy
 // events and EMPTY turn_usage. Expected 1s, maximum 10s, isolated native state.
 const roots:string[]=[];
+const lifecycleTasks:Promise<unknown>[]=[];
 const oldStops=process.env.AGENT_HERDER_HUMAN_STOP_STORE;
 afterAll(()=>{if(oldStops===undefined)delete process.env.AGENT_HERDER_HUMAN_STOP_STORE;else process.env.AGENT_HERDER_HUMAN_STOP_STORE=oldStops;});
-afterEach(()=>{for(const r of roots.splice(0))rmSync(r,{recursive:true,force:true});});
+afterEach(async()=>{await Promise.allSettled(lifecycleTasks.splice(0));for(const r of roots.splice(0))rmSync(r,{recursive:true,force:true});});
 function fixture(unavailableCode='ZCODE_AGENT_RUNTIME_UNAVAILABLE'){
  const cwd=mkdtempSync(join(tmpdir(),'zcode-workspace-exit-'));roots.push(cwd);
  process.env.AGENT_HERDER_HUMAN_STOP_STORE=join(cwd,'stops.json');
@@ -89,7 +90,7 @@ describe('native workspace lifecycle, not SDK disconnection',()=>{
   await settings.setSession({harness:'zcode',sessionId:'own-session',cwd:f.cwd},true);
   f.setProofSink((id,proof,current)=>(store as any).recordNativeOwnerProof(id,proof,current));
   const first=new UnfinishedSessionLauncher({adapters:new Map([['zcode',f.adapter]]),store,settingsStore:settings,humanStopStore:getHumanStopStore(),generationId:'parent-generation-A'});
-  const unsub=f.adapter.subscribeEvents(e=>{void first.handleEvent('zcode',e);});let cold:ZcodeAdapter|undefined,second:UnfinishedSessionLauncher|undefined;
+  const unsub=f.adapter.subscribeEvents(e=>{lifecycleTasks.push(first.handleEvent('zcode',e));});let cold:ZcodeAdapter|undefined,second:UnfinishedSessionLauncher|undefined;
   try{
    await f.start();await new Promise(r=>setTimeout(r,50));await f.adapter.listSessions({cwd:f.cwd});
    const saved=(await store.list())[0] as any;expect(saved.activeNativeOwner).toMatchObject({turnId:'own-turn',inputId:'agent-herder:auto:initial-once',controller:{pid:process.pid,startTick:'1000'},sdk:{pid:700,startTick:'2000'}});
@@ -97,7 +98,7 @@ describe('native workspace lifecycle, not SDK disconnection',()=>{
    f.loseParent();unsub();
    f.db.prepare('insert into turn_usage values(?,?,?,?,?,?)').run('own-session','own-turn','own-user','cancelled',saved.activeNativeOwner.at-10,Date.now());
    cold=f.coldAdapter();second=new UnfinishedSessionLauncher({adapters:new Map([['zcode',cold]]),store:new UnfinishedSessionStore(path),settingsStore:settings,humanStopStore:getHumanStopStore(),generationId:'parent-generation-B',retryDelayMs:1});
-   cold.subscribeEvents(e=>{void second?.handleEvent('zcode',e);});f.replayOwnerCancellation();
+   cold.subscribeEvents(e=>{const task=second?.handleEvent('zcode',e);if(task)lifecycleTasks.push(task);});f.replayOwnerCancellation();
    second.start();const end=Date.now()+3000;while(f.db.prepare('select count(*) n from session_input').get()?.n!==2){if(Date.now()>end)throw Error('Cold parent-crash continuation missing');await new Promise(r=>setTimeout(r,10));}
    expect(f.calls.filter(m=>m==='resumeSession')).toHaveLength(1);
    expect(f.parentReplayObserved()).toBe(true);
@@ -111,7 +112,7 @@ describe('native workspace lifecycle, not SDK disconnection',()=>{
   await settings.setSession({harness:'zcode',sessionId:'own-session',cwd:f.cwd},true);
   if(reason!=='legacy-no-proof')f.setProofSink((id,proof,current)=>(store as any).recordNativeOwnerProof(id,proof,current));
   const first=new UnfinishedSessionLauncher({adapters:new Map([['zcode',f.adapter]]),store,settingsStore:settings,humanStopStore:getHumanStopStore(),generationId:'parent-generation-A'});
-  const unsub=f.adapter.subscribeEvents(e=>{void first.handleEvent('zcode',e);});let cold:ZcodeAdapter|undefined,second:UnfinishedSessionLauncher|undefined;
+  const unsub=f.adapter.subscribeEvents(e=>{lifecycleTasks.push(first.handleEvent('zcode',e));});let cold:ZcodeAdapter|undefined,second:UnfinishedSessionLauncher|undefined;
   try{
    await f.start();await new Promise(r=>setTimeout(r,50));
    if(reason==='detached-child')f.observeChild(703,'3000');
@@ -142,7 +143,7 @@ describe('native workspace lifecycle, not SDK disconnection',()=>{
   const f=fixture(),store=new UnfinishedSessionStore(join(f.cwd,'unfinished.json')),settings=new SessionAutostartStore(join(f.cwd,'settings.json'),{});
   await settings.setSession({harness:'zcode',sessionId:'own-session',cwd:f.cwd},true);
   const launcher=new UnfinishedSessionLauncher({adapters:new Map([['zcode',f.adapter]]),store,settingsStore:settings,humanStopStore:getHumanStopStore(),retryDelayMs:1});
-  const unsubscribe=f.adapter.subscribeEvents(event=>{void launcher.handleEvent('zcode',event);});
+  const unsubscribe=f.adapter.subscribeEvents(event=>{lifecycleTasks.push(launcher.handleEvent('zcode',event));});
   launcher.start();
   const until=async(predicate:()=>Promise<boolean>)=>{const end=Date.now()+2500;while(!await predicate()){if(Date.now()>end)throw Error('Durable lifecycle did not progress');await new Promise(r=>setTimeout(r,10));}};
   try{
@@ -216,7 +217,7 @@ async function hooks(){
  await settingsStore.setSession({harness:'zcode',sessionId:'own-session',cwd:f.cwd},true);
  const questions:any[]=[];
  const adapters=new Map([['zcode',f.adapter]]),launcher=new UnfinishedSessionLauncher({adapters,store,settingsStore,humanStopStore:getHumanStopStore(),humanRequests:{list:async()=>questions} as any});
- const lifecycleTasks:Promise<void>[]=[];const unsubscribe=f.adapter.subscribeEvents(event=>{lifecycleTasks.push(launcher.handleEvent('zcode',event));});
+ const unsubscribe=f.adapter.subscribeEvents(event=>{lifecycleTasks.push(launcher.handleEvent('zcode',event));});
  const supervisor=new SessionSupervisor(adapters,{} as any,new LineageStore(join(f.cwd,'lineage.json')),{humanStopStore:getHumanStopStore(),unfinishedSessions:launcher});
  const server=createWebServer({adapters,supervisor,converter:{} as any});await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));
  const origin='http://127.0.0.1:'+(server.address() as {port:number}).port;

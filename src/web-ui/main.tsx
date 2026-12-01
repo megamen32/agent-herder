@@ -1,12 +1,16 @@
+import {chatFilters} from "../chat-filters.js";
+import type {ChatPage} from "../web/chat-query.js";
+import { latestHistoryHarnesses, shouldLoadOlder } from "../core/history/older-history.js";
 import { detailQuery, resolveDetailHost, verifiedDetailAttributes } from './session-detail-identity.js';
 import {AUTOCONTINUE_HARNESS_IDS,loadAutocontinueHarnesses,saveAutocontinueHarness,type AutocontinueHarness,type WebSessionAutostartHarness} from "./autocontinue-harnesses.js";
 import * as React from "react";
+import { requestBrowserStop } from "./browser-stop.js";
 import type { AgentActivityStatistics, DistributionSummary as StatisticsDistribution } from "../session-statistics.js";
 import { createRoot } from "react-dom/client";
 import {ComposerSendControl,QueueProcessingControl,VoiceComposerControl,isComposerSubmitShortcut} from "./composer-controls.js";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { SESSION_LIST_REFRESH_MS, sessionListRefreshDelay, sampleSessionActivity, filterAndArrangeSessions, matchesSessionQuery, pluralRu, projectFor, sessionKey, sessionTurnLinkFromHash, selectionAfterSessionRefresh, sessionListCounts, sessionListCounterRu, sessionListEmptyReason, summarizeSessionSample, type SessionListEntry, type SessionListSession, type SessionListSettings, type SessionListSort, type SessionSampleCounts } from "./session-list.js";
+import { SESSION_LIST_REFRESH_MS, sessionListRefreshDelay, sessionKey, sessionTurnLinkFromHash, selectionAfterSessionRefresh, type SessionListEntry, type SessionListSession, type SessionListSettings, type SessionListSort } from "./session-list.js";
 import { CodexQuotaSettings } from "./codex-quota-settings.js";
 import { QuotaPanel } from "./quota-panel.js";
 import { QuotaRecoveryControls } from "./quota-recovery-controls.js";
@@ -16,10 +20,11 @@ import { LaunchPolicySettings } from "./launch-policy-settings.js";
 import { FallbackModelsSettings } from "./fallback-models-controls.js";
 import { SettingsScreen } from "./settings/settings-screen.js";
 import { SessionMetadata } from "./session-metadata.js";
-import { ServiceTierControl } from "./service-tier-control.js";
+import { ServiceTierControl, ServiceTierPanel, useServiceTierControl } from "./service-tier-control.js";
 import { AutopilotGoalPanel } from "./autopilot-goal-panel.js";
 import { NativePermissionStrip } from "./native-permission.js";
 import { ComposerQueue,canEditQueuedEntry } from "./composer-queue.js";
+import {useHistoryUpdates,useHistoryScroll} from "./use-history-scroll.js";
 import { emptyInspectorText, sessionDetailsErrorText } from "./session-error-text.js";
 import { HarnessAutomationSettings, withAutopilotHarness } from "./harness-automation-settings.js";
 import "./styles.css";
@@ -36,12 +41,10 @@ import {mergeActiveActivity} from './active-activity.js';
 import {useActiveActivity} from './use-active-activity.js';
 import {SessionWorkTarget, SessionInspectBlock, type SessionInspectFacts} from './session-work-target.js';
 import {SessionQuickFilters, type SessionStatusFilter, type SessionQuickFilterCounts} from './session-list-quick-filters.js';
-import { mergeScopeAnswers, sessionScopeQuery, sliceScopeQueries, statusInSlice, useSessionScope } from './session-list-scope.js';
 import {useSessionFacts} from './use-session-facts.js';
 import {SessionActivityPanel} from './session-activity-panel.js';
 import {initialPanelLayout, isEmbeddedLhc, writePanelLayout, type PanelLayout} from './ui-layout.js';
-import {directorySession} from './fleet/session-directory.js';
-import {RemoteSessionView,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,readSessionQueueProcessing,submitSessionQueueProcessing,transcriptForAddress,transcriptValueIfCurrent,type TranscriptView} from './fleet/RemoteSessionView.js';
+import {HistoryRoleWarning,RemoteSessionView,TranscriptRequestOwner,fetchIntegratorTranscriptPage,firstEventIndexForTurn,integratorEventDisplay,localTranscriptAddressFor,mergeTranscriptPageIfCurrent,readSessionQueueProcessing,submitSessionQueueProcessing,transcriptForAddress,transcriptValueIfCurrent,type TranscriptUpdate,type TranscriptView} from './fleet/RemoteSessionView.js';
 import {SessionViewCache,indexedViewCacheStore,readViewCacheSettings,writeViewCacheSettings,type ViewCacheSettings} from './fleet/view-cache.js';
 import type {MeshAddress} from '../mesh/protocol.js';
 import { FleetCabinet } from "./fleet/FleetCabinet.js";
@@ -52,7 +55,7 @@ import { MessageActivityRows, groupMessagePartSegments } from "./message-activit
 import { groupSessionMessages, joinAssistantTurnMessages } from "./message-groups.js";
 import { normalizeSessionMessages } from "./session-message-normalize.js";
 import { projectDeliveredChat, resolveDeliveredImages } from "./delivered-chat.js";
-import {sidebarEntries, sessionPinKey, projectLocalSessionHost} from './session-pins.js';
+import { sessionPinKey} from './session-pins.js';
 import {SessionSidebarRow, useSessionPins} from './session-sidebar.js';
 import {RescanButton} from './rescan-button.js';
 import { DetailsReadGate } from "./details-read-gate.js";
@@ -65,7 +68,8 @@ import { currentModelOption, modelSwitchSupported, requestModelChange, shortMode
 import { readSessionListSettings, writeSessionListSettings, SESSION_LIST_SHOW_COMPLETED_ARIA, SESSION_LIST_SHOW_COMPLETED_HINT, SESSION_LIST_SHOW_COMPLETED_LABEL } from "./session-list-preferences.js";
 import { readModelTimeline, writeModelTimeline, recordModelAt, modelAt, latestModel, type ModelTimelineEntry } from "./session-model-timeline.js";
 import type { UploadedImage } from "../session-images.js";
-import type { HarnessPermissionState, SessionMessageView } from "../types/index.js";
+import type { HarnessCapabilities, HarnessPermissionState, SessionMessageView } from "../types/index.js";
+import "./workspace.css";
 
 type HerderSession = SessionListSession & {
   lastMessage?: string;
@@ -78,6 +82,7 @@ type HerderSession = SessionListSession & {
   costUsd?: number;
 };
 type SessionMessage = SessionMessageView;
+type CabinetAdapter = { id: string; active?: boolean; capabilities?: Partial<HarnessCapabilities> | null };
 type SessionDetails = { session: HerderSession; lineage?: { kind?: string; parentId?: string; role?: string; task?: string }; children?: HerderSession[]; messages: SessionMessage[]; history?: { source: string; complete: boolean } };
 type PermissionModeRead = { available: boolean; permissionState?: HarnessPermissionState; reason?: string };
 type PermissionModeAttempt = { inputId: string; expectedCurrentMode: string; mode: string; status: "unknown" | "accepted"; at: string };
@@ -703,7 +708,7 @@ function AutomationSettings({ section, state, draft, saving, error, saved, conti
   </section>;
 }
 
-function SessionList({ entries, pins, pinScope, onPin, pinError, activeKey, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSearchToggle, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onNewSession, onMachines, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, sample, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
+function SessionList({ scope,onScope,error,pending,entries, pins, pinScope, onPin, pinError, activeKey, loading, refreshing, settings, settingsOpen, searchOpen, searchQuery, options, choicesBySession, choosingRequestId, choiceError, collapsedChildren, onSearchChange, onSettingsChange, onSettingsToggle, onToggleChildren, onSelect, onChoose, onAdvancedSearch, cacheSettings, onCacheSettings, onCacheClear, directoryStatus, onLoadMore, loadedCount, total, onLoadMoreSessions, quickCounts, quickStatus, onQuickStatusChange, isSessionOnAutopilot, }: {
   entries: SessionListEntry[];
   pins:readonly string[]; pinScope:string; onPin:(key:string)=>void; pinError:string;
   activeKey?: string;
@@ -720,20 +725,17 @@ function SessionList({ entries, pins, pinScope, onPin, pinError, activeKey, load
   choiceError?: { requestId: string; message: string };
   collapsedChildren: ReadonlySet<string>;
   onSearchChange: (query: string) => void;
-  onSearchToggle: () => void;
   onSettingsChange: (patch: Partial<SessionListSettings>) => void;
   onSettingsToggle: () => void;
   onToggleChildren: (key: string) => void;
   onSelect: (key: string) => void;
   onChoose: (requestId: string, choiceId: string) => void;
-  onNewSession: () => void;
-  onMachines: () => void;
+  scope:string; onScope:(value:string)=>void; error:string; pending:boolean;
   onAdvancedSearch: (query: string) => void;
   /** How many sessions the local server window holds. */
   loadedCount: number;
   total?: number;
-  /** Сводка загруженной выборки — нужна, чтобы объяснить пустой список. */
-  sample: SessionSampleCounts;
+
   onLoadMoreSessions?: () => void;
   /** Быстрые фильтры: работают / ждут задачи / среда. */
   quickCounts?: SessionQuickFilterCounts;
@@ -744,22 +746,24 @@ function SessionList({ entries, pins, pinScope, onPin, pinError, activeKey, load
   const [windowSize,setWindowSize]=React.useState(150);
   React.useEffect(()=>setWindowSize(150),[settings.hostId,settings.harness,settings.cwd,settings.project,settings.sort,settings.showAll,searchQuery]);
   // Счётчик и пустой список говорят ровно о том, что на экране.
-  const counts=sessionListCounts(entries.length,windowSize,total);
-  const counter=sessionListCounterRu(counts,searchQuery);
-  const empty=sessionListEmptyReason({query:searchQuery,settings,sample,hostLabel:options.hosts.find((host)=>host.hostId===settings.hostId)?.label});
+  const clear=()=>{onSearchChange("");onSettingsChange({hostId:"",cwd:"",project:"",harness:"",sort:"activity",showAll:true});onScope("all");onQuickStatusChange?.("all");};
+  const labels=[settings.hostId,settings.harness,settings.cwd,settings.project,searchQuery,scope==="recent"?"Работают и за сутки":scope==="running"?"Работают":"",quickStatus==="waiting"?"Ждут задачи":quickStatus==="working"?"Работают":"",!settings.showAll?"Без завершённых":"",settings.sort!=="activity"?"Сортировка: "+({title:"название",created:"дата создания",harness:"агент",cwd:"папка",status:"статус"}[settings.sort]):""].filter(Boolean);
   return <nav id="herder-chat-list" className="sessions-pane" aria-label="Сессии">
-    <div className="sessions-heading"><div><span className="eyebrow">AGENT HERDER</span><h1>Чаты {refreshing && <span className="inline-loading-dot" role="status" aria-label="Обновление сессий" />}</h1><button type="button" className="directory-status sessions-counter-button" title="Показать все сессии без фильтров" onClick={() => { onSearchChange(""); onSettingsChange({ harness: "", cwd: "", project: "", hostId: "" }); onQuickStatusChange?.("all"); }}>{counter}</button></div><div className="sessions-heading-actions"><button type="button" className="quiet-button sessions-machines-button" onClick={onMachines}>Машины</button><button type="button" className="icon-button" aria-label="Новая сессия" title="Новая сессия" onClick={onNewSession}>+</button><button className={`icon-button ${searchOpen ? "selected-icon" : ""}`} aria-label="Поиск сессий" aria-expanded={searchOpen} onClick={onSearchToggle}>⌕</button><button className={`icon-button ${settingsOpen ? "selected-icon" : ""}`} aria-label="Настройки списка" title="Фильтры и сортировка списка сессий" aria-expanded={settingsOpen} onClick={onSettingsToggle}>≡</button></div></div>
-    {searchQuery && <div className="session-search-chip"><span>Запрос: <b>{searchQuery}</b></span><button type="button" className="quiet-button" aria-label="Сбросить запрос поиска" onClick={() => onSearchChange("")}>✕</button></div>}
-    {searchOpen && <div className="session-search"><input autoFocus value={searchQuery} onChange={(event) => onSearchChange(event.target.value)} placeholder="Название, агент, папка или текст…" aria-label="Поиск по сессиям" /><button type="button" className="rag-advanced-link" onClick={() => onAdvancedSearch(searchQuery)}>Расширенный поиск →</button><small>Поиск идёт по загруженному списку: {sample.total} {pluralRu(sample.total, "сессия", "сессии", "сессий")}. Поиск смотрит все статусы выбранной среды.</small></div>}
+    <div className="sessions-heading"><div><h1>Чаты</h1><small>{total===undefined?"Загрузка…":`показано ${Math.min(entries.length,windowSize)} из ${total}`}</small></div>
+      <button className="chat-filter-toggle" aria-expanded={settingsOpen} onClick={onSettingsToggle}>Фильтры <b>{labels.length}</b></button></div>
+    {labels.length>0 && <div className="chat-filter-summary"><span>{labels.join(" · ")}</span><button className="quiet-button" onClick={clear}>Сбросить</button></div>}
+    {searchOpen && <div className="session-search"><input autoFocus value={searchQuery} onChange={(event) => onSearchChange(event.target.value)} placeholder="Название, агент, папка или текст…" aria-label="Поиск по сессиям" /><button type="button" className="rag-advanced-link" onClick={() => onAdvancedSearch(searchQuery)}>Расширенный поиск →</button><small>Поиск по всем сессиям выбранной области.</small></div>}
     {quickCounts && onQuickStatusChange && <SessionQuickFilters counts={quickCounts} status={quickStatus || "all"}
-      onStatusChange={onQuickStatusChange} harness={settings.harness} onHarnessChange={(harness) => onSettingsChange({ harness })} />}
-    {settings.harness && <small className="directory-status">Фильтр среды: {settings.harness} <button type="button" className="quiet-button" onClick={() => onSettingsChange({ harness: "" })}>Сбросить фильтр</button></small>}{settingsOpen && <div className="session-settings" aria-label="Настройки списка сессий">
+      onStatusChange={status=>{if(status==="all")clear();else {onScope("all");onQuickStatusChange(status);}}} harness={settings.harness} onHarnessChange={(harness) => onSettingsChange({ harness })} />}
+    {settingsOpen && <div className="session-settings" aria-label="Настройки списка сессий">
+      <label>Период<select value={scope} onChange={event=>onScope(event.target.value)}><option value="recent">Работают и за последние сутки</option><option value="running">Сейчас работают</option><option value="all">За всё время</option></select></label>
+      <label>Поиск<input value={searchQuery} onChange={event=>onSearchChange(event.target.value)} /></label>
       <small>Папка — текущий каталог сессии. Проект — каталог её родительской сессии, если она есть.</small><label>Папка<select value={settings.cwd} onChange={(event) => onSettingsChange({ cwd: event.target.value })}><option value="">Все папки</option>{options.cwds.map((cwd) => <option value={cwd} key={cwd}>{cwd}</option>)}</select></label>
       <label>Проект<select value={settings.project} onChange={(event) => onSettingsChange({ project: event.target.value })}><option value="">Все проекты</option>{options.projects.map((project) => <option value={project} key={project}>{project}</option>)}</select></label>
       <label>Машина<select aria-label="Машина" value={settings.hostId??""} onChange={event=>onSettingsChange({hostId:event.target.value})}><option value="">Все машины</option>{options.hosts.map(host=><option key={host.hostId} value={host.hostId}>{host.label}</option>)}</select></label>
       <label>Агент<select value={settings.harness} onChange={(event) => onSettingsChange({ harness: event.target.value })}><option value="">Все агенты</option>{options.harnesses.map((harness) => <option value={harness} key={harness}>{harness}</option>)}</select></label>
       <label>Сортировка<select value={settings.sort} onChange={(event) => onSettingsChange({ sort: event.target.value as SessionListSort })}><option value="created">По дате создания</option><option value="activity">По активности · раз в 30 с</option><option value="status">По статусу</option><option value="harness">По агенту</option><option value="title">По названию</option><option value="cwd">По папке</option></select></label>
-      <label className="session-toggle"><input type="checkbox" aria-label={SESSION_LIST_SHOW_COMPLETED_ARIA} checked={settings.showAll} onChange={(event) => { const next = event.target.checked; if (onQuickStatusChange) onQuickStatusChange(next ? "all" : "working"); else onSettingsChange({ showAll: next }); }} /> {SESSION_LIST_SHOW_COMPLETED_LABEL}</label><small>{SESSION_LIST_SHOW_COMPLETED_HINT}</small>
+      <label className="session-toggle"><input type="checkbox" aria-label={SESSION_LIST_SHOW_COMPLETED_ARIA} checked={settings.showAll} onChange={(event) => { const next = event.target.checked; onSettingsChange({showAll:next}); }} /> {SESSION_LIST_SHOW_COMPLETED_LABEL}</label><small>{SESSION_LIST_SHOW_COMPLETED_HINT}</small>
     </div>}
     {settingsOpen&&<details className="session-cache-settings"><summary>Быстрое открытие сессий</summary><label>Хранить просмотр в этом браузере<select aria-label="Срок кэша сессий" value={cacheSettings.hours} onChange={e=>onCacheSettings({...cacheSettings,hours:Number(e.target.value)})}><option value={0}>Выключено</option><option value={24}>Сутки</option><option value={72}>3 дня</option><option value={168}>Неделя</option></select></label><label>Размер кэша<select aria-label="Размер кэша сессий" value={cacheSettings.maxMiB} onChange={e=>onCacheSettings({...cacheSettings,maxMiB:Number(e.target.value)})}>{[16,32,64].map(size=><option key={size} value={size}>{size} МБ</option>)}</select></label><small>Только открытые сессии. История остальных остаётся на их машине. При открытии сохранённый просмотр обновляется.</small><button className="quiet-button" onClick={onCacheClear}>Очистить сохранённый просмотр</button></details>}
     {directoryStatus&&<details className="directory-status"><summary>Подключение машин</summary><small role="status">{directoryStatus}</small>{onLoadMore&&<button className="quiet-button" onClick={onLoadMore}>Показать ещё сессии</button>}</details>}
@@ -789,9 +793,8 @@ function SessionList({ entries, pins, pinScope, onPin, pinError, activeKey, load
         </div>;
       })}
       {entries.length>windowSize&&<button className="quiet-button" onClick={()=>setWindowSize(n=>n+150)}>Показать ещё · всего {entries.length}</button>}
-      {total!==undefined&&total>loadedCount&&<button className="quiet-button" onClick={()=>{setWindowSize(n=>n+150);onLoadMoreSessions?.();}}>Догрузить ещё с сервера · всего {total}</button>}
-      {loading && sample.total === 0 && entries.length === 0 && <div className="session-skeletons" aria-label="Загрузка сессий">{Array.from({ length: 8 }, (_, index) => <div className="session-skeleton" key={index}><span /><div><b /><i /><i /></div></div>)}</div>}
-      {(!loading || sample.total > 0) && entries.length === 0 && <div className="empty-list"><strong>{quickStatus === "working" && settings.harness ? `В ${settings.harness} сейчас нет работающих сессий` : empty.title}</strong><button type="button" className="quiet-button" onClick={() => { onSearchChange(""); onSettingsChange({ harness: "", cwd: "", project: "", hostId: "" }); onQuickStatusChange?.("working"); }}>Показать все работающие</button>{empty.hint&&<small>{empty.hint}</small>}{empty.showCompleted&&<button type="button" className="quiet-button" onClick={()=>{ if (onQuickStatusChange) onQuickStatusChange("all"); else onSettingsChange({ showAll: true }); }}>Показать завершённые сессии</button>}</div>}
+      {onLoadMoreSessions&&<button className="quiet-button" onClick={()=>{setWindowSize(n=>n+150);onLoadMoreSessions?.();}}>Догрузить ещё с сервера · всего {total}</button>}
+      {!entries.length && <div className="empty-list" role="status">{error || (pending || total!==0 ? "Загрузка…" : "Нет сессий")}</div>}
     </div>
   </nav>;
 }
@@ -802,9 +805,8 @@ function App() {
   // Срез и среда живут в раскладке панели и в настройках списка. Здесь они
   // переносятся в ссылки, по которым сервер отбирает сессии: выбор владельца
   // должен менять запрос, а не только подсветку чипа.
-  React.useEffect(() => { listHarnessRef.current = listSettings.harness; }, [listSettings.harness]);
   const externalSessionLink=isFleetSessionLink(window.location.search,readSessionFromHash());
-  const directory=useFleetDirectory(externalSessionLink?undefined:listSettings.hostId);
+  const directory=useFleetDirectory();
   // The catalog of the sessions says which sessions exist; the inventory of the
   // activity says which of them are working right now.
   const activity=useActiveActivity();
@@ -824,13 +826,6 @@ function App() {
   const [sessions, setSessions] = React.useState<HerderSession[]>([]);
   const sessionCatalogRef = React.useRef(sessions);
   sessionCatalogRef.current = sessions;
-  /** The window the panel asks the server for; the counter of the whole list. */
-  const sessionLimitRef = React.useRef(SESSION_LIST_WINDOW);
-  /** Срез статуса и среда, по которым сервер отбирает сессии для списка. */
-  const listSliceRef = React.useRef<SessionStatusFilter>("working");
-  const listHarnessRef = React.useRef("");
-  const listSearchRef = React.useRef("");
-  const [sessionsTotal, setSessionsTotal] = React.useState<number>();
   const [activeKey, setActiveKey] = React.useState<string | undefined>(() => readSessionFromHash() ?? window.localStorage.getItem("agent-herder.active-session") ?? undefined);
   const [linkedTurnId, setLinkedTurnId] = React.useState<string | undefined>(() => readTurnFromHash());
   const activeKeyRef = React.useRef(activeKey);
@@ -904,9 +899,9 @@ function App() {
   // Быстрый срез списка: работают / ждут задачи / все. По умолчанию список
   // показывает ровно то, о чём говорит счётчик, — работающие сессии; выбор
   // владельца помнится вместе с раскладкой панели.
+  const [scope,setScope]=React.useState("recent");
   const listStatusFilter = layout.listFilter;
   const setListStatusFilter = (status: SessionStatusFilter) => setLayoutField("listFilter", status);
-  React.useEffect(() => { listSliceRef.current = listStatusFilter; }, [listStatusFilter]);
   React.useEffect(() => { if(!embeddedLhc)writePanelLayout(layout); }, [layout,embeddedLhc]);
   const [sessionSettingsReturn, setSessionSettingsReturn] = React.useState<"autocontinue" | "autopilot">();
   const automationDialogRef = React.useRef<HTMLDivElement>(null);
@@ -939,7 +934,6 @@ function App() {
   const [showSessionSettings, setShowSessionSettings] = React.useState(false);
   const [showSessionSearch, setShowSessionSearch] = React.useState(false);
   const [sessionSearch, setSessionSearch] = React.useState(() => readSessionSearchPreferences(window.localStorage).query);
-  React.useEffect(() => { listSearchRef.current = sessionSearch; }, [sessionSearch]);
   React.useEffect(() => { writeSessionSearchPreferences(window.localStorage, { query: sessionSearch }); }, [sessionSearch]);
   const [autopilotChoices, setAutopilotChoices] = React.useState<WebAutopilotChoiceCard[]>([]);
   const [choosingRequestId, setChoosingRequestId] = React.useState<string>();
@@ -984,7 +978,6 @@ function App() {
   const [autopilotPolicySaved, setAutopilotPolicySaved] = React.useState(false);
   const [automationSettings, setAutomationSettings] = React.useState<"autocontinue" | "autopilot" | "launch-policy" | undefined>(() => ["autocontinue","autopilot","launch-policy"].includes(readPage()) ? readPage() as "autocontinue" | "autopilot" | "launch-policy" : undefined);
   const [collapsedChildren, setCollapsedChildren] = React.useState<Set<string>>(new Set());
-  const foldedInitialized = React.useRef(false);
   const [composer, setComposer] = React.useState("");
   const [composerImages, setComposerImages] = React.useState<UploadedImage[]>([]);
   const [queueEdit,setQueueEdit]=React.useState<{inputId:string;sessionKey:string;expectedText:string;draft:string;images:UploadedImage[];unknown?:boolean}>();
@@ -999,6 +992,7 @@ function App() {
   const [imageUploading, setImageUploading] = React.useState(false);
   const [imageError, setImageError] = React.useState<string>();
   const imageInputRef = React.useRef<HTMLInputElement>(null);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
   const composerTextareaRef = React.useRef<HTMLTextAreaElement>(null);
   React.useEffect(() => { setComposerImages([]); setImageError(undefined); }, [activeKey]);
   const [loading, setLoading] = React.useState(true);
@@ -1068,6 +1062,8 @@ function App() {
   }, [activeKey]);
   // отдельный флаг полёта для кнопки «Продолжить» (resume), не связанный с очередью отправки
   const [resumeSending, setResumeSending] = React.useState(false);
+  const [stopSending, setStopSending] = React.useState(false);
+  const [stopError, setStopError] = React.useState<string>();
   const [showCreateSession, setShowCreateSession] = React.useState(false);
   const [createHarness, setCreateHarness] = React.useState("fast-agent");
   const [createServiceTier, setCreateServiceTier] = React.useState<"normal" | "fast">("normal");
@@ -1082,13 +1078,14 @@ function App() {
   const [creatingSession, setCreatingSession] = React.useState(false);
   const [createSessionError, setCreateSessionError] = React.useState<string>();
   // чип модели в композере: список моделей харнесса и результат смены
-  const [harnessAdapters, setHarnessAdapters] = React.useState<Array<{ id: string; active?: boolean; capabilities?: { modelSwitch?: boolean; imageInput?: boolean; steer?: boolean } | null }>>([]);
+  const [harnessAdapters, setHarnessAdapters] = React.useState<CabinetAdapter[]>([]);
   const [modelMenuOpen, setModelMenuOpen] = React.useState(false);
   const [modelOptions, setModelOptions] = React.useState<string[]>([]);
   const [modelOptionsLoading, setModelOptionsLoading] = React.useState(false);
   const [modelOptionsHarness, setModelOptionsHarness] = React.useState<string>();
   const [modelSwitching, setModelSwitching] = React.useState(false);
   const [modelSwitchError, setModelSwitchError] = React.useState<string>();
+  const [attachmentMenuOpen, setAttachmentMenuOpen] = React.useState(false);
   // Таймлайн моделей: какую модель выбрал пользователь и когда. Нативная сессия
   // отдаёт только текущую модель, поэтому «с какой моделью отправлено
   // сообщение» без этого таймлайна не восстановить.
@@ -1123,101 +1120,62 @@ function App() {
   const chatScrollRef = React.useRef<HTMLDivElement>(null);
   const shouldFollowRef = React.useRef(true);
 
-  const sessionsReadRef = React.useRef<Promise<boolean> | undefined>(undefined);
+  const [chatPage,setChatPage]=React.useState<ChatPage>();
+  const [chatError,setChatError]=React.useState("");
+  const params=new URLSearchParams({scope,status:listStatusFilter,host:listSettings.hostId||"",folder:listSettings.cwd,project:listSettings.project,harness:listSettings.harness,sort:listSettings.sort,includeFinished:listSettings.showAll?"1":"0",search:sessionSearch});
+  for(const pin of sessionPins.pins)params.append("pin",pin);
+  const query=params.toString();
+  const question=React.useRef(query);
+  question.current=query;
+  const chatPageRef=React.useRef<{key:string;page:ChatPage}|undefined>(undefined);
+  const requestNumber=React.useRef(0);
+  const pendingKey=React.useRef<string|undefined>(undefined);
   const sessionsLastReadRef = React.useRef(0);
-  const loadSessions = React.useCallback((): Promise<boolean> => {
-    if (sessionsReadRef.current) return sessionsReadRef.current;
-    sessionsLastReadRef.current = Date.now();
-    const read = (async () => {
+  const loadSessions = React.useCallback(async (append=false):Promise<boolean> => {
+    const key=question.current;
+    const previous=chatPageRef.current?.key===key?chatPageRef.current.page:undefined;
+    if(pendingKey.current===key || append && !previous?.nextCursor)return false;
+    pendingKey.current=key;
+    const id=++requestNumber.current;
+    sessionsLastReadRef.current=Date.now();
     setSessionsRefreshing(true);
+    const query=new URLSearchParams(key);
+    query.set("limit",String(SESSION_LIST_WINDOW));
+    if(append)query.set("cursor",previous!.nextCursor!);
     try {
-    // Срез и среда выбираются на сервере: окно ответа тогда описывает ровно
-    // то, что владелец просит увидеть, а не «всё, что попалось в первые 100».
-    const slice = listSliceRef.current;
-    const harness = listHarnessRef.current;
-    const searching = listSearchRef.current.trim().length > 0;
-    const limit = searching ? Math.max(sessionLimitRef.current, 500) : sessionLimitRef.current;
-    const queries = sliceScopeQueries(slice, harness, searching);
-    const [answers, choiceResult] = await Promise.all([
-      Promise.all(queries.map((query) => api<{ sessions: HerderSession[]; warming?: boolean; total?: number }>(sessionScopeQuery(query, limit)))),
-      api<{ choices: WebAutopilotChoiceCard[] }>("/api/autopilot/choices?status=pending").catch(() => ({ choices: [] })),
-    ]);
-    const merged = mergeScopeAnswers(answers, keyOf);
-    const result = { sessions: merged.sessions, total: merged.total, warming: answers.every((answer) => answer.warming) };
-    const sessionKeys = new Set(result.sessions.map(keyOf));
-    const decisionSessions: HerderSession[] = choiceResult.choices
-      .filter((choice) => !sessionKeys.has(`${choice.harness}:${choice.sessionId}`))
-      .map((choice) => ({
-        id: choice.sessionId,
-        harness: choice.harness,
-        title: `Автопилот · ${choice.sessionId.slice(0, 12)}`,
-        cwd: choice.cwd,
-        status: "needs_input",
-        lastActivity: choice.createdAt,
-        lastMessage: "Нужен выбор следующего шага",
-        needsPermission: true,
-        meta: { decisionOnly: true },
-      }));
-    const nextSessions = [...result.sessions, ...decisionSessions];
-    setSessions(nextSessions);
-    if (typeof result.total === "number") setSessionsTotal(result.total);
-    setAutopilotChoices(choiceResult.choices);
-    if (!foldedInitialized.current && result.sessions.length > 0) {
-      const keys = new Set(result.sessions.flatMap((session) => session.meta?.parentSessionKey ? [session.meta.parentSessionKey] : []));
-      setCollapsedChildren(keys);
-      foldedInitialized.current = true;
-    }
-    if (!result.warming || nextSessions.length > 0) {
-      setActiveKey((current) => selectionAfterSessionRefresh(current, readSessionFromHash(), nextSessions));
-    }
-    return !result.warming;
-    } finally {
-      setSessionsRefreshing(false);
-    }
-    })();
-    sessionsReadRef.current = read;
-    void read.finally(() => { if (sessionsReadRef.current === read) sessionsReadRef.current = undefined; }).catch(() => {});
-    return read;
-  }, []);
-  React.useEffect(() => {
-    let cancelled = false;
-    const initial = async () => {
-      for (let attempt = 0; attempt < 30 && !cancelled; attempt++) {
-        const ready = await loadSessions().catch(() => false);
-        if (ready) {
-          setSessionsTimingMs(performance.now() - initialSessionsStartedRef.current);
-          setLoading(false);
-          return;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 250));
-      }
-      if (!cancelled) {
-        setSessionsTimingMs(performance.now() - initialSessionsStartedRef.current);
-        setLoading(false);
-      }
-    };
-    void initial();
-    const timer = window.setInterval(() => { if (!document.hidden && sessionListRefreshDelay(sessionsLastReadRef.current, Date.now()) === 0) void loadSessions().catch(() => {}); }, SESSION_LIST_REFRESH_MS);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [loadSessions]);
-  // Смена среза, среды или запроса — это новый вопрос к серверу: список
-  // перечитывается по новым фильтрам, а не остаётся прежним окном.
-  const listFilterReadyRef = React.useRef(false);
-  React.useEffect(() => {
-    if (!listFilterReadyRef.current) { listFilterReadyRef.current = true; return; }
-    const timer = window.setTimeout(() => {
-      // Текущее чтение относится к прежним фильтрам — оно не отвечает на
-      // новый вопрос, поэтому следующее чтение начинается заново.
-      sessionsReadRef.current = undefined;
-      void loadSessions().catch(() => false);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [listStatusFilter, listSettings.harness, sessionSearch, loadSessions]);
-  /** The load of a wider window of the list: the owner asks for more. */
-  const loadMoreSessions = React.useCallback(async () => {
-    sessionLimitRef.current = Math.min(sessionLimitRef.current + SESSION_LIST_WINDOW, 500);
-    await loadSessions().catch(() => false);
-  }, [loadSessions]);
+      let answer:ChatPage;
+      try {answer=await api<ChatPage>("/api/fleet/chats?"+query);}
+      catch {answer=await api<ChatPage>("/api/sessions?panel=1&"+query);}
+      if(question.current!==key || requestNumber.current!==id)return false;
+      const rows=append && previous ? [...new Map([...previous.sessions,...answer.sessions].map(row=>[keyOf(row),row])).values()] : answer.sessions;
+      chatPageRef.current={key,page:{...answer,sessions:rows}};
+      setChatPage(chatPageRef.current.page);
+      setSessions(rows);
+      setChatError("");
+      const applied=answer.applied;
+      if(!answer.warming) setListSettings(current=>current.hostId===applied.hostId && current.cwd===applied.cwd && current.project===applied.project && current.harness===applied.harness ? current :
+        {...current,hostId:applied.hostId,cwd:applied.cwd,project:applied.project,harness:applied.harness});
+      setActiveKey(current=>selectionAfterSessionRefresh(current,readSessionFromHash(),rows));
+      setLoading(answer.warming && !rows.length);
+      setSessionsTimingMs(performance.now()-initialSessionsStartedRef.current);
+      return !answer.warming;
+    } catch {
+      if(question.current===key && requestNumber.current===id)setChatError("Не удалось обновить список чатов.");
+      return false;
+    } finally {if(requestNumber.current===id){pendingKey.current=undefined;setSessionsRefreshing(false);}}
+  },[]);
+  React.useEffect(()=>{
+    const timer=setTimeout(()=>{void loadSessions();},100);
+    const refresh=setInterval(()=>{if(!document.hidden && (chatPageRef.current?.page.sessions.length??0)<=SESSION_LIST_WINDOW)void loadSessions();},SESSION_LIST_REFRESH_MS);
+    return ()=>{clearTimeout(timer);clearInterval(refresh);};
+  },[query,loadSessions]);
+  React.useEffect(()=>{
+    let disposed=false;
+    const read=()=>api<{choices:WebAutopilotChoiceCard[]}>("/api/autopilot/choices?status=pending").then(r=>{if(!disposed)setAutopilotChoices(r.choices);}).catch(()=>{});
+    void read();const timer=setInterval(read,SESSION_LIST_REFRESH_MS);
+    return ()=>{disposed=true;clearInterval(timer);};
+  },[]);
+  const loadMoreSessions=()=>loadSessions(true);
   const loadJobs = React.useCallback(async () => {
     setJobsLoading(true);
     try {
@@ -1424,6 +1382,7 @@ function App() {
     if (!element || !shouldFollowRef.current) return;
     let secondFrame = 0;
     const frame = requestAnimationFrame(() => {
+      if (!shouldFollowRef.current) return;
       element.scrollTop = element.scrollHeight;
       secondFrame = requestAnimationFrame(() => {
         if (shouldFollowRef.current) element.scrollTop = element.scrollHeight;
@@ -1538,28 +1497,34 @@ function App() {
   const localTranscriptKey=localTranscriptAddress?JSON.stringify([localTranscriptAddress.hostId,localTranscriptAddress.harness,localTranscriptAddress.nativeSessionId]):"";
   const localTranscriptOwnerRef=React.useRef<TranscriptRequestOwner|null>(null);if(!localTranscriptOwnerRef.current)localTranscriptOwnerRef.current=new TranscriptRequestOwner(localTranscriptKey);localTranscriptOwnerRef.current.setSession(localTranscriptKey);
   const [localTranscript,setLocalTranscript]=React.useState<TranscriptView>(),[localTranscriptError,setLocalTranscriptError]=React.useState(""),[localTranscriptLoading,setLocalTranscriptLoading]=React.useState(false);
-  const readLocalTranscript=React.useCallback(async(cursor?:string,reset=false)=>{
+  const currentLocalTranscript=localTranscriptAddress?transcriptForAddress(localTranscript,localTranscriptAddress):undefined;
+  const {rememberPosition,scrolledUp}=useHistoryScroll(chatScrollRef,currentLocalTranscript);
+  const readLocalTranscript=React.useCallback(async(cursor?:string,update:TranscriptUpdate=cursor===undefined?"replace":"older")=>{
     const address=localTranscriptAddress;if(!address)return;
     const key=JSON.stringify([address.hostId,address.harness,address.nativeSessionId]),owner=localTranscriptOwnerRef.current!;
-    if(reset)owner.cancel(key);
+    if(update==="replace")owner.cancel(key);
     const token=owner.begin(key);if(!token)return;
     const owns=()=>owner.isCurrent(token);
     setLocalTranscriptError("");setLocalTranscriptLoading(true);
     try{
-      const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor});
+      const response=await fetchIntegratorTranscriptPage({address,expectedHostId:address.hostId,cursor,latest:latestHistoryHarnesses.has(address.harness)});
       if(!owns())return;
-      setLocalTranscript(current=>mergeTranscriptPageIfCurrent(current,response.transcript,owner,token,reset));
+      if(response.transcript.order==="latest" && (cursor || update==="refresh"))rememberPosition(update==="refresh");
+      setLocalTranscript(current=>mergeTranscriptPageIfCurrent(current,response.transcript,owner,token,update));
     }catch(error){if(owns()){const message=error instanceof Error?error.message:"Свежая история сессии недоступна.";setLocalTranscriptError(current=>transcriptValueIfCurrent(current,message,owner,token));}}
     finally{if(owner.finish(token))setLocalTranscriptLoading(current=>transcriptValueIfCurrent(current,false,owner,token));}
-  },[localTranscriptAddress]);
+  },[localTranscriptAddress,rememberPosition]);
   React.useEffect(()=>{
     setLocalTranscript(undefined);setLocalTranscriptError("");
     if(!localTranscriptAddress)return;
     if(sessionHistoryKnownEmpty){setLocalTranscriptLoading(false);return;}
-    void readLocalTranscript(undefined,true);
+    void readLocalTranscript();
     return()=>localTranscriptOwnerRef.current?.cancel(localTranscriptKey);
   },[localTranscriptKey,readLocalTranscript,sessionHistoryKnownEmpty]);
-  const currentLocalTranscript=localTranscriptAddress?transcriptForAddress(localTranscript,localTranscriptAddress):undefined;
+  useHistoryUpdates(localTranscriptAddress&&latestHistoryHarnesses.has(localTranscriptAddress.harness)?localTranscriptKey:"",
+    detailsVerified&&!cachedDetails&&details&&details.session.id===localTranscriptAddress?.nativeSessionId&&details.session.harness===localTranscriptAddress?.harness
+      ? details.messages.at(-1)?.id??"" : undefined,
+    !!currentLocalTranscript&&!localTranscriptLoading,()=>void readLocalTranscript(undefined,"refresh"));
   const turnFocusKey=linkedTurnId&&localTranscriptAddress?JSON.stringify([localTranscriptAddress.hostId,localTranscriptAddress.harness,localTranscriptAddress.nativeSessionId,linkedTurnId]):"";
   const turnFocusPagesRef=React.useRef<{key:string;pages:number}>({key:"",pages:0});
   const turnFocusExhausted=turnFocusKey!==""&&turnFocusPagesRef.current.key===turnFocusKey&&turnFocusPagesRef.current.pages>=20;
@@ -1617,40 +1582,8 @@ function App() {
     });
     return () => { cancelled = true; };
   }, [activeSession?.harness, activeSession?.id]);
-  const displaySessions=React.useMemo(()=>{
-    const local=sessions.map(s=>projectLocalSessionHost(s,directory.localHostId,directory.hosts));
-    const keys=new Set(local.map(keyOf));
-    const rows=[...local,...directory.rows.flatMap(row=>{const host=directory.hosts.find(h=>h.hostId===row.address.hostId);if(!host)return [];const s=directorySession(row,host,directory.localHostId);return keys.has(keyOf(s))?[]:[s];})];
-    // The panel draws the work the inventory proves, not the status the catalog
-    // guesses. A session the inventory does not mention keeps the catalog status.
-    return mergeActiveActivity(rows,activity.snapshot.confirmed,{hostId:directory.localHostId,goals:activity.goals});
-  },[sessions,directory.rows,directory.hosts,directory.localHostId,activity.snapshot.confirmed,activity.goals]);
-  const activitySessionsRef = React.useRef(displaySessions);
-  activitySessionsRef.current = displaySessions;
-  const [activityOrder, setActivityOrder] = React.useState<ReadonlyMap<string,string>>(() => new Map());
-  React.useEffect(() => { setActivityOrder(previous => sampleSessionActivity(previous, displaySessions)); }, [displaySessions]);
-  React.useEffect(() => {
-    if (listSettings.sort !== 'activity') return;
-    setActivityOrder(previous => sampleSessionActivity(previous, activitySessionsRef.current, true));
-    const timer = window.setInterval(() => { if (!document.hidden) setActivityOrder(previous => sampleSessionActivity(previous, activitySessionsRef.current, true)); }, SESSION_LIST_REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, [listSettings.sort]);
-  const sessionMap = React.useMemo(() => new Map(displaySessions.map((session) => [keyOf(session), session])), [displaySessions]);
-  // Среды, которые панель знает: список не должен зависеть от того, какие
-  // сессии попали в окно, — иначе среду нельзя выбрать, когда её сессий
-  // в окне нет.
-  const scopeHarnesses = React.useMemo(() => {
-    const known = new Set<string>();
-    for (const adapter of harnessAdapters) if (adapter.id) known.add(adapter.id);
-    for (const session of displaySessions) if (session.harness) known.add(session.harness);
-    return [...known].sort();
-  }, [harnessAdapters, displaySessions]);
-  const listOptions = React.useMemo(() => ({
-    hosts:directory.hosts,
-    cwds: [...new Set(displaySessions.map((session) => session.cwd).filter(Boolean))].sort(),
-    projects: [...new Set(displaySessions.map((session) => projectFor(session, sessionMap)).filter(Boolean))].sort(),
-    harnesses: scopeHarnesses,
-  }), [displaySessions, sessionMap, directory.hosts, scopeHarnesses]);
+  const currentPage=chatPageRef.current?.key===query?chatPage:undefined;
+  const listOptions=chatPage?.options??{hosts:[],cwds:[],projects:[],harnesses:[]};
   const choicesBySession = React.useMemo(() => {
     const result = new Map<string, WebAutopilotChoiceCard>();
     for (const choice of autopilotChoices) {
@@ -1659,53 +1592,24 @@ function App() {
     }
     return result;
   }, [autopilotChoices]);
-  const choiceSessionKeys = React.useMemo(() => new Set(choicesBySession.keys()), [choicesBySession]);
-  // Быстрый фильтр режет список до того, как он устроен в дерево: иначе
-  // родитель без детей остался бы с пустым заголовком.
-  const quickFilteredSessions = React.useMemo(
-    () => displaySessions.filter((session) => statusInSlice(session.status, listStatusFilter)),
-    [displaySessions, listStatusFilter],
-  );
-  // Числа на чипах считает сервер по всей флоте: чип «Работают 4» и список
-  // из четырёх работающих сессий говорят одно и то же. Пересчёт по
-  // загруженному окну давал бы другое число и тот самый «мега-баг».
-  const scopeCounts = useSessionScope({ slice: listStatusFilter, harness: listSettings.harness, harnesses: scopeHarnesses });
-  // «Показывать завершённые» и чип «Все» — это один и тот же переключатель:
-  // два источника правды расходились, и владелец не понимал, что нажал.
-  const effectiveListSettings = React.useMemo<SessionListSettings>(
-    () => ({ ...listSettings, showAll: listStatusFilter === "all" }),
-    [listSettings, listStatusFilter],
-  );
-  const visibleSessionEntries = React.useMemo(() => sidebarEntries(quickFilteredSessions, effectiveListSettings, collapsedChildren, choiceSessionKeys, sessionSearch, sessionPins.pins, activityOrder), [quickFilteredSessions, effectiveListSettings, collapsedChildren, choiceSessionKeys, sessionSearch, sessionPins.pins, activityOrder]);
-  // Число на чипе — это то, о чём говорит список. Сервер знает больше, чем его
-  // окно, а меш знает свежее каталога: поэтому берётся большее из двух — и
-  // чип, и список называют одно и то же множество.
-  const shownByHarness = React.useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const entry of visibleSessionEntries) {
-      counts.set(entry.session.harness, (counts.get(entry.session.harness) ?? 0) + 1);
-    }
-    return counts;
-  }, [visibleSessionEntries]);
-  const quickFilterCounts = React.useMemo<SessionQuickFilterCounts>(() => {
-    // Считаются только те строки, которые список показывает: строки меша о
-    // других статусов в список не попадают и в чипах считаться не должны.
-    const serverWorking = (scopeCounts.byStatus.running ?? 0) + (scopeCounts.byStatus.needs_input ?? 0);
-    const serverWaiting = scopeCounts.byStatus.idle ?? 0;
-    const shown = visibleSessionEntries.length;
-    return {
-      working: listStatusFilter === "working" ? Math.max(serverWorking, shown) : serverWorking,
-      waiting: listStatusFilter === "waiting" ? Math.max(serverWaiting, shown) : serverWaiting,
-      total: Math.max(scopeCounts.total, listStatusFilter === "all" ? shown : 0),
-      byHarness: scopeCounts.byHarness.map((entry) => ({
-        harness: entry.harness,
-        count: Math.max(entry.count, shownByHarness.get(entry.harness) ?? 0),
-      })),
-    };
-  }, [scopeCounts, visibleSessionEntries, shownByHarness, listStatusFilter]);
-  const sessionSample = React.useMemo(() => summarizeSessionSample(displaySessions), [displaySessions]);
+  const effectiveListSettings=currentPage?.applied??chatFilters(params,listOptions);
+  const visibleSessionEntries=React.useMemo(()=>{
+    const rows=currentPage?.sessions??[];
+    const parents=new Map(rows.map(r=>[keyOf(r),r.meta?.parentSessionKey]));
+    const hasChildren=new Set(parents.values());
+    return rows.flatMap(session=>{
+      let ancestor=session.meta?.parentSessionKey;
+      const seen=new Set<string>();
+      while(ancestor && parents.has(ancestor) && !seen.has(ancestor)){
+        if(collapsedChildren.has(ancestor) && !sessionPins.pins.includes(sessionPinKey(session)??""))return [];
+        seen.add(ancestor);ancestor=parents.get(ancestor);
+      }
+      return [{session,depth:seen.size,hasChildren:hasChildren.has(keyOf(session))}];
+    });
+  },[currentPage,collapsedChildren,sessionPins.pins]);
+  const quickFilterCounts=currentPage?.counts;
   React.useEffect(() => {
-    if (activeKey && (activeKey === deepLinkKey || visibleSessionEntries.some(({ session }) => keyOf(session) === activeKey))) return;
+    if (!currentPage || activeKey && (activeKey === deepLinkKey || visibleSessionEntries.some(({ session }) => keyOf(session) === activeKey))) return;
     const first=visibleSessionEntries.find(e=>!e.session.remote);selectSession(first ? keyOf(first.session) : undefined);
   }, [activeKey, visibleSessionEntries, deepLinkKey, selectSession]);
   const chooseAutopilot = async (requestId: string, choiceId: string) => {
@@ -1908,7 +1812,7 @@ function App() {
       const models = creationModels(harness, Array.isArray(result.models) ? result.models : []);
       setCreateModels(models);
       setCreateModelsRefreshing(Boolean(result.refreshing));
-      const preferredModel = harness === "fast-agent" && models.includes("anthropic.MiniMax-M3.1-Flash") ? "anthropic.MiniMax-M3.1-Flash" : (models[0] || "");
+      const preferredModel = models[0] || "";
       setCreateModel((current) => preferCurrent && current && models.includes(current) ? current : preferredModel);
       if (result.refreshing && pollAttempt < 5) {
         window.setTimeout(() => {
@@ -2058,11 +1962,20 @@ function App() {
 
   const runAction = async (action: "resume" | "stop" | "recover") => {
     if(!detailsVerified||cachedDetails)return;
-    if (!activeKey || (action === "resume" && resumeSending)) return;
+    if (!activeKey || (action === "resume" && resumeSending) || (action === "stop" && stopSending)) return;
     if (action === "resume") setResumeSending(true);
+    if (action === "stop") { setStopSending(true); setStopError(undefined); }
     if (action === "stop") messageDispatcherRef.current.cancelPending(activeKey);
     const { harness, id } = splitKey(activeKey);
     try {
+      if (action === "stop" && nativeCapabilities?.stableInputIdRequired) {
+        if (!activeSession?.hostId || activeSession.harness !== harness || activeSession.id !== id) throw new Error("Сессия остановки не подтверждена.");
+        const lastInput = details?.messages.slice().reverse().find(message => message.role === "user");
+        await requestBrowserStop({ hostId: activeSession.hostId, harness, id }, lastInput?.id, window.localStorage);
+        await loadSessions();
+        await loadDetails(activeKey);
+        return;
+      }
       if (action === "resume" && ["codex", "zcode", "fast-agent"].includes(harness)) {
         const intent = planContinuation(outboxRef.current, activeKey);
         if (!intent.alreadyPending && !messageDispatcherRef.current.hasPending(intent.inputId)) {
@@ -2080,8 +1993,12 @@ function App() {
       }
       await loadSessions();
       await loadDetails(activeKey);
+    } catch (error) {
+      if (action === "stop") setStopError((error as Error).message);
+      else throw error;
     } finally {
       if (action === "resume") setResumeSending(false);
+      if (action === "stop") setStopSending(false);
     }
   };
   // Тема применяется мгновенно: меняется только атрибут темы у документа, данные не перезапрашиваются.
@@ -2093,12 +2010,19 @@ function App() {
   // capabilities.modelSwitch решает, показывать ли чип вообще: неподдерживаемый харнесс прячем.
   React.useEffect(() => {
     let cancelled = false;
-    void api<{ adapters?: Array<{ id: string; active?: boolean; capabilities?: { modelSwitch?: boolean; imageInput?: boolean; steer?: boolean; projects?: boolean } | null }> }>("/api/adapters")
+    void api<{ adapters?: CabinetAdapter[] }>("/api/adapters")
       .then((result) => { if (!cancelled) setHarnessAdapters(Array.isArray(result.adapters) ? result.adapters : []); })
       .catch(() => { if (!cancelled) setHarnessAdapters([]); });
     return () => { cancelled = true; };
   }, []);
   const modelSwitchHarness = activeSession?.harness && modelSwitchSupported(harnessAdapters, activeSession.harness) ? activeSession.harness : undefined;
+  const serviceTierControl = useServiceTierControl({
+    sessionId: activeSession?.id ?? "",
+    hostId: directory.localHostId ?? "",
+    request: api,
+    enabled: activeSession?.harness === "codex" && !remoteSelection && Boolean(directory.localHostId)
+      && (!activeSession.hostId || activeSession.hostId === directory.localHostId),
+  });
   const loadModelOptions = React.useCallback(async (harness: string) => {
     setModelOptionsLoading(true);
     setModelSwitchError(undefined);
@@ -2139,7 +2063,7 @@ function App() {
     }
   };
   React.useEffect(() => { setModelMenuOpen(false); setModelSwitchError(undefined); }, [activeKey]);
-  const isResumeMode = !composer.trim() && !composerImages.length && (activeSession?.status === "stopped" || activeSession?.status === "error" || activeSession?.meta?.humanStopHeld === true);
+  React.useEffect(() => { setAttachmentMenuOpen(false); }, [activeKey]);
   const activeJobsCount = jobs.filter((job) => job.state === "queued" || job.state === "running" || job.state === "waiting" || job.state === "cancelling").length;
   const readOnlySession = !detailsVerified || cachedDetails || activeSession?.meta?.readOnly === true;
   const archivedSession = activeSession?.status === "archived" || activeSession?.meta?.archived === true;
@@ -2165,20 +2089,21 @@ function App() {
   const nativeCapabilities = harnessAdapters.find(adapter => adapter.id === activeSession?.harness)?.capabilities;
   const supportsSteer = activeSession?.harness === "codex" || nativeCapabilities?.steer === true;
   const supportsImages = nativeCapabilities?.imageInput === true;
-  const uploadImages = async (files: FileList | null) => {
+  const supportsFiles = nativeCapabilities?.fileInput === true;
+  const uploadImages = async (files: FileList | null, kind: "image" | "file" = "image") => {
     if (!files?.length || !activeKey || imageUploading) return;
     const targetKey = activeKey, { harness, id } = splitKey(targetKey);
     setImageUploading(true); setImageError(undefined);
     try {
-      if (composerImages.length + files.length > 4) throw new Error("Можно прикрепить до четырёх изображений.");
+      if (composerImages.length + files.length > 4) throw new Error("Можно прикрепить до четырёх файлов.");
       for (const file of Array.from(files)) {
-        if (file.size > 5 * 1024 * 1024) throw new Error("Изображение должно быть не больше 5 МБ.");
-        const dataBase64 = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("Не удалось прочитать изображение.")); reader.readAsDataURL(file); });
-        const image = await api<UploadedImage>("/api/session-images", { method: "POST", body: JSON.stringify({ harness, sessionId: id, fileName: file.name, mimeType: file.type, dataBase64 }) });
+        if (file.size > (kind === "image" ? 5 : 16) * 1024 * 1024) throw new Error(kind === "image" ? "Изображение должно быть не больше 5 МБ." : "Файл должен быть не больше 16 МБ.");
+        const dataBase64 = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result).split(",")[1]); reader.onerror = () => reject(new Error("Не удалось прочитать файл.")); reader.readAsDataURL(file); });
+        const image = await api<UploadedImage>(kind === "image" ? "/api/session-images" : "/api/session-files", { method: "POST", body: JSON.stringify({ harness, sessionId: id, fileName: file.name, mimeType: file.type || "application/octet-stream", dataBase64 }) });
         if (activeKeyRef.current === targetKey) setComposerImages(current => current.some(item => item.id === image.id) ? current : [...current, image]);
       }
     } catch (error) { if (activeKeyRef.current === targetKey) setImageError((error as Error).message); }
-    finally { setImageUploading(false); if (imageInputRef.current) imageInputRef.current.value = ""; }
+    finally { setImageUploading(false); if (imageInputRef.current) imageInputRef.current.value = ""; if (fileInputRef.current) fileInputRef.current.value = ""; }
   };
   // пока режим не выбран вручную — steer там, где харнесс его понимает (codex), иначе очередь
   const effectiveDeliveryMode: DeliveryMode = supportsSteer ? (deliveryModePinned ? deliveryMode : "steer") : "queue";
@@ -2197,6 +2122,9 @@ function App() {
     </div><small className="settings-help">«В текущий ход» передаёт уточнение при ближайшей возможности работающего агента. «После ответа» запускает сообщение, когда текущая работа завершится.</small>{!supportsSteer && <small className="settings-help">Эта среда принимает сообщения после ответа агента; вставка в текущий ход недоступна.</small>}</div>
   );
   const sending = activeOutbox.some((entry) => entry.status === "sending");
+  const isResumeMode = !composer.trim() && !composerImages.length && !sending
+    && activeSession?.status !== "running"
+    && (activeSession?.status === "stopped" || activeSession?.status === "error" || activeSession?.meta?.humanStopHeld === true);
   const runningSince = activeSession?.status === "running" ? runningSinceMs(activeSession) : undefined;
   const latestToolAction = activeSession?.status === "running" && latestToolPart ? toolActionLabel(latestToolPart.name) : undefined;
   const sessionActivity = sending
@@ -2210,11 +2138,19 @@ function App() {
           : undefined;
   const submitOutboxEntry = async (sessionKey: string, text: string, mode: DeliveryMode, inputId: string, images?: UploadedImage[]) => {
     const { harness, id } = splitKey(sessionKey);
-    const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, text, images, mode, createdAt: Date.now(), status: "ready" });
+    const priorHost = outboxRef.current.find(entry => entry.inputId === inputId)?.hostId;
+    const keyed = harnessAdapters.find(adapter => adapter.id === harness)?.capabilities?.stableInputIdRequired;
+    const selectedHost = detailsVerified && details?.session.harness === harness && details.session.id === id ? details.session.hostId : undefined;
+    const hostId = priorHost ?? (keyed ? selectedHost ?? resolveDetailHost(sessionCatalogRef.current, harness, id, directory.localHostId) : undefined);
+    const next = appendOutboxEntry(outboxRef.current, { inputId, sessionKey, ...(hostId && { hostId }), text, images, mode, createdAt: Date.now(), status: "ready" });
     outboxRef.current = next;
     setOutbox(next);
     if (!writeStoredOutbox(window.localStorage, next)) {
       setOutbox((current) => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось сохранить предпросмотр. Сообщение не отправлено; освободите место в истории отправки." }));
+      return;
+    }
+    if (keyed && !hostId) {
+      setOutbox(current => updateOutboxEntry(current, inputId, { status: "failed", error: "Не удалось подтвердить машину выбранной сессии." }));
       return;
     }
     shouldFollowRef.current = true; setShowScrollToLatest(false);
@@ -2229,7 +2165,7 @@ function App() {
     setOutbox(attempted);
     let responded = false;
     try {
-      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message`, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(30_000), body: JSON.stringify({ message: text, mode, humanRequested: true, inputId, ...(images?.length ? { imageIds: images.map(image => image.id) } : {}) }) });
+      const response = await fetch(`/api/sessions/${encodeURIComponent(harness)}/${encodeURIComponent(id)}/message`, { method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(30_000), body: JSON.stringify({ message: text, mode, humanRequested: true, inputId, ...(hostId && { hostId }), ...(images?.length ? { attachmentIds: images.map(image => image.id) } : {}) }) });
       responded = true;
       const payload: unknown = await response.json().catch(() => undefined);
       setOutbox((current) => updateOutboxEntry(current, inputId, classifyMessageDelivery(payload, response.ok)));
@@ -2247,7 +2183,7 @@ function App() {
     if (!activeKey || readOnlySession || imageUploading || (!composer.trim() && !composerImages.length)) return;
     if(queueEdit){await saveQueueEdit();return;}
     const draft = composer;
-    const text = draft.trim() || "Посмотрите прикреплённое изображение.";
+    const text = draft.trim() || (activeSession?.harness === "chatgpt" && nativeCapabilities?.stableInputIdRequired ? "" : "Посмотрите прикреплённый файл.");
     const images = composerImages; setComposerImages([]);
     setComposer((current) => current === draft ? "" : current);
     // Модель, с которой уходит это сообщение: выбранная пользователем иначе
@@ -2433,10 +2369,16 @@ function App() {
     setShowScrollToLatest(false);
     element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
   };
+  const readOlderLocalPage = (top = 0) => {
+    if (currentLocalTranscript?.order === "latest" && currentLocalTranscript.nextCursor && shouldLoadOlder(top, currentLocalTranscript.nextCursor, localTranscriptLoading)) {
+      void readLocalTranscript(currentLocalTranscript.nextCursor);
+    }
+  };
   const handleChatScroll = () => {
     const element = chatScrollRef.current;
     if (!element) return;
     const following = element.scrollHeight - element.scrollTop - element.clientHeight < 120;
+    if (scrolledUp(element)) readOlderLocalPage(element.scrollTop);
     shouldFollowRef.current = following;
     setShowScrollToLatest(!following && element.scrollHeight > element.clientHeight);
   };
@@ -2535,8 +2477,8 @@ function App() {
   return <main className={`oc-app ${mobileView === "chat" ? "mobile-chat-active" : "mobile-sessions-active"} ${(!showInspector || showStatistics || showJobs || showQuota || showSearch || showProjects || automationSettings || remoteSelection || showFleet || showCreateSession || showLogs) ? "no-inspector" : ""} ${layout.chatListOpen ? "" : "no-sessions"}`}>
     <CodexNavigation chatsOpen={layout.chatListOpen} onSettings={() => { setShowLogs(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setSettingsTab("settings"); setShowProjects(true); setMobileView("chat"); }} onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false);setShowFleet(true); setShowLogs(false); setAutomationSettings(undefined); setShowProjects(false); }} onSearch={() => { setShowLogs(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowSessionSearch(false); setShowSearch(true); setShowProjects(false); setMobileView("chat"); }} active={showLogs && !showSearch && !showFleet && !showJobs && !showStatistics && !showProjects ? "logs" : showSearch ? "search" : showProjects ? (settingsTab === "projects" ? "projects" : "settings") : showFleet ? "machines" : showJobs ? "jobs" : showStatistics ? "statistics" : "chat"} onChat={() => { setShowLogs(false); setLayoutField("chatListOpen", page === "chat" ? !layout.chatListOpen : true); setMobileView("sessions"); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); }} onNew={() => { setShowLogs(false); setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); void openCreateSession(); }} onJobs={() => { setShowLogs(false); setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined); setShowJobs(true); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); }} onStatistics={() => { setShowLogs(false); setShowSearch(false); setShowFleet(false); setRemoteSelection(undefined); setShowJobs(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); openStatistics(); }} onProjects={() => { setShowLogs(false); setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setSettingsTab("projects"); setShowProjects(true); setMobileView("chat"); }} onLogs={() => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setAutomationSettings(undefined); setShowProjects(false); setShowLogs(true); setMobileView("chat"); }} onMenu={() => setChatMenuOpen((value) => !value)} menuOpen={chatMenuOpen} />
     {chatMenuOpen && <div className="chat-menu nav-flyout" aria-label="Меню разделов"><button type="button" className="chat-menu-close" aria-label="Закрыть меню" title="Закрыть меню" onClick={() => setChatMenuOpen(false)}>×</button>{chatMenuContent}</div>}
-    <SessionList pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} onMachines={() => { setShowSearch(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); setShowProjects(false); setMobileView("chat"); setFleetCreationMode(false); setShowFleet(true); setShowLogs(false); setAutomationSettings(undefined); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} onNewSession={openCreateSession} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} choicesBySession={choicesBySession} choosingRequestId={choosingRequestId} choiceError={choiceError} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSearchToggle={() => setShowSessionSearch((value) => !value)} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={sessions.length} total={sessionsTotal} sample={sessionSample} onLoadMoreSessions={() => { void loadMoreSessions(); }} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter} onChoose={(requestId, choiceId) => void chooseAutopilot(requestId, choiceId)}
-      isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key) => { setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); const selected=displaySessions.find(s=>keyOf(s)===key);if(selected?.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key); setMobileView("chat"); }} />
+    <SessionList scope={scope} onScope={setScope} error={chatError} pending={!currentPage || currentPage.warming && !currentPage.total} pins={sessionPins.pins} pinScope={directory.scope} onPin={sessionPins.toggle} pinError={sessionPins.error} onAdvancedSearch={(query) => { setAdvancedSearchQuery(query || undefined); setShowSessionSearch(false); setShowSearch(true); setMobileView("chat"); }} cacheSettings={viewCacheSettings} onCacheSettings={changeCacheSettings} onCacheClear={()=>{void viewCache.clear();if(cachedDetails)setDetails(null);setCacheEpoch(n=>n+1);}} directoryStatus={directory.error || (currentPage?.partial?"Показаны сессии доступных машин.":"") ||(directory.pending?"Обновляются названия сессий…":directory.stale?"Показаны сохранённые сессии — обновляю список в фоне.":directory.partial?"Часть машин ещё не передала полный список.":"")} onLoadMore={directory.more&&!directory.pending?()=>void directory.load(true):undefined} entries={visibleSessionEntries} activeKey={remoteSelection?`mesh:${JSON.stringify([remoteSelection.hostId,remoteSelection.harness,remoteSelection.nativeSessionId])}`:activeKey} loading={loading} refreshing={sessionsRefreshing && !loading} settings={effectiveListSettings} settingsOpen={showSessionSettings} searchOpen={showSessionSearch} searchQuery={sessionSearch} options={listOptions} choicesBySession={choicesBySession} choosingRequestId={choosingRequestId} choiceError={choiceError} collapsedChildren={collapsedChildren} onSearchChange={setSessionSearch} onSettingsToggle={() => setShowSessionSettings((value) => !value)} onSettingsChange={(patch) => setListSettings((current) => ({ ...current, ...patch }))} onToggleChildren={(key) => setCollapsedChildren((current) => { const next = new Set(current); if (next.has(key)) next.delete(key); else next.add(key); return next; })} loadedCount={currentPage?.sessions.length??0} total={currentPage?.total} onLoadMoreSessions={currentPage?.nextCursor?()=>{void loadMoreSessions();}:undefined} quickCounts={quickFilterCounts} quickStatus={listStatusFilter} onQuickStatusChange={setListStatusFilter} onChoose={(requestId, choiceId) => void chooseAutopilot(requestId, choiceId)}
+      isSessionOnAutopilot={isSessionOnAutopilot} onSelect={(key) => { setShowProjects(false); setAutomationSettings(undefined); setShowSearch(false); setShowFleet(false); const selected=sessions.find(s=>keyOf(s)===key);if(selected?.remote&&selected.hostId){setRemoteSelection({hostId:selected.hostId,harness:selected.harness,nativeSessionId:selected.id});setMobileView("chat");return;}setRemoteSelection(undefined);shouldFollowRef.current = true; setShowScrollToLatest(false); setShowStatistics(false); setShowJobs(false); selectSession(key); setMobileView("chat"); }} />
     {showProjects && <SettingsScreen onOpenAutomationSettings={(section) => { setShowProjects(false); setShowLogs(false); setAutomationSettings(section); }} tab={settingsTab} onTabChange={setSettingsTab} onOpenLaunchSettings={() => { setShowProjects(false); setAutomationSettings("launch-policy"); }} />}
     {showLogs && !showSearch && !showFleet && !showJobs && !showStatistics && !showProjects && !showQuota && <LogsConsole />}
 {showSearch && <RagSearchView initialQuery={advancedSearchQuery} onInitialQueryApplied={consumeAdvancedSearchInitialQuery} onOpenSession={(harness, id) => { setShowSearch(false); setShowFleet(false); setShowJobs(false); setShowStatistics(false); setShowQuota(false); selectSession(`${harness}:${id}`); setMobileView("chat"); }} />}
@@ -2574,7 +2516,8 @@ function App() {
       {showStatistics && <StatisticsView statistics={statistics} loading={statisticsLoading} error={statisticsError} days={statisticsDays} onDays={changeStatisticsDays} onRefresh={() => void loadStatistics(statisticsDays, true)} />}
       {!showStatistics && !showJobs && !showQuota && automationSettings && <div className="autopilot-settings-overlay" ref={automationDialogRef} role="dialog" aria-modal="true" aria-label="Настройки автоматизации"><div className="autopilot-settings-shell"><header className="settings-dialog-header"><div className="settings-dialog-title"><span>Автоматизация</span><h2>{automationSettings === "autocontinue" ? "Автопродолжение" : automationSettings === "autopilot" ? "Автопилот" : "Запуск сессий"}</h2></div><button className="settings-close" aria-label={`Закрыть настройки ${automationSettings === "launch-policy" ? "запуска новых сессий" : automationSettings === "autocontinue" ? "автопродолжения" : "автопилота"}`} onClick={() => setAutomationSettings(undefined)}>×</button></header><div className="settings-dialog-body">{automationSettings === "launch-policy" ? <><CodexQuotaSettings /><LaunchPolicySettings onOpenProjects={() => { setAutomationSettings(undefined); setShowProjects(true); }} /><FallbackModelsSettings /></> : <AutomationSettings section={automationSettings} state={autopilotPolicy} draft={autopilotPolicyDraft} saving={autopilotPolicySaving} error={autopilotPolicyError} saved={autopilotPolicySaved} continuation={continuationHarnesses} continuationSaving={continuationHarnessSaving} continuationFailed={continuationHarnessFailed} continuationError={continuationHarnessError} runtimeState={runtimeSettingsState} runtimeDraft={runtimeSettingsDraft} runtimeSaving={runtimeSettingsSaving} runtimeSaved={runtimeSettingsSaved} runtimeError={runtimeSettingsError} modelOptions={runtimeModelOptions} sessionControlAvailable={automationSettings === "autocontinue" ? Boolean(sessionAutostart) : Boolean(autopilotSession)} sessionControlStatus={automationSettings === "autocontinue" ? `Текущая сессия: автопродолжение ${!activeSession || !activeHarnessSupportsAutocontinue ? "для этой среды недоступно" : sessionAutostart === undefined ? "(уточняется…)" : sessionAutostart.enabled ? "включено" : "выключено"}` : `Текущая сессия: автопилот ${!activeSession || !activeHarnessSupportsAutopilot ? "для этой среды недоступен" : autopilotSession === undefined ? "(уточняется…)" : autopilotSession.enabled ? "включён" : "выключен"}`} capabilityNote={activeSession && !activeHarnessSupportsAutocontinue ? `Автопродолжение после сбоя для ${AUTOPILOT_HARNESS_LABELS[activeSession.harness as AutopilotHarness]} пока недоступно. Автопилот может оценивать завершение задач и продолжать их по своей политике.` : undefined} onChange={(next) => { setAutopilotPolicyDraft(next); setAutopilotPolicySaved(false); }} onSave={() => void saveAutopilotPolicy()} onGlobalContinuationToggle={() => void toggleGlobalContinuation()} onContinuationToggle={(harness) => void toggleContinuationHarness(harness)} onRuntimeChange={(next) => { setRuntimeSettingsDraft(next); setRuntimeSettingsSaved(false); }} onRuntimeSave={() => void saveRuntimeSettings()} onOpenSessionControl={() => openSessionInspector(automationSettings === "autocontinue" ? "autocontinue" : "autopilot")} />}</div></div></div>}
       {!showStatistics && !showJobs && !showQuota && !!details?.children?.length && <details className="subagents-panel"><summary>Субагенты <span>{details.children.length}</span></summary><div className="subagents-list">{details.children.map((child) => <button className="subagent-row" key={keyOf(child)} onClick={() => { selectSession(keyOf(child)); setMobileView("chat"); }}><span className={`status-dot status-${statusClass(child.status)}`} /><span><strong>{child.title || child.id}</strong><small>{typeof child.meta?.agentRole === "string" ? child.meta.agentRole : statusLabel(child.status)} · {child.id}</small></span></button>)}</div></details>}
-      {!showCreateSession && !showStatistics && !showJobs && !showQuota && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}>
+      {!showCreateSession && !showStatistics && !showJobs && !showQuota && <div className="chat-scroll" ref={chatScrollRef} onScroll={handleChatScroll}
+        onWheel={event=>{if(event.deltaY<0&&event.currentTarget.scrollTop===0)readOlderLocalPage();}}>
         <div className="message-column" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Переписка">
           {detailsLoading && !details && <div className="session-loading-chat" aria-live="polite"><div className="session-loading-orbit"><span /><span /><span /></div><strong>Загружаю свежие сообщения</strong><small>Начинаем с последних ходов; остальным Agent Herder можно пользоваться дальше.</small></div>}
           {!detailsLoading && !details && (loading && !activeSession
@@ -2583,8 +2526,10 @@ function App() {
             ? <><strong>{sessionDetailsErrorText(detailsError)?.reason}</strong><br />{sessionDetailsErrorText(detailsError)?.hint}</>
             : "Выберите сессию, чтобы открыть переписку."}</div>)}
           {detailsHydrating && details && <div className="history-loading-banner"><span className="inline-loading-dot" /> Последние {formatLoadTiming(latestTimingMs)} · подгружаю историю и метрики…</div>}
-          {localTranscriptAddress&&!sessionHistoryKnownEmpty&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript(undefined,true)}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
+          {currentLocalTranscript?.order==="latest"&&currentLocalTranscript.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>readOlderLocalPage()}>Загрузить более ранние события</button>}
+          {localTranscriptAddress&&!sessionHistoryKnownEmpty&&<div className="local-transcript-controls"><button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript()}>Обновить историю</button>{localTranscriptLoading&&<span role="status">Загружаю историю сессии…</span>}</div>}
           {!detailsLoading&&sessionHistoryKnownEmpty&&<p className="empty-chat" role="status">Сессия пока пустая. Сообщений ещё нет.</p>}
+          <HistoryRoleWarning count={currentLocalTranscript?.unknownRoleCount}/>
           {localTranscriptError&&!sessionHistoryKnownEmpty&&<p role="alert" className="remote-chat-error">{localTranscriptError}</p>}
           {linkedTurnId&&turnFocusKey&&currentLocalTranscript&&firstEventIndexForTurn(currentLocalTranscript.events,linkedTurnId)===undefined&&<p role="status">{currentLocalTranscript.nextCursor?(turnFocusExhausted?"Связанное сообщение пока не найдено. Загрузите следующую страницу истории.":"Ищу точное сообщение по ссылке…"):currentLocalTranscript.complete?"Связанное сообщение не найдено в истории этой сессии.":"История продолжается; точное сообщение пока не найдено. Загрузите следующую страницу истории."}</p>}
           {currentLocalTranscript ? currentLocalTranscript.events.map((event,index)=>{
@@ -2603,7 +2548,7 @@ function App() {
               return noteLabel ? <ServiceNote key={message.id} label={noteLabel} message={message} /> : <CollapsibleMessage key={message.id} message={message} showReasoning={showReasoning} showTools={showTools} jsonRendering={jsonRendering} collapseLongMessages={collapseLongMessages} groupThinkingTools={groupThinkingTools} forceExpanded={isLastAssistant && index === visible.length - 1} />;
             })}</article>;
           })}
-          {currentLocalTranscript?.nextCursor&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript(currentLocalTranscript.nextCursor??undefined)}>Загрузить следующую страницу истории</button>}
+          {currentLocalTranscript?.nextCursor&&currentLocalTranscript.order!=="latest"&&<button type="button" className="quiet-button" disabled={localTranscriptLoading} onClick={()=>void readLocalTranscript(currentLocalTranscript.nextCursor??undefined)}>Загрузить следующую страницу истории</button>}
         </div>
       </div>}
       {!showCreateSession && !showStatistics && !showJobs && !showQuota && showScrollToLatest && <button className="scroll-latest" aria-label="Прокрутить к последним" onClick={scrollToBottom}>↓</button>}
@@ -2620,28 +2565,29 @@ function App() {
             {browserNewChat
               ? <p className="composer-create-browser-note" role="status">Пустой чат будет сохранён как локальный черновик. На сайте он появится после первого отправленного вами сообщения.</p>
               : <label className="cwd-picker">Папка<input value={createCwd} onChange={(event) => { const value = event.target.value; setCreateCwd(value); void loadCwdSuggestions(value); }} onFocus={() => void loadCwdSuggestions(createCwd.endsWith("/") ? createCwd : `${createCwd}/`)} onBlur={() => window.setTimeout(() => setCwdSuggestionsOpen(false), 120)} placeholder="/home/roomhacker/project" autoComplete="off" />{cwdSuggestionsOpen && cwdSuggestions.length > 0 && <div className="cwd-suggestions">{cwdSuggestions.map((item) => <button type="button" key={item.path} onMouseDown={(event) => event.preventDefault()} onClick={() => { setCreateCwd(`${item.path}/`); void loadCwdSuggestions(`${item.path}/`); }}><span className="cwd-folder">▱</span><span>{item.name}</span><small>{item.path}</small></button>)}</div>}</label>}
-            {!browserNewChat && <label>Модель{createModels.length > 0 ? <select value={createModel} onChange={(event) => setCreateModel(event.target.value)}>{createModels.map((model) => <option key={model} value={model}>{model === "anthropic.MiniMax-M3.1-Flash" ? "MiniMax M3.1 Flash" : model}</option>)}</select> : createModelsRefreshing ? <select disabled><option>загрузка моделей…</option></select> : <input value={createModel} onChange={(event) => setCreateModel(event.target.value)} placeholder="модель (кэш пуст)" />}</label>}
+            {!browserNewChat && <label>Модель{createModels.length > 0 ? <select value={createModel} onChange={(event) => setCreateModel(event.target.value)}>{createModels.map((model) => <option key={model} value={model}>{model === "anthropic.MiniMax-M3.1-Flash" ? "MiniMax M3.1 Flash" : model}</option>)}</select> : createModelsRefreshing ? <select disabled><option>загрузка моделей…</option></select> : <input value={createModel} onChange={(event) => setCreateModel(event.target.value)} placeholder="Каталог недоступен. Введите модель" />}</label>}
             {createHarness === "codex" && <label>Режим Codex<select aria-label="Режим Codex" title="Fast расходует больше квоты." value={createServiceTier} onChange={(event) => setCreateServiceTier(event.target.value as "normal" | "fast")}><option value="normal">Normal</option><option value="fast">Fast</option></select></label>}
             <button type="button" className="primary-button composer-create-submit" disabled={creatingSession || (!browserNewChat && !createCwd.trim())} onClick={() => void createNewSession()}>{creatingSession ? "…" : "Создать"}</button>
           </div>
           {createSessionError && <div className="create-session-error">{createSessionError}</div>}
         </div>}
-        {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <><input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Файл изображения" onChange={event => void uploadImages(event.target.files)} /><button type="button" className="composer-plus" aria-label="Прикрепить изображение" title="Прикрепить изображение (до 5 МБ)" disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => imageInputRef.current?.click()}>+</button></> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}>{deliveryModeLabel(effectiveDeliveryMode)} ▾</button>}</div>
+        {!showCreateSession && <><div className="composer-left">{supportsImages && !readOnlySession ? <input ref={imageInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} accept="image/png,image/jpeg,image/webp" multiple aria-label="Прикрепить изображение" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "image"); }} /> : null}{supportsFiles && !readOnlySession ? <input ref={fileInputRef} className="composer-file-input" type="file" disabled={Boolean(queueEdit)} multiple aria-label="Прикрепить файл" onChange={event => { setAttachmentMenuOpen(false); void uploadImages(event.target.files, "file"); }} /> : null}{(supportsImages || supportsFiles) && !readOnlySession ? <><button type="button" className="composer-plus" aria-label="Прикрепить файл или изображение" title="Прикрепить файл или изображение" disabled={imageUploading || !activeKey || Boolean(queueEdit)} onClick={() => { if (supportsImages && supportsFiles) setAttachmentMenuOpen(current => !current); else if (supportsImages) imageInputRef.current?.click(); else fileInputRef.current?.click(); }}>+</button>{attachmentMenuOpen && <div className="composer-attachment-menu" role="menu" aria-label="Тип вложения"><button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); imageInputRef.current?.click(); }}>Изображение <small>до 5 МБ</small></button><button type="button" role="menuitem" onClick={() => { setAttachmentMenuOpen(false); fileInputRef.current?.click(); }}>Файл <small>до 16 МБ</small></button></div>}</> : <button type="button" className={`composer-plus ${showCreateSession ? "active" : ""}`} aria-label="Новая сессия" title="Новая сессия агента" onClick={() => { if (showCreateSession) setShowCreateSession(false); else void openCreateSession(); }}>+</button>}{activeKey && !readOnlySession && <button type="button" className="composer-delivery-mode" aria-label="Режим отправки" title={effectiveDeliveryMode === "queue" ? "Поставить сообщение в очередь после ответа" : "Передать в текущий ход агента"} aria-expanded={deliveryMenuOpen} onClick={() => setDeliveryMenuOpen(current => !current)}><span aria-hidden="true">{effectiveDeliveryMode === "queue" ? "↳" : "↪"}</span><span className="composer-delivery-mode-chevron" aria-hidden="true">▾</span></button>}</div>
         {deliveryMenuOpen && <div className="composer-delivery-menu" role="dialog" aria-label="Когда отправлять сообщение">{deliveryModeChoice}</div>}
-        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}><img src={image.url} alt={image.fileName} /><button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю изображение…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
+        {(composerImages.length > 0 || imageUploading || imageError) && <div className="composer-images">{composerImages.map(image => <div className="composer-image" key={image.id}>{image.kind === "file" ? <span className="composer-file-name">📎 {image.fileName}</span> : <img src={image.url} alt={image.fileName} />}<button type="button" disabled={Boolean(queueEdit)} aria-label={`Убрать ${image.fileName}`} onClick={() => setComposerImages(current => current.filter(item => item.id !== image.id))}>×</button></div>)}{imageUploading && <span>Загружаю файл…</span>}{imageError && <span role="alert">{imageError}</span>}</div>}
         {readOnlySession ? <div className="composer-readonly"><strong>{archivedSession ? "Архивная сессия" : "Только просмотр"}</strong><span>{archivedSession ? "Сохранённая история сессии доступна для просмотра." : "Эта сессия пока не поддерживает отправку сообщений."}</span></div> : <>
           <textarea ref={composerTextareaRef} value={composer} onChange={(event) => setComposer(event.target.value)} placeholder={isResumeMode ? "Продолжите работу…" : activeKey ? "Работайте с агентом" : "Сначала выберите сессию"} disabled={!activeKey || readOnlySession} onKeyDown={(event) => {
             if (!isComposerSubmitShortcut(event)) return;
             event.preventDefault();
             if (isResumeMode && !queueEdit) void runAction("resume"); else void sendMessage();
           }} />
-          {activeSession?.harness === "codex" && !remoteSelection && directory.localHostId && (!activeSession.hostId || activeSession.hostId === directory.localHostId) && <ServiceTierControl key={`${directory.localHostId}:${activeSession.id}`} sessionId={activeSession.id} hostId={directory.localHostId} request={api} />}
+          {serviceTierControl.state && <ServiceTierControl key={`${directory.localHostId}:${activeSession?.id ?? "none"}`} model={shortModelLabel(composerModel).replace(/\$(?:max|high|low|enabled)$/, "")} {...serviceTierControl} />}
           {modelSwitchHarness && <button type="button" className={`composer-model ${modelMenuOpen ? "open" : ""}`} aria-label="Выбрать модель" aria-expanded={modelMenuOpen} aria-haspopup="listbox" disabled={modelSwitching} onClick={toggleModelMenu}>
             <span className="composer-model-name" title={composerModel ? modelOptionLabel(composerModel) : undefined}>{shortModelLabel(composerModel).replace(/\$(?:max|high|low|enabled)$/, "")}</span>
             {!activeSession?.model && <span className="composer-model-default">по умолчанию</span>}
             <span className="composer-model-chevron" aria-hidden="true">▾</span>
           </button>}
           {modelMenuOpen && modelSwitchHarness && <div className="composer-model-menu" role="listbox" aria-label={`Модели ${modelSwitchHarness}`}>
+            {serviceTierControl.state && <ServiceTierPanel embedded model={shortModelLabel(composerModel).replace(/\$(?:max|high|low|enabled)$/, "")} {...serviceTierControl} />}
             <div className="composer-model-note">{composerModelPending ? "Выбранная модель применится со следующего ответа — нативная ещё не переключилась." : "Модель для следующих ответов в этой сессии. История сохраняется."}</div>
             {modelSwitchError && <div className="composer-model-note error" role="alert">{modelSwitchError}</div>}
             {modelOptionsLoading && <div className="composer-model-note">Загружаю модели…</div>}
@@ -2649,7 +2595,8 @@ function App() {
             {modelOptions.map((model) => <button type="button" role="option" aria-selected={model === currentModelOption(activeSession?.model, modelOptions)} className={model === currentModelOption(activeSession?.model, modelOptions) ? "current" : ""} key={model} onClick={() => void changeSessionModel(model)} title={model}>{modelOptionLabel(model)}{modelOptions.filter(option => shortModelLabel(option) === shortModelLabel(model)).length > 1 && <small className="model-provider">{modelSourceLabel(model)}</small>}</button>)}
           </div>}
           <VoiceComposerControl key={activeKey??"no-session"} sessionKey={activeKey??""} disabled={!activeKey||readOnlySession} onTranscript={appendVoiceTranscript} />
-          <ComposerSendControl className={isResumeMode?"resume-button":""} disabled={queueEditSaving||Boolean(queueEdit?.unknown)||!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
+          {stopError && <span className="composer-stop-error" role="alert">{stopError}</span>}
+          <ComposerSendControl className={isResumeMode?"resume-button":""} stop={(activeSession?.status === "running" || sending) ? { busy: stopSending, onStop: () => void runAction("stop") } : undefined} disabled={queueEditSaving||Boolean(queueEdit?.unknown)||!activeKey||imageUploading||(!isResumeMode&&!composer.trim()&&!composerImages.length)} busy={false} supportsSteer={supportsSteer} allowModeChoice={canOfferSendMode} title={queueEdit?"Сохранить изменения в том же сообщении очереди":isResumeMode?"Возобновить работу в той же сессии":effectiveDeliveryMode==="queue"?"Отправить после ответа агента":"Передать в текущий ход агента"} label={queueEdit?"Сохранить сообщение очереди":isResumeMode?"Продолжить сессию":"Отправить сообщение"} icon={queueEdit?"↑":isResumeMode?<svg className="send-open-icon" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3H3v11h11V9M9 3h5v5M14 3 8 9" /></svg>:"↑"} onSend={clickSendButton} />
         </>}
         </>}
       </form></div>}

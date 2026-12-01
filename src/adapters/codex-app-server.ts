@@ -1,3 +1,7 @@
+import { CodexPreflightError, healthError, readCodexHealth, type FleetCodexProbe } from "../mesh/fleet-codex-health.js";
+import { identifiers, ids, parseCodexModelList } from "../model-catalog/parsers.js";
+import type { CodexTurnState } from "../session-completion.js";
+import { chooseSettings, classifyTask, turnDecision, type ModelCapability, type TaskOptions } from "../effort-tier-policy.js";
 import { readCodexActiveRuntime, type CodexActiveReceipt } from "./codex-active-runtime.js";
 import { terminalQuotaFailure, type TerminalQuotaFailure } from "./quota-failure.js";
 import { execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -6,8 +10,8 @@ import { promisify } from "node:util";
 import { isAbsolute, join, resolve } from "node:path";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { assertCodexQuota, codexQuotaExemptModel, CodexQuotaBlockedError, type QuotaReader } from "../codex-quota-guard.js";
-import { isCredentialFreeLocalChild, localProviderId } from "./codex-owned-provider.js";
+import { checkCodexQuota, assertCodexQuota, codexQuotaExemptModel, CodexQuotaBlockedError, type QuotaReader } from "../codex-quota-guard.js";
+import { isCredentialFreeLocalChild, localProviderId, parseCodexProviderRoutes, subscriptionIndependentProviderId, type CodexProviderRoutes } from "./codex-owned-provider.js";
 import { CodexDeliveryReceipts } from "./codex-delivery-receipts.js";
 import { CodexTrustedAdmission } from "../codex-trusted-admission.js";
 import WebSocket from "ws";
@@ -41,6 +45,7 @@ import type {
   SessionRenameOutcome,
   SetPermissionsOptions,
   RawTranscriptExport,
+  CodexHistoryPage,
   SessionMessageView,
   SessionSnapshotReceipt,
   SessionServiceTierState,
@@ -178,6 +183,20 @@ export type CodexLatestTurnRecoveryEvidence =
     assistantFinal: boolean; pendingQuestion: boolean;
     continuationRootTurnId?: string; continuationActivityItemId?: string;
   }};
+
+type SettingsSnapshot = CodexThreadPermissionState & {
+  thread?: CodexThread; model?: string; reasoningEffort?: string | null;
+};
+
+function observedSettings(snapshot: SettingsSnapshot) {
+  return {
+    model: snapshot.model ?? snapshot.thread?.model ?? null,
+    reasoningEffort: snapshot.reasoningEffort === undefined ? snapshot.thread?.reasoningEffort ?? null : snapshot.reasoningEffort,
+    serviceTier: codexSessionServiceTier(snapshot.serviceTier === undefined ? snapshot.thread?.serviceTier : snapshot.serviceTier) ?? null,
+    sandbox: snapshot.sandboxPolicy ?? snapshot.sandbox ?? null,
+    approvalPolicy: snapshot.approvalPolicy ?? null,
+  };
+}
 
 interface CodexThreadPermissionState {
   approvalPolicy?: unknown;
@@ -368,7 +387,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   readonly lazyStart = true;
   readonly lazyDiscovery = true;
   readonly controlCapabilities: HarnessCapabilities = {
-    imageInput: true, steer: true,
+    imageInput: true, fileInput: true, steer: true,
     cancelTurn: true,
     detach: true,
     resume: true,
@@ -380,11 +399,43 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     events: true,
   };
 
+  readonly fleetCodexHealth?: FleetCodexProbe;
   private readonly codexBin: string;
   private readonly quotaReader?: QuotaReader;
   private readonly processArgs: string[];
   private readonly cwd: string;
   private readonly socketPath?: string;
+  // One entry per observation shape (model catalog, full inventory, or a bounded
+  // page of 1..100 threads). Never share a result between transport generations.
+  private readonly polls = new Map<string, { result: Promise<unknown>; next: number; failures: number }>();
+
+  private poll<T>(key: string, interval: number, load: () => Promise<T>): Promise<T> {
+    const previous = this.polls.get(key);
+    const delay = Math.max(0, (previous?.next ?? 0) - Date.now());
+    if (previous && delay > 0 && (delay === Infinity || previous.failures || key === "models")) {
+      return previous.result as Promise<T>;
+    }
+    // A completed thread observation must not acquire a new freshness receipt.
+    // Pace the next real read and let concurrent observers share that read.
+    const generation = this.transportGeneration;
+    const result = Promise.resolve().then(async () => {
+      if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+      this.assertLifecycleActive();
+      if (generation !== this.transportGeneration) throw new Error("Codex observation transport changed");
+      return load();
+    });
+    const entry = { result, next: Infinity, failures: previous?.failures ?? 0 };
+    this.polls.set(key, entry);
+    entry.result.then(() => {
+      entry.failures = 0;
+      entry.next = Date.now() + interval;
+    }, () => {
+      entry.failures = Math.min(6, entry.failures + 1);
+      entry.next = Date.now() + Math.min(30_000, 1000 * 2 ** (entry.failures - 1));
+    });
+    return entry.result;
+  }
+
   private readonly modelIds: string[];
   private readonly appServerDataHome: string;
   private readonly transcriptReaderDataHome: string;
@@ -417,6 +468,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   private readonly pendingNativeUserInputs = new Map<string, CodexPendingNativeUserInput>();
   private readonly seenNativeUserInputIds = new Set<string>();
   private readonly threads = new Map<string, CodexThread>();
+  /** The provider routes of the Codex configuration, read for the scope of the quota guard. */
+  private providerRoutesCache?: { at: number; routes: CodexProviderRoutes };
   /** Permission-setting authority exists only for threads started by this live transport owner. */
   private readonly ownedPermissionThreads = new Map<string, CodexOwnedPermissionState>();
   private readonly permissionSettingsWaiters = new Map<string, CodexPermissionSettingsWaiter>();
@@ -448,6 +501,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   constructor(config: {
     /** Trusted dependency for embedding/tests; never populated from tool arguments. */
     quotaReader?: QuotaReader;
+    fleetCodexHealth?: FleetCodexProbe;
     codexBin?: string;
     /** Exact process arguments. Defaults to the native `app-server` command. */
     args?: string[];
@@ -473,6 +527,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     onMaterializationProgress?: (progress: CodexMaterializationProgress) => void;
     signal?: AbortSignal;
   } = {}) {
+    this.fleetCodexHealth = config.fleetCodexHealth;
     this.quotaReader = config.quotaReader;
     this.codexBin = config.codexBin || process.env.CODEX_BIN || "codex";
     this.projectRuntimePolicy = config.projectRuntimePolicy;
@@ -766,7 +821,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         const threadListDeadlineMs = Number.isFinite(requestedThreadListDeadlineMs) && requestedThreadListDeadlineMs >= 500 ? requestedThreadListDeadlineMs : 5000;
         let page: {data?: CodexThread[]; nextCursor?: string | null} | undefined;
         try {
-          page = await this.request("thread/list", {limit, archived:false, sortKey:"updated_at", sortDirection:"desc"}, "thread/list", threadListDeadlineMs) as {data?:CodexThread[];nextCursor?:string|null};
+          page = await this.poll(`threads:${limit}`, 1000, () => this.request("thread/list", {limit, archived:false, sortKey:"updated_at", sortDirection:"desc"}, "thread/list", threadListDeadlineMs)) as {data?:CodexThread[];nextCursor?:string|null};
         } catch (error) {
           if (!(error instanceof Error && error.message.startsWith("Codex app-server timed out during"))) throw error;
           const fallback = await this.rawTranscriptAdapter.listSessions();
@@ -786,7 +841,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         bounded ||= indexed.limited;
         let loadedIds: string[] = [];
         try {
-          const loaded = await this.request("thread/loaded/list", {limit}) as {data?:unknown[];nextCursor?:string|null};
+          const loaded = await this.poll(`loaded:${limit}`, 1000, () => this.request("thread/loaded/list", {limit})) as {data?:unknown[];nextCursor?:string|null};
           if (!Array.isArray(loaded.data) || loaded.data.some(id => typeof id !== "string" || !id || id.length > 512 || /[\x00-\x1f\x7f]/.test(id))) throw new Error("invalid loaded IDs");
           loadedIds = loaded.data as string[];
           bounded ||= Boolean(loaded.nextCursor) || loadedIds.length > limit;
@@ -810,7 +865,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         bounded ||= sorted.length > limit;
         sessions = sorted.slice(0, limit);
       } else {
-        const full = await this.listAllThreads();
+        const full = await this.poll("threads:full", 1000, () => this.listAllThreads());
         sessions = full.threads;
         candidatePartial = full.partial;
       }
@@ -1021,6 +1076,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
           const thread = { ...result.thread, name: result.thread.name ?? cached?.name, cwd: result.thread.cwd ?? cached?.cwd };
           this.threads.set(id, thread);
           base = this.toSession(thread);
+          const latest = this.lastNativeTurns.get(id);
+          if (nativeLatestTurn && latest?.status === "failed") base.status = "error";
+          else if (nativeLatestTurn && latest && ["completed", "interrupted"].includes(latest.status) && base.status === "running") base.status = "idle";
         } else {
           this.threads.delete(id);
         }
@@ -1158,6 +1216,13 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   }
 
   async createSession(options: CreateSessionOptions): Promise<AgentSession> {
+    if (options.effort !== undefined || options.thinkingBudget !== undefined || options.permissionMode !== undefined) {
+      throw new Error("effort, thinkingBudget and permissionMode require the Claude harness");
+    }
+    if (this.fleetCodexHealth) {
+      const health = await readCodexHealth(this.fleetCodexHealth);
+      if (health.can_run === false) throw new CodexPreflightError(health);
+    }
     await this.ensureReady();
     this.assertLifecycleActive();
     if (this.projectRuntimePolicy) {
@@ -1170,6 +1235,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       await this.assertEffectiveProjectToolIsolation();
       this.assertLifecycleActive();
     }
+    const model = this.projectRuntimePolicy?.modelId ?? options.model ?? await this.defaultCodexModel();
+    const decision = await this.chooseTaskSettings(model, options, options.name, true);
+    const selectedModel = this.projectRuntimePolicy?.modelId ?? options.model ?? decision.model;
     const reservation = this.projectRuntimePolicy?.materialized ? await this.reserveMaterializedOperation() : undefined;
     let observedThreadId: string | undefined;
     let materializationStage = "thread_start_not_sent";
@@ -1180,15 +1248,18 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
     const result = await this.request("thread/start", {
       cwd: options.cwd,
-      ...(this.projectRuntimePolicy ? { model: this.projectRuntimePolicy.modelId } : options.model ? { model: options.model } : {}),
+      ...(selectedModel ? { model: selectedModel } : {}),
       // `default` is Codex's standard tier; explicit normal must not inherit a global fast tier.
-      serviceTier: options.serviceTier === "fast" ? "fast" : "default",
+      serviceTier: decision.serviceTier === "fast" ? "fast" : "default",
+      ...(decision.reasoningEffort && { config: { model_reasoning_effort: decision.reasoningEffort } }),
       ...(options.fullAccess ? { approvalPolicy: "never", sandbox: "danger-full-access" } : {}),
       ...(this.projectRuntimePolicy ? codexProjectThreadParams(this.projectRuntimePolicy) : {}),
-    }) as { thread?: CodexThread } & CodexThreadPermissionState;
+    }) as SettingsSnapshot;
     const thread = result.thread;
     if (!thread?.id) throw new Error("Codex thread/start did not return a thread id");
+    if (typeof result.model === "string") thread.model = result.model;
     if (result.serviceTier !== undefined) thread.serviceTier = result.serviceTier;
+    if (result.reasoningEffort !== undefined) thread.reasoningEffort = result.reasoningEffort;
     observedThreadId = thread.id;
     materializationStage = "thread_start_observed";
     if (reservation) {
@@ -1254,7 +1325,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       });
     }
     this.emitEvent({ kind: "session.created", harness: "codex", sessionId: thread.id, status: "idle" });
-    return this.toSession(thread);
+    const session = this.toSession(thread);
+    return { ...session, meta: { ...session.meta, settingsDecision: decision, effectiveSettings: observedSettings(result) } };
     } catch (error) {
       if (reservation && this.integratorSessionBindingStore) {
         await this.integratorSessionBindingStore.record({
@@ -1414,6 +1486,27 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     return this.rawTranscriptAdapter.getRawTranscript(id);
   }
 
+  async getCodexHistoryPage(id: string, limit: number, cursor?: string): Promise<CodexHistoryPage | null> {
+    if (!(await this.canReadProjectHistory(id))) return null;
+    if (cursor?.startsWith("rollout.")) return this.rawTranscriptAdapter.getCodexHistoryPage(id, limit, cursor);
+    if (cursor !== undefined && !cursor.startsWith("native.")) throw new Error("Invalid Codex history cursor");
+    await this.ensureReady();
+    try {
+      const page = await this.request("thread/items/list", {
+        threadId: id, limit, sortDirection: "desc",
+        ...(cursor === undefined ? {} : { cursor: cursor.slice("native.".length) }),
+      }) as Extract<CodexHistoryPage, { data: unknown }>;
+      // A native cursor is opaque, including one that happens to start with "rollout.".
+      return { ...page, nextCursor: typeof page.nextCursor === "string" && page.nextCursor
+        ? `native.${page.nextCursor}` : page.nextCursor };
+    } catch (error) {
+      // Legacy rollouts do not implement item pagination. Never feed a native
+      // continuation into a different history source.
+      if (cursor !== undefined || !(error instanceof CodexRpcError) || error.code !== -32601) throw error;
+      return this.rawTranscriptAdapter.getCodexHistoryPage(id, limit);
+    }
+  }
+
   /** Project history is readable only for a thread admitted by this adapter
    * instance while its bound root identity still matches. */
   private async canReadProjectHistory(id: string): Promise<boolean> {
@@ -1568,6 +1661,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     if (this.projectRuntimePolicy && options.model && options.model !== this.projectRuntimePolicy.modelId) {
       return { ok: false, nonRetryable: true, error: `project-scoped Codex is pinned to ${this.projectRuntimePolicy.modelId}` };
     }
+    if (this.fleetCodexHealth) {
+      const error = healthError(await readCodexHealth(this.fleetCodexHealth));
+      if (error) return {ok:false, admitted:false, notSubmitted:true, error};
+    }
     if (options.activeTurnOnly && !this.socketPath && !this.isReady()) return {ok:false,notSubmitted:true,nonRetryable:true,error:"Current-turn transport is unavailable; coordination was not delivered"};
     await this.ensureReady();
     this.assertLifecycleActive();
@@ -1609,7 +1706,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         const result = await this.request("turn/steer", {
           threadId: id,
           expectedTurnId,
-          input: [{ type: "text", text: options.message }, ...(options.images ?? []).map((image) => ({ type: "localImage", path: image.path }))],
+          input: [{ type: "text", text: options.message }, ...(options.images ?? []).map((image) => image.kind === "file"
+            ? { type: "mention", name: image.fileName, path: image.path }
+            : { type: "localImage", path: image.path })],
         }, "turn/steer", this.requestTimeoutMs, options.origin === "human" && Number.isFinite(options.humanRequestedAt)) as { turnId?: string };
         if (result.turnId !== expectedTurnId) {
           return { ok: false, admitted: true, nonRetryable: true, error: "Codex steer receipt did not match the verified active turn; do not retry" };
@@ -1650,6 +1749,19 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       return resumed;
     }
 
+    const thread = this.threads.get(id);
+    const model = this.projectRuntimePolicy?.modelId ?? options.model ?? thread?.model ?? session.model;
+    const sessionTier = codexSessionServiceTier(thread?.serviceTier);
+    let decision;
+    try {
+      const policy = await this.chooseTaskSettings(model ?? undefined, options, options.message, false, id);
+      decision = turnDecision(policy, options, {
+        model: this.projectRuntimePolicy?.modelId ?? thread?.model ?? session.model,
+        reasoningEffort: thread?.reasoningEffort, serviceTier: sessionTier,
+      });
+    } catch (error) {
+      return { ok: false, notSubmitted: true, nonRetryable: true, error: (error as Error).message };
+    }
     const completion = options.queue || options.steer === true ? undefined : this.waitForCompletion(id);
     const generatedPrompt = options.origin !== "human";
     if (generatedPrompt) {
@@ -1663,8 +1775,14 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     try {
       const result = await this.request("turn/start", {
         threadId: id,
-        input: [{ type: "text", text: options.message }, ...(options.images ?? []).map((image) => ({ type: "localImage", path: image.path }))],
-        model: this.projectRuntimePolicy?.modelId ?? options.model ?? session.model ?? null,
+        input: [{ type: "text", text: options.message }, ...(options.images ?? []).map((image) => image.kind === "file"
+          ? { type: "mention", name: image.fileName, path: image.path }
+          : { type: "localImage", path: image.path })],
+        model: decision.model,
+        ...(decision.reasoningEffort && { effort: decision.reasoningEffort }),
+        ...(options.serviceTier
+          ? {serviceTier: decision.serviceTier === "fast" ? "fast" : "default"}
+          : {serviceTierForTurn: decision.serviceTier === "fast" ? "fast" : "default"}),
         ...(this.projectRuntimePolicy ? codexProjectTurnParams(this.projectRuntimePolicy) : {}),
       }, "turn/start", this.requestTimeoutMs, options.origin === "human" && Number.isFinite(options.humanRequestedAt)) as { turn?: { id?: string; status?: string } };
       const turnId = result.turn?.id;
@@ -1707,9 +1825,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       }
       if (turnId && result.turn?.status === "inProgress") this.activeTurns.set(id, turnId);
       release(); // Waiting for a sync reply must not block another current-turn steer.
-      if (!completion) return { ok: true, admitted: true, turnId, ...(options.inputId ? { inputId: options.inputId } : {}) };
+      if (!completion) return { ok: true, settingsDecision: decision, admitted: true, turnId, ...(options.inputId ? { inputId: options.inputId } : {}) };
       const completed = await completion;
-      return { ...completed, admitted: true, turnId, ...(options.inputId ? { inputId: options.inputId } : {}),
+      return { ...completed, settingsDecision: decision, admitted: true, turnId, ...(options.inputId ? { inputId: options.inputId } : {}),
         ...(!completed.ok ? { nonRetryable: true } : {}) };
     } catch (error) {
       if (completion) this.clearCompletion(id);
@@ -1763,6 +1881,41 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
+  }
+
+  private readonly lastAssistantItems = new Map<string, {turnId: string; itemId?: string; text: string; questions?: boolean}>();
+
+  private completionState(id: string, turn: Record<string, unknown>): CodexTurnState | null {
+    if (typeof turn.id !== "string" || !turn.id) return null;
+    const item = Array.isArray(turn.items)
+      ? [...turn.items].reverse().find(item => item?.type === "agentMessage") : undefined;
+    const saved = this.lastAssistantItems.get(id);
+    const cached = saved?.turnId === turn.id ? saved : undefined;
+    const hasQuestions = item ? Boolean(item.questions?.length) : cached?.questions;
+    let outcome: CodexTurnState["outcome"];
+    switch (turn.status) {
+      case "inProgress": outcome = null; break;
+      case "failed": outcome = "failed"; break;
+      case "interrupted": outcome = "stopped"; break;
+      case "completed": outcome = hasQuestions ? "needs_input" : "completed"; break;
+      default: return null;
+    }
+    const text = typeof item?.text === "string" ? item.text : cached?.text;
+    const parentThreadId = this.threads.get(id)?.parentThreadId;
+    return {
+      sessionId: id, turnId: turn.id, ...(parentThreadId ? {parentThreadId} : {}),
+      state: outcome ? "finished" : "running", outcome,
+      finishedAt: outcome ? threadTimestamp(turn.completedAt as string | number) ?? new Date().toISOString() : null,
+      lastAssistantMessage: outcome && text ? redactSensitive(text.trim()).slice(0, 240) : null,
+    };
+  }
+
+  async readCompletionState(id: string): Promise<CodexTurnState | null> {
+    if (!await this.canReadProjectHistory(id)) return null;
+    await this.ensureReady();
+    const result = await this.request("thread/turns/list", {threadId: id, limit: 1, sortDirection: "desc", itemsView: "summary"},
+      "completion_status", 2000) as {data?: Record<string, unknown>[]};
+    return result.data?.[0] ? this.completionState(id, result.data[0]) : null;
   }
 
   /** One native summary page proves the current latest turn without scanning its rollout. */
@@ -2075,13 +2228,15 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         excludeTurns: true,
         ...(storedProvider ? { modelProvider: storedProvider } : {}),
         ...(this.projectRuntimePolicy ? codexProjectResumeParams(this.projectRuntimePolicy) : {}),
-      }, humanReserve) as { thread?: CodexThread } & CodexThreadPermissionState;
+      }, humanReserve) as SettingsSnapshot;
       if (!result.thread?.id) throw new Error("Codex thread/resume did not return a thread id");
       if (result.thread.id !== id) throw new Error(`Codex thread/resume returned a different thread id (${result.thread.id})`);
       if (result.serviceTier !== undefined) result.thread.serviceTier = result.serviceTier;
+      if (result.reasoningEffort !== undefined) result.thread.reasoningEffort = result.reasoningEffort;
       if (this.projectRuntimePolicy && !codexProjectPermissionObserved(result, this.projectRuntimePolicy)) {
         throw new Error("Codex resume did not confirm the project permission profile and exact runtime root");
       }
+      if (typeof result.model === "string") result.thread.model = result.model;
       this.threads.set(id, result.thread);
       return { ok: true };
     } catch (error) {
@@ -2127,6 +2282,21 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
+  }
+
+  async getSessionSettings(sessionId: string) {
+    await this.ensureReady();
+    if (this.projectRuntimePolicy && !this.projectThreadIds.has(sessionId)) throw new Error("Foreign project thread");
+    const generation = this.transportGeneration;
+    const loaded = await this.request("thread/loaded/list", {}) as { data?: string[] };
+    if (!loaded.data?.includes(sessionId)) throw new Error("Session settings unavailable: thread is not loaded");
+    const read = await this.request("thread/read", { threadId: sessionId, includeTurns: false }) as SettingsSnapshot;
+    if (read.thread?.id !== sessionId || !read.thread.modelProvider || generation !== this.transportGeneration)
+      throw new Error("Session settings unavailable: native identity or provider unconfirmed");
+    const snapshot = await this.resumeNativeThread(sessionId, { threadId: sessionId, excludeTurns: true, modelProvider: read.thread.modelProvider,
+      ...(this.projectRuntimePolicy && codexProjectResumeParams(this.projectRuntimePolicy)) }, false, false) as SettingsSnapshot;
+    if (snapshot.thread?.id !== sessionId || generation !== this.transportGeneration) throw new Error("Session settings snapshot identity changed");
+    return observedSettings(snapshot);
   }
 
   async getServiceTier(sessionId: string): Promise<SessionServiceTierState> {
@@ -2223,18 +2393,18 @@ export class CodexAppServerAdapter implements HarnessAdapter {
         model,
         ...(this.threads.get(sessionId)?.modelProvider ? { modelProvider: this.threads.get(sessionId)!.modelProvider } : {}),
         ...(this.projectRuntimePolicy ? codexProjectResumeParams(this.projectRuntimePolicy) : {}),
-      }) as { thread?: CodexThread } & CodexThreadPermissionState;
+      }) as SettingsSnapshot;
       if (result.thread && result.serviceTier !== undefined) result.thread.serviceTier = result.serviceTier;
       if (this.projectRuntimePolicy && !codexProjectPermissionObserved(result, this.projectRuntimePolicy)) {
         throw new Error("Codex model switch did not confirm the project permission profile and exact runtime root");
       }
-      const thread = result.thread || this.threads.get(sessionId);
-      if (thread) {
-        thread.model = model;
-        this.threads.set(sessionId, thread);
-      }
+      if (result.thread?.id !== sessionId) throw new Error("Model change returned no matching native thread");
+      const effectiveSettings = observedSettings(result);
+      result.thread.model = effectiveSettings.model;
+      this.threads.set(sessionId, result.thread);
+      if (effectiveSettings.model !== model) return { ok: false, effectiveSettings, error: "Requested model was not confirmed by Codex" };
       this.emitEvent({ kind: "model.changed", harness: "codex", sessionId, data: { model } });
-      return { ok: true };
+      return { ok: true, effectiveSettings };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
     }
@@ -2280,27 +2450,61 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     return this.rawTranscriptAdapter.getFirstUserMessage(id);
   }
 
-  async listModels(): Promise<string[]> {
-    // Explicit operator overrides stay supported. The default must follow the
-    // same native client that will execute the selected model, not old constants.
-    if (this.modelIds.length) return [...this.modelIds];
+  async readModelCatalog(_signal?: AbortSignal, forceRefresh = false) {
+    if (this.modelIds.length) return { source: "config" as const, models: identifiers(this.modelIds) };
+    if (forceRefresh && this.polls.get("models")?.next !== Infinity) this.polls.delete("models");
+    return { source: "live" as const, models: parseCodexModelList({data: await this.nativeModelCatalog()}) };
+  }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
+
+  private async chooseTaskSettings(model: string | undefined, options: TaskOptions, text: string, useDefault = false, threadId?: string) {
+    const task = options.taskClass ?? classifyTask(text);
+    // A plain legacy send has no caller-selected policy input. Keep its
+    // admission path free of model discovery so quota and transport failures
+    // are decided before any auxiliary native RPC. Classified or explicit
+    // requests still load capabilities for the effort/tier policy.
+    const needsCapabilities = options.taskClass !== undefined || options.reasoningEffort !== undefined
+      || options.serviceTier !== undefined || options.latencySensitive === true;
+    if (!needsCapabilities) return chooseSettings(options, task, undefined, false);
+    // A pinned project lifecycle operation without task settings needs no discovery RPC.
+    if (this.projectRuntimePolicy && options.taskClass === undefined && options.reasoningEffort === undefined
+      && options.serviceTier === undefined && options.latencySensitive === undefined) {
+      return chooseSettings(options, task, undefined, false);
+    }
+    const catalog = await this.nativeModelCatalog().catch(() => []);
+    const capability = model ? catalog.find(row => row.model === model || row.id === model) : useDefault ? catalog.find(row => row.isDefault) : undefined;
+    const candidate = chooseSettings(options, task, capability, true);
+    if (candidate.serviceTier === "normal") return candidate;
+    const operation = threadId ? "turn/start" : "thread/start";
+    if (codexQuotaExemptModel(model) || await this.subscriptionIndependentRoute(operation, {threadId}))
+      return chooseSettings(options, task, capability, false);
+    const quota = await checkCodexQuota(this.quotaReader ?? (() => this.request("account/rateLimits/read", {})));
+    return chooseSettings(options, task, capability, quota.decision.reason === "reserve_available");
+  }
+
+  private async nativeModelCatalog(): Promise<ModelCapability[]> {
     await this.ensureReady();
-    const rows: Array<{model: string; isDefault: boolean}> = [];
+    return this.poll("models", 30_000, () => this.readNativeModelPageSequence());
+  }
+
+  private async readNativeModelPageSequence(): Promise<ModelCapability[]> {
+    const rows: ModelCapability[] = [];
     const cursors = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
       const result = await this.request("model/list", {
         limit: 100, includeHidden: false, ...(cursor ? {cursor} : {}),
-      }) as {data?: Array<{model?: unknown; id?: unknown; hidden?: boolean; isDefault?: boolean}>; nextCursor?: string | null};
+      }) as {data?: ModelCapability[]; nextCursor?: string | null};
       if (!result || !Array.isArray(result.data)) throw new Error("Native Codex model catalog is unavailable or malformed");
       for (const item of result.data) {
         if (!item || item.hidden) continue;
         const model = typeof item.model === "string" ? item.model : item.id;
-        if (typeof model === "string" && model.trim()) rows.push({model, isDefault: item.isDefault === true});
+        if (typeof model === "string" && model.trim()) rows.push({...item, model});
       }
       if (!result.nextCursor) {
-        rows.sort((a,b)=>Number(b.isDefault)-Number(a.isDefault));
-        return [...new Set(rows.map(row=>row.model))];
+        rows.sort((a,b)=>Number(!!b.isDefault)-Number(!!a.isDefault));
+        return rows;
       }
       if (typeof result.nextCursor !== "string" || cursors.has(result.nextCursor)) throw new Error("Native Codex model catalog repeated or malformed cursor");
       cursor = result.nextCursor;
@@ -2465,7 +2669,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
   async getPermissionState(sessionId: string): Promise<import("../types/index.js").HarnessPermissionState | null> {
     try {
       await this.ensureReady();
-      const observed = await this.request("thread/read", { threadId: sessionId, includeTurns: false }) as { thread?: CodexThread } & CodexThreadPermissionState;
+      const observed = await this.request("thread/read", { threadId: sessionId, includeTurns: false }) as SettingsSnapshot;
       if (observed.thread?.id !== sessionId) return null;
       this.threads.set(sessionId, observed.thread);
       const ownerState = this.ownedPermissionThreads.get(sessionId);
@@ -3034,6 +3238,7 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
   private beginTransportGeneration(): void {
     this.transportGeneration++;
+    this.polls.clear();
     this.trustedAdmission.forget();
     this.invalidateOwnedPermissionThreads();
   }
@@ -3113,6 +3318,42 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     } catch { return false; }
   }
 
+  /** The provider routes declared by the Codex configuration of this app-server.
+   * The file is the same one the app-server child reads; a route it does not
+   * declare stays unproven and keeps the subscription guard. */
+  private async codexProviderRoutes(): Promise<CodexProviderRoutes> {
+    const cached = this.providerRoutesCache;
+    if (cached && Date.now() - cached.at < 60_000) return cached.routes;
+    let routes: CodexProviderRoutes = { baseUrls: {} };
+    try {
+      routes = parseCodexProviderRoutes(await readFile(join(this.appServerDataHome, "config.toml"), "utf8"));
+    } catch { /* an unreadable configuration keeps the guard fully applied */ }
+    this.providerRoutesCache = { at: Date.now(), routes };
+    return routes;
+  }
+
+  /** The reserve guard protects the official OpenAI Codex subscription. A thread
+   * pinned to a configured third-party provider route is billed by that route,
+   * so the subscription quota is not its budget and must not block it. The route
+   * is proven from the native thread and the Codex configuration; an unproven
+   * route keeps the guard. */
+  private async subscriptionIndependentRoute(method: string, params: unknown): Promise<boolean> {
+    try {
+      const scoped = params as { threadId?: unknown; modelProvider?: unknown };
+      const routes = await this.codexProviderRoutes();
+      let providerId = typeof scoped.modelProvider === "string" ? scoped.modelProvider : undefined;
+      if (!providerId && typeof scoped.threadId === "string") providerId = this.threads.get(scoped.threadId)?.modelProvider;
+      // A fresh thread inherits the configured default provider; an existing
+      // thread without a pinned provider stays unproven.
+      if (!providerId && method === "thread/start") providerId = routes.defaultProviderId;
+      if (!providerId) return false;
+      return subscriptionIndependentProviderId(routes, providerId) !== undefined;
+    } catch {
+      // An unreadable route is not a proven route: the guard stays.
+      return false;
+    }
+  }
+
   private async request(method: string, params: unknown, stage = method, timeoutMs = this.requestTimeoutMs, humanReserve = false, beforeWrite?: () => void): Promise<unknown> {
     try { this.assertLifecycleActive(); }
     catch (error) { return Promise.reject(error); }
@@ -3124,7 +3365,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       const model = typeof scoped?.model === "string" ? scoped.model
         : typeof scoped?.threadId === "string" ? this.threads.get(scoped.threadId)?.model
         : method === "thread/start" ? await this.defaultCodexModel() : undefined;
-      if (!codexQuotaExemptModel(model) && !await this.ownedLocalProviderOperation(method, params)) {
+      if (!codexQuotaExemptModel(model) && !await this.ownedLocalProviderOperation(method, params)
+          && !await this.subscriptionIndependentRoute(method, params)) {
         await assertCodexQuota(method, this.quotaReader ?? (() => this.request("account/rateLimits/read", {})), true, ["thread/resume", "turn/start", "turn/steer"].includes(method) && humanReserve);
       }
       this.assertLifecycleActive();
@@ -3294,13 +3536,19 @@ export class CodexAppServerAdapter implements HarnessAdapter {
           this.settleCompletion(threadId);
         }
       }
-      this.emitEvent({ kind: "turn.started", harness: "codex", sessionId: threadId, nativeType: message.method, status: "running", data: { turnId: turn?.id } });
+      this.emitEvent({ kind: "turn.started", harness: "codex", sessionId: threadId, nativeType: message.method, status: "running", data: { turnId: turn?.id },
+        completionState: turn?.id ? this.completionState(threadId, {id: turn.id, status:"inProgress"}) ?? undefined : undefined });
     }
     if (message.method === "item/agentMessage/delta" && threadId && typeof params.delta === "string") {
       const thread = this.threads.get(threadId);
       if (thread) thread.preview = params.delta;
       const turnId = typeof params.turnId === "string" ? params.turnId : undefined;
       const itemId = typeof params.itemId === "string" ? params.itemId : undefined;
+      if (turnId && itemId) {
+        const previous = this.lastAssistantItems.get(threadId);
+        const prefix = previous?.turnId === turnId && previous.itemId === itemId ? previous.text : "";
+        this.lastAssistantItems.set(threadId, {turnId, itemId, text: (prefix + params.delta).slice(0, 512)});
+      }
       if (this.projectRuntimePolicy && this.projectThreadIds.has(threadId) && turnId) {
         this.recordProjectAssistantDelta(threadId, turnId, itemId, params.delta);
       }
@@ -3309,6 +3557,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     if (message.method === "item/completed" && threadId && typeof params.turnId === "string"
       && params.item && typeof params.item === "object") {
       const item = params.item as Record<string, unknown>;
+      if (item.type === "agentMessage" && typeof item.text === "string") {
+        this.lastAssistantItems.set(threadId, {turnId: params.turnId, text: redactSensitive(item.text.trim()).slice(0, 240),
+          questions: Array.isArray(item.questions) && item.questions.length > 0});
+      }
       const questions = item.type === "agentMessage" && item.phase === "final_answer"
         ? codexAsyncUserInputQuestions(item.questions) : null;
       if (questions && typeof item.id === "string" && item.id) {
@@ -3333,7 +3585,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       this.eventStartedTurns.delete(threadId);
       this.activeTurns.delete(threadId);
       const completedTurn = params.turn as { id?: string; status?: string; completedAt?: string | number } | undefined;
+      let completionState: CodexTurnState | null = null;
       if (completedTurn?.id && completedTurn.status) {
+        completionState = this.completionState(threadId, completedTurn);
         this.unavailableNativeTurnStates.delete(threadId);
         const quotaFailure = codexTerminalQuotaEvidence(completedTurn, this.threads.get(threadId)?.model);
         const capacityFailure = codexTerminalCapacityEvidence(completedTurn, this.threads.get(threadId)?.model);
@@ -3365,6 +3619,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
           status: "idle",
           data: { automationStop, turnId: completedTurn.id },
         });
+        if (completionState?.state === "finished") {
+          this.emitEvent({kind: "session.updated", harness: "codex", sessionId: threadId, completionState});
+          if (this.lastAssistantItems.get(threadId)?.turnId === completedTurn.id) this.lastAssistantItems.delete(threadId);
+        }
       } else {
         const emitCompleted = () => {
           const state = this.lastNativeTurns.get(threadId);
@@ -3377,6 +3635,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
               ...(state.quotaFailure ? { quotaFailure: state.quotaFailure, inputId: state.inputId } : {}),
               ...(state.capacityFailure ? { capacityFailure: state.capacityFailure } : {}) },
           });
+          if (completionState?.state === "finished") {
+            this.emitEvent({kind: "session.updated", harness: "codex", sessionId: threadId, completionState});
+            if (this.lastAssistantItems.get(threadId)?.turnId === completedTurn?.id) this.lastAssistantItems.delete(threadId);
+          }
         };
         if (completedTurn?.status === "failed" && completedTurn.id && !this.lastNativeTurns.get(threadId)?.quotaFailure) {
           // Settle the app-server completion immediately below; defer only the

@@ -1,0 +1,102 @@
+//! Mount only inside the authenticated local owner cabinet.
+mod automation;
+mod common;
+mod connection_settings;
+mod connections;
+mod diagnostics;
+mod document;
+mod hooks;
+mod jobs;
+mod settings;
+use axum::{
+    Json, Router,
+    extract::Request,
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use std::path::PathBuf;
+
+use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
+use std::sync::Arc;
+
+pub fn routes(
+    home: PathBuf,
+    host: String,
+    server: Arc<ScopedTaskServer>,
+    harness: String,
+) -> Router {
+    let indexing_path = std::env::var_os("AGENT_HERDER_INDEXING_SETTINGS")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state/agent-herder/indexing-settings.json"));
+    Router::new()
+        .route(
+            "/api/settings/background-indexing",
+            get(settings::get).put(settings::set),
+        )
+        .with_state(indexing_path)
+        .merge(automation::routes(
+            home.clone(),
+            host.clone(),
+            server.clone(),
+            harness,
+        ))
+        .merge(connection_settings::routes(home.clone(), host.clone()))
+        .merge(hooks::routes(home.clone(), host.clone()))
+        .merge(jobs::routes(home.clone(), host.clone(), server.clone()))
+        .merge(document::routes(home.clone(), host.clone()))
+        .merge(common::routes(home.clone(), host.clone()))
+        .merge(connections::routes(
+            home.clone(),
+            host.clone(),
+            server.clone(),
+        ))
+        .merge(diagnostics::routes(home, host, server))
+        .layer(middleware::from_fn(mutation_origin))
+}
+
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<Uri>().ok())
+    else {
+        return false;
+    };
+    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    origin
+        .authority()
+        .is_some_and(|a| a.as_str().eq_ignore_ascii_case(host))
+        && (origin.scheme_str() == Some("https")
+            || (origin.scheme_str() == Some("http")
+                && matches!(origin.host(), Some("localhost" | "127.0.0.1" | "[::1]"))))
+}
+
+async fn mutation_origin(request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    let requires_origin = path == "/api/settings"
+        || path.starts_with("/api/settings/")
+        || path == "/api/mcp-connection";
+    let native_runtime_write = path == "/api/harness-runtime"
+        && !request.headers().contains_key(header::ORIGIN)
+        && !request
+            .extensions()
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().to_canonical().is_loopback());
+    if matches!(
+        *request.method(),
+        Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+    ) && ((requires_origin && !same_origin(request.headers())) || native_runtime_write)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"ok":false,"error":"Изменение доступно из своего кабинета"})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}

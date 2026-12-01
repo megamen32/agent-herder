@@ -1,3 +1,4 @@
+import { createCatalogCache } from "./model-catalog/cache.js";
 import { processWaitBlocks, type ProcessWaitSource } from "./process-wait-gate.js";
 import type { RecoveryAdmission, RecoveryAdmissionGate } from "./autopilot/recovery-admission.js";
 import { getHarnessRuntimeCapabilities } from "./types/harness-runtime.js";
@@ -34,6 +35,7 @@ import { LineageStore, type LineageRecord } from "./lineage-store.js";
 import { ModelsDevPricing } from "./model-pricing.js";
 import { coordinationNotes, type WorkspaceDeclaration, type WorkspaceObservation } from "./coordination-notes.js";
 import { herderEvents, type HerderEventBus } from "./herder-events.js";
+import { recordCodexTurn } from "./session-completion.js";
 import { createNativeTurnReceiptPublisher } from "./native-turn-receipts.js";
 import { adapterResourceUri, sessionMessagesResourceUri, sessionResourceUri } from "./herder-resource-uris.js";
 import { harnessEventHealth, type HarnessEventHealthRegistry } from "./harness-event-health.js";
@@ -69,6 +71,7 @@ export interface SpawnRecordInput {
 }
 
 export interface SessionSupervisorOptions {
+  catalog?: ReturnType<typeof createCatalogCache>;
   processWaits?: ProcessWaitSource;
   humanStopStore?: HumanStopStore;
   /** How long a snapshot may be served before a background refresh starts. */
@@ -106,6 +109,9 @@ interface SessionSnapshot {
 }
 
 export interface HarnessModelCache {
+  source?: "live" | "config" | "unavailable";
+  observedAtMs?: number;
+  error?: string;
   harness: string;
   models: string[];
   refreshedAt: string | null;
@@ -142,9 +148,7 @@ export class SessionSupervisor {
   /** How long a served projection may stay before the ledger is read again. */
   private readonly projectionTtlMs = 1_500;
   private sessionRefresh: Promise<void> | null = null;
-  private readonly modelCacheTtlMs = 15 * 60_000;
-  private readonly modelCache = new Map<string, { models: string[]; refreshedAt: number }>();
-  private readonly modelRefreshes = new Map<string, Promise<void>>();
+  readonly catalog: ReturnType<typeof createCatalogCache>;
   private readonly pricing = new ModelsDevPricing();
   private readonly events: HerderEventBus;
   private readonly eventHealth: HarnessEventHealthRegistry;
@@ -168,6 +172,7 @@ export class SessionSupervisor {
     private readonly lineage = new LineageStore(defaultLineagePath()),
     options: SessionSupervisorOptions = {},
   ) {
+    this.catalog = options.catalog ?? createCatalogCache();
     this.sessionCacheTtlMs = Math.max(0, options.sessionCacheTtlMs ?? 10_000);
     this.events = options.events ?? herderEvents;
     this.eventHealth = options.eventHealth ?? harnessEventHealth;
@@ -485,11 +490,9 @@ export class SessionSupervisor {
     const previous = this.sessionSnapshot?.sessions;
     this.sessionRefresh = this.readSessionSnapshot()
       .then((sessions) => {
-        this.seedModelCacheFromSessions(sessions);
         const observedAt = Date.now();
         this.sessionSnapshot = { sessions, refreshedAt: observedAt, observedAt };
         if (previous) this.publishSnapshotDiff(previous, sessions);
-        this.refreshStaleModelCaches();
         // The declared work places of the new snapshot are read in the
         // background: the snapshot itself never waits for the ledger.
         void this.refreshProjection();
@@ -622,7 +625,7 @@ export class SessionSupervisor {
       const runtimeCaps = getHarnessRuntimeCapabilities(direct);
       const humanStopHeld = session && runtimeCaps.humanStopObserver ? await this.humanStops.observe(session) : false;
       const modelOptions = includeModelOptions === false || runtimeCaps.browserChat
-        ? [] : direct.listModels ? await direct.listModels() : [];
+        ? [] : (await this.getModels(harness)).models;
       return session
         ? { ...session, meta: { ...session.meta, humanStopHeld, provider: harness, controlCapabilities: getHarnessCapabilities(direct), modelOptions } }
         : null;
@@ -631,7 +634,7 @@ export class SessionSupervisor {
       if (adapter.type !== harness) continue;
       const session = await read(adapter);
       if (session) {
-        const modelOptions = adapter.listModels ? await adapter.listModels() : [];
+        const modelOptions = (await this.getModels(harness)).models;
         return { ...session, meta: { ...session.meta, provider: harness, controlCapabilities: getHarnessCapabilities(adapter), modelOptions } };
       }
     }
@@ -639,66 +642,11 @@ export class SessionSupervisor {
   }
 
   async getModels(harness: string): Promise<HarnessModelCache> {
-    if (!this.sessionSnapshot) await this.listSessions();
-    const cached = this.modelCache.get(harness);
-    const stale = !cached || Date.now() - cached.refreshedAt >= this.modelCacheTtlMs;
-    if (stale) void this.refreshModels(harness).catch(() => undefined);
-    const current = this.modelCache.get(harness);
+    const result = await this.catalog(this.adapters.get(harness) ?? {type: harness});
     return {
-      harness,
-      models: current?.models ?? [],
-      refreshedAt: current ? new Date(current.refreshedAt).toISOString() : null,
-      stale,
-      refreshing: this.modelRefreshes.has(harness),
+      ...result, models: result.models.map(entry => entry.id),
+      refreshedAt: new Date(result.observedAtMs).toISOString(), stale: false, refreshing: false,
     };
-  }
-
-  private refreshStaleModelCaches(): void {
-    const now = Date.now();
-    for (const [harness, adapter] of this.adapters) {
-      if (!adapter.listModels) continue;
-      const cached = this.modelCache.get(harness);
-      if (!cached || now - cached.refreshedAt >= this.modelCacheTtlMs) {
-        void this.refreshModels(harness).catch(() => undefined);
-      }
-    }
-  }
-
-  private refreshModels(harness: string): Promise<void> {
-    const existing = this.modelRefreshes.get(harness);
-    if (existing) return existing;
-    const adapter = this.adapters.get(harness);
-    if (!adapter?.listModels) return Promise.resolve();
-    const refresh = adapter.listModels()
-      .then((nativeModels) => {
-        const cached = this.modelCache.get(harness)?.models ?? [];
-        const models = [...new Set([...cached, ...nativeModels.filter(Boolean)])];
-        this.modelCache.set(harness, { models, refreshedAt: Date.now() });
-      })
-      .finally(() => { this.modelRefreshes.delete(harness); });
-    this.modelRefreshes.set(harness, refresh);
-    return refresh;
-  }
-
-  private seedModelCacheFromSessions(sessions: AgentSession[]): void {
-    const grouped = new Map<string, Array<{ model: string; at: number }>>();
-    for (const session of sessions) {
-      const model = session.model?.trim();
-      if (!model || (model.startsWith("<") && model.endsWith(">"))) continue;
-      const at = Date.parse(session.lastActivity);
-      const rows = grouped.get(session.harness) ?? [];
-      rows.push({ model, at: Number.isFinite(at) ? at : 0 });
-      grouped.set(session.harness, rows);
-    }
-    for (const [harness, rows] of grouped) {
-      rows.sort((a, b) => b.at - a.at);
-      const historical = [...new Set(rows.map((row) => row.model))];
-      const cached = this.modelCache.get(harness);
-      this.modelCache.set(harness, {
-        models: [...new Set([...historical, ...(cached?.models ?? [])])],
-        refreshedAt: cached?.refreshedAt ?? 0,
-      });
-    }
   }
 
   async sendMessage(harness: string, id: string, options: SendMessageOptions, expectedCwd?: string): Promise<SendMessageResult & { sessionId?: string; delivery?: "deferred" }> {
@@ -782,12 +730,12 @@ export class SessionSupervisor {
     return result;
   }
 
-  async stopSession(harness: string, id: string): Promise<{ ok: boolean; error?: string }> {
+  async stopSession(harness: string, id: string, inputId?: string): Promise<ControlResult> {
     await this.holdExplicitStop(harness, id);
     const adapter = this.requireAdapter(harness);
     const session = (harness === "codex" || harness === "zcode") ? await adapter.getSession(id) : null;
     const alreadyStopped = session && !session.needsPermission && (session.status === "idle" || session.status === "stopped");
-    const result = alreadyStopped ? { ok: true } : await adapter.stopSession(id);
+    const result = alreadyStopped ? { ok: true } : await adapter.stopSession(id, inputId);
     if (result.ok) {
       await this.unfinishedSessions?.forget(harness, id);
       this.publishSessionChanged(harness, id, "changed");
@@ -808,11 +756,11 @@ export class SessionSupervisor {
     return result;
   }
 
-  async cancelTurn(harness: string, id: string): Promise<{ ok: boolean; error?: string }> {
+  async cancelTurn(harness: string, id: string, inputId?: string): Promise<ControlResult> {
     await this.holdExplicitStop(harness, id);
     const adapter = this.requireAdapter(harness);
     const result = adapter.cancelTurn
-      ? await adapter.cancelTurn(id)
+      ? await adapter.cancelTurn(id, inputId)
       : { ok: false, error: `${adapter.name} does not expose native turn cancellation` };
     if (result.ok) {
       await this.unfinishedSessions?.forget(harness, id);
@@ -1294,6 +1242,7 @@ export class SessionSupervisor {
 
   private handleHarnessEvent(provider: string, event: HarnessEvent): void {
     const at = event.at ?? new Date().toISOString();
+    if (event.completionState) recordCodexTurn(this.events, event.completionState);
     if (event.kind === "process.disconnected") {
       this.eventHealth.disconnected(provider, typeof event.data?.error === "string" ? event.data.error : undefined);
     } else {

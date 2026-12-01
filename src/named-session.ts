@@ -1,9 +1,10 @@
+import { taskOptions, type TaskOptions, type SettingsDecision } from "./effort-tier-policy.js";
 import { mkdir, open, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import lockfile from "proper-lockfile";
-import type { AgentSession, CodexServiceTier, HarnessAdapter } from "./types/index.js";
+import type { AgentSession, ClaudeCreateSettings, CodexServiceTier, HarnessAdapter, EffectiveSessionSettings } from "./types/common.js";
 import { coordinationNotes } from "./coordination-notes.js";
 import { deferredMessages, isBusyCodexWriter, parkForDelivery, withDeferred } from "./deferred-messages.js";
 import { getHumanStopStore } from "./human-stop-store.js";
@@ -23,7 +24,8 @@ import { resolveAutopilotStateDir } from "./autopilot/state-dir.js";
 
 export type NamedSessionMode = "queue" | "sync";
 
-export interface NamedSessionRequest {
+export interface NamedSessionRequest extends ClaudeCreateSettings, TaskOptions {
+  sender?: { hostId: string; harness: string; nativeSessionId: string };
   healthRecovery?: boolean;
   requireSourceHostId?: boolean;
   sourceSessions?: Array<{ harness: string; sessionId: string; hostId?: string }>;
@@ -51,6 +53,10 @@ export interface NewOrResumeNamedSessionRequest extends NamedSessionRequest {
 }
 
 export interface NamedSessionResult {
+  settingsDecision?: SettingsDecision;
+  alreadyExisted?: boolean;
+  ready?: boolean;
+  effectiveSettings?: EffectiveSessionSettings | null;
   coalesced?: boolean;
   ok: boolean;
   created: boolean;
@@ -164,6 +170,7 @@ type NamedSessionBinding = {
   sessionId: string;
   title?: string;
   updatedAt: string;
+  parent?: { hostId: string; harness: string; nativeSessionId: string };
 };
 
 type NamedSessionBindingFile = { version: 1; bindings: NamedSessionBinding[] };
@@ -189,12 +196,16 @@ class NamedSessionBindingStore {
     return file.bindings.find((binding) => binding.harness === harness && binding.cwd === cwd && binding.name === name);
   }
 
+  async all(): Promise<NamedSessionBinding[]> { return (await this.serial(() => this.read())).bindings; }
+
   async put(binding: NamedSessionBinding): Promise<void> {
     await this.serial(() => this.withFileLock(async () => {
       const file = await this.read();
       const index = file.bindings.findIndex((item) => item.harness === binding.harness && item.cwd === binding.cwd && item.name === binding.name);
       const existing = index < 0 ? undefined : file.bindings[index];
-      if (existing && existing.sessionId === binding.sessionId) return;
+      if (existing && existing.sessionId === binding.sessionId
+        && JSON.stringify(existing.parent) === JSON.stringify(binding.parent)
+        && existing.title === binding.title) return;
       if (index < 0) file.bindings.push(binding);
       else file.bindings[index] = binding;
       if (file.bindings.length > NAMED_SESSION_BINDING_LIMIT) file.bindings.splice(0, file.bindings.length - NAMED_SESSION_BINDING_LIMIT);
@@ -311,8 +322,8 @@ export async function createNamedSession(
   return withNamedSessionLock(request, async (normalized) => {
     const sourceError = await namedAutomationError(adapters, request, normalized);
     if (sourceError) return failed(normalized, sourceError, "not_attempted");
-    if (request.serviceTier !== undefined && normalized.harness !== "codex") {
-      return failed(normalized, "serviceTier is only supported for Codex sessions", "not_attempted");
+    if ((request.serviceTier !== undefined || request.reasoningEffort !== undefined) && normalized.harness !== "codex") {
+      return failed(normalized, "serviceTier / reasoningEffort is only supported for Codex sessions", "not_attempted");
     }
     const disarm = await automationDisarmRefusal(normalized, "explicit");
     if (disarm) return disarmFailed(normalized, disarm);
@@ -325,14 +336,37 @@ export async function createNamedSession(
     } catch (error) {
       return failed(normalized, (error as Error).message);
     }
-    if (matches.length > 0) {
+    if (matches.length === 1 && normalized.harness === "claude") {
+      const existing = await adapter.getSession(matches[0].id);
+      if (existing) {
+        const settings = existing.meta?.requestedSettings as (ClaudeCreateSettings & { model?: string }) | undefined;
+        for (const key of ["model", "effort", "thinkingBudget", "permissionMode"] as const) {
+          if (request[key] !== undefined && settings?.[key] !== request[key]) {
+            return failed(normalized, `Named Claude session exists with a different or unverified ${key}`, "not_attempted");
+          }
+        }
+        return { ...normalized, ok: true, created: false, alreadyExisted: true, sessionId: existing.id, model: existing.model,
+          ready: existing.meta?.ready === true, effectiveSettings: existing.meta?.effectiveSettings };
+      }
+      return failed(normalized, "Existing Claude session could not be verified", "not_attempted");
+    }
+    if (matches.length === 1) {
+      const session = matches[0]!;
+      const effectiveSettings = await adapter.getSessionSettings?.(session.id).catch(() => null);
+      const ready = adapter.getSessionSettings ? effectiveSettings != null : (await adapter.getSession(session.id).catch(() => null))?.id === session.id;
+      return { ok: true, created: false, alreadyExisted: true, sessionId: session.id, ...normalized,
+        ready, effectiveSettings };
+    }
+    if (matches.length > 1) {
       return failed(normalized, `Named session '${normalized.name}' already exists for ${normalized.harness}:${normalized.cwd}`);
     }
     try {
       if (await sourceHeldNow(request)) return failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted");
-      const session = await adapter.createSession({ name: request.displayTitle || normalized.name, cwd: normalized.cwd, model: request.model, serviceTier: request.serviceTier, fullAccess: true, healthRecovery: request.healthRecovery });
-      await rememberNamedSession(adapter, normalized.name, normalized.cwd, session);
-      return { ok: true, created: true, sessionId: session.id, model: request.model, ...normalized, ...createdCodexServiceTierResult(session, request.serviceTier) };
+      const session = await adapter.createSession({ name: request.displayTitle || normalized.name, cwd: normalized.cwd, model: request.model, effort: request.effort, thinkingBudget: request.thinkingBudget, permissionMode: request.permissionMode, ...taskOptions(request, normalized.harness === "codex" ? normalized.name : undefined), fullAccess: true, healthRecovery: request.healthRecovery });
+      await rememberNamedSession(adapter, normalized.name, normalized.cwd, session, request.sender);
+      if (normalized.harness === "claude") return { ...normalized, ok: true, created: true, alreadyExisted: false, sessionId: session.id, model: session.model ?? request.model, ready: session.meta?.ready === true, effectiveSettings: session.meta?.effectiveSettings };
+      const observed = await adapter.getSession(session.id).catch(() => null);
+      return { ok: true, created: true, alreadyExisted: false, ready: observed?.id === session.id && observed.meta?.nativeStateObserved !== false, sessionId: session.id, model: session.model, ...normalized, ...createdCodexServiceTierResult(session, request.serviceTier) };
     } catch (error) {
       return projectCreatedUnverified(normalized, error) ?? failed(normalized, (error as Error).message);
     }
@@ -346,8 +380,8 @@ export async function newOrResumeNamedSession(
   const resolved = await withNamedSessionLock<NamedSessionResolution>(request, async (normalized) => {
     const sourceError = await namedAutomationError(adapters, request, normalized);
     if (sourceError) return { kind: "error", result: failed(normalized, sourceError, "not_attempted") };
-    if (request.serviceTier !== undefined && normalized.harness !== "codex") {
-      return { kind: "error", result: failed(normalized, "serviceTier is only supported for Codex sessions", "not_attempted") };
+    if ((request.serviceTier !== undefined || request.reasoningEffort !== undefined) && normalized.harness !== "codex") {
+      return { kind: "error", result: failed(normalized, "serviceTier / reasoningEffort is only supported for Codex sessions", "not_attempted") };
     }
     const disarm = await automationDisarmRefusal(normalized, request.humanRequested === true ? "human" : "automation");
     if (disarm) return { kind: "error", result: disarmFailed(normalized, disarm) };
@@ -385,8 +419,8 @@ export async function newOrResumeNamedSession(
       if (await getHumanStopStore().findHeldNamed(normalized.harness, normalized.name, normalized.cwd)) return { kind: "error", result: failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted") };
       try {
         if (await sourceHeldNow(request)) return { kind: "error", result: failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted") };
-        target = await adapter.createSession({ name: request.displayTitle || normalized.name, cwd: normalized.cwd, model: request.model, serviceTier: request.serviceTier, fullAccess: true, healthRecovery: request.healthRecovery });
-        await rememberNamedSession(adapter, normalized.name, normalized.cwd, target);
+        target = await adapter.createSession({ name: request.displayTitle || normalized.name, cwd: normalized.cwd, model: request.model, effort: request.effort, thinkingBudget: request.thinkingBudget, permissionMode: request.permissionMode, ...taskOptions(request, request.message), fullAccess: true, healthRecovery: request.healthRecovery });
+        await rememberNamedSession(adapter, normalized.name, normalized.cwd, target, request.sender);
         created = true;
       } catch (error) {
         return { kind: "error", result: projectCreatedUnverified(normalized, error) ?? failed(normalized, (error as Error).message, "not_attempted") };
@@ -435,9 +469,10 @@ export async function newOrResumeNamedSession(
       };
     }
   }
+  const turnOptions = taskOptions({ ...request, serviceTier: resolved.created ? request.serviceTier : undefined }, request.message);
   // Queue-mode continuation parks durably before dispatch for restart safety.
   const pending = (request.mode ?? "sync") === "queue"
-    ? await parkForDelivery(resolved.adapter.type, resolved.target.id, agentRelayEnvelope(request.message))
+    ? await parkForDelivery(resolved.adapter.type, resolved.target.id, agentRelayEnvelope(request.message), turnOptions)
     : await withDeferred(resolved.target.id, agentRelayEnvelope(request.message));
   const injectedMessage = await coordinationNotes.inject(resolved.target, pending.message);
   if (await sourceHeldNow(request) || await automaticDeliveryHeld(resolved.target, false, resolved.adapter)) return { ...failed(resolved.normalized, HUMAN_STOP_MESSAGE, "not_attempted"), sessionId: resolved.target.id, created: resolved.created, ...(resolved.adopted ? { adopted: true } : {}), ...createdServiceTier };
@@ -445,6 +480,7 @@ export async function newOrResumeNamedSession(
   let selectedModel = request.model;
   let fallbackFrom: string | undefined;
   const send = (model?: string) => sendWithSourceAdmission(request, () => resolved.adapter.sendMessage(resolved.target.id, {
+      ...turnOptions,
       model,
       origin: request.humanRequested ? "human" : "automation",
       inputId,
@@ -512,6 +548,7 @@ export async function newOrResumeNamedSession(
     ...resolved.normalized,
     ...(selectedModel ? { model: selectedModel } : {}),
     ...createdServiceTier,
+    ...(delivery.settingsDecision && { settingsDecision: delivery.settingsDecision }),
     ...(fallbackFrom ? { requestedModel: fallbackFrom, fallbackFrom } : {}),
   };
   if (delivery.pending) rememberNamedDelivery(deliveryIdentity, result);
@@ -629,7 +666,7 @@ function rememberNamedDelivery(identity: string, result: NamedSessionResult): vo
  * of the runtime. A failed binding write is reported but never fails the
  * delivery: the native catalog is still the authority.
  */
-async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: string, session: AgentSession): Promise<void> {
+async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: string, session: AgentSession, parent?: { hostId: string; harness: string; nativeSessionId: string }): Promise<void> {
   if (isArchivedSession(session)) {
     // An archived session must not become the durable binding of the name.
     try {
@@ -647,6 +684,7 @@ async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: 
       name,
       sessionId: session.id,
       ...(session.title ? { title: session.title } : {}),
+      ...(parent ? { parent } : {}),
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
@@ -654,9 +692,30 @@ async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: 
   }
 }
 
+export async function rememberSessionParent(harness: string, sessionId: string, parent: { hostId: string; harness: string; nativeSessionId: string }): Promise<void> {
+  const store = namedSessionBindings();
+  const bindings = await store.all();
+  const binding = bindings.find(item => item.harness === harness && item.sessionId === sessionId);
+  if (!binding) return;
+  await store.put({ ...binding, parent, updatedAt: new Date().toISOString() });
+}
+
+export async function registeredChildren(adapters: Map<string, HarnessAdapter>, parent: { harness?: string; nativeSessionId: string }): Promise<AgentSession[]> {
+  const bindings = await namedSessionBindings().all();
+  const matches = bindings.filter(item => item.parent?.nativeSessionId === parent.nativeSessionId && (!parent.harness || item.parent?.harness === parent.harness));
+  const result: AgentSession[] = [];
+  for (const binding of matches) {
+    const adapter = adapters.get(binding.harness);
+    const session = adapter ? await adapter.getSession(binding.sessionId).catch(() => undefined) : undefined;
+    if (session) result.push(session);
+  }
+  return result;
+}
+
 async function normalize(request: NamedSessionRequest): Promise<NamedSessionRequest> {
   const harness = request.harness.trim();
   const name = request.name.trim();
+  if (harness !== "claude" && (request.effort || request.thinkingBudget !== undefined || request.permissionMode)) throw new Error("effort, thinkingBudget and permissionMode require the claude harness");
   if (!harness) throw new Error("harness must be a non-empty string");
   if (!name) throw new Error("name must be a non-empty string");
   if (!isAbsolute(request.cwd)) throw new Error("cwd must be an absolute path");
@@ -762,13 +821,16 @@ function projectCreatedUnverified(request: NamedSessionRequest, error: unknown):
   return failed(request, error.message, "admission_unknown", { created: true, ...(sessionId ? { sessionId } : {}), admissionUnknown: true, nonRetryable: true });
 }
 
-function createdCodexServiceTierResult(session: AgentSession, requested?: CodexServiceTier): Pick<NamedSessionResult, "requestedServiceTier" | "serviceTier" | "serviceTierMismatch"> {
+function createdCodexServiceTierResult(session: AgentSession, requested?: CodexServiceTier): Pick<NamedSessionResult, "requestedServiceTier" | "serviceTier" | "serviceTierMismatch" | "settingsDecision" | "effectiveSettings"> {
   if (session.harness !== "codex") return {};
-  const requestedServiceTier = requested ?? "normal";
+  const decision = session.meta?.settingsDecision;
+  const requestedServiceTier = requested ?? decision?.serviceTier ?? "normal";
   const native = session.meta?.nativeServiceTier;
   const serviceTier: CodexServiceTier | undefined = native === "default" ? "normal"
     : native === "fast" || native === "priority" ? "fast" : undefined;
   return {
+    ...(decision && { settingsDecision: decision }),
+    ...(session.meta?.effectiveSettings !== undefined && { effectiveSettings: session.meta.effectiveSettings }),
     requestedServiceTier,
     ...(serviceTier ? { serviceTier } : {}),
     ...(serviceTier && serviceTier !== requestedServiceTier ? { serviceTierMismatch: true } : {}),
@@ -815,7 +877,7 @@ export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, 
     if (!target) {
       if ((request.create||"if_missing")==="never") return {ok:false,created:false,harness:normalized.harness,name:normalized.name,cwd:normalized.cwd,delivery:"not_found",activated:false,error:"Named session not found"};
       if (!adapter.createSession) return {...failed(normalized,`${adapter.name} does not support session creation`,"not_attempted"),activated:false};
-      try { if (await sourceHeldNow(request)) return { ...failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted"), activated: false }; target=await adapter.createSession({name:normalized.name,cwd:normalized.cwd,model:request.model,fullAccess:true}); await rememberNamedSession(adapter, normalized.name, normalized.cwd, target); created=true; } catch(e){ return {...(projectCreatedUnverified(normalized,e) ?? failed(normalized,(e as Error).message,"not_attempted")),activated:false}; }
+      try { if (await sourceHeldNow(request)) return { ...failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted"), activated: false }; target=await adapter.createSession({name:normalized.name,cwd:normalized.cwd,model:request.model,...taskOptions(request, request.message),fullAccess:true}); await rememberNamedSession(adapter, normalized.name, normalized.cwd, target); created=true; } catch(e){ return {...(projectCreatedUnverified(normalized,e) ?? failed(normalized,(e as Error).message,"not_attempted")),activated:false}; }
     }
     const fresh=await adapter.getSession(target.id); const activation=request.activation ?? (created ? "always" : "if_running");
     if (!fresh) return {...failed(normalized,"Native target activity unavailable","not_attempted"),sessionId:target.id,activated:false};
@@ -829,13 +891,13 @@ export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, 
     // A delivery that may wake or start the target parks durably first; the
     // deferred sweeper delivers it if this attempt is interrupted.
     const pending=activation!=='if_running'
-      ? await parkForDelivery(adapter.type, fresh.id, agentRelayEnvelope(request.message, "deliver"))
+      ? await parkForDelivery(adapter.type, fresh.id, agentRelayEnvelope(request.message, "deliver"), taskOptions(request, request.message))
       : await withDeferred(fresh.id,agentRelayEnvelope(request.message, "deliver")); const injected=await coordinationNotes.inject(fresh,pending.message);
     if (await sourceHeldNow(request) || await automaticDeliveryHeld(fresh, false, adapter)) return { ...failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted"), sessionId: fresh.id, activated: false };
-    const options={message:injected,model:request.model,retainedInboxIds:pending.ids,queue:(request.mode||"queue")==="queue",inputId:request.inputId ?? createHash("sha256").update(request.message).digest("hex"),origin:"automation" as const};
+    const options={...taskOptions(request, request.message),message:injected,model:request.model,retainedInboxIds:pending.ids,queue:(request.mode||"queue")==="queue",inputId:request.inputId ?? createHash("sha256").update(request.message).digest("hex"),origin:"automation" as const};
     const sent=activation==='if_running'?await sendCurrentTurnOnly(adapter,fresh.id,options):await adapter.sendMessage(fresh.id,options);
     if (sent.notSubmitted) return {ok:sent.error?.startsWith('skipped_inactive')===true,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:sent.error?.startsWith('skipped_inactive')?'skipped_inactive':'not_attempted',activated:false,...normalized,...(sent.error?.startsWith('skipped_inactive')?{}:{error:sent.error})};
-    const receipt = {...(request.model?{requestedModel:request.model}:{}),...(sent.admissionKind?{admissionKind:sent.admissionKind}:{}),...(sent.admitted !== undefined ? {admitted:sent.admitted} : {}), ...(sent.inputId ? {inputId:sent.inputId} : {}), ...(sent.turnId ? {turnId:sent.turnId} : {}), ...(sent.admissionUnknown ? {admissionUnknown:true,nonRetryable:true} : {})};
+    const receipt = {...(sent.settingsDecision && {settingsDecision:sent.settingsDecision}),...(request.model?{requestedModel:request.model}:{}),...(sent.admissionKind?{admissionKind:sent.admissionKind}:{}),...(sent.admitted !== undefined ? {admitted:sent.admitted} : {}), ...(sent.inputId ? {inputId:sent.inputId} : {}), ...(sent.turnId ? {turnId:sent.turnId} : {}), ...(sent.admissionUnknown ? {admissionUnknown:true,nonRetryable:true} : {})};
     if (!sent.ok && sent.admissionUnknown && sent.nonRetryable && sent.admissionKind !== "current_turn_context" && pending.ids.length) await deferredMessages.remove(pending.ids);
     if (!sent.ok && sent.admitted && sent.nonRetryable) {
       const result: DeliverResult = {ok:false,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:"accepted_failed",activated:false,admitted:true,nonRetryable:true,error:sent.error||"Native turn failed after prompt admission",...normalized,...receipt};

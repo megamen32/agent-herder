@@ -44,7 +44,7 @@ describe("registered Codex communication delivery", () => {
       methods.push(req.method);
       const reply = (result: unknown) => socket.send(JSON.stringify({ id: req.id, result }));
       const reject = (message: string) => socket.send(JSON.stringify({ id: req.id, error: { code: -32600, message } }));
-      const thread = { id: "native-thread", name: "communication fixture", cwd: root, status: { type: active ? "active" : "idle" } };
+      const thread = { id: "native-thread", name: "communication fixture", cwd: root, modelProvider: "openai", status: { type: active ? "active" : "idle" } };
       switch (req.method) {
         case "initialize": return reply({});
         case "initialized": return;

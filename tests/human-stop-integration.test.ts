@@ -67,7 +67,7 @@ describe.each(["codex", "zcode"] as const)("%s explicit stop delivery boundary",
   it("answers a held hook and accepts fresh native prompt evidence without re-entering its blocked runtime", async () => {
     const f = fixture(harness);
     const store = new HumanStopStore(path);
-    await store.hold(f.current, { id: "stop-before-hook", at: new Date(Date.now() - 1_000).toISOString(), reason: "explicit-stop" });
+    await store.hold(f.current, { id: `explicit-stop:${f.current.id}`, at: new Date(Date.now() - 1_000).toISOString(), reason: "explicit-stop" });
     const nativeRead = vi.fn(async () => { throw new Error("runtime is waiting for its UserPromptSubmit hook"); });
     f.adapters.get(harness)!.getSession = nativeRead;
     const supervisor = f.supervisor();
@@ -96,7 +96,7 @@ describe.each(["codex", "zcode"] as const)("%s explicit stop delivery boundary",
     adapter.getSession = async (id) => {
       if (id === "planner-ancestor") {
         await getHumanStopStore().hold(f.current, {
-          id: "stop-during-ancestor-read", at: new Date().toISOString(), reason: "explicit-stop",
+          id: `explicit-stop:${f.current.id}`, at: new Date().toISOString(), reason: "explicit-stop",
         });
         return { ...f.current, id, title: "planner ancestor" };
       }

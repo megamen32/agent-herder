@@ -1,3 +1,5 @@
+import { createCatalogCache } from "../model-catalog/cache.js";
+import { taskOptions } from "../effort-tier-policy.js";
 import { recordProjectLifecycle } from "../project-integration.js";
 import { projectReleaseLeases } from "../project-release-lease.js";
 import {meshDiscoveryTimeoutMs} from "../mesh/discovery-timeout.js";
@@ -31,7 +33,7 @@ import { throwIfAborted } from "../abort-utils.js";
 import { automaticDeliveryHeld, holdManualStop, HUMAN_STOP_MESSAGE } from "../human-stop-actions.js";
 import { buildMessageProvenanceHeader } from "../message-provenance.js";
 import { compactAutomaticMessage, readLongMessage, saveLongMessageToWorkspace } from "../long-messages.js";
-import { createNamedSession, newOrResumeNamedSession, deliverNamedSession, selectDeliveryModel } from "../named-session.js";
+import { createNamedSession, newOrResumeNamedSession, deliverNamedSession, selectDeliveryModel, registeredChildren, rememberSessionParent } from "../named-session.js";
 import { automationDisarmDecisionWithWork, sessionWorkKey, AutomationDisarmStore } from "../automation-disarm/index.js";
 import { homedir, hostname } from "node:os";
 import { createHash } from "node:crypto";
@@ -534,9 +536,14 @@ export async function listChildrenResult(adapters: Map<string, HarnessAdapter>, 
   const parsed = ListChildrenSchema.parse(args);
   const found = await findSession(adapters, parsed.sessionId, parsed.harness);
   if (!found) return { session: null, children: [], supported: false };
-  if (!found.adapter.listChildren) return { session: withSessionHost(found.session), children: [], supported: false };
+  if (!found.adapter.listChildren) {
+    const registered = await registeredChildren(adapters, { harness: parsed.harness ?? found.session.harness, nativeSessionId: parsed.sessionId });
+    return { session: withSessionHost(found.session), children: registered.map(withSessionHost), supported: true };
+  }
   try {
-    const children = await found.adapter.listChildren(parsed.sessionId);
+    const nativeChildren = await found.adapter.listChildren(parsed.sessionId);
+    const registered = await registeredChildren(adapters, { harness: parsed.harness ?? found.session.harness, nativeSessionId: parsed.sessionId });
+    const children = [...nativeChildren, ...registered].filter((child, index, all) => all.findIndex(item => item.id === child.id && item.harness === child.harness) === index);
     return { session: withSessionHost(found.session), children: children.map((child) => withSessionHost(child)), supported: true };
   } catch (error) {
     return { session: withSessionHost(found.session), children: [], supported: false, error: error instanceof Error ? error.message : "Native child lineage could not be verified" };
@@ -762,6 +769,9 @@ export async function handleCreateSession(
 ): Promise<string> {
   const parsed = CreateSessionSchema.parse(args);
   const result = await createNamedSession(adapters, parsed);
+  if (parsed.sender && result.sessionId) {
+    await rememberSessionParent(parsed.harness, result.sessionId, parsed.sender).catch(() => undefined);
+  }
   return JSON.stringify(result);
 }
 
@@ -786,9 +796,13 @@ export async function handleDeliver(adapters: Map<string, HarnessAdapter>, args:
 async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<string> {
   const parsed = DeliverSchema.parse(args);
   const deliveredMessage = parsed.message;
+  if (parsed.harness && parsed.harness !== "codex" && (parsed.serviceTier || parsed.reasoningEffort))
+    throw new Error("Task settings require a Codex target");
   if (parsed.sessionId) {
     const found = await findSession(adapters, parsed.sessionId, parsed.harness);
     if (!found) return JSON.stringify({ ok:false, delivery:"not_found", activated:false, error:`Session '${parsed.sessionId}' not found.` });
+    if (found.adapter.type !== "codex" && (parsed.serviceTier || parsed.reasoningEffort))
+      throw new Error("Task settings require a Codex target");
     const prior = await previousCoordinationReceipt(found.adapter,parsed.sessionId,parsed.inputId);
     if (prior) return prior;
     const fresh = await found.adapter.getSession(parsed.sessionId);
@@ -804,11 +818,11 @@ async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown)
     // interrupted job never loses the message; current-turn-only delivery keeps
     // its no-deferred-debt contract.
     const pending = activation !== "if_running"
-      ? await parkForDelivery(fresh.harness, fresh.id, deliveredMessage)
+      ? await parkForDelivery(fresh.harness, fresh.id, deliveredMessage, taskOptions(parsed, parsed.message))
       : await withDeferred(fresh.id, deliveredMessage);
     const injected = await compactAutomaticMessage(await coordinationNotes.inject(fresh, pending.message), parsed.message);
     if (await automaticDeliveryHeld(fresh, false, found.adapter)) return JSON.stringify({ ok: false, delivery: "not_attempted", activated: false, error: HUMAN_STOP_MESSAGE });
-    const options = {message:injected,model:parsed.model,retainedInboxIds:pending.ids,queue:parsed.mode==="queue",inputId:parsed.inputId ?? createHash("sha256").update(parsed.message).digest("hex"),origin:"automation" as const};
+    const options = {...taskOptions(parsed, parsed.message),message:injected,model:parsed.model,retainedInboxIds:pending.ids,queue:parsed.mode==="queue",inputId:parsed.inputId ?? createHash("sha256").update(parsed.message).digest("hex"),origin:"automation" as const};
     const sent = activation === 'if_running' ? await sendCurrentTurnOnly(found.adapter,fresh.id,options) : await found.adapter.sendMessage(fresh.id,options);
     if (sent.notSubmitted) return sent.error?.startsWith('skipped_inactive') ? skippedCoordination(fresh)
       : JSON.stringify({ok:false,delivery:'not_attempted',activated:false,error:sent.error});
@@ -824,6 +838,7 @@ async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown)
       return JSON.stringify({ok:true,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"deferred",activated:false});
     }
     const receipt = {
+      ...(sent.settingsDecision && {settingsDecision:sent.settingsDecision}),
       ...(parsed.model ? {requestedModel:parsed.model} : {}),
       ...(sent.admissionKind ? {admissionKind:sent.admissionKind} : {}),
       ...(sent.admitted !== undefined ? {admitted:sent.admitted} : {}),
@@ -837,7 +852,7 @@ async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown)
         : {ok:true,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:parsed.mode==="queue"?"accepted":"completed",activated:activation !== 'if_running'}
       : {ok:false,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"failed",activated:false,...(sent.nonRetryable?{nonRetryable:true}:{}),error:sent.error||"Message delivery failed"})});
   }
-  return JSON.stringify(await deliverNamedSession(adapters,{harness:parsed.harness!,name:parsed.name!,cwd:parsed.cwd!,message:await compactAutomaticMessage(deliveredMessage),inputId:parsed.inputId ?? createHash("sha256").update(parsed.message).digest("hex"),create:parsed.create,activation:parsed.activation,mode:parsed.mode,model:parsed.model,sourceSessionId:parsed.sourceSessionId,sourceHarness:parsed.sourceHarness,sourceSessions:parsed.sourceSessions}));
+  return JSON.stringify(await deliverNamedSession(adapters,{...taskOptions(parsed, parsed.message),harness:parsed.harness!,name:parsed.name!,cwd:parsed.cwd!,message:await compactAutomaticMessage(deliveredMessage),inputId:parsed.inputId ?? createHash("sha256").update(parsed.message).digest("hex"),create:parsed.create,activation:parsed.activation,mode:parsed.mode,model:parsed.model,sourceSessionId:parsed.sourceSessionId,sourceHarness:parsed.sourceHarness,sourceSessions:parsed.sourceSessions}));
 }
 
 /** The admission receipt of one stop: the fleet peer transport reads the same
@@ -890,15 +905,24 @@ export async function handleStopAgent(
     const structured: StopAgentReceipt = { ...base, reason: "native_session_not_found", retryable: true };
     return { text: `Session '${parsed.sessionId}' not found.`, structured };
   }
+  const keyedStop = found.adapter.controlCapabilities?.stableInputIdRequired === true;
+  if (keyedStop && !parsed.inputId) {
+    const structured = { ...base, reason: "browser_stop_input_id_required", retryable: false };
+    return { text: stopAgentText(structured), structured };
+  }
   const stopOnce = async (): Promise<StopAgentReceipt> => {
     await holdManualStop(found.session);
-    const held = await getHumanStopStore().isHeld(found.session.harness, found.session.id).catch(() => false);
+    let held = await getHumanStopStore().isHeld(found.session.harness, found.session.id).catch(() => false);
     const stopStartedAt = Date.now();
     let result: Awaited<ReturnType<typeof found.adapter.stopSession>>;
     try {
-      result = await found.adapter.stopSession(parsed.sessionId);
+      result = keyedStop ? await found.adapter.stopSession(parsed.sessionId, parsed.inputId) : await found.adapter.stopSession(parsed.sessionId);
     } catch {
       return { ...base, state: "unknown", held, reason: "native_stop_unknown", retryable: false };
+    }
+    if (keyedStop) {
+      held ||= result.held === true;
+      if (result.admissionUnknown) return { ...base, state: "unknown", held, reason: result.error, retryable: false };
     }
     if (result.ok) {
       await projectReleaseLeases.endSession({ hostId: localHostId, harness: found.session.harness, nativeSessionId: parsed.sessionId }, stopStartedAt);
@@ -906,7 +930,7 @@ export async function handleStopAgent(
       await recordProjectLifecycle({ harness: found.session.harness, sessionId: parsed.sessionId, cwd: found.session.cwd, event: "end", at: new Date(stopStartedAt).toISOString() }).catch(() => undefined);
       return { ...base, state: "admitted", held, reason: held ? "native_session_stopped" : "native_session_stopped_without_hold", retryable: false };
     }
-    return { ...base, state: "not_attempted", held, reason: result.error || "native_stop_failed", retryable: true };
+    return { ...base, state: "not_attempted", held, reason: result.error || "native_stop_failed", retryable: !(keyedStop && result.nonRetryable) };
   };
   if (!parsed.inputId) {
     const structured = await stopOnce();
@@ -1079,6 +1103,7 @@ export async function handleChangeModel(
   // If sessionId provided, try per-session change
   if (parsed.sessionId) {
     const result = await adapter.changeModel(parsed.sessionId, parsed.model);
+    if (result.effectiveSettings) return JSON.stringify(result);
     if (result.ok) {
       return result.error || `Model changed to '${parsed.model}' for session ${parsed.sessionId} on ${adapter.name}.`;
     }
@@ -1096,24 +1121,27 @@ export async function handleChangeModel(
 /**
  * List available models for a harness.
  */
-export async function listModelsResult(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<Array<{ harness: string; name: string; models: string[]; defaultModel?: string }>> {
-  const parsed = ListModelsSchema.parse(args);
-  const targets = parsed.harness ? [adapters.get(parsed.harness)].filter(Boolean) as HarnessAdapter[] : [...adapters.values()];
-  const results: Array<{ harness: string; name: string; models: string[]; defaultModel?: string }> = [];
-  for (const adapter of targets) {
-    const models = adapter.listModels ? await adapter.listModels() : [];
-    results.push({ harness: adapter.type, name: adapter.name, models, ...(models[0] ? { defaultModel: models[0] } : {}) });
-  }
-  return results;
+export async function listModelsResult(adapters: Map<string, HarnessAdapter>, args: unknown, catalog = createCatalogCache(), enabledHarnesses: readonly string[] = []) {
+  const { harness, forceRefresh } = ListModelsSchema.parse(args);
+  const targets = harness ? [harness] : [...new Set([...adapters.keys(), ...enabledHarnesses])];
+  return Promise.all(targets.map(async key => {
+    const adapter = adapters.get(key);
+    const result = await catalog(adapter ?? {type: key}, forceRefresh);
+    return {
+      harness: result.harness, name: adapter?.name ?? key, models: result.models.map(model => model.id),
+      source: result.source, observedAtMs: result.observedAtMs, observedAt: new Date(result.observedAtMs).toISOString(),
+      error: adapter ? result.error : "Harness adapter is unavailable",
+      defaultModel: result.models.find(model => model.isDefault)?.id,
+    };
+  }));
 }
 
-export function formatListModelsResult(results: Array<{ harness: string; name: string; models: string[]; defaultModel?: string }>): string {
-  if (results.length === 0) return "No harnesses available.";
-  const sections: string[] = [];
-  for (const entry of results) {
-    sections.push(`### ${entry.name}${entry.models.length > 0 ? " (first = default)" : ""}`, entry.models.length > 0 ? entry.models.map((model, index) => `  ${index === 0 ? "→ " : "  "}${model}`).join("\n") : "  (model listing not available)", "");
-  }
-  return sections.join("\n");
+export function formatListModelsResult(results: Awaited<ReturnType<typeof listModelsResult>>): string {
+  if (!results.length) return "No harnesses available.";
+  return results.map(entry => [
+    `### ${entry.name} (${entry.source})`,
+    ...(entry.error ? [entry.error] : entry.models.map(id => id === entry.defaultModel ? "→ " + id : "  " + id)),
+  ].join("\n")).join("\n\n");
 }
 
 export async function handleListModels(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<string> {

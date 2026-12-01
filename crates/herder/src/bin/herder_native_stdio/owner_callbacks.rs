@@ -1,0 +1,338 @@
+//! Parent completion delivery runs independently of both the create request and child turn.
+use super::{
+    owner_opencode::BoundOwner,
+    owner_reads::{authorize_reference, read_store},
+};
+use herder::{
+    application::{
+        claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, CloudCompletion, is_claude_web},
+        completion::{Admission, CompletionCore, OutboxItem, ParentSink, ParentSinkError},
+        completion_message::render,
+        scoped_stop::ScopedAuthority,
+    },
+    domain::{address::SessionAddress, completion::ChildCompletion},
+};
+use serde_json::{Value, json};
+use std::{sync::Weak, time::Duration};
+
+fn now() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+struct AppServerParent<'a> {
+    binding: &'a BoundOwner,
+    address: SessionAddress,
+    runtime: &'a tokio::runtime::Handle,
+}
+
+impl ParentSink for AppServerParent<'_> {
+    fn send(&self, item: &OutboxItem) -> Result<Option<Value>, ParentSinkError> {
+        let mode = self
+            .binding
+            .callback_mode
+            .clone()
+            .ok_or(ParentSinkError::unknown("parent_unsupported"))?;
+        self.binding
+            .prepare_callback_parent(&self.address)
+            .map_err(ParentSinkError::unknown)?;
+        let message = item.payload["message"]
+            .as_str()
+            .ok_or(ParentSinkError::unknown("invalid_callback"))?;
+        self.runtime
+            .block_on(self.binding.server.callback_deliver(
+                &item.parent,
+                &item.request_key,
+                message,
+                mode,
+            ))
+            .map(Some)
+            .map_err(ParentSinkError::unknown)
+    }
+}
+
+// This query is a read-only hint. Recheck the child and parent grants before
+// using either address. Unattributed roots require no adapter or gate call.
+struct TrackedChild {
+    reference: String,
+    target: herder::mcp::catalog::DeliveryPeer,
+    parent: herder::mcp::catalog::DeliveryPeer,
+    completion: Option<CloudCompletion>,
+}
+fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static str> {
+    use herder::application::scoped_stop::attribution::AttributionRecord;
+    let db = read_store(&binding.policy)?;
+    let mut statement = db.prepare(
+        "SELECT b.session_ref,s.value_json,b.native_session_id,
+                s.scope=json_array('cloud-completion',b.session_ref) FROM session_bindings b
+         JOIN lineage l ON l.session_ref=b.session_ref
+         JOIN humanstop_sessions h ON h.session_ref=b.session_ref
+         JOIN settings s ON (s.scope=json_array('attribution',b.session_ref) AND s.setting_key='created_by')
+             OR s.scope=json_array('cloud-completion',b.session_ref)
+         WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4"
+    ).map_err(|_| "callback_store_unavailable")?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![
+                binding.policy.principal.0,
+                binding.instance.node.0,
+                binding.instance.instance_id,
+                binding.policy.generation
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
+        )
+        .map_err(|_| "callback_store_unavailable")?;
+    let mut result = Vec::new();
+    for row in rows {
+        let (reference, raw, native_session_id, explicit) = row.map_err(|_| "callback_store_unavailable")?;
+        let (parent, completion) = if explicit {
+            let Ok(callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
+            if !is_claude_web(&callback.sender) { continue; }
+            (Some(callback.sender.clone()), Some(callback))
+        } else {
+            (serde_json::from_str::<AttributionRecord>(&raw).ok()
+                .filter(|record| !record.callback_disabled)
+                .and_then(|record| record.created_by_session), None)
+        };
+        if let Some(parent) = parent {
+            result.push(TrackedChild {
+                reference,
+                parent,
+                completion,
+                target: herder::mcp::catalog::DeliveryPeer {
+                    host_id: binding.instance.node.0.clone(),
+                    harness: binding.harness.clone(),
+                    native_session_id,
+                },
+            });
+        }
+    }
+    Ok(result)
+}
+
+fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collections::HashMap<T, T>) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut next = root;
+    while let Some(parent) = parents.get(next) {
+        if !seen.insert(next) {
+            return true;
+        }
+        next = parent;
+    }
+    false
+}
+
+fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
+    let groups: Vec<_> = bindings
+        .iter()
+        .filter(|b| b.adapter_available)
+        .filter_map(|b| tracked_children(b).ok().map(|children| (b, children)))
+        .collect();
+    let mut edges = std::collections::HashMap::<_, std::collections::HashMap<_, _>>::new();
+    for (binding, children) in &groups {
+        let parents = edges.entry(&binding.policy.principal.0).or_default();
+        for child in children {
+            parents.insert(child.target.clone(), child.parent.clone());
+        }
+    }
+    for (child_owner, children) in groups {
+        let policy = &child_owner.policy;
+        let Ok(authority) = ScopedAuthority::new(
+            policy.db.clone(),
+            policy.gate.clone(),
+            policy.generation.clone(),
+        ) else {
+            continue;
+        };
+        let cloud_sender = ClaudeCliCloudSessionSender::default();
+        let explicit: std::collections::HashSet<_> = children.iter().filter_map(|child| {
+            child.completion.as_ref().map(|callback| (child.reference.clone(), callback.turn_id.clone()))
+        }).collect();
+        for TrackedChild { reference, parent, target, completion } in children {
+            if cyclic(&target, &edges[&policy.principal.0]) {
+                continue;
+            }
+            let Ok((child, address, _)) = authorize_reference(
+                &child_owner.identity, policy, &child_owner.instance, &reference,
+            ) else {
+                continue;
+            };
+            let (parent_ref, sink): (_, Box<dyn ParentSink + '_>) = if is_claude_web(&parent) {
+                (herder::domain::address::SessionRef(format!("claude-web:{}", parent.native_session_id)),
+                 Box::new(ClaudeWebParent { session_id: &parent.native_session_id, sender: &cloud_sender }))
+            } else {
+                let mut routes = bindings.iter().filter(|b| {
+                    b.policy.principal == policy.principal && b.harness == parent.harness
+                        && b.instance.node.0 == parent.host_id
+                }).filter_map(|b| {
+                    authorize_reference(&b.identity, &b.policy, &b.instance, &parent.native_session_id)
+                        .ok().map(|(reference, address, _)| (b, reference, address))
+                });
+                let Some((binding, reference, parent_address)) = routes.next() else { continue };
+                if routes.next().is_some() || parent_address == address { continue; }
+                (reference, Box::new(AppServerParent { binding, address: parent_address, runtime }))
+            };
+            let Ok(turns) = child_owner.callback_turns(&address, &child) else { continue };
+            for turn in turns {
+                if completion.as_ref().is_some_and(|callback| callback.turn_id != turn.turn_id || turn.status == "needs_input")
+                    || (completion.is_none() && explicit.contains(&(reference.clone(), turn.turn_id.clone()))) {
+                    continue;
+                }
+                let event = ChildCompletion {
+                    event_id: turn.turn_id,
+                    child: child.clone(),
+                    parent: Some(parent_ref.clone()),
+                    confirmed: true,
+                    parent_stopped: false,
+                };
+                let message = if is_claude_web(&parent) {
+                    let name = completion.as_ref().and_then(|item| item.name.as_deref())
+                        .or(turn.title.as_deref()).unwrap_or("session");
+                    let summary: String = turn.last_assistant.as_deref().unwrap_or(&turn.status)
+                        .chars().take(600).collect();
+                    format!("Codex {name} ({}) finished: {summary}", address.native_session_id)
+                } else {
+                    render(&address.native_session_id, turn.title.as_deref(), &turn.status,
+                        turn.last_assistant.as_deref(), turn.cause.as_deref())
+                };
+                let lease = authority.callback_store(|writer| {
+                    let mut core = CompletionCore::new(writer, now);
+                    match core.accept_payload(&event, json!({"message":message})) {
+                        Ok(Admission::Accepted | Admission::Duplicate) => {
+                            core.acquire_lease(&event, 120_000).ok()
+                        }
+                        _ => None,
+                    }
+                });
+                let Ok(Some(lease)) = lease else { continue };
+                let sent = sink.send(&lease.item);
+                let _ = authority.callback_store(|writer| {
+                    let mut core = CompletionCore::new(writer, now);
+                    match sent {
+                        Ok(receipt) => {
+                            let _ = core.complete(&event, lease, receipt);
+                        }
+                        Err(error) => {
+                            eprintln!("parent completion callback unconfirmed: {}", error.code);
+                            let _ = core.release(&event, lease, &error);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+// A grant is recorded before delivery. An unknown ACK leaves it eligible
+// for a bounded retry, including when the owner process restarts.
+fn scan_leases(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
+    use herder::application::lease_queue::{self, Operation};
+    let dir = lease_queue::directory();
+    let Ok(resources) = lease_queue::resources(&dir) else {
+        return;
+    };
+    for resource in resources {
+        let snapshot = lease_queue::apply(&dir, &resource, Operation::Status, now() / 1000);
+        let entry = &snapshot["holder"];
+        if entry["notification_pending"] != true {
+            continue;
+        }
+        let (Some(id), Some(session)) = (entry["queue_id"].as_str(), entry["session_id"].as_str())
+        else {
+            continue;
+        };
+        let mut routes = bindings
+            .iter()
+            .filter(|b| b.adapter_available)
+            .filter_map(|b| {
+                authorize_reference(&b.identity, &b.policy, &b.instance, session)
+                    .ok()
+                    .map(|(reference, address, _)| (b, reference, address))
+            });
+        let Some((binding, reference, address)) = routes.next() else {
+            continue;
+        };
+        if routes.next().is_some() {
+            continue;
+        }
+        // Multiple stdio processes may observe the same files. Leave a
+        // grant for the serving owner when this adapter cannot reattach.
+        if binding.prepare_callback_parent(&address).is_err() {
+            continue;
+        }
+        let result = lease_queue::apply(
+            &dir,
+            &resource,
+            Operation::TakeNotification(id.into()),
+            now() / 1000,
+        );
+        let Some(ttl) = result["grant"]["ttl"].as_u64() else {
+            continue;
+        };
+        let minutes = ttl as f64 / 60.0;
+        let message = format!(
+            "lease {resource} granted to you; you are now the holder; release when done (TTL {minutes} min, heartbeat to extend)"
+        );
+        let item = OutboxItem {
+            parent: reference.clone(),
+            child: reference,
+            event_id: "grant".into(),
+            request_key: format!("lease-grant:{resource}:{id}"),
+            payload: json!({"message":message}),
+        };
+        let sink = AppServerParent {
+            binding,
+            address,
+            runtime,
+        };
+        match sink.send(&item) {
+            Ok(_) => {
+                lease_queue::apply(&dir, &resource, Operation::Confirm(id.into()), now() / 1000);
+            }
+            Err(e) => eprintln!("lease grant callback unconfirmed: {}", e.code),
+        }
+    }
+}
+
+pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
+    let lease_bindings = bindings.clone();
+    let lease_runtime = tokio::runtime::Handle::current();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(owners) = lease_bindings.upgrade() else {
+                break;
+            };
+            let runtime = lease_runtime.clone();
+            let _ = tokio::task::spawn_blocking(move || scan_leases(&owners, &runtime)).await;
+        }
+    });
+    let runtime = tokio::runtime::Handle::current();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(owners) = bindings.upgrade() else {
+                break;
+            };
+            let runtime = runtime.clone();
+            let _ = tokio::task::spawn_blocking(move || scan(&owners, &runtime)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adopted_parents_cannot_wake_each_other_in_a_cycle() {
+        let parents = std::collections::HashMap::from([("a", "b"), ("b", "a"), ("leaf", "root")]);
+        assert!(cyclic(&"a", &parents));
+        assert!(!cyclic(&"leaf", &parents));
+    }
+}

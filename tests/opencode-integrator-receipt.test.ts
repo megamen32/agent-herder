@@ -147,7 +147,9 @@ describe("opencode integrator receipt", () => {
         },
       });
       const bindingStore = new IntegratorSessionBindingStore({ persistencePath: join(root, "h34.json") });
-      const runtime = new IntegratorFleetRuntime({ policyStore, bindingStore, codexDataHome: join(root, "codex-home") });
+      const opencodeDataHome = join(root, "opencode-data");
+      await mkdir(opencodeDataHome);
+      const runtime = new IntegratorFleetRuntime({ policyStore, bindingStore, codexDataHome: join(root, "codex-home"), opencodeDataHome });
       const inputId = "9".repeat(64);
 
       const receipt = await runtime.create({ project: "project-alpha", inputId, name: "task", cwd: projectRoot, harness: "opencode" });

@@ -1,3 +1,4 @@
+import { ids, identifiers } from "../../model-catalog/parsers.js";
 import { getHumanStopStore } from "../../human-stop-store.js";
 import { randomUUID } from "node:crypto";
 import { type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
@@ -456,14 +457,11 @@ export class HermesAdapter implements HarnessAdapter {
     return { ok: true };
   }
 
-  async listModels(): Promise<string[]> {
-    if (this.gatewayTasks) {
-      const data = await this.gatewayRequest({ op: "home" });
-      const model = (data.session as AgentSession | undefined)?.model;
-      return model ? [model] : [];
-    }
-    return [process.env.HERMES_HEALTH_MODEL || "gpt-5.6-luna"];
+  async readModelCatalog() {
+    return { source: "config" as const, models: identifiers([this.config.env?.HERMES_HEALTH_MODEL ?? process.env.HERMES_HEALTH_MODEL]) };
   }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
 
   async findNamedSessions(name: string, cwd: string): Promise<AgentSession[]> {
     if (!this.gatewayTasks) return [...this.jobs.values()].filter((job) => job.title === name && job.cwd === cwd).map((job) => this.jobToSession(job));

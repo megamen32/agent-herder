@@ -38,6 +38,7 @@ import argparse
 import hashlib
 import json
 import os
+import errno
 import re
 from pathlib import Path
 import shutil
@@ -65,6 +66,13 @@ def run(command, cwd=None):
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def seal_runtime_tree(root: Path) -> None:
+    """Make the runtime tree immutable for canonical scheduler readiness."""
+    paths = [root, *(path for path in root.rglob("*") if not path.is_symlink())]
+    for path in sorted(paths, key=lambda item: len(item.parts), reverse=True):
+        path.chmod(0o500 if path.is_dir() else 0o400)
 
 
 def snapshot_node_config(path: Path) -> bytes | None:
@@ -117,7 +125,7 @@ def worktree_for(sha: str, worktrees: Path) -> Path:
     return worktrees / f"herder-fleet-candidate-{sha[:8]}"
 
 
-def materialize_packages(worktree: Path):
+def materialize_packages(worktree: Path, package_root: Path = REPO):
     """Give the worktree its own node_modules of symlinks.
 
     A single symlink to the shared store is not enough: the workspace links
@@ -127,7 +135,7 @@ def materialize_packages(worktree: Path):
     by another tree. Owning the directory makes every relative link resolve
     inside the worktree, while the packages themselves stay shared.
     """
-    store = REPO / "node_modules"
+    store = package_root / "node_modules"
     target = worktree / "node_modules"
     if target.is_symlink():
         target.unlink()
@@ -135,6 +143,12 @@ def materialize_packages(worktree: Path):
         # An existing worktree may still carry a link to a tool cache of the
         # store. The build writes into that cache, so the store would change
         # and the bytes of every live release would change with it.
+        for entry in sorted(target.iterdir()):
+            if release_rules.mutable_entry(entry.name):
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
         for entry in sorted(store.iterdir()):
             if not release_rules.mutable_entry(entry.name):
                 continue
@@ -169,7 +183,7 @@ def materialize_packages(worktree: Path):
             continue
         if entry.is_symlink():
             resolved = entry.resolve()
-            packages = REPO / "packages"
+            packages = package_root / "packages"
             if str(resolved).startswith(str(packages)):
                 # A workspace package: link the one of this worktree.
                 relative = os.path.relpath(worktree / "packages" / resolved.relative_to(packages), target)
@@ -180,12 +194,12 @@ def materialize_packages(worktree: Path):
         os.symlink(entry, target / entry.name)
 
 
-def prepare_worktree(sha: str, worktrees: Path) -> Path:
+def prepare_worktree(sha: str, worktrees: Path, package_root: Path = REPO) -> Path:
     worktree = worktree_for(sha, worktrees)
     branch = f"fleet/candidate-{sha[:8]}"
     if not worktree.exists():
         run(["git", "-C", str(REPO), "worktree", "add", str(worktree), "-b", branch, sha])
-    materialize_packages(worktree)
+    materialize_packages(worktree, package_root)
     return worktree
 
 
@@ -235,6 +249,30 @@ def free_destination(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def move_release(source: Path, destination: Path) -> None:
+    """Move a sealed release across filesystem devices without losing bytes."""
+    try:
+        shutil.move(str(source), str(destination))
+        return
+    except OSError as error:
+        # shutil.move may complete the cross-device copy before failing while
+        # removing a sealed source. Reconcile that durable destination below.
+        if error.errno != errno.EXDEV and not destination.exists():
+            raise
+    before = release_rules.bundle_entries(source)
+    if destination.exists():
+        if release_rules.bundle_entries(destination) != before:
+            raise RuntimeError("release_move_destination_conflict")
+    else:
+        shutil.copytree(source, destination, symlinks=True)
+    if release_rules.bundle_entries(destination) != before:
+        raise RuntimeError("release_move_payload_changed")
+    for path in sorted((source, *source.rglob("*")), key=lambda item: len(item.parts), reverse=True):
+        if not path.is_symlink():
+            path.chmod(0o700 if path.is_dir() else 0o600)
+    shutil.rmtree(source)
+
+
 def fresh_release_dir(catalog: Path, sha: str) -> Path:
     """A rebuild starts from an empty directory.
 
@@ -252,7 +290,7 @@ def fresh_release_dir(catalog: Path, sha: str) -> Path:
         kept = trash / sha
         while kept.exists() or kept.is_symlink():
             kept = kept.with_name(kept.name + "-x")
-        shutil.move(str(release), str(kept))
+        move_release(release, kept)
         print(f"superseded release moved to {kept}")
     release.mkdir(parents=True, exist_ok=True)
     return release
@@ -474,7 +512,7 @@ def write_bundle_manifest(sha: str, release: Path, catalog: Path, worktree: Path
 
 
 def checks(sha: str, release: Path, catalog: Path, node_config_before: bytes | None,
-           current_before: str | None) -> list:
+           current_before: str | None, package_root: Path = REPO) -> list:
     manifest = json.loads((release / "dist" / "fleet-deployment-manifest.json").read_text())
     payload = manifest["payload"]
     actual = sha256_tree(release / "dist")
@@ -491,12 +529,12 @@ def checks(sha: str, release: Path, catalog: Path, node_config_before: bytes | N
     entries = release_rules.bundle_entries(release, exclude=(BUNDLE_MANIFEST,))
     fingerprint = release_rules.bundle_fingerprint(entries)
 
-    store = REPO / "node_modules"
+    store = package_root / "node_modules"
     store_packages = release_rules.store_contents(store)
     actual_packages = release_rules.store_contents(packages)
     package_diff = release_rules.diff(store_packages, actual_packages)
     copied, copied_files = release_rules.copied_bytes(packages)
-    copied_ok = all(name.split("/")[0] in release_rules.MUTABLE_ENTRIES for name in copied_files)
+    copied_ok = all(release_rules.mutable_entry(name.split("/")[0]) for name in copied_files)
     resume = packages / release_rules.WORKSPACE_PACKAGE
     resume_target = os.readlink(resume) if resume.is_symlink() else ""
     size = release_rules.size_report(release)
@@ -534,12 +572,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True, help="the head to build, any commit sha")
     parser.add_argument("--catalog", default=str(DEFAULT_CATALOG))
+    parser.add_argument("--package-root", type=Path, help="prepared npm installation with the exact candidate lockfile")
     parser.add_argument("--worktrees", default=str(DEFAULT_WORKTREES))
     parser.add_argument("--skip-build", action="store_true", help="reuse an existing build of the same head")
     parser.add_argument("--codex-bin", default=shutil.which("codex") or "")
     parser.add_argument("--opencode-bin", default=str(Path.home() / ".npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe"))
     parser.add_argument("--zcode-local-runtime")
     parser.add_argument("--zcode-local-runtime-sha256")
+    parser.add_argument("--skip-zcode", action="store_true")
     arguments = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/native"))
     from zcode_candidate_local import local_configuration, check_runtime
@@ -561,22 +601,27 @@ def main() -> int:
     except main_guard.MainGuardError as error:
         print(error)
         return 1
-    store = REPO / "node_modules"
+    package_root = arguments.package_root.resolve(strict=True) if arguments.package_root else REPO
+    if arguments.package_root:
+        locked = subprocess.check_output(["git", "-C", str(REPO), "show", sha + ":package-lock.json"])
+        if (package_root / "package-lock.json").read_bytes() != locked:
+            raise ValueError("package store lockfile differs from the candidate")
+    store = package_root / "node_modules"
     store_before = release_rules.mutable_state(store)
     node_config_before = snapshot_node_config(Path(arguments.catalog) / "node-config.json")
     current_before = snapshot_current(Path(arguments.catalog))
-    worktree = prepare_worktree(sha, Path(arguments.worktrees))
+    worktree = prepare_worktree(sha, Path(arguments.worktrees), package_root)
     if not arguments.skip_build:
         build(worktree)
     receipt = Path("/tmp") / f"candidate-receipt-{sha[:8]}.json"
     write_manifest(worktree, receipt)
     release = assemble(sha, worktree, Path(arguments.catalog))
-    packages = release_packages_tree(release, REPO / "node_modules")
+    packages = release_packages_tree(release, store)
     print("packages:", packages)
     bundle = write_bundle_manifest(sha, release, Path(arguments.catalog), worktree, native_gate)
     store_after = release_rules.mutable_state(store)
     results, manifest, unique_mib, bundle_manifest = checks(
-        sha, release, Path(arguments.catalog), node_config_before, current_before)
+        sha, release, Path(arguments.catalog), node_config_before, current_before, package_root)
     results = list(results) + [
         ("the build did not write into the store", store_before == store_after,
          f"{len(store_before)} cache files of the store, unchanged = {store_before == store_after}"),
@@ -613,10 +658,12 @@ def main() -> int:
         else:
             ci = subprocess.run([sys.executable, str(runner), str(release.resolve()), sha,
                                  *(str(p) for p in binaries), str(Path(arguments.catalog).resolve() / "ci-receipts" / f"{sha}.json"),
-                                 *native_gate_args], check=False)
+                                 *native_gate_args, *(('--skip-zcode',) if arguments.skip_zcode else ())], check=False)
             if ci.returncode:
                 print("[FAIL] native CLI candidate gate; release INCOMPLETE")
                 failed += 1
+            else:
+                seal_runtime_tree(release / "dist")
     if not failed and not arguments.skip_build:
         cleanup_worktree(sha, worktree)
     return 1 if failed else 0

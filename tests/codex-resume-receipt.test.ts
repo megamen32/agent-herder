@@ -17,7 +17,8 @@ async function fixture() {
     cwd: root, lastActivity: new Date().toISOString(), needsPermission: false, messageCount: 1,
   }));
   vi.spyOn(native, "request").mockImplementation(async (method) => {
-    if (method === "thread/resume") return { thread: { id: "owned", cwd: root } };
+    if (method === "thread/read") return { thread: { id: "owned", cwd: root, modelProvider: "openai" } };
+    if (method === "thread/resume") return { thread: { id: "owned", cwd: root, modelProvider: "openai" } };
     if (method === "turn/start") {
       starts += 1; active = true;
       if (ambiguous) throw new Error("transport disconnected after admission");

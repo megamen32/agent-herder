@@ -60,11 +60,14 @@ describe("scheduleDeliver", () => {
   });
   it("shares one deadline across phases: a slow lookup inside a small budget times out instead of hanging", async () => {
     const { service, registered } = stubService();
-    let release!: (value: unknown) => void;
-    const slow = { getSession: () => new Promise(resolve => { setTimeout(() => release({ id: "s1", harness: "codex", status: "idle" }), 400); }) } as unknown as HarnessAdapter;
+    let release: (value: unknown) => void = () => {};
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const slow = { getSession: () => new Promise(resolve => { release = resolve; timer = setTimeout(() => release({ id: "s1", harness: "codex", status: "idle" }), 400); }) } as unknown as HarnessAdapter;
     await expect(scheduleDeliver(new Map([["codex", slow]]), service,
       { sessionId: "s1", harness: "codex", inputId: "stable", message: "hi", deliverIn: 60 },
       Date.now() + 80)).rejects.toThrow(/session_lookup_timeout/);
+    if (timer) clearTimeout(timer);
+    release({ id: "s1", harness: "codex", status: "idle" });
     expect(registered).toHaveLength(0);
   });
   it("rejects a call without a schedule trigger", async () => {

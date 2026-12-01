@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sqlite3
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 
 import zcode_candidate_local as local
 import candidate_release_gate as gate
+import zcode_candidate_remote as remote
 
 
 def runtime(root):
@@ -70,6 +72,16 @@ def deployment_module(name):
 
 
 class RuntimePinTest(unittest.TestCase):
+    def test_remote_transport_unseals_only_extracted_directories(self):
+        directory = tarfile.TarInfo('dist')
+        directory.type = tarfile.DIRTYPE
+        directory.mode = 0o500
+        file_entry = tarfile.TarInfo('dist/index.js')
+        file_entry.mode = 0o500
+
+        self.assertEqual(remote.candidate_archive_filter(directory).mode, 0o700)
+        self.assertEqual(remote.candidate_archive_filter(file_entry).mode, 0o500)
+
     def test_complete_inventory_pins_dependency_bytes_and_link_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / 'runtime'

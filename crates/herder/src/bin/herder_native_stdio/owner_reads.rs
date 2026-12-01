@@ -7,7 +7,7 @@
 //! - `session/messages|recent`: bounded legacy message tail, `complete:false`;
 //!   `session/context`: explicit targets use exact ACL; implicit self requires
 //!   a verified binding. Native registrations never imply native root ancestry.
-//! - `export/native`: exact `bytes_base64`, `source`, `complete`,
+//! - `export/native`: owner-local archive and bounded digest, `source`, `complete`,
 //!   `timestampCoverage`, `limitations`; indexing failure cannot lose the export.
 //!   `export/common` explicitly returns `unsupported_format` in V1.
 //! - `search`: refreshes up to four authorized raw snapshots through the guarded
@@ -22,7 +22,7 @@
 use super::owner_policy::OwnerPolicy;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use herder::{
-    adapters::ahap_opencode::AhapOpenCode,
+    adapters::{ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
     application::scoped_stop::{
         ScopedAuthority,
         create_prompt::FreshSessionGrantPolicy,
@@ -37,16 +37,21 @@ use herder::{
     search::index,
     store::Writer,
 };
+use herder::{
+    application::scoped_stop::attribution::{
+        AttributionRecord, OwnedAttribution, Scope, selected,
+    },
+    mcp::catalog::DeliveryPeer,
+};
 use rmcp::model::CallToolResult;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
     os::unix::fs::MetadataExt,
-    sync::Arc,
-};
+    sync::Arc};
 
 const CORPUS_LIMIT: usize = 256;
 const PAGE_SIZE: usize = 50;
@@ -58,20 +63,65 @@ type ReadResult<T> = Result<T, &'static str>;
 /// means this facade does not own the request, never an authorization failure.
 pub async fn call(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     adapter: &Arc<AhapOpenCode>,
     policy: &Arc<OwnerPolicy>,
     instance: &InstanceRef,
 ) -> Option<CallToolResult> {
-    let mut result = handle(identity, request, policy, instance, &|method, params| {
-        use herder::application::scoped_stop::BoundedFreshRootCreate;
-        if adapter.instance() != instance {
-            return Err(ReadError("AHAP instance mismatch".into()));
-        }
-        adapter.raw_call(method, params)
-    });
-    if matches!(request, catalog::Request::Session(catalog::Session::Context { .. }))
-        && let Some(result) = result.as_mut()
+    let mut result = handle(
+        identity,
+        caller_session,
+        request,
+        policy,
+        instance,
+        adapter.workspace(),
+        &|method, params| {
+            use herder::application::scoped_stop::BoundedFreshRootCreate;
+            if adapter.instance() != instance {
+                return Err(ReadError("AHAP instance mismatch".into()));
+            }
+            let mut raw = adapter.raw_call(method, params.clone())?;
+            if method == "getRawTranscript"
+                && matches!(request, catalog::Request::Export(_))
+                && raw.is_object()
+                && adapter.capabilities()["methods"]
+                    .as_array()
+                    .is_some_and(|methods| methods.iter().any(|m| m == "getSession"))
+                && let Ok(session) = adapter.raw_call("getSession", params.clone())
+                && session["id"] == params["id"]
+            {
+                raw["status"] = session["status"].clone();
+                raw["model"] = session["model"].clone();
+                raw["lastActivityAt"] = session["lastActivity"]
+                    .as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|t| json!(t.timestamp_millis()))
+                    .unwrap_or(Value::Null);
+                raw["currentTask"] = session["currentTask"].clone();
+            }
+            Ok(raw)
+        },
+    );
+    if matches!(request,catalog::Request::Export(catalog::Export::Export{options,..}) if options.observation_only)
+        && let Some(r) = result.as_mut()
+        && r.is_error != Some(true)
+        && let Some(mut value) = r.structured_content.take()
+    {
+        let model = value["model"].as_str().unwrap_or("");
+        let (provider, model) = value["provider"]
+            .as_str()
+            .map(|p| (p, model))
+            .or_else(|| model.split_once('/'))
+            .unwrap_or(("", model));
+        value["interfaceQuota"] =
+            herder::application::interface_quota::snapshot(provider, model, None, None).await;
+        *r = CallToolResult::structured(value);
+    }
+    if matches!(
+        request,
+        catalog::Request::Session(catalog::Session::Context { .. })
+    ) && let Some(result) = result.as_mut()
         && result.is_error != Some(true)
         && let Some(value) = result.structured_content.as_mut()
     {
@@ -79,6 +129,22 @@ pub async fn call(
         value["delivery_modes"] = adapter.capabilities().get("deliveryModes").cloned().unwrap_or(Value::Null);
     }
     result
+}
+
+/// Native owners already have an exact-address transcript reader.
+pub(super) fn native_search(
+    identity: &ConnectionIdentity, request: &catalog::Request, policy: &OwnerPolicy,
+    workspace: &std::path::Path,
+    read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
+) -> Option<CallToolResult> {
+    if !matches!(request,catalog::Request::Search(_)) { return None }
+    handle(identity,None,request,policy,&policy.instance,workspace,&|method,params|{
+        if method=="listSessions" { return Ok(json!([])) } // Registered workspace is authoritative.
+        let id=params["id"].as_str().ok_or_else(||ReadError("missing native id".into()))?;
+        let (bytes,format)=read(&SessionAddress{instance:policy.instance.clone(),native_session_id:id.into()})?;
+        Ok(json!({"bytes_base64":STANDARD.encode(bytes),"complete":true,"timestampCoverage":"native",
+            "source":{"kind":"native","format":format,"location":id}}))
+    })
 }
 
 fn error(code: &str) -> CallToolResult {
@@ -138,17 +204,19 @@ fn error(code: &str) -> CallToolResult {
         "expected":expected,"correction":correction}))
 }
 
-fn handle(
+pub(super) fn handle(
     identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
+    workspace: &std::path::Path,
     native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
     if !matches!(
         request,
-        Request::Sessions(_)
+        Request::Sessions(Sessions::List { .. })
             | Request::Export(_)
             | Request::Search(_)
             | Request::Session(Session::Recent { .. } | Session::Context { .. } | Session::Messages { .. })
@@ -166,22 +234,50 @@ fn handle(
         Request::Export(Export::Export {
             session_ref,
             format,
+            options,
         }) => {
-            let (canonical, address, _) = authorize_reference(identity, policy, instance, session_ref)?;
+            super::transcript_archive::validate(options)?;
+            if options
+                .host_id
+                .as_deref()
+                .is_some_and(|host| host != instance.node.0)
+            {
+                return Err("owner_profile_mismatch");
+            }
+            let (canonical, address, _) =
+                authorize_reference(identity, policy, instance, session_ref)?;
             if *format == ExportFormat::Common {
                 // A raw native blob is not a normalized, provenance-bearing transcript.
                 return Err("unsupported_format");
             }
-            let raw = native("getRawTranscript", json!({"id":address.native_session_id}))
+            let mut raw = native("getRawTranscript", json!({"id":address.native_session_id}))
                 .map_err(|_| "source_unavailable")?;
-            let mut exported = native_export(&canonical.0, raw.clone())?;
-            exported["indexing"] = match ingest(
-                identity,
-                policy,
-                instance,
-                &canonical,
+            validate_raw(&raw)?;
+            raw["lineage"] = export_lineage(identity, policy, &canonical)?;
+            let bytes = STANDARD
+                .decode(
+                    raw["bytes_base64"]
+                        .as_str()
+                        .ok_or("invalid_source_response")?,
+                )
+                .map_err(|_| "invalid_source_response")?;
+            let mut exported = super::transcript_archive::Archive {
+                workspace,
+                harness: &policy.harness,
+                host: &instance.node.0,
+                id: &address.native_session_id,
+                session_ref: &canonical.0,
+            }
+            .save(
+                &bytes,
                 &raw,
-            ) {
+                raw["status"].as_str().unwrap_or("unknown"),
+                options,
+            )?;
+            if options.observation_only {
+                return Ok(exported);
+            }
+            exported["indexing"] = match ingest(identity, policy, instance, &canonical, &raw) {
                 Ok(truncated) => json!({"status":"indexed","content_truncated":truncated}),
                 Err(code) => json!({"status":"not_indexed","code":code}),
             };
@@ -233,7 +329,8 @@ fn handle(
             let workspace = registration::read_workspace(&db, &session).map_err(|_| "scope_unavailable")?;
             let is_self = identity.require_self(Some(&session)).is_ok();
             let grant = session_read_grant(identity, policy, instance, &session)?;
-            let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone())
+            let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone(),
+            )
                 .map_err(|_| "scope_unavailable")?;
             let held = authority.human_stop_held(identity, &[grant], &session, instance)
                 .map_err(|_| "scope_unavailable")?;
@@ -256,53 +353,21 @@ fn handle(
             node_ref,
             instance_ref,
             cursor,
-        }) => {
-            if cursor.is_some() {
-                return Err("unsupported_cursor");
-            }
-            if node_ref.as_ref().is_some_and(|v| v != &instance.node.0)
-                || instance_ref
-                    .as_ref()
-                    .is_some_and(|v| v != &instance.instance_id)
-            {
-                return Err("invalid_instance");
-            }
-            let corpus = registered(identity, policy, instance)?;
-            let observed = observe(&corpus, native)?;
-            let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone())
-                .map_err(|_| "scope_unavailable")?;
-            let db = read_store(policy)?;
-            let mut sessions = Vec::with_capacity(corpus.sessions.len());
-            for (reference, address) in &corpus.sessions {
-                let metadata = observed.get(&address.native_session_id);
-                let workspace = registration::read_workspace(&db, reference).map_err(|_| "scope_unavailable")?;
-                if project_ref.as_deref().is_some_and(|p| {
-                    !session_matches_project(metadata, workspace.workspace.as_ref(), p)
-                }) {
-                    continue;
-                }
-                let grant = session_read_grant(identity, policy, instance, reference)?;
-                let held = authority.human_stop_held(identity, &[grant], reference, instance)
-                    .map_err(|_| "scope_unavailable")?;
-                sessions.push(json!({"session_ref":reference.0,"address":address,"native":metadata,
-                    "workspace":workspace.workspace,"workspace_revision":workspace.revision,
-                    "workspace_updated_at":workspace.updated_at,"workspace_source":"session_declaration",
-                    "human_stop":{"held":held},
-                    "source":if metadata.is_some(){"registered_and_native"}else{"registered"}}));
-            }
-            let complete = !corpus.truncated
-                && (project_ref.is_none() || observed.len() == corpus.sessions.len());
-            Ok(
-                json!({"sessions":sessions,"next_cursor":null,"complete":complete,
-                "scope":"authorized_registered_sessions","native_coverage_complete":observed.len()==corpus.sessions.len(),
-                "limitations":if complete {vec![]} else {vec!["Registry bound or missing native metadata limits coverage."]}}),
-            )
-        }
-        Request::Search(Search::Search {
-            query,
-            project_ref,
-            cursor,
-        }) => {
+            scope,
+            archived: _,
+        }) => registered_listing(identity,
+            caller_session,
+            policy, instance, project_ref.as_deref(), node_ref.as_deref(),
+                instance_ref.as_deref(), cursor.as_deref(),
+            scope.as_deref(),
+            |corpus| observe(corpus, native),
+        ),
+        Request::Search(search) => {
+            let (query,project_ref,cursor,rag) = match search {
+                Search::Search {query,project_ref,cursor} => (query,project_ref,cursor.as_ref(),None),
+                Search::Indexed(input) => (&input.query,&input.project,None,Some(input)),
+            };
+            let started=std::time::Instant::now();
             if query.trim().is_empty() || query.len() > 4096 {
                 return Err("invalid_query");
             }
@@ -310,7 +375,7 @@ fn handle(
             if cursor.is_some() {
                 return Err("unsupported_cursor");
             }
-            let corpus = registered(identity, policy, instance)?;
+            let corpus = registered_corpus(identity, policy, instance)?;
             let observed = if project_ref.is_some() {
                 observe(&corpus, native)?
             } else {
@@ -321,7 +386,7 @@ fn handle(
                 .sessions
                 .iter()
                 .filter(|(session, a)| {
-                    project_ref.as_deref().is_none_or(|p| {
+                    rag.is_none_or(|r|r.harnesses.as_ref().is_none_or(|h|h.is_empty() || h.contains(&policy.harness))) && project_ref.as_deref().is_none_or(|p| {
                         let workspace = registration::read_workspace(&db, session).ok();
                         registration::nested_project_matches(
                             p,
@@ -362,6 +427,9 @@ fn handle(
                     Err(code) => failures.push(json!({"session_ref":session.0,"code":code})),
                 }
             }
+            let stage_start=std::time::Instant::now();
+            let stages=rag.map(|input| super::owner_rag::Stages::fetch(input,&policy.harness,allowed_rows.iter().map(|(_,a)|a.native_session_id.as_str()).collect())).transpose()?;
+            let semantic_ms=stage_start.elapsed().as_millis();
             let db = read_store(policy)?;
             // Refresh may outlive a membership revocation. Bind the final ACL
             // and exact addresses to THIS read transaction: search_page retains
@@ -387,32 +455,50 @@ fn handle(
                 && failures.is_empty()
                 && refreshed == allowed.len()
                 && !partial_snapshot;
+            let literal;
+            let fts=if rag.is_some() {literal=format!("\"{}\"", query.replace('"',"\"\"")); &literal} else {query};
             let page = index::search_page(
                 &db,
-                query,
+                fts,
                 &allowed,
                 fresh_complete,
                 0,
-                NonZeroUsize::new(PAGE_SIZE).unwrap(),
+                NonZeroUsize::new(rag.and_then(|r|r.limit).unwrap_or(if rag.is_some(){12}else{PAGE_SIZE})).unwrap(),
             )
             .map_err(|_| "search_unavailable_or_invalid_query")?;
-            let hits: Vec<_> =
-                page.hits
-                    .iter()
-                    .filter_map(|hit| {
-                        corpus.sessions.iter().find(|(_, a)| a == &hit.session)
-                    .map(|(reference, _)| json!({"session_ref":reference.0,"excerpt":hit.excerpt}))
-                    })
-                    .collect();
-            Ok(
-                json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
+            let dated=rag.filter(|r|r.from.is_some() || r.to.is_some());
+            let mut hits=Vec::new();
+            for hit in &page.hits {
+                let Some((reference,_))=corpus.sessions.iter().find(|(_,a)|a==&hit.session) else {continue};
+                let excerpt=if let Some(input)=dated {
+                    let key=serde_json::to_string(&hit.session).map_err(|_|"scope_unavailable")?;
+                    let content:String=db.query_row("SELECT content FROM session_search_fts WHERE session_ref=?1",[key],|row|row.get(0))
+                        .map_err(|_|"search_index_unavailable")?;
+                    let Some(excerpt)=super::owner_rag::dated_excerpt(&content,query,input.from.as_deref(),input.to.as_deref()) else {continue};
+                    excerpt
+                } else {hit.excerpt.clone()};
+                hits.push(json!({"session_ref":reference.0,"excerpt":excerpt}));
+            }
+            let mut result=json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
                 "complete":page.coverage==index::SearchCoverage::Complete && page.next_offset.is_none(),
                 "has_more":page.next_offset.is_some(),"next_cursor":null,"source":"existing_session_search_index",
                 "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
                 "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
                 "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial.",
-                    "Only the first 50 matches are returned; snapshot-bound pagination is not available."]}),
-            )
+                    "Only the first 50 matches are returned; snapshot-bound pagination is not available."]});
+            if dated.is_some() {
+                result["coverage"]=json!("partial");
+                result["complete"]=json!(false);
+                result["total_hits"]=json!(hits.len());
+            }
+            if let Some(stages)=stages {
+                let bindings=allowed_rows.iter().filter(|(_,address)| allowed.contains(address))
+                    .map(|(reference,address)|(address.native_session_id.as_str(),reference.0.as_str())).collect();
+                stages.combine(&mut result,bindings,&policy.harness,started.elapsed().as_millis()-semantic_ms,semantic_ms,
+                    |id,row|allowed.iter().find(|address|address.native_session_id==id)
+                        .is_some_and(|address|super::owner_rag::scoped_payload(&db,address,row)));
+            }
+            Ok(result)
         }
         Request::Discover(Discover::Projects { instance_ref }) => {
             if instance_ref
@@ -421,7 +507,7 @@ fn handle(
             {
                 return Err("invalid_instance");
             }
-            let corpus = registered(identity, policy, instance)?;
+            let corpus = registered_corpus(identity, policy, instance)?;
             let observed = observe(&corpus, native)?;
             let mut paths = Vec::new();
             for path in observed.values().filter_map(project) {
@@ -448,7 +534,13 @@ fn handle(
         _ => unreachable!("request ownership checked above"),
     })();
     Some(match result {
+        Ok(v) if v.get("code").is_some() => CallToolResult::structured_error(v),
         Ok(v) => CallToolResult::structured(v),
+        Err("source_unavailable") if matches!(request, Request::Export(_)) => {
+            CallToolResult::structured_error(
+                json!({"code":"source_unavailable","host":instance.node.0}),
+            )
+        }
         Err(code) => error(code),
     })
 }
@@ -469,7 +561,35 @@ fn authorize(
     authority
         .resolve_session_read(identity, &[grant], session, instance)
         .map(|(address, _)| address)
-        .map_err(|_| "scope_unavailable")
+        .map_err(|err| match err {
+            herder::application::scoped_stop::GateError::Busy => "scope_busy",
+            _ => "scope_unavailable",
+        })
+}
+
+pub(super) fn export_lineage(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    session: &SessionRef,
+) -> ReadResult<Value> {
+    let db = read_store(policy)?;
+    let source = policy
+        .membership_source(&db, session)
+        .map_err(|_| "scope_unavailable")?
+        .ok_or("unauthorized")?;
+    let parent: Option<String> = db
+        .query_row(
+            "SELECT parent_ref FROM lineage WHERE session_ref=?1",
+            [&session.0],
+            |r| r.get(0),
+        )
+        .map_err(|_| "scope_unavailable")?;
+    let root = source == "verified_fresh_root_receipt";
+    let parent = parent
+        .filter(|p| authorize(identity, policy, &policy.instance, &SessionRef(p.clone())).is_ok());
+    Ok(
+        json!({"session_ref":session.0,"parent_verified":root||parent.is_some(),"parent_ref":parent,"source":source}),
+    )
 }
 
 /// Resolve either the durable Herder reference or the exact native session ID
@@ -477,7 +597,7 @@ fn authorize(
 /// discovery: the lookup is restricted to this owner principal, instance and
 /// authority generation, then the normal session grant is applied to the
 /// resulting durable reference.
-fn authorize_reference(
+pub(super) fn authorize_reference(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
@@ -488,13 +608,8 @@ fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
-    // This owner is the OpenCode adapter. Its native session namespace is
-    // explicit and stable; arbitrary opaque strings remain canonical Herder
-    // references and must not trigger native discovery-style lookup.
-    if !supplied.starts_with("ses_")
-        || supplied.len() > 4096
-        || supplied.chars().any(char::is_control)
-    {
+    // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
+    if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);
     }
     let db = match read_store(policy) {
@@ -544,7 +659,8 @@ fn session_read_grant(
     instance: &InstanceRef,
     session: &SessionRef,
 ) -> ReadResult<Grant> {
-    let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized") };
+    let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized");
+    };
     let grant = policy.session_read_grant(&principal.id, instance, session)
         .map_err(|_| "policy_unavailable")?.ok_or("unauthorized")?;
     if grant.principal != principal.id || grant.action != Action::Read
@@ -557,7 +673,7 @@ fn session_read_grant(
 /// Open a read snapshot only from the pinned, private authoritative store.
 /// Its SQL rows are candidates, not grants; every returned binding is resolved
 /// again by the existing policy and scoped authority before any native fetch.
-fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
+pub(super) fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
     let dm = std::fs::symlink_metadata(&policy.db).map_err(|_| "scope_unavailable")?;
     let gm = std::fs::symlink_metadata(&policy.gate).map_err(|_| "scope_unavailable")?;
     if !dm.is_file()
@@ -567,8 +683,9 @@ fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
         || dm.uid() != gm.uid()
         || dm.mode() & 0o077 != 0
         || gm.mode() & 0o077 != 0
-        || policy.db.canonicalize().ok().as_deref() != Some(policy.db.as_path())
-        || policy.gate.canonicalize().ok().as_deref() != Some(policy.gate.as_path())
+        || !policy.db.is_absolute()
+        || !policy.gate.is_absolute()
+        || policy.db.parent() != policy.gate.parent()
     {
         return Err("scope_unavailable");
     }
@@ -592,11 +709,11 @@ fn read_store(policy: &OwnerPolicy) -> ReadResult<Connection> {
     Ok(db)
 }
 
-struct Corpus {
-    sessions: Vec<(SessionRef, SessionAddress)>,
+pub(super) struct Corpus {
+    pub(super) sessions: Vec<(SessionRef, SessionAddress)>,
     truncated: bool,
 }
-fn registered(
+pub(super) fn registered_corpus(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
@@ -635,6 +752,305 @@ fn registered(
     Ok(Corpus {
         sessions,
         truncated,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn registered_listing(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    project_ref: Option<&str>,
+    node_ref: Option<&str>,
+    instance_ref: Option<&str>,
+    cursor: Option<&str>,
+    scope: Option<&str>,
+    observation: impl FnOnce(&Corpus) -> ReadResult<BTreeMap<String, Value>>,
+) -> ReadResult<Value> {
+    if cursor.is_some() {
+        return Err("unsupported_cursor");
+    }
+    if node_ref.is_some_and(|v| v != instance.node.0)
+        || instance_ref.is_some_and(|v| v != instance.instance_id)
+    {
+        return Err("invalid_instance");
+    }
+    let corpus = registered_corpus(identity, policy, instance)?;
+    let observed = observation(&corpus)?;
+    let selected = scope_select(caller_session, scope, policy, &corpus, &observed)?;
+    let corpus = Corpus {
+        sessions: selected,
+        truncated: corpus.truncated,
+    };
+    project_registered_listing(identity,
+        caller_session,
+        policy, instance, project_ref, scope.is_some() || caller_session.is_some(), corpus, observed,
+    )
+}
+
+fn scope_select(
+    caller_session: Option<&DeliveryPeer>,
+    scope: Option<&str>,
+    policy: &OwnerPolicy,
+    corpus: &Corpus,
+    observed: &BTreeMap<String, Value>,
+) -> ReadResult<Vec<(SessionRef, SessionAddress)>> {
+    let scope = match scope.unwrap_or("mine") {
+        "all" => Scope::All, "tree" => Scope::Tree, "mine" => Scope::Mine,
+        _ => return Err("unsupported_scope"),
+    };
+    if caller_session.is_none() || scope == Scope::All { return Ok(corpus.sessions.clone()); }
+    let rows = attribution_rows(policy, corpus, observed)?;
+    let selected = selected(scope, caller_session, &rows);
+    Ok(corpus
+        .sessions
+        .iter()
+        .filter(|(session, _)| selected.contains(&session.0))
+        .cloned()
+        .collect())
+}
+
+fn attribution_rows(
+    policy: &OwnerPolicy,
+    corpus: &Corpus,
+    observed: &BTreeMap<String, Value>,
+) -> ReadResult<Vec<OwnedAttribution>> {
+    let db = read_store(policy)?;
+    let mut stmt = db
+        .prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")
+        .map_err(|_| "scope_unavailable")?;
+    let mut rows = Vec::with_capacity(corpus.sessions.len());
+    for (session, _address) in &corpus.sessions {
+        let scope = serde_json::json!(["attribution", session.0]).to_string();
+        let raw: Option<String> = stmt
+            .query_row(params![scope], |row| row.get(0))
+            .optional()
+            .map_err(|_| "scope_unavailable")?;
+        let record = match raw.as_deref() {
+            Some(raw) => Some(
+                serde_json::from_str::<AttributionRecord>(raw)
+                    .map_err(|_| "invalid_attribution_store")?,
+            ),
+            None => None,
+        };
+        let target = DeliveryPeer { host_id: policy.instance.node.0.clone(), harness: policy.harness.clone(),
+            native_session_id: _address.native_session_id.clone() };
+        let mut record = record.unwrap_or_default();
+        if let Some(parent) = observed.get(&target.native_session_id).and_then(|m| m["parentThreadId"].as_str()) {
+            record.parent_session = Some(DeliveryPeer { native_session_id: parent.into(), ..target.clone() });
+        }
+        rows.push(OwnedAttribution {session_ref: session.0.clone(), target, record});
+    }
+    Ok(rows)
+}
+
+fn project_registered_listing(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    project_ref: Option<&str>,
+    compact: bool,
+    corpus: Corpus,
+    observed: BTreeMap<String, Value>,
+) -> ReadResult<Value> {
+    let authority = ScopedAuthority::new(
+        policy.db.clone(),
+        policy.gate.clone(),
+        policy.generation.clone(),
+    )
+    .map_err(|_| "scope_unavailable")?;
+    let authority = authority.with_caller_session(caller_session.cloned());
+    let db = read_store(policy)?;
+    let mut sessions = Vec::with_capacity(corpus.sessions.len());
+    for (reference, address) in &corpus.sessions {
+        let metadata = observed.get(&address.native_session_id);
+        let workspace =
+            registration::read_workspace(&db, reference).map_err(|_| "scope_unavailable")?;
+        if project_ref
+            .is_some_and(|p| !session_matches_project(metadata, workspace.workspace.as_ref(), p))
+        {
+            continue;
+        }
+        let grant = session_read_grant(identity, policy, instance, reference)?;
+        let held = authority
+            .human_stop_held(identity, &[grant], reference, instance)
+            .map_err(|_| "scope_unavailable")?;
+        let native = metadata.cloned().unwrap_or(Value::Null);
+        let snippet = native["assistant"].as_str().map(|text| {
+            herder::application::scoped_stop::watchlist::excerpt(text, 256)
+        });
+        let mut row = json!({"id":address.native_session_id,
+            "title":native.get("name").or_else(||native.get("title")),
+            "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
+            "lastActivity":native.get("updated_at_ms").or_else(||native.get("lastActivity")),
+            "lastAssistant":snippet, "session_ref":reference.0});
+        if !compact {
+            row.as_object_mut().unwrap().extend(json!({"address":address,"native":metadata,
+                "workspace":workspace.workspace,"workspace_revision":workspace.revision,
+                "workspace_updated_at":workspace.updated_at,"workspace_source":"session_declaration",
+                "human_stop":{"held":held},
+                "source":if metadata.is_some(){"registered_and_native"}else{"registered"}})
+                .as_object().unwrap().clone());
+        }
+        sessions.push(row);
+    }
+    let complete =
+        !corpus.truncated && (project_ref.is_none() || observed.len() == corpus.sessions.len());
+    Ok(
+        json!({"sessions":sessions,"next_cursor":null,"complete":complete,
+        "scope":"authorized_registered_sessions","native_coverage_complete":observed.len()==corpus.sessions.len(),
+        "limitations":if complete {vec![]} else {vec!["Registry bound or missing native metadata limits coverage."]}}),
+    )
+}
+
+pub(super) async fn native_opencode_registered_list(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    reader: OpenCodeSessionReader,
+) -> Option<CallToolResult> {
+    let catalog::Request::Sessions(catalog::Sessions::List {
+        project_ref,
+        node_ref,
+        instance_ref,
+        cursor,
+        scope,
+        archived: _,
+    }) = request else {
+        return None;
+    };
+    let instance = &policy.instance;
+    let result = async {
+        if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
+            return Err("unauthorized");
+        }
+        if cursor.is_some() {
+            return Err("unsupported_cursor");
+        }
+        if node_ref.as_ref().is_some_and(|value| value != &instance.node.0)
+            || instance_ref.as_ref().is_some_and(|value| value != &instance.instance_id)
+        {
+            return Err("invalid_instance");
+        }
+        let corpus = registered_corpus(identity, policy, instance)?;
+        let mut observed = BTreeMap::new();
+        if !corpus.sessions.is_empty() {
+            let page = reader.list_recent_sessions("herder-owner-registered-list", None, CORPUS_LIMIT as u32)
+                .await.map_err(|_| "source_unavailable")?;
+            for session in page.sessions {
+                let id = session.address.native_session_id;
+                if !corpus.sessions.iter().any(|(_, address)| address.native_session_id == id) {
+                    continue;
+                }
+                let status = match session.time.is_busy() {
+                    Some(true) => "running",
+                    Some(false) => "idle",
+                    None => "unknown",
+                };
+                let mut row = json!({
+                    "id":id, "harness":"opencode", "cwd":session.directory, "status":status,
+                    "hostId":instance.node.0, "parentThreadId":session.parent_session_id, "needsPermission":session.needs_permission.unwrap_or(false)
+                });
+                if session.time.updated.is_finite() && session.time.updated >= 0.0 {
+                    if let Some(updated) = chrono::DateTime::from_timestamp_millis(session.time.updated as i64) {
+                        row["lastActivity"] = json!(updated.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+                    }
+                }
+                if let Some(model) = session.model {
+                    row["model"] = json!(model);
+                }
+                if observed.insert(id, row).is_some() {
+                    return Err("ambiguous_native_identity");
+                }
+            }
+        }
+        let corpus = Corpus {sessions: scope_select(caller_session, scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
+        project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)
+    }.await;
+    Some(match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(code) => error(code),
+    })
+}
+
+pub(super) fn codex_registered_list(
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    reader: &std::sync::Mutex<herder::adapters::codex::read::CodexReader>,
+) -> Option<CallToolResult> {
+    let catalog::Request::Sessions(catalog::Sessions::List {
+        project_ref,
+        node_ref,
+        instance_ref,
+        cursor,
+        scope,
+        archived,
+    }) = request
+    else {
+        return None;
+    };
+    if !matches!(identity.caller(),Caller::Principal(p) if p.id==policy.principal) {
+        return Some(error("unauthorized"));
+    }
+    if scope
+        .as_deref()
+        .is_some_and(|scope| !matches!(scope, "mine" | "tree" | "all"))
+    {
+        return Some(error("unsupported_scope"));
+    }
+    let result = registered_listing(
+        identity,
+        caller_session,
+        policy,
+        &policy.instance,
+        project_ref.as_deref(),
+        node_ref.as_deref(),
+        instance_ref.as_deref(),
+        cursor.as_deref(),
+        scope.as_deref(),
+        |corpus| {
+            let mut rows = BTreeMap::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            if let Ok(mut reader) = reader.try_lock() {
+                for (_, addr) in &corpus.sessions {
+                    if let Some((mut row,path)) =
+                        reader.registered_thread_metadata(&addr.native_session_id, deadline)
+                    {
+                        if let Some(bytes) = path.and_then(|path| super::transcript_archive::rollout_tail(reader.profile_home(),&path,&addr.native_session_id).ok()) {
+                            let obs = super::transcript_digest::observation(&bytes,&row,row["status"].as_str().unwrap_or("unknown"));
+                            for key in ["status","model","assistant"] {
+                                if !obs[key].is_null() {row[key] = obs[key].clone();}
+                            }
+                        }
+                        rows.insert(addr.native_session_id.clone(), row);
+                    }
+                }
+            }
+            Ok(rows)
+        },
+    );
+    Some(match result {
+        Ok(mut value) => {
+            let home = reader.try_lock().ok().map(|reader| reader.profile_home().to_owned());
+            let mut partial = false;
+            if let Some(rows) = value["sessions"].as_array_mut() {
+                rows.retain_mut(|row| {
+                    let state = home.as_deref().and_then(|home| row["id"].as_str().and_then(|id|
+                        herder::adapters::codex::inventory::archived_state(home, id).ok().flatten()));
+                    row["archived"] = json!(state);
+                    if state.is_none() { partial = true; }
+                    state.map_or(!archived.unwrap_or(false), |state| state == archived.unwrap_or(false))
+                });
+            }
+            if partial { value["complete"] = json!(false); }
+            CallToolResult::structured(value)
+        },
+        Err(code) => error(code),
     })
 }
 
@@ -688,8 +1104,7 @@ fn session_matches_project(
 
 fn observed_projects(
     paths: &[String],
-    inventory: Option<&Value>,
-) -> Vec<Value> {
+    inventory: Option<&Value>) -> Vec<Value> {
     paths.iter().map(|path| {
         // Preserve only an exact native project match. The authorized session's
         // observed cwd remains useful when the adapter has no project inventory.
@@ -708,7 +1123,7 @@ struct SearchSnapshot {
 /// Decode only adapter-owned bytes. A binary transcript remains exportable but
 /// is not indexed as replacement characters or an invented normalized format.
 fn search_snapshot(raw: &Value) -> ReadResult<SearchSnapshot> {
-    native_export("validation", raw.clone())?;
+    validate_raw(raw)?;
     let bytes = STANDARD
         .decode(raw["bytes_base64"].as_str().unwrap())
         .map_err(|_| "invalid_source_response")?;
@@ -777,7 +1192,7 @@ fn ingest(
     Ok(snapshot.truncated)
 }
 
-fn native_export(session: &str, raw: Value) -> ReadResult<Value> {
+fn validate_raw(raw: &Value) -> ReadResult<()> {
     if raw.is_null() {
         return Err("source_unavailable");
     }
@@ -802,11 +1217,7 @@ fn native_export(session: &str, raw: Value) -> ReadResult<Value> {
     {
         return Err("invalid_source_response");
     }
-    Ok(
-        json!({"session_ref":session,"format":"native","encoding":"base64",
-        "bytes_base64":raw["bytes_base64"],"complete":raw["complete"],"source":raw["source"],
-        "timestampCoverage":raw["timestampCoverage"],"limitations":raw.get("limitations").cloned().unwrap_or(json!([]))}),
-    )
+    Ok(())
 }
 
 fn valid_base64(s: &str) -> bool {
@@ -1017,9 +1428,11 @@ mod tests {
         ) -> CallToolResult {
             handle(
                 &identity("alice"),
+                None,
                 &request,
                 &self.policy,
                 &self.policy.instance,
+                &self.root,
                 &native,
             )
             .unwrap()
@@ -1051,6 +1464,10 @@ mod tests {
     fn export(session: &str, format: catalog::ExportFormat) -> catalog::Request {
         catalog::Request::Export(catalog::Export::Export {
             session_ref: session.into(),
+            options: catalog::ExportOptions {
+                inline: true,
+                ..Default::default()
+            },
             format,
         })
     }
@@ -1060,6 +1477,8 @@ mod tests {
             node_ref: None,
             instance_ref: None,
             cursor: None,
+            scope: None,
+            archived: None,
         })
     }
     fn raw() -> Value {
@@ -1085,11 +1504,26 @@ mod tests {
     }
 
     #[test]
+    fn context_accepts_protected_authority_directory_alias() {
+        let mut f = Fixture::new();
+        f.own();
+        let alias = f.root.join("authority-alias");
+        std::os::unix::fs::symlink(&f.root, &alias).unwrap();
+        f.policy.db = alias.join("state.db");
+        f.policy.gate = alias.join("gate");
+        let request = catalog::Request::Session(catalog::Session::Context {
+            session_ref: Some("owned".into()),
+        });
+        let result = payload(f.invoke(request, never));
+        assert_eq!(result["session_ref"], "owned", "{result}");
+    }
+
+    #[test]
     fn unregistered_foreign_and_wrong_principal_never_fetch_native() {
         let f = Fixture::new();
         f.own();
         f.create("bob", "foreign", &f.policy.instance, "native-foreign");
-        for session in ["native-owned", "arbitrary-native", "foreign"] {
+        for session in ["arbitrary-native", "foreign"] {
             assert_eq!(
                 payload(f.invoke(export(session, catalog::ExportFormat::Native), never))["code"],
                 "unauthorized"
@@ -1101,15 +1535,36 @@ mod tests {
             ConnectionIdentity::new(Caller::NodeCredential, None),
         ] {
             assert_eq!(
-                payload(handle(&who, &sessions(), &f.policy, &f.policy.instance, &never).unwrap())
-                    ["code"],
+                payload(
+                    handle(
+                        &who,
+                        None,
+                        &sessions(),
+                        &f.policy,
+                        &f.policy.instance,
+                        &f.root,
+                        &never
+                    )
+                    .unwrap()
+                )["code"],
                 "unauthorized"
             );
         }
         let mut wrong = f.policy.instance.clone();
         wrong.instance_id = "elsewhere".into();
         assert_eq!(
-            payload(handle(&identity("alice"), &sessions(), &f.policy, &wrong, &never).unwrap())["code"],
+            payload(
+                handle(
+                    &identity("alice"),
+                    None,
+                    &sessions(),
+                    &f.policy,
+                    &wrong,
+                    &f.root,
+                    &never
+                )
+                .unwrap()
+            )["code"],
             "unauthorized"
         );
     }
@@ -1174,17 +1629,20 @@ mod tests {
         let id = identity("alice");
         let session = SessionRef("owned".into());
         let grant = session_read_grant(&id, &f.policy, &f.policy.instance, &session).unwrap();
-        let authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), f.policy.generation.clone()).unwrap();
+        let authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), f.policy.generation.clone(),
+        ).unwrap();
         assert!(!authority.human_stop_held(&id, &[grant.clone()], &session, &f.policy.instance).unwrap());
 
         // Legacy inherited holds are matched through the pinned session scope.
         let db = Connection::open(&f.policy.db).unwrap();
-        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3)).unwrap();
+        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3),
+        ).unwrap();
         db.execute("INSERT INTO holds(session_ref,reason,created_at,released_at) VALUES('session:owned','inherited fixture','now',NULL)", []).unwrap();
         drop(db);
         assert!(authority.human_stop_held(&id, &[grant.clone()], &session, &f.policy.instance).unwrap());
 
-        let session_only_address = f.create("alice", "session-only", &f.policy.instance, "native-session-only");
+        let session_only_address = f.create("alice", "session-only", &f.policy.instance, "native-session-only",
+        );
         let session_only = SessionRef("session-only".into());
         let session_only_grant = session_read_grant(&id, &f.policy, &f.policy.instance, &session_only).unwrap();
         let stop_grants = vec![grant.clone(), Grant {
@@ -1193,22 +1651,28 @@ mod tests {
         }, Grant {
             principal: PrincipalId("alice".into()), action: Action::Write,
             resource: PrivateResource::Session(session.clone()),
-        }];
+        },
+        ];
         let mut session_scope_grants = stop_grants.clone();
         session_scope_grants.push(Grant { principal: PrincipalId("alice".into()), action: Action::Write,
-            resource: PrivateResource::Session(session_only.clone()) });
+            resource: PrivateResource::Session(session_only.clone()),
+        });
         assert_eq!(authority.stop(&id, &session_scope_grants, "session:session-only", "fixture", "now").unwrap(),
             herder::application::scoped_stop::StopDisposition::HeldBeforeHandoff);
         assert!(authority.human_stop_held(&id, &[session_only_grant], &session_only, &f.policy.instance).unwrap());
         assert_eq!(session_only_address.native_session_id, "native-session-only");
 
-        f.create("alice", "global-only", &f.policy.instance, "native-global-only");
+        f.create("alice", "global-only", &f.policy.instance, "native-global-only",
+        );
         assert_eq!(authority.stop(&id, &stop_grants, "global", "fixture", "now").unwrap(),
             herder::application::scoped_stop::StopDisposition::HeldBeforeHandoff);
-        let held_row = payload(f.invoke(sessions(), |_, _| Ok(json!([{"id":"native-owned","status":"idle"}]))));
+        let held_row = payload(f.invoke(sessions(), |_, _| {
+            Ok(json!([{"id":"native-owned","status":"idle"}]))
+        }));
         assert_eq!(held_row["sessions"][0]["human_stop"]["held"], true);
 
-        let bad_authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), "stale-generation".into()).unwrap();
+        let bad_authority = ScopedAuthority::new(f.policy.db.clone(), f.policy.gate.clone(), "stale-generation".into(),
+        ).unwrap();
         assert!(bad_authority.human_stop_held(&id, &[grant.clone()], &session, &f.policy.instance).is_err(),
             "stale authority must be UNKNOWN/error, never held=false");
         assert!(authority.human_stop_held(&id, &[], &session, &f.policy.instance).is_err(),
@@ -1363,7 +1827,7 @@ mod tests {
             (identity("alice"), wrong.clone()),
         ] {
             assert_eq!(
-                payload(handle(&who, &request, &f.policy, &instance, &never).unwrap())["code"],
+                payload(handle(&who, None, &request, &f.policy, &instance, &f.root, &never).unwrap())["code"],
                 "unauthorized"
             );
         }
@@ -1500,6 +1964,7 @@ for line in sys.stdin:
         let result = payload(
             call(
                 &identity("alice"),
+                None,
                 &export("owned", catalog::ExportFormat::Native),
                 &wrong,
                 &policy,
@@ -1527,6 +1992,7 @@ for line in sys.stdin:
         let denied = payload(
             call(
                 &identity("bob"),
+                None,
                 &export("owned", catalog::ExportFormat::Native),
                 &adapter,
                 &policy,
@@ -1539,6 +2005,7 @@ for line in sys.stdin:
         let result = payload(
             call(
                 &identity("alice"),
+                None,
                 &export("owned", catalog::ExportFormat::Native),
                 &adapter,
                 &policy,
@@ -1552,6 +2019,7 @@ for line in sys.stdin:
         let result = payload(
             call(
                 &identity("alice"),
+                None,
                 &search("publicneedle"),
                 &adapter,
                 &policy,
@@ -1565,6 +2033,7 @@ for line in sys.stdin:
         let listed = payload(
             call(
                 &identity("alice"),
+                None,
                 &sessions(),
                 &adapter,
                 &policy,
@@ -1577,6 +2046,7 @@ for line in sys.stdin:
         let projects = payload(
             call(
                 &identity("alice"),
+                None,
                 &catalog::Request::Discover(catalog::Discover::Projects { instance_ref: None }),
                 &adapter,
                 &policy,
@@ -1702,6 +2172,8 @@ for line in sys.stdin:
                 node_ref: None,
                 instance_ref: None,
                 cursor: None,
+                scope: None,
+                archived: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -1734,8 +2206,18 @@ for line in sys.stdin:
                 session: SessionRef("owned".into()),
             }),
         );
-        let result =
-            payload(handle(&who, &request, &f.policy, &f.policy.instance, &never).unwrap());
+        let result = payload(
+            handle(
+                &who,
+                None,
+                &request,
+                &f.policy,
+                &f.policy.instance,
+                &f.root,
+                &never,
+            )
+            .unwrap(),
+        );
         assert_eq!(result["session_ref"], "owned");
         assert_eq!(result["lineage"]["parent_ref"], Value::Null);
     }
@@ -1774,12 +2256,9 @@ for line in sys.stdin:
         }
         let mut bad = raw();
         bad.as_object_mut().unwrap().remove("complete");
+        assert_eq!(validate_raw(&bad).unwrap_err(), "invalid_source_response");
         assert_eq!(
-            native_export("owned", bad).unwrap_err(),
-            "invalid_source_response"
-        );
-        assert_eq!(
-            native_export("owned", Value::Null).unwrap_err(),
+            validate_raw(&Value::Null).unwrap_err(),
             "source_unavailable"
         );
     }

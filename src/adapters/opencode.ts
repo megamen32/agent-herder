@@ -1,3 +1,4 @@
+import { ids } from "../model-catalog/parsers.js";
 import {readOpenCodeActiveSessions} from "./opencode-active.js";
 import { currentTurnContextReceipt, previousCoordinationReceipt } from "../coordination-active-delivery.js";
 import { deferredMessages } from "../deferred-messages.js";
@@ -998,9 +999,11 @@ export class OpenCodeAdapter implements HarnessAdapter {
     return this.client.changeModel(sessionId, resolution.dispatchable);
   }
 
-  async listModels(): Promise<string[]> {
-    return this.client.listModels();
+  async readModelCatalog() {
+    return this.client.readModelCatalog();
   }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
 
   /**
    * Resolve an exact selectable OpenCode ID to its concrete provider leaves.

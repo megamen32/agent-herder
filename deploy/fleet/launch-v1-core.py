@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Installed stdio entry: pinned manifest -> compat -> Rust core -> TS AHAP.
+"""Launch the pinned Rust core with the adapters selected by its owner profiles.
 
 Selection is one private JSON file, not a legacy fleet current symlink.
 This launcher never provisions stores, sends prompts or retries operations.
@@ -23,8 +23,11 @@ def digest(path):
 
 def private_json(path):
     path = Path(path)
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError('configuration must be a canonical regular file')
+    path = path.resolve(strict=True)
     info = path.lstat()
-    if not path.is_absolute() or path.resolve() != path or not stat.S_ISREG(info.st_mode):
+    if not stat.S_ISREG(info.st_mode):
         raise ValueError('configuration must be a canonical regular file')
     if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
         raise ValueError('configuration must be private and owned by this user')
@@ -33,8 +36,13 @@ def private_json(path):
 
 def migration_binding(manifest):
     """Read the epoch from exact private configuration bytes selected by the manifest."""
+    binding, _ = migration_config(manifest)
+    return binding
+
+
+def migration_config(manifest):
     if 'canonical_migration' not in manifest:
-        return None
+        return None, None
     binding = manifest['canonical_migration']
     if (not isinstance(binding, dict) or set(binding) != {'config', 'sha256'}
             or not isinstance(binding['config'], str)
@@ -76,7 +84,23 @@ def migration_binding(manifest):
             or not 0 < len(epoch.encode('utf-8')) <= 128 or epoch.strip() != epoch
             or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in epoch)):
         raise ValueError('invalid canonical migration epoch')
-    return {'config': str(path), 'config_sha256': binding['sha256'], 'epoch': epoch}
+    return {'config': str(path), 'config_sha256': binding['sha256'], 'epoch': epoch}, config
+
+
+def migration_authorities(config):
+    if config is None or 'quarantine' not in config:
+        return frozenset(), frozenset()
+    snapshots = config['quarantine']['snapshots']
+    if not isinstance(snapshots, list) or not snapshots:
+        raise ValueError('invalid canonical migration snapshots')
+    scopes, generations = set(), set()
+    for snapshot in snapshots:
+        values = [snapshot[key] for key in ('node_ref', 'instance_ref', 'authority_generation')]
+        if not all(isinstance(value, str) and value for value in values):
+            raise ValueError('invalid canonical migration authority')
+        scopes.add(tuple(values[:2]))
+        generations.add(values[2])
+    return scopes, generations
 
 
 def prepare(selector):
@@ -129,7 +153,9 @@ def prepare(selector):
                 or companion.get('kind') != item['kind']):
             raise ValueError('remote configuration mismatch')
         pinned[identity] = str(script)
-    migration = migration_binding(manifest)
+    migration, canonical = migration_config(manifest)
+    migrated_scopes, migrated_generations = migration_authorities(canonical)
+    new_authorities = []
     process_env = {}
     if 'process_worker' in manifest or 'process_config' in manifest:
         for key in ('process_worker', 'process_config'):
@@ -145,21 +171,53 @@ def prepare(selector):
     for path in profiles:
         profile = private_json(path)
         owner = profile['owner']
-        if owner['executable'] != manifest['node']:
+        kind = owner['kind']
+        canonical = manifest['adapters'][kind]
+        ahap_script = owner.get('ahap_script')
+        native_browser = kind in ('chatgpt', 'zai') and ahap_script is None
+        if owner['executable'] != manifest['core' if native_browser else 'node']:
             raise ValueError('profile does not select the installed executable')
-        canonical = manifest['adapters'][owner['kind']]
-        identity = (owner.get('node'), owner.get('instance'), owner['kind'])
-        if owner['ahap_script'] != canonical and pinned.get(identity) != owner['ahap_script']:
+        identity = (owner.get('node'), owner.get('instance'), kind)
+        if native_browser:
+            # The pinned core validates the transport and account binding.
+            adapter_env = owner.get('ahap_env')
+            if (not isinstance(adapter_env, dict)
+                    or adapter_env.get('AHAP_BROWSER_TRANSPORT') not in ('direct-cdp', 'herder-extension')
+                    or owner.get('ahap_base_url') is not None):
+                raise ValueError('native browser profile requires a supported browser transport')
+        elif ahap_script is None:
+            # Native OpenCode profiles select the endpoint directly. The Rust
+            # owner composition validates the endpoint and owns the transport.
+            if kind != 'opencode' or not isinstance(owner.get('ahap_base_url'), str):
+                raise ValueError('native profile has no supported endpoint binding')
+        elif ahap_script != canonical and pinned.get(identity) != ahap_script:
             raise ValueError('profile does not select the installed artifact')
+        fresh_remote_codex = owner.get('fresh_remote_codex_authority', False)
+        if type(fresh_remote_codex) is not bool or (fresh_remote_codex and
+                (kind != 'codex' or ahap_script is None or pinned.get(identity) != ahap_script)):
+            raise ValueError('fresh remote Codex authority requires a pinned wrapper')
+        if native_browser or fresh_remote_codex:
+            # Authorities enrolled after the legacy writer drained have separate
+            # scopes and generations. Neither historical identity can be reused.
+            address = (owner.get('node'), owner.get('instance'))
+            generation = profile.get('generation')
+            if (migrated_scopes and all(isinstance(value, str) and value for value in (*address, generation))
+                    and address not in migrated_scopes and generation not in migrated_generations):
+                new_authorities.append([*address, generation])
         argv.extend(['--trusted-owner-profile', path])
     env = dict(os.environ)
     # An inherited process config cannot override a manifest with no such feature.
     env.pop('HERDER_PROCESS_CONFIG', None)
     env.pop('HERDER_PROCESS_WORKER', None)
     env.pop('AGENT_HERDER_MIGRATION_EPOCH', None)
+    env.pop('AGENT_HERDER_MIGRATION_NEW_AUTHORITIES', None)
     if migration is not None:
         env['AGENT_HERDER_MIGRATION_EPOCH'] = migration['epoch']
+    if new_authorities:
+        env['AGENT_HERDER_MIGRATION_NEW_AUTHORITIES'] = json.dumps(sorted(new_authorities), separators=(',', ':'))
     env.update(process_env)
+    if 'resource_bridge' in manifest:
+        env['HERDER_RESOURCE_BRIDGE_BIN'] = manifest['resource_bridge']
     env['HERDER_NATIVE_COMMAND'] = manifest['core']
     return argv, env, {
         'manifest': str(manifest_path), 'manifest_sha256': config['manifest_sha256'],

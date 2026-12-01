@@ -1,0 +1,326 @@
+use super::{Error, Panel, error};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::StatusCode,
+};
+use serde_json::{Value, json};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    time::SystemTime,
+};
+
+type Params = Vec<(String, String)>;
+
+fn field<'a>(row: &'a Value, key: &str) -> &'a str {
+    row[key].as_str().unwrap_or("")
+}
+
+fn timestamp(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+            .ok()
+            .map(|d| d.timestamp_millis())
+    })
+}
+
+fn pin_key(row: &Value) -> Option<String> {
+    let id = if row["remote"] == true {
+        None
+    } else {
+        row.pointer("/meta/nativeSessionId").and_then(Value::as_str)
+    }
+    .unwrap_or(field(row, "id"));
+    let parts = [field(row, "hostId"), field(row, "harness"), id];
+    parts
+        .iter()
+        .all(|s| !s.is_empty())
+        .then(|| json!(parts).to_string())
+}
+
+fn key(row: &Value) -> String {
+    if row["remote"] == true {
+        format!("mesh:{}", json!([row["hostId"], row["harness"], row["id"]]))
+    } else {
+        format!("{}:{}", field(row, "harness"), field(row, "id"))
+    }
+}
+
+fn project<'a>(mut row: &'a Value, index: &BTreeMap<String, &'a Value>) -> &'a str {
+    let mut seen = BTreeSet::new();
+    while let Some(parent) = row
+        .pointer("/meta/parentSessionKey")
+        .and_then(Value::as_str)
+    {
+        if !seen.insert(parent) {
+            break;
+        }
+        let Some(next) = index.get(parent) else { break };
+        row = next;
+    }
+    match field(row, "cwd") {
+        "" => "(папка не указана)",
+        cwd => cwd,
+    }
+}
+
+fn compare(a: &Value, b: &Value, sort: &str) -> Ordering {
+    let status = |v: &Value| {
+        ["running", "needs_input", "error", "idle", "stopped"]
+            .iter()
+            .position(|s| v["status"] == *s)
+            .unwrap_or(99)
+    };
+    let created = |v: &Value| {
+        timestamp(
+            v.get("createdAt")
+                .or_else(|| v.pointer("/meta/createdAt"))
+                .unwrap_or(&Value::Null),
+        )
+        .unwrap_or(0)
+    };
+    let order = match sort {
+        "created" => created(b).cmp(&created(a)),
+        "status" => status(a).cmp(&status(b)),
+        "activity" => timestamp(&b["lastActivity"])
+            .zip(timestamp(&a["lastActivity"]))
+            .map_or(Ordering::Equal, |(b, a)| b.cmp(&a)),
+        attr => field(a, attr)
+            .to_lowercase()
+            .cmp(&field(b, attr).to_lowercase()),
+    };
+    order.then_with(|| key(a).cmp(&key(b)))
+}
+
+fn page(rows: &[Value], params: &Params, host: &str, now: i64) -> Value {
+    let param = |name: &str| {
+        params
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let index = rows.iter().map(|r| (key(r), r)).collect();
+    let projects: BTreeSet<_> = rows.iter().map(|r| project(r, &index)).collect();
+    let choices = |attr: &str| {
+        rows.iter()
+            .map(|r| field(r, attr))
+            .filter(|s| !s.is_empty())
+            .collect::<BTreeSet<_>>()
+    };
+    let cwds = choices("cwd");
+    let harnesses = choices("harness");
+    let mut hosts = BTreeMap::from([(host, host)]);
+    for r in rows {
+        let id = field(r, "hostId");
+        if !id.is_empty() {
+            hosts.insert(id, r["hostLabel"].as_str().unwrap_or(id));
+        }
+    }
+    let host_id = if hosts.contains_key(param("host")) {
+        param("host")
+    } else {
+        ""
+    };
+    let cwd = if cwds.contains(param("folder")) {
+        param("folder")
+    } else {
+        ""
+    };
+    let selected_project = if projects.contains(param("project")) {
+        param("project")
+    } else {
+        ""
+    };
+    let harness = if harnesses.contains(param("harness")) {
+        param("harness")
+    } else {
+        ""
+    };
+    let status = match param("status") {
+        "working" => "working",
+        "waiting" => "waiting",
+        _ => "all",
+    };
+    let sort = match param("sort") {
+        v @ ("created" | "title" | "cwd" | "status" | "harness") => v,
+        _ => "activity",
+    };
+    let scope = match param("scope") {
+        v @ ("all" | "running") => v,
+        _ => "recent",
+    };
+    let show_all = param("includeFinished") != "0";
+    let search = param("search").trim();
+    let needle = search.to_lowercase();
+    let pins: BTreeMap<_, _> = params
+        .iter()
+        .filter(|(k, _)| k == "pin")
+        .enumerate()
+        .map(|(i, (_, v))| (v.as_str(), i))
+        .collect();
+    let rank = |v: &Value| {
+        pin_key(v)
+            .and_then(|k| pins.get(k.as_str()).copied())
+            .unwrap_or(usize::MAX)
+    };
+    let mut filtered = Vec::new();
+    let mut by_harness = BTreeMap::new();
+    let (mut total, mut working, mut waiting) = (0, 0, 0);
+    for r in rows {
+        let state = field(r, "status");
+        let mismatch = |selected: &str, actual: &str| {
+            !selected.is_empty() && !actual.is_empty() && selected != actual
+        };
+        if mismatch(host_id, field(r, "hostId"))
+            || mismatch(cwd, field(r, "cwd"))
+            || (!field(r, "cwd").is_empty() && mismatch(selected_project, project(r, &index)))
+            || (!show_all && matches!(state, "completed" | "error" | "stopped"))
+            || (scope == "running" && state != "running")
+            || (scope == "recent"
+                && state != "running"
+                && timestamp(&r["lastActivity"]).is_some_and(|ts| ts < now - 86_400_000))
+            || !["id", "title", "harness", "cwd", "lastMessage"]
+                .iter()
+                .any(|k| field(r, k).to_lowercase().contains(&needle))
+        {
+            continue;
+        }
+        let matches_status = match status {
+            "working" => state == "running",
+            "waiting" => state == "idle",
+            _ => true,
+        };
+        if matches_status {
+            *by_harness.entry(field(r, "harness")).or_insert(0) += 1;
+        }
+        if !harness.is_empty() && harness != field(r, "harness") {
+            continue;
+        }
+        total += 1;
+        working += usize::from(state == "running");
+        waiting += usize::from(state == "idle");
+        if matches_status {
+            filtered.push(r);
+        }
+    }
+    filtered.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| compare(a, b, sort)));
+    let limit = param("limit")
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n != 0)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let offset = param("cursor")
+        .parse::<usize>()
+        .unwrap_or(0)
+        .min(filtered.len());
+    let mut count = 0;
+    let mut bytes = 0;
+    for row in filtered.iter().skip(offset).take(limit) {
+        let size = row.to_string().len();
+        if count > 0 && bytes + size > 300 * 1024 {
+            break;
+        }
+        bytes += size;
+        count += 1;
+    }
+    let next = offset + count;
+    json!({"sessions":filtered[offset..next],"total":filtered.len(),"nextCursor":(next<filtered.len()).then(||next.to_string()),
+      "applied":{"hostId":host_id,"cwd":cwd,"project":selected_project,"harness":harness,"search":search,"sort":sort,"scope":scope,"status":status,"showAll":show_all},
+      "options":{"cwds":cwds,"projects":projects,"harnesses":harnesses,"hosts":hosts.into_iter().map(|(id,label)|json!({"hostId":id,"label":label})).collect::<Vec<_>>()},
+      "counts":{"working":working,"waiting":waiting,"total":total,"byHarness":by_harness.into_iter().map(|(h,n)|json!({"harness":h,"count":n})).collect::<Vec<_>>()}})
+}
+
+pub(super) async fn list(
+    State(panel): State<Panel>,
+    Query(params): Query<Params>,
+) -> Result<Json<Value>, Error> {
+    let listing = panel.call("sessions", json!({"action":"list"})).await?;
+    let source = listing["sessions"]
+        .as_array()
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
+    let rows = source
+        .iter()
+        .map(|item| panel.row(item))
+        .collect::<Result<Vec<_>, _>>()?;
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let mut result = page(&rows, &params, &panel.host, now);
+    result["warming"] = json!(listing["warming"] == true);
+    result["partial"] = json!(
+        listing["complete"] != true
+            || listing["native_coverage_complete"] == false
+            || listing["partial"] == true
+    );
+    Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(id: &str) -> Value {
+        json!({"id":id,"title":id,"hostId":"test","cwd":"/work","status":"idle","harness":"codex"})
+    }
+    #[test]
+    fn query_over_full_inventory_then_pin_count_and_page() {
+        let mut rows = (0..105).map(|i| row(&i.to_string())).collect::<Vec<_>>();
+        rows.push(row("target-a"));
+        let mut pinned = row("target-z");
+        pinned["meta"] = json!({"nativeSessionId":"stable"});
+        pinned["status"] = json!("running");
+        pinned["title"] = json!("x".repeat(300 * 1024));
+        rows.push(pinned);
+        let params = vec![
+            ("search".into(), "target".into()),
+            ("sort".into(), "title".into()),
+            ("pin".into(), json!(["test", "codex", "stable"]).to_string()),
+        ];
+        let first = page(&rows, &params, "test", 0);
+        assert_eq!(first["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(first["sessions"][0]["id"], "target-z");
+        assert_eq!(first["total"], 2);
+        assert_eq!(first["counts"]["working"], 1);
+        assert_eq!(first["counts"]["waiting"], 1);
+        assert_eq!(first["nextCursor"], "1");
+        let mut params = params;
+        params.push(("cursor".into(), "1".into()));
+        assert_eq!(
+            page(&rows, &params, "test", 0)["sessions"][0]["id"],
+            "target-a"
+        );
+    }
+    #[test]
+    fn recent_keeps_unknown_dates_and_stale_controls_are_cleared() {
+        let mut old = row("old");
+        old["lastActivity"] = json!("2020-01-01T00:00:00Z");
+        let mut running = old.clone();
+        running["id"] = json!("active");
+        running["status"] = json!("running");
+        let result = page(
+            &[old, running, row("unknown-date")],
+            &vec![("project".into(), "missing".into())],
+            "test",
+            1_800_000_000_000,
+        );
+        assert_eq!(result["total"], 2);
+        assert_eq!(result["applied"]["project"], "");
+    }
+}
+
+pub(super) async fn rescan(
+    State(panel): State<Panel>,
+    axum::Extension(events): axum::Extension<super::events::Journal>,
+) -> Result<Json<Value>, Error> {
+    let listing = panel.call("sessions", json!({"action":"list"})).await?;
+    let available = listing["sessions"].is_array()
+        && listing["complete"] == true
+        && listing["native_coverage_complete"] != false;
+    events.changed("herder://sessions");
+    Ok(Json(
+        json!({"results":[{"harness":panel.harness,"status":if available {"ok"} else {"error"}}]}),
+    ))
+}

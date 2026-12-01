@@ -1,4 +1,6 @@
-//! Trusted owner composition for one pinned legacy adapter AHAP subprocess.
+//! Trusted owner composition for one pinned AHAP subprocess.
+#[path = "owner_human_request.rs"]
+pub(super) mod human_request;
 use super::{
     owner_launch::Ids,
     owner_policy::OwnerPolicy,
@@ -6,7 +8,7 @@ use super::{
 };
 use herder::{
     adapters::{
-        ahap::{AhapClient, AhapConfig},
+        ahap::{AhapClient, AhapConfig, AhapError},
         ahap_opencode::{AhapOpenCode, AhapPortPolicy},
     },
     application::scoped_stop::{
@@ -20,9 +22,11 @@ use herder::{
         mcp_stop::ScopedStopApplication,
         mcp_task_server::ScopedTaskServer,
         process_automation::ProcessAutomationApplication,
+        session_recovery::{RecoveryDiscovery, SessionRecovery},
         task_reconcile::ScopedReceiptReconciler,
         wait_automation::{DependencyRegistry, DependencySource, WaitAutomationApplication},
     },
+    application::automation_jobs::JobRegistry,
     auth::identity::{
         Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
     },
@@ -31,11 +35,10 @@ use herder::{
         address::{InstanceRef, NodeRef, SessionAddress, SessionRef},
     },
     mcp::{
-        catalog,
+        catalog::{self, DeliveryPeer},
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use rmcp::ServiceExt;
 use std::{sync::Arc, time::Duration};
 struct Messages(Arc<AhapOpenCode>);
 impl ScopedMessageReader for Messages {
@@ -43,6 +46,15 @@ impl ScopedMessageReader for Messages {
         let messages = self.0.messages(address, 200).map_err(|_| ())?;
         // This legacy API is a bounded tail and has no completeness cursor.
         Ok(serde_json::json!({"messages":messages,"next_cursor":null,"complete":false}))
+    }
+
+    fn read_attachment(
+        &mut self,
+        address: &SessionAddress,
+        message: &str,
+        file: &str,
+    ) -> Result<herder::domain::attachment::InlineAttachment, ()> {
+        self.0.attachment(address, message, file).map_err(|_| ())
     }
 }
 
@@ -56,7 +68,84 @@ fn canonical_host_id(value: &str) -> &str {
     }
 }
 
+/// Resolve an ordinary envelope at the receiving owner before invoking its scoped writer.
+/// The authenticated connection supplies the grants. The sender is receipt attribution.
+pub(super) async fn deliver_to_owner(
+    identity: &ConnectionIdentity,
+    operation: catalog::Deliver,
+    policy: &OwnerPolicy,
+    mode: SendMode,
+    resolver: &WaitAutomationApplication,
+    writer: &dyn ApplicationPort,
+) -> Option<rmcp::model::CallToolResult> {
+    use rmcp::model::CallToolResult;
+    use serde_json::json;
+
+    let catalog::Deliver::Envelope {
+        target,
+        sender,
+        input_id,
+        message,
+        attachments,
+        settings,
+    } = operation
+    else {
+        return writer
+            .call(identity, catalog::Request::Deliver(operation))
+            .await;
+    };
+    if canonical_host_id(&target.host_id) != canonical_host_id(&policy.instance.node.0)
+        || target.harness != policy.harness
+    {
+        return Some(CallToolResult::structured_error(json!({
+            "code":"owner_profile_mismatch","effect":"none",
+            "message":"delivery envelope target does not match the configured owner"
+        })));
+    }
+    let resolve = catalog::Session::Resolve {
+        harness: target.harness,
+        native_session_id: target.native_session_id,
+        node_ref: Some(policy.instance.node.0.clone()),
+    };
+    let unregistered = || {
+        CallToolResult::structured_error(json!({
+        "code":"native_session_not_registered","effect":"none"
+    }))
+    };
+    let Some(resolved) = resolver.call(identity, catalog::Request::Session(resolve)).await else {
+        return Some(unregistered());
+    };
+    if resolved.is_error == Some(true) {
+        return Some(resolved);
+    }
+    let Some(mapping) = resolved.structured_content else { return Some(unregistered());
+    };
+    if mapping["owner"]["instance_ref"].as_str() != Some(&policy.instance.instance_id) {
+        return Some(CallToolResult::structured_error(json!({"code":"owner_profile_mismatch","effect":"none"}),
+        ));
+    }
+    let Some(session_ref) = mapping["session_ref"].as_str() else { return Some(unregistered());
+    };
+    let mode = match mode {
+        SendMode::Queue => catalog::DeliveryMode::Queue,
+        SendMode::Start => catalog::DeliveryMode::Start,
+        SendMode::Current => {
+            return Some(CallToolResult::structured_error(
+            json!({"code":"unsupported_delivery_mode","effect":"none"}),
+        ));
+        }
+    };
+    let session = catalog::Deliver::Session {
+        settings,
+        session_ref: session_ref.to_owned(), message, attachments, mode,
+        request_key: input_id, sender: Some(sender),
+    };
+    writer.call(identity, catalog::Request::Deliver(session)).await
+}
+
 struct App {
+    models: super::owner_policy::models::Reader,
+    native_queue: Option<super::owner_zcode::NativeQueue>,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
     harness: String,
@@ -70,6 +159,7 @@ struct App {
     waits: Arc<WaitAutomationApplication>,
     process: Option<Arc<ProcessAutomationApplication>>,
     resources: Option<Arc<dyn ApplicationPort>>,
+
 }
 impl ApplicationPort for App {
     fn call<'a>(
@@ -78,35 +168,36 @@ impl ApplicationPort for App {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if matches!(
-                &request,
-                catalog::Request::Discover(
-                    catalog::Discover::Nodes {} | catalog::Discover::Instances { .. }
-                )
-            ) {
-                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
-                {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"unauthorized","effect":"none","message":"Use the configured owner identity to discover this instance."}),
-                    ));
+            if let catalog::Request::HumanRequest(op) = request {
+                return Some(human_request::call(identity, op, &self.policy, &self.authority, self.delivery_mode, self.deliver.as_ref(), self.adapter.as_ref()).await);
+            }
+            if matches!(&request, catalog::Request::JobList(_) | catalog::Request::JobGet(_) | catalog::Request::JobCancel(_)) {
+                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal) {
+                    return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
                 }
-                let value = match &request {
-                    catalog::Request::Discover(catalog::Discover::Nodes {}) => serde_json::json!({
-                        "nodes":[{"node_ref":self.instance.node.0}],"scope":"configured_owner_instance","complete":true}),
-                    catalog::Request::Discover(catalog::Discover::Instances { node_ref }) => {
-                        let rows = if node_ref.as_ref().is_none_or(|n| n == &self.instance.node.0) {
-                            vec![
-                                serde_json::json!({"instance_ref":self.instance.instance_id,"node_ref":self.instance.node.0,
-                                "harness":self.harness,"capabilities":self.adapter.capabilities()}),
-                            ]
-                        } else {
-                            vec![]
-                        };
-                        serde_json::json!({"instances":rows,"scope":"configured_owner_instance","complete":true})
-                    }
-                    _ => unreachable!(),
+                let path = JobRegistry::owner_path(&self.policy.db, &self.policy.principal.0, &self.instance.node.0, &self.instance.instance_id);
+                return match JobRegistry::open(path) {
+                    Ok(jobs) => jobs.call(identity, request).await,
+                    Err(_) => Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"job_store_unavailable","effect":"none"}))),
                 };
-                return Some(rmcp::model::CallToolResult::structured(value));
+            }
+            let request = request.into_owner_read();
+            if self.harness == "claude"
+                && let Some(result) = super::owner_claude::inventory(identity, &self.policy, &self.adapter, &request)
+            {
+                return Some(result);
+            }
+            if let Some(result) = self.models.call(identity, &request, &self.policy).await {
+                return Some(result);
+            }
+            if let catalog::Request::SessionQueue(op) = &request {
+                return Some(super::owner_zcode::call(op, identity, &self.policy, &self.authority, self.native_queue.as_ref()).await);
+            }
+            if let Some(result) =
+                self.policy
+                    .discover_instance(identity, &request, Some(self.adapter.capabilities()))
+            {
+                return Some(result);
             }
             if let catalog::Request::Automation(catalog::Automation::WaitStatus {
                 harness,
@@ -155,7 +246,7 @@ impl ApplicationPort for App {
             if let Some(result) = super::owner_registration::call(
                 identity,
                 &request,
-                &self.adapter,
+                self.adapter.as_ref(),
                 &self.policy,
                 &self.instance,
                 &self.authority,
@@ -165,6 +256,7 @@ impl ApplicationPort for App {
             }
             if let Some(result) = super::owner_reads::call(
                 identity,
+                self.authority.caller_session(),
                 &request,
                 &self.adapter,
                 &self.policy,
@@ -174,86 +266,13 @@ impl ApplicationPort for App {
             {
                 return Some(result);
             }
-            if let catalog::Request::Deliver(catalog::Deliver::Envelope {
-                target,
-                sender,
-                input_id,
-                message,
-            }) = &request
-            {
-                // The envelope target selects this owner, but sender is only
-                // attribution. Trust still comes from the configured owner,
-                // native resolver and the existing delivery ACL/ledger.
-                if canonical_host_id(&target.host_id) != canonical_host_id(&self.instance.node.0)
-                    || target.harness != self.harness
-                {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({
-                            "code":"owner_profile_mismatch",
-                            "effect":"none",
-                            "message":"delivery envelope target does not match the configured owner"
-                        }),
-                    ));
-                }
-                let target_host = canonical_host_id(&target.host_id).to_owned();
-                let resolved = self
-                    .waits
-                    .call(
-                        identity,
-                        catalog::Request::Session(catalog::Session::Resolve {
-                            harness: target.harness.clone(),
-                            native_session_id: target.native_session_id.clone(),
-                            node_ref: Some(target_host),
-                        }),
-                    )
-                    .await;
-                let Some(resolved) = resolved else {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"native_session_not_registered","effect":"none"}),
-                    ));
-                };
-                if resolved.is_error == Some(true) {
-                    return Some(resolved);
-                }
-                let Some(session_ref) = resolved
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value.get("session_ref"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                else {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"native_session_not_registered","effect":"none"}),
-                    ));
-                };
-                let mode = match self.delivery_mode {
-                    SendMode::Queue => catalog::DeliveryMode::Queue,
-                    SendMode::Start => catalog::DeliveryMode::Start,
-                    SendMode::Current => {
-                        return Some(rmcp::model::CallToolResult::structured_error(
-                            serde_json::json!({"code":"unsupported_delivery_mode","effect":"none"}),
-                        ));
-                    }
-                };
-                return self
-                    .deliver
-                    .call(
-                        identity,
-                        catalog::Request::Deliver(catalog::Deliver::Session {
-                            session_ref,
-                            message: message.clone(),
-                            mode,
-                            request_key: input_id.clone(),
-                            sender: Some(sender.clone()),
-                        }),
-                    )
-                    .await;
-            }
             if matches!(&request, catalog::Request::Create(_)) {
                 return self.create.call(identity, request).await;
             }
-            if matches!(&request, catalog::Request::Deliver(_)) {
-                return self.deliver.call(identity, request).await;
+            if let catalog::Request::Deliver(operation) = request {
+                return deliver_to_owner(identity, operation, &self.policy, self.delivery_mode,
+                    &self.waits, self.deliver.as_ref(),
+                ).await;
             }
             if matches!(
                 &request,
@@ -276,7 +295,9 @@ impl ApplicationPort for App {
                             ) {
                                 rows.extend(add.iter().cloned());
                                 let process_rows: Vec<_> = add.iter()
-                                    .filter(|row| row.get("kind").and_then(serde_json::Value::as_str) == Some("process_completion"))
+                                    .filter(|row| {
+                                        row.get("kind").and_then(serde_json::Value::as_str) == Some("process_completion")
+                                    })
                                     .cloned().collect();
                                 let process_complete = extra.get("complete") == Some(&serde_json::Value::Bool(true))
                                     && process_rows.len() == add.len();
@@ -332,6 +353,7 @@ impl ApplicationPort for App {
             let session = match &request {
                 catalog::Request::Session(
                     catalog::Session::Messages { session_ref, .. }
+                    | catalog::Session::Attachment { session_ref, .. }
                     | catalog::Session::Archive { session_ref, .. },
                 )
                 | catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. })
@@ -429,6 +451,13 @@ impl ApplicationPort for App {
                     Err(_) => None,
                 },
                 catalog::Request::Stop(_) => match authority() {
+                    Ok(a) if self.adapter.supports_browser_interrupt() => {
+                        ScopedStopApplication::new_with_browser_interrupt(
+                            a, self.instance.clone(), grants, self.adapter.clone(),
+                        )
+                        .call(identity, request)
+                        .await
+                    }
                     Ok(a) => {
                         ScopedStopApplication::new(a, self.instance.clone(), grants)
                             .call(identity, request)
@@ -441,8 +470,17 @@ impl ApplicationPort for App {
         })
     }
 }
+pub(super) struct CallbackCodex {
+    pub control: Arc<herder::adapters::codex::control::CodexControl>,
+    pub reader: Arc<std::sync::Mutex<herder::adapters::codex::read::CodexReader>>,
+}
 pub struct BoundOwner {
+    pub(super) callback_mode: Option<catalog::DeliveryMode>,
+    pub(super) callback_control: Option<CallbackCodex>,
+    pub adapter_available: bool,
+    pub autopilot: Option<Arc<herder::application::scoped_stop::session_autopilot::SessionAutopilot>>,
     pub harness: String,
+    pub session_recovery: Option<Arc<dyn AutomationTick>>,
     pub process: Option<Arc<ProcessAutomationApplication>>,
     pub waits: Arc<WaitAutomationApplication>,
     pub source: Arc<DependencySource>,
@@ -450,29 +488,29 @@ pub struct BoundOwner {
     pub server: ScopedTaskServer,
     pub policy: Arc<OwnerPolicy>,
     pub instance: InstanceRef,
+    pub caller_session: Option<DeliveryPeer>,
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let binding = build(opened)?;
     automation_driver::start(vec![binding.driver_owner()])?;
-    binding
-        .server
-        .serve(rmcp::transport::stdio())
-        .await?
-        .waiting()
-        .await?;
-    Ok(())
+    super::owner_multi::serve_bindings(vec![binding]).await
 }
 
 pub(super) fn open_adapter(
     owner: &OwnerProfile,
     instance: &InstanceRef,
 ) -> Result<(Arc<AhapOpenCode>, SendMode), Box<dyn std::error::Error>> {
-    let script = owner
-        .ahap_script
-        .clone()
-        .ok_or("missing trusted AHAP script")?;
     let harness = owner.kind.clone();
+    let args = match &owner.ahap_script {
+        Some(script) => vec![script.to_string_lossy().into_owned()],
+        None if owner.has_ahap_runner() => vec![
+            "--harness".into(), harness.clone(),
+            "--node".into(), instance.node.0.clone(),
+            "--instance".into(), instance.instance_id.clone(),
+        ],
+        None => return Err("missing trusted AHAP runner".into()),
+    };
     let mut env = vec![
         (
             "HOME".into(),
@@ -499,7 +537,7 @@ pub(super) fn open_adapter(
         instance_id: instance.instance_id.clone(),
         harness: harness.clone(),
         executable: owner.executable.clone(),
-        args: vec![script.to_string_lossy().into_owned()],
+        args,
         cwd: owner.cwd.clone(),
         env,
         // Browser operations compose several existing 30-second transport calls
@@ -508,16 +546,28 @@ pub(super) fn open_adapter(
         // Expiry still poisons the runner and never retries a mutation.
         timeout: Duration::from_secs(if matches!(harness.as_str(), "chatgpt" | "zai") {
             120
+        } else if harness == "claude" {
+            // The SDK waits 30s for the queued user echo. Let it return its
+            // receipt timeout while the native turn continues to a terminal reply.
+            40
         } else {
             20
         }),
     };
-    let client = if matches!(harness.as_str(), "chatgpt" | "zai") {
-        AhapClient::open_lazy_init(config)
-    } else {
-        AhapClient::open(config)
-    }
-    .map_err(|error| format!("AHAP {harness} startup failed: {error:?}. Verify the configured runner, native app-server arguments and provider configuration in owner.code_home/ahap_env; browser init requires the exact pinned account verifier. No create/send request was submitted by the core."))?;
+    // The MCP controller gives Close -> Start ten seconds in total. Reserve
+    // three seconds for core/compat startup after bounded owner handshakes.
+    let client = AhapClient::open_bounded_startup(
+        config,
+        matches!(harness.as_str(), "chatgpt" | "zai"),
+        Duration::from_secs(7),
+    ).map_err(|error| -> Box<dyn std::error::Error> {
+        if matches!(&error, AhapError::Initialization { cause, .. }
+            if matches!(cause.as_ref(), AhapError::OutcomeUnknown | AhapError::BeforeSend | AhapError::Unavailable))
+        {
+            return Box::new(super::owner_unavailable::AdapterStartupUnavailable);
+        }
+        format!("AHAP {harness} startup failed: {error:?}. Verify the configured runner, native app-server arguments and provider configuration in owner.code_home/ahap_env; browser init requires the exact pinned account verifier. No create/send request was submitted by the core.").into()
+    })?;
     let delivery_mode = if harness == "opencode"
         && client
             .capabilities()
@@ -578,8 +628,23 @@ pub fn build_with_registry(
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
     };
+    let model_source = super::owner_policy::models::Source::profile(&opened.owner);
     let harness = opened.owner.kind.clone();
-    let (adapter, delivery_mode) = open_adapter(&opened.owner, &instance)?;
+    let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
+        Ok(adapter) => adapter,
+        Err(error) if error.is::<super::owner_unavailable::AdapterStartupUnavailable>() => {
+            return super::owner_unavailable::build(opened, registry);
+        }
+        Err(error) => return Err(error),
+    };
+    let native_queue = super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
+    let recovery = opened.owner.browser_recovery;
+    if recovery.is_some() && !adapter.guarded_recovery_supported() {
+        return Err("browser recovery requires the guarded native send capability".into());
+    }
+    let handoff = recovery
+        .as_ref()
+        .and_then(|profile| profile.legacy_handoff.clone());
     let automatic_continuation = adapter.automatic_continuation_supported();
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
@@ -605,9 +670,8 @@ pub fn build_with_registry(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority);
-    let create = Arc::new(
-        ScopedCreateApplication::new(
+    let authority = Arc::new(opened.authority.with_caller_session(opened.owner.caller_session.clone()));
+    let create = ScopedCreateApplication::new(
             authority.clone(),
             instance.instance_id.clone(),
             grants.clone(),
@@ -619,8 +683,11 @@ pub fn build_with_registry(
             policy.clone(),
             "9999-12-31T23:59:59Z".into(),
         )
-        .map_err(|_| "invalid create policy")?,
-    );
+        .map_err(|_| "invalid create policy")?
+        .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
+    let create = Arc::new(if harness == "codex" {
+        create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+    } else { create });
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
@@ -732,9 +799,23 @@ pub fn build_with_registry(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_automatic_continuation(automatic_continuation),
+        .with_automatic_continuation(automatic_continuation)
+        .with_recovery_handoff(handoff, adapter.clone()),
     );
+    let session_recovery = recovery.map(|profile| {
+        Arc::new(SessionRecovery::new(
+            authority.clone(),
+            adapter.clone(),
+            policy.clone(),
+            waits.clone(),
+            reconciler.clone(),
+            profile,
+            RecoveryDiscovery::new(adapter.clone(), grants.clone()),
+        )) as Arc<dyn AutomationTick>
+    });
     let app = Arc::new(App {
+        models: super::owner_policy::models::Reader::new(model_source),
+        native_queue,
         authority: authority.clone(),
         instance: instance.clone(),
         harness: harness.clone(),
@@ -748,11 +829,18 @@ pub fn build_with_registry(
         waits: waits.clone(),
         process: process.clone(),
         resources,
+
     });
+    let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
+        callback_mode: automatic_continuation.then_some(if delivery_mode == SendMode::Start { catalog::DeliveryMode::Start } else { catalog::DeliveryMode::Queue }),
+        callback_control: None,
+        adapter_available: true,
+        autopilot: None,
+        session_recovery,
         server,
         policy,
         instance,
@@ -761,16 +849,47 @@ pub fn build_with_registry(
         waits,
         source,
         identity,
+        caller_session: opened.owner.caller_session.clone(),
     })
 }
 
 impl BoundOwner {
+    pub(super) fn prepare_callback_parent(&self, target: &SessionAddress) -> Result<(), &'static str> {
+        if target.instance != self.instance || !self.adapter_available { return Err("parent_unavailable"); }
+        let (reference, resolved, _) = super::owner_reads::authorize_reference(
+            &self.identity, &self.policy, &self.instance, &target.native_session_id)?;
+        if resolved != *target { return Err("parent_mismatch"); }
+        let read = self.policy.session_read_grant(&self.policy.principal, &self.instance, &reference)
+            .map_err(|_| "policy_unavailable")?.ok_or("unauthorized")?;
+        let write = self.policy.session_write_grant(&self.policy.principal, &self.instance, &reference)
+            .map_err(|_| "policy_unavailable")?.ok_or("unauthorized")?;
+        self.identity.authorize(&[write], &PrivateResource::Session(reference.clone()), Action::Write)
+            .map_err(|_| "unauthorized")?;
+        let authority = ScopedAuthority::new(self.policy.db.clone(), self.policy.gate.clone(), self.policy.generation.clone())
+            .map_err(|_| "scope_unavailable")?;
+        if authority.human_stop_held(&self.identity, &[read], &reference, &self.instance)
+            .map_err(|_| "scope_unavailable")? { return Err("parent_stopped"); }
+        if let Some(control) = &self.callback_control {
+            control.control.reattach_idle_thread(target).map_err(|_| "parent_reattach_unavailable")?;
+        }
+        Ok(())
+    }
+
     pub fn driver_owner(&self) -> AutomationOwner {
+        if !self.adapter_available {
+            return AutomationOwner::new(self.identity.clone(), vec![]);
+        }
         let mut modules: Vec<Arc<dyn AutomationTick>> = Vec::new();
         if let Some(process) = &self.process {
             modules.push(process.clone());
         }
         modules.push(self.waits.clone());
+        if let Some(recovery) = &self.session_recovery {
+            modules.push(recovery.clone());
+        }
+        if let Some(autopilot) = &self.autopilot {
+            modules.push(autopilot.clone());
+        }
         AutomationOwner::new(self.identity.clone(), modules)
     }
 }

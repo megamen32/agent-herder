@@ -21,6 +21,15 @@ When it is explicitly enabled, a new release owner may include
 Existing unresolved bindings remain durable evidence for later review, but do
 not block the normal path while the capability is off.
 
+When the capability is enabled, status distinguishes an active effect from an
+expired owner generation. An unresolved binding with an expired current claim
+and a free target execution lock is reported as `occupancyState: "stale_unknown"`
+with `reconcileRequired: true`; it remains UNKNOWN evidence, but it does not
+hold a fresh release admission forever. The bridge archives the binding under
+`unresolved-executions/<claim_id>.json` before admitting the next lease. A live
+claim, a busy target lock, migration hold, or an unobservable owner remains a
+hard block. No stale binding is replayed or silently marked successful.
+
 ## Installed surfaces and reviewed baseline
 
 The following observations were made on server-100 on 2026-11-13. Re-read the selected configuration and process identity before any release.
@@ -76,7 +85,7 @@ The source_commit in a new manifest describes replaced components. Retained adap
 
 ## Reviewed OpenCode and ZCode adapter transition
 
-The default build retains all adapter pins and profile paths. The paired release explicitly adds `--adapter-update opencode --adapter-update zcode`. Only these two kinds are accepted. The builder recompiles the workspace package and TypeScript runners into a new private directory, then reuses `deploy/fleet/build-v1-core.py`'s Rolldown bundler from the same clean commit. The copied Node executable remains the installed pin. Only the selected bundles enter the candidate; browser, Codex, compat, bootstrap and remote wrapper pins remain unchanged.
+The default build retains the adapter pins. The paired OpenCode and ZCode release explicitly adds `--adapter-update opencode --adapter-update zcode`. A release can also select the local Codex runner with `--adapter-update codex`. The builder recompiles the workspace package and TypeScript runners into a new private directory, then reuses `deploy/fleet/build-v1-core.py`'s Rolldown bundler from the same clean commit. The copied Node executable remains the installed pin. Only the selected bundles enter the candidate; browser, Codex, compat, bootstrap and remote wrapper pins remain unchanged.
 
 `adapter-migration.json` is pinned by the main manifest. Its versioned `herder-ahap-profile-rebind` record contains the exact old/new adapter paths, SHA256 digests and component source commits, fresh compiler/bundler evidence, all old profile hashes, and each new profile/payload hash. Both the candidate checker and the release coordinator validate this typed transition. There is no generic profile-change exception. Main ancestry is checked separately for each replaced adapter, so a valid new core cannot discard newer installed adapter work.
 
@@ -90,6 +99,134 @@ The OpenCode runner advertises `nativeStartAdmission: steer-before-turn-v1` only
 
 Lost-ACK readback preserves exact native identities across AHAP. For OpenCode, a proven `info.id` record uses its own `info.metadata.agentHerderInputId`; verified v2 also accepts the actual native top-level `msg_...`, `type: user`, `metadata.agentHerderInputId` envelope returned by the addressed session endpoint. Synthetic display IDs, text matching and other protocol families do not gain that proof. ZCode preserves observed native message/command/input anchors without guessing or resubmitting input.
 
+## Native browser profile migration
+
+The extension route uses Agent Herder's own Chrome extension in an existing
+signed-in Chrome profile. On server100, use its signed-in profile and connect
+over loopback when the Chrome profile can reach the Rust listener there.
+The extension reads and acts on the site and communicates directly with
+Agent Herder. Bezbrowser is a tool for development and debugging. Existing
+UserIO profiles retain their compatibility route. See the
+[extension contract and release gates](browser-chat-adapters.md#production-route-through-the-extension).
+
+The migration must preserve the selected owner account scope,
+database, gate, generation, grants and existing recovery checks. The unified
+Rust `SessionRecovery` controls timing, HumanStop and pending requests, keeps
+the same chat and model, and permits no fallback without an explicit
+capability. The extension confirms the exact account, chat, failed turn and
+input; one request key and native receipt guard the continuation. After an
+unknown result, read back the same action and receipt without replay. CI must
+exercise fake 429 through our extension, including HumanStop, pending request,
+stale identity, lost acknowledgement and failed retry. Neither this contract
+nor the isolated fixtures below establish a deployed production route.
+
+For a reviewed extension binding, use the candidate builder with the node,
+storage and state-root arguments from **Build and inspect**, explicitly
+selecting each provider. For example, for two selected UserIO profiles:
+
+~~~sh
+--native-update chatgpt --native-update zai \
+--browser-binding chatgpt "$CHATGPT_BINDING_FILE" "$CHATGPT_BINDING_SHA256" \
+--browser-binding zai "$ZAI_BINDING_FILE" "$ZAI_BINDING_SHA256"
+~~~
+
+Each independent operator-owned binding is a private JSON file outside the
+candidate, with a canonical absolute path, one link and mode 0600 or 0400.
+Supply its reviewed SHA-256 and keep the same bytes available during staged
+checking and guarded installation. Its `kind` and `profile_sha256` identify
+the exact selected provider and previous profile; `ahap_env` specifies the
+extension binding:
+
+~~~json
+{
+  "kind": "chatgpt",
+  "profile_sha256": "<SHA-256 of the selected previous profile file>",
+  "ahap_env": {
+    "AHAP_BROWSER_TRANSPORT": "herder-extension",
+    "AHAP_BROWSER_ACCOUNT_SCOPE": "<existing account scope>",
+    "AHAP_BROWSER_EXTENSION_LISTEN": "127.0.0.1:19001",
+    "AHAP_BROWSER_EXTENSION_TOKEN_FILE": "<absolute path to private token file>"
+  }
+}
+~~~
+
+Use a separate listener and binding for each provider; keep the existing
+account scope and grants. The optional top-level `browser_recovery` carries a
+reviewed exact-session handoff: it requires an absolute autopilot state
+directory, a fresh activation path and the existing private HumanStop, human
+request, choice and unfinished-session hold files. Instance-wide or workspace
+handoffs and fallback routes are rejected. The builder checks the binding
+against the old profile and preserves the database, gate, generation and
+grants. See [local extension package and owner profile](browser-chat-adapters.md#local-extension-package-and-owner-profile)
+for the build, token, listener, proxy and smoke-test details.
+
+On the stand, ChatGPT passed 429 recovery and lost-ACK recovery with one send
+and confirmation after restart. Z.ai passed ordinary read, create and
+delivery. Z.ai recovery requires a native signal tying the failure to the
+message and its input. Verify the selected transport in the installed owner
+profiles during deployment.
+
+### Isolated direct-CDP stand
+
+The direct-CDP binding and migration below are for isolated validation of the
+native owner and provider protocol only; they are not production extension
+configuration.
+
+Use the same candidate builder and private binding procedure described above.
+This example uses ChatGPT; for Z.ai, select `zai` and use that profile's hash
+and binding.
+
+~~~json
+{
+  "kind": "chatgpt",
+  "profile_sha256": "<SHA-256 of the selected previous profile file>",
+  "ahap_env": {
+    "AHAP_BROWSER_TRANSPORT": "direct-cdp",
+    "AHAP_BROWSER_ACCOUNT_SCOPE": "<previous account scope, 64 lowercase hex digits>",
+    "AHAP_BROWSER_CDP_WS_URL": "ws://127.0.0.1:9222/devtools/browser/<reviewed-browser-id>",
+    "AHAP_BROWSER_CDP_CONTEXT_ID": "<reviewed browser context ID>",
+    "AHAP_BROWSER_CDP_TARGET_ID": "<reviewed provider page target ID>"
+  }
+}
+~~~
+
+The only optional native field is `AHAP_BROWSER_CDP_ORIGIN_PORT`, a decimal port string. Use the confirmed loopback browser WebSocket, context and target from the operator's binding. Build and check work offline. They verify the old browser or UserIO account scope, both when present, and the account scope of existing session grants. The manifest pins the migration record, which records the external file path and digest. The CDP values go in the private profile payload.
+
+For a legacy profile already on direct CDP, use just `--native-update chatgpt` or `--native-update zai`. The existing binding supplies the native fields. The legacy numeric page hint is retired. Later core builds, including an AHAP runner update, rebind an already scriptless browser from the exact installed core to the candidate core using its existing CDP configuration. The first conversion from a legacy browser uses a separate release from an AHAP runner update. The sibling keeps the original database and gate directory spelling, including a protected directory alias.
+
+The OpenCode-only transition retains its existing record format. An already native OpenCode endpoint profile and a local Codex profile with `AHAP_CODEX_BIN`, `CODEX_HOME` and `AHAP_CODEX_CWD` keep their current profile paths. Remote wrapper descriptors remain pinned to the exact node, instance, script and configuration. Run `check --staged-profiles` as shown below to verify all selected profiles before installation.
+
+## Restore a retained quarantine owner
+
+A missing previously selected AHAP owner can be restored in the normal native
+build with an explicit historical selector and exact profile pins:
+
+~~~sh
+--restore-retained-owner "$RETAINED_SELECTOR" "$RETAINED_SELECTOR_SHA256" \
+  "$RETAINED_PROFILE" "$RETAINED_PROFILE_SHA256"
+~~~
+
+The profile must belong to that pinned selector and manifest, use the currently
+pinned Node executable and adapter, and match an exact authority in the current
+canonical quarantine. The existing database must retain the same generation,
+database/gate inode identities and quarantine setting. SQLite sidecars or a busy
+gate block restoration. The builder records a schema 4 restoration intent and
+the installer repeats these checks under the existing rollout admission.
+
+The operation appends the original profile without rewriting its database,
+policy, grants or environment. Existing native browser profiles use the usual
+core executable rebind; all previous source profile files remain intact.
+Resource bindings and administrator principals remain unchanged. Restoration
+cannot be combined with another profile migration in one build. Use the normal
+guarded paired rollout for the resulting native candidate.
+
+For a release that needs no native rebuild, the separate
+`restore-retained-owner` subcommand accepts `--selector`, `--launcher`,
+`--output`, `--expected-selector-sha256`, `--retained-selector FILE SHA256`
+and `--profile FILE SHA256`. It stages a selector-only candidate with the
+installed runtime source. It cannot supersede an attempt that requires a new
+native source commit.
+
 ## Build and inspect
 
 Commit the reviewed implementation first. The build rejects dirty source before or after Cargo runs. Candidate and state-root parents must already exist; paths must be absolute and canonical.
@@ -102,6 +239,7 @@ HERDER_SELECTOR=/home/roomhacker/.config/agent-herder/gptadmin-entry.json
 
 python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-test.py"
 python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-adapters-test.py"
+python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-retained-owner-test.py"
 python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout-test.py"
 python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-wait-test.py"
 
@@ -123,9 +261,26 @@ python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-candidate.py" check \
   --staged-profiles
 ~~~
 
-Omit the two adapter-update flags for a core-only candidate that retains existing adapters/profiles. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
+Omit the adapter-update flags for a core-only candidate. Existing scriptless browser profiles follow the new core automatically. Staged checking also accepts that baseline path. Build runs Cargo release with --locked and an isolated target directory. It copies and hashes the binaries, records source/profile/selector stability, and calls the launcher's preparation function. It does not start an MCP child, native harness, worker or remote owner.
 
 Inspect the resulting node, store identities, administrator list, component ancestry, exact profile transition and retained pins. Retain the base_selector_sha256 literal from the build receipt. A changed selector or profile requires new review and a new candidate.
+
+### Add a remote Codex instance
+
+Bootstrap a fresh authority on the central host with the installed
+`ahap-owner-bootstrap`. Pin a private operator binding outside the output
+bundle. Its `authority_seed` contains the absolute `path` and `sha256` of the
+bootstrap seed. Its `wrapper` contains `node`, `instance`, `kind=codex`,
+`script`, `script_sha256` and `config_sha256`. The wrapper companion
+`<script>.json` selects the remote native executor and pins its runner.
+
+Run `process-leases-candidate.py register-remote-codex` with the current
+`--selector`, `--launcher`, `--expected-selector-sha256`, a fresh `--output`
+and `--remote-binding FILE SHA256`. The staged selector preserves the current
+profile order and appends one instance. Use the held rollout below, then
+verify the new instance and an exact native-session read through the central
+MCP. Rollback restores the prior selector and retains the new authority files
+for inspection.
 
 A native runtime inspect is read-only:
 
@@ -265,9 +420,55 @@ python3 "$HERDER_WORKTREE/deploy/fleet/process-leases-rollout.py" recover \
   --scheduler-proof "<fresh private paired TS receipt>"
 ~~~
 
+The coordinator pins the first verified post-ACK native pair in
+`state.json.restart_runtime_capture` while the release guard is held. It records
+the exact restart ACK digest and the pair before waiting on either consumer.
+A later scheduler failure leaves the capture in the UNKNOWN checkpoint.
+
+For canonical reconciliation, the normal
+`process-leases-reconcile.py prepare --native-restart-binding ...` accepts a
+`herder-native-receipt-source-binding` with `runtime_capture_sha256` set to
+`process-leases-rollout.py`'s `json_hash` of that checkpoint field. The audit
+still pins the original typed restart result and original typed child status.
+Pass the pinned provider parser for a full provider task envelope. A retained
+typed projection with `operation` and `reply` is also supported. The capture supplies the historical OS identity. If the
+pair changed, also supply the positively verified typed status of the successor
+and the pinned parser. Apply still requires fresh native and scheduler consumer
+receipts. Older jobs without a capture use the existing historical audit path.
+
 For the legacy ledger, recover can settle durable occupancy after those observations under a new held release guard. It changes no selector and performs no restart. A mixed or unrelated configuration is refused.
 
-For a canonical UNKNOWN execution binding, recover records the evidence and remains blocked. The bridge deliberately rejects a fresh guard for an unresolved old binding, even with the same proof. A separate reviewed canonical reconciliation must verify terminal evidence for the original guard and exact claim before clearing that binding. cleanup:true is valid only on the continuously held original guard channel; it is not a recovery entrypoint.
+For a canonical UNKNOWN execution binding, recover records the evidence and
+does not fabricate terminal success. If the current claim is expired and the
+target execution lock is demonstrably free, the normal canonical bridge path
+quarantines the binding into its immutable `unresolved-executions` archive and
+admits a new fenced lease; status continues to expose `reconcileRequired: true`.
+A live claim, a busy target lock, or missing identity evidence still requires
+reviewed reconciliation and blocks takeover. `cleanup:true` is valid only on
+the continuously held original guard channel; it is not a recovery entrypoint.
+
+### Start a distinct release after archived UNKNOWN
+
+For the next normal `process-leases-rollout.py run` on server100, add:
+
+~~~sh
+--supersede-job "$OLD_JOB_DIR" \
+--supersede-restart-provider "$OLD_RESTART_JOB_JSON" \
+--supersede-consumer-provider "$OLD_TOOLS_JOB_JSON"
+~~~
+
+Use full GPTAdmin `job` responses (`detail=full`) for the two original
+operation IDs in the old job receipts. Supply the normal new candidate,
+explicit `--release-state`, exact `--target`, new proof and currently verified
+PID pair. The canonical manager must already have archived the old claim
+binding when granting the higher fence. Keep the private original proof
+available so admission can derive and check that archive's exact claim ID.
+
+Under the new guard, the coordinator verifies the old installed candidate,
+both settled provider operations and the new baseline. It uses a digest CAS
+to transfer the selector pointer and saves the previous pointer bytes and
+evidence digests in the new job. The old checkpoint remains UNKNOWN. The new
+release then follows its normal install and acceptance sequence.
 
 The backup retains exact previous selector/launcher bytes, hashes and modes, including evidence for a half-completed two-file switch. Library rollback validates those hashes and rejects a newer unrelated release; it requires a held mutation admission. Configuration restoration and restart after an uncertain result require a reviewed recovery procedure. Restoring a selector alone cannot migrate active process rules back to an older core. Preserve common stores, workers, claims, wake intents and authority databases; never restore an old DB snapshot to simulate rollback.
 
@@ -371,3 +572,31 @@ In canonical mode, src/resume-transport.ts and src/resume/core-transport.ts use 
 The standalone process fallback is retired. Old aliases are compatibility surfaces, not an independent Agent Resume deployment. Legacy mode exists only until the explicit writer drain and reviewed cutover; choosing canonical mode does not import or bulk-replay old work.
 
 Preserve the 47 legacy records whose metadata said running while both recorded process and watcher PIDs were absent. They need individual reconciliation. Do not mass-wake, relaunch or infer success. Existing profile databases also contain UNKNOWN operations; installation does not reset them. Bounded config inventory found no active standalone AgentResume entry in the inspected server-100 Codex, OpenCode and Hermes configs; it did not establish fleet-wide absence.
+
+### Keep the native transaction open for production acceptance
+
+Pass `--hold-for-acceptance` to `run`. Submit the usual restart, consumer and
+scheduler receipts. In `awaiting_acceptance`, run the live checks, then
+`decide --job-dir DIR --challenge CHALLENGE --proof PROOF --outcome accept`
+or select `rollback`. A readiness failure after capture of the exact candidate
+process pair permits only the rollback decision. Use the same proof and keeper
+throughout. The deadline covers acceptance and restoration.
+
+On rollback the coordinator checks the still-selected candidate and scheduler,
+pins the install receipt, enters `rolling_back`, and restores the original
+selector and launcher under its existing lease. At `awaiting_baseline_restart`
+restart only the previously admitted public child. Submit fresh
+`record --kind rollback-restart`, `rollback-consumer`, and `rollback-scheduler`
+receipts. They use the restart, consumer, and no-probe scheduler preflight
+formats respectively, with the same challenge. The coordinator checks the
+baseline hashes, actual parent/child processes, retirement of the candidate
+processes and fresh consumer observations before resolving occupancy.
+Expiry or lost evidence retains the reconciliation checkpoint.
+
+For the existing codex-88 owner, `build --update-remote-codex INSTANCE
+OLD_CONFIG_SHA256 RUNNER_REPO RUNNER_SHA` builds the runner from a clean
+checkout, preserves the protected SSH destination, and stages the model policy
+and new content-addressed runner as part of the native candidate. The existing
+owner profile is revised only at its wrapper path. The guarded install checks
+the predecessor on the executor and stages the new bytes before selector CAS.
+Both versions remain available to the guarded rollback.

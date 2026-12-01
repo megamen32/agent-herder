@@ -3,6 +3,114 @@
 //! A decision is based on a snapshot, not a lock: the application must recheck
 //! the hold at admission and the native connection must enforce expected_turn.
 use super::address::{Authorization, Availability, Capability, SessionAddress, Support};
+use super::attachment::{InlineAttachment, validate_attachments};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+/// Transient native send input. Only the content binding crosses into the ledger.
+#[derive(Clone, Copy)]
+pub struct SendPayload<'a> {
+    pub text: &'a str,
+    attachments: &'a [InlineAttachment],
+    attachments_sha256: Option<[u8; 32]>,
+    pub settings: Option<&'a super::turn_settings::TurnSettings>,
+    pub(crate) decision: Option<&'a super::turn_settings::TurnSettings>,
+}
+
+impl<'a> From<&'a str> for SendPayload<'a> {
+    fn from(text: &'a str) -> Self {
+        Self {
+            text,
+            attachments: &[],
+            attachments_sha256: None,
+            settings: None,
+            decision: None,
+        }
+    }
+}
+
+impl<'a> From<&'a String> for SendPayload<'a> {
+    fn from(text: &'a String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl<'a> SendPayload<'a> {
+    pub fn new(text: &'a str, attachments: &'a [InlineAttachment]) -> Result<Self, &'static str> {
+        if attachments.is_empty() {
+            return Ok(text.into());
+        }
+        validate_attachments(attachments)?;
+        // Base64 is canonical after validation. Prefix each field with its byte
+        // length so file order and field boundaries survive hashing.
+        let mut digest = Sha256::new();
+        for file in attachments {
+            for field in [&file.name, &file.mime_type, &file.data_base64] {
+                digest.update((field.len() as u64).to_be_bytes());
+                digest.update(field.as_bytes());
+            }
+        }
+        Ok(Self {
+            text,
+            attachments,
+            attachments_sha256: Some(digest.finalize().into()),
+            settings: None,
+            decision: None,
+        })
+    }
+
+    pub fn with_settings(
+        mut self,
+        settings: Option<&'a super::turn_settings::TurnSettings>,
+    ) -> Self {
+        self.settings = settings;
+        self
+    }
+    pub fn decided(self) -> Option<&'a super::turn_settings::TurnSettings> {
+        self.decision
+    }
+
+    pub fn attachments(self) -> &'a [InlineAttachment] {
+        self.attachments
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty()
+    }
+
+    /// A plain request retains its historical JSON string representation. A
+    /// multipart request binds a distinct JSON shape that no string can encode.
+    pub(crate) fn binding(self) -> impl Serialize + 'a {
+        #[derive(Serialize)]
+        #[serde(untagged)]
+        enum Binding<'a> {
+            WithSettings {
+                text: &'a str,
+                settings: &'a super::turn_settings::TurnSettings,
+                attachments_sha256: Option<[u8; 32]>,
+            },
+            Text(&'a str),
+            WithAttachments {
+                text: &'a str,
+                attachments_sha256: [u8; 32],
+            },
+        }
+        if let Some(settings) = self.settings {
+            return Binding::WithSettings {
+                text: self.text,
+                settings,
+                attachments_sha256: self.attachments_sha256,
+            };
+        }
+        match self.attachments_sha256 {
+            Some(attachments_sha256) => Binding::WithAttachments {
+                text: self.text,
+                attachments_sha256,
+            },
+            None => Binding::Text(self.text),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterKind {
@@ -216,6 +324,15 @@ pub struct ReadError(pub String);
 pub trait NativeSessionReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError>;
     async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError>;
+    /// An already persisted recovery admission may have additional native evidence.
+    /// Lost ACKs and UNKNOWN intents use the ordinary reconciliation path.
+    async fn reconcile_admitted_recovery(
+        &self,
+        receipt: &NativeReceipt,
+        _request_key: &str,
+    ) -> Result<Observation, ReadError> {
+        self.reconcile(receipt).await
+    }
     /// Recover only a native admission already bound to this exact session and
     /// original request key. Implementations must perform bounded reads only;
     /// caller IDs, text similarity and turn IDs are not native message evidence.

@@ -271,6 +271,12 @@ impl DependencySource {
             .map(Some)
             .map_err(|_| "session_unavailable")
     }
+    /// Observe a terminal native turn through the same protected session
+    /// binding as session waits. Used by the background parent notifier.
+    pub fn callback_turn(&self, identity: &ConnectionIdentity, session: &SessionRef) -> Result<Option<NativeTurn>> {
+        let proof = self.capture(identity,session,false)?;
+        self.reader.current_turn(&proof.owner.address()).map_err(|_| "terminal_events_unavailable")
+    }
     pub(super) fn capture(
         &self,
         identity: &ConnectionIdentity,

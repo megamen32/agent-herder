@@ -43,12 +43,12 @@ PACKAGE_ROOT_NAME = "node_modules"
 # The tool caches of a store are rewritten by every build. A hard link to one
 # of them would make the bytes of a release change under a running service,
 # so the release owns these bytes instead of sharing them.
-MUTABLE_ENTRIES = (".vite", ".vite-temp", ".cache", ".turbo", ".eslintcache", ".package-lock.json")
+MUTABLE_ENTRIES = (".vite", ".vite-temp", ".cache", ".turbo", ".eslintcache", ".package-lock.json", "shared-node-modules.json")
 
 
 def mutable_entry(name: str) -> bool:
     """Is this entry of a store a tool cache that is rewritten in place?"""
-    return name in MUTABLE_ENTRIES
+    return name in MUTABLE_ENTRIES or name.startswith(".accepts-")
 
 
 def sha256_file(path: Path) -> str:
@@ -70,7 +70,7 @@ def store_contents(root: Path) -> list[str]:
             continue
         # The offer of the store itself (see ensure_store_package_root) is
         # not a package of the store.
-        if entry.name == PACKAGE_ROOT_NAME:
+        if entry.name == PACKAGE_ROOT_NAME or mutable_entry(entry.name):
             continue
         if entry.name.startswith("@") and entry.is_dir() and not entry.is_symlink():
             names.extend(f"{entry.name}/{child.name}" for child in entry.iterdir())

@@ -16,6 +16,8 @@ function fixture(){
  vi.stubEnv('AGENT_HERDER_AUTOPILOT_STATE_DIR',POLICY_DIR);
  let context:Context|undefined={cookie:'session=owner-a',credentialGeneration:'a'};
  const calls:Array<{options:RequestOptions;body?:any;req:any;res?:any}>=[];
+ const sent=new EventEmitter();
+ const nextTool=(name:string)=>new Promise<typeof calls[number]>(resolve=>sent.once(name,resolve));
  let handler=(call:typeof calls[number]):unknown=>{
   const body=call.body;
   if(call.options.method==='GET')return {session:{id:'accepted-44',harness:'codex'},history:{source:'unavailable',complete:false},messages:[]};
@@ -38,6 +40,7 @@ function fixture(){
   const call:any={options,callback:cb};
   call.req=Object.assign(new EventEmitter(),{destroy:vi.fn(),end:vi.fn((body?:string)=>{
    call.body=body?JSON.parse(body):undefined;
+   if(call.body?.method==='tools/call')sent.emit(call.body.params.name,call);
    if(!held)queueMicrotask(()=>{
     if(call.body?.method==='notifications/initialized')return void respond(call,undefined,202);
     const result=handler(call);
@@ -47,18 +50,37 @@ function fixture(){
   })});calls.push(call);return call.req as ClientRequest;
  });
  const transport=new FleetOwnerHttpTransport({ownerContext:()=>context},request);
- return {transport,calls,request,respond,setContext:(c:Context|undefined)=>{context=c;},setHandler:(h:typeof handler)=>{handler=h;},hold:()=>{held=true;},release:()=>{held=false;}};
+ return {transport,calls,request,respond,nextTool,setContext:(c:Context|undefined)=>{context=c;},setHandler:(h:typeof handler)=>{handler=h;},hold:()=>{held=true;},release:()=>{held=false;}};
 }
 afterEach(()=>{vi.useRealTimers();vi.unstubAllEnvs();vi.mocked(hostname).mockReturnValue('roomhacker-server-100');});
 describe('owner cookie native HTTP transport (fast unit; expected2s/max25s)',()=>{
- it('reads MiniMax details through the existing owner HTTP route',async()=>{
+ it('forwards large history pages and their opaque cursor with read-only session requests',async()=>{
+  const f=fixture(),session={id:'session/1',harness:'codex'};
+  const transcript={scope:{hostId:'server-44',harness:'codex',nativeSessionId:session.id},order:'latest',source:'codex-app-server',
+   items:[{turnId:'turn',item:{type:'agentMessage',id:'item',text:'a'.repeat(1024*1024)}}],complete:true,nextCursor:null};
+  f.setHandler(c=>{
+   if(c.options.method==='GET')return String(c.options.path).includes('/transcript?')?{session,transcript}:{session};
+   if(c.body.method==='initialize')return {protocolVersion:'2025-11-25',capabilities:{}};
+   return {structuredContent:{hostId:'server-44',nativeUser:'roomhacker'}};
+  });
+  const reply=await f.transport.requestSession(target44,'codex',session.id,{operation:'transcript',limit:100,cursor:'older /+'});
+  expect(reply.status).toBe(200);
+  expect((reply.body as {transcript:typeof transcript}).transcript.items[0].item.text).toHaveLength(1024*1024);
+  expect(f.calls.filter(c=>c.options.method==='GET').map(c=>c.options.path)).toEqual([
+   '/api/sessions/codex/session%2F1','/api/sessions/codex/session%2F1/transcript?limit=100&order=latest&cursor=older+%2F%2B',
+  ]);
+ });
+ it.each([['minimax-code','mvs_existing'],['chatgpt','chatgpt::qa%2Fchat'],['zai','zai::route%3Aqa']])('reads %s through the addressed owner HTTP route',async(harness,id)=>{
   const f=fixture();f.setHandler(call=>{
-   if(call.options.method==='GET')return {session:{id:'mvs_existing',harness:'minimax-code'}};
+   if(call.options.method==='GET')return {session:{id,harness},messages:[{role:'assistant',text:'QA_OWNER_HTTP'}]};
    if(call.body.method==='initialize')return {protocolVersion:'2025-11-25',capabilities:{},serverInfo:{name:'Herder',version:'1'}};
    return {structuredContent:{hostId:'server-44',nativeUser:'roomhacker'}};
   });
-  expect(await f.transport.readSession(target44,'minimax-code','mvs_existing')).toMatchObject({hostId:'server-44',details:{session:{id:'mvs_existing'}}});
-  expect(f.calls.filter(c=>c.options.method==='GET').map(c=>c.options.path)).toEqual(['/api/sessions/minimax-code/mvs_existing/details?limit=50&quick=1']);
+  expect(await f.transport.readSession(target44,harness,id)).toMatchObject({hostId:'server-44',details:{session:{id,harness},messages:[{text:'QA_OWNER_HTTP'}]}});
+  expect(f.calls.filter(c=>c.options.method==='GET').map(c=>c.options.path)).toEqual([`/api/sessions/${harness}/${encodeURIComponent(id)}/details?limit=50&quick=1`]);
+  const count=f.calls.length;
+  await expect(f.transport.requestSession(target44,harness,id,{operation:'stop'})).rejects.toThrow('owner_http_session_invalid');
+  expect(f.calls).toHaveLength(count);
  });
  it('uses only approved TLS aliases/physicalHAOS and required own Origin, with no bearer/pooled socket',async()=>{
   const f=fixture();expect(await f.transport.schema(target44)).toEqual({tools:[{name:'create_session'}]});
@@ -138,15 +160,17 @@ describe('owner cookie native HTTP transport (fast unit; expected2s/max25s)',()=
  });
  it('sends one create with exact digest and does not replay a lost response',async()=>{
   const f=fixture();await f.transport.schema(target44);f.hold();
+  const checkingHost=f.nextTool('fleet_node_info');
+  const checkingQuota=f.nextTool('model_quotas');
+  const creating=f.nextTool('create_session');
   vi.useFakeTimers();const pending=f.transport.call(target44,'create_session',{harness:'codex',cwd:'/work',name:'n',inputId:'wrong'},'a'.repeat(64));
-  await Promise.resolve();await Promise.resolve();const info=f.calls.at(-1)!;
+  const info=await checkingHost;
   f.respond(info,{id:info.body.id,result:{structuredContent:{hostId:'server-44',nativeUser:'roomhacker'}}});
   // The guard reads the recipient's own quota before the mutation.
-  for(let i=0;i<40;i++){await vi.advanceTimersByTimeAsync(1);if(f.calls.at(-1)?.body?.params?.name==='model_quotas')break;}
-  const quota=f.calls.at(-1)!;expect(quota.body.params.name).toBe('model_quotas');
+  const quota=await checkingQuota;
+  expect(f.calls.some(c=>c.body?.params?.name==='create_session')).toBe(false);
   f.respond(quota,{id:quota.body.id,result:{structuredContent:reportedCodexQuota()}});
-  for(let i=0;i<40;i++){await vi.advanceTimersByTimeAsync(1);if(f.calls.at(-1)?.body?.params?.name==='create_session')break;}
-  const create=f.calls.at(-1)!;expect(create.body.params).toMatchObject({name:'create_session',arguments:{variant:'fleet',inputId:'a'.repeat(64)}});
+  const create=await creating;expect(create.body.params).toMatchObject({name:'create_session',arguments:{variant:'fleet',inputId:'a'.repeat(64)}});
   expect(f.calls.some(c=>c.body?.params?.name==='fleet_create_session')).toBe(false);
   const rejected=expect(pending).rejects.toThrow('owner_http_deadline');await vi.advanceTimersByTimeAsync(30000);await rejected;
   expect(f.calls.filter(c=>c.body?.params?.name==='create_session')).toHaveLength(1);expect(vi.getTimerCount()).toBe(0);
@@ -173,13 +197,13 @@ describe('owner cookie native HTTP transport (fast unit; expected2s/max25s)',()=
   await Promise.all([expect(a).rejects.toThrow('owner_http_rpc_failed'),expect(b).rejects.toThrow('owner_http_rpc_failed')]);
   f.release();await f.transport.schema(target44);expect(f.calls.filter(c=>c.body?.method==='initialize')).toHaveLength(2);
  });
- it.each(['wrong-id','wrong-harness'])('rejects %s details without reinterpreting history or retrying',async outcome=>{
+ it.each(['wrong-id','wrong-harness','wrong-host'])('rejects %s details without reinterpreting history or retrying',async outcome=>{
   const f=fixture();await f.transport.schema(target44);f.hold();
   const pending=f.transport.readSession(target44,'codex','accepted-44');
   await vi.waitFor(()=>expect(f.calls.at(-1)!.body?.params?.name).toBe('fleet_node_info'));
   const info=f.calls.at(-1)!;f.respond(info,{id:info.body.id,result:{structuredContent:{hostId:'server-44',nativeUser:'roomhacker'}}});
   await vi.waitFor(()=>expect(f.calls.at(-1)!.options.method).toBe('GET'));
-  f.respond(f.calls.at(-1)!,{session:{id:outcome==='wrong-id'?'foreign':'accepted-44',harness:outcome==='wrong-harness'?'zcode':'codex'}});
+  f.respond(f.calls.at(-1)!,{session:{id:outcome==='wrong-id'?'foreign':'accepted-44',harness:outcome==='wrong-harness'?'zcode':'codex',hostId:outcome==='wrong-host'?'another-owner':'server-44'}});
   await expect(pending).rejects.toThrow('owner_http_session_identity_mismatch');
   expect(f.calls.filter(c=>c.options.method==='GET')).toHaveLength(1);
  });

@@ -94,6 +94,12 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
 
 def build_command(args: argparse.Namespace, sha: str) -> list[str]:
     command = [sys.executable, str(BUILD), "--sha", sha, "--catalog", str(args.catalog)]
+    if args.skip_zcode:
+        command.append("--skip-zcode")
+    if args.codex_bin:
+        command.extend(["--codex-bin", args.codex_bin])
+    if args.opencode_bin:
+        command.extend(["--opencode-bin", args.opencode_bin])
     if args.skip_build:
         command.append("--skip-build")
     return command
@@ -105,7 +111,8 @@ def green_command(args: argparse.Namespace, sha: str) -> list[str]:
     return [sys.executable, str(CANDIDATE_GATE), str(candidate_path(args.catalog, sha)), sha,
             str(Path(codex).resolve()) if Path(codex).exists() else codex,
             str(Path(opencode).resolve()) if Path(opencode).exists() else opencode,
-            str(receipt_path(args.catalog, sha))]
+            str(receipt_path(args.catalog, sha)),
+            *(('--skip-zcode',) if args.skip_zcode else ())]
 
 
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
@@ -206,6 +213,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--codex-bin", default="")
     root.add_argument("--opencode-bin", default="")
     root.add_argument("--apply", action="store_true")
+    root.add_argument("--skip-zcode", action="store_true")
     sub = root.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     build = sub.add_parser("build"); build.add_argument("--sha"); build.add_argument("--skip-build", action="store_true")

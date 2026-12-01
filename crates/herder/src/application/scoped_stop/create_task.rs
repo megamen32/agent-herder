@@ -5,13 +5,13 @@ use crate::{
     application::reconcile::{ReceiptBinding, StoredReceipt, load_native_receipt},
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::address::{InstanceRef, NodeRef, SessionAddress},
+    domain::adapter::SendPayload,
     error::Diagnostic,
 };
 use rmcp::model::{CallToolResult, DetailedTask, GetTaskResult, Task, TaskPayload, TaskStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::Digest;
 use std::io::Read;
 
 #[derive(Serialize, Deserialize)]
@@ -141,7 +141,8 @@ impl ScopedAuthority {
         instance: &InstanceRef,
         delivery_task: &str,
         root_intent_id: &str,
-        specification: &str,
+        specification: SendPayload<'_>,
+        options: &super::CodexCreateOptions,
         outcome: CreatePromptOutcome,
     ) -> Result<String, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
@@ -155,33 +156,10 @@ impl ScopedAuthority {
                 Action::Write,
             )
             .map_err(|_| GateError::Invalid)?;
-        let payload_hash = format!(
-            "create-v1:{}",
-            sha2::Sha256::digest(
-                serde_json::to_vec(&(1u8, instance, specification))
-                    .map_err(|_| GateError::Invalid)?,
-            )
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-        );
-        {
-            let (_gate, writer) = self.lock()?;
-            let existing: Option<String> = writer
-                .connection()
-                .query_row(
-                    "SELECT task_id FROM tasks WHERE principal=?1 AND result_json IS NOT NULL AND json_extract(result_json,'$.kind')='fresh_create_prompt_v1' AND json_extract(result_json,'$.root_intent_id')=?2 AND json_extract(result_json,'$.payload_hash')=?3 ORDER BY rowid DESC LIMIT 1",
-                    params![principal.id.0, root_intent_id, payload_hash],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(|_| GateError::Store)?;
-            if let Some(task_id) = existing {
-                return Ok(task_id);
-            }
-        }
+        let payload_hash = options.payload_hash(instance, specification);
         let (status, session, child, body) = match outcome {
-            CreatePromptOutcome::CreateUnknown | CreatePromptOutcome::CreatePending => (
+            CreatePromptOutcome::CreatePending => ("working", None, None, None),
+            CreatePromptOutcome::CreateUnknown => (
                 "completed",
                 None,
                 None,
@@ -290,6 +268,28 @@ impl ScopedAuthority {
         let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
         let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         let (_gate, writer) = self.lock()?;
+        // Check and publish under the same gate: concurrent replays of the
+        // same root and payload must keep one aggregate task handle.
+        let existing: Option<String> = writer.connection().query_row(
+            "SELECT task_id FROM tasks WHERE principal=?1 AND result_json IS NOT NULL AND json_extract(result_json,'$.kind')='fresh_create_prompt_v1' AND json_extract(result_json,'$.root_intent_id')=?2 AND json_extract(result_json,'$.payload_hash')=?3 ORDER BY rowid DESC LIMIT 1",
+            params![principal.id.0, root_intent_id, record.payload_hash],
+            |row| row.get(0),
+        ).optional().map_err(|_| GateError::Store)?;
+        if let Some(id) = existing {
+            // Advance the original handle when the root worker supplies its result.
+            // A legacy pending aggregate stored a terminal diagnostic with no session.
+            writer.connection().execute(
+                "UPDATE tasks SET status=?3,updated_at=?4,result_json=?5
+                 WHERE task_id=?1 AND principal=?2 AND result_json<>?5
+                   AND json_extract(result_json,'$.session_ref') IS NULL
+                   AND ((status='working' AND json_extract(result_json,'$.result') IS NULL)
+                     OR (status='completed' AND json_extract(result_json,'$.result.structuredContent.create.effect')='unknown'
+                       AND (?3<>'working' OR json_extract(?5,'$.session_ref') IS NOT NULL OR EXISTS(
+                         SELECT 1 FROM intents WHERE intent_id=?6 AND principal=?2 AND state IN ('prepared','dispatching')))))",
+                params![id,principal.id.0,status,now,raw,root_intent_id],
+            ).map_err(|_| GateError::Store)?;
+            return Ok(id);
+        }
         let id = random_task_id()?;
         writer.connection().execute("INSERT INTO tasks(task_id,principal,status,created_at,updated_at,result_json) VALUES (?1,?2,?3,?4,?4,?5)",params![id,principal.id.0,status,now,raw]).map_err(|_|GateError::Store)?;
         Ok(id)
@@ -335,6 +335,23 @@ impl ScopedAuthority {
                 Action::Write,
             )
             .map_err(|_| GateError::Invalid)?;
+        if status == "completed" && record.session_ref.is_none()
+            && record.result.as_ref().and_then(|v| v.pointer("/structuredContent/create/effect"))
+                .and_then(Value::as_str) == Some("unknown")
+        {
+            let pending: bool = writer.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE intent_id=?1 AND principal=?2
+                 AND target=?3 AND payload_hash=?4 AND state IN ('prepared','dispatching')
+                 AND native_receipt IS NULL)",
+                params![record.root_intent_id, principal.id.0, target, record.payload_hash],
+                |row| row.get(0),
+            ).map_err(|_| GateError::Store)?;
+            if pending {
+                return Ok(Some(GetTaskResult::new(DetailedTask::new(
+                    Task::new(id, TaskStatus::Working, created, updated), TaskPayload::Working,
+                ))));
+            }
+        }
         let child = if status == "working" || status == "completed" && prompt_unknown(&record) {
             linked_delivery(writer.connection(), &principal.id, &record, &self.generation)?
         } else {

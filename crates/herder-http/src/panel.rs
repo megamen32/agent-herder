@@ -1,0 +1,300 @@
+mod chats;
+mod events;
+mod rag;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{get, post},
+};
+use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct Panel {
+    pub server: Arc<ScopedTaskServer>,
+    pub harness: String,
+    pub host: String,
+}
+type Error = (StatusCode, Json<Value>);
+fn error(status: StatusCode, code: &str) -> Error {
+    (status, Json(json!({"error":code})))
+}
+impl Panel {
+    async fn call(&self, name: &str, args: Value) -> Result<Value, Error> {
+        let request = catalog::dispatch(name, args)
+            .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid arguments"))?;
+        let result = self
+            .server
+            .panel_call(request)
+            .await
+            .ok_or_else(|| error(StatusCode::NOT_IMPLEMENTED, "unsupported"))?;
+        let value = result.structured_content.unwrap_or(Value::Null);
+        if result.is_error == Some(true) {
+            let code = value["code"].as_str().unwrap_or("operation_failed");
+            let unknown = code == "outcome_unknown" || value["effect"] == "unknown";
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({"error":code,"admissionUnknown":unknown})),
+            ));
+        }
+        Ok(value)
+    }
+    async fn registered(&self, id: &str) -> Result<Value, Error> {
+        let listing = self.call("sessions", json!({"action":"list"})).await?;
+        let rows = listing["sessions"]
+            .as_array()
+            .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
+        let mut matches = rows.iter().filter(|r| {
+            r.get("id")
+                .or_else(|| r.pointer("/address/native_session_id"))
+                .and_then(Value::as_str)
+                == Some(id)
+        });
+        let row = matches
+            .next()
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown session"))?;
+        if matches.next().is_some() {
+            return Err(error(StatusCode::CONFLICT, "ambiguous session"));
+        }
+        Ok(row.clone())
+    }
+    fn row(&self, row: &Value) -> Result<Value, Error> {
+        let id = row
+            .get("id")
+            .or_else(|| row.pointer("/address/native_session_id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing native identity"))?;
+        let mut native = row["native"]
+            .as_object()
+            .or_else(|| row.as_object())
+            .cloned()
+            .unwrap_or_default();
+        native.insert("id".into(), json!(id));
+        native.insert("harness".into(), json!(self.harness));
+        native.insert("hostId".into(), json!(self.host));
+        if let Some(held) = row.pointer("/human_stop/held").and_then(Value::as_bool) {
+            let meta = native.entry("meta").or_insert_with(|| json!({}));
+            if let Some(fields) = meta.as_object_mut() {
+                fields.insert("humanStopHeld".into(), json!(held));
+            }
+        }
+        native.entry("title").or_insert(json!(id));
+        native.entry("status").or_insert(json!("unknown"));
+        Ok(Value::Object(native))
+    }
+    fn target(&self, harness: &str, host: Option<&str>) -> Result<(), Error> {
+        if harness != self.harness || host.is_some_and(|h| h != self.host) {
+            return Err(error(StatusCode::NOT_FOUND, "unknown target"));
+        }
+        Ok(())
+    }
+}
+#[derive(Deserialize)]
+struct Filter {
+    status: Option<String>,
+    harness: Option<String>,
+    limit: Option<usize>,
+}
+async fn list(
+    State(panel): State<Panel>,
+    Query(filter): Query<Filter>,
+) -> Result<Json<Value>, Error> {
+    let value = panel.call("sessions", json!({"action":"list"})).await?;
+    let mut rows = Vec::new();
+    for item in value["sessions"]
+        .as_array()
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?
+    {
+        let row = panel.row(item)?;
+        if filter.harness.as_ref().is_none_or(|h| h == &panel.harness)
+            && filter
+                .status
+                .as_ref()
+                .is_none_or(|s| row["status"] == s.as_str())
+        {
+            rows.push(row)
+        }
+    }
+    let total = rows.len();
+    rows.truncate(filter.limit.unwrap_or(total));
+    Ok(Json(
+        json!({"sessions":rows,"total":total,"complete":value["complete"]}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ModelQuery {
+    harness: String,
+}
+
+async fn models(
+    State(panel): State<Panel>,
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<Value>, Error> {
+    if query.harness != panel.harness {
+        return Err(error(StatusCode::NOT_FOUND, "unknown harness"));
+    }
+    let instances = panel
+        .call(
+            "discover",
+            json!({"action":"instances","node_ref":panel.host}),
+        )
+        .await?;
+    let mut matching = instances["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["harness"] == panel.harness && i["node_ref"] == panel.host);
+    let instance = matching
+        .next()
+        .and_then(|i| i["instance_ref"].as_str())
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown instance"))?;
+    if matching.next().is_some() {
+        return Err(error(StatusCode::CONFLICT, "ambiguous instance"));
+    }
+    Ok(Json(
+        panel
+            .call(
+                "discover",
+                json!({"action":"models","instance_ref":instance}),
+            )
+            .await?,
+    ))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Detail {
+    host_id: Option<String>,
+    limit: Option<usize>,
+    cursor: Option<String>,
+    before_message_id: Option<String>,
+}
+async fn details(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Query(query): Query<Detail>,
+) -> Result<Json<Value>, Error> {
+    panel.target(&harness, query.host_id.as_deref())?;
+    if query.cursor.is_some() || query.before_message_id.is_some() {
+        return Err(error(
+            StatusCode::NOT_IMPLEMENTED,
+            "older history unavailable",
+        ));
+    }
+    let context = panel.registered(&id).await?;
+    let session = panel.row(&context)?;
+    let result = panel
+        .call(
+            "session",
+            json!({"action":"messages","session_ref":context["session_ref"]}),
+        )
+        .await?;
+    let messages = result
+        .pointer("/page/messages")
+        .or_else(|| result.get("messages"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid messages"))?;
+    let start = messages.len().saturating_sub(query.limit.unwrap_or(200));
+    let mut messages = messages[start..].to_vec();
+    for message in &mut messages {
+        if let Some(fields) = message.as_object_mut() {
+            fields.entry("parts").or_insert_with(|| json!([]));
+        }
+    }
+    Ok(Json(
+        json!({"session":session,"messages":messages,"history":{"source":"native","complete":start==0 && result.pointer("/page/complete")==Some(&Value::Bool(true))}}),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Message {
+    message: String,
+    mode: String,
+    input_id: String,
+    host_id: Option<String>,
+    human_requested: bool,
+}
+async fn message(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    axum::Extension(events): axum::Extension<events::Journal>,
+    Json(input): Json<Message>,
+) -> Result<Json<Value>, Error> {
+    panel.target(&harness, input.host_id.as_deref())?;
+    if !input.human_requested || input.input_id.trim().is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "explicit input required"));
+    }
+    let mode = match input.mode.as_str() {
+        "steer" => "current",
+        "queue" => "queue",
+        _ => return Err(error(StatusCode::BAD_REQUEST, "unknown delivery mode")),
+    };
+    let target = panel.registered(&id).await?;
+    let args = json!({
+        "action": "session",
+        "session_ref": target["session_ref"],
+        "message": input.message,
+        "request_key": input.input_id,
+        "mode": mode
+    });
+    let result = panel.call("deliver", args).await?;
+    if result["outcome"] == "confirmed" {
+        events.changed("herder://sessions");
+    }
+    Ok(Json(
+        json!({"ok":true,"inputId":input.input_id,"admitted":result["outcome"]=="confirmed","receipt":result}),
+    ))
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReceiptQuery {
+    input_id: String,
+    host_id: Option<String>,
+}
+
+async fn message_status(
+    State(panel): State<Panel>,
+    Path((harness, id)): Path<(String, String)>,
+    Query(query): Query<ReceiptQuery>,
+) -> Result<Json<Value>, Error> {
+    panel.target(&harness, query.host_id.as_deref())?;
+    let target = panel.registered(&id).await?;
+    let args = json!({
+        "action": "receipt",
+        "session_ref": target["session_ref"],
+        "request_key": query.input_id
+    });
+    let receipt = panel.call("deliver", args).await?;
+    let mut result = json!({"inputId":query.input_id});
+    match receipt["state"].as_str() {
+        Some("confirmed") => result["admitted"] = json!(true),
+        Some("prepared" | "admitted" | "dispatching") => result["pending"] = json!(true),
+        Some("rejected") => result["error"] = json!("delivery rejected"),
+        _ => result["admissionUnknown"] = json!(true),
+    }
+    Ok(Json(result))
+}
+pub fn routes(panel: Panel) -> Router {
+    Router::new()
+        .route("/api/rag/settings", get(|| async { Json(herder::rag::settings_view()) }))
+        .route("/api/rag/search", post(rag::search))
+        .route("/api/rag/search/stream", post(rag::subscribe))
+        .route("/api/fleet/chats", get(chats::list))
+        .route("/api/sessions/rescan", post(chats::rescan))
+        .route("/api/events", get(events::list))
+        .route("/api/events/stream", get(events::subscribe))
+        .route("/api/models", get(models))
+        .route("/api/sessions", get(list))
+        .route("/api/sessions/{harness}/{id}/details", get(details))
+        .route("/api/sessions/{harness}/{id}/message", post(message))
+        .route(
+            "/api/sessions/{harness}/{id}/message-status",
+            get(message_status),
+        )
+        .layer(axum::Extension(events::Journal::new()))
+        .with_state(panel)
+}

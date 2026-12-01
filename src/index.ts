@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { createCatalogCache } from "./model-catalog/cache.js";
+import { installedLocalRecovery } from "./host-local-recovery.js";
 import { createCanonicalRuntimeStatus } from "./canonical-runtime-status.js";
 import { createAutostartSourceVerifierTick } from "./autopilot/autostart-source-verifier.js";
 import { isMainEntrypoint } from "./main-entrypoint.js";
@@ -10,7 +12,8 @@ import { BrowserTurnAutopilotObserver } from "./autopilot/browser-turn-observer.
 import { ChatCommandPipeline } from "./autopilot/chat-commands.js";
 import { NativeTurnAutopilotObserver } from "./autopilot/native-turn-observer.js";
 import { deliverAutopilotGoal } from "./autopilot/continuation-delivery.js";
-import { evaluateAutopilotStop, runAutopilotCommand } from "./autopilot-runner.js";
+import { nativeAutopilotCommand } from "./autopilot/native-command.js";
+import { evaluateAutopilotStop, legacyAutopilotStatus, runAutopilotCommand } from "./autopilot-runner.js";
 import { selfJudgeEvaluate } from "./autopilot/self-judge.js";
 import { PendingQuestionGate } from "./autopilot/pending-question-gate.js";
 import { AutoCompactStore, AutoCompactService } from "./autocontinue/auto-compact.js";
@@ -92,7 +95,10 @@ import { registerDeliveryResponseResource, type DeliveryResponseResourceBinding 
 import { createDeliveryResponseOwnerReader } from "./mcp/delivery-response-owner-routing.js";
 import { registerControlPlaneTools } from "./mcp/control-plane-tools.js";
 import { registerResumeAfterTools } from "./mcp/resume-after-tools.js";
-import { createConfiguredResumeAfterRuntime } from "./resume-after-runtime.js";
+import { resumeAfterRuntimeForClient } from "./resume-after-runtime.js";
+import { createCanonicalAutomationClient, type CanonicalAutomationClient } from "./canonical-herder.js";
+import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
+import { SessionImageStore } from "./session-images.js";
 import type { ResumeAfterBackend } from "./resume-after.js";
 import type { CadenceScheduler } from "./cadence-scheduler.js";
 import { createCadenceRuntime } from "./cadence-runtime.js";
@@ -115,6 +121,7 @@ import {SessionQueueControlGateway} from "./session-queue-control-gateway.js";
 import { registerResourceOwnershipTools } from "./mcp/resource-ownership-tools.js";
 import { registerHarnessMeshTools } from "./mesh/register-tools.js";
 import { trustedMeshIngressForOwnerStdio, trustedMeshIngressFromMcpAuthInfo } from "./mesh/authenticated-ingress.js";
+import { localCodexHealth } from "./mesh/fleet-codex-health.js";
 import { FleetDirectTransport, fleetPeers } from "./mesh/fleet-direct-transport.js";
 import { registerWorkspaceTools } from "./mesh/workspace-tools.js";
 import { registerBackgroundTools } from "./mcp/background-tools.js";
@@ -270,7 +277,10 @@ const legacyScopeAdoptions = (() => {
     return []; // No adoption file: every legacy scope_missing row fails closed.
   }
 })();
-const integratorFleetRuntime = new IntegratorFleetRuntime({ policyStore: automationLaunchPolicyStore, bindingStore: integratorSessionBindingStore, codexBin: process.env.CODEX_BIN, legacyScopeAdoptions });
+const processCatalog = createCatalogCache();
+const integratorFleetRuntime = new IntegratorFleetRuntime({
+  readRouteModels: async harness => (await processCatalog(adapters.get(harness) ?? {type: harness})).models.map(model => model.id),
+  policyStore: automationLaunchPolicyStore, bindingStore: integratorSessionBindingStore, codexBin: process.env.CODEX_BIN, legacyScopeAdoptions });
 // The per-project model gate reads the same stored document as the launcher,
 // so a denied model is refused at every place a model can be applied.
 const readLaunchPolicyForGate = async () => {
@@ -314,7 +324,7 @@ const openCodeModelProviderResolver = () => ({
   omniRouteManagementToken: process.env.AGENT_HERDER_OMNIROUTE_MANAGEMENT_TOKEN,
   omniRouteCliToken: process.env.AGENT_HERDER_OMNIROUTE_CLI_TOKEN,
 });
-function configureAdapterRegistry(): void {
+function configureAdapterRegistry(browserActions?: CanonicalBrowserActions): void {
   adapterFactories.set("opencode", () => new OpenCodeAdapter({
     baseUrl: process.env.OPENCODE_URL,
     password: process.env.OPENCODE_SERVER_PASSWORD,
@@ -323,11 +333,11 @@ function configureAdapterRegistry(): void {
   adapterFactories.set("claude", () => ENABLE_CLAUDE_SDK ? new ClaudeSDKAdapter() : new ClaudeCodeAdapter({ claudeBin: process.env.CLAUDE_BIN }));
   adapterFactories.set("codex", () => CODEX_TRANSPORT === "cli"
     ? new CodexAdapter({ codexBin: process.env.CODEX_BIN, codexDir: process.env.CODEX_DATA_DIR })
-    : new CodexAppServerAdapter(createCodexAppServerConfig(trustedOperatorProfile, process.env)));
+    : new CodexAppServerAdapter({ ...createCodexAppServerConfig(trustedOperatorProfile, process.env), fleetCodexHealth: !process.env.CODEX_APP_SERVER_SOCKET && fleetPeers().some(peer => peer.hostId === hostname()) ? localCodexHealth : undefined }));
   adapterFactories.set("qoder", () => new AcpAdapter({
     profile: "qoder", harness: "qoder", command: process.env.QODER_BIN || "qodercli",
     args: [...parseArgs(process.env.QODER_ARGS, "QODER_ARGS"), "--acp", ...(process.env.QODER_MODEL ? ["--model", process.env.QODER_MODEL] : [])],
-    cwd: process.env.QODER_CWD || process.cwd(), modelIds: parseCsv(process.env.QODER_MODELS, ["Ultimate", "Lite"]),
+    cwd: process.env.QODER_CWD || process.cwd(), catalogArgs: parseArgs(process.env.QODER_ARGS, "QODER_ARGS"), modelIds: parseCsv(process.env.QODER_MODELS, []),
   }));
   adapterFactories.set("hermes", () => new HermesAdapter({
     hermesBin: process.env.HERMES_BIN,
@@ -346,8 +356,8 @@ function configureAdapterRegistry(): void {
     home: process.env.FAST_AGENT_HOME || join(homedir(), ".fast-agent"),
     cwd: process.env.FAST_AGENT_CWD || process.cwd(),
   }));
-  adapterFactories.set("chatgpt", () => loadBrowserChatProviderAdapter("chatgpt"));
-  adapterFactories.set("zai", () => loadBrowserChatProviderAdapter("zai"));
+  adapterFactories.set("chatgpt", () => loadBrowserChatProviderAdapter("chatgpt", undefined, browserActions));
+  adapterFactories.set("zai", () => loadBrowserChatProviderAdapter("zai", undefined, browserActions));
   adapterFactories.set("minimax-code", () => new MinimaxCodeAdapter({
     sessionStore: process.env.MINIMAX_CODE_SESSION_STORE,
     cwd: process.env.MINIMAX_CODE_CWD,
@@ -488,7 +498,7 @@ async function initAdapters() {
       command: process.env.QODER_BIN || "qodercli",
       args: [...qoderArgs, "--acp", ...(model ? ["--model", model] : [])],
       cwd: process.env.QODER_CWD || process.cwd(),
-      modelIds: parseCsv(process.env.QODER_MODELS, ["Ultimate", "Lite"]),
+      catalogArgs: qoderArgs, modelIds: parseCsv(process.env.QODER_MODELS, []),
     });
     adapters.set("qoder", adapter);
     adapterRegistry.registerActive(adapter);
@@ -698,6 +708,7 @@ function sameNotice(left: Parameters<ReturnType<typeof createNoticePlaceSink>["s
 /** Autopilot needs an absolute cwd; prefer the native session, then the store. */
 async function autopilotSessionCommand(
   input: { command: "on" | "off" | "status"; harness: string; sessionId: string; cwd?: string },
+  canonicalClient?: CanonicalAutomationClient,
 ): Promise<Record<string, unknown>> {
   const harness = input.harness as AutopilotHarness;
   const explicit = input.cwd?.trim();
@@ -708,7 +719,8 @@ async function autopilotSessionCommand(
   if (!cwd || !cwd.startsWith("/")) {
     return { ok: false, command: input.command, harness: input.harness, session_id: input.sessionId, reason: "cwd is required: pass cwd or a session Herder can locate" };
   }
-  return runAutopilotCommand({ command: input.command, harness, sessionId: input.sessionId, cwd });
+  return runAutopilotCommand({ command: input.command, harness, sessionId: input.sessionId, cwd },
+    (command, target, store, policy) => nativeAutopilotCommand(canonicalClient, command, target, store, policy));
 }
 
 function registerTools(
@@ -732,6 +744,7 @@ function registerTools(
   chatgptWakeBindings?: WakeBindingStore,
   chatgptWakeAdapters?: Map<string, HarnessAdapter>,
   userioDot?: UserIoDotBinding,
+  canonicalClient?: CanonicalAutomationClient,
 ) {
   // Archive/debug helpers remain available for existing callers. All normal
   // chat control uses the shared HarnessAdapter tools; this optional legacy
@@ -740,7 +753,14 @@ function registerTools(
     registerCdpTools(server, { client: cdpChatClient, capabilities: cdpCapabilities, accountArchive: cdpAccountArchive, historyArchive: cdpHistoryArchive, jobs });
   }
   registerUserIoDotTools(server, userioDot);
-  registerControlPlaneTools(server, { jobs, events, coordination: coordinationNotes, autopilot: { command: autopilotSessionCommand } });
+  registerControlPlaneTools(server, {
+    completionAdapter: async sessionId => {
+      const route = await integratorFleetRuntime.adapterForSession({hostId: hostname(), harness: "codex", nativeSessionId: sessionId});
+      if (route.kind === "deny") throw new Error("Project-scoped session binding could not be verified.");
+      return route.kind === "scoped" ? route.adapter : adapters.get("codex");
+    },
+    jobs, events, coordination: coordinationNotes, autopilot: { command: input => autopilotSessionCommand(input, canonicalClient) },
+  });
   registerResumeAfterTools(server, resumeAfter, humanRequestsRegistry);
   registerCadenceTools(server, cadence);
 
@@ -759,6 +779,7 @@ function registerTools(
   // A human answer resumes its exact native session exactly once through the
   // same durable admission the internal completion endpoint uses.
   registerHumanRequestTools(server, humanRequests, {
+    deliverDecision:createNoticeQuestionDelivery(process.env),
     humanResume: humanResume ?? (async (request) => new AgentResumeClient().resume(request)),
     queryReceipt: humanResumeQuery ?? ((request: ResumeTransportRequest) => boundResumeReceiptQuery(request, adapters)),
     adapters,
@@ -767,7 +788,8 @@ function registerTools(
       : undefined,
   });
   registerBackgroundTools(server, { browserWakeService, jobs, sessionConverter });
-  registerSessionTools(server, { adapters, jobs, events, integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, deliveryPolicy: readLaunchPolicyStateForGate, userMessageDelivery, sessionQueueControl, resumeAfter, ...(inventorySupervisor ? { supervisor: inventorySupervisor } : {}) });
+  registerSessionTools(server, { adapters, catalog: inventorySupervisor?.catalog ?? processCatalog,
+    enabledCatalogHarnesses: () => adapterRegistry.list().filter(entry => entry.enabled).map(entry => entry.id), jobs, events, trustedIngress:trustedMeshIngress, pendingQuestions:async()=>new Set((await humanRequests.list("pending")).map(row=>JSON.stringify([row.target.agent??row.target.harness,row.target.sessionId]))), integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, sessionQueueControl, resumeAfter, ...(inventorySupervisor ? { supervisor: inventorySupervisor } : {}) });
   registerRagTools(server, adapters);
   registerResourceOwnershipTools(server);
   registerProjectReleaseTools(server);
@@ -775,9 +797,9 @@ function registerTools(
   registerActiveSessionTools(server);
   registerSessionWorkspaceTools(server);
   registerSessionSearchTools(server,{transport:new FleetDirectTransport(fleetPeers()),peers:fleetPeers().map(peer=>({hostId:peer.hostId,target:`mcp:shell:${peer.hostId}:AgentHerder`}))});
-  registerHarnessMeshTools(server, { adapters, gptadmin: new FleetDirectTransport(fleetPeers()), deliveryPolicy: readLaunchPolicyStateForGate, userMessageDelivery, trustedIngress: trustedMeshIngress, ...(inventorySupervisor?{supervisor:inventorySupervisor}:{}) });
+  registerHarnessMeshTools(server, { adapters, gptadmin: new FleetDirectTransport(fleetPeers()), deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, trustedIngress: trustedMeshIngress, ...(inventorySupervisor?{supervisor:inventorySupervisor}:{}) });
   registerWorkspaceTools(server, { transport: workspaceTransport, locateTransport: new FleetDirectTransport(fleetPeers()) });
-  registerFleetNodeTools(server, { adapters, readSupervisor:inventorySupervisor, inventorySnapshot: inventorySupervisor ? () => inventorySupervisor.sessionInventorySnapshot() : undefined, integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, launchPolicyRevision: readLaunchPolicyRevision, fleetTransport: workspaceTransport, fleetPeers: fleetPeers().filter(peer => peer.hostId !== "MacBook-Pro-User.local").map(peer => ({ hostId: peer.hostId, target: `mcp:shell:${peer.hostId}:AgentHerder` })), policyRevisionLedgerPath: fleetPolicyRevisionLedgerPath(autopilotStateDir), settings: settingsStore });
+  registerFleetNodeTools(server, { adapters, browserInlineAttachments: Boolean(canonicalClient), readSupervisor:inventorySupervisor, inventorySnapshot: inventorySupervisor ? () => inventorySupervisor.sessionInventorySnapshot() : undefined, integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, launchPolicyRevision: readLaunchPolicyRevision, fleetTransport: workspaceTransport, fleetPeers: fleetPeers().filter(peer => peer.hostId !== "MacBook-Pro-User.local").map(peer => ({ hostId: peer.hostId, target: `mcp:shell:${peer.hostId}:AgentHerder` })), policyRevisionLedgerPath: fleetPolicyRevisionLedgerPath(autopilotStateDir), settings: settingsStore });
   // The common settings of the fleet: a node that has no owner of the document
   // named in its environment registers no tool and claims nothing.
   const commonSettings = commonSettingsService({ hooks: hooksLeverFromStore(hooksLeverStore) });
@@ -835,6 +857,7 @@ export interface AgentHerderMcpServerOptions {
   userMessageDelivery?: UserMessageDelivery;
   /** Shared durable joins, never scoped to an MCP transport. */
   resumeAfter?: ResumeAfterBackend;
+  canonicalClient?: CanonicalAutomationClient;
   /** Durable HumanRequest registry for the resume_after question join. */
   humanRequests?: Pick<HumanRequestRegistry, "get" | "bindResumeWait">;
   cadence?: CadenceScheduler;
@@ -988,6 +1011,7 @@ export function createAgentHerderMcpServer(cdpChatDriver?: CdpChatDriver, option
     options.chatgptWakeBindings,
     options.chatgptWakeAdapters,
     options.userioDot ?? createUserIoDotBinding(),
+    options.canonicalClient,
     );
     }, hiddenByConsolidation);
   }, hiddenByConsolidation);
@@ -1014,6 +1038,7 @@ async function main() {
   }
   const releaseSingleton = acquireAgentHerderSingleton();
   process.once("exit", releaseSingleton);
+  if (isManagedFleetNode()) installedLocalRecovery?.start();
 
   // The file of the product keeps the marker of every secret, so the raw value
   // of a secret is taken from the store of the secrets and put into the
@@ -1035,7 +1060,10 @@ async function main() {
   }
 
   trustedOperatorProfile = await loadTrustedOperatorProfile();
-  configureAdapterRegistry();
+  const canonicalClient = await createCanonicalAutomationClient();
+  const sessionImageStore = new SessionImageStore();
+  const browserActions = canonicalClient && new CanonicalBrowserActions(canonicalClient, sessionImageStore);
+  configureAdapterRegistry(browserActions);
   const adoptedState = await autopilotStateReady;
   if (adoptedState.length > 0) {
     console.error(`[agent-herder] adopted pre-seam autopilot state: ${adoptedState.length} file(s)`);
@@ -1055,7 +1083,7 @@ async function main() {
             return false;
           }
           try {
-            const browser = await loadBrowserChatProviderAdapter(id);
+            const browser = await loadBrowserChatProviderAdapter(id, undefined, browserActions);
             await browser.init();
             adapterRegistry.registerActive(browser);
             console.error(`[agent-herder] browser provider ${id} initialized`);
@@ -1202,6 +1230,7 @@ async function main() {
     },
   });
   const processSupervisor = new SessionSupervisor(adapters, processSessionConverter, lineageStore, {
+    catalog: processCatalog,
     humanStopStore,
     events: herderEvents,
     unfinishedSessions: unfinishedSessionLauncher,
@@ -1241,7 +1270,7 @@ async function main() {
     autoCompact: autoCompactService, admissionGate: recoveryAdmissionGate,
     permissionNoticeObserver,
   });
-  const resumeAfterRuntime = await createConfiguredResumeAfterRuntime(adapters, processSupervisor, (harness,id) => humanStopStore.isHeld(harness,id),
+  const resumeAfterRuntime = resumeAfterRuntimeForClient(canonicalClient, adapters, processSupervisor, (harness,id) => humanStopStore.isHeld(harness,id),
     undefined, undefined, async wait => {
       if (!wait.humanRequestId) return "closed";
       const verdict = await humanRequests.timeoutResumeWait(wait.humanRequestId, wait.id, "question expired");
@@ -1264,7 +1293,7 @@ async function main() {
     held: (harness, id) => humanStopStore.isHeld(harness, id),
     allowed: async input => {
       stopPendingQuestions.invalidate();
-      const status = await runAutopilotCommand({ ...input, command: "status" });
+      const status = await legacyAutopilotStatus(input);
       return status.enabled === true && !await stopPendingQuestions.blocks(input.harness, input.sessionId, input.cwd);
     },
     deliver: async (input, goal, inputId) => {
@@ -1317,7 +1346,7 @@ async function main() {
       const observer = new NativeTurnAutopilotObserver({
         harness,
         adapter,
-        enabled: async (input) => (await runAutopilotCommand({ ...input, command: "status" })).enabled === true,
+        enabled: async (input) => (await legacyAutopilotStatus(input)).enabled === true,
         submit: (input) => backgroundAutopilotStop!.submit(input),
         resolveCwd: async (sessionId) => (await adapter.getSession(sessionId))?.cwd,
         onError: (message) => console.error(`[agent-herder] ${message}`),
@@ -1344,7 +1373,7 @@ async function main() {
     ? createNoticePlaceSink({ eventUrl: chatCommandNotifyEventUrl, token: chatCommandNotifyToken })
     : undefined;
   const chatCommandPipeline = new ChatCommandPipeline({
-    run: (input) => autopilotSessionCommand(input),
+    run: (input) => autopilotSessionCommand(input, canonicalClient),
     reply: (harness, sessionId, text, inputId) => processSupervisor.sendMessage(harness, sessionId, {
       message: text,
       origin: "automation",
@@ -1477,7 +1506,7 @@ async function main() {
   // transports share one option set, so neither can lose the join alone.
   const sharedMcpServerOptions = {
     cdpAccountArchive, cdpHistoryArchive, events: herderEvents, humanResume, humanResumeQuery,
-    inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, cadence,
+    inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, canonicalClient: resumeAfterRuntime.canonicalClient, cadence,
     sessionQueueControl, humanRequests,
   };
   const createHttpMcpServer = (context?: { authInfo?: unknown }) => createAgentHerderMcpServer(cdpChatDriver, {
@@ -1497,6 +1526,9 @@ async function main() {
     for (const stop of stopNativeTurnObservers) stop();
     userMessageDelivery.close();
     void (async () => {
+      await installedLocalRecovery?.close().catch(() => undefined);
+      const claude = adapters.get("claude");
+      if (claude instanceof ClaudeSDKAdapter) await claude.dispose().catch(() => undefined);
       const zcode = adapters.get('zcode') as ZcodeAdapter | undefined;
       try { await integratorFleetRuntime.dispose(); }
       catch (error) { console.error('[agent-herder] scoped Codex shutdown failed:', String(error)); }
@@ -1516,6 +1548,8 @@ async function main() {
     if (isQuotaLensEnabled()) startQuotaLensSampler();
     const webServer = createWebServer({
       adapters,
+      sessionImageStore,
+      canonicalClient,
       canonicalRuntimeStatus: createCanonicalRuntimeStatus(resumeAfterRuntime.service),
       hooksProhibitionsStore: hooksLeverStore,
       converter: processSessionConverter,
@@ -1538,7 +1572,7 @@ async function main() {
       sessionObservationManagedExternally: true,
       mcpAuthToken: httpToken,
       allowOwnerLoopbackMcp: !httpToken && isManagedFleetNode() && isLoopbackHost(host),
-      fleetApiHandler: createConfiguredFleetApiHandler(),
+      fleetApiHandler: createConfiguredFleetApiHandler({catalog:()=>processSupervisor.listSessionsFast()}),
       fleetHttpGuard: createManagedFleetHttpGuard(httpToken),
       backgroundAutopilotStop,
       autopilotPolicyStore,

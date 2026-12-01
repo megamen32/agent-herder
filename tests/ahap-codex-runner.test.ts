@@ -4,9 +4,9 @@ import { CodexQuotaBlockedError, type QuotaDecision } from "../src/codex-quota-g
 import { CodexAppServerAdapter } from "../src/adapters/codex-app-server.js";
 import { codexRunnerConfig, makeConfiguredAdapter, serveCodexAhap } from "../src/ahap-codex-runner.js";
 const rpc = (id:number,method:string,params={}) => ({jsonrpc:"2.0",id,method,params});
-async function run(adapter:any,calls:any[]) {
+async function run(adapter:any,calls:any[], model?:string, allowed?:string[]) {
   const input=new PassThrough(),output=new PassThrough();let text="";output.on("data",c=>{text+=c;});
-  const serving=serveCodexAhap(adapter,input,output);
+  const serving=serveCodexAhap(adapter,input,output,model,allowed);
   input.end([rpc(1,"initialize",{harness:"codex",ahapVersion:"0.1"}),...calls].map(x=>JSON.stringify(x)).join("\n")+"\n");
   await serving;return text.trim().split("\n").map(x=>JSON.parse(x));
 }
@@ -58,7 +58,7 @@ it("AHAP uses the real legacy Unix socket transport and its receipt journal with
     const request=JSON.parse(data.toString());wire.push(request);
     const reply=(result:unknown)=>{if(request.id!==undefined)socket.send(JSON.stringify({id:request.id,result}));};
     if(request.method==="initialize")return reply({userAgent:"fixture"});
-    if(request.method==="thread/read")return reply({thread:{id:"existing",cwd:root,name:"exact",status:{type:"active",activeFlags:[]}}});
+    if(request.method==="thread/read")return reply({thread:{id:"existing",cwd:root,name:"exact",modelProvider:"openai",status:{type:"active",activeFlags:[]}}});
     if(request.method==="thread/turns/list")return reply({data:[{id:"native-turn-exact",status:"inProgress"}],nextCursor:null});
     if(request.method==="turn/steer")return reply({turnId:"native-turn-exact"});
     reply({});
@@ -94,7 +94,7 @@ it.each([false, true])("idle Codex queue with activeTurnOnly=%s uses the legacy 
   const sockets = new WebSocketServer({ server });
   const wire: Array<{ method: string; params: any }> = [];
   let starts = 0;
-  const idleThread = { id: "existing-idle", cwd: root, name: "idle fixture", status: { type: "idle" } };
+  const idleThread = { id: "existing-idle", cwd: root, name: "idle fixture", modelProvider: "openai", status: { type: "idle" } };
   sockets.on("connection", socket => socket.on("message", data => {
     const request = JSON.parse(data.toString());
     wire.push(request);
@@ -139,13 +139,14 @@ it.each([false, true])("idle Codex queue with activeTurnOnly=%s uses the legacy 
       expect(starts).toBe(0);
       expect(wire.some(request => request.method === "thread/resume")).toBe(false);
     } else {
-      expect(replies[2].result).toEqual({ ok: true, admitted: true, turnId: "idle-native-turn-1", inputId: options.inputId });
+      expect(replies[2].result).toMatchObject({ ok: true, admitted: true, turnId: "idle-native-turn-1", inputId: options.inputId,
+        settingsDecision: { taskClass: "edit", serviceTier: "normal" } });
       expect(starts).toBe(1);
       expect(wire.filter(request => request.method === "thread/resume")).toEqual([
-        expect.objectContaining({ params: { threadId: idleThread.id } }),
+        expect.objectContaining({ params: { threadId: idleThread.id, excludeTurns: true, modelProvider: "openai" } }),
       ]);
       expect(wire.filter(request => request.method === "turn/start")).toEqual([
-        expect.objectContaining({ params: { threadId: idleThread.id, input: [{ type: "text", text: options.message }], model: null } }),
+        expect.objectContaining({ params: { threadId: idleThread.id, input: [{ type: "text", text: options.message }], model: null, serviceTierForTurn: "default" } }),
       ]);
     }
   } finally {
@@ -219,4 +220,42 @@ it('pins the configured Codex model for create and delivery and rejects conflict
  const serving=serveCodexAhap(adapter as any,input,output,'gpt-6.1-terra');
  input.end([rpc(1,'initialize',{harness:'codex',ahapVersion:'0.1'}),rpc(2,'createSession',{options:{name:'worker',cwd:'/tmp'}}),rpc(3,'sendMessage',{id:'thread',options:{message:'work',queue:true,inputId:'once'}}),rpc(4,'createSession',{options:{name:'worker',cwd:'/tmp',model:'gpt-6.1-luna'}}),rpc(5,'sendMessage',{id:'thread',options:{message:'bad',queue:true,inputId:'other',model:'gpt-6.1-luna'}})].map(x=>JSON.stringify(x)).join('\n')+'\n');await serving;
  const replies=text.trim().split('\n').map(x=>JSON.parse(x));expect(calls).toHaveLength(2);expect(calls[0][1].model).toBe('gpt-6.1-terra');expect(calls[1][1].model).toBe('gpt-6.1-terra');expect(replies[3].error.code).toBe(-32602);expect(replies[4].error.code).toBe(-32602);
+});
+
+it("validates the requested directory on the executor before passing Codex settings to create", async () => {
+  const {mkdtemp, mkdir, symlink, rm, realpath} = await import("node:fs/promises");
+  const {tmpdir} = await import("node:os");
+  const {join} = await import("node:path");
+  const root = await realpath(await mkdtemp(join(tmpdir(),"ahap-owner-cwd-")));
+  try {
+    const cwd = join(root,"Airlock");
+    await mkdir(cwd);
+    await symlink(cwd,join(root,"alias"));
+    const options = {name:"qa", cwd, reasoningEffort:"low", serviceTier:"normal"};
+    const adapter = {createSession:vi.fn(async () => ({id:"qa",cwd,harness:"codex"}))};
+    const replies = await run(adapter,[
+      rpc(2,"createSessionWithOptions",{options:{...options,cwd:join(root,"missing")}}),
+      rpc(3,"createSessionWithOptions",{options:{...options,cwd:join(root,"alias")}}),
+      rpc(4,"createSessionWithOptions",{options})
+    ]);
+    expect(replies[0].result.capabilities.methods).toContain("createSessionWithOptions");
+    expect(replies.slice(1,3).map(r=>r.error.code)).toEqual([-32602,-32602]);
+    expect(adapter.createSession).toHaveBeenCalledExactlyOnceWith({...options,fullAccess:false});
+    expect(replies[3].result.cwd).toBe(cwd);
+  } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+it("preserves the protected native session model across runner processes", async () => {
+  const models = ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"];
+  const adapter = {createSession: vi.fn(), sendMessage: vi.fn(), getSessionSettings: vi.fn().mockResolvedValue({model: models[1]})};
+  const options = {name: "fixture", cwd: "/tmp", model: models[1], reasoningEffort: "low"};
+  const send = {message: "fixture", queue: true, inputId: "one"};
+  const created = await run(adapter, [rpc(2,"createSessionWithOptions",{options})], models[0], models);
+  expect(created[1].error).toBeUndefined();
+  await run(adapter, [rpc(2,"sendMessage",{id:"thread",options:send})], models[0], models);
+  expect(adapter.sendMessage).toHaveBeenCalledExactlyOnceWith("thread",{...send,model:models[1]});
+  await run(adapter, [rpc(2,"sendMessage",{id:"thread",options:{...send,model:models[2]}}),
+    rpc(3,"createSessionWithOptions",{options:{...options,model:"outside"}})], models[0], models);
+  expect(adapter.sendMessage).toHaveBeenCalledTimes(1);
+  expect(adapter.createSession).toHaveBeenCalledExactlyOnceWith({...options,fullAccess:false});
 });

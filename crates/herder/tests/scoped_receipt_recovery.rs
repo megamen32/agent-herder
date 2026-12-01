@@ -21,7 +21,7 @@ use std::{
     fs::{self, OpenOptions},
     os::unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd},
     path::PathBuf,
-    sync::{Arc, atomic::{AtomicUsize, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -273,6 +273,53 @@ impl NativeSessionReader for Reader {
         self.read_calls.set(self.read_calls.get() + 1);
         self.probe_unlocked();
         Ok(Observation::Confirmed { receipt: receipt.clone() })
+    }
+}
+
+#[tokio::test]
+async fn only_a_stored_admitted_recovery_can_use_the_followup_observation() {
+    const KEY: &str = "codex-recovery:old";
+    const TASK: &str = "codex-recovery-task:old";
+    const INTENT: &str = "codex-recovery-intent:old";
+    struct FollowupReader;
+    impl NativeSessionReader for FollowupReader {
+        async fn snapshot(&self, _: &SessionAddress) -> Result<SessionSnapshot, ReadError> { unreachable!() }
+        async fn recover_admission(&self, target: &SessionAddress, _: &RequestKey) -> Result<Option<NativeReceipt>, ReadError> {
+            Ok(Some(NativeReceipt { target: target.clone(), native_id: "failed-recovery".into() }))
+        }
+        async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError> {
+            Ok(Observation::Unknown { receipt: receipt.clone() })
+        }
+        async fn reconcile_admitted_recovery(&self, receipt: &NativeReceipt, key: &str) -> Result<Observation, ReadError> {
+            assert_eq!(key, KEY);
+            Ok(Observation::Confirmed { receipt: receipt.clone() })
+        }
+    }
+    let receipt = NativeReceipt { target: address(), native_id: "failed-recovery".into() };
+    for (state, stored, intent, expected) in [
+        ("admitted", true, INTENT, "confirmed"),
+        ("unknown", true, INTENT, "unknown"),
+        ("dispatching", true, INTENT, "dispatching"),
+        ("admitted", false, INTENT, "admitted"),
+        ("admitted", true, "ordinary-delivery-intent", "admitted"),
+    ] {
+        let fixture = Fixture::new("prepared", false);
+        let mut db = mutation_connection(&fixture.db);
+        db.execute("INSERT INTO tasks(task_id,principal,status,created_at,updated_at)
+                    VALUES (?1,'alice','working','created','updated')", [TASK]).unwrap();
+        db.execute("INSERT INTO intents VALUES (?1,?2,'alice','issued',?3,'payload',?4,NULL,'created','updated','retain')",
+                   params![intent, TASK, KEY, state]).unwrap();
+        if stored {
+            let binding = ReceiptBinding { intent_id: intent, principal: "alice", target_ref: "issued",
+                request_key: KEY, address: &receipt.target };
+            herder::application::reconcile::store_native_receipt(&mut db, &binding, &receipt, "updated").unwrap();
+        }
+        let result = fixture.authority()
+            .reconcile_delivery_task(&identity("alice"), &grants("alice"), TASK, &FollowupReader).await.unwrap();
+        assert_eq!(result, if expected == "confirmed" { Reconciliation::Confirmed(receipt.clone()) }
+                           else { Reconciliation::Unknown });
+        let actual: String = db.query_row("SELECT state FROM intents WHERE intent_id=?1", [intent], |row| row.get(0)).unwrap();
+        assert_eq!(actual, expected);
     }
 }
 
@@ -690,6 +737,7 @@ fn canonical_resume_payload_matches_typescript_golden_vector() {
 #[derive(Default)]
 struct CanonicalKeyNative {
     submissions: AtomicUsize,
+    uploads: AtomicBool,
     corrupt_registry: Option<PathBuf>,
 }
 impl NativeSessionReader for CanonicalKeyNative {
@@ -711,6 +759,14 @@ impl NativeSessionReader for CanonicalKeyNative {
     }
 }
 impl BoundedNativeHandoff for CanonicalKeyNative {
+    fn supports_attachments(&self) -> bool { self.uploads.load(Ordering::SeqCst) }
+    fn submit_bounded_payload(&self, plan: DispatchPlan, payload: herder::domain::adapter::SendPayload<'_>, key: &RequestKey) -> Result<Admission, SubmitError> {
+        if !payload.attachments().is_empty() {
+            assert!(self.supports_attachments());
+            assert_eq!(payload.attachments()[0].data_base64, "YQ==");
+        }
+        self.submit_bounded(plan, payload.text, key)
+    }
     fn submit_bounded(&self,plan:DispatchPlan,_:&str,_:&RequestKey)->Result<Admission,SubmitError>{
         self.submissions.fetch_add(1,Ordering::SeqCst);
         Ok(Admission{receipt:NativeReceipt{target:plan.target,native_id:"native-global-key".into()}})
@@ -726,9 +782,17 @@ fn global_keys(fixture:&Fixture)->Arc<herder::application::delivery_keys::Delive
         storage_id:StorageId("qa-native-keys".into()),authority_node:NodeRef("node".into()),root,
         schema:"v1".into(),route:AuthorityRoute::Local}).unwrap())
 }
-fn key_send(session:&str,key:&str)->herder::mcp::catalog::Request{
-    use herder::mcp::catalog::{Request,Deliver,DeliveryMode};
-    Request::Deliver(Deliver::Session{session_ref:session.into(),request_key:key.into(),message:"one selected payload".into(),mode:DeliveryMode::Start,sender:None})
+fn key_send(session: &str, key: &str) -> herder::mcp::catalog::Request {
+    use herder::mcp::catalog::{Deliver, DeliveryMode, Request};
+    Request::Deliver(Deliver::Session {
+        settings: None,
+        session_ref: session.into(),
+        request_key: key.into(),
+        message: "one selected payload".into(),
+        attachments: None,
+        mode: DeliveryMode::Start,
+        sender: None,
+    })
 }
 #[tokio::test]
 async fn compatibility_key_target_switch_is_rejected_before_a_second_native_submission() {
@@ -756,8 +820,8 @@ async fn compatibility_key_target_switch_is_rejected_before_a_second_native_subm
 async fn compatibility_key_is_revalidated_inside_the_actual_native_handoff() {
     use herder::mcp::transport::ApplicationPort;
     let fixture=Fixture::new("rejected",true);
-    let keys=global_keys(&fixture);let native=Arc::new(CanonicalKeyNative{submissions:AtomicUsize::new(0),
-        corrupt_registry:Some(fixture.root.join("resources-authority/delivery-bindings"))});
+    let keys=global_keys(&fixture);let native=Arc::new(CanonicalKeyNative{
+        corrupt_registry:Some(fixture.root.join("resources-authority/delivery-bindings")), ..Default::default()});
     let mut allowed=grants("alice");allowed.push(Grant{principal:PrincipalId("alice".into()),resource:PrivateResource::Session(SessionRef("issued".into())),action:Action::Write});
     let app=herder::application::scoped_stop::mcp_deliver::ScopedDeliverApplication::new(
         Arc::new(fixture.authority()),address().instance,allowed,native.clone(),native.clone(),"retain".into()).unwrap().with_delivery_keys(keys);
@@ -766,4 +830,60 @@ async fn compatibility_key_is_revalidated_inside_the_actual_native_handoff() {
     assert_eq!(native.submissions.load(Ordering::SeqCst),0);
     let state:String=Connection::open(&fixture.db).unwrap().query_row("SELECT state FROM intents WHERE request_key=?1",[key],|r|r.get(0)).unwrap();
     assert_eq!(state,"rejected");
+}
+
+#[tokio::test]
+async fn attachments_bind_the_canonical_key_and_replay_after_capability_is_withdrawn() {
+    use herder::{application::scoped_stop::mcp_deliver::ScopedDeliverApplication, mcp::{catalog, transport::ApplicationPort}};
+    let fixture = Fixture::new("rejected", true);
+    let keys = global_keys(&fixture);
+    let native = Arc::new(CanonicalKeyNative::default());
+    let mut allowed = grants("alice");
+    allowed.push(Grant { principal: PrincipalId("alice".into()), resource: PrivateResource::Session(SessionRef("issued".into())), action: Action::Write });
+    let app = ScopedDeliverApplication::new(
+        Arc::new(fixture.authority()), address().instance, allowed, native.clone(), native.clone(), "retain".into(),
+    ).unwrap().with_delivery_keys(keys.clone());
+    let key = format!("compat-resume:v1:{}", "c".repeat(64));
+    let request = |data: &str| catalog::dispatch("deliver", json!({
+        "action":"session","session_ref":"issued","request_key":key,"mode":"start","message":"",
+        "attachments":[{"name":"f","mime_type":"text/plain","data_base64":data}]
+    })).unwrap().request;
+    let alice = identity("alice");
+    let denied = app.call(&alice, request("YQ==")).await.unwrap();
+    assert_eq!(denied.structured_content.unwrap()["code"], "attachments_unsupported");
+    assert!(keys.lookup("alice","issued",&address(),&key).unwrap().is_none());
+    native.uploads.store(true, Ordering::SeqCst);
+    let admitted = app.call(&alice, request("YQ==")).await.unwrap();
+    assert_ne!(admitted.is_error, Some(true), "{admitted:?}");
+    assert!(keys.lookup("alice","issued",&address(),&key).unwrap().is_some());
+    native.uploads.store(false, Ordering::SeqCst);
+    let replay = app.call(&alice, request("YQ==")).await.unwrap();
+    assert_eq!(replay.structured_content, admitted.structured_content);
+    let conflict = app.call(&alice, request("Yg==")).await.unwrap();
+    assert_eq!(conflict.structured_content.unwrap()["code"], "idempotency_conflict");
+    assert_eq!(native.submissions.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn legacy_pending_root_reports_working_only_for_the_exact_dispatch() {
+    let fixture = Fixture::new("dispatching", false);
+    let instance = address().instance;
+    let target = serde_json::to_string(&instance).unwrap();
+    let record = json!({
+        "kind":"fresh_create_prompt_v1", "instance":instance, "session_ref":null,
+        "delivery_task":null, "root_intent_id":"intent", "payload_hash":"exact-payload",
+        "result":{"isError":true,"structuredContent":{"create":{"effect":"unknown"}}}
+    });
+    let db = mutation_connection(&fixture.db);
+    db.execute("UPDATE intents SET target=?1 WHERE intent_id='intent'", [&target]).unwrap();
+    db.execute("INSERT INTO tasks(task_id,principal,status,created_at,updated_at,result_json) VALUES ('aggregate','alice','completed','created','updated',?1)",
+        [record.to_string()]).unwrap();
+    let read = || {
+        let task = fixture.authority().get_create_task(&identity("alice"), &combined_grants(), "aggregate")
+            .unwrap().unwrap();
+        serde_json::to_value(task).unwrap()["status"].clone()
+    };
+    assert_eq!(read(), "working");
+    db.execute("UPDATE intents SET payload_hash='other' WHERE intent_id='intent'", []).unwrap();
+    assert_eq!(read(), "completed");
 }

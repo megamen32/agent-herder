@@ -53,7 +53,7 @@ describe("Agent Herder SQLite indexing", () => {
         const inputs = body.input ?? [];
         embeddingBatchSizes.push(inputs.length);
         embeddedTexts.push(...inputs);
-        return Response.json({ data: inputs.map(() => ({ embedding: Array(2048).fill(0.25) })) });
+        return Response.json({ data: inputs.map(() => ({ embedding: Array(3840).fill(0.25) })) });
       }
       if (url.includes("/points?wait=true")) {
         const points = body.points ?? [];

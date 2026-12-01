@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        Mutex,
+        Condvar, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -29,6 +29,7 @@ pub enum AhapError {
     /// Exact Codex createSession quota guard receipt before native thread/start.
     /// Carries no remote diagnostic text and grants no replay authority.
     CodexCreateQuotaNotSubmitted,
+    CodexInvalidCreateOptions,
     Protocol,
     Initialization {
         phase: &'static str,
@@ -45,21 +46,52 @@ pub struct AhapConfig {
     pub env: Vec<(String, String)>,
     pub timeout: Duration,
 }
+#[derive(Debug)]
+enum FrameError {
+    Io,
+    Protocol,
+}
 struct State {
     child: Child,
+    #[cfg(unix)]
+    process_group: Option<i32>,
     writer: mpsc::SyncSender<(Vec<u8>, mpsc::SyncSender<Result<(), ()>>)>,
-    rx: Receiver<Result<Value, ()>>,
+    rx: Receiver<Result<Value, FrameError>>,
     next_id: u64,
     usable: bool,
+    transport_closed: bool,
     init_pending: bool,
 }
 pub struct AhapClient {
+    config: AhapConfig,
     instance_id: String,
     harness: String,
     methods: HashSet<String>,
     capabilities: Value,
-    state: Mutex<State>,
+    // The mutex protects a short checkout, never the subprocess RPC itself.
+    // Waiters sleep on the condition variable within their own call deadline.
+    state: Mutex<Option<State>>,
+    available: Condvar,
     timeout: Duration,
+}
+struct StateLease<'a> {
+    client: &'a AhapClient,
+    state: Option<State>,
+}
+impl Drop for StateLease<'_> {
+    fn drop(&mut self) {
+        // Preserve the old mutex poisoning guarantee on an unexpected unwind:
+        // the runner may already have observed an RPC whose outcome is unknown.
+        if thread::panicking() {
+            if let Some(state) = self.state.as_mut() {
+                state.poison();
+            }
+        }
+        if let Ok(mut slot) = self.client.state.lock() {
+            *slot = self.state.take();
+            self.client.available.notify_one();
+        }
+    }
 }
 impl State {
     /// Do not release the caller's execution guard while our runner can still
@@ -67,24 +99,36 @@ impl State {
     /// UNKNOWN even after the runner exits.
     fn poison(&mut self) {
         self.usable = false;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        #[cfg(unix)]
+        {
+            if let Some(group) = self.process_group.take() {
+                // The unreaped leader reserves this PID/PGID until cleanup.
+                // Only descendants of this newly spawned adapter are signalled.
+                unsafe { libc::kill(-group, libc::SIGKILL); }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 impl Drop for State {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.poison();
     }
 }
-fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, ()>>) {
+fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, FrameError>>) {
     let mut r = BufReader::new(out);
     loop {
         let mut line = Vec::new();
         let n = match (&mut r).take(MAX_FRAME + 1).read_until(b'\n', &mut line) {
             Ok(n) => n,
             Err(_) => {
-                let _ = tx.send(Err(()));
+                let _ = tx.send(Err(FrameError::Io));
                 return;
             }
         };
@@ -92,10 +136,10 @@ fn frames(out: impl Read, tx: mpsc::SyncSender<Result<Value, ()>>) {
             return;
         }
         if n as u64 > MAX_FRAME || line.last() != Some(&b'\n') {
-            let _ = tx.send(Err(()));
+            let _ = tx.send(Err(FrameError::Protocol));
             return;
         }
-        let parsed = serde_json::from_slice::<Value>(&line).map_err(|_| ());
+        let parsed = serde_json::from_slice::<Value>(&line).map_err(|_| FrameError::Protocol);
         if tx.send(parsed).is_err() {
             return;
         }
@@ -116,7 +160,7 @@ fn writes(mut input: ChildStdin, rx: Receiver<(Vec<u8>, mpsc::SyncSender<Result<
 }
 fn codex_create_quota_not_submitted(harness: &str, method: &str, error: &Value) -> bool {
     // The method/harness are local call context, never selected by error.data.
-    if harness != "codex" || method != "createSession" {
+    if harness != "codex" || !matches!(method, "createSession" | "createSessionWithOptions") {
         return false;
     }
     let Some(error) = error.as_object() else {
@@ -135,7 +179,7 @@ fn codex_create_quota_not_submitted(harness: &str, method: &str, error: &Value) 
         && data.get("notSubmitted").and_then(Value::as_bool) == Some(true)
         && data.get("retryable").and_then(Value::as_bool) == Some(false)
         && data.get("code").and_then(Value::as_str) == Some("codex_quota_guard")
-        && data.get("method").and_then(Value::as_str) == Some("createSession")
+        && data.get("method").and_then(Value::as_str) == Some(method)
         && data.get("operation").and_then(Value::as_str) == Some("thread/start")
         && matches!(
             data.get("reason").and_then(Value::as_str),
@@ -160,6 +204,16 @@ fn browser_send_unconfirmed(harness: &str, method: &str, error: &Value) -> Optio
     browser_send_diagnostic(data).filter(|d| d.belongs_to(harness))
 }
 
+fn protocol_failure(s: &mut State, method: &str) -> AhapError {
+    s.poison();
+    if matches!(method, "initialize" | "init") {
+        AhapError::Protocol
+    } else {
+        // A malformed reply never proves that a submitted mutation was absent.
+        AhapError::OutcomeUnknown
+    }
+}
+
 fn rpc(
     s: &mut State,
     method: &str,
@@ -167,16 +221,15 @@ fn rpc(
     timeout: Duration,
     harness: &str,
 ) -> Result<Value, AhapError> {
+    if timeout.is_zero() {
+        return Err(AhapError::BeforeSend);
+    }
+    let deadline = Instant::now() + timeout;
     if !s.usable {
         return Err(AhapError::Unavailable);
     }
-    match s.child.try_wait() {
-        Ok(None) => (),
-        _ => {
-            s.usable = false;
-            return Err(AhapError::BeforeSend);
-        }
-    }
+    // Pipe acknowledgement/EOF detects an exited runner. Do not reap it before
+    // owned-group cleanup: its reserved PID prevents signalling a reused group.
     let id = s.next_id;
     s.next_id = s.next_id.checked_add(1).ok_or(AhapError::BeforeSend)?;
     let mut data =
@@ -186,15 +239,18 @@ fn rpc(
     if data.len() as u64 > MAX_FRAME {
         return Err(AhapError::BeforeSend);
     }
-    let deadline = Instant::now() + timeout;
+    if Instant::now() >= deadline {
+        return Err(AhapError::BeforeSend);
+    }
     let (ack, ack_rx) = mpsc::sync_channel(1);
-    if s.writer.send((data, ack)).is_err() {
+    if s.writer.try_send((data, ack)).is_err() {
         s.usable = false;
         return Err(AhapError::BeforeSend);
     }
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(())) => (),
-        _ => {
+        failure => {
+            s.transport_closed = matches!(failure, Ok(Err(())) | Err(RecvTimeoutError::Disconnected));
             s.poison();
             return Err(AhapError::OutcomeUnknown);
         }
@@ -207,36 +263,35 @@ fn rpc(
         }
         let frame = match s.rx.recv_timeout(remaining) {
             Ok(Ok(v)) => v,
-            Ok(Err(_)) => {
+            Ok(Err(FrameError::Protocol)) => return Err(protocol_failure(s, method)),
+            Ok(Err(FrameError::Io)) => {
+                s.transport_closed = true;
                 s.poison();
                 return Err(AhapError::OutcomeUnknown);
             }
-            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+            Err(error) => {
+                s.transport_closed = error == RecvTimeoutError::Disconnected;
                 s.poison();
                 return Err(AhapError::OutcomeUnknown);
             }
         };
         if frame.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-            s.poison();
-            return Err(AhapError::OutcomeUnknown);
+            return Err(protocol_failure(s, method));
         }
         if frame.get("id").is_none() && frame.get("method").and_then(Value::as_str) == Some("event")
         {
             continue;
         }
         if frame.get("id").and_then(Value::as_u64) != Some(id) {
-            s.poison();
-            return Err(AhapError::OutcomeUnknown);
+            return Err(protocol_failure(s, method));
         }
         let Some(object) = frame.as_object() else {
-            s.poison();
-            return Err(AhapError::OutcomeUnknown);
+            return Err(protocol_failure(s, method));
         };
         let has_result = object.contains_key("result");
         let has_error = object.contains_key("error");
         if has_result == has_error {
-            s.poison();
-            return Err(AhapError::OutcomeUnknown);
+            return Err(protocol_failure(s, method));
         }
         if has_error {
             let valid = object
@@ -247,14 +302,17 @@ fn rpc(
                         && e.get("message").and_then(Value::as_str).is_some()
                 });
             if !valid {
-                s.poison();
-                return Err(AhapError::OutcomeUnknown);
+                return Err(protocol_failure(s, method));
             }
             return Err(
                 if object.len() == 3
                     && codex_create_quota_not_submitted(harness, method, &object["error"])
                 {
                     AhapError::CodexCreateQuotaNotSubmitted
+                } else if harness == "codex" && method == "createSessionWithOptions"
+                    && object["error"]["code"] == -32602
+                    && matches!(object["error"]["message"].as_str(), Some("canonical target directory required" | "invalid Codex create settings")) {
+                    AhapError::CodexInvalidCreateOptions
                 } else if let Some(diagnostic) = browser_send_unconfirmed(harness, method, &object["error"]) {
                     AhapError::BrowserSendUnconfirmed(diagnostic)
                 } else {
@@ -267,14 +325,30 @@ fn rpc(
 }
 impl AhapClient {
     pub fn open(config: AhapConfig) -> Result<Self, AhapError> {
-        Self::open_inner(config, false)
+        Self::open_inner(config, false, None)
     }
     /// Verify AHAP metadata immediately, but defer account initialization to
     /// the first supported operation. Intended for browser owner composition.
     pub fn open_lazy_init(config: AhapConfig) -> Result<Self, AhapError> {
-        Self::open_inner(config, true)
+        Self::open_inner(config, true, None)
     }
-    fn open_inner(config: AhapConfig, lazy_init: bool) -> Result<Self, AhapError> {
+    /// Bound startup independently of normal RPCs. Lazy account initialization
+    /// remains part of the first operation's ordinary timeout.
+    pub fn open_bounded_startup(
+        config: AhapConfig,
+        lazy_init: bool,
+        startup_timeout: Duration,
+    ) -> Result<Self, AhapError> {
+        if startup_timeout.is_zero() {
+            return Err(AhapError::InvalidConfig);
+        }
+        Self::open_inner(config, lazy_init, Some(startup_timeout))
+    }
+    fn open_inner(
+        config: AhapConfig,
+        lazy_init: bool,
+        startup_timeout: Option<Duration>,
+    ) -> Result<Self, AhapError> {
         if config.instance_id.is_empty()
             || config.harness.is_empty()
             || !config.executable.is_absolute()
@@ -283,6 +357,7 @@ impl AhapClient {
         {
             return Err(AhapError::InvalidConfig);
         }
+        let deadline = Instant::now() + startup_timeout.unwrap_or(config.timeout).min(config.timeout);
         let mut cmd = Command::new(&config.executable);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
@@ -294,6 +369,11 @@ impl AhapClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| {
             eprintln!("AHAP runner process could not start: {e}");
             AhapError::BeforeSend
@@ -305,18 +385,21 @@ impl AhapClient {
         let (writer, write_rx) = mpsc::sync_channel(1);
         thread::spawn(move || writes(input, write_rx));
         let mut state = State {
+            #[cfg(unix)]
+            process_group: Some(i32::try_from(child.id()).map_err(|_| AhapError::BeforeSend)?),
             child,
             writer,
             rx,
             next_id: 1,
             usable: true,
+            transport_closed: false,
             init_pending: false,
         };
         let init = rpc(
             &mut state,
             "initialize",
             json!({"harness":config.harness,"ahapVersion":"0.1"}),
-            config.timeout,
+            deadline.saturating_duration_since(Instant::now()),
             &config.harness,
         )
         .map_err(|cause| AhapError::Initialization {
@@ -345,7 +428,7 @@ impl AhapClient {
                 &mut state,
                 "init",
                 json!({}),
-                config.timeout,
+                deadline.saturating_duration_since(Instant::now()),
                 &config.harness,
             )
             .map_err(|cause| AhapError::Initialization {
@@ -355,11 +438,13 @@ impl AhapClient {
         }
         state.init_pending = lazy_init && methods.contains("init");
         Ok(Self {
+            config: config.clone(),
             instance_id: config.instance_id,
             harness: config.harness,
             methods,
             capabilities: init["capabilities"].clone(),
-            state: Mutex::new(state),
+            state: Mutex::new(Some(state)),
+            available: Condvar::new(),
             timeout: config.timeout,
         })
     }
@@ -377,16 +462,43 @@ impl AhapClient {
     pub fn supports(&self, method: &str) -> bool {
         self.methods.contains(method)
     }
+    fn checkout(&self, deadline: Instant) -> Result<StateLease<'_>, AhapError> {
+        let slot = self.state.lock().map_err(|_| AhapError::Unavailable)?;
+        let (mut slot, _) = self.available.wait_timeout_while(
+            slot,
+            deadline.saturating_duration_since(Instant::now()),
+            |state| state.is_none(),
+        ).map_err(|_| AhapError::Unavailable)?;
+        if slot.is_none() || Instant::now() >= deadline {
+            // This caller has not written anything. The in-flight caller keeps
+            // ownership of the runner and its outcome is left untouched.
+            return Err(AhapError::BeforeSend);
+        }
+        Ok(StateLease { client: self, state: slot.take() })
+    }
+
     pub fn call(&self, method: &str, params: Value) -> Result<Value, AhapError> {
         if !self.supports(method) {
             return Err(AhapError::Unsupported);
         }
-        let mut s = self.state.lock().map_err(|_| AhapError::Unavailable)?;
+        let deadline = Instant::now() + self.timeout;
+        let mut lease = self.checkout(deadline)?;
+        let s = lease.state.as_mut().expect("checked out AHAP state");
         if !s.usable {
-            return Err(AhapError::Unavailable);
+            if !s.transport_closed || method != "getSessionMessages" {
+                return Err(AhapError::Unavailable);
+            }
+            let replacement = Self::open_bounded_startup(
+                self.config.clone(), false, deadline.saturating_duration_since(Instant::now()),
+            )?;
+            if replacement.capabilities != self.capabilities {
+                return Err(AhapError::Protocol);
+            }
+            *s = replacement.state.into_inner().map_err(|_| AhapError::Unavailable)?
+                .ok_or(AhapError::Unavailable)?;
         }
         if s.init_pending {
-            let result = rpc(&mut s, "init", json!({}), self.timeout, &self.harness);
+            let result = rpc(s, "init", json!({}), deadline.saturating_duration_since(Instant::now()), &self.harness);
             if let Err(cause) = result {
                 s.poison();
                 return Err(AhapError::Initialization { phase: "init", cause: Box::new(cause) });
@@ -396,7 +508,7 @@ impl AhapClient {
                 return result;
             }
         }
-        rpc(&mut s, method, params, self.timeout, &self.harness)
+        rpc(s, method, params, deadline.saturating_duration_since(Instant::now()), &self.harness)
     }
 }
 
@@ -459,6 +571,31 @@ for line in sys.stdin:
  else:v=[]
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##;
+    #[test]
+    fn history_read_recovers_after_idle_runner_exits() {
+        let script = format!("{SCRIPT} if m=='getSessionMessages': sys.exit(0)\n");
+        let (_fixture, client) = fixture(&script, Duration::from_secs(2));
+        assert!(client.call("getSessionMessages", json!({})).is_ok());
+        let lease = client.checkout(Instant::now() + Duration::from_secs(2)).unwrap();
+        // EOF proves the child closed stdout after its last complete reply.
+        assert!(matches!(lease.state.as_ref().unwrap().rx.recv_timeout(Duration::from_secs(2)),
+                         Err(RecvTimeoutError::Disconnected)));
+        drop(lease);
+        assert!(client.call("getSessionMessages", json!({})).is_err());
+        assert_eq!(client.call("getSessionMessages", json!({})).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn history_read_after_transport_exit_does_not_replay_send() {
+        let script = SCRIPT.replace("time.sleep(1);v=", "sys.exit(0);v=");
+        let (f, client) = fixture(&script, Duration::from_secs(2));
+        assert!(client.call("getSessionMessages", json!({})).is_ok());
+        assert!(client.call("sendMessage", json!({})).is_err());
+        assert_eq!(client.call("getSessionMessages", json!({})).unwrap(), json!([]));
+        let trace = fs::read_to_string(f.0.join("trace")).unwrap();
+        assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
+    }
+
     #[test]
     fn capabilities_and_instance_are_explicit() {
         let (f, c) = fixture(SCRIPT, Duration::from_secs(2));
@@ -582,6 +719,79 @@ for line in sys.stdin:
         assert!(text.contains("init") && text.contains("Remote"), "{text}");
         assert!(!text.contains("SECRET"), "{text}");
     }
+
+
+    #[test]
+    fn unwinding_checked_out_state_poisons_the_runner_without_replay() {
+        let (f, client) = fixture(SCRIPT, Duration::from_secs(2));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lease = client.checkout(Instant::now() + Duration::from_secs(1)).unwrap();
+            panic!("fixture RPC panic");
+        }));
+        assert!(result.is_err());
+        assert!(matches!(client.call("createSession", json!({})), Err(AhapError::Unavailable)));
+        assert!(!fs::read_to_string(f.0.join("trace")).unwrap().contains("createSession"));
+    }
+
+    #[test]
+    fn waiting_for_busy_adapter_is_bounded_and_does_not_poison_it() {
+        let (f, mut client) = fixture(SCRIPT, Duration::from_secs(2));
+        client.timeout = Duration::from_millis(100);
+        let client = std::sync::Arc::new(client);
+        let lease = client.checkout(Instant::now() + Duration::from_secs(1)).unwrap();
+        let concurrent = client.clone();
+        let (sent, received) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            sent.send(concurrent.call("createSession", json!({}))).unwrap();
+        });
+        assert!(matches!(
+            received.recv_timeout(Duration::from_secs(1)).unwrap(),
+            Err(AhapError::BeforeSend)
+        ));
+        assert!(!fs::read_to_string(f.0.join("trace")).unwrap().contains("createSession"));
+        drop(lease);
+        thread.join().unwrap();
+        assert!(client.call("createSession", json!({})).is_ok());
+    }
+
+    #[test]
+    fn lazy_init_and_operation_share_one_deadline() {
+        let script = SCRIPT
+            .replace("elif m=='init':v=None", "elif m=='init':time.sleep(.2);v=None")
+            .replace("time.sleep(1)", "time.sleep(.2)");
+        let (f, mut client) = fixture_mode(&script, Duration::from_secs(2), true);
+        client.timeout = Duration::from_millis(300);
+        let started = Instant::now();
+        assert!(matches!(client.call("sendMessage", json!({})), Err(AhapError::OutcomeUnknown)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(client.call("sendMessage", json!({})), Err(AhapError::Unavailable)));
+        let trace = fs::read_to_string(f.0.join("trace")).unwrap();
+        assert_eq!(trace.lines().filter(|m| *m == "init").count(), 1);
+        assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
+    }
+
+    #[test]
+    fn startup_handshakes_share_one_deadline() {
+        let (f, client) = fixture(SCRIPT, Duration::from_secs(2));
+        drop(client);
+        let script = SCRIPT
+            .replace("if m=='initialize':", "if m=='initialize':\n  time.sleep(.2)")
+            .replace("elif m=='init':v=None", "elif m=='init':time.sleep(.2);v=None");
+        fs::write(f.0.join("adapter"), script).unwrap();
+        let started = Instant::now();
+        let result = AhapClient::open(AhapConfig {
+            instance_id: "node-a/profile-a".into(),
+            harness: "opencode".into(),
+            executable: fs::canonicalize("/usr/bin/python3").unwrap(),
+            args: vec![f.0.join("adapter").to_string_lossy().into_owned()],
+            cwd: f.0.clone(),
+            env: vec![("TRACE".into(), f.0.join("startup-trace").to_string_lossy().into_owned())],
+            timeout: Duration::from_millis(300),
+        });
+        assert!(matches!(result, Err(AhapError::Initialization { .. })));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     #[test]
     fn timeout_never_replays_a_possibly_sent_mutation() {
         let (f, c) = fixture(SCRIPT, Duration::from_millis(100));

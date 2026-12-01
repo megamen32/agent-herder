@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reconcile one completed canonical rollout after an observed TS successor.
+"""Reconcile one completed canonical rollout using the observed TS scheduler.
 
 Reconciliation retains the original UNKNOWN checkpoint and resolves only its
 exact native binding after fresh operational consumer evidence. The separate
@@ -119,13 +119,14 @@ def same_original_state(state, original):
     return {key: value for key, value in state.items() if key != "canonical_reconciliation"} == original
 
 
-def check_original(state):
+def check_original(state, *, keep_scheduler=False):
     if state.get("phase") != "unknown" or "canonical_reconciliation" in state:
         raise ValueError("reconciliation requires the original unresolved UNKNOWN state")
     if rollout.identity_state(identity(state["coordinator"])) != "dead":
         raise ValueError("original coordinator is not proven dead")
-    if rollout.identity_state(identity(state["scheduler_identity"]["process"])) != "dead":
-        raise ValueError("original TS process is not proven dead")
+    scheduler_state = rollout.identity_state(identity(state["scheduler_identity"]["process"]))
+    if scheduler_state != ("live" if keep_scheduler else "dead"):
+        raise ValueError("original TS process is not live" if keep_scheduler else "original TS process is not proven dead")
     pointer = rollout.read_occupancy(Path(state["selector"]))
     if not pointer or pointer.get("phase") != "active" or pointer.get("job_id") != state["job_id"]:
         raise ValueError("original rollout does not own active occupancy")
@@ -177,8 +178,13 @@ def successor(state, pid, approved):
     old = state["scheduler_identity"]
     expected = {key: copy.deepcopy(old[key]) for key in ("process", "runtime", "canonical")}
     expected["process"].update(readiness.birth(pid))
-    if identity(expected["process"]) == identity(old["process"]):
-        raise ValueError("successor observation must identify the changed TS process")
+    keep_scheduler = identity(expected["process"]) == identity(old["process"])
+    check_original(state, keep_scheduler=keep_scheduler)
+    if keep_scheduler:
+        current = readiness.observe(old)
+        if current != old or approved:
+            raise ValueError("original scheduler or approved service inventory changed")
+        return current, service_delta(old["service"], current["service"], approved)
     current = readiness.observe(expected)
     if current["tree"] != old["tree"]:
         raise ValueError("immutable TS artifact tree changed")
@@ -199,7 +205,22 @@ def original_install(plan_pin, receipt_pin, state):
         raise ValueError("original installation receipt does not bind the original scheduler")
 
 
-def native_restart_binding(binding_pin, state, pair):
+def original_scheduler_preflight(state):
+    saved = pin(Path(state["job_dir"]) / "scheduler-preflight.json")
+    recorded = state["scheduler_preflight_evidence"]
+    if (saved["sha256"] != state["scheduler_preflight_sha256"]
+            or recorded["identity"] != state["scheduler_identity"]
+            or recorded["readiness_scope"] != "preflight"):
+        raise ValueError("preflight does not bind the original scheduler")
+    return saved
+
+
+def keeps_original_scheduler(plan):
+    old = plan.get("old_scheduler_identity")
+    return old is not None and plan["successor_scheduler_identity"] == old
+
+
+def native_restart_binding(binding_pin, state, pair=None, parser_pin=None):
     binding = read_pin(binding_pin)
     restart_pin = pin(Path(state["job_dir"]) / "restart-ack.json")
     restart = read_pin(restart_pin)
@@ -213,15 +234,37 @@ def native_restart_binding(binding_pin, state, pair):
         raise ValueError("native restart audit does not bind the original acknowledgement")
     # These are immutable source receipts of the original completed operation;
     # the historical audit's state SHA is not asserted against today's UNKNOWN.
-    read_pin(binding["provider_result"])
-    read_pin(binding["child_status"])
+    provider = read_pin(binding["provider_result"])
+    child = read_pin(binding["child_status"])
     recorded = binding.get("runtime_pair")
+    if "runtime_capture_sha256" in binding:
+        capture = state.get("restart_runtime_capture")
+        if (not isinstance(capture, dict) or binding["runtime_capture_sha256"] != rollout.json_hash(capture)
+                or capture.get("restart_receipt_sha256") != restart_pin["sha256"]
+                or state.get("restart_operation_id") != restart["provider_operation_id"]):
+            raise ValueError("runtime capture does not bind the checkpoint and restart acknowledgement")
+        recorded = capture.get("runtime_pair")
+        if "runtime_pair" in binding and binding["runtime_pair"] != recorded:
+            raise ValueError("runtime capture differs from the supplied audit pair")
+        operation, reply = provider.get("operation"), provider.get("reply", {})
+        if "reply" not in provider and parser_pin is not None:
+            provider_pin = binding["provider_result"]
+            operation, reply, raw_pin, _ = load_http_helper(parser_pin).provider(
+                Path(provider_pin["path"]), provider_pin["sha256"])
+            if raw_pin != provider_pin:
+                raise ValueError("original restart provider pin changed")
+        status = child.get("status", {})
+        if (operation != restart["provider_operation_id"]
+                or reply.get("ref") != rollout.CHILD or reply.get("action") != restart["action"]
+                or child.get("ref", status.get("ref")) != rollout.CHILD
+                or status.get("running") is not True or status.get("pid") != restart["compat_pid"]):
+            raise ValueError("runtime capture requires the exact typed restart and original child receipts")
     if (not isinstance(recorded, dict) or set(recorded) != {"compat", "core"}
-            or recorded != pair
+            or (pair is not None and recorded != pair)
             or recorded["compat"].get("pid") != restart["compat_pid"]
             or recorded["core"].get("pid") != restart["core_pid"]):
         raise ValueError("native runtime is not the exact original restart pair")
-    return binding
+    return {**binding, "runtime_pair": recorded}
 
 
 def started_before_controller_observation(process, observed_at):
@@ -264,13 +307,10 @@ def validate_native_successor(state, original, current, status, previous_status,
 
 
 def native_provenance(state, pair, restart_pin, status_pin=None, parser_pin=None):
-    historical = read_pin(restart_pin)
-    original = historical.get("runtime_pair")
-    if not isinstance(original, dict):
-        raise ValueError("original native runtime pair is missing")
-    native_restart_binding(restart_pin, state, original)
+    historical = native_restart_binding(restart_pin, state, parser_pin=parser_pin)
+    original = historical["runtime_pair"]
     if pair == original:
-        if status_pin is not None or parser_pin is not None:
+        if status_pin is not None or (parser_pin is not None and "runtime_capture_sha256" not in historical):
             raise ValueError("a native successor observation requires a different exact pair")
         return original, None
     if status_pin is None or parser_pin is None:
@@ -352,10 +392,17 @@ def verify_current(plan, binding=True):
     state = rollout.read_state(original["job_dir"])
     if state != original:
         raise ValueError("original rollout checkpoint changed after preparation")
-    check_original(state)
+    if state["scheduler_identity"] != plan["old_scheduler_identity"]:
+        raise ValueError("plan does not bind the original scheduler")
+    keep_scheduler = keeps_original_scheduler(plan)
+    check_original(state, keep_scheduler=keep_scheduler)
     read_pin(plan["state"])
     read_pin(plan["occupancy"])
-    original_install(plan["install_plan"], plan["install_receipt"], state)
+    if keep_scheduler:
+        if original_scheduler_preflight(state) != plan["original_scheduler_preflight"]:
+            raise ValueError("original scheduler preflight changed after preparation")
+    else:
+        original_install(plan["install_plan"], plan["install_receipt"], state)
     actual = readiness.observe(plan["successor_scheduler_identity"])
     service_delta(state["scheduler_identity"]["service"], actual["service"], plan["approved_service_changes"])
     pair = rollout.runtime_pair(Path(state["selector"]), Path(state["launcher"]),
@@ -377,20 +424,25 @@ def verify_current(plan, binding=True):
 def prepare(args):
     state_pin = {"path": str(args.job_dir / "state.json"), "sha256": args.state_sha256}
     state = read_pin(state_pin)
-    check_original(state)
     approved = [{"path": p, "before_sha256": before, "after_sha256": after} for p, before, after in args.service_change]
     current, delta = successor(state, args.ts_pid, approved)
-    install_plan, install_receipt = pin(args.install_plan), pin(args.install_receipt)
-    original_install(install_plan, install_receipt, state)
+    if current == state["scheduler_identity"]:
+        scheduler_provenance = {"original_scheduler_preflight": original_scheduler_preflight(state)}
+    else:
+        if args.install_plan is None or args.install_receipt is None:
+            raise ValueError("a scheduler successor requires the original install plan and receipt")
+        install_plan, install_receipt = pin(args.install_plan), pin(args.install_receipt)
+        original_install(install_plan, install_receipt, state)
+        scheduler_provenance = {"install_plan": install_plan, "install_receipt": install_receipt}
     proof_pin = pin(args.proof)
     bridge = bridge_evidence(state, proof_pin)
     pair = rollout.runtime_pair(Path(state["selector"]), Path(state["launcher"]), args.compat_pid, args.core_pid,
                                 expected_cwd=state["baseline_runtime"]["core"]["cwd"])
     restart_binding = {"path": str(args.native_restart_binding), "sha256": args.native_restart_binding_sha256}
-    status_values = (args.native_successor_status, args.native_successor_status_sha256,
-                     args.native_successor_parser, args.native_successor_parser_sha256)
-    if any(value is not None for value in status_values) and any(value is None for value in status_values):
-        raise ValueError("native successor requires exact status and parser paths and SHA256 pins")
+    if ((args.native_successor_status is None) != (args.native_successor_status_sha256 is None)
+            or (args.native_successor_parser is None) != (args.native_successor_parser_sha256 is None)
+            or (args.native_successor_status is not None and args.native_successor_parser is None)):
+        raise ValueError("native controller evidence requires exact paths and SHA256 pins")
     status_pin = None if args.native_successor_status is None else {
         "path": str(args.native_successor_status), "sha256": args.native_successor_status_sha256}
     parser_pin = None if args.native_successor_parser is None else {
@@ -415,7 +467,7 @@ def prepare(args):
     plan = {"version": 1, "kind": KIND, "outcome": "candidate", "job_id": state["job_id"], "job_dir": state["job_dir"],
             "state": state_pin, "original_state_snapshot": snapshot,
             "occupancy": pin(rollout.occupancy_path(Path(state["selector"]))), "proof": proof_pin,
-            "bridge": bridge, "install_plan": install_plan, "install_receipt": install_receipt,
+            "bridge": bridge, **scheduler_provenance,
             "old_scheduler_identity": state["scheduler_identity"], "successor_scheduler_identity": current,
             "approved_service_changes": approved, "service_delta": delta, "service_delta_archives": archives, "native_runtime": pair,
             "native_restart_binding": restart_binding,
@@ -537,9 +589,13 @@ def evidence_files(plan, args):
         stage="consumer", expected=plan["successor_scheduler_identity"], challenge=plan["challenge"],
         job_id=plan["job_id"], minimum=minimum)
     stamp = readiness.now_ms()
+    scheduler_provenance = (
+        {"original_scheduler_preflight": plan["original_scheduler_preflight"]} if keeps_original_scheduler(plan)
+        else {"original_install_receipt": plan["install_receipt"]}
+    )
     paired = {"version": 1, "kind": "herder-paired-rollout-reconciliation-v1", "outcome": "candidate", "complete": True,
         "job_id": state["job_id"], "original_state_sha256": plan["state"]["sha256"],
-        "original_state_snapshot": plan["original_state_snapshot"], "original_install_receipt": plan["install_receipt"],
+        "original_state_snapshot": plan["original_state_snapshot"], **scheduler_provenance,
         "old_scheduler_identity": plan["old_scheduler_identity"], "successor_scheduler_identity": plan["successor_scheduler_identity"],
         "native_runtime": plan["native_runtime"], "native_restart_binding": plan["native_restart_binding"],
         "original_native_runtime": plan["original_native_runtime"], "observed_native_successor": plan["observed_native_successor"],
@@ -820,7 +876,8 @@ def validate_effect_completion(plan, inputs):
     restart = readiness.fields(inputs["native_restart"], ("binding", "provider_result"))
     if restart["binding"] != plan["native_restart_binding"]:
         raise ValueError("native effect completion has another original restart binding")
-    binding = native_restart_binding(restart["binding"], state, plan["original_native_runtime"])
+    binding = native_restart_binding(restart["binding"], state, plan["original_native_runtime"],
+                                     parser_pin=plan.get("native_successor_parser"))
     if restart["provider_result"] != binding["provider_result"]:
         raise ValueError("native restart provider differs from its original audit")
     operation, payload, _, stamp = completed_provider(plan, restart["provider_result"])
@@ -862,6 +919,8 @@ def failed_native_consumer(plan, provider_pin):
 
 def prepare_failed(args):
     plan = load_plan(args)
+    if keeps_original_scheduler(plan):
+        raise ValueError("failed reconciliation requires an observed successor scheduler")
     verify_current(plan)
     operator = {"path": str(args.failed_native_operator), "sha256": args.failed_native_operator_sha256}
     read_pin(operator, policy="unit", json_value=False)
@@ -889,6 +948,8 @@ def load_failed_plan(args):
     read_pin(prepared["native_operator"], policy="unit", json_value=False)
     base_pin = prepared["original_plan"]
     plan = load_plan(argparse.Namespace(plan=Path(base_pin["path"]), plan_sha256=base_pin["sha256"]))
+    if keeps_original_scheduler(plan):
+        raise ValueError("failed reconciliation requires an observed successor scheduler")
     if prepared.get("job_id") != plan["job_id"]:
         raise ValueError("failed plan names another original rollout")
     read_pin(prepared["effect_completion"])
@@ -1038,6 +1099,8 @@ def repair_request_key(value):
 def prepare_ts_repair(args):
     """Prepare a reviewable repair without requiring the failing HTTP consumer."""
     base = load_plan(args)
+    if keeps_original_scheduler(base):
+        raise ValueError("TS repair requires an observed successor scheduler")
     state = verify_current(base)
     request_key = repair_request_key(args.request_key)
     operator = {"path": str(args.repair_native_operator), "sha256": args.repair_native_operator_sha256}
@@ -1076,6 +1139,8 @@ def load_ts_repair_plan(args):
     base = read_pin(plan["original_plan"])
     if base.get("version") != 1 or base.get("kind") != KIND or base.get("outcome") != "candidate":
         raise ValueError("TS repair requires the exact original reconciliation plan")
+    if keeps_original_scheduler(base):
+        raise ValueError("TS repair requires an observed successor scheduler")
     verify_sources(base)
     state = read_pin(base["original_state_snapshot"])
     if (plan["job_id"] != state["job_id"] or plan["job_dir"] != state["job_dir"]
@@ -1290,8 +1355,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("prepare")
-    for key in ("job-dir", "proof", "install-plan", "install-receipt", "http-helper", "native-operator", "native-restart-binding", "output-directory"):
+    for key in ("job-dir", "proof", "http-helper", "native-operator", "native-restart-binding", "output-directory"):
         p.add_argument("--" + key, type=Path, required=True)
+    for key in ("install-plan", "install-receipt"):
+        p.add_argument("--" + key, type=Path)
     for key in ("state-sha256", "http-helper-sha256", "native-operator-sha256", "native-restart-binding-sha256"):
         p.add_argument("--" + key, required=True)
     for key in ("ts-pid", "compat-pid", "core-pid"):

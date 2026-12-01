@@ -1,3 +1,5 @@
+import { nextQuotaProbeMs, quotaBackoffMs } from "../core/autopilot/quota-probe.js";
+import { installedLocalRecovery } from "../host-local-recovery.js";
 import { processWaitBlocks, type ProcessWaitSource } from "../process-wait-gate.js";
 import { probeRecoveryModelQuota, type RecoveryModelQuota } from "../model-quota.js";
 import { normalizeSendAdmission } from "../adapters/quota-failure.js";
@@ -25,7 +27,7 @@ import lockfile from "proper-lockfile";
 import type { AgentSession, HarnessAdapter, HarnessEvent, HarnessType, SendMessageResult, SessionMessageView, SessionSnapshotReceipt } from "../types/index.js";
 import { localSessionHostId } from "../types/index.js";
 import type { HumanStopStore } from "../human-stop-store.js";
-import { cacheWindowFor, continuationModelFor, movePinnedContinuation, semanticTranscript, unfinishedProbeDelayMs, type CacheHandoffService } from "../cache-handoff.js";
+import { cacheWindowFor, continuationModelFor, HANDOFF_CONTINUATION_GUIDE, HANDOFF_SUMMARY_GUIDE, handoffUserEvidence, movePinnedContinuation, semanticTranscript, unfinishedProbeDelayMs, type CacheHandoffService } from "../cache-handoff.js";
 import { deferredMessages, isBusyCodexWriter, type DeferredMessageStore } from "../deferred-messages.js";
 import { effectivePolicyAllowsTarget, type EffectivePolicy } from "./policy.js";
 import type { AutopilotPolicyStore } from "./policy-store.js";
@@ -128,6 +130,16 @@ function nativeRecoveryIdentity(event: HarnessEvent): { turnId?: string; inputId
   const turnId = nonEmptyText(data.turnId) || nonEmptyText(data.nativeTurnId);
   const inputId = nonEmptyText(data.inputId) || nonEmptyText(data.promptId) || nonEmptyText(event.messageId);
   return { ...(turnId ? { turnId } : {}), ...(inputId ? { inputId } : {}) };
+}
+
+function isServerOverloadedCapacity(session: AgentSession): boolean {
+  const turn = nativeLastTurn(session);
+  const proof = session.meta?.nativeLastTurn && typeof session.meta.nativeLastTurn === "object"
+    ? (session.meta.nativeLastTurn as Record<string, unknown>).capacityFailure
+    : undefined;
+  return ["failed", "error"].includes(turn?.status?.toLowerCase() ?? "")
+    && typeof proof === "object" && proof !== null
+    && (proof as Record<string, unknown>).errorCode === "serverOverloaded";
 }
 
 function sameNativeRecoveryIdentity(
@@ -706,10 +718,6 @@ async function readOpenCodeOperatorContinuationSnapshot(
   }
 }
 
-function quotaBackoffMs(attempts: number): number {
-  return Math.min(5 * 60_000, 30_000 * (2 ** Math.max(0, Math.min(3, attempts - 1))));
-}
-
 function confirmedQuotaFailureText(value: unknown): boolean {
   return typeof value === "string"
     && /(?:\b4292056\b|\b2056\b|\b(?:1308|1310|1316|1317|1318|1319|1320|1321)\b|quota[_ -]exhausted|quota exceeded|usage limit exceeded)/iu.test(value);
@@ -1254,6 +1262,7 @@ export interface SessionBatchReconciliation {
 }
 
 type AssessedSession = SessionBatchCandidate & {
+  userEvidence?: string;
   adapter: HarnessAdapter;
   sourceKey: string;
   autoResumeEnabled: boolean;
@@ -1851,11 +1860,12 @@ export class UnfinishedSessionStore {
         quota.reasonCode = "candidate_exhausted";
         record.state = "exhausted";
       }
-      const resetMs = Date.parse(resetAt ?? "");
-      // A skipped model's reset cannot delay an independent next candidate.
-      quota.nextAttemptAt = new Date(hasNextCandidate ? now.getTime()
-        : Number.isFinite(resetMs) && resetMs > now.getTime()
-          ? Math.min(resetMs, now.getTime() + 15 * 60_000) : now.getTime() + quotaBackoffMs(quota.attempts + 1)).toISOString();
+      quota.nextAttemptAt = new Date(nextQuotaProbeMs({
+        hasNextCandidate,
+        nowMs: now.getTime(),
+        resetMs: Date.parse(resetAt ?? ""),
+        attempts: quota.attempts,
+      })).toISOString();
       quota.revision += 1;
       quota.updatedAt = now.toISOString();
       record.nextAttemptAt = quota.state === "waiting" ? quota.nextAttemptAt : undefined;
@@ -2422,15 +2432,23 @@ export class UnfinishedSessionStore {
     retryDelayMs: number,
     now = new Date(),
     cwd?: string,
+    retryPolicy?: "server_overloaded",
   ): Promise<UnfinishedSessionRecord | null> {
     return this.mutate((file) => {
       const record = findUnfinishedRecord(file.sessions, harness, sessionId, cwd);
-      if (!record || record.state === "exhausted" || record.attempts >= maxAttempts) return null;
+      if (!record || (retryPolicy !== "server_overloaded" && record.state === "exhausted")
+        || (retryPolicy !== "server_overloaded" && record.attempts >= maxAttempts)) return null;
       if (record.nextAttemptAt && Date.parse(record.nextAttemptAt) > now.getTime()) return null;
       record.attempts += 1;
       record.state = "recovering";
       record.updatedAt = now.toISOString();
-      record.nextAttemptAt = new Date(now.getTime() + retryDelayMs * (2 ** (record.attempts - 1))).toISOString();
+      const baseDelay = retryPolicy === "server_overloaded"
+        ? Math.min(10 * 60_000, 30_000 * (2 ** Math.min(10, record.attempts - 1)))
+        : retryDelayMs * (2 ** (record.attempts - 1));
+      const delay = retryPolicy === "server_overloaded"
+        ? Math.max(1, Math.round(baseDelay * (0.8 + Math.random() * 0.4)))
+        : baseDelay;
+      record.nextAttemptAt = new Date(now.getTime() + delay).toISOString();
       delete record.lastError;
       return { ...record };
     }, (record) => record !== null);
@@ -2456,11 +2474,12 @@ export class UnfinishedSessionStore {
     maxAttempts: number,
     now = new Date(),
     cwd?: string,
+    retryPolicy?: "server_overloaded",
   ): Promise<UnfinishedSessionRecord | null> {
     return this.mutate((file) => {
       const record = findUnfinishedRecord(file.sessions, harness, sessionId, cwd);
       if (!record) return null;
-      record.state = record.attempts >= maxAttempts ? "exhausted" : "active";
+      record.state = retryPolicy === "server_overloaded" || record.attempts < maxAttempts ? "active" : "exhausted";
       record.lastError = bounded(error, "error");
       record.updatedAt = now.toISOString();
       return { ...record };
@@ -3453,6 +3472,7 @@ export class UnfinishedSessionLauncher {
   }
 
   recoverPending(): Promise<void> {
+    installedLocalRecovery?.maintain();
     if (this.recovering) return this.recovering;
     this.recovering = this.runRecovery().finally(() => {
       this.recovering = null;
@@ -3714,6 +3734,7 @@ export class UnfinishedSessionLauncher {
         this.retryDelayMs,
         new Date(),
         record.workspaceIdentity || record.cwd,
+        isServerOverloadedCapacity(session) ? "server_overloaded" : undefined,
       );
       if (!this.lifecycleActive(lifecycleEpoch)) {
         if (attempt) await this.options.store.cancelAttempt(attempt);
@@ -4225,7 +4246,7 @@ export class UnfinishedSessionLauncher {
       if (!this.lifecycleActive(lifecycleEpoch) || reads >= 32) return;
       const activity = Date.parse(listed.lastActivity);
       if (listed.harness !== "codex" || isSubagentSession(listed) || !Number.isFinite(activity) || activity < cutoff || activity > now
-        || listed.status === "running" || listed.status === "needs_input" || listed.needsPermission) continue;
+        || listed.status === "needs_input" || listed.needsPermission) continue;
       if (!await this.mayWorkOnSession("codex", listed.id, listed.cwd)) continue;
       if (await this.options.humanStopStore?.isHeld("codex", listed.id)) continue;
       const key = sessionSourceKey(listed);
@@ -4969,6 +4990,7 @@ export class UnfinishedSessionLauncher {
         if (cohortAwake || actionable) assessed.push({
           adapter, session, sourceKey, autoResumeEnabled, urgentSignalVersions, transcriptTail,
           humanMessages: styleObservations(session, messages),
+          userEvidence: handoffUserEvidence(messages),
           ...(latestSemanticMessage ? {
             latestSemanticMessage: { role: latestSemanticMessage.role, text: latestSemanticMessage.text },
           } : {}),
@@ -5291,7 +5313,7 @@ export class UnfinishedSessionLauncher {
         continue;
       }
 
-      const handoff = batchContinuationPrompt(group, sources);
+      const handoff = batchContinuationPrompt(group, sources, primary.userEvidence);
       if (running) {
         if (await this.suppressIfHumanStopped(running.session.harness, running.session.id, sessionWorkspaceIdentity(running.session), running.session)) continue;
         if (!this.lifecycleActive(lifecycleEpoch)) return;
@@ -6139,6 +6161,7 @@ export class UnfinishedSessionLauncher {
     }
     const failed = await this.options.store.markFailure(
       record.harness, record.sessionId, error, this.maxAttempts, new Date(), record.workspaceIdentity || record.cwd,
+      /serverOverloaded/i.test(error) ? "server_overloaded" : undefined,
     );
     console.error(`[agent-herder] автозапуск ${attempted.attempts}/${this.maxAttempts} не удался для ${record.harness}:${record.sessionId}: ${error}`);
     if (failed?.state === "exhausted") await this.notifyExhausted(failed);
@@ -7089,16 +7112,17 @@ export function enforcePlanWorkspaceBoundaries(
   };
 }
 
-function batchContinuationPrompt(group: SessionBatchPlanGroup, sources: AssessedSession[]): string {
+function batchContinuationPrompt(group: SessionBatchPlanGroup, sources: AssessedSession[], userEvidence = ""): string {
   return [
     continuationTitle(group.topic),
     "",
     `Это единое продолжение задачи «${group.topic}», собранное оркестратором из ${sources.length} сесс. Codex/ZCode.`,
     `Исходные сессии: ${sources.map(({ session }) => `${session.harness}:${session.id} (${session.title})`).join("; ")}.`,
-    "MiniMax прочитал первый пользовательский запрос и свежий смысловой хвост каждой сессии, убрал дубли и подготовил общий handoff.",
+    "Сводка MiniMax составлена по тексту переписки исходных сессий.",
+    userEvidence,
     "\n--- ОБЪЕДИНЁННЫЙ HANDOFF ---\n",
     group.handoff,
-    "\nПроверь текущее состояние файлов и сервисов, затем продолжи с незавершённого шага. Не повторяй уже подтверждённое.",
+    HANDOFF_CONTINUATION_GUIDE,
   ].join("\n");
 }
 
@@ -7984,7 +8008,8 @@ function batchPlannerPrompt(): string {
     "completed допустим только когда исходная пользовательская цель явно достигнута и финальный ответ содержит проверяемый результат; обещание продолжить, незавершённые пункты или ошибки инструментов означают unfinished.",
     REQUESTED_ARTIFACT_COMPLETION_RULE,
     "topic — понятная русская тема из 3-8 слов без UUID, Auto Continue и технического мусора.",
-    "handoff для unfinished — единая краткая сводка всех сессий группы: цель, уже сделано, решения, файлы/проверки, осталось, риски, следующий шаг.",
+    "В поле handoff для unfinished собери одну сводку по группе.",
+    HANDOFF_SUMMARY_GUIDE,
     "Не выполняй задачи и не добавляй факты. Верни только JSON {groups:[{source_session_ids,primary_session_id,verdict,reason,confidence,topic,handoff}],predicted_user_request:string,user_style_update?:string}. Прогноз и обновление стиля относятся ко всему ответу; handoff каждой группы сохраняет только её собственную задачу.",
   ].join(" ");
 }

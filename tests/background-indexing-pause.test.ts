@@ -57,7 +57,7 @@ it("does not write vectors after pause arrives during an embedding request", asy
   const { settings } = await fixture(); const rag = new AgentHerderRag(settings);
   (rag as any).state = { options: { enabled: true, harnesses: {} }, checkpoints: { old: 42 } };
   vi.stubEnv("AGENT_HERDER_EMBEDDING_TOKEN", "isolated-fixture");
-  const fetcher = vi.fn(async () => { await settings.set(false); return Response.json({ data: [{ embedding: Array(2048).fill(0.1) }] }); });
+  const fetcher = vi.fn(async () => { await settings.set(false); return Response.json({ data: [{ embedding: Array(3840).fill(0.1) }] }); });
   vi.stubGlobal("fetch", fetcher);
   await expect((rag as any).indexMessages("codex", { id: "fixture" }, [{ id: "message", role: "assistant", text: "Sufficiently long existing reply for indexing." }])).rejects.toThrow("paused");
   expect(fetcher).toHaveBeenCalledTimes(1); expect((rag as any).state.checkpoints.old).toBe(42);

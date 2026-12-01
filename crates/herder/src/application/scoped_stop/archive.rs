@@ -13,6 +13,14 @@ impl ScopedAuthority {
         instance: &InstanceRef, request_key: &str,
         native: impl FnOnce(&str) -> Result<Value, ()>,
     ) -> Result<Value, GateError> {
+        self.set_archived(identity, grants, session, instance, request_key, true, native)
+    }
+
+    pub fn set_archived(
+        &self, identity: &ConnectionIdentity, grants: &[Grant], session: &SessionRef,
+        instance: &InstanceRef, request_key: &str, archived: bool,
+        native: impl FnOnce(&str) -> Result<Value, ()>,
+    ) -> Result<Value, GateError> {
         if request_key.is_empty() || request_key.len() > 4096 || request_key.chars().any(char::is_control) {
             return Ok(json!({"code":"invalid_request","effect":"none"}));
         }
@@ -23,7 +31,7 @@ impl ScopedAuthority {
         let digest = |v: Value| Sha256::digest(v.to_string().as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
         let intent = format!("archive:{}", digest(json!([principal.id.0,session.0,request_key])));
         let task = format!("task:{intent}");
-        let payload = format!("archive-v1:{}", digest(json!([address, self.generation])));
+        let payload = if archived { format!("archive-v1:{}", digest(json!([address, self.generation]))) } else { format!("unarchive-v1:{}", digest(json!([address, self.generation]))) };
         let binding = ReceiptBinding { intent_id:&intent, principal:&principal.id.0, target_ref:&session.0, request_key, address:&address };
         let (_gate, mut writer) = self.lock_wait()?;
         if !scope_identity_valid(writer.connection(), &binding, &generation, &self.generation)? { return Err(GateError::Invalid); }
@@ -42,8 +50,8 @@ impl ScopedAuthority {
         if !matches!(prepared,PrepareResult::Created{..}) || !writer.claim_dispatch(&intent,&now).map_err(|_|GateError::Store)? { return Err(GateError::Unavailable); }
         let receipt = native(&address.native_session_id);
         let confirmed = receipt.as_ref().is_ok_and(|r| r.get("ok")==Some(&Value::Bool(true)) && r.get("sessionId").and_then(Value::as_str)==Some(address.native_session_id.as_str()));
-        let result = if confirmed { json!({"session_ref":session.0,"archived":true,"effect":"confirmed"}) }
-            else { json!({"session_ref":session.0,"archived":false,"code":"archive_outcome_unknown","effect":"unknown"}) };
+        let result = if confirmed { json!({"session_ref":session.0,"archived":archived,"effect":"confirmed"}) }
+            else { json!({"session_ref":session.0,"code":"archive_outcome_unknown","effect":"unknown"}) };
         let tx = writer.connection_mut().transaction().map_err(|_|GateError::Store)?;
         tx.execute("UPDATE intents SET state=?2,updated_at=?3 WHERE intent_id=?1",params![intent,if confirmed {"confirmed"}else{"unknown"},now]).map_err(|_|GateError::Store)?;
         tx.execute("UPDATE tasks SET status='completed',result_json=?2,updated_at=?3 WHERE task_id=?1",params![task,result.to_string(),now]).map_err(|_|GateError::Store)?;

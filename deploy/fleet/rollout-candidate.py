@@ -18,6 +18,7 @@ for read-only reconciliation, never treated as permission to retry or signal
 another process. No unrelated service or security setting is changed.
 """
 import argparse
+import errno
 import filecmp
 import io
 import importlib.util
@@ -331,6 +332,30 @@ def release_bytes(root: Path) -> int:
     return total
 
 
+def move_release(source: Path, destination: Path) -> None:
+    """Move a release, including sealed trees, across filesystem devices."""
+    try:
+        shutil.move(str(source), str(destination))
+        return
+    except OSError as error:
+        # shutil.move may complete the cross-device copy before failing while
+        # removing a sealed source. Reconcile that durable destination below.
+        if error.errno != errno.EXDEV and not destination.exists():
+            raise
+    before = release_rules.bundle_entries(source)
+    if destination.exists():
+        if release_rules.bundle_entries(destination) != before:
+            raise RuntimeError("release_move_destination_conflict")
+    else:
+        shutil.copytree(source, destination, symlinks=True)
+    if release_rules.bundle_entries(destination) != before:
+        raise RuntimeError("release_move_payload_changed")
+    for path in sorted((source, *source.rglob("*")), key=lambda item: len(item.parts), reverse=True):
+        if not path.is_symlink():
+            path.chmod(0o700 if path.is_dir() else 0o600)
+    shutil.rmtree(source)
+
+
 def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: str = "",
                   keep_only: bool = False, keep_pair: bool = False) -> dict:
     """Move the superseded releases to rollback/.
@@ -345,13 +370,24 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
     """
     rollback_root.mkdir(parents=True, exist_ok=True)
     moved = {}
+
+    def archive(release: Path) -> None:
+        destination = rollback_root / release.name
+        suffix = 0
+        while os.path.lexists(destination):
+            suffix += 1
+            destination = rollback_root / f"{release.name}-{suffix}"
+        if suffix:
+            print(f"warning: archive already exists for {release.name}; using {destination}", file=sys.stderr)
+        move_release(release, destination)
+        moved[release.name] = str(destination)
+        print("trimmed", release.name, "->", destination)
+
     if keep_only:
         for release in release_dirs(releases_root):
             if release.name == keep:
                 continue
-            shutil.move(str(release), str(rollback_root / release.name))
-            moved[release.name] = str(rollback_root / release.name)
-            print("trimmed", release.name, "-> rollback/")
+            archive(release)
         print("releases:", [item.name for item in release_dirs(releases_root)])
         print("rollback:", sorted(item.name for item in rollback_root.iterdir()))
         print("budget bytes:", release_bytes(releases_root))
@@ -363,9 +399,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         for release in release_dirs(releases_root):
             if release.name in (keep, prefer):
                 continue
-            shutil.move(str(release), str(rollback_root / release.name))
-            moved[release.name] = str(rollback_root / release.name)
-            print("trimmed", release.name, "-> rollback/")
+            archive(release)
         print("releases:", [item.name for item in release_dirs(releases_root)])
         print("rollback:", sorted(item.name for item in rollback_root.iterdir()))
         print("budget bytes:", release_bytes(releases_root))
@@ -381,9 +415,7 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
         if not movable:
             break
         oldest = movable[0]
-        shutil.move(str(oldest), str(rollback_root / oldest.name))
-        moved[oldest.name] = str(rollback_root / oldest.name)
-        print("trimmed", oldest.name, "-> rollback/")
+        archive(oldest)
     print("releases:", [item.name for item in release_dirs(releases_root)])
     print("rollback:", sorted(item.name for item in rollback_root.iterdir()) if rollback_root.is_dir() else [])
     print("budget bytes:", release_bytes(releases_root))
@@ -393,16 +425,19 @@ def trim_releases(releases_root: Path, rollback_root: Path, keep: str, prefer: s
 def unpack_release(archive: Path, release: Path) -> None:
     """The release gets its own bytes: nothing is written over a link.
 
-    The archive is unpacked aside and the entries are put in place one by one.
-    A file that is unpacked over an existing one keeps its inode, and that
-    inode may belong to another release: the bytes of that release would
-    change with this one.
+    Publish a fresh payload as a directory so that read-only directories keep
+    their permissions without having to change parents individually.
     """
-    release.mkdir(parents=True, exist_ok=True)
+    release.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=str(release.parent)) as staging:
+        payload = Path(staging) / "payload"
+        payload.mkdir()
         with tarfile.open(archive) as handle:
-            handle.extractall(staging)
-        for entry in sorted(Path(staging).iterdir()):
+            handle.extractall(payload)
+        if not os.path.lexists(release):
+            payload.rename(release)
+            return
+        for entry in sorted(payload.iterdir()):
             target = release / entry.name
             if target.is_symlink() or target.is_file():
                 target.unlink()
@@ -820,6 +855,8 @@ def main() -> int:
         # The live release of a fleet node lives on that node: it is read
         # there, not guessed here.
         live_sha = remote_live_sha(node)
+        if not arguments.dry_run and not re.fullmatch(r"[a-f0-9]{40}", live_sha):
+            raise RuntimeError("legacy_remote_rollout_requires_existing_verified_release")
 
     try:
         if node["kind"] == "owner":
@@ -878,9 +915,12 @@ def main() -> int:
                         "descriptor": node, "descriptorDigest": pinned_descriptor}
             # Proof and ledger never leave this authority. Its OS locks span
             # staging, remote mutation, readiness and any guarded rollback.
-            with ReleaseGate(arguments.release_proof, target=target) as gate:
+            with ReleaseGate(arguments.release_proof, target=target, require_target_lease=bool(node.get("authorityGroup"))) as gate:
                 gate.candidate_descends_from(live_sha, arguments.sha)
-                run_native_candidate_preflight(release, arguments.sha, catalog, gate)
+                run_native_candidate_preflight(
+                    release, arguments.sha, catalog, gate,
+                    native_candidate_gate=manifest.get("nativeCandidateGate"),
+                )
                 ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                        "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
                        "-o", "ServerAliveCountMax=2", "-p", ssh_port, host]

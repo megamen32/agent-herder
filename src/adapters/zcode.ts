@@ -1,3 +1,4 @@
+import { parseZcodeCatalog, identifiers, ids } from "../model-catalog/parsers.js";
 import { ZCODE_COLD_CONTINUATION, ZcodeColdContinuationError, readZcodeColdPreflight, assertZcodeColdPreflightUnchanged, assertZcodePreparedContinuation } from "./zcode-cold-continuation.js";
 import { prepareZcodeContinuationSubscription } from "./zcode-v4-queue.js";
 import { captureZcodeOwnedDraft, assertZcodeOwnedDraft, ZcodeOwnedDraftError, type ZcodeOwnedDraftProof } from "./zcode-owned-draft.js";
@@ -232,13 +233,6 @@ function modelName(model: ZcodeModelRef | undefined): string | undefined {
   return `${model.providerId}/${model.modelId}${reasoningLevel ? `$${reasoningLevel}` : ""}`;
 }
 
-function modelNameFromCatalogEntry(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
-  const entry = record(value);
-  const ref = record(entry.ref) as unknown as ZcodeModelRef;
-  return modelName(ref) || nonEmptyString(entry.label);
-}
-
 function parseModelName(value: string, currentProviderId?: string): ZcodeModelRef | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
@@ -365,6 +359,8 @@ function mapMessagePart(part: Record<string, unknown>): SessionMessagePart[] {
   }
   return [];
 }
+
+export { mapMessage as mapZcodeHistoryMessage };
 
 function mapMessage(message: ZcodeMessage, index: number): SessionMessageView {
   const info = record(message.info);
@@ -3420,31 +3416,31 @@ export class ZcodeAdapter implements HarnessAdapter {
     return this.readNativeModelCatalog(this.workspace());
   }
 
-  async listModels(): Promise<string[]> {
+  async readModelCatalog() {
+    // The official socket attaches to an existing server. A cold stdio client would spawn one.
+    if (this.isReady() || this.officialWebSocketSelected) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const state = await Promise.race([
+          this.readNativeModelCatalog(this.workspace()),
+          new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 2100); }),
+        ]);
+        const models = parseZcodeCatalog(state);
+        if (models.length) return { source: "live" as const, models };
+      } catch { /* A disconnected server can still have explicit configuration. */ }
+      finally { clearTimeout(timer); }
+    }
     const configured = [...this.modelIds];
     if (this.useLocalConfig) {
       try {
-        const raw = JSON.parse(await readFile(join(homedir(), ".zcode", "cli", "config.json"), "utf8")) as ZcodeLocalConfig;
+        const raw = JSON.parse(await readFile(join(homedir(), ".zcode", "cli", "config.json"), "utf8"));
         configured.push(...zcodeConfiguredModels(raw));
-      } catch { /* local CLI config is optional */ }
+      } catch { /* No local configuration. */ }
     }
-    // Model refresh is passive discovery: never initialize/spawn the stdio
-    // app-server just to populate dashboard metadata. Query live state only
-    // when an explicit control action has already initialized the adapter.
-    if (!this.isReady()) return [...new Set(configured)];
-    try {
-      const state = record(await Promise.race([
-        this.readNativeModelCatalog(this.workspace()),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("ZCode model catalog timeout")), 2_500)),
-      ]));
-      const settingsModel = record(record(state.settings).model);
-      const available = Array.isArray(settingsModel.available) ? settingsModel.available : [];
-      const models = available.map(modelNameFromCatalogEntry).filter((model): model is string => Boolean(model));
-      return [...new Set([...models, ...configured])];
-    } catch {
-      return [...new Set(configured)];
-    }
+    return { source: "config" as const, models: identifiers(configured) };
   }
+
+  async listModels() { return ids((await this.readModelCatalog()).models); }
 
   /** Read the native provider registry; workspace config can be empty until a task is selected. */
   private async readNativeModelCatalog(_workspace: ZcodeWorkspaceRef): Promise<Record<string, unknown>> {

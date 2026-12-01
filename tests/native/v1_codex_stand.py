@@ -399,7 +399,7 @@ def main():
                                 'export_native_complete':'UNKNOWN','search_with_coverage':'UNKNOWN',
                                 'projects_with_provenance':'UNKNOWN','reopen_without_resend':'UNKNOWN'})
         persist_evidence(evidence_path, evidence)
-        export_args = {'action':'export', 'session_ref':session, 'format':'native'}
+        export_args = {'action':'export', 'session_ref':session, 'format':'native', 'inline':True}
         exported = rpc_tool(core, 'export', export_args)
         evidence['native_export'] = exported
         persist_evidence(evidence_path, evidence)
