@@ -159,14 +159,14 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         let (revision, mut record) = self.load(&key)?.ok_or(OutboxError::LeaseUnavailable)?;
         let now = (self.clock)();
         if record.finished
-            || record.attempts >= MAX_ATTEMPTS
+            || (record.attempts >= MAX_ATTEMPTS && !record.item.parent.0.starts_with("claude-web:"))
             || now < record.ready_at
             || ttl_ms == 0
         {
             return Err(OutboxError::LeaseUnavailable);
         }
         record.ready_at = now.saturating_add(ttl_ms);
-        record.attempts += 1;
+        record.attempts = record.attempts.saturating_add(1);
         if !self.update(&key, revision, &record)? {
             return Err(OutboxError::LeaseUnavailable);
         }
@@ -189,7 +189,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
     }
     pub fn release(&mut self, event: &ChildCompletion, lease: Lease) -> Result<bool, OutboxError> {
         let mut record = lease.record;
-        let delay = (1000u64 << (record.attempts - 1)).min(60_000);
+        let delay = (1000u64 << record.attempts.saturating_sub(1).min(6)).min(60_000);
         record.ready_at = (self.clock)().saturating_add(delay);
         self.update(&key(event), lease.revision, &record)
     }

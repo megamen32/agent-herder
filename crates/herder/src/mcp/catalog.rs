@@ -333,7 +333,7 @@ actions!(Session {
     Context { session_ref: Option<String> },
     Messages { session_ref: String, cursor: Option<String> },
     Attachment { session_ref: String, message_id: String, attachment_id: String },
-    Register { instance_ref: String, native_session_id: String, workspace: Option<SessionWorkspace>, request_key: String },
+    Register { instance_ref: String, native_session_id: String, workspace: Option<SessionWorkspace>, request_key: String, cloud_completion: Option<crate::application::claude_web_parent::CloudCompletion> },
     Workspace { session_ref: String, workspace: Option<SessionWorkspace>, request_key: String },
 });
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -352,6 +352,7 @@ pub enum Create {
     Create {
         /// Notify the authenticated parent after a terminal turn, or opt out with "none".
         on_complete: Option<OnComplete>,
+        sender: Option<DeliveryPeer>,
         settings: Option<crate::domain::turn_settings::TurnSettings>,
         instance_ref: String,
         #[serde(alias = "cwd")]

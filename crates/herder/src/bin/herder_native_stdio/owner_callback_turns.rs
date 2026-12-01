@@ -97,7 +97,7 @@ fn terminal_turns(thread: &Value) -> Vec<ObservedTurn> {
             turn_id: id.into(),
             status: status.into(),
             title: title.clone(),
-            last_assistant: assistant.map(|s| excerpt(s, 480)),
+            last_assistant: assistant.map(|s| excerpt(s, 600)),
             cause,
         });
     }

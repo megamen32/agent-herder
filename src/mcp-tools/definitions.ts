@@ -155,6 +155,11 @@ export const NewOrResumeSchema = NamedSessionBaseSchema.extend({
 });
 
 export const DeliverSchema = z.object({
+  sender: z.object({
+    hostId: z.literal("claude-web"),
+    harness: z.literal("claude"),
+    nativeSessionId: z.string().regex(/^(?:session_|cse_)[A-Za-z0-9]{1,127}$/),
+  }).optional().describe("Claude Web parent for a completion callback."),
   humanCitations,
   effort: z.never({ error: "effort is a Claude creation setting. Use reasoningEffort for a Codex delivery." }).optional(),
   project: z.string().trim().min(1).max(512).optional().describe("Track this named worker in the project roster."),

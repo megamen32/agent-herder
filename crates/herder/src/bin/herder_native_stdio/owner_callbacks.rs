@@ -5,6 +5,7 @@ use super::{
 };
 use herder::{
     application::{
+        claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, CloudCompletion, is_claude_web},
         completion::{Admission, CompletionCore, OutboxItem, ParentSink, ParentSinkError},
         completion_message::render,
         scoped_stop::ScopedAuthority,
@@ -20,7 +21,7 @@ fn now() -> u64 {
 
 struct AppServerParent<'a> {
     binding: &'a BoundOwner,
-    address: &'a SessionAddress,
+    address: SessionAddress,
     runtime: &'a tokio::runtime::Handle,
 }
 
@@ -32,7 +33,7 @@ impl ParentSink for AppServerParent<'_> {
             .clone()
             .ok_or(ParentSinkError::unknown("parent_unsupported"))?;
         self.binding
-            .prepare_callback_parent(self.address)
+            .prepare_callback_parent(&self.address)
             .map_err(ParentSinkError::unknown)?;
         let message = item.payload["message"]
             .as_str()
@@ -55,15 +56,18 @@ struct TrackedChild {
     reference: String,
     target: herder::mcp::catalog::DeliveryPeer,
     parent: herder::mcp::catalog::DeliveryPeer,
+    completion: Option<CloudCompletion>,
 }
 fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static str> {
     use herder::application::scoped_stop::attribution::AttributionRecord;
     let db = read_store(&binding.policy)?;
     let mut statement = db.prepare(
-        "SELECT b.session_ref,s.value_json,b.native_session_id FROM session_bindings b
+        "SELECT b.session_ref,s.value_json,b.native_session_id,
+                s.scope=json_array('cloud-completion',b.session_ref) FROM session_bindings b
          JOIN lineage l ON l.session_ref=b.session_ref
          JOIN humanstop_sessions h ON h.session_ref=b.session_ref
-         JOIN settings s ON s.scope=json_array('attribution',b.session_ref) AND s.setting_key='created_by'
+         JOIN settings s ON (s.scope=json_array('attribution',b.session_ref) AND s.setting_key='created_by')
+             OR s.scope=json_array('cloud-completion',b.session_ref)
          WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4"
     ).map_err(|_| "callback_store_unavailable")?;
     let rows = statement
@@ -79,20 +83,28 @@ fn tracked_children(binding: &BoundOwner) -> Result<Vec<TrackedChild>, &'static 
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
                 ))
             },
         )
         .map_err(|_| "callback_store_unavailable")?;
     let mut result = Vec::new();
     for row in rows {
-        let (reference, raw, native_session_id) = row.map_err(|_| "callback_store_unavailable")?;
-        if let Ok(record) = serde_json::from_str::<AttributionRecord>(&raw)
-            && !record.callback_disabled
-            && let Some(parent) = record.created_by_session
-        {
+        let (reference, raw, native_session_id, explicit) = row.map_err(|_| "callback_store_unavailable")?;
+        let (parent, completion) = if explicit {
+            let Ok(callback) = serde_json::from_str::<CloudCompletion>(&raw) else { continue };
+            if !is_claude_web(&callback.sender) { continue; }
+            (Some(callback.sender.clone()), Some(callback))
+        } else {
+            (serde_json::from_str::<AttributionRecord>(&raw).ok()
+                .filter(|record| !record.callback_disabled)
+                .and_then(|record| record.created_by_session), None)
+        };
+        if let Some(parent) = parent {
             result.push(TrackedChild {
                 reference,
                 parent,
+                completion,
                 target: herder::mcp::catalog::DeliveryPeer {
                     host_id: binding.instance.node.0.clone(),
                     harness: binding.harness.clone(),
@@ -138,55 +150,40 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
         ) else {
             continue;
         };
-        for TrackedChild {
-            reference,
-            parent,
-            target,
-        } in children
-        {
+        let cloud_sender = ClaudeCliCloudSessionSender::default();
+        let explicit: std::collections::HashSet<_> = children.iter().filter_map(|child| {
+            child.completion.as_ref().map(|callback| (child.reference.clone(), callback.turn_id.clone()))
+        }).collect();
+        for TrackedChild { reference, parent, target, completion } in children {
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
-            let mut routes = bindings
-                .iter()
-                .filter(|b| {
-                    b.policy.principal == policy.principal
-                        && b.harness == parent.harness
-                        && b.instance.node.0 == parent.host_id
-                })
-                .filter_map(|b| {
-                    authorize_reference(
-                        &b.identity,
-                        &b.policy,
-                        &b.instance,
-                        &parent.native_session_id,
-                    )
-                    .ok()
-                    .map(|(reference, address, _)| (b, reference, address))
-                });
-            let Some((binding, parent_ref, parent_address)) = routes.next() else {
-                continue;
-            };
             let Ok((child, address, _)) = authorize_reference(
-                &child_owner.identity,
-                policy,
-                &child_owner.instance,
-                &reference,
+                &child_owner.identity, policy, &child_owner.instance, &reference,
             ) else {
                 continue;
             };
-            if routes.next().is_some() || parent_address == address {
-                continue;
-            }
-            let Ok(turns) = child_owner.callback_turns(&address, &child) else {
-                continue;
+            let (parent_ref, sink): (_, Box<dyn ParentSink + '_>) = if is_claude_web(&parent) {
+                (herder::domain::address::SessionRef(format!("claude-web:{}", parent.native_session_id)),
+                 Box::new(ClaudeWebParent { session_id: &parent.native_session_id, sender: &cloud_sender }))
+            } else {
+                let mut routes = bindings.iter().filter(|b| {
+                    b.policy.principal == policy.principal && b.harness == parent.harness
+                        && b.instance.node.0 == parent.host_id
+                }).filter_map(|b| {
+                    authorize_reference(&b.identity, &b.policy, &b.instance, &parent.native_session_id)
+                        .ok().map(|(reference, address, _)| (b, reference, address))
+                });
+                let Some((binding, reference, parent_address)) = routes.next() else { continue };
+                if routes.next().is_some() || parent_address == address { continue; }
+                (reference, Box::new(AppServerParent { binding, address: parent_address, runtime }))
             };
-            let sink = AppServerParent {
-                binding,
-                address: &parent_address,
-                runtime,
-            };
+            let Ok(turns) = child_owner.callback_turns(&address, &child) else { continue };
             for turn in turns {
+                if completion.as_ref().is_some_and(|callback| callback.turn_id != turn.turn_id || turn.status == "needs_input")
+                    || (completion.is_none() && explicit.contains(&(reference.clone(), turn.turn_id.clone()))) {
+                    continue;
+                }
                 let event = ChildCompletion {
                     event_id: turn.turn_id,
                     child: child.clone(),
@@ -194,13 +191,16 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                     confirmed: true,
                     parent_stopped: false,
                 };
-                let message = render(
-                    &address.native_session_id,
-                    turn.title.as_deref(),
-                    &turn.status,
-                    turn.last_assistant.as_deref(),
-                    turn.cause.as_deref(),
-                );
+                let message = if is_claude_web(&parent) {
+                    let name = completion.as_ref().and_then(|item| item.name.as_deref())
+                        .or(turn.title.as_deref()).unwrap_or("session");
+                    let summary: String = turn.last_assistant.as_deref().unwrap_or(&turn.status)
+                        .chars().take(600).collect();
+                    format!("Codex {name} ({}) finished: {summary}", address.native_session_id)
+                } else {
+                    render(&address.native_session_id, turn.title.as_deref(), &turn.status,
+                        turn.last_assistant.as_deref(), turn.cause.as_deref())
+                };
                 let lease = authority.callback_store(|writer| {
                     let mut core = CompletionCore::new(writer, now);
                     match core.accept_payload(&event, json!({"message":message})) {
@@ -218,7 +218,8 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                         Ok(receipt) => {
                             let _ = core.complete(&event, lease, receipt);
                         }
-                        Err(_) => {
+                        Err(error) => {
+                            eprintln!("parent completion callback unconfirmed: {}", error.code);
                             let _ = core.release(&event, lease);
                         }
                     }
@@ -287,7 +288,7 @@ fn scan_leases(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
         };
         let sink = AppServerParent {
             binding,
-            address: &address,
+            address,
             runtime,
         };
         match sink.send(&item) {
