@@ -25,6 +25,7 @@ import { resolveAutopilotStateDir } from "./autopilot/state-dir.js";
 export type NamedSessionMode = "queue" | "sync";
 
 export interface NamedSessionRequest extends ClaudeCreateSettings, TaskOptions {
+  sender?: { hostId: string; harness: string; nativeSessionId: string };
   healthRecovery?: boolean;
   requireSourceHostId?: boolean;
   sourceSessions?: Array<{ harness: string; sessionId: string; hostId?: string }>;
@@ -169,6 +170,7 @@ type NamedSessionBinding = {
   sessionId: string;
   title?: string;
   updatedAt: string;
+  parent?: { hostId: string; harness: string; nativeSessionId: string };
 };
 
 type NamedSessionBindingFile = { version: 1; bindings: NamedSessionBinding[] };
@@ -194,12 +196,16 @@ class NamedSessionBindingStore {
     return file.bindings.find((binding) => binding.harness === harness && binding.cwd === cwd && binding.name === name);
   }
 
+  async all(): Promise<NamedSessionBinding[]> { return (await this.serial(() => this.read())).bindings; }
+
   async put(binding: NamedSessionBinding): Promise<void> {
     await this.serial(() => this.withFileLock(async () => {
       const file = await this.read();
       const index = file.bindings.findIndex((item) => item.harness === binding.harness && item.cwd === binding.cwd && item.name === binding.name);
       const existing = index < 0 ? undefined : file.bindings[index];
-      if (existing && existing.sessionId === binding.sessionId) return;
+      if (existing && existing.sessionId === binding.sessionId
+        && JSON.stringify(existing.parent) === JSON.stringify(binding.parent)
+        && existing.title === binding.title) return;
       if (index < 0) file.bindings.push(binding);
       else file.bindings[index] = binding;
       if (file.bindings.length > NAMED_SESSION_BINDING_LIMIT) file.bindings.splice(0, file.bindings.length - NAMED_SESSION_BINDING_LIMIT);
@@ -357,7 +363,7 @@ export async function createNamedSession(
     try {
       if (await sourceHeldNow(request)) return failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted");
       const session = await adapter.createSession({ name: request.displayTitle || normalized.name, cwd: normalized.cwd, model: request.model, effort: request.effort, thinkingBudget: request.thinkingBudget, permissionMode: request.permissionMode, ...taskOptions(request, normalized.harness === "codex" ? normalized.name : undefined), fullAccess: true, healthRecovery: request.healthRecovery });
-      await rememberNamedSession(adapter, normalized.name, normalized.cwd, session);
+      await rememberNamedSession(adapter, normalized.name, normalized.cwd, session, request.sender);
       if (normalized.harness === "claude") return { ...normalized, ok: true, created: true, alreadyExisted: false, sessionId: session.id, model: session.model ?? request.model, ready: session.meta?.ready === true, effectiveSettings: session.meta?.effectiveSettings };
       const observed = await adapter.getSession(session.id).catch(() => null);
       return { ok: true, created: true, alreadyExisted: false, ready: observed?.id === session.id && observed.meta?.nativeStateObserved !== false, sessionId: session.id, model: session.model, ...normalized, ...createdCodexServiceTierResult(session, request.serviceTier) };
@@ -414,7 +420,7 @@ export async function newOrResumeNamedSession(
       try {
         if (await sourceHeldNow(request)) return { kind: "error", result: failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted") };
         target = await adapter.createSession({ name: request.displayTitle || normalized.name, cwd: normalized.cwd, model: request.model, effort: request.effort, thinkingBudget: request.thinkingBudget, permissionMode: request.permissionMode, ...taskOptions(request, request.message), fullAccess: true, healthRecovery: request.healthRecovery });
-        await rememberNamedSession(adapter, normalized.name, normalized.cwd, target);
+        await rememberNamedSession(adapter, normalized.name, normalized.cwd, target, request.sender);
         created = true;
       } catch (error) {
         return { kind: "error", result: projectCreatedUnverified(normalized, error) ?? failed(normalized, (error as Error).message, "not_attempted") };
@@ -660,7 +666,7 @@ function rememberNamedDelivery(identity: string, result: NamedSessionResult): vo
  * of the runtime. A failed binding write is reported but never fails the
  * delivery: the native catalog is still the authority.
  */
-async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: string, session: AgentSession): Promise<void> {
+async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: string, session: AgentSession, parent?: { hostId: string; harness: string; nativeSessionId: string }): Promise<void> {
   if (isArchivedSession(session)) {
     // An archived session must not become the durable binding of the name.
     try {
@@ -678,11 +684,32 @@ async function rememberNamedSession(adapter: HarnessAdapter, name: string, cwd: 
       name,
       sessionId: session.id,
       ...(session.title ? { title: session.title } : {}),
+      ...(parent ? { parent } : {}),
       updatedAt: new Date().toISOString(),
     });
   } catch (error) {
     console.error(`[agent-herder] named session binding was not written: ${(error as Error).message}`);
   }
+}
+
+export async function rememberSessionParent(harness: string, sessionId: string, parent: { hostId: string; harness: string; nativeSessionId: string }): Promise<void> {
+  const store = namedSessionBindings();
+  const bindings = await store.all();
+  const binding = bindings.find(item => item.harness === harness && item.sessionId === sessionId);
+  if (!binding) return;
+  await store.put({ ...binding, parent, updatedAt: new Date().toISOString() });
+}
+
+export async function registeredChildren(adapters: Map<string, HarnessAdapter>, parent: { harness?: string; nativeSessionId: string }): Promise<AgentSession[]> {
+  const bindings = await namedSessionBindings().all();
+  const matches = bindings.filter(item => item.parent?.nativeSessionId === parent.nativeSessionId && (!parent.harness || item.parent?.harness === parent.harness));
+  const result: AgentSession[] = [];
+  for (const binding of matches) {
+    const adapter = adapters.get(binding.harness);
+    const session = adapter ? await adapter.getSession(binding.sessionId).catch(() => undefined) : undefined;
+    if (session) result.push(session);
+  }
+  return result;
 }
 
 async function normalize(request: NamedSessionRequest): Promise<NamedSessionRequest> {

@@ -14,10 +14,12 @@ pub trait ParentSink {
 #[derive(Debug)]
 pub struct ParentSinkError {
     pub code: &'static str,
+    pub retry_at: Option<u64>,
+    pub message: String,
 }
 impl ParentSinkError {
     pub fn unknown(code: &'static str) -> Self {
-        Self { code }
+        Self { code, retry_at: None, message: code.into() }
     }
 }
 
@@ -61,7 +63,6 @@ pub enum OutboxError {
 }
 
 const SCOPE: &str = "completion-outbox-v1";
-const MAX_ATTEMPTS: u8 = 8;
 
 fn key(event: &ChildCompletion) -> String {
     let address = serde_json::to_vec(&(&event.child.0, &event.event_id)).expect("string tuple");
@@ -158,9 +159,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         let key = key(event);
         let (revision, mut record) = self.load(&key)?.ok_or(OutboxError::LeaseUnavailable)?;
         let now = (self.clock)();
-        if record.finished
-            || (record.attempts >= MAX_ATTEMPTS && !record.item.parent.0.starts_with("claude-web:"))
-            || now < record.ready_at
+        if record.finished || now < record.ready_at
             || ttl_ms == 0
         {
             return Err(OutboxError::LeaseUnavailable);
@@ -187,10 +186,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         record.receipt = receipt;
         self.update(&key(event), lease.revision, &record)
     }
-    pub fn release(&mut self, event: &ChildCompletion, lease: Lease) -> Result<bool, OutboxError> {
+    pub fn release(&mut self, event: &ChildCompletion, lease: Lease, error: &ParentSinkError) -> Result<bool, OutboxError> {
         let mut record = lease.record;
-        let delay = (1000u64 << record.attempts.saturating_sub(1).min(6)).min(60_000);
-        record.ready_at = (self.clock)().saturating_add(delay);
+        let delay = (1000u64 << record.attempts.saturating_sub(1).min(6)).min(180_000);
+        record.ready_at = error.retry_at.unwrap_or_else(|| (self.clock)().saturating_add(delay));
         self.update(&key(event), lease.revision, &record)
     }
 }
@@ -232,7 +231,7 @@ mod tests {
         let retry = core.acquire_lease(&event, 2000).unwrap();
         assert_eq!(stale.item.request_key, retry.item.request_key);
         assert!(!core.complete(&event, stale, None).unwrap());
-        assert!(core.release(&event, retry).unwrap());
+        assert!(core.release(&event, retry, &ParentSinkError::unknown("test")).unwrap());
         assert!(core.acquire_lease(&event, 2000).is_err());
         now.set(5000);
         assert_eq!(

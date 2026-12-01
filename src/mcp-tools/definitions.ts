@@ -126,6 +126,11 @@ const taskProperties = {
 };
 
 const NamedSessionBaseSchema = z.object({
+  sender: z.object({
+    hostId: z.literal("claude-web"),
+    harness: z.literal("claude"),
+    nativeSessionId: z.string().regex(/^(?:session_|cse_)[A-Za-z0-9]{1,127}$/),
+  }).optional().describe("Parent session to wake when this session completes."),
   ...taskFields,
   sourceSessions: z.array(z.object({ harness: z.enum(["codex", "claude", "zcode", "opencode", "fast-agent"]), sessionId: z.string().min(1).max(512) })).max(32).optional().describe("All verified native source/ancestor receipts for an automatic continuation. Any stopped source prohibits launch."),
   sourceSessionId: z.string().min(1).optional().describe("Original session ID when this creation is a continuation/replacement; a stopped source prohibits automatic creation."),

@@ -14,6 +14,36 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn parse_usage_reset(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    if !["usage limit", "rate limit", "ratelimit", "quota"].iter().any(|marker| lower.contains(marker)) {
+        return None;
+    }
+    if let Some(seconds) = lower.split("retry-after:").nth(1)
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok()) {
+        return Some(now_ms().saturating_add(seconds.saturating_mul(1_000)).saturating_add(3_000));
+    }
+    for marker in ["anthropic-ratelimit-requests-reset:", "anthropic-ratelimit-tokens-reset:"] {
+        if let Some(value) = lower.split(marker).nth(1)
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok()) {
+            return Some(if value < 10_000_000_000 { value.saturating_mul(1_000) } else { value }.saturating_add(3_000));
+        }
+    }
+    let after = lower.split("resets at").nth(1)?;
+    let candidate = after.split(" UTC").next().unwrap_or(after).trim();
+    chrono::DateTime::parse_from_rfc3339(candidate).ok()
+        .map(|value| value.timestamp_millis().max(0) as u64 + 3_000)
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CloudCompletion {
@@ -113,7 +143,7 @@ impl ClaudeCliCloudSessionSender {
             .env("CLAUDE_CONFIG_DIR", &self.config_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -134,7 +164,11 @@ impl ClaudeCliCloudSessionSender {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match child.try_wait() {
                 Ok(Some(status)) if !status.success() => {
-                    return Err(ParentSinkError::unknown("cloud_send_failed"));
+                    let message = child.stderr.take().and_then(|mut stderr| {
+                        let mut value = String::new();
+                        stderr.read_to_string(&mut value).ok().map(|_| value)
+                    }).unwrap_or_default();
+                    return Err(ParentSinkError { code: "cloud_send_failed", retry_at: parse_usage_reset(&message), message });
                 }
                 Ok(Some(_)) => match receive.recv_timeout(remaining) {
                     Ok(Ok(output)) => {
@@ -190,6 +224,13 @@ mod tests {
     use super::*;
     use crate::domain::address::SessionRef;
     use serde_json::json;
+
+    #[test]
+    fn usage_limit_reset_is_scheduled_once_and_unknown_limit_is_not() {
+        let reset = parse_usage_reset("429 usage limit; Retry-After: 120").unwrap();
+        assert!(reset > now_ms() + 119_000);
+        assert!(parse_usage_reset("session unavailable").is_none());
+    }
 
     struct FakeSender;
     impl CloudSessionSender for FakeSender {
@@ -296,7 +337,7 @@ mod tests {
             sink.send(&attempt.item).unwrap_err().code,
             "cloud_send_timeout"
         );
-        assert!(core.release(&event, attempt).unwrap());
+        assert!(core.release(&event, attempt, &ParentSinkError::unknown("test")).unwrap());
         drop(core);
         let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || clock.get());
         assert!(core.acquire_lease(&event, 120_000).is_err());

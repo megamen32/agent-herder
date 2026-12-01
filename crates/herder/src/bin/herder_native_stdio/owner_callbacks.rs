@@ -220,7 +220,7 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                         }
                         Err(error) => {
                             eprintln!("parent completion callback unconfirmed: {}", error.code);
-                            let _ = core.release(&event, lease);
+                            let _ = core.release(&event, lease, &error);
                         }
                     }
                 });

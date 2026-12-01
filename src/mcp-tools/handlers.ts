@@ -33,7 +33,7 @@ import { throwIfAborted } from "../abort-utils.js";
 import { automaticDeliveryHeld, holdManualStop, HUMAN_STOP_MESSAGE } from "../human-stop-actions.js";
 import { buildMessageProvenanceHeader } from "../message-provenance.js";
 import { compactAutomaticMessage, readLongMessage, saveLongMessageToWorkspace } from "../long-messages.js";
-import { createNamedSession, newOrResumeNamedSession, deliverNamedSession, selectDeliveryModel } from "../named-session.js";
+import { createNamedSession, newOrResumeNamedSession, deliverNamedSession, selectDeliveryModel, registeredChildren, rememberSessionParent } from "../named-session.js";
 import { automationDisarmDecisionWithWork, sessionWorkKey, AutomationDisarmStore } from "../automation-disarm/index.js";
 import { homedir, hostname } from "node:os";
 import { createHash } from "node:crypto";
@@ -536,9 +536,14 @@ export async function listChildrenResult(adapters: Map<string, HarnessAdapter>, 
   const parsed = ListChildrenSchema.parse(args);
   const found = await findSession(adapters, parsed.sessionId, parsed.harness);
   if (!found) return { session: null, children: [], supported: false };
-  if (!found.adapter.listChildren) return { session: withSessionHost(found.session), children: [], supported: false };
+  if (!found.adapter.listChildren) {
+    const registered = await registeredChildren(adapters, { harness: parsed.harness ?? found.session.harness, nativeSessionId: parsed.sessionId });
+    return { session: withSessionHost(found.session), children: registered.map(withSessionHost), supported: true };
+  }
   try {
-    const children = await found.adapter.listChildren(parsed.sessionId);
+    const nativeChildren = await found.adapter.listChildren(parsed.sessionId);
+    const registered = await registeredChildren(adapters, { harness: parsed.harness ?? found.session.harness, nativeSessionId: parsed.sessionId });
+    const children = [...nativeChildren, ...registered].filter((child, index, all) => all.findIndex(item => item.id === child.id && item.harness === child.harness) === index);
     return { session: withSessionHost(found.session), children: children.map((child) => withSessionHost(child)), supported: true };
   } catch (error) {
     return { session: withSessionHost(found.session), children: [], supported: false, error: error instanceof Error ? error.message : "Native child lineage could not be verified" };
@@ -764,6 +769,9 @@ export async function handleCreateSession(
 ): Promise<string> {
   const parsed = CreateSessionSchema.parse(args);
   const result = await createNamedSession(adapters, parsed);
+  if (parsed.sender && result.sessionId) {
+    await rememberSessionParent(parsed.harness, result.sessionId, parsed.sender).catch(() => undefined);
+  }
   return JSON.stringify(result);
 }
 

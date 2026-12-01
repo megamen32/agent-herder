@@ -71,12 +71,16 @@ import { FleetDirectTransport, fleetPeers, type DirectPeer } from "../mesh/fleet
 import { composeSessionTitle, mergeSessionLabel, writeSessionLabel } from "../session-labels.js";
 import { assertModelAllowedForDirectory, assertModelAllowedForDirectoryWithPolicy, policyRestrictsModels, type ProjectModelPolicyProvider } from "../project-model-gate.js";
 import { checkDeliveryModel, resolveSessionWorkDirectory, type ProjectModelPolicyStateProvider } from "../project-model-delivery-gate.js";
+import { rememberSessionParent } from "../named-session.js";
 import { applySessionTarget } from "../session-target.js";
 import type {SessionQueueControlGateway} from "../session-queue-control-gateway.js";
 
 const harnessSchema = z.enum(["opencode", "claude", "codex", "qoder", "hermes", "zcode", "fast-agent", "chatgpt", "zai", "minimax-code", "browser-chat"]);
 const universalDeliverySchema = z.union([DeliverSchema, meshDeliverySchema]);
 const universalSendMessageSchema = z.union([SendMessageSchema, meshDeliverySchema]);
+
+const CALLBACK_WARNING = "warning: no callback registered (no sender): pass sender={hostId,harness,nativeSessionId} to be woken when this session finishes";
+const withCallbackWarning = (value: Record<string, unknown>, sender: unknown) => sender ? value : { ...value, warnings: [CALLBACK_WARNING] };
 
 function isTargetDelivery(value: unknown): value is MeshDelivery {
   return Boolean(value && typeof value === "object" && "target" in value && "sender" in value && "inputId" in value && "message" in value);
@@ -898,20 +902,21 @@ export function registerSessionTools(server: McpServer, deps: {
           throw new Error(`codex_executor_unreachable on ${peer.hostId}. Check the registered executor and its peer connection.`);
         }));
         if (info.hostId !== peer.hostId || info.guardedNamedCreate !== true) throw new Error("remote_named_create_guard_unavailable");
-        const request = { harness: args.harness, name: args.name, cwd: args.cwd, ...(args.effort !== undefined && { effort: args.effort }), ...(args.thinkingBudget !== undefined && { thinkingBudget: args.thinkingBudget }), ...(args.permissionMode !== undefined && { permissionMode: args.permissionMode }), ...(args.model ? { model: args.model } : {}), ...taskOptions(args) };
+        const request = { harness: args.harness, name: args.name, cwd: args.cwd, ...(args.sender ? { sender: args.sender } : {}), ...(args.effort !== undefined && { effort: args.effort }), ...(args.thinkingBudget !== undefined && { thinkingBudget: args.thinkingBudget }), ...(args.permissionMode !== undefined && { permissionMode: args.permissionMode }), ...(args.model ? { model: args.model } : {}), ...taskOptions(args) };
         const intent = createHash("sha256").update(JSON.stringify(["named-session-v1", peer.hostId, args.harness, args.name, args.cwd])).digest("hex");
         submitted = true;
         const remote = unwrapResult(await transport.call(target, "create_session", request, intent));
         if (typeof remote.ok !== "boolean") throw new Error("remote_create_receipt_unavailable");
-        const result = { ...remote, hostId: peer.hostId };
+        const result = withCallbackWarning({ ...remote, hostId: peer.hostId }, args.sender);
         publishSessionsChanged();
         return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
       }
       await assertModelAllowedForDirectoryWithPolicy(deps.launchPolicy, args.cwd, args.model, args.harness);
       submitted = true;
       const result = await handleCreateSession(adapters, args); publishSessionsChanged();
+      const structured = withCallbackWarning(JSON.parse(result), args.sender);
       deliverMcpIntroForNamedResult(deps.supervisor, result, "human");
-      return { content: [{ type: "text" as const, text: result }], structuredContent: JSON.parse(result) };
+      return { content: [{ type: "text" as const, text: JSON.stringify(structured) }], structuredContent: structured };
     } catch (error) {
       const reason = error instanceof Error ? error.message : "create_session_failed";
       const failure = {ok:false, hostId, state:submitted ? "unknown" : "not_attempted", reason};
@@ -962,8 +967,14 @@ export function registerSessionTools(server: McpServer, deps: {
     if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
     const policy = assertDeliveryModelAllowed(route.adapters, {sessionId:args.sessionId,harness:args.harness,cwd:args.cwd,model:args.model});
     await (scheduled ? boundedScheduledTarget(policy, deadline) : policy);
-    if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.resumeAfter,route.args,deadline);return {content:[{type:"text" as const,text:result}]}; }
+    if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.resumeAfter,route.args,deadline); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value}; }
     const result=await handleDeliver(route.adapters,route.args);
+    if (args.sender) {
+      try {
+        const receipt = JSON.parse(result);
+        if (receipt.sessionId) await rememberSessionParent(args.harness ?? "", receipt.sessionId, args.sender);
+      } catch { /* The delivery result remains authoritative. */ }
+    }
     if (args.sender && args.harness === "codex") {
       const http = ctx && typeof ctx === "object" && "http" in ctx
         ? (ctx as { http?: { authInfo?: unknown } }).http
@@ -993,7 +1004,7 @@ export function registerSessionTools(server: McpServer, deps: {
       const receipt=JSON.parse(result);
       if(receipt.ok && receipt.sessionId) trackWorker(args.project,args.harness,receipt.sessionId,args.name);
     }
-    publishSessionsChanged();return {content:[{type:"text" as const,text:result}]};
+    publishSessionsChanged(); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value};
   });
   server.registerTool("stop_agent", { description: "Stop / abort a running agent session. A session of another machine is stopped there, through its own native session. inputId deduplicates retries of one stable stop intent; the structured receipt carries the admission state (admitted/not_attempted/unknown) and the manual-stop hold.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional().describe("Machine that owns the session. Omitted stops a session of this machine."), inputId: z.string().trim().min(1).max(256).optional().describe("Stable intent key: a retried stop with the same inputId is answered from the receipt ledger instead of stopping twice.") }), outputSchema: z.object({ state: z.enum(["admitted", "not_attempted", "unknown"]), held: z.boolean(), hostId: z.string(), harness: z.string().optional(), sessionId: z.string(), reason: z.string().optional(), retryable: z.boolean().optional(), inputId: z.string().optional() }) }, async (args) => {
     const owner = typeof args.hostId === "string" ? normalizeHostId(args.hostId, hostname()) : hostname();
