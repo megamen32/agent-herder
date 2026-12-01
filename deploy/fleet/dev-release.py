@@ -94,6 +94,8 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
 
 def build_command(args: argparse.Namespace, sha: str) -> list[str]:
     command = [sys.executable, str(BUILD), "--sha", sha, "--catalog", str(args.catalog)]
+    if args.skip_zcode:
+        command.append("--skip-zcode")
     if args.codex_bin:
         command.extend(["--codex-bin", args.codex_bin])
     if args.opencode_bin:
@@ -210,6 +212,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--codex-bin", default="")
     root.add_argument("--opencode-bin", default="")
     root.add_argument("--apply", action="store_true")
+    root.add_argument("--skip-zcode", action="store_true")
     sub = root.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     build = sub.add_parser("build"); build.add_argument("--sha"); build.add_argument("--skip-build", action="store_true")

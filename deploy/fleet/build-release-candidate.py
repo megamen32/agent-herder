@@ -579,6 +579,7 @@ def main() -> int:
     parser.add_argument("--opencode-bin", default=str(Path.home() / ".npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe"))
     parser.add_argument("--zcode-local-runtime")
     parser.add_argument("--zcode-local-runtime-sha256")
+    parser.add_argument("--skip-zcode", action="store_true")
     arguments = parser.parse_args()
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests/native"))
     from zcode_candidate_local import local_configuration, check_runtime
@@ -657,7 +658,7 @@ def main() -> int:
         else:
             ci = subprocess.run([sys.executable, str(runner), str(release.resolve()), sha,
                                  *(str(p) for p in binaries), str(Path(arguments.catalog).resolve() / "ci-receipts" / f"{sha}.json"),
-                                 *native_gate_args], check=False)
+                                 *native_gate_args, *(('--skip-zcode',) if arguments.skip_zcode else ())], check=False)
             if ci.returncode:
                 print("[FAIL] native CLI candidate gate; release INCOMPLETE")
                 failed += 1
