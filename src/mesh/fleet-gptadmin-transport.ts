@@ -111,8 +111,18 @@ function assertNativeHerderCall(tool:string,args:Record<string,unknown>):void{
  };
  let valid=false;
  if(tool==='discover' && args.action==='instances')valid=keys(['action'],['node_ref'])&&(args.node_ref===undefined||exact(args.node_ref));
- if(tool==='session' && args.action==='register')valid=keys(['action','instance_ref','native_session_id','request_key'])
-  &&exact(args.instance_ref)&&exact(args.native_session_id)&&exact(args.request_key);
+ if(tool==='session' && args.action==='register'){
+  const callback=args.cloud_completion as Record<string,unknown>|undefined;
+  const sender=callback?.sender;
+  valid=keys(['action','instance_ref','native_session_id','request_key'],['cloud_completion'])
+   &&exact(args.instance_ref)&&exact(args.native_session_id)&&exact(args.request_key)
+   &&(callback===undefined||Boolean(callback&&typeof callback==='object'&&!Array.isArray(callback)
+    &&Object.keys(callback).every(key=>['sender','turn_id','name'].includes(key))
+    &&peer(sender)&&sender.hostId==='claude-web'&&sender.harness==='claude'
+    &&/^(?:session_|cse_)[A-Za-z0-9]{1,127}$/.test(sender.nativeSessionId)
+    &&exact(callback.turn_id)&&callback.turn_id.length<=512
+    &&(callback.name===undefined||exact(callback.name)&&callback.name.length<=128)));
+ }
  if(tool==='session'&&args.action==='resolve')valid=keys(['action','harness','native_session_id'],['node_ref'])&&exact(args.harness)&&exact(args.native_session_id)&&(args.node_ref===undefined||exact(args.node_ref));
  if(tool==='deliver'&&args.action==='receipt')valid=keys(['action','session_ref','request_key'])&&exact(args.session_ref)&&exact(args.request_key);
  if(tool==='deliver'&&args.action==='session'){
