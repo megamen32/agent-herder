@@ -279,6 +279,13 @@ impl CodexControl {
         })
     }
 
+    pub fn set_thread_archived(&self, native_id: &str, archived: bool) -> Result<Value, ()> {
+        let mut state = self.state.lock().map_err(|_| ())?;
+        state.connection.request(if archived { "thread/archive" } else { "thread/unarchive" }, json!({"threadId":native_id}), self.timeout)
+            .map_err(|_| ())?;
+        Ok(json!({"ok":true,"sessionId":native_id}))
+    }
+
     /// Read the exact thread on this control connection. Fresh Codex threads
     /// may not yet be visible to a different app-server process.
     pub fn read_snapshot_thread(

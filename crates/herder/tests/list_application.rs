@@ -112,6 +112,7 @@ fn req(cursor: Option<String>) -> Request {
         instance_ref: None,
         cursor,
         scope: None,
+        archived: None,
     })
 }
 
@@ -215,6 +216,7 @@ async fn missing_one_exact_grant_denies_without_partial_leaks() {
         instance_ref: None,
         cursor: None,
         scope: None,
+        archived: None,
     });
     let result = app
         .call(&ConnectionIdentity::new(principal("alice"), None), filtered)
@@ -244,6 +246,7 @@ async fn isolated_empty_offline_and_missing_have_distinct_truthful_coverage() {
             instance_ref: Some(reference.into()),
             cursor: None,
             scope: None,
+        archived: None,
         });
         let result = app
             .call(&alice, request)

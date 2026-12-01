@@ -279,6 +279,29 @@ impl ApplicationPort for OwnerApp {
                     Err(_) => Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"job_store_unavailable","effect":"none"}))),
                 };
             }
+            if let catalog::Request::Session(catalog::Session::Archive { session_ref, request_key } | catalog::Session::Unarchive { session_ref, request_key }) = &request {
+                let archived = matches!(&request, catalog::Request::Session(catalog::Session::Archive { .. }));
+                let session = SessionRef(session_ref.clone());
+                let Caller::Principal(principal) = identity.caller() else {
+                    return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
+                };
+                let mut grants = self.grants.clone();
+                for grant in [self.policy.session_read_grant(&principal.id, &self.instance, &session),
+                    self.policy.session_write_grant(&principal.id, &self.instance, &session)] {
+                    match grant {
+                        Ok(Some(grant)) => grants.push(grant),
+                        Ok(None) => {},
+                        Err(_) => return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"policy_unavailable","effect":"none"}))),
+                    }
+                }
+                let result = self.authority.set_archived(identity, &grants, &session, &self.instance, request_key, archived,
+                    |id| self.interrupt.create.native_control().set_thread_archived(id, archived));
+                return Some(match result {
+                    Ok(value) if value["effect"] == "confirmed" => rmcp::model::CallToolResult::structured(value),
+                    Ok(value) => rmcp::model::CallToolResult::structured_error(value),
+                    Err(_) => rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"archive_unavailable","effect":"unknown"})),
+                });
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }

@@ -354,6 +354,7 @@ pub(super) fn handle(
             instance_ref,
             cursor,
             scope,
+            archived: _,
         }) => registered_listing(identity,
             caller_session,
             policy, instance, project_ref.as_deref(), node_ref.as_deref(),
@@ -917,6 +918,7 @@ pub(super) async fn native_opencode_registered_list(
         instance_ref,
         cursor,
         scope,
+        archived: _,
     }) = request else {
         return None;
     };
@@ -987,6 +989,7 @@ pub(super) fn codex_registered_list(
         instance_ref,
         cursor,
         scope,
+        archived,
     }) = request
     else {
         return None;
@@ -1032,7 +1035,21 @@ pub(super) fn codex_registered_list(
         },
     );
     Some(match result {
-        Ok(value) => CallToolResult::structured(value),
+        Ok(mut value) => {
+            let home = reader.try_lock().ok().map(|reader| reader.profile_home().to_owned());
+            let mut partial = false;
+            if let Some(rows) = value["sessions"].as_array_mut() {
+                rows.retain_mut(|row| {
+                    let state = home.as_deref().and_then(|home| row["id"].as_str().and_then(|id|
+                        herder::adapters::codex::inventory::archived_state(home, id).ok().flatten()));
+                    row["archived"] = json!(state);
+                    if state.is_none() { partial = true; }
+                    state.map_or(!archived.unwrap_or(false), |state| state == archived.unwrap_or(false))
+                });
+            }
+            if partial { value["complete"] = json!(false); }
+            CallToolResult::structured(value)
+        },
         Err(code) => error(code),
     })
 }
@@ -1461,6 +1478,7 @@ mod tests {
             instance_ref: None,
             cursor: None,
             scope: None,
+            archived: None,
         })
     }
     fn raw() -> Value {
@@ -2155,6 +2173,7 @@ for line in sys.stdin:
                 instance_ref: None,
                 cursor: None,
                 scope: None,
+                archived: None,
             })
         };
         let native = |method: &str, _: Value| {
