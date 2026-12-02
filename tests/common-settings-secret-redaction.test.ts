@@ -313,6 +313,12 @@ describe("the tools of the node hold no value of a secret", () => {
 
     // The node takes the document of the owner and finds the deviation.
     await service.apply(document);
+    const read = await tools.get("common_settings_read")!({});
+    const readText = JSON.stringify(read.structuredContent);
+    expect(readText).not.toContain(COMMON_SECRET);
+    expect(readText).not.toContain(LOCAL_SECRET);
+    expect(read.structuredContent.document.environment.NOTIFY_CENTER_TOKEN).toMatchObject({ value: null, secret: true });
+    expect(read.structuredContent.document.environment.NOTICEPLACE_HEALTH_LAUNCH_TOKEN).toMatchObject({ value: null, secret: true });
     const status = await tools.get("common_settings_status")!({});
     console.log("=== the answer of the tool common_settings_status ===");
     console.log(JSON.stringify(status.structuredContent, null, 2));

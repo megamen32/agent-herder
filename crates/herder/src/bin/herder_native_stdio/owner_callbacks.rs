@@ -131,20 +131,18 @@ fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collections::HashMap
 use super::owner_callback_turns::ObservedTurn;
 
 fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
-    let outcome = match turn.status.as_str() {
-        "failed" | "stopped" => return turn.failure.clone().unwrap_or_else(|| {
-            if turn.status == "stopped" { "FAILED (interrupted): interrupted".into() }
-            else { "FAILED (failed): failed".into() }
-        }),
-        "retrying" => return "turn failed with capacity, herder retrying (attempt 1)".into(),
-        "completed" => match turn.last_assistant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let (outcome, detail) = match turn.status.as_str() {
+        "failed" => ("failed", turn.failure.clone().unwrap_or_else(|| "FAILED (failed): failed".into())),
+        "stopped" => ("interrupted", turn.failure.clone().unwrap_or_else(|| "FAILED (interrupted): interrupted".into())),
+        "retrying" => ("retrying", "turn failed with capacity, herder retrying (attempt 1)".into()),
+        "completed" => ("completed", match turn.last_assistant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(answer) if turn.enrolled_turn != turn.turn_id => format!("finished after retry: {answer}"),
             Some(answer) => format!("finished: {answer}"),
             None => "completed without an assistant response".to_owned(),
-        },
-        _ => turn.status.clone(),
+        }),
+        _ => ("unknown", turn.status.clone()),
     };
-    format!("Codex {name} ({id}) {outcome}")
+    format!("[herder callback] Codex {name} ({id}) outcome={outcome}: {detail}")
 }
 
 #[cfg(test)]
