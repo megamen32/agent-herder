@@ -93,8 +93,8 @@ def main():
     codex_home = home/'.codex'; codex_home.mkdir()
     (codex_home/'config.toml').write_text(fixture_codex_config(fixture))
     config = {'provider': {'fixture': {'npm': '@ai-sdk/openai-compatible', 'name': 'Fixture',
-        'options': {'baseURL': fixture, 'apiKey': 'fixture-only'}, 'models': {'herder-test': {'name': 'Fixture'}}}},
-        'model': 'fixture/herder-test', 'autoupdate': False}
+        'options': {'baseURL': fixture, 'apiKey': 'fixture-only'}, 'models': {'gpt-6.2-sol': {'name': 'Fixture'}}}},
+        'model': 'fixture/gpt-6.2-sol', 'autoupdate': False}
     (project/'opencode.json').write_text(json.dumps(config))
     settings = home/'.local/state/agent-herder/settings'; settings.mkdir(parents=True)
     (settings/'projects.json').write_text(json.dumps([{'id': 'ci', 'name': 'CI', 'path': str(project)}]))

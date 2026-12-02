@@ -182,7 +182,10 @@ def main():
             raise ValueError('response exceeds fixture limit')
         return json.loads(raw)
     journeys = []
-    for harness, selected in (('codex', 'herder-test'), ('opencode', 'fixture/herder-test')):
+    # The candidate runtime validates model IDs against its current catalog.
+    # Keep the fixture transport, but use a catalog model that exists in the
+    # installed Codex account instead of the retired synthetic alias.
+    for harness, selected in (('codex', 'gpt-6.2-sol'), ('opencode', 'fixture/gpt-6.2-sol')):
         def transcript(h, sid, marker):
             return read_transcript(herder, socket.gethostname(), h, sid, marker, 'HERDER_TEST_MODEL_OK')
         journeys.append(run_journey(api, transcript, harness, selected, project))
