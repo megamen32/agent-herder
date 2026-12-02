@@ -760,7 +760,7 @@ function registerTools(
       if (route.kind === "deny") throw new Error("Project-scoped session binding could not be verified.");
       return route.kind === "scoped" ? route.adapter : adapters.get("codex");
     },
-    jobs, events, coordination: coordinationNotes, autopilot: { command: input => autopilotSessionCommand(input, canonicalClient) },
+    jobs, events, coordination: coordinationNotes, userMessageDelivery, autopilot: { command: input => autopilotSessionCommand(input, canonicalClient) },
   });
   registerResumeAfterTools(server, resumeAfter, humanRequestsRegistry);
   registerCadenceTools(server, cadence);
