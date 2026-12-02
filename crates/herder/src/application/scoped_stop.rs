@@ -20,6 +20,7 @@ pub mod mcp_stop;
 pub mod mcp_task;
 mod codex_cloud;
 mod codex_cloud_accounts;
+mod codex_cloud_provision;
 pub mod mcp_task_server;
 pub mod migration_quarantine;
 pub mod process_automation;

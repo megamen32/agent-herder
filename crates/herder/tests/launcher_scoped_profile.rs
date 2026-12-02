@@ -3105,6 +3105,7 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     let start = || {
         Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
             .arg("--trusted-owner-profile").arg(&fixture.profile)
+            .env("HOME", &fixture.root)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("HERDER_CODEX_CLOUD_CLI", &codex)
             .env("HERDER_CLAUDE_WEB_CLI", &claude)

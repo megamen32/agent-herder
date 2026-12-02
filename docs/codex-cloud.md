@@ -22,41 +22,32 @@ The launch response gives the task ID and URL. Once tracked, the task survives a
 
 If submission is unconfirmed, check `codex cloud list --json` before submitting again. The existing Claude CLI callback transport cannot reconcile a remote send that succeeded but lost its acknowledgement. Confirmed receipts suppress later sends.
 
-## Add the second and third accounts
+## Import accounts from OmniRoute
 
-Run these commands as the user who runs the native MCP. Complete each device
-login with the corresponding ChatGPT account.
-
-```sh
-install -d -m 700 "$HOME/.codex-cloud-account2" "$HOME/.codex-cloud-account3"
-CODEX_HOME="$HOME/.codex-cloud-account2" "$HOME/.local/bin/codex" login --device-auth
-CODEX_HOME="$HOME/.codex-cloud-account3" "$HOME/.local/bin/codex" login --device-auth
-```
-
-Create the registry on first setup. If it already exists, add the two entries to
-its existing JSON array.
+On the machine running OmniRoute and the native MCP, import the desired account
+through OmniRoute's authenticated Codex auth export. The importer skips the
+default account, preserves existing CLI auth files, and registers the account
+in `codex-cloud-accounts.json`.
 
 ```sh
-config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/agent-herder"
-install -d -m 700 "$config_dir"
-(
-  set -C
-  umask 077
-  python3 -c 'import json, sys; print(json.dumps([{"name": "account2", "codexHome": sys.argv[1]}, {"name": "account3", "codexHome": sys.argv[2]}], indent=2))' \
-    "$HOME/.codex-cloud-account2" "$HOME/.codex-cloud-account3" \
-    > "$config_dir/codex-cloud-accounts.json"
-)
+node --env-file="$HOME/.omniroute/.env" scripts/import-omniroute-codex-cloud.mjs b11f7b1c
 ```
+
+Omit the account prefix to import all active Codex OAuth accounts other than
+the default. OmniRoute manages its own stored login. Import creates a separate
+CLI profile, and subsequent runs preserve any refresh performed by that CLI.
 
 Call `list_codex_cloud_accounts` with `{}` to verify setup. It reports environment
 counts and short account ID prefixes. A null count means discovery was
 inconclusive. A zero count means the account reported no environments. The
 inventory parser uses the Cloud diagnostics emitted by Codex CLI 0.170.
 
-The default account uses `~/.codex`. Launch with `"account": "account2"` to
+The default account uses `~/.codex`. Launch with `"account": "b11f7b1c"` to
 choose that profile explicitly. Automatic selection tries known matches in
-registry order, with the default first, and considers unknown matches if there
-are no confirmed matches. A definite quota or capacity rejection can advance
+registry order, with the default first. If no existing match can run the
+task, Herder checks the GitHub installation, creates a private environment
+with default settings for the exact repo, and submits there. It reports
+connector errors and can continue to the next account. A definite quota or capacity rejection can advance
 to the next confirmed match. A lost or ambiguous submission acknowledgement
 does not trigger another submission. Existing jobs retain the original profile
 path across restarts, so keep that directory available while its tasks run.

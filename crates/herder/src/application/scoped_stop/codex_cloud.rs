@@ -3,6 +3,7 @@
 use super::{
     ScopedAuthority,
     codex_cloud_accounts::{self as profiles, Match, cli},
+    codex_cloud_provision,
 };
 use crate::{
     application::{
@@ -220,25 +221,52 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
         }))
         .await
     };
-    let mut matched = Vec::new();
-    let mut unknown = Vec::new();
-    for (account, result) in candidates {
-        match result {
-            Match::Found(env) => matched.push((account, env, true)),
-            Match::Unknown => unknown.push((account, target.to_owned(), false)),
-            Match::Missing => {}
-        }
-    }
+    let (matched, remaining): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|(_, result)| matches!(result, Match::Found(_)));
+    let mut provisioning = Vec::new();
     let branch = args.branch.map(|branch| format!("--branch={branch}"));
     let attempts = args
         .attempts
         .map(|attempts| format!("--attempts={attempts}"));
     let mut submitted = None;
     let mut quota = false;
-    for (account, environment, verified) in matched.into_iter().chain(unknown) {
-        if quota && !verified {
-            break;
-        }
+    for (account, matched) in matched.into_iter().chain(remaining) {
+        let environment = match matched {
+            Match::Found(env) => env,
+            lookup if repo_lookup.is_some() => {
+                match codex_cloud_provision::ensure(
+                    &account,
+                    repo_lookup.expect("canonical GitHub repo"),
+                )
+                .await
+                {
+                    Ok(env) => env,
+                    Err(failure) => {
+                        provisioning.push(failure.diagnostic(&account.name));
+                        if failure.unknown {
+                            return CallToolResult::structured_error(json!({
+                                "code":failure.code, "effect":"unknown", "provisioning":provisioning
+                            }));
+                        }
+                        if !quota
+                            && matches!(lookup, Match::Unknown)
+                            && matches!(
+                                failure.code,
+                                "cloud_provisioning_auth_unavailable"
+                                    | "cloud_environment_lookup_unavailable"
+                            )
+                        {
+                            target.to_owned()
+                        } else {
+                            continue;
+                        }
+                    }
+                }
+            }
+            Match::Unknown if !quota => target.to_owned(),
+            _ => continue,
+        };
         let env = format!("--env={environment}");
         let mut command = vec!["exec", &env];
         command.extend(branch.as_deref());
@@ -263,14 +291,11 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
         break;
     }
     let Some((id, url, account)) = submitted else {
-        return error(
-            if quota {
-                "cloud_account_quota_exhausted"
-            } else {
-                "cloud_environment_not_found"
-            },
-            "none",
-        );
+        return CallToolResult::structured_error(json!({
+            "code": if quota { "cloud_account_quota_exhausted" } else { "cloud_environment_not_found" },
+            "effect":"none",
+            "provisioning":provisioning
+        }));
     };
     let job = Job {
         url: url.clone(),
@@ -300,7 +325,7 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
             _ => break,
         }
     }
-    let data = json!({"taskId":id,"taskUrl":url,"status":job.status,"tracked":tracked,"account":job.account});
+    let data = json!({"taskId":id,"taskUrl":url,"status":job.status,"tracked":tracked,"account":job.account,"provisioning":provisioning});
     if tracked {
         CallToolResult::structured(data)
     } else {
