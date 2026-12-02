@@ -391,6 +391,9 @@ fn select_route(
         provider: boundary.provider.clone(),
         model: boundary.model.clone(),
     };
+    if boundary.failure == RecoveryFailure::Overloaded {
+        return (native.same_route_retry(target, boundary) == SameRouteRetry::Ready).then_some(saved);
+    }
     let find_alternate = || {
         profile.fallback_routes.iter().find_map(|route| {
             let candidate = RecoveryRoute {
@@ -699,6 +702,11 @@ impl SessionRecovery {
             mode: native.mode(),
             expected_turn: None,
         };
+        let message = if boundary.failure == RecoveryFailure::Overloaded {
+            "Продолжай."
+        } else {
+            RECOVERY_MESSAGE
+        };
         if !attempt.claimed {
             let Some(prepared) = self.authority.prepare(
                 identity,
@@ -706,7 +714,7 @@ impl SessionRecovery {
                 &binding,
                 &scope,
                 &plan,
-                RECOVERY_MESSAGE,
+                message,
                 &task,
                 &now,
                 RETAIN_UNTIL,
@@ -721,7 +729,7 @@ impl SessionRecovery {
                     &binding,
                     &scope,
                     &plan,
-                    RECOVERY_MESSAGE,
+                    message,
                     &now,
                 )?
             {
@@ -750,7 +758,7 @@ impl SessionRecovery {
             &binding,
             &scope,
             plan,
-            RECOVERY_MESSAGE,
+            message,
             &now,
             &handoff,
         )?;
@@ -974,18 +982,19 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
                 reason: "Native recovery policy or quota changed before admission".into(),
             });
         };
-        let router = self.profile.router(
+        let overload = self.boundary.failure == RecoveryFailure::Overloaded;
+        let router = (!overload).then(|| self.profile.router(
             &self.route.provider,
             self.route.model.as_deref(),
             &self.boundary.cwd,
-        );
-        let saved_quota = self.profile.quota(
+        )).flatten();
+        let saved_quota = (!overload).then(|| self.profile.quota(
             native,
             &self.boundary.provider,
             self.boundary.model.as_deref(),
             &self.boundary.cwd,
             reserve,
-        );
+        )).flatten();
         let credential = router.and_then(|_| {
             native.credential(
                 &self.route.provider,
