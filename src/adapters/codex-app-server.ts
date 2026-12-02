@@ -1693,6 +1693,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       return { ok: false, nonRetryable: true, error: "Codex is waiting for approval or user input; coordination was not delivered" };
     }
     for (let attempt = 0; steerActive && session.status === "running" && attempt < 2; attempt++) {
+      if (options.model && options.model !== session.model) {
+        return {ok:false,notSubmitted:true,nonRetryable:true,error:"An active Codex turn cannot change models; send the model override when the thread is idle"};
+      }
       const expectedTurnId = this.activeTurns.get(id);
       if (!expectedTurnId) return { ok: false, nonRetryable: true, error: "Active Codex turn ID could not be verified; coordination was not delivered" };
       let deliveryAttempted = false;
@@ -2381,6 +2384,21 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       if (waiter) { clearTimeout(waiter.timer); waiter.resolve(undefined); this.serviceTierWaiters.delete(sessionId); }
       this.serviceTierUpdates.delete(sessionId);
     }
+  }
+
+  async validateTurnModel(model: string): Promise<void> {
+    if (this.projectRuntimePolicy) {
+      if (model !== this.projectRuntimePolicy.modelId) {
+        throw new Error(`project-scoped Codex is pinned to ${this.projectRuntimePolicy.modelId}`);
+      }
+      return;
+    }
+    const catalog = await this.nativeModelCatalog();
+    if (catalog.some(row => row.model === model || row.id === model)) return;
+    const available = ids(parseCodexModelList({data: catalog}));
+    throw new Error(available.length
+      ? `unknown model ${model}; available: ${available.join(", ")}`
+      : "Codex returned no selectable models");
   }
 
   async changeModel(sessionId: string, model: string): Promise<ControlResult> {

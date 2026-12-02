@@ -844,12 +844,18 @@ export type DeliverResult = Omit<NamedSessionResult, "delivery"> & { sessionStat
 
 /** Apply an explicitly selected model before an idle delivery, never ignore it. */
 export async function selectDeliveryModel(adapter: HarnessAdapter, session: AgentSession, model?: string): Promise<string | null> {
-  if (model === undefined || model === session.model) return null;
+  if (model === undefined) return null;
   if (session.status === "running" || session.status === "needs_input" || session.needsPermission) {
+    if (model === session.model) return null;
     return "The target is active or awaiting permission; its model cannot be changed for this delivery. Continue independent work, then send with the chosen model when it is idle.";
   }
-  if (!adapter.changeModel) return "The target adapter does not support explicit model selection; no message was sent";
   try {
+    if (adapter.validateTurnModel) {
+      await adapter.validateTurnModel(model);
+      return null;
+    }
+    if (model === session.model) return null;
+    if (!adapter.changeModel) return "The target adapter does not support explicit model selection; no message was sent";
     const selected = await adapter.changeModel(session.id, model);
     return selected.ok ? null : selected.error || "Model selection failed; no message was sent";
   } catch (error) { return error instanceof Error ? error.message : String(error); }
@@ -890,7 +896,8 @@ export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, 
     if (modelError) return {...failed(normalized,modelError,"not_attempted"),sessionId:fresh.id,activated:false};
     // A delivery that may wake or start the target parks durably first; the
     // deferred sweeper delivers it if this attempt is interrupted.
-    const pending=activation!=='if_running'
+    const turnModelOverride = Boolean(adapter.validateTurnModel && request.model);
+    const pending=activation!=='if_running' && !turnModelOverride
       ? await parkForDelivery(adapter.type, fresh.id, agentRelayEnvelope(request.message, "deliver"), taskOptions(request, request.message))
       : await withDeferred(fresh.id,agentRelayEnvelope(request.message, "deliver")); const injected=await coordinationNotes.inject(fresh,pending.message);
     if (await sourceHeldNow(request) || await automaticDeliveryHeld(fresh, false, adapter)) return { ...failed(normalized, HUMAN_STOP_MESSAGE, "not_attempted"), sessionId: fresh.id, activated: false };
@@ -905,7 +912,7 @@ export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, 
       if (sent.admissionKind !== "current_turn_context" && pending.ids.length) await deferredMessages.remove(pending.ids);
       return result;
     }
-    if (activation !== 'if_running' && !sent.ok && !sent.nonRetryable && isBusyCodexWriter(fresh.harness, sent.error)) {
+    if (activation !== 'if_running' && !turnModelOverride && !sent.ok && !sent.nonRetryable && isBusyCodexWriter(fresh.harness, sent.error)) {
       await deferredMessages.add(fresh.id, request.message);
       return {ok:true,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:"deferred",activated:false,...normalized,...receipt};
     }

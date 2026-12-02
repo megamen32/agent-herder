@@ -93,6 +93,20 @@ function fakeAdapter(harness: "opencode" | "codex" | "fast-agent", initial: Agen
 }
 
 describe("named session creation and reuse", () => {
+
+  it("uses the native turn model on an existing named Codex session", async () => {
+    const cwd = await workspace();
+    const existing = {...session("existing", "review", cwd, "codex"), model: "gpt-6.2-astra"};
+    const fake = fakeAdapter("codex", [existing]);
+    Object.assign(fake.adapter, {validateTurnModel: async () => {}});
+    fake.adapter.changeModel = async () => ({ok:false,error:"Requested model was not confirmed by Codex"});
+    const result = await deliverNamedSession(new Map([["codex",fake.adapter]]), {
+      harness:"codex", name:"review", cwd, message:"Run the next turn", model:"gpt-6.2-sol", activation:"always",
+    });
+    expect(result).toMatchObject({ok:true,sessionId:existing.id,created:false});
+    expect(fake.deliveries).toMatchObject([{id:existing.id,options:{model:"gpt-6.2-sol"}}]);
+  });
+
   it.each(["create", "resume", "deliver"] as const)("preserves created but unverified session in %s without a prompt", async (entry) => {
     const cwd = await workspace();
     const fake = fakeAdapter("opencode");

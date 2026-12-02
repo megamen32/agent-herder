@@ -817,7 +817,8 @@ async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown)
     // A delivery that may wake or start the target parks durably first, so an
     // interrupted job never loses the message; current-turn-only delivery keeps
     // its no-deferred-debt contract.
-    const pending = activation !== "if_running"
+    const turnModelOverride = Boolean(found.adapter.validateTurnModel && parsed.model);
+    const pending = activation !== "if_running" && !turnModelOverride
       ? await parkForDelivery(fresh.harness, fresh.id, deliveredMessage, taskOptions(parsed, parsed.message))
       : await withDeferred(fresh.id, deliveredMessage);
     const injected = await compactAutomaticMessage(await coordinationNotes.inject(fresh, pending.message), parsed.message);
@@ -833,7 +834,7 @@ async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown)
     if (!sent.ok && sent.admitted && sent.nonRetryable) {
       return JSON.stringify({ok:false,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"accepted_failed",activated:false,admitted:true,nonRetryable:true,error:sent.error||"Native turn failed after prompt admission"});
     }
-    if (activation !== 'if_running' && !sent.ok && !sent.nonRetryable && isBusyCodexWriter(fresh.harness, sent.error)) {
+    if (activation !== 'if_running' && !turnModelOverride && !sent.ok && !sent.nonRetryable && isBusyCodexWriter(fresh.harness, sent.error)) {
       await deferredMessages.add(fresh.id, await compactAutomaticMessage(deliveredMessage));
       return JSON.stringify({ok:true,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"deferred",activated:false});
     }
