@@ -9,6 +9,7 @@ import { handleSaveMessageToFile } from "../mcp-tools/handlers.js";
 
 import { awaitCompletion } from "../session-completion.js";
 import type { HarnessAdapter } from "../types/index.js";
+import type { UserMessageDelivery } from "../user-message-delivery.js";
 
 const jobSchema = z.object({
   id: z.string(), kind: z.string(), state: z.string(), createdAt: z.string(), updatedAt: z.string(),
@@ -44,6 +45,7 @@ export function registerControlPlaneTools(server: McpServer, deps: {
   jobs: HerderJobRegistry;
   events: HerderEventBus;
   coordination: CoordinationNoteStore;
+  userMessageDelivery?: UserMessageDelivery;
   /** Per-session Autopilot control; harnesses without a native Stop hook need it. */
   autopilot?: {
     command: (input: { command: "on" | "off" | "status"; harness: string; sessionId: string; cwd?: string }) => Promise<Record<string, unknown>>;
@@ -84,6 +86,12 @@ export function registerControlPlaneTools(server: McpServer, deps: {
     inputSchema: z.object({ jobId: z.string().min(1) }),
     outputSchema: z.object({ job: jobSchema.nullable() }),
   }, async (args) => structuredResult({ job: jobs.cancel(args.jobId) }));
+
+  if (deps.userMessageDelivery) server.registerTool("delivery_status", {
+    description: "Read the durable delivery receipt for an existing inputId. Returns null when no delivery receipt is recorded.",
+    inputSchema: z.object({ inputId: z.string().trim().min(1).max(512) }),
+    outputSchema: z.object({ receipt: z.unknown().nullable() }),
+  }, async (args) => structuredResult({ receipt: deps.userMessageDelivery!.getByInputId(args.inputId) }));
 
   server.registerTool("session_await", {
     description: "Wait for any watched native Codex thread to finish a turn. Omit afterSequence for current status, then pass the returned cursor. Set includeMessages:true to also receive session message updates. A timeout returns completion:null without a message. On truncated replay, read current status.",

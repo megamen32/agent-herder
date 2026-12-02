@@ -504,6 +504,11 @@ export class UserMessageDelivery {
     return job ? this.receipt(job, inputId) : null;
   }
 
+  getByInputId(inputId: string): UserMessageReceipt | null {
+    const job = this.jobs.findDurableDeliveryByInputId<SendMessageResult>(inputId);
+    return job ? this.receipt(job, inputId) : null;
+  }
+
   async reconcile(harness: string, sessionId: string, inputId: string, routedAdapter?: HarnessAdapter): Promise<UserMessageReceipt | null> {
     const receipt = this.get(harness, sessionId, inputId);
     const job = receipt?.job;

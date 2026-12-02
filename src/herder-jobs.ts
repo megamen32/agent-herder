@@ -117,6 +117,16 @@ export class HerderJobRegistry {
     return job ? publicJob(job.record as HerderJob<T>) : null;
   }
 
+  findDurableDeliveryByInputId<T = unknown>(inputId: string): HerderJob<T> | null {
+    for (const { record } of this.jobs.values()) {
+      if (!record.durableOnce || !record.kind.startsWith("Доставка сообщения")) continue;
+      const result = record.result as { inputId?: unknown } | undefined;
+      const inputFromKey = record.onceKey?.startsWith("user-message\0") ? record.onceKey.split("\0").at(-1) : undefined;
+      if (result?.inputId === inputId || inputFromKey === inputId) return publicJob(record as HerderJob<T>);
+    }
+    return null;
+  }
+
   /** Keep an edited, not-yet-submitted human message bound to its original job. */
   replaceWaitingFingerprint(id:string,expected:string,replacement:string):void {
     const job=this.jobs.get(id);
