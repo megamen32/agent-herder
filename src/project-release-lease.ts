@@ -46,6 +46,7 @@ const sameOwner = (a: ReleaseOwner, b: ReleaseOwner) => a.hostId === b.hostId
   && a.nativeSessionId === b.nativeSessionId
   && JSON.stringify(processKey(a.process)) === JSON.stringify(processKey(b.process));
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+const targetLockKey = (target: { fleetDir: string; unit: string }) => hash(`${target.fleetDir}\0${target.unit}`);
 const publicLease = (lease: StoredLease): ReleaseLease => {
   const { tokenHash: _, queueId: _id, ...safe } = lease; return safe;
 };
@@ -82,7 +83,7 @@ export class ProjectReleaseLeaseStore {
    * taking its OS lock, so no admitted mutation can race initial admission. */
   private deploying(lease?: Pick<ReleaseLease, "deploymentTarget">): boolean {
     if (!lease?.deploymentTarget) return false;
-    const path = join(dirname(this.file), "deploy-unit-" + hash(lease.deploymentTarget.unit) + ".lock");
+    const path = join(dirname(this.file), "deploy-unit-" + targetLockKey(lease.deploymentTarget) + ".lock");
     const result = execFileSync("python3", ["-c", [
       "import os,fcntl,sys",
       "fd=os.open(sys.argv[1],os.O_CREAT|os.O_RDWR,0o600)",

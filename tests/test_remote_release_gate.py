@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 FLEET = Path(__file__).resolve().parents[1] / "deploy/fleet"
 sys.path.insert(0, str(FLEET))
-from remote_release_gate import Authority, Frames, ProtocolError, RemoteReleaseGate, run_authorized_ssh
+from remote_release_gate import Authority, Frames, ProtocolError, RemoteReleaseGate, run_authorized_ssh, target_lock_key
 from deployment_config import validate_node, descriptor_digest
 from deployment_fixture import LINUX_NODE
 
@@ -158,6 +158,11 @@ class RemoteTests(unittest.TestCase):
             other = RemoteReleaseGate(self.c, LoopFrames(Authority(FakeGate(), self.c)))
             with self.assertRaises(BlockingIOError):
                 with other: pass
+
+    def test_target_lock_separates_same_unit_on_different_fleet_dirs(self):
+        first = {"fleetDir": "/srv/release-authority/server-44", "unit": "agent-herder-fleet.service"}
+        second = {"fleetDir": "/srv/release-authority/server-88", "unit": "agent-herder-fleet.service"}
+        self.assertNotEqual(target_lock_key(first), target_lock_key(second))
     def test_revision_and_cleanup_drift_refuse(self):
         with self.remote as r:
             self.config.write_text(json.dumps({"hostId": self.c["hostId"], "sourceSha": "3"*40}))

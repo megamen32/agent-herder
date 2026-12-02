@@ -1,31 +1,5 @@
 # Обнаруженные дефекты
 
-## 2026-11-28: scoped tools/list на follower GPTAdmin не видит локальный child
-
-- **Симптом.** Автозапуск Agent Herder на server100 проходил initialize, но tools/list возвращал `child schema owner unavailable` с `peer destination does not own the requested local executor`. Установленный GPTAdmin: build1180, commit61ce0778, режим owner_local; server100 follower, writer44.
-- **Воспроизведение.** Штатный защищённый availability credential и `POST http://127.0.0.1:9001/server/shell-roomhacker-server-100-agentherder/mcp` с tools/list. Прямой `POST /mcp-relay/tools` с `X-Gptadmin-Node-Hop: 1` и target `mcp:shell:roomhacker-server-100:AgentHerder` также возвращает502. Учётные данные в журнал не выводятся.
-- **Причина.** Локальный approved/pinned executor в registry_state.json на100 не содержит mcp_agents. `quorumLocalChildSchemaRequest` требует child в локальном exposed catalog. Полученный от writer запрос схемы поэтому снова отправляется writer, где защитный guard правильно отказывает: writer не владеет executor100. Физический s100-node endpoint ведёт на правильный узел, это подтверждено совпадающим node_id в /healthz.
-- **Локальное исправление Herder.** Boot helper использует штатный `/mcp` → `exec` → `control:roomhacker-server-100.mcp_tools(ref=AgentHerder)`. Тем же availability credential этот путь возвращает полный каталог установленного Rust child; проверяются завершённый ответ, полнота схемы и обязательные discover/session/stop. Guards, политика доступа и GPTAdmin runtime не меняются.
-- **Открытая задача GPTAdmin.** Согласовать авторизованный каталог локального embedded executor с классификацией forwarded child schema. Исправление самого scoped маршрута требует отдельного изменения и релиза GPTAdmin; не ослаблять проверку physical owner.
-
-## 2026-11-20 — тестовый набор Agent Herder красный вне изменений лимита Codex
-
-- **Симптом.** `npx vitest run --root . --config vitest.config.ts` в рабочем дереве `codex/native-autorecovery` падает во многих файлах, не связанных с лимитом Codex: `tests/planner-route-notice.test.ts` (5), `tests/codex-resume-receipt.test.ts` (9), `tests/autopilot-core.test.ts` (17), `tests/unfinished-session-launcher-title-idempotence.test.ts` (10), `tests/recovery-admission.test.ts` (9) и другие.
-- **Воспроизведение.** Выполнить команду выше в `/home/roomhacker/.codex/worktrees/codex-autorecovery/agent-herder` без изменений в `src/` и `tests/codex-*.test.ts` (проверено через `git stash`): падает тот же набор файлов и то же число тестов (48 файлов, 239 тестов).
-- **Контекст.** Обнаружено при проверке исправления лимита Codex: зелёными остаются только изменённые файлы, полный набор был красным до изменений. Не использовать полный прогон как критерий приёмки этого исправления; сравнивать состав падений до и после.
-
-## 2026-11-20 — устаревшая фикстура теста отказа лимита не доходила до проверки отказа
-
-- **Симптом.** `tests/codex-quota-guard.test.ts` («a refused resume is not submitted and must not be replayed») падал: `resumeSession` отказывал раньше проверки лимита с «Codex thread resume requires a saved model provider», потому что фикстура не отдавала сохранённый провайдер треда.
-- **Воспроизведение.** Запустить `npx vitest run --root . --config vitest.config.ts tests/codex-quota-guard.test.ts` на вершине `2567f2fe` без правок: тест падает с ожиданием `notSubmitted:true`, а фактически приходит ошибка провайдера.
-- **Контекст.** Обнаружено при исправлении области лимита для кастомного провайдера; поведение продукта (отказ без сохранённого провайдера) намеренное, исправлена фикстура теста.
-
-## 2026-11-20 — пустые служебные ссылки Codex ломали `git fetch` общего репозитория
-
-- **Симптом.** `git fetch origin main` в общем checkout Agent Herder завершался с `fatal: bad object refs/codex/turn-diffs/captures/…/base` и «не отправил все необходимые объекты», из-за чего проверка главной ветки релиза (`deploy/fleet/main_guard.py`) не могла обновить `origin/main` и отказывала в выкатке.
-- **Воспроизведение.** Проверить размер файлов ссылок: `.git/refs/codex/turn-diffs/captures/1795141019370/51b4951b-d158-446b-b18d-24ed902d0229/base` и `.git/refs/codex/turn-diffs/captures/1795141275506/752c0047-1b11-474f-91b2-f09ca8219b99/base` были пустыми файлами нулевой длины, созданными 20.11 в 05:16 и 05:21.
-- **Контекст.** Обнаружено при выкатке исправления лимита Codex. Пустые файлы ссылок удалены (данных в них не было), после этого `git fetch origin +refs/heads/main:refs/remotes/origin/main` проходит. Остальные 14 ссылок `refs/codex/turn-diffs/*` сохранены.
-
 ## 2026-11-16 — wrapper session_info не повторяет прямой MCP readback
 
 - **Симптом:** подключённый wrapper-вызов mcp__agent_herder__session_info для существующей OpenCode-сессии ses_eac7ce778ffeFIOQrMsi8BFRzl возвращает fleet_session_native_not_ready.
@@ -33,43 +7,27 @@
 - **Фактический результат:** тот же запрос через обычный Streamable HTTP MCP-клиент к установленному 127.0.0.1:18787/mcp успешно возвращает session.id с exact ses_; поиск по этому идентификатору также возвращает ту же сессию.
 - **Контекст:** live Herder и installed artifact работают; проблема относится к wrapper-маршруту/его native-readiness preflight. До отдельного исправления не использовать ошибку wrapper как доказательство отсутствия сессии.
 
-## 2026-11-20 — автономные Rust-фикстуры ChatGPT и Z.ai теряют контекст crate
-
-На ревизии `ec29cc62` команды `cargo check --manifest-path acceptance/native/chatgpt/Cargo.toml` и `cargo check --manifest-path acceptance/native/z-ai/Cargo.toml` завершаются с `too many leading super keywords`. Оба манифеста используют модуль адаптера как корень отдельной библиотеки, хотя модуль импортирует `super::cdp` и зависимости основного crate. Сбой воспроизведён на исходной ревизии при проверке браузерных адаптеров. Их модульные тесты доступны через `cargo test --manifest-path crates/herder/Cargo.toml --lib`.
-
-## 2026-11-20 — периодический отказ запуска фикстуры Codex при параллельных тестах
-
-При запуске `cargo test --locked --offline --manifest-path crates/herder/Cargo.toml -j 5` на Linux тест `adapters::codex::create::tests::invalid_key_is_definitely_not_sent_by_both_ports` однажды завершился с `ExecutableFileBusy (ETXTBSY)`. Сбой возник в `fake_create_control` в `crates/herder/src/adapters/codex/create.rs` при запуске только что записанного `fake-codex`, до проверки пустого ключа. На том же рабочем дереве тест проходил и раньше. Детерминированного воспроизведения пока нет.
-
-## 2026-11-20 — Git не читает историю по всем ссылкам в checkout Agent Herder
-
-При проверке браузерных адаптеров команда `git log --all -1 --oneline` дважды завершилась с `fatal: bad object refs/codex/turn-diffs/captures/1795141019370/51b4951b-d158-446b-b18d-24ed902d0229/base`. В том же рабочем дереве команда `git log -1 --oneline HEAD` прочитала текущий коммит.
-
 ## 2026-11-20 — незавершённая подготовка слота Broker удерживает окно выпуска
 
 - После ошибки `pip check` в защищённом выпуске Account Broker контроллер оставил `occupancyState=unknown` и `reconcileRequired=true`. Кандидат green не запускался. Журнал переключения подтверждает, что текущий blue обслуживает запросы в состоянии `committed`.
 - Это воспроизводится при ошибке подготовки до `switch` внутри `BrokerReleaseGuard`. После завершения процесса попытки закрыть ту же аренду контроллер отклоняет, пока нет подтверждения результата.
 - После истечения аренды при свободной блокировке цели установленный Herder показал `stale_unknown`. Обычный `acquire` перенёс прежнюю запись в карантин и выдал новую аренду для выпуска Broker. Проверки перед продолжением описаны в [жизненном цикле выпуска](docs/canonical-release-cutover.md#effect-lifetime).
 
-## 2026-11-20 — плавающий отказ CI на чтении квоты перед мутацией в fleet owner transport
+## 2026-11-20 — Installed Vibe functional smoke — isolated_browser_fixture_unverified
 
-- **Симптом:** в CI-шаге `Verify peer transport, owner authentication, and process generation` тест `tests/harness-mesh-fleet-owner-http-transport.test.ts` → `sends one create with exact digest and does not replay a lost response` иногда завершается с `expected 'fleet_node_info' to be 'model_quotas'`.
-- **Расположение:** `tests/harness-mesh-fleet-owner-http-transport.test.ts:146`. Тест ждёт, пока защита прочитает квоту получателя (`model_quotas`), но успевает прочитать предыдущий вызов (`fleet_node_info`).
-- **Воспроизведение:** детерминированного воспроизведения нет. На ревизии `d25dcbed` (`origin/main`) файл теста и его зависимости не менялись: десять последовательных локальных прогонов этого файла прошли. В CI тот же коммит прошёл routing при повторном запуске.
-- **Контекст:** поверхность TypeScript (`src/**`, `tests/**`) в ветке `codex/rust-chatgpt-zai-adapters` побайтово совпадает с `origin/main`, поэтому дефект не связан с Rust-адаптерами ChatGPT и Z.ai. Ошибка указывает на гонку порядка вызовов в самом тесте, а не на изменение поведения транспорта.
+На push в main задача Fleet session routing / Installed Vibe functional smoke завершилась с кодом 1, сборщик вернул FAIL при проверке изолированного браузерного стенда. Воспроизведение — запустить штатную проверку установленного Vibe либо прочитать результаты запусков GitHub Actions 44746778727 (f1a31b7e) и 44760213302 (08dc81c2). В обоих случаях совпали код ошибки и ревизия тестируемого дерева с запрошенной ревизией. Обнаружено при выпуске исправления истории Codex.
 
+## 2026-11-22. Herder отклоняет доставку в VPN-сессию Codex после более позднего пользовательского ввода
 
-## 2026-11-20 — CI-шаг маршрутизации флота изредка падает без связи с изменением
+На `roomhacker-server-100` в проходах надзора около 22:26 и 22:42 МСК Herder сообщил, что VPN-чат явно остановлен, при попытке направить текущую работу. В те же интервалы Codex выполнял ходы в сессии `01a20315-99a2-7a32-8ca0-8e18081273ee` (рабочий каталог `/home/roomhacker/apps/vpn-panel`). Исходный RPC отказа и источник принятого им решения ещё требуют подтверждения.
 
-- **Симптом:** в CI-шаге `Verify peer transport, owner authentication, and process generation` тест `tests/harness-mesh-fleet-owner-http-transport.test.ts` → «sends one create with exact digest and does not replay a lost response» падает с `expected 'fleet_node_info' to be 'model_quotas'`. Guard читает квоту получателя перед мутацией, но тест успевает прочитать последний вызов раньше, чем появится чтение квоты.
-- **Воспроизведение:** нагрузка на раннере тестовом шаге; локальный прогон того же файла 10 раз подряд проходит.
-- **Контекст:** этот шаг падал и на `main` (`d25dcbed`), то есть до текущей работы. Ветка `codex/rust-chatgpt-zai-adapters` не меняет ни одного файла TypeScript в `src/**` и `tests/**` относительно `origin/main`, поэтому её код не может быть причиной. Повторный прогон того же коммита в CI проходит. Считать единичный отказ этого шага флейком и не повторять тест ради «красного» статуса.
+- В `~/.local/state/agent-herder/human-stops.json` у этой сессии сохранены `active: true`, `reason: interrupted` и `turnId: 01a203b3-7618-7a31-ae9a-b777fa53c466`. В нативном журнале ровно этому ходу соответствует `turn_aborted` в `2026-11-22T14:40:34.959Z`.
+- В `14:41:02.186Z` в том же журнале записано сообщение с ролью `user` и текстом «делай». В `19:38:08.841Z` начался другой ход `01a204c4-1429-7b02-832b-acf962cc7fc6`. После него в истории есть новые пользовательские сообщения, а также отдельное служебное уведомление субагента. Происхождение событий следует проверять по нативным данным.
+- Нативный источник: `~/.codex/sessions/2026/11/22/rollout-2026-11-22T14-47-56-01a20315-99a2-7a32-8ca0-8e18081273ee.jsonl`. Последний из проверенных ходов завершился в `20:03:31Z`. Идентификатор прохода надзора: `2a175a09-8d1c-8333-9be1-8f0d5912d3e8`.
+- Для диагностики сопоставить область и источник ограничения в установленном владельце сессии с причиной отказа. Проверить обработку более позднего человеческого ввода, перезапуска и повторной доставки. Статус `running` сам по себе не снимает Stop. Активный глобальный или унаследованный Stop, а также остановка без нового подтверждённого ввода должны соблюдаться. Первопричина открыта.
 
+- **Второе воспроизведение (22.11, ~23:16 UTC):** у сессии `01a1f6c1-bb22-7040-b11f-e449318cfc41` (`shared-native-recovery/agent-herder`) в `human-stops.json` осталась `active:true` и `reason:interrupted` для хода `01a1fe8e-023f-7462-b356-5da85eed1159` от `2026-11-21T14:41:25Z`. После этого было новое прямое сообщение пользователя про самостоятельное Chrome-расширение Herder без runtime bezbrowser, ответ агента завершён `2026-11-22T23:12:46Z`. Но `agent_herder.deliver` с `activation:always` вернул `delivery:not_attempted` и «Чат явно остановлен. Автопродолжение заблокировано». Ограничение вручную не снимали. Проверить в регрессии различие старого `interrupted`, нового подлинного ввода человека и независимого позднего Stop; не считать нативный `idle/running` доказательством снятия Stop.
 
-## 2026-11-28 — Rust-тест каталога расходится со списком действий sessions
+## Trim cross-device rollback copy leaves release_move_destination_conflict
 
-В базовой версии ветки hx/claude тест в crates/herder/src/mcp/catalog.rs перечисляет для sessions только list, а схема также публикует inventory. Воспроизведение из корня проекта — `cargo test --manifest-path crates/herder/Cargo.toml --lib discovery_and_dispatch_agree_on_all_action_branches`. Проверка падает на сравнении множеств действий. Обнаружено при проверке адаптера Claude.
-
-## 2026-12-01 — сбой теста повторного create_with_prompt
-
-При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
+On server-100, the release catalog and its rollback directory are on different filesystems. Guarded trim of the inactive 794013cc bundle into a fresh rollback subdirectory under 0eda7a3f copied bytes, then reported `release_move_destination_conflict` while the source still existed. The selector did not change. A second trim on the catalog filesystem archived the release with rename. See `herder-artifacts/guard-diag/wake-trim.log` and `wake-trim-local.log`.

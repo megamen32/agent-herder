@@ -1,6 +1,7 @@
 ## Состояние проекта
 
-Перед работой прочитай [текущее состояние Agent Herder](docs/AGENT-HERDER-CURRENT-STATE.md). Сверяй установленную версию и сохранённые результаты перед повторной проверкой.
+Перед новой задачей сначала прочитать [docs/AGENT-HERDER-CURRENT-STATE.md](docs/AGENT-HERDER-CURRENT-STATE.md). Там зафиксированы закрытые OpenCode VS01–VS07, текущие незакрытые adapter/cross-host proofs, правило исходов операций и найденные предыдущие сессии. Не назначать закрытый срез заново без новой причины.
+
 
 
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:begin -->

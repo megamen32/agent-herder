@@ -19,6 +19,11 @@ import main_guard
 from deployment_config import validate_node, verify_descriptor, descriptor_digest
 
 
+def target_lock_key(target):
+    value = target["fleetDir"] + "\0" + target["unit"]
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
 def deployment_target(node):
     return dict(validate_node(node)["authorityTarget"])
 
@@ -161,7 +166,7 @@ class RemoteReleaseGate:
         lock_root = Path(os.environ.get("AGENT_HERDER_RELEASE_LEASES",
                          str(Path.home() / ".local/state/agent-herder/project-release-leases.json"))).parent
         lock_root.mkdir(parents=True, exist_ok=True)
-        key = hashlib.sha256(self.contract["unit"].encode()).hexdigest()
+        key = target_lock_key(self.contract)
         self.fd = os.open(lock_root / ("deploy-unit-" + key + ".lock"),
                           os.O_CREAT | os.O_RDWR, 0o600)
         try:

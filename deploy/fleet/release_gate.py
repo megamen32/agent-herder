@@ -19,6 +19,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import main_guard  # noqa: E402
 
 
+def target_lock_key(target):
+    value = target["fleetDir"] + "\0" + target["unit"]
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
 def release_occupancy_enabled():
     """Read the owner-controlled runtime circuit breaker.
 
@@ -276,7 +281,7 @@ class ReleaseGate:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if self.target is not None:
                 # Different project aliases must still serialize the actual service.
-                target_key = hashlib.sha256(self.target["unit"].encode()).hexdigest()
+                target_key = target_lock_key(self.target)
                 target_path = self.state_path.parent / ("deploy-unit-" + target_key + ".lock")
                 self.target_fd = os.open(target_path, os.O_CREAT | os.O_RDWR, 0o600)
                 fcntl.flock(self.target_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

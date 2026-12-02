@@ -28,6 +28,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def target_lock_key(target):
+    return digest((target["fleetDir"] + "\0" + target["unit"]).encode())
+
+
 def encoded(value):
     return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
@@ -233,11 +237,11 @@ def ledger_barrier(ledger):
 @contextmanager
 def other_effect_locks(ledger, state, mappings, own_project, own_target):
     paths = {ledger.parent / ("deploy-" + digest(project.encode()) + ".lock") for project in state["projects"]}
-    paths |= {ledger.parent / ("deploy-unit-" + digest(m["deployment_target"]["unit"].encode()) + ".lock")
+    paths |= {ledger.parent / ("deploy-unit-" + target_lock_key(m["deployment_target"]) + ".lock")
               for m in mappings if m.get("deployment_target")}
     paths.discard(ledger.parent / ("deploy-" + digest(own_project.encode()) + ".lock"))
     if own_target:
-        paths.discard(ledger.parent / ("deploy-unit-" + digest(own_target["unit"].encode()) + ".lock"))
+        paths.discard(ledger.parent / ("deploy-unit-" + target_lock_key(own_target) + ".lock"))
     descriptors = []
     try:
         for path in sorted(paths):
