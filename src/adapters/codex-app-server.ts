@@ -2459,13 +2459,13 @@ export class CodexAppServerAdapter implements HarnessAdapter {
 
   async listModels() { return ids((await this.readModelCatalog()).models); }
 
-  private async chooseTaskSettings(model: string | undefined, options: TaskOptions, text: string, useDefault = false, threadId?: string) {
+  private async chooseTaskSettings(model: string | undefined, options: TaskOptions & { model?: string }, text: string, useDefault = false, threadId?: string) {
     const task = options.taskClass ?? classifyTask(text);
     // A plain legacy send has no caller-selected policy input. Keep its
     // admission path free of model discovery so quota and transport failures
     // are decided before any auxiliary native RPC. Classified or explicit
     // requests still load capabilities for the effort/tier policy.
-    const needsCapabilities = options.taskClass !== undefined || options.reasoningEffort !== undefined
+    const needsCapabilities = options.model !== undefined || options.taskClass !== undefined || options.reasoningEffort !== undefined
       || options.serviceTier !== undefined || options.latencySensitive === true;
     if (!needsCapabilities) return chooseSettings(options, task, undefined, false);
     // A pinned project lifecycle operation without task settings needs no discovery RPC.
@@ -2475,6 +2475,10 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
     const catalog = await this.nativeModelCatalog().catch(() => []);
     const capability = model ? catalog.find(row => row.model === model || row.id === model) : useDefault ? catalog.find(row => row.isDefault) : undefined;
+    if (options.model && !capability) {
+      const available = ids(parseCodexModelList({data: catalog}));
+      if (available.length) throw new Error(`unknown model ${options.model}; available: ${available.join(", ")}`);
+    }
     const candidate = chooseSettings(options, task, capability, true);
     if (candidate.serviceTier === "normal") return candidate;
     const operation = threadId ? "turn/start" : "thread/start";

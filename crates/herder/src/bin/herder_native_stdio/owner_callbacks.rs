@@ -167,13 +167,13 @@ mod callback_tests {
         let outcomes: Vec<_> = terminal_turns(&thread, &retries).iter()
             .map(|turn| cloud_message("probe", "child", turn)).collect();
         assert_eq!(outcomes, [
-            "FAILED (server_overloaded): Selected model is at capacity. [redacted]",
-            "turn failed with capacity, herder retrying (attempt 1)",
-            "FAILED (failed): another failure",
-            "Codex probe (child) finished after retry: done",
-            "FAILED (interrupted): interrupted",
-            "FAILED (aborted): aborted",
-            "Codex probe (child) completed without an assistant response",
+            "[herder callback] Codex probe (child) outcome=failed: FAILED (server_overloaded): Selected model is at capacity. [redacted]",
+            "[herder callback] Codex probe (child) outcome=retrying: turn failed with capacity, herder retrying (attempt 1)",
+            "[herder callback] Codex probe (child) outcome=failed: FAILED (failed): another failure",
+            "[herder callback] Codex probe (child) outcome=completed: finished after retry: done",
+            "[herder callback] Codex probe (child) outcome=interrupted: FAILED (interrupted): interrupted",
+            "[herder callback] Codex probe (child) outcome=interrupted: FAILED (aborted): aborted",
+            "[herder callback] Codex probe (child) outcome=completed: completed without an assistant response",
         ]);
     }
 }
@@ -255,7 +255,7 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                     let mut core = CompletionCore::new(writer, now);
                     match core.accept_payload(&event, json!({"message":message})) {
                         Ok(Admission::Accepted | Admission::Duplicate) => {
-                            core.acquire_lease(&event, 120_000).ok()
+                            core.acquire_lease(&event, if is_claude_web(&parent) { 600_000 } else { 120_000 }).ok()
                         }
                         _ => None,
                     }

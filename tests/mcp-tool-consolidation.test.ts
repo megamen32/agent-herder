@@ -76,7 +76,12 @@ describe("consolidated MCP facades preserve native semantics", () => {
     connections.push({ client, server });
     await server.connect(serverTransport);
     await client.connect(clientTransport);
-    const names = (await client.listTools()).tools.map(tool => tool.name);
+    const listed = (await client.listTools()).tools;
+    const names = listed.map(tool => tool.name);
+    expect(listed.find(tool => tool.name === "resume_after")?.inputSchema.anyOf).toEqual(expect.arrayContaining([
+      expect.objectContaining({ properties: expect.objectContaining({ action: { type: "string", const: "wait" }, delayMs: expect.anything() }) }),
+      expect.objectContaining({ properties: expect.objectContaining({ action: { type: "string", const: "wait" }, dependencies: expect.anything() }) }),
+    ]));
     expect(names).toEqual(expect.arrayContaining(["model", "stop", "rename", "resume_after", "cadence", "cdp_chat", "cdp_archive", "deliver"]));
     for (const old of ["list_models", "change_model", "stop_agent", "rename_session", "resume_after_status", "cdp_send_message", "cdp_export_chat", "send_message"]) {
       expect(names).not.toContain(old);

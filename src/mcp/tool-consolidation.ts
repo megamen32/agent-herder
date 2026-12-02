@@ -193,12 +193,12 @@ function validationGuidance(name: string, selector: Selector, entries: Entry[], 
   return `Invalid ${name} ${selector}=${String(args[selector])}: ${details || "arguments do not match the selected operation."}${hint}`;
 }
 
-function withSelector(schema: z.ZodType, fields: Record<string, z.ZodType>): z.ZodType {
-  if (schema instanceof z.ZodObject) return schema.safeExtend(fields);
+function withSelector(schema: z.ZodType, fields: Record<string, z.ZodType>): z.ZodType[] {
+  if (schema instanceof z.ZodObject) return [schema.safeExtend(fields)];
   // resume_after has two independent, super-refined input variants. Keep
   // BOTH validators rather than projecting a weaker combined shape.
   if (schema instanceof z.ZodUnion) {
-    return joinedSchema(schema.options.map(option => withSelector(option as z.ZodType, fields)));
+    return schema.options.flatMap(option => withSelector(option as z.ZodType, fields));
   }
   throw new Error("Unsupported tool schema for consolidation");
 }
@@ -292,7 +292,7 @@ export function withToolConsolidation(
     if (entries.length === 0) continue;
     const canonical = captured.get(family.name);
 
-    const branches: z.ZodType[] = entries.map(({ choice, captured: entry }) => {
+    const branches: z.ZodType[] = entries.flatMap(({ choice, captured: entry }) => {
       const fields: Record<string, z.ZodType> = { [family.selector]: family.name === "session_info" && choice.value === "agent" ? z.literal("agent").optional() : z.literal(choice.value) };
       if (choice.async !== undefined) {
         fields.async = choice.async ? z.literal(true) : z.literal(false).optional();
@@ -310,7 +310,7 @@ export function withToolConsolidation(
       if (family.choices.some(choice => choice.async !== undefined) && family.selector !== "async") {
         forbidden.async = z.never().optional();
       }
-      branches.push(withSelector(canonical.schema, forbidden));
+      branches.push(...withSelector(canonical.schema, forbidden));
     }
     const inputSchema = joinedSchema(branches, input => validationGuidance(family.name, family.selector, entries, input));
     const callback = async (input: unknown, context: unknown) => {

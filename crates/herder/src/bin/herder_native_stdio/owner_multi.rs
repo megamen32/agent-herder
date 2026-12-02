@@ -244,6 +244,11 @@ impl ServerHandler for MultiOwner {
             {
                 return self.route_native_reference(request, ctx).await;
             }
+            if request.name.as_ref() == "automation"
+                && herder::application::claude_web_parent::cloud_wait_session(session).is_some()
+            {
+                return self.bindings[0].server.call_tool(request, ctx).await;
+            }
             let Ok(binding) = self.by_session(session) else { return Ok(denied("session_unavailable")); };
             return binding.server.call_tool(request, ctx).await;
         }

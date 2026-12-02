@@ -17,6 +17,7 @@ import { z } from "zod";
 
 import type { CommonSettingsNodeService } from "./node-service.js";
 import { redactCommonSettingsConflicts } from "./node-state.js";
+import { redactCommonDocument } from "./document.js";
 
 /** The answer of a tool of the common settings. */
 function answer(payload: Record<string, unknown>): {
@@ -54,7 +55,7 @@ export function registerCommonSettingsTools(server: McpServer, deps: { service: 
       optIn: status.optIn,
       appliedRevision: status.appliedRevision,
       appliedAt: status.appliedAt,
-      document: document ?? null,
+      document: document ? redactCommonDocument(document) : null,
     });
   });
 
