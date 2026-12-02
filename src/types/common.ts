@@ -441,6 +441,8 @@ export interface HarnessAdapter {
   readonly type: HarnessType;
   /** Human-readable name */
   readonly name: string;
+  /** Validate a model that the transport can apply atomically on the next turn. */
+  validateTurnModel?(model: string): Promise<void>;
   /** Native controls exposed by this transport. */
   readonly controlCapabilities?: Partial<HarnessCapabilities>;
   /** Runtime dispatch/delivery capabilities declared by the adapter file. */

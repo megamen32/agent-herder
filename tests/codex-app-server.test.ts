@@ -23,6 +23,19 @@ import { IntegratorSessionBindingStore } from "../src/integrator-session-binding
 import { ALWAYS_FORBIDDEN_ENV } from "../src/web/settings-harness-env.js";
 import { setTimeout as delay } from "node:timers/promises";
 
+it("lists only native Codex models in an unknown-model delivery error", async () => {
+    const adapter = new CodexAppServerAdapter({ codexBin: process.execPath, cwd: process.cwd() });
+    Object.assign(adapter, {nativeModelCatalog: async () => [
+      {id:"gpt-6.2-sol",model:"gpt-6.2-sol"},
+      {id:"omniroute/fixture/model",model:"omniroute/fixture/model"},
+      {id:"gpt-6.2-astra",model:"gpt-6.2-astra"},
+    ]});
+    await expect(adapter.validateTurnModel("missing")).rejects.toThrow(
+      /^unknown model missing; available: gpt-6\.2-sol, gpt-6\.2-astra$/,
+    );
+    await expect(adapter.validateTurnModel("omniroute/fixture/model")).resolves.toBeUndefined();
+});
+
 const fixture = join(process.cwd(), "tests/fixtures/fake-codex-app-server.mjs");
 // Scoped policy unit tests pass Node's known executable as a harmless path
 // witness, and stub all native RPCs; they never start the Codex CLI.

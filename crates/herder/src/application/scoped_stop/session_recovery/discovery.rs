@@ -59,7 +59,6 @@ pub(super) struct NativePages {
     cursor: Option<String>,
     pending: VecDeque<(String, u64)>,
     cursor_failures: u8,
-    ticks_since_head: u8,
 }
 
 impl NativePages {
@@ -69,23 +68,19 @@ impl NativePages {
 
     fn tick(
         &mut self,
-        list: impl FnMut(Option<&str>) -> Result<RecoveryPage, ReadError>,
+        mut list: impl FnMut(Option<&str>) -> Result<RecoveryPage, ReadError>,
         deadline: Instant,
-        visit: impl FnMut(&str, u64) -> bool,
+        mut visit: impl FnMut(&str, u64) -> bool,
     ) {
-        // Recheck the head during a long sweep. Its page and budget never
-        // replace the saved cursor or the unprocessed suffix of the regular scan.
-        if self.in_progress() && self.ticks_since_head >= 4 {
-            self.ticks_since_head = 0;
-            Self::default().visit(list, 1, deadline, visit);
-        } else {
-            self.ticks_since_head = if self.in_progress() {
-                self.ticks_since_head + 1
-            } else {
-                0
-            };
-            self.visit(list, 4, deadline, visit);
+        // Check recent activity on every tick while reserving half the time
+        // for the existing sweep. The head probe never advances its cursor.
+        let now = Instant::now();
+        if self.in_progress()
+            && Self::default().visit(&mut list, 1, now + deadline.saturating_duration_since(now) / 2, &mut visit)
+        {
+            return;
         }
+        self.visit(list, 4, deadline, visit);
     }
 
     fn visit(
@@ -94,19 +89,22 @@ impl NativePages {
         page_budget: usize,
         deadline: Instant,
         mut visit: impl FnMut(&str, u64) -> bool,
-    ) {
+    ) -> bool {
         let mut pages = 0;
         let mut inspected = 0;
         while Instant::now() < deadline && inspected < PAGE_SIZE {
             if let Some((id, updated)) = self.pending.pop_front() {
                 inspected += 1;
-                if visit(&id, updated) || !self.in_progress() {
-                    return;
+                if visit(&id, updated) {
+                    return true;
+                }
+                if !self.in_progress() {
+                    return false;
                 }
                 continue;
             }
             if pages == page_budget {
-                return;
+                return false;
             }
             let Ok(mut page) = list(self.cursor.as_deref()) else {
                 // Retry the same page after a busy reader. A repeatedly rejected
@@ -116,13 +114,13 @@ impl NativePages {
                     self.cursor = None;
                     self.cursor_failures = 0;
                 }
-                return;
+                return false;
             };
             self.cursor_failures = 0;
             pages += 1;
             if page.sessions.len() > PAGE_SIZE as usize {
                 self.cursor = None;
-                return;
+                return false;
             }
             self.cursor = page
                 .next_cursor
@@ -131,9 +129,10 @@ impl NativePages {
                 .sort_by_key(|(_, updated)| std::cmp::Reverse(*updated));
             self.pending = page.sessions.into();
             if !self.in_progress() {
-                return;
+                return false;
             }
         }
+        false
     }
 }
 
@@ -375,6 +374,38 @@ mod tests {
     }
 
     #[test]
+    fn new_failure_is_revisited_on_the_first_due_tick_during_a_sweep() {
+        let mut scan = NativePages::default();
+        let mut admissions = Vec::new();
+        let mut tail_visits = Vec::new();
+        for now_seconds in [0, 15, 45] {
+            scan.tick(
+                |cursor| {
+                    let page = cursor.unwrap_or("0").parse::<u64>().unwrap();
+                    let sessions = match (page, now_seconds) {
+                        (0, 0) => vec![("before-failure".into(), 1)],
+                        (0, _) => vec![("overloaded".into(), 10)],
+                        _ => vec![(format!("tail-{page}"), 1)],
+                    };
+                    Ok(RecoveryPage { sessions, next_cursor: Some((page + 1).to_string()) })
+                },
+                Instant::now() + Duration::from_secs(1),
+                |id, _| {
+                    if id == "overloaded" && now_seconds >= 10 + 30 {
+                        admissions.push(now_seconds);
+                    }
+                    if id.starts_with("tail-") {
+                        tail_visits.push(id.to_owned());
+                    }
+                    false
+                },
+            );
+        }
+        assert_eq!(admissions, [45]);
+        assert!(tail_visits.iter().any(|id| id == "tail-4"));
+    }
+
+    #[test]
     fn busy_reader_and_start_limit_preserve_the_page_tail_while_new_activity_is_rechecked() {
         let mut scan = NativePages::default();
         let mut busy = true;
@@ -403,6 +434,9 @@ mod tests {
                 },
                 Instant::now() + Duration::from_secs(1),
                 |id, _| {
+                    if visited.iter().any(|seen| seen == id) {
+                        return false;
+                    }
                     visited.push(id.to_owned());
                     true // The tick's last available start.
                 },
@@ -446,7 +480,7 @@ mod tests {
                 },
             );
         }
-        assert_eq!(requests, (0..10).collect::<Vec<_>>());
+        assert_eq!(requests, [0, 1, 2, 3, 0, 4, 5, 6, 7, 0, 8, 9]);
         assert_eq!(found, ["late"]);
         assert!(!scan.in_progress());
     }

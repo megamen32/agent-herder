@@ -1693,6 +1693,9 @@ export class CodexAppServerAdapter implements HarnessAdapter {
       return { ok: false, nonRetryable: true, error: "Codex is waiting for approval or user input; coordination was not delivered" };
     }
     for (let attempt = 0; steerActive && session.status === "running" && attempt < 2; attempt++) {
+      if (options.model && options.model !== session.model) {
+        return {ok:false,notSubmitted:true,nonRetryable:true,error:"An active Codex turn cannot change models; send the model override when the thread is idle"};
+      }
       const expectedTurnId = this.activeTurns.get(id);
       if (!expectedTurnId) return { ok: false, nonRetryable: true, error: "Active Codex turn ID could not be verified; coordination was not delivered" };
       let deliveryAttempted = false;
@@ -2383,6 +2386,25 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
   }
 
+  private unknownModelError(model: string, catalog: ModelCapability[]): Error {
+    const native = ids(parseCodexModelList({data: catalog})).filter(id => !id.startsWith("omniroute/"));
+    const available = native.length ? native.join(", ") : "(no native models advertised)";
+    return new Error(`unknown model ${model}; available: ${available}`);
+  }
+
+  async validateTurnModel(model: string): Promise<void> {
+    if (this.projectRuntimePolicy) {
+      if (model !== this.projectRuntimePolicy.modelId) {
+        throw new Error(`project-scoped Codex is pinned to ${this.projectRuntimePolicy.modelId}`);
+      }
+      return;
+    }
+    const catalog = await this.nativeModelCatalog();
+    if (catalog.some(row => row.model === model || row.id === model)) return;
+    if (!catalog.length) throw new Error("Codex returned no selectable models");
+    throw this.unknownModelError(model, catalog);
+  }
+
   async changeModel(sessionId: string, model: string): Promise<ControlResult> {
     if (!sessionId) return { ok: false, error: "Codex model changes require a session id with app-server" };
     if (this.projectRuntimePolicy && model !== this.projectRuntimePolicy.modelId) return { ok: false, nonRetryable: true, error: `project-scoped Codex is pinned to ${this.projectRuntimePolicy.modelId}` };
@@ -2475,9 +2497,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
     const catalog = await this.nativeModelCatalog().catch(() => []);
     const capability = model ? catalog.find(row => row.model === model || row.id === model) : useDefault ? catalog.find(row => row.isDefault) : undefined;
-    if (options.model && !capability) {
-      const available = ids(parseCodexModelList({data: catalog}));
-      if (available.length) throw new Error(`unknown model ${options.model}; available: ${available.join(", ")}`);
+    if (options.model && !capability && catalog.length) {
+      throw this.unknownModelError(options.model, catalog);
     }
     const candidate = chooseSettings(options, task, capability, true);
     if (candidate.serviceTier === "normal") return candidate;

@@ -53,9 +53,25 @@ function extraCatalogPolicy(): { hide: Set<string>; show: Set<string> } {
   }
 }
 
+function advertiseResumeAfterFields(tool: ListToolsResult["tools"][number]) {
+  const schema = tool.inputSchema;
+  if (tool.name !== "resume_after" || !Array.isArray(schema.anyOf)) return tool;
+  const branches = schema.anyOf as Array<{ properties?: Record<string, { const?: unknown }> }>;
+  const actions = [...new Set(branches.map(branch => branch.properties?.action?.const)
+    .filter((action): action is string => typeof action === "string"))];
+  if (!actions.includes("wait")) return tool;
+  // Some MCP clients discover arguments only at the object root. Preserve
+  // the SDK's branch-specific validation while exposing the full field set.
+  const properties = {
+    ...Object.assign({}, ...branches.map(branch => branch.properties)),
+    action: {type:"string", enum:actions, description:"Choose wait, status, or cancel. A timer wait uses owner, trigger, and message."},
+  };
+  return {...tool,inputSchema:{...schema,properties}};
+}
+
 export function projectToolCatalog(result: ListToolsResult, dynamicHidden: ReadonlySet<string> = new Set()): ListToolsResult {
   const extra = extraCatalogPolicy();
   const hidden = new Set([...internalReaders, ...dynamicHidden, ...extra.hide]
     .filter(name => !extra.show.has(name) && !capabilityRegistry.has(name)));
-  return { ...result, tools: result.tools.filter(tool => !hidden.has(tool.name)) };
+  return { ...result, tools: result.tools.filter(tool => !hidden.has(tool.name)).map(advertiseResumeAfterFields) };
 }

@@ -92,7 +92,7 @@ print(json.dumps({"ok": True, "session_id": flags[2]}))
         # Replay the stored parent attribution of an already-created child.
         with sqlite3.connect(data["database"]) as db:
             db.create_function("herder_writer_version", 0, lambda: 3)
-            peer = dict(host_id="claude-web", harness="claude", native_session_id=parent)
+            peer = dict(hostId="claude-web", harness="claude", nativeSessionId=parent)
             db.execute("INSERT OR REPLACE INTO settings VALUES "
                        "(json_array('attribution',?), 'created_by', ?, 1, CURRENT_TIMESTAMP)",
                        (ref, json.dumps(dict(created_by_session=peer))))
@@ -122,7 +122,8 @@ print(json.dumps({"ok": True, "session_id": flags[2]}))
                   flush=True)
         failure, retry, success = messages()
         assert all(child in message for message in (failure, retry, success))
-        assert "failed" in failure and "first retry" in retry and module.ANSWER in success
+        assert "outcome=failed" in failure and "outcome=retrying" in retry
+        assert "outcome=completed" in success and module.ANSWER in success
         first, recovered = stand.turns(read, child)
         assert first["id"] == failed["id"] and recovered["status"] == "completed"
         assert any(row[0] == child and row[1] == "confirmed" and

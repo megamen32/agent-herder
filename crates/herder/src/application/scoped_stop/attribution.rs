@@ -286,6 +286,12 @@ impl ScopedAuthority {
         let (_gate, writer) = self.lock().map_err(|_| "callback_store_busy")?;
         Ok(f(writer))
     }
+
+    /// Persist the transport outcome even if another local writer holds the gate.
+    pub fn settle_callback<T>(&self, f: impl FnOnce(crate::store::Writer) -> T) -> Result<T, &'static str> {
+        let (_gate, writer) = self.lock_wait().map_err(|_| "callback_store_unavailable")?;
+        Ok(f(writer))
+    }
 }
 
 #[cfg(test)]
