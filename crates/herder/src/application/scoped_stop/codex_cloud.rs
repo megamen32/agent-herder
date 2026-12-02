@@ -1,6 +1,9 @@
 //! Launch and reconcile Codex Cloud tasks through the scoped owner MCP.
 
-use super::ScopedAuthority;
+use super::{
+    ScopedAuthority,
+    codex_cloud_accounts::{self as profiles, Match, cli},
+};
 use crate::{
     application::{
         claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, is_claude_web},
@@ -15,13 +18,10 @@ use rmcp::model::{CallToolResult, Tool};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    process::{Output, Stdio},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub(super) const TOOL: &str = "launch_codex_cloud";
+pub(super) const LIST: &str = "list_codex_cloud_accounts";
 const SCOPE: &str = "codex-cloud-v1";
 
 #[derive(Deserialize, JsonSchema)]
@@ -29,6 +29,7 @@ const SCOPE: &str = "codex-cloud-v1";
 struct Launch {
     repo: Option<String>,
     env_id: Option<String>,
+    account: Option<String>,
     branch: Option<String>,
     attempts: Option<u8>,
     prompt: String,
@@ -39,6 +40,10 @@ struct Launch {
 #[derive(Serialize, Deserialize)]
 struct Job {
     url: String,
+    #[serde(default = "default_account")]
+    account: String,
+    #[serde(default)]
+    codex_home: Option<PathBuf>,
     name: String,
     sender: DeliveryPeer,
     status: Status,
@@ -48,38 +53,37 @@ struct Job {
     delivered: bool,
 }
 
-pub(super) fn tool() -> Tool {
+fn default_account() -> String {
+    profiles::DEFAULT.into()
+}
+
+pub(super) fn tool(name: &str) -> Option<Tool> {
+    if name == LIST {
+        return Some(Tool::new(
+            LIST,
+            "List configured Codex Cloud accounts and environment counts.",
+            Arc::new(
+                json!({"type":"object","properties":{},"additionalProperties":false})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+        ));
+    }
+    if name != TOOL {
+        return None;
+    }
     let schema =
         serde_json::to_value(schemars::schema_for!(Launch)).expect("serializable tool schema");
-    Tool::new(
+    Some(Tool::new(
         TOOL,
         "Submit an OpenAI-hosted Codex task by GitHub owner/repo or Codex envId. Herder polls and reports completion to the Claude Web sender.",
         Arc::new(schema.as_object().expect("object schema").clone()),
-    )
+    ))
 }
 
 fn now() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
-}
-
-async fn cli(args: &[&str]) -> Option<Output> {
-    let executable = std::env::var_os("HERDER_CODEX_CLOUD_CLI")
-        .unwrap_or_else(|| "/home/roomhacker/.local/bin/codex".into());
-    let mut command = tokio::process::Command::new(executable);
-    command
-        .arg("cloud")
-        .args(args)
-        .env("NO_COLOR", "1")
-        .env_remove("FORCE_COLOR")
-        .env_remove("CLICOLOR_FORCE")
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    tokio::time::timeout(Duration::from_secs(30), command.output())
-        .await
-        .ok()?
-        .ok()
 }
 
 fn github_repo(input: &str) -> Option<(&str, &str)> {
@@ -103,63 +107,36 @@ fn github_repo(input: &str) -> Option<(&str, &str)> {
         .then_some((owner, name))
 }
 
-#[derive(Deserialize)]
-struct Environment {
-    id: String,
-    label: Option<String>,
-}
-
-async fn lookup_repo(owner: &str, repo: &str) -> Option<Vec<Environment>> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".codex"))
-        })?;
-    let auth: Value = serde_json::from_slice(&std::fs::read(home.join("auth.json")).ok()?).ok()?;
-    let token = auth["tokens"]["access_token"].as_str()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
-    let mut request = client
-        .get(format!(
-            "https://chatgpt.com/backend-api/wham/environments/by-repo/github/{owner}/{repo}"
-        ))
-        .bearer_auth(token);
-    if let Some(account) = auth["tokens"]["account_id"].as_str() {
-        request = request.header("ChatGPT-Account-Id", account);
-    }
-    request
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .await
-        .ok()
-}
-
-fn select_environment(rows: Option<&[Environment]>, repo: &str) -> Result<String, &'static str> {
-    let Some(rows) = rows else {
-        return Ok(repo.into());
+pub(super) async fn list() -> CallToolResult {
+    let Some(accounts) = profiles::accounts() else {
+        return error("invalid_cloud_accounts_registry", "none");
     };
-    match rows {
-        [] => Ok(repo.into()),
-        [row] => Ok(row.id.clone()),
-        _ => {
-            let mut matching = rows.iter().filter(|row| {
-                row.label
-                    .as_deref()
-                    .is_some_and(|label| label.eq_ignore_ascii_case(repo))
-            });
-            match (matching.next(), matching.next()) {
-                (Some(row), None) => Ok(row.id.clone()),
-                _ => Err("ambiguous_cloud_environment_use_env_id"),
-            }
-        }
+    let rows = futures_util::future::join_all(accounts.into_iter().map(|account| async move {
+        let inventory = profiles::discover(&account.codex_home, None).await;
+        json!({"name":account.name,"accountIdPrefix":inventory.account_id_prefix,"environmentCount":inventory.count})
+    })).await;
+    CallToolResult::structured(json!({"accounts":rows}))
+}
+
+fn quota_rejection(output: &std::process::Output) -> bool {
+    if output.status.success() || !output.stdout.is_empty() {
+        return false;
     }
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    stderr.lines().any(|line| {
+        [
+            "429 too many requests",
+            "status code 429",
+            "usage limit reached",
+            "quota exceeded",
+            "insufficient_quota",
+            "serveroverloaded",
+            "server_overloaded",
+            "model is at capacity",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker))
+    })
 }
 
 fn task_address(stdout: &[u8]) -> Option<(String, String)> {
@@ -202,41 +179,103 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
     {
         return error("cloud_store_unavailable", "none");
     }
-    let environment = if let Some(id) = args.env_id.filter(|s| !s.trim().is_empty()) {
-        id
-    } else if let Some(repo) = args.repo.as_deref().filter(|s| !s.trim().is_empty()) {
-        if let Some((owner, name)) = github_repo(repo) {
-            match select_environment(
-                lookup_repo(owner, name).await.as_deref(),
-                &format!("{owner}/{name}"),
-            ) {
-                Ok(env) => env,
-                Err(code) => return error(code, "none"),
-            }
-        } else {
-            repo.into()
-        }
-    } else {
+    let Some(mut accounts) = profiles::accounts() else {
+        return error("invalid_cloud_accounts_registry", "none");
+    };
+    accounts.retain(|account| {
+        args.account
+            .as_ref()
+            .is_none_or(|name| account.name == *name)
+    });
+    if accounts.is_empty() {
+        return error("unknown_cloud_account", "none");
+    }
+    let repo = args
+        .repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|repo| !repo.is_empty());
+    let explicit_env = args
+        .env_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let repo_key = repo
+        .and_then(github_repo)
+        .map(|(owner, name)| format!("{owner}/{name}"));
+    let Some(target) = explicit_env.or(repo_key.as_deref()).or(repo) else {
         return error("cloud_repo_or_env_id_required", "none");
     };
-    let env = format!("--env={environment}");
+    let repo_lookup = if explicit_env.is_none() {
+        repo_key.as_deref()
+    } else {
+        None
+    };
+    let candidates = if explicit_env.is_some() && args.account.is_some() {
+        vec![(accounts.remove(0), Match::Found(target.to_owned()))]
+    } else {
+        futures_util::future::join_all(accounts.into_iter().map(|account| async move {
+            let matched = profiles::lookup(&account, repo_lookup, target).await;
+            (account, matched)
+        }))
+        .await
+    };
+    let mut matched = Vec::new();
+    let mut unknown = Vec::new();
+    for (account, result) in candidates {
+        match result {
+            Match::Found(env) => matched.push((account, env, true)),
+            Match::Unknown => unknown.push((account, target.to_owned(), false)),
+            Match::Missing => {}
+        }
+    }
     let branch = args.branch.map(|branch| format!("--branch={branch}"));
     let attempts = args
         .attempts
         .map(|attempts| format!("--attempts={attempts}"));
-    let mut command = vec!["exec", &env];
-    command.extend(branch.as_deref());
-    command.extend(attempts.as_deref());
-    command.extend(["--", args.prompt.as_str()]);
-    let Some((id, url)) = cli(&command)
-        .await
-        .filter(|output| output.status.success())
-        .and_then(|output| task_address(&output.stdout))
-    else {
-        return error("cloud_submission_unconfirmed", "unknown");
+    let mut submitted = None;
+    let mut quota = false;
+    for (account, environment, verified) in matched.into_iter().chain(unknown) {
+        if quota && !verified {
+            break;
+        }
+        let env = format!("--env={environment}");
+        let mut command = vec!["exec", &env];
+        command.extend(branch.as_deref());
+        command.extend(attempts.as_deref());
+        command.extend(["--", args.prompt.as_str()]);
+        let Some(output) = cli(&account.codex_home, repo_key.as_deref(), &command).await else {
+            return error("cloud_submission_unconfirmed", "unknown");
+        };
+        if quota_rejection(&output) {
+            quota = true;
+            continue;
+        }
+        let Some((id, url)) = output
+            .status
+            .success()
+            .then(|| task_address(&output.stdout))
+            .flatten()
+        else {
+            return error("cloud_submission_unconfirmed", "unknown");
+        };
+        submitted = Some((id, url, account));
+        break;
+    }
+    let Some((id, url, account)) = submitted else {
+        return error(
+            if quota {
+                "cloud_account_quota_exhausted"
+            } else {
+                "cloud_environment_not_found"
+            },
+            "none",
+        );
     };
     let job = Job {
         url: url.clone(),
+        account: account.name,
+        codex_home: Some(account.codex_home),
         name: args.name,
         sender: args.sender,
         status: Status::Pending,
@@ -261,7 +300,7 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
             _ => break,
         }
     }
-    let data = json!({"taskId":id,"taskUrl":url,"status":job.status,"tracked":tracked});
+    let data = json!({"taskId":id,"taskUrl":url,"status":job.status,"tracked":tracked,"account":job.account});
     if tracked {
         CallToolResult::structured(data)
     } else {
@@ -306,6 +345,7 @@ fn callback_message(job: &Job, id: &str, status_text: &str, diff: Option<&str>) 
         "[herder callback] Codex {} ({id}) outcome={outcome}: finished: {detail}\nTask: {}",
         job.name, job.url,
     );
+    message.push_str(&format!("\nAccount: {}", job.account));
     let pr = status_text
         .split_whitespace()
         .find(|item| item.starts_with("https://github.com/") && item.contains("/pull/"));
@@ -400,7 +440,10 @@ pub(super) async fn tick(authority: Arc<ScopedAuthority>) {
         }
         if !job.status.terminal() {
             // The official CLI exits 1 for pending, error and applied alike.
-            let output = cli(&["status", &id]).await;
+            let Some(home) = job.codex_home.clone().or_else(profiles::default_home) else {
+                continue;
+            };
+            let output = cli(&home, None, &["status", &id]).await;
             let stdout = output
                 .as_ref()
                 .and_then(|out| std::str::from_utf8(&out.stdout).ok())
@@ -411,7 +454,9 @@ pub(super) async fn tick(authority: Arc<ScopedAuthority>) {
             job.poll_at = now() + job.delay;
             if job.status.terminal() {
                 let diff = if job.status == Status::Completed {
-                    cli(&["diff", &id]).await.filter(|out| out.status.success())
+                    cli(&home, None, &["diff", &id])
+                        .await
+                        .filter(|out| out.status.success())
                 } else {
                     None
                 };
@@ -444,46 +489,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repo_environment_selection_uses_exact_repo_or_falls_back() {
-        let repo = "owner/project";
-        let matched = Environment {
-            id: "env_match".into(),
-            label: Some("Owner/Project".into()),
-        };
-        let other = Environment {
-            id: "env_other".into(),
-            label: Some("Unrelated".into()),
-        };
-        assert_eq!(
-            github_repo("https://github.com/owner/project.git"),
-            Some(("owner", "project"))
-        );
-        assert_eq!(select_environment(None, repo), Ok(repo.into()));
-        assert_eq!(select_environment(Some(&[]), repo), Ok(repo.into()));
-        assert_eq!(
-            select_environment(Some(&[other, matched]), repo),
-            Ok("env_match".into())
-        );
-        let ambiguous = [
-            Environment {
-                id: "one".into(),
-                label: None,
-            },
-            Environment {
-                id: "two".into(),
-                label: None,
-            },
-        ];
-        assert_eq!(
-            select_environment(Some(&ambiguous), repo),
-            Err("ambiguous_cloud_environment_use_env_id")
-        );
-    }
-
-    #[test]
     fn failed_callback_uses_terminal_outcome_and_available_urls() {
         let job = Job {
             url: "https://chatgpt.com/codex/tasks/task_fixture".into(),
+            account: "fixture-account".into(),
+            codex_home: None,
             name: "fixture".into(),
             sender: DeliveryPeer {
                 host_id: "claude-web".into(),
@@ -506,6 +516,7 @@ mod tests {
             reply.contains("Codex fixture (task_fixture) outcome=failed: finished: Task failed")
         );
         assert!(reply.contains(&job.url));
+        assert!(reply.contains("Account: fixture-account"));
         assert!(reply.contains("PR: https://github.com/owner/repo/pull/42"));
     }
 }

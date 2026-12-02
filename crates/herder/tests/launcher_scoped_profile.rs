@@ -3031,30 +3031,55 @@ fn codex_cloud_mcp_callback_survives_restart() {
     use serde_json::{Value, json};
     use std::{io::{BufRead, BufReader, Write}, time::{Duration, Instant}};
 
-    let fixture = Fixture::new();
-    fixture.migrate_v4();
-    fs::write(&fixture.profile, json!({
-        "database":fixture.db, "gate":fixture.gate, "generation":"generation",
-        "owner":{
-            "kind":"hermes", "principal":"cloud-fixture", "node":"local", "instance":"cloud-fixture",
-            "executable":fs::canonicalize("/usr/bin/true").unwrap(),
-            "code_home":fixture.root, "cwd":fixture.root
-        }
-    }).to_string()).unwrap();
+    let fixture = codex_cloud_owner_fixture();
+    let config_home = fixture.root.join("config");
+    let config_dir = config_home.join("agent-herder");
+    let second_home = fixture.root.join("account2");
+    let registry = config_dir.join("codex-cloud-accounts.json");
+    fs::create_dir_all(config_dir).unwrap();
+    fs::create_dir(&second_home).unwrap();
+    fs::write(&registry, json!([{"name":"account2","codexHome":second_home}]).to_string()).unwrap();
 
     let codex = fixture.root.join("fake-codex");
     let claude = fixture.root.join("fake-claude");
     for (path, script) in [
         (&codex, r#"#!/bin/sh
 [ "$1" = cloud ] || exit 81
+case "${CODEX_HOME##*/}" in
+  .codex) account=default; count=3; id=aaaaaaaa ;;
+  account2) account=account2; count=2; id=bbbbbbbb ;;
+  *) exit 82 ;;
+esac
+if [ "$#" = 1 ]; then
+  printf 'auth: mode=ChatGPT account_id=%s-fixture-private-tail\n' "$id" > error.log
+  if [ "${GIT_CONFIG_COUNT:-0}" = 1 ]; then
+    [ "$GIT_CONFIG_VALUE_0" = https://github.com/owner/project ] || exit 86
+    if [ "$account" = default ] && [ -f "$CLOUD_FIXTURE/default-unknown" ]; then
+      exit 1
+    fi
+    printf 'env: by-repo returned 1 env(s) for owner/project\nenv.select: autodetected id=env_%s label=Project\n' "$account" >> error.log
+  fi
+  printf 'env_tui: global list -> %d envs\n' "$count" >&2
+  exit 0
+fi
 cd "$CLOUD_FIXTURE" || exit 82
 case "$2" in
   exec)
-    [ "$3" = --env=env_fixture ] && [ "$4" = --branch=main ] &&
+    { [ "$3" = "--env=env_$account" ] || { [ "$account" = default ] && [ "$3" = "--env=owner/project" ]; }; } &&
+      [ "$4" = --branch=main ] &&
       [ "$5" = --attempts=2 ] && [ "$6" = -- ] && [ "$7" = "Tiny test" ] || exit 83
+    echo "$account" >> submissions
+    if [ "$account" = default ]; then
+      if [ -f unconfirmed ]; then
+        printf 'connection closed\n' >&2
+      else
+        printf 'Error: 429 Too Many Requests\n' >&2
+      fi
+      exit 1
+    fi
     printf 'https://chatgpt.com/codex/tasks/task_fixture\n' ;;
   status)
-    [ "$3" = task_fixture ] || exit 84
+    [ "$3" = task_fixture ] && [ "$account" = account2 ] || exit 84
     echo poll >> polls
     if [ -f terminal ]; then
       printf '[READY] Tiny test\nfixture • just now • +1/-0 • 1 file\n'
@@ -3063,6 +3088,7 @@ case "$2" in
       exit 1
     fi ;;
   diff)
+    [ "$3" = task_fixture ] && [ "$account" = account2 ] || exit 87
     printf 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n base\n+hello\n' ;;
   *) exit 85 ;;
 esac
@@ -3079,6 +3105,7 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     let start = || {
         Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
             .arg("--trusted-owner-profile").arg(&fixture.profile)
+            .env("XDG_CONFIG_HOME", &config_home)
             .env("HERDER_CODEX_CLOUD_CLI", &codex)
             .env("HERDER_CLAUDE_WEB_CLI", &claude)
             .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &fixture.root)
@@ -3099,13 +3126,39 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     let listing = send(1, "tools/list", json!({"_meta":meta}));
     assert!(listing["result"]["tools"].as_array().unwrap().iter()
         .any(|tool| tool["name"] == "launch_codex_cloud"), "{listing}");
-    let launch = send(2, "tools/call", json!({
-        "_meta":meta, "name":"launch_codex_cloud", "arguments":{
-            "envId":"env_fixture", "branch":"main", "attempts":2, "prompt":"Tiny test", "name":"cloud test",
-            "sender":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_fixture"}
-        }
+    let listed = send(2, "tools/call", json!({
+        "_meta":meta, "name":"list_codex_cloud_accounts", "arguments":{}
     }));
-    assert_eq!(launch["result"]["structuredContent"]["taskId"], "task_fixture", "{launch}");
+    assert_eq!(listed["result"]["structuredContent"]["accounts"], json!([
+        {"name":"default","accountIdPrefix":"aaaaaaaa","environmentCount":3},
+        {"name":"account2","accountIdPrefix":"bbbbbbbb","environmentCount":2}
+    ]), "{listed}");
+    let launch_args = json!({
+        "repo":"https://github.com/owner/project.git", "branch":"main", "attempts":2,
+        "prompt":"Tiny test", "name":"cloud test",
+        "sender":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_fixture"}
+    });
+    let mut launch = |id, arguments| send(id, "tools/call", json!({
+        "_meta":meta, "name":"launch_codex_cloud", "arguments":arguments
+    }));
+    let mut explicit = launch_args.clone();
+    explicit["account"] = json!("default");
+    let unknown_marker = fixture.root.join("default-unknown");
+    fs::write(&unknown_marker, "").unwrap();
+    let rejected = launch(3, explicit);
+    fs::remove_file(unknown_marker).unwrap();
+    assert_eq!(rejected["result"]["structuredContent"]["code"], "cloud_account_quota_exhausted", "{rejected}");
+
+    fs::write(fixture.root.join("unconfirmed"), "").unwrap();
+    let unknown = launch(4, launch_args.clone());
+    assert_eq!(unknown["result"]["structuredContent"]["effect"], "unknown", "{unknown}");
+    fs::remove_file(fixture.root.join("unconfirmed")).unwrap();
+    assert_eq!(fs::read_to_string(fixture.root.join("submissions")).unwrap(), "default\ndefault\n");
+
+    let launched = launch(5, launch_args);
+    assert_eq!(launched["result"]["structuredContent"]["taskId"], "task_fixture", "{launched}");
+    assert_eq!(launched["result"]["structuredContent"]["account"], "account2", "{launched}");
+    assert_eq!(fs::read_to_string(fixture.root.join("submissions")).unwrap(), "default\ndefault\ndefault\naccount2\n");
     let job = || {
         let raw = Writer::open_file(&fixture.db).unwrap()
             .get_setting("codex-cloud-v1", "task_fixture").unwrap().unwrap();
@@ -3125,6 +3178,8 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     child.kill().unwrap();
     child.wait().unwrap();
 
+    assert_eq!(job()["account"], "account2");
+    fs::remove_file(registry).unwrap();
     fs::write(fixture.root.join("terminal"), "").unwrap();
     let mut child = start();
     wait(&|| job()["delivered"] == true);
@@ -3140,6 +3195,7 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     assert_eq!(message, concat!(
         "[herder callback] Codex cloud test (task_fixture) outcome=completed: finished: Tiny test\n",
         "Task: https://chatgpt.com/codex/tasks/task_fixture\n",
+        "Account: account2\n",
         "Diff: 1 file(s), +1/-0\n",
     ));
     assert_eq!(fs::read_to_string(fixture.root.join("polls")).unwrap(), "poll\npoll\n");
@@ -3148,4 +3204,53 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     let receipt: Value = serde_json::from_str(&outbox[0].1).unwrap();
     assert_eq!(receipt["finished"], true);
     assert_eq!(receipt["receipt"]["session_id"], "session_fixture");
+}
+
+
+fn codex_cloud_owner_fixture() -> Fixture {
+    let fixture = Fixture::new();
+    fixture.migrate_v4();
+    fs::write(&fixture.profile, serde_json::json!({
+        "database":fixture.db, "gate":fixture.gate, "generation":"generation",
+        "owner":{
+            "kind":"hermes", "principal":"cloud-fixture", "node":"local", "instance":"cloud-fixture",
+            "executable":fs::canonicalize("/usr/bin/true").unwrap(),
+            "code_home":fixture.root, "cwd":fixture.root
+        }
+    }).to_string()).unwrap();
+
+    fixture
+}
+
+#[test]
+#[ignore = "read-only check against the host's actual Codex Cloud accounts"]
+fn codex_cloud_live_account_inventory() {
+    use serde_json::{Value, json};
+    use std::io::Write;
+
+    let fixture = codex_cloud_owner_fixture();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .arg("--trusted-owner-profile").arg(&fixture.profile)
+        .env_remove("HERDER_CODEX_CLOUD_CLI")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let request = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{}},
+            "name":"list_codex_cloud_accounts", "arguments":{}
+        }
+    });
+    // The stdin pipe must remain open until the MCP call has completed.
+    writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+    let mut line = String::new();
+    use std::io::BufRead;
+    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+    let response: Value = serde_json::from_str(&line).unwrap();
+    let accounts = response["result"]["structuredContent"]["accounts"].as_array().expect("account inventory");
+    assert!(!accounts.is_empty());
+    for account in accounts {
+        println!("{} id={} environments={}", account["name"], account["accountIdPrefix"], account["environmentCount"]);
+    }
 }
