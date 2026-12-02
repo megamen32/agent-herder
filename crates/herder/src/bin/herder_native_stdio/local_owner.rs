@@ -19,6 +19,8 @@ mod owner_native_opencode;
 mod owner_opencode;
 #[path = "owner_claude.rs"]
 mod owner_claude;
+#[path = "claude_web_sessions.rs"]
+mod claude_web_sessions;
 #[path = "owner_policy.rs"]
 mod owner_policy;
 #[path = "owner_rag.rs"]

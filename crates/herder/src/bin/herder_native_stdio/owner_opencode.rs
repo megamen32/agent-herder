@@ -183,6 +183,14 @@ impl ApplicationPort for App {
             }
             let request = request.into_owner_read();
             if self.harness == "claude"
+                && matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { .. }))
+            {
+                return Some(match super::claude_web_sessions::list().await {
+                    Ok(value) => rmcp::model::CallToolResult::structured(value),
+                    Err(code) => rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":code,"effect":"none"})),
+                });
+            }
+            if self.harness == "claude"
                 && let Some(result) = super::owner_claude::inventory(identity, &self.policy, &self.adapter, &request)
             {
                 return Some(result);
