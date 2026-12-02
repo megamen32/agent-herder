@@ -32,6 +32,7 @@ pub mod application {
     pub mod human_request;
     pub mod coordination;
     pub mod claude_web_parent;
+    pub mod codex_cloud;
     pub mod completion_message;
     pub mod completion;
     pub mod delivery_keys;
