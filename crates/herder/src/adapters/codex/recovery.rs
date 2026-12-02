@@ -13,6 +13,8 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
+#[path = "capacity_route.rs"]
+mod capacity_route;
 use super::{CodexConnection, CodexControl, ControlState, RpcError, map_rpc_error};
 #[path = "autopilot.rs"]
 pub(super) mod autopilot;
@@ -69,6 +71,7 @@ struct RecoveryObservation {
     boundary: RecoveryBoundary,
     root_turn_id: Option<String>,
     unloaded: bool,
+    effort: Option<String>,
 }
 
 impl RecoveryObservation {
@@ -105,21 +108,47 @@ fn recheck_same_route_retry(
     boundary: &RecoveryBoundary,
     deadline: Instant,
 ) -> SameRouteRetry {
+    let overload = boundary.failure == RecoveryFailure::Overloaded;
     let Ok(page) = read_rpc(
         connection,
         "thread/turns/list",
-        json!({"threadId": target.native_session_id, "limit": 1, "sortDirection": "desc", "itemsView": "summary"}),
+        json!({"threadId": target.native_session_id, "limit": if overload { 6 } else { 1 }, "sortDirection": "desc", "itemsView": "summary"}),
         deadline,
     ) else {
         return SameRouteRetry::Hold;
     };
-    let Some([turn]) = page["data"].as_array().map(Vec::as_slice) else {
+    let Some(turns) = page["data"].as_array() else {
         return SameRouteRetry::Hold;
     };
+    let Some(turn) = turns.first() else { return SameRouteRetry::Hold };
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return SameRouteRetry::Hold;
     };
     let retry = retry_after_throttle(turn, boundary, now.as_secs());
+    if overload {
+        if retry != SameRouteRetry::Ready || recovery_failure(turn) != Some(RecoveryFailure::Overloaded) {
+            return SameRouteRetry::Hold;
+        }
+        let mut delay = 30u64;
+        for pair in turns.windows(2).take(5) {
+            if recovery_failure(&pair[1]) != Some(RecoveryFailure::Overloaded) {
+                break;
+            }
+            let Some(id) = required_string(&pair[0], "id") else { return SameRouteRetry::Hold };
+            let Ok(users) = receipt::user_items(connection, &target.native_session_id, id, 2, deadline) else {
+                return SameRouteRetry::Hold;
+            };
+            if !matches!(users.as_slice(), [user] if user["clientId"].as_str().is_some_and(receipt::staged_recovery_key)) {
+                break;
+            }
+            delay = (delay * 2).min(600);
+        }
+        return if turn["completedAt"].as_u64().and_then(|end| now.as_secs().checked_sub(end)).is_some_and(|age| age >= delay) {
+            SameRouteRetry::Ready
+        } else {
+            SameRouteRetry::Hold
+        };
+    }
     if !matches!(retry, SameRouteRetry::Ready) {
         return retry;
     }
@@ -162,18 +191,19 @@ fn retry_after_throttle(turn: &Value, boundary: &RecoveryBoundary, now: u64) -> 
     if turn["id"] != boundary.turn_id
         || turn["startedAt"].as_u64().and_then(|s| s.checked_mul(1000))
             != Some(boundary.started_at_ms)
-        || recovery_failure(turn) != Some(RecoveryFailure::Throttled)
+        || !matches!(recovery_failure(turn), Some(RecoveryFailure::Throttled | RecoveryFailure::Overloaded))
     {
         return SameRouteRetry::Hold;
     }
-    let info = &turn["error"]["codexErrorInfo"];
-    if info == "serverOverloaded" {
-        return SameRouteRetry::UseQuotaPolicy;
-    }
+    let info = turn["error"]
+        .get("codexErrorInfo")
+        .or_else(|| turn["error"].get("codex_error_info"))
+        .unwrap_or(&Value::Null);
     let age = turn["completedAt"]
         .as_u64()
         .and_then(|end| now.checked_sub(end));
-    if is_retry_limit(info)
+    let capacity = matches!(info.as_str(), Some("serverOverloaded" | "server_overloaded"));
+    if (capacity || is_retry_limit(info))
         && boundary.model.as_deref().is_some_and(bounded_model_id)
         && age.is_some_and(|age| age >= RETRY_429_COOLDOWN.as_secs())
     {
@@ -246,10 +276,10 @@ impl RecoveryControl for CodexControl {
         target: &SessionAddress,
         boundary: &RecoveryBoundary,
     ) -> SameRouteRetry {
-        if target.instance != self.instance || boundary.failure != RecoveryFailure::Throttled {
+        if target.instance != self.instance || !matches!(boundary.failure, RecoveryFailure::Overloaded | RecoveryFailure::Throttled) {
             return SameRouteRetry::Hold;
         }
-        if !custom_provider_id(&boundary.provider) {
+        if boundary.failure != RecoveryFailure::Overloaded && !custom_provider_id(&boundary.provider) {
             return SameRouteRetry::UseQuotaPolicy;
         }
         let (Ok(deadline), Ok(mut state)) =
@@ -341,6 +371,9 @@ impl RecoveryControl for CodexControl {
             (true, Some(saved), _) => Some(saved),
             (_, _, selected) => selected,
         };
+        if alternate && boundary.failure == RecoveryFailure::Overloaded {
+            return Err(not_sent("Codex capacity retry requires its saved route"));
+        }
         if alternate {
             validate_alternate_route(boundary, route)?;
         }
@@ -440,6 +473,12 @@ impl RecoveryControl for CodexControl {
             // model saved on this thread. Keep its original provider binding.
             params["model"] = json!(model);
         }
+        if boundary.failure == RecoveryFailure::Overloaded {
+            params["model"] = json!(expected_model);
+            if let Some(effort) = &before.effort {
+                params["config"] = json!({"model_reasoning_effort": effort});
+            }
+        }
         if !still_allowed() {
             return Err(not_sent("Codex recovery is held before resume"));
         }
@@ -515,8 +554,7 @@ impl RecoveryControl for CodexControl {
             return Err(not_sent("Codex recovery boundary changed after resume"));
         }
         if !alternate
-            && custom_provider_id(&boundary.provider)
-            && boundary.failure == RecoveryFailure::Throttled
+            && (boundary.failure == RecoveryFailure::Overloaded || (custom_provider_id(&boundary.provider) && boundary.failure == RecoveryFailure::Throttled))
             && matches!(
                 recheck_same_route_retry(connection, target, &after.boundary, deadline),
                 SameRouteRetry::Hold
@@ -534,6 +572,12 @@ impl RecoveryControl for CodexControl {
             "input": [{"type": "text", "text": message}],
             "clientUserMessageId": key.0,
         });
+        if boundary.failure == RecoveryFailure::Overloaded {
+            params["model"] = json!(expected_model);
+            if let Some(effort) = before.effort.as_deref().or_else(|| resumed["reasoningEffort"].as_str()) {
+                params["effort"] = json!(effort);
+            }
+        }
         if alternate {
             // `thread/resume` pins the route configuration, while the native
             // turn must also receive the selected model explicitly. Without
@@ -892,6 +936,9 @@ fn read_observation(
     ) else {
         return Ok(None);
     };
+    capacity_route::observe(turn, provider, || {
+        read_recovery_providers(connection, cwd, deadline)?.get(provider).cloned()
+    });
     let root_turn_id = match turn.get("rootTurnId") {
         None | Some(Value::Null) => None,
         Some(_) => {
@@ -906,7 +953,7 @@ fn read_observation(
     let trigger = if !child
         && matches!(
             failure,
-            RecoveryFailure::Throttled | RecoveryFailure::Retryable
+            RecoveryFailure::Throttled | RecoveryFailure::Overloaded | RecoveryFailure::Retryable
         ) {
         native_turn_trigger(connection.code_home(), &thread, turn_id)
     } else {
@@ -965,6 +1012,7 @@ fn read_observation(
         },
         root_turn_id: root_turn_id.map(str::to_owned),
         unloaded,
+        effort: turn["effort"].as_str().or_else(|| thread["reasoningEffort"].as_str()).map(str::to_owned),
     }))
 }
 
@@ -1270,7 +1318,12 @@ fn recovery_failure(turn: &Value) -> Option<RecoveryFailure> {
             }
             // The exact native turn and its input establish unfinished work.
             // Error typing only selects the applicable quota or cooldown policy.
-            Some(classify_terminal_error(&turn["error"]["codexErrorInfo"]))
+            Some(classify_terminal_error(
+                turn["error"]
+                    .get("codexErrorInfo")
+                    .or_else(|| turn["error"].get("codex_error_info"))
+                    .unwrap_or(&Value::Null),
+            ))
         }
         _ => None,
     }
@@ -1298,7 +1351,11 @@ fn classify_terminal_error(info: &Value) -> RecoveryFailure {
                 .or_else(|| details.get("http_status_code"))
         })
         .and_then(Value::as_u64);
-    if info == "serverOverloaded" || http_status == Some(429) {
+    if matches!(info.as_str(), Some("serverOverloaded" | "server_overloaded"))
+    {
+        return RecoveryFailure::Overloaded;
+    }
+    if http_status == Some(429) {
         return RecoveryFailure::Throttled;
     }
     RecoveryFailure::Retryable
@@ -1647,11 +1704,11 @@ mod tests {
                 SameRouteRetry::Hold
             ));
         }
-        turn["error"]["codexErrorInfo"] = json!("serverOverloaded");
-        assert!(matches!(
-            retry_after_throttle(&turn, &boundary, 130),
-            SameRouteRetry::UseQuotaPolicy
-        ));
+        for code in ["serverOverloaded", "server_overloaded"] {
+            turn["error"] = json!({"codex_error_info":code});
+            assert!(!ready(&turn, 129));
+            assert!(ready(&turn, 130));
+        }
     }
 
     const BASE_URL: &str = "http://127.0.0.1:19090/v1";

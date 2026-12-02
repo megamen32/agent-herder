@@ -128,6 +128,56 @@ fn cyclic<T: Eq + std::hash::Hash>(root: &T, parents: &std::collections::HashMap
     false
 }
 
+use super::owner_callback_turns::ObservedTurn;
+
+fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
+    let outcome = match turn.status.as_str() {
+        "failed" | "stopped" => return turn.failure.clone().unwrap_or_else(|| {
+            if turn.status == "stopped" { "FAILED (interrupted): interrupted".into() }
+            else { "FAILED (failed): failed".into() }
+        }),
+        "retrying" => return "turn failed with capacity, herder retrying (attempt 1)".into(),
+        "completed" => match turn.last_assistant.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(answer) if turn.enrolled_turn != turn.turn_id => format!("finished after retry: {answer}"),
+            Some(answer) => format!("finished: {answer}"),
+            None => "completed without an assistant response".to_owned(),
+        },
+        _ => turn.status.clone(),
+    };
+    format!("Codex {name} ({id}) {outcome}")
+}
+
+#[cfg(test)]
+mod callback_tests {
+    use super::*;
+    #[test]
+    fn cloud_outcomes() {
+        use super::super::owner_callback_turns::terminal_turns;
+        let thread = json!({"turns":[
+            {"id":"a","status":"inProgress","error":{"codexErrorInfo":"serverOverloaded",
+             "message":"Selected model is at capacity. Bearer fixture"},"items":[
+             {"type":"agentMessage","phase":"commentary","text":"stale"}]},
+            {"id":"b","status":"failed","error":{"message":"another failure"}},
+            {"id":"c","status":"completed","items":[{"type":"agentMessage","phase":"final_answer","text":"done"}]},
+            {"id":"d","status":"interrupted"},
+            {"id":"e","status":"aborted"},
+            {"id":"f","status":"completed","items":[{"type":"agentMessage","phase":"commentary","text":"stale"}]}
+        ]});
+        let retries = ["b","c","e"].map(str::to_owned).into();
+        let outcomes: Vec<_> = terminal_turns(&thread, &retries).iter()
+            .map(|turn| cloud_message("probe", "child", turn)).collect();
+        assert_eq!(outcomes, [
+            "FAILED (server_overloaded): Selected model is at capacity. [redacted]",
+            "turn failed with capacity, herder retrying (attempt 1)",
+            "FAILED (failed): another failure",
+            "Codex probe (child) finished after retry: done",
+            "FAILED (interrupted): interrupted",
+            "FAILED (aborted): aborted",
+            "Codex probe (child) completed without an assistant response",
+        ]);
+    }
+}
+
 fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
     let groups: Vec<_> = bindings
         .iter()
@@ -180,12 +230,12 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
             };
             let Ok(turns) = child_owner.callback_turns(&address, &child) else { continue };
             for turn in turns {
-                if completion.as_ref().is_some_and(|callback| callback.turn_id != turn.turn_id || turn.status == "needs_input")
-                    || (completion.is_none() && explicit.contains(&(reference.clone(), turn.turn_id.clone()))) {
+                if completion.as_ref().is_some_and(|callback| callback.turn_id != turn.enrolled_turn || turn.status == "needs_input")
+                    || (completion.is_none() && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone()))) {
                     continue;
                 }
                 let event = ChildCompletion {
-                    event_id: turn.turn_id,
+                    event_id: turn.turn_id.clone(),
                     child: child.clone(),
                     parent: Some(parent_ref.clone()),
                     confirmed: true,
@@ -194,9 +244,9 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                 let message = if is_claude_web(&parent) {
                     let name = completion.as_ref().and_then(|item| item.name.as_deref())
                         .or(turn.title.as_deref()).unwrap_or("session");
-                    let summary: String = turn.last_assistant.as_deref().unwrap_or(&turn.status)
-                        .chars().take(600).collect();
-                    format!("Codex {name} ({}) finished: {summary}", address.native_session_id)
+                    cloud_message(name, &address.native_session_id, &turn)
+                } else if turn.failure.is_some() || turn.status == "retrying" {
+                    format!("[Herder] Child {} {}", address.native_session_id, cloud_message("session", &address.native_session_id, &turn))
                 } else {
                     render(&address.native_session_id, turn.title.as_deref(), &turn.status,
                         turn.last_assistant.as_deref(), turn.cause.as_deref())

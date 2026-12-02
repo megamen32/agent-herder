@@ -348,7 +348,8 @@ function codexTerminalCapacityEvidence(value: unknown, model: string | null | un
   const completedAt = threadTimestamp(turn.completedAt as string | number | undefined);
   if (turn.status !== "failed" || typeof turn.id !== "string" || !turn.id || !completedAt) return undefined;
   const error = turn.error && typeof turn.error === "object" ? turn.error as Record<string, unknown> : {};
-  if (error.codexErrorInfo !== "serverOverloaded" || typeof error.message !== "string"
+  const code = error.codexErrorInfo ?? error.codex_error_info;
+  if ((code !== "serverOverloaded" && code !== "server_overloaded") || typeof error.message !== "string"
     || !/\bselected model is at capacity\b/i.test(error.message)) return undefined;
   return { classification: "model_capacity", nativeTurnId: turn.id, providerId: "codex", modelId: model,
     errorCode: "serverOverloaded", message: error.message, completedAt };

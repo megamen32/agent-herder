@@ -5,13 +5,16 @@ use herder::{
     domain::address::{SessionAddress, SessionRef},
 };
 use serde_json::Value;
+use std::collections::HashSet;
 
 pub(super) struct ObservedTurn {
     pub turn_id: String,
+    pub enrolled_turn: String,
     pub status: String,
     pub title: Option<String>,
     pub last_assistant: Option<String>,
     pub cause: Option<String>,
+    pub failure: Option<String>,
 }
 
 impl BoundOwner {
@@ -32,11 +35,13 @@ impl BoundOwner {
                 NativeTurnStatus::Running => return Ok(Vec::new()),
             };
             return Ok(vec![ObservedTurn {
+                enrolled_turn: turn.turn_id.clone(),
                 turn_id: turn.turn_id,
                 status: status.into(),
                 title: None,
                 last_assistant: None,
                 cause: None,
+                failure: None,
             }]);
         };
         if target.instance != self.instance {
@@ -48,11 +53,22 @@ impl BoundOwner {
             .map_err(|_| "observation_busy")?
             .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
-        Ok(terminal_turns(&thread))
+        let retries = (|| -> Option<HashSet<String>> {
+            let db = super::owner_reads::read_store(&self.policy).ok()?;
+            let mut query = db.prepare(
+                "SELECT json_extract(native_receipt, '$.native_id') FROM intents
+                 WHERE principal=?1 AND target=?2 AND request_key GLOB 'codex-recovery:*'
+                   AND state IN ('admitted','confirmed') AND json_valid(native_receipt)
+                   AND json_extract(native_receipt, '$.request_key')=request_key"
+            ).ok()?;
+            query.query_map(rusqlite::params![self.policy.principal.0, session.0],
+                |row| row.get::<_, String>(0)).ok()?.collect::<Result<_, _>>().ok()
+        })().unwrap_or_default();
+        Ok(terminal_turns(&thread, &retries))
     }
 }
 
-fn terminal_turns(thread: &Value) -> Vec<ObservedTurn> {
+pub(super) fn terminal_turns(thread: &Value, retries: &HashSet<String>) -> Vec<ObservedTurn> {
     let title = thread["name"]
         .as_str()
         .or_else(|| thread["preview"].as_str())
@@ -68,15 +84,31 @@ fn terminal_turns(thread: &Value) -> Vec<ObservedTurn> {
                 .any(|f| matches!(f.as_str(), Some("waitingOnApproval" | "waitingOnUserInput")))
         });
     let mut events = Vec::new();
+    let mut capacity_notices = HashSet::new();
+    let mut failed_root = None;
     for (index, turn) in turns.iter().enumerate() {
+        let preceding_failure = failed_root.take();
         let Some(id) = turn["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
+        let retry = preceding_failure.filter(|_| retries.contains(id));
+        let root = retry.map_or(id, |(root, _)| root);
+        if matches!(retry, Some((_, true))) && capacity_notices.insert(root) {
+            events.push(ObservedTurn {
+                turn_id: format!("retry:{root}"),
+                enrolled_turn: root.into(),
+                status: "retrying".into(),
+                title: title.clone(),
+                last_assistant: None,
+                cause: None,
+                failure: None,
+            });
+        }
         let status = match turn["status"].as_str() {
-            Some("completed") if !turn["error"].is_null() => "failed",
+            _ if !turn["error"].is_null() => "failed",
             Some("completed") => "completed",
             Some("failed") => "failed",
-            Some("interrupted" | "stopped") => "stopped",
+            Some("interrupted" | "stopped" | "aborted" | "cancelled") => "stopped",
             Some("needsInput" | "needs_input") => "needs_input",
             Some("inProgress") if waiting && index + 1 == turns.len() => "needs_input",
             _ => continue,
@@ -88,17 +120,45 @@ fn terminal_turns(thread: &Value) -> Vec<ObservedTurn> {
                     .iter()
                     .rev()
                     .find(|item| item["type"] == "agentMessage")
+                    .filter(|item| {
+                        item["phase"]
+                            .as_str()
+                            .is_none_or(|phase| phase == "final_answer")
+                            && item["delivery"] != "async"
+                    })
             })
             .and_then(|item| item["text"].as_str());
-        let cause = (status == "failed")
-            .then(|| herder::application::provider_failure::describe(&turn["error"]))
-            .and_then(|failure| failure["cause"].as_str().map(str::to_owned));
+        let mut cause = None;
+        let mut failure = None;
+        if matches!(status, "failed" | "stopped") {
+            let details = herder::application::provider_failure::describe(&turn["error"]);
+            cause = details["cause"].as_str().map(str::to_owned);
+            let capacity = cause.as_deref() == Some("model_capacity");
+            failed_root = Some((root, capacity));
+            let fallback = if status == "stopped" {
+                turn["status"].as_str().unwrap_or("interrupted")
+            } else {
+                "failed"
+            };
+            let code = if capacity {
+                "server_overloaded"
+            } else {
+                details["class"].as_str().unwrap_or(fallback)
+            };
+            let message = details["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback);
+            failure = Some(format!("FAILED ({code}): {message}"));
+        }
         events.push(ObservedTurn {
+            enrolled_turn: root.into(),
             turn_id: id.into(),
             status: status.into(),
             title: title.clone(),
             last_assistant: assistant.map(|s| excerpt(s, 600)),
             cause,
+            failure,
         });
     }
     events
@@ -110,11 +170,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cloud_retry_chain_keeps_one_notice_and_the_enrolled_success() {
+        let retries = HashSet::from(["retry1".to_owned(), "retry2".to_owned()]);
+        let events = terminal_turns(
+            &json!({"turns":[
+            {"id":"original","status":"failed","error":{"codexErrorInfo":"serverOverloaded"}},
+            {"id":"retry1","status":"failed"},
+            {"id":"retry2","status":"completed","items":[{"type":"agentMessage","text":"answer"}]},
+            {"id":"manual","status":"completed"}]}),
+            &retries,
+        );
+        let outcomes: Vec<_> = events
+            .iter()
+            .map(|t| (t.enrolled_turn.as_str(), t.status.as_str()))
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                ("original", "failed"),
+                ("original", "retrying"),
+                ("original", "failed"),
+                ("original", "completed"),
+                ("manual", "completed")
+            ]
+        );
+        assert_eq!(events[0].cause.as_deref(), Some("model_capacity"));
+        assert_eq!(events[3].last_assistant.as_deref(), Some("answer"));
+    }
+
+    #[test]
     fn native_wait_flags_apply_only_to_the_current_turn() {
         for flag in ["waitingOnApproval", "waitingOnUserInput"] {
             let events = terminal_turns(
                 &json!({"status":{"type":"active","activeFlags":[flag]},"turns":[
                 {"id":"older","status":"inProgress"},{"id":"current","status":"inProgress"}]}),
+                &HashSet::new(),
             );
             assert_eq!(events.len(), 1);
             assert_eq!(
@@ -125,10 +215,13 @@ mod tests {
     }
     #[test]
     fn terminal_events_keep_each_turn_and_its_own_result() {
-        let events = terminal_turns(&json!({"name":"child","turns":[
+        let events = terminal_turns(
+            &json!({"name":"child","turns":[
             {"id":"a","status":"completed","items":[{"type":"agentMessage","text":"done"}]},
             {"id":"b","status":"failed","error":{"message":"503 Service Unavailable: gpt-6.1-terra model unavailable"}},
-            {"id":"c","status":"needsInput"},{"id":"d","status":"inProgress"}]}));
+            {"id":"c","status":"needsInput"},{"id":"d","status":"inProgress"}]}),
+            &HashSet::new(),
+        );
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].last_assistant.as_deref(), Some("done"));
         assert_eq!(events[1].cause.as_deref(), Some("model_unavailable"));

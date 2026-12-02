@@ -35,7 +35,10 @@ it("preserves explicit terminal model capacity across native snapshot reads with
   } finally { await adapter.dispose(); }
 });
 
-it("emits the same exact capacity evidence on native terminal failure events", async () => {
+it.each([
+  { codexErrorInfo: "serverOverloaded" },
+  { codex_error_info: "server_overloaded" },
+])("emits the same exact capacity evidence on native terminal failure events (%j)", async info => {
   const adapter = new CodexAppServerAdapter({ socketPath: "/unused-capacity-fixture" });
   const native = adapter as any;
   const events: any[] = [];
@@ -43,7 +46,7 @@ it("emits the same exact capacity evidence on native terminal failure events", a
   native.emitEvent = (event: unknown) => events.push(event);
   native.readFailedQuotaEvidence = async () => undefined;
   try {
-    native.consumeMessage({ method: "turn/completed", params: { threadId: "target", turn } });
+    native.consumeMessage({ method: "turn/completed", params: { threadId: "target", turn: { ...turn, error: { message: turn.error.message, ...info } } } });
     await Promise.resolve();
     expect(events.find(event => event.kind === "turn.failed")?.data).toMatchObject({ turnId: turn.id, capacityFailure: { classification: "model_capacity", errorCode: "serverOverloaded" } });
   } finally { await adapter.dispose(); }

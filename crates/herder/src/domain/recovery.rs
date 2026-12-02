@@ -42,6 +42,7 @@ pub enum RecoveryFailure {
     Interrupted,
     Quota,
     Throttled,
+    Overloaded,
     Retryable,
 }
 
