@@ -521,7 +521,7 @@ export function registerSessionTools(server: McpServer, deps: {
     const result = await readModelQuotas();
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
   });
-  server.registerTool("agent_info", { description: "Read a session with its latest user and assistant messages by default. Use view=digest for short messages with beforeMessageId, view=transcript for complete native exports with nextCursor, or view=compact for metadata only. For the available full transcript call export_transcript; its result is a file, not the transcript text.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional(), view: z.enum(["recent", "compact", "messages","digest","transcript"]).optional().default("recent"), beforeMessageId:z.string().min(1).optional(), cursor:z.string().min(1).max(4096).optional(), fullText:z.boolean().optional(), limit: z.number().int().min(1).max(200).optional().default(20) }), outputSchema: z.object({ session: sessionSchema.nullable(), conversation: z.unknown().optional() }) }, async (args) => {
+  server.registerTool("agent_info", { description: "Read a session with its full latest user and assistant messages by default. Use view=preview for short latest-message previews, view=digest for a paged short history, view=transcript for complete native exports with nextCursor, or view=compact for metadata only. For the available full transcript call export_transcript; its result is a file, not the transcript text.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional(), view: z.enum(["recent", "preview", "compact", "messages","digest","transcript"]).optional().default("recent"), beforeMessageId:z.string().min(1).optional(), cursor:z.string().min(1).max(4096).optional(), fullText:z.boolean().optional(), limit: z.number().int().min(1).max(200).optional().default(20) }), outputSchema: z.object({ session: sessionSchema.nullable(), conversation: z.unknown().optional() }) }, async (args) => {
     // Models occasionally combine the harness and exact native ID in one field.
     // Only split a known harness followed by a single ID; never guess a target.
     const prefixed = args.sessionId.trim().match(/^(\S+)\s+(\S+)$/);
@@ -594,7 +594,11 @@ export function registerSessionTools(server: McpServer, deps: {
       }
       const visibleMessages = args.view === "messages" ? messages?.slice(-args.limit) ?? [] : undefined;
       const historyComplete = complete === true && args.view === "messages" && messages && messages.length <= args.limit ? true : complete === null ? null : false;
-      const conversation = { status: messages ? (historyComplete === true ? "available" : "partial") : "unavailable", historyComplete, latestUser, latestAssistant, ...(visibleMessages ? { messages: visibleMessages } : {}) };
+      const preview = (message: typeof latestUser) => message ? { ...message, text: message.text?.slice(0, 240), truncated: (message.text?.length ?? 0) > 240 } : null;
+      const conversation = { status: messages ? (historyComplete === true ? "available" : "partial") : "unavailable", historyComplete,
+        latestUser: args.view === "preview" ? preview(latestUser) : latestUser,
+        latestAssistant: args.view === "preview" ? preview(latestAssistant) : latestAssistant,
+        ...(visibleMessages ? { messages: visibleMessages } : {}) };
       const notice = messages ? args.view === "messages" ? `Available recent messages: ${JSON.stringify(visibleMessages)}\nHistory may be incomplete.` : `Latest user: ${latestUser?.text ?? "not found in the available history"}\nLatest assistant: ${latestAssistant?.text ?? "not found in the available history"}\nThis is not the full transcript.` : "Conversation text unavailable; do not infer the work or outcome from the title.";
       const next = selected ? "For available full transcript: export_transcript with this sessionId and harness; read the returned file." : "Remote transcript is unavailable through this route. Read it on the owning host; do not infer its contents.";
       return { content: [{ type: "text" as const, text: `${notice}\n${next}\n${formatSession(session, true)}` }], structuredContent: { session, conversation } };
