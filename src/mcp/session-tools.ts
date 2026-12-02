@@ -1001,7 +1001,7 @@ export function registerSessionTools(server: McpServer, deps: {
             instance_ref: profiles[0].instance_ref, native_session_id: receipt.sessionId,
             turn_id: receipt.turnId, sender: args.sender, name: args.name,
           });
-          callbackEnrollment = await awaitCloudCompletionEnrollment(path, 3_000);
+          callbackEnrollment = await awaitCloudCompletionEnrollment(path, 12_000);
           if (callbackEnrollment === "queued") {
             // Optional remote path for an owner that does not ingest the spool
             // yet. The spool entry stays until one of them confirms.

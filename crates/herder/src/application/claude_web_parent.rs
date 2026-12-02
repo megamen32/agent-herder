@@ -345,7 +345,7 @@ mod tests {
             sink.send(&attempt.item).unwrap_err().code,
             "cloud_send_timeout"
         );
-        assert!(core.release(&event, attempt, &ParentSinkError::unknown("test")).unwrap());
+        assert!(core.release(&event, attempt, &ParentSinkError::unknown("cloud_sender_unreachable")).unwrap());
         drop(core);
         let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || clock.get());
         assert!(core.acquire_lease(&event, 120_000).is_err());
