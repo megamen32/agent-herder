@@ -69,11 +69,12 @@ On the Herder host, stage the GPTAdmin configuration already used by local Codex
 python3.11 scripts/configure-codex-cloud-gptadmin.py
 ```
 
-Herder creates one private `agent-herder-generic` environment per account as
-needed. It enables Internet access and installs a small GPTAdmin MCP client.
-The GPTAdmin bearer is submitted through Codex Cloud's environment secret
-field. The setup script saves it outside the checkout with owner-only
-permissions and disables post-setup caching.
+Herder creates one private `agent-herder-generic-v2` environment per account as
+needed. The task preamble installs the client at `/tmp/herder-gptadmin/client.py`
+inside the running task. Codex Cloud removes setup secrets before agent
+execution, so the endpoint and bearer use agent-phase environment variables.
+Keep this environment private. The client reports missing variable names
+without printing their values.
 
 Repository mode tries a generic environment on the same account after a
 definitive repository-environment rejection. Herder first tries to create
