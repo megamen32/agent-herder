@@ -14,6 +14,27 @@ beforeAll(()=>mkdir(join(process.cwd(),".tmp"),{recursive:true}));
 afterEach(async()=>{for(const close of cleanup.splice(0).reverse())await close();});
 const ref=(sessionId:string)=>({harness:"codex",sessionId});
 
+it("advertises and accepts an explicit Claude Web wait without a requestId", async () => {
+  const register=vi.fn(async input=>({id:"test-wait",state:"waiting",owner:input.owner}));
+  const service={register} as unknown as import("../src/resume-after.js").ResumeAfterBackend;
+  const [clientTransport,serverTransport]=InMemoryTransport.createLinkedPair();
+  const server=createAgentHerderMcpServer(undefined,{resumeAfter:service});
+  const client=new Client({name:"cloud-wait",version:"1"},{versionNegotiation:{mode:"auto"}});
+  await server.connect(serverTransport);await client.connect(clientTransport);
+  cleanup.push(async()=>{await client.close();await server.close();});
+  const tool=(await client.listTools()).tools.find(t=>t.name==="resume_after");
+  expect(JSON.stringify(tool?.inputSchema)).toContain('"const":"wait"');
+  const owner={harness:"claude",hostId:"claude-web",sessionId:"session_acceptanceFixture"};
+  const args={action:"wait",owner,trigger:{kind:"delay",delayMs:60_000},message:"Wake this exact session"};
+  for(let call=0;call<2;call++){
+    const result=await client.callTool({name:"resume_after",arguments:args});
+    expect(result.isError).not.toBe(true);
+  }
+  expect(register.mock.calls[0]?.[0]).toMatchObject({owner,requestId:expect.any(String),trigger:args.trigger});
+  expect(register.mock.calls[1]?.[0]).toEqual(register.mock.calls[0]?.[0]);
+});
+
+
 async function nativeFixture() {
   const directory=await mkdtemp(join(process.cwd(),".tmp/resume-after-turns-"));
   cleanup.push(()=>rm(directory,{recursive:true,force:true}));

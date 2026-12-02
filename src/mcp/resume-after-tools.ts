@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { ResumeAfterBackend } from "../resume-after.js";
@@ -34,7 +35,7 @@ function refineHumanRequestJoin(value:{humanRequestId?:string;expiresAt?:string;
 const resumeRequest=z.union([
   z.object({owner:ownerRef.optional(),dependencies:z.array(ref).min(1).max(32),message:z.string().trim().min(1).max(16000).optional(),requestId:z.string().trim().min(1).max(256).optional(),...humanRequestFields}).strict()
     .superRefine((value,ctx)=>refineHumanRequestJoin(value,ctx)),
-  z.object({owner:ownerRef.optional(),message:z.string().trim().min(1).max(16000),requestId:z.string().trim().min(1).max(256),trigger,...humanRequestFields}).strict()
+  z.object({owner:ownerRef.optional(),message:z.string().trim().min(1).max(16000),requestId:z.string().trim().min(1).max(256).optional(),trigger,...humanRequestFields}).strict()
     .superRefine((value,ctx)=>refineHumanRequestJoin(value,ctx)),
 ]);
 /** The durable HumanRequest seam this route binds answered questions to. */
@@ -43,12 +44,18 @@ export function registerResumeAfterTools(server:McpServer,service?:ResumeAfterBa
   const requireService=()=>{if(!service)throw new Error("Resume-after requires the process-owned Herder service");return service;};
   const requireHumanRequests=()=>{if(!humanRequests)throw new Error("Resume-after HumanRequest binding requires the durable registry");return humanRequests;};
   server.registerTool("resume_after",{
-    description:"Resume yourself once after a delay, at a scheduled time, or after ALL named dependencies finish their current native execution. Omit owner to resume YOUR CURRENT SESSION: OpenCode, Codex and ZCode supply its native ID in MCP request metadata automatically. Provide owner only to select an explicit session. session_identity() without sessionId reads your own identity the same way. Never guess your own ID from session lists. If native caller metadata is absent or invalid, the tool fails before scheduling. Scheduled resumes require an explicit message and stable requestId, with either trigger.delayMs or a timezone-qualified trigger.at; they cannot include dependencies. Exact turn joins support Codex and ZCode. A later human Stop cancels the wake. Retry an uncertain request with the same requestId; accepted/unknown delivery is never replayed. A conflicting requestId is rejected. To continue an answered typed question, pass humanRequestId (and optionally expiresAt): the wait binds to that exact pending HumanRequest only when its native target matches the owner tuple, and a binding failure cancels this wait.",
+    description:"Resume yourself once after a delay, at a scheduled time, or after ALL named dependencies finish their current native execution. Omit owner to resume YOUR CURRENT SESSION: OpenCode, Codex and ZCode supply its native ID in MCP request metadata automatically. Provide owner only to select an explicit session. session_identity() without sessionId reads your own identity the same way. Never guess your own ID from session lists. If native caller metadata is absent or invalid, the tool fails before scheduling. Scheduled resumes require a message and either trigger.delayMs or a timezone-qualified trigger.at. Supply requestId to distinguish intentionally repeated schedules; identical schedules without one share a durable ID. Scheduled resumes cannot include dependencies. Exact turn joins support Codex and ZCode. A later human Stop cancels the wake. Retry an uncertain request with the same requestId; accepted/unknown delivery is never replayed. A conflicting requestId is rejected. To continue an answered typed question, pass humanRequestId (and optionally expiresAt): the wait binds to that exact pending HumanRequest only when its native target matches the owner tuple, and a binding failure cancels this wait.",
     inputSchema:resumeRequest,
   },async (args,context)=>{
     const owner=args.owner ?? callerSessionFromMcpContext(context);
     if (!owner) throw new Error("resume_after requires owner or valid native MCP caller session metadata");
-    const wait=await requireService().register({...args,owner});
+    const requestId=args.requestId ?? ("trigger" in args
+      ? "mcp-wait:"+createHash("sha256").update(JSON.stringify([
+        owner.harness, "hostId" in owner ? owner.hostId : undefined, owner.sessionId,
+        args.trigger, args.message, args.humanRequestId, args.expiresAt,
+      ])).digest("hex")
+      : undefined);
+    const wait=await requireService().register({...args,owner,requestId});
     if(args.humanRequestId){
       try{
         const request=await requireHumanRequests().get(args.humanRequestId);
