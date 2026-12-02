@@ -104,7 +104,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     const merged = [...remote, ...sessions].filter((session, index, all) => all.findIndex((other) => other.id === session.id && other.hostId === session.hostId) === index);
     return merged.map((s) => ({
       ...s,
-      status: s.hostId === "claude-web" ? s.status : (runningPids.has(s.id) ? ("running" as const) : ("stopped" as const)),
+      status: s.hostId === "claude-web" ? ((s as AgentSession).status ?? "stopped") : (runningPids.has(s.id) ? ("running" as const) : ("stopped" as const)),
     }));
   }
 
