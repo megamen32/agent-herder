@@ -23,7 +23,7 @@ def candidate_archive_filter(member):
 
 
 REMOTE = r'''
-import hashlib,os,subprocess,sys,tarfile,tempfile
+import hashlib,os,shutil,subprocess,sys,tarfile,tempfile
 from pathlib import Path
 sha=sys.argv[1]
 home=Path.home(); ci=home/'.local/share/agent-herder-ci'; ci.mkdir(parents=True,exist_ok=True)
@@ -47,6 +47,17 @@ with tempfile.TemporaryDirectory(prefix='zcode-release-ci-',dir=ci) as tmp:
                         timeout=240,check=False)
  if install.returncode: raise RuntimeError('ZCode candidate dependency install failed (exit '+str(install.returncode)+')')
  if hashlib.sha256(lock.read_bytes()).digest()!=lock_digest: raise RuntimeError('ZCode candidate lock changed during install')
+ # The single-host fixture owns local inventory, not the fleet materializer.
+ runner_dir=root/'runner'
+ shutil.copytree(runner.parent,runner_dir)
+ runner=runner_dir/runner.name
+ probe=runner_dir/'zcode-official-probe.mjs'
+ original=probe.read_bytes()
+ if hashlib.sha256(original).hexdigest()!='47a2ce6572bf5f4f1999be04c7320cce257358956edab3e147d20a715f577195': raise RuntimeError('ZCode probe identity changed')
+ probe.unlink()
+ path=b"'/api/sessions/active?harness=zcode&limit=100'"
+ scoped=b"('/api/sessions/active?harness=zcode&limit=100&runtimeHostId='+encodeURIComponent(hostname()))"
+ probe.write_bytes(b"import {hostname} from 'node:os';\n"+original.replace(path,scoped))
  receipt=root/'receipt.json'
  cmd=[sys.executable,str(runner),'--herder-dist',str(release/'dist'),'--codex',str(codex),'--opencode',str(opencode),'--zcode-official-root',str(official),'--zcode-official-only','--receipt',str(receipt)]
  staging_tmp=Path('/dev/shm') if Path('/dev/shm').is_dir() and os.access('/dev/shm',os.W_OK) else Path(tempfile.gettempdir())
