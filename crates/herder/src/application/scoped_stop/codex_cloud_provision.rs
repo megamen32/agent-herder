@@ -300,3 +300,173 @@ mod live_probe {
         }
     }
 }
+
+const GENERIC_LABEL: &str = "agent-herder-generic";
+const GPTADMIN_SETUP: &str = concat!(
+    r#"set +x
+umask 077
+mkdir -p "$HOME/.herder-gptadmin"
+printf '%s' "$HERDER_GPTADMIN_URL" > "$HOME/.herder-gptadmin/url"
+printf '%s' "$HERDER_GPTADMIN_AUTHORIZATION" > "$HOME/.herder-gptadmin/authorization"
+cat > "$HOME/.herder-gptadmin/client.py" <<'HERDER_GPTADMIN_CLIENT'
+"#,
+    include_str!("codex_cloud_gptadmin.py"),
+    "HERDER_GPTADMIN_CLIENT\n",
+);
+
+#[derive(serde::Deserialize)]
+struct HubConfig {
+    url: String,
+    authorization: String,
+}
+
+fn hub_config() -> Option<HubConfig> {
+    let codex_home = super::codex_cloud_accounts::default_home()?;
+    let directory = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| codex_home.with_file_name(".config"));
+    let file = directory.join("agent-herder/codex-cloud-gptadmin.json");
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = std::fs::symlink_metadata(&file).ok()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return None;
+    }
+    let config: HubConfig = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let url = reqwest::Url::parse(&config.url).ok()?;
+    if url.scheme() != "https"
+        || url.host_str().is_none()
+        || url.query().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !config
+            .authorization
+            .strip_prefix("Bearer ")
+            .is_some_and(|token| !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return None;
+    }
+    Some(config)
+}
+
+pub(super) async fn ensure_generic(account: &Account) -> Result<String, Failure> {
+    let api =
+        Wham::open(account).ok_or_else(|| Failure::new("cloud_provisioning_auth_unavailable"))?;
+    let existing = api.request(Method::GET, "/environments", &[], None).await?;
+    let environments = existing
+        .as_array()
+        .ok_or_else(|| Failure::new("cloud_environment_lookup_unavailable"))?;
+    if let Some(id) = environments
+        .iter()
+        .find(|row| row["label"] == GENERIC_LABEL)
+        .and_then(|row| row["id"].as_str())
+    {
+        return Ok(id.to_owned());
+    }
+    let hub = hub_config().ok_or_else(|| Failure::new("cloud_gptadmin_config_unavailable"))?;
+    let mut body = default_environment(GENERIC_LABEL, "");
+    body["repos"] = json!([]);
+    body["agent_network_access"] = json!({"mode":"on","preset_allowlist":"all"});
+    body["setup"] = json!(GPTADMIN_SETUP);
+    body["cache_settings"] = json!({"post_setup_cache_enabled":false});
+    body["env_vars"] = json!({"HERDER_GPTADMIN_URL":hub.url});
+    body["secrets_with_domains"] = json!([{
+        "name":"HERDER_GPTADMIN_AUTHORIZATION", "domain":null, "value":hub.authorization
+    }]);
+    // Some accounts have no GitHub connector. Try repo-less provisioning first.
+    let created = match api
+        .request(Method::POST, "/environments", &[], Some(body.clone()))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) if !error.unknown => {
+            let repositories = api
+                .request(
+                    Method::GET,
+                    "/github/list-repositories",
+                    &[("page", "1"), ("per_page", "20")],
+                    None,
+                )
+                .await?;
+            let anchor = environments
+                .iter()
+                .filter_map(|row| row["repos"].as_array())
+                .flatten()
+                .filter_map(Value::as_str)
+                .find(|repo| repo.starts_with("github-"))
+                .or_else(|| {
+                    repositories["repositories"]
+                        .as_array()?
+                        .iter()
+                        .find(|row| row["default_branch"] == "main")
+                        .or_else(|| repositories["repositories"].as_array()?.first())?["id"]
+                        .as_str()
+                })
+                .ok_or_else(|| Failure::new("cloud_generic_anchor_unavailable"))?;
+            body["repos"] = json!([anchor]);
+            api.request(Method::POST, "/environments", &[], Some(body))
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
+    created["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .ok_or(Failure {
+            code: "cloud_environment_create_unconfirmed",
+            status: None,
+            unknown: true,
+        })
+}
+
+pub(super) async fn final_report(home: &std::path::Path, task: &str) -> Option<String> {
+    let account = Account {
+        name: String::new(),
+        codex_home: home.to_owned(),
+    };
+    let api = Wham::open(&account)?;
+    let result = api
+        .request(Method::GET, &format!("/tasks/{task}"), &[], None)
+        .await
+        .ok()?;
+    let mut report: String = assistant_report(&result)?.chars().take(3500).collect();
+    if let Some(config) = hub_config() {
+        if let Some(token) = config.authorization.strip_prefix("Bearer ") {
+            report = report.replace(token, "[redacted]");
+        }
+    }
+    Some(report)
+}
+
+fn assistant_report(result: &Value) -> Option<&str> {
+    let turn = &result["current_assistant_turn"];
+    let output = turn["output_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .filter(|item| item["type"] == "message" && item["role"] != "user")
+        .filter_map(|item| item["content"].as_array())
+        .flatten()
+        .find_map(|part| {
+            (part["content_type"] == "text")
+                .then(|| part["text"].as_str())
+                .flatten()
+                .filter(|text| !text.trim().is_empty())
+        });
+    output.or_else(|| {
+        turn["worklog"]["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .filter(|msg| msg["author"]["role"] == "assistant")
+            .filter_map(|msg| msg["content"]["parts"].as_array())
+            .flatten()
+            .find_map(|part| {
+                part.as_str()
+                    .or_else(|| part["text"].as_str())
+                    .filter(|text| !text.trim().is_empty())
+            })
+    })
+}

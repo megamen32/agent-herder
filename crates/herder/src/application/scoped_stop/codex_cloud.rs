@@ -25,10 +25,22 @@ pub(super) const TOOL: &str = "launch_codex_cloud";
 pub(super) const LIST: &str = "list_codex_cloud_accounts";
 const SCOPE: &str = "codex-cloud-v1";
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Mode {
+    #[default]
+    Repo,
+    Generic,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Launch {
     repo: Option<String>,
+    host: Option<String>,
+    path: Option<String>,
+    #[serde(default)]
+    mode: Mode,
     env_id: Option<String>,
     account: Option<String>,
     branch: Option<String>,
@@ -41,6 +53,8 @@ struct Launch {
 #[derive(Serialize, Deserialize)]
 struct Job {
     url: String,
+    #[serde(default)]
+    mode: Mode,
     #[serde(default = "default_account")]
     account: String,
     #[serde(default)]
@@ -78,7 +92,7 @@ pub(super) fn tool(name: &str) -> Option<Tool> {
         serde_json::to_value(schemars::schema_for!(Launch)).expect("serializable tool schema");
     Some(Tool::new(
         TOOL,
-        "Submit an OpenAI-hosted Codex task by GitHub owner/repo or Codex envId. Herder polls and reports completion to the Claude Web sender.",
+        "Submit an OpenAI-hosted Codex task in repo or generic mode. In generic mode pass the target host and checkout path for GPTAdmin. Herder reports completion to the Claude Web sender.",
         Arc::new(schema.as_object().expect("object schema").clone()),
     ))
 }
@@ -137,6 +151,32 @@ fn quota_rejection(output: &std::process::Output) -> bool {
         ]
         .iter()
         .any(|marker| line.contains(marker))
+    })
+}
+
+fn generic_prompt(args: &Launch) -> String {
+    format!(
+        "Work on the real host through GPTAdmin. Repository: {}. Checkout: {}. Host: {}.\n\
+         Run `python3 ~/.herder-gptadmin/client.py TOOL JSON_ARGUMENTS` to call GPTAdmin. \
+         Use discover/schema as needed; use exec with `mcp.call` for the real host. Keep credentials private. \
+         For requested changes, edit on the real host, deploy, live-check the result, then push to main \
+         (or open a PR if requested). Apply only the actions requested below; a file-only check does not \
+         require a repo edit or deploy. Finish with a short report of what you did and verified.\n\n{}",
+        args.repo.as_deref().unwrap_or("(see task)"),
+        args.path.as_deref().unwrap_or("(resolve on host)"),
+        args.host.as_deref().unwrap_or("(see task)"),
+        args.prompt
+    )
+}
+
+fn environment_rejected(output: &std::process::Output) -> bool {
+    if output.status.success() || !output.stdout.is_empty() {
+        return false;
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr.lines().any(|line| {
+        line.contains("no cloud environments are available for this workspace")
+            || (line.contains("environment '") && line.contains("' not found; run `codex cloud`"))
     })
 }
 
@@ -204,15 +244,22 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
     let repo_key = repo
         .and_then(github_repo)
         .map(|(owner, name)| format!("{owner}/{name}"));
-    let Some(target) = explicit_env.or(repo_key.as_deref()).or(repo) else {
+    let target = explicit_env.or(repo_key.as_deref()).or(repo);
+    if args.mode == Mode::Repo && target.is_none() {
         return error("cloud_repo_or_env_id_required", "none");
-    };
+    }
+    let target = target.unwrap_or("");
     let repo_lookup = if explicit_env.is_none() {
         repo_key.as_deref()
     } else {
         None
     };
-    let candidates = if explicit_env.is_some() && args.account.is_some() {
+    let candidates = if args.mode == Mode::Generic {
+        accounts
+            .into_iter()
+            .map(|account| (account, Match::Missing))
+            .collect()
+    } else if explicit_env.is_some() && args.account.is_some() {
         vec![(accounts.remove(0), Match::Found(target.to_owned()))]
     } else {
         futures_util::future::join_all(accounts.into_iter().map(|account| async move {
@@ -225,23 +272,27 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
         .into_iter()
         .partition(|(_, result)| matches!(result, Match::Found(_)));
     let mut provisioning = Vec::new();
-    let branch = args.branch.map(|branch| format!("--branch={branch}"));
+    let branch = args
+        .branch
+        .as_ref()
+        .map(|branch| format!("--branch={branch}"));
     let attempts = args
         .attempts
         .map(|attempts| format!("--attempts={attempts}"));
     let mut submitted = None;
     let mut quota = false;
-    for (account, matched) in matched.into_iter().chain(remaining) {
-        let environment = match matched {
-            Match::Found(env) => env,
-            lookup if repo_lookup.is_some() => {
+    'accounts: for (account, matched) in matched.into_iter().chain(remaining) {
+        let mut mode = args.mode;
+        let mut repo_environment = match matched {
+            Match::Found(env) => Some(env),
+            lookup if mode == Mode::Repo && repo_lookup.is_some() => {
                 match codex_cloud_provision::ensure(
                     &account,
                     repo_lookup.expect("canonical GitHub repo"),
                 )
                 .await
                 {
-                    Ok(env) => env,
+                    Ok(env) => Some(env),
                     Err(failure) => {
                         provisioning.push(failure.diagnostic(&account.name));
                         if failure.unknown {
@@ -257,40 +308,72 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
                                     | "cloud_environment_lookup_unavailable"
                             )
                         {
-                            target.to_owned()
+                            Some(target.to_owned())
                         } else {
-                            continue;
+                            mode = Mode::Generic;
+                            None
                         }
                     }
                 }
             }
-            Match::Unknown if !quota => target.to_owned(),
-            _ => continue,
+            Match::Unknown if mode == Mode::Repo && !quota => Some(target.to_owned()),
+            _ => None,
         };
-        let env = format!("--env={environment}");
-        let mut command = vec!["exec", &env];
-        command.extend(branch.as_deref());
-        command.extend(attempts.as_deref());
-        command.extend(["--", args.prompt.as_str()]);
-        let Some(output) = cli(&account.codex_home, repo_key.as_deref(), &command).await else {
-            return error("cloud_submission_unconfirmed", "unknown");
-        };
-        if quota_rejection(&output) {
-            quota = true;
-            continue;
+        loop {
+            let environment = if mode == Mode::Generic {
+                match codex_cloud_provision::ensure_generic(&account).await {
+                    Ok(env) => env,
+                    Err(failure) => {
+                        provisioning.push(failure.diagnostic(&account.name));
+                        if failure.unknown {
+                            return CallToolResult::structured_error(json!({
+                                "code":failure.code, "effect":"unknown", "provisioning":provisioning
+                            }));
+                        }
+                        continue 'accounts;
+                    }
+                }
+            } else if let Some(env) = repo_environment.take() {
+                env
+            } else {
+                continue 'accounts;
+            };
+            let env = format!("--env={environment}");
+            let mut command = vec!["exec", &env];
+            let wrapped;
+            let (origin, prompt) = if mode == Mode::Generic {
+                wrapped = generic_prompt(&args);
+                (None, wrapped.as_str())
+            } else {
+                command.extend(branch.as_deref());
+                (repo_key.as_deref(), args.prompt.as_str())
+            };
+            command.extend(attempts.as_deref());
+            command.extend(["--", prompt]);
+            let Some(output) = cli(&account.codex_home, origin, &command).await else {
+                return error("cloud_submission_unconfirmed", "unknown");
+            };
+            if quota_rejection(&output) {
+                quota = true;
+                continue 'accounts;
+            }
+            if mode == Mode::Repo && repo_lookup.is_some() && environment_rejected(&output) {
+                mode = Mode::Generic;
+                continue;
+            }
+            let Some((id, url)) = output
+                .status
+                .success()
+                .then(|| task_address(&output.stdout))
+                .flatten()
+            else {
+                return error("cloud_submission_unconfirmed", "unknown");
+            };
+            submitted = Some((id, url, account, mode));
+            break 'accounts;
         }
-        let Some((id, url)) = output
-            .status
-            .success()
-            .then(|| task_address(&output.stdout))
-            .flatten()
-        else {
-            return error("cloud_submission_unconfirmed", "unknown");
-        };
-        submitted = Some((id, url, account));
-        break;
     }
-    let Some((id, url, account)) = submitted else {
+    let Some((id, url, account, mode)) = submitted else {
         return CallToolResult::structured_error(json!({
             "code": if quota { "cloud_account_quota_exhausted" } else { "cloud_environment_not_found" },
             "effect":"none",
@@ -299,6 +382,7 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
     };
     let job = Job {
         url: url.clone(),
+        mode,
         account: account.name,
         codex_home: Some(account.codex_home),
         name: args.name,
@@ -325,7 +409,7 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
             _ => break,
         }
     }
-    let data = json!({"taskId":id,"taskUrl":url,"status":job.status,"tracked":tracked,"account":job.account,"provisioning":provisioning});
+    let data = json!({"taskId":id,"taskUrl":url,"status":job.status,"tracked":tracked,"account":job.account,"mode":job.mode,"provisioning":provisioning});
     if tracked {
         CallToolResult::structured(data)
     } else {
@@ -474,6 +558,7 @@ pub(super) async fn tick(authority: Arc<ScopedAuthority>) {
                 .and_then(|out| std::str::from_utf8(&out.stdout).ok())
                 .unwrap_or("");
             let observed = Status::from_cli(stdout);
+            let previous_status = job.status;
             job.status = transition(job.status, observed);
             job.delay = (job.delay * 2).clamp(2_000, 60_000);
             job.poll_at = now() + job.delay;
@@ -488,7 +573,18 @@ pub(super) async fn tick(authority: Arc<ScopedAuthority>) {
                 let diff = diff
                     .as_ref()
                     .and_then(|out| std::str::from_utf8(&out.stdout).ok());
-                job.message = Some(callback_message(&job, &id, stdout, diff));
+                let mut message = callback_message(&job, &id, stdout, diff);
+                if job.mode == Mode::Generic {
+                    if let Some(report) = codex_cloud_provision::final_report(&home, &id).await {
+                        message.push_str(&format!("\nReport: {report}"));
+                    } else if job.status == Status::Completed && job.delay < 60_000 {
+                        // Terminal status can arrive before the assistant's final message.
+                        job.status = previous_status;
+                        let _ = save(&authority, &id, revision, &job);
+                        continue;
+                    }
+                }
+                job.message = Some(message);
                 job.poll_at = 0;
             }
             if !save(&authority, &id, revision, &job) {
@@ -517,6 +613,7 @@ mod tests {
     fn failed_callback_uses_terminal_outcome_and_available_urls() {
         let job = Job {
             url: "https://chatgpt.com/codex/tasks/task_fixture".into(),
+            mode: Mode::Repo,
             account: "fixture-account".into(),
             codex_home: None,
             name: "fixture".into(),

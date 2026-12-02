@@ -54,3 +54,29 @@ for user” is skipped for automatic repository provisioning. A definite quota o
 capacity rejection can advance to the next confirmed match. A lost or ambiguous submission acknowledgement
 does not trigger another submission. Existing jobs retain the original profile
 path across restarts, so keep that directory available while its tasks run.
+
+## Generic environments
+
+Use `mode: "generic"` and pass the target `repo`, `host`, and `path` when known.
+The target checkout can live on a fleet host and can differ from the Cloud
+environment's anchor repository. Herder prompts Codex to work through GPTAdmin
+and report what it changed and verified. The final report goes to the same Claude
+Web parent, even for tasks that produce no Cloud diff.
+
+On the Herder host, stage the GPTAdmin configuration already used by local Codex:
+
+```sh
+python3.11 scripts/configure-codex-cloud-gptadmin.py
+```
+
+Herder creates one private `agent-herder-generic` environment per account as
+needed. It enables Internet access and installs a small GPTAdmin MCP client.
+The GPTAdmin bearer is submitted through Codex Cloud's environment secret
+field. The setup script saves it outside the checkout with owner-only
+permissions and disables post-setup caching.
+
+Repository mode tries a generic environment on the same account after a
+definitive repository-environment rejection. Herder first tries to create
+the generic environment without a repository. If the backend requires an
+anchor, the account needs an accessible GitHub repository. Unconfirmed
+submissions still stop without replay.
