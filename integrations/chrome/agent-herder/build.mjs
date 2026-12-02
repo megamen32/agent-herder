@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 
 export async function build(output) {
   const adapter = new URL("../../../crates/herder/src/adapters/", import.meta.url);
+  const kit = new URL("../../../../browser-chat-kit/", import.meta.url);
   const source = [
     "chatgpt/account.js", "chatgpt/native.js", "chatgpt/read.js", "chatgpt/composer.js",
     "chatgpt/cancel.js", "chatgpt/download.js", "zai/list.js", "zai/page.js", "zai/files.js", "zai/stop.js",
@@ -15,6 +16,10 @@ export async function build(output) {
   await Promise.all(files.map(name => copyFile(new URL(name, import.meta.url), join(output, name))));
   await mkdir(join(output, "vendor"), { mode: 0o700 });
   await copyFile(new URL("vendor/browser-chat-kit.js", import.meta.url), join(output, "vendor/browser-chat-kit.js"));
+  await mkdir(join(output, "vendor/browser-chat-kit/lib"), { mode: 0o700, recursive: true });
+  for (const file of ["chatgpt-core.js", "chatgpt-state.js", "scoped-chatgpt.js", "chatgpt.js", "zai.js", "zai-send.js"]) {
+    await copyFile(new URL(`lib/${file}`, kit), join(output, `vendor/browser-chat-kit/lib/${file}`));
+  }
   // Chrome serializes the injected function alone. Keep the shared provider
   // functions inside it so it is self-contained in the page's main world.
   const body = shared.map(source => source.trim()).join("\n\n");
