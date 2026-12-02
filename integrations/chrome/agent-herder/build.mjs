@@ -10,9 +10,11 @@ export async function build(output) {
   ];
   const shared = await Promise.all(source.map(name => readFile(new URL(name, adapter), "utf8")));
   const dispatch = await readFile(new URL("site-dispatch.js", import.meta.url), "utf8");
-  const files = ["manifest.json", "background.js", "connection.js", "options.html", "options.js"];
+  const files = ["manifest.json", "background.js", "connection.js", "options.html", "options.js", "task-worker.js", "task-worker-protocol.md"];
   await mkdir(output, { mode: 0o700 });
   await Promise.all(files.map(name => copyFile(new URL(name, import.meta.url), join(output, name))));
+  await mkdir(join(output, "vendor"), { mode: 0o700 });
+  await copyFile(new URL("vendor/browser-chat-kit.js", import.meta.url), join(output, "vendor/browser-chat-kit.js"));
   // Chrome serializes the injected function alone. Keep the shared provider
   // functions inside it so it is self-contained in the page's main world.
   const body = shared.map(source => source.trim()).join("\n\n");

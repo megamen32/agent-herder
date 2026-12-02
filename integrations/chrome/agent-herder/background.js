@@ -1,5 +1,6 @@
 import { providers, validEndpoint, validToken } from "./connection.js";
 import { executeSite } from "./site.js";
+import "./task-worker.js";
 
 const peers = new Map();
 const anchors = new Map();

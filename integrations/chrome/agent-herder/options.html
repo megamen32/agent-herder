@@ -10,6 +10,11 @@
     <p><label>Connection token <input name="token" type="password" autocomplete="off" required></label></p>
     <button type="submit">Connect</button>
     <button type="button" id="disconnect">Disconnect</button>
+  <h2>Browser-chat task worker</h2>
+  <p><label>Task WebSocket URL <input name="taskEndpoint" type="url"></label></p>
+  <p><label>Task token <input name="taskToken" type="password" autocomplete="off"></label></p>
+  <button type="button" id="save-task-worker">Save task worker</button>
+  <button type="button" id="disconnect-task-worker">Disable task worker</button>
   </form>
   <p role="status" id="status"></p>
 </main>
