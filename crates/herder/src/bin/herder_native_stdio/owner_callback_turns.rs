@@ -22,7 +22,6 @@ impl BoundOwner {
         &self,
         target: &SessionAddress,
         session: &SessionRef,
-        cloud: bool,
     ) -> Result<Vec<ObservedTurn>, &'static str> {
         let Some(control) = &self.callback_control else {
             use herder::application::scoped_stop::wait_automation::NativeTurnStatus;
@@ -54,25 +53,17 @@ impl BoundOwner {
             .map_err(|_| "observation_busy")?
             .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
-        let mut retries = HashSet::new();
-        if cloud {
-            let db = super::owner_reads::read_store(&self.policy)?;
-            let mut query = db
-                .prepare(
-                    "SELECT json_extract(native_receipt, '$.native_id') FROM intents
+        let retries = (|| -> Option<HashSet<String>> {
+            let db = super::owner_reads::read_store(&self.policy).ok()?;
+            let mut query = db.prepare(
+                "SELECT json_extract(native_receipt, '$.native_id') FROM intents
                  WHERE principal=?1 AND target=?2 AND request_key GLOB 'codex-recovery:*'
                    AND state IN ('admitted','confirmed') AND json_valid(native_receipt)
-                   AND json_extract(native_receipt, '$.request_key')=request_key",
-                )
-                .map_err(|_| "callback_store_unavailable")?;
-            retries = query
-                .query_map(
-                    rusqlite::params![self.policy.principal.0, session.0],
-                    |row| row.get::<_, String>(0),
-                )
-                .and_then(|rows| rows.collect())
-                .map_err(|_| "callback_store_unavailable")?;
-        }
+                   AND json_extract(native_receipt, '$.request_key')=request_key"
+            ).ok()?;
+            query.query_map(rusqlite::params![self.policy.principal.0, session.0],
+                |row| row.get::<_, String>(0)).ok()?.collect::<Result<_, _>>().ok()
+        })().unwrap_or_default();
         Ok(terminal_turns(&thread, &retries))
     }
 }

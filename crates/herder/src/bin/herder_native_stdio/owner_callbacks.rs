@@ -228,7 +228,7 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                 if routes.next().is_some() || parent_address == address { continue; }
                 (reference, Box::new(AppServerParent { binding, address: parent_address, runtime }))
             };
-            let Ok(turns) = child_owner.callback_turns(&address, &child, is_claude_web(&parent) || explicit.iter().any(|(r, _)| r == &reference)) else { continue };
+            let Ok(turns) = child_owner.callback_turns(&address, &child) else { continue };
             for turn in turns {
                 if completion.as_ref().is_some_and(|callback| callback.turn_id != turn.enrolled_turn || turn.status == "needs_input")
                     || (completion.is_none() && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone()))) {
@@ -245,6 +245,8 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                     let name = completion.as_ref().and_then(|item| item.name.as_deref())
                         .or(turn.title.as_deref()).unwrap_or("session");
                     cloud_message(name, &address.native_session_id, &turn)
+                } else if turn.failure.is_some() || turn.status == "retrying" {
+                    format!("[Herder] Child {} {}", address.native_session_id, cloud_message("session", &address.native_session_id, &turn))
                 } else {
                     render(&address.native_session_id, turn.title.as_deref(), &turn.status,
                         turn.last_assistant.as_deref(), turn.cause.as_deref())
