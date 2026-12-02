@@ -2386,6 +2386,12 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
   }
 
+  private unknownModelError(model: string, catalog: ModelCapability[]): Error {
+    const native = ids(parseCodexModelList({data: catalog})).filter(id => !id.startsWith("omniroute/"));
+    const available = native.length ? native.join(", ") : "(no native models advertised)";
+    return new Error(`unknown model ${model}; available: ${available}`);
+  }
+
   async validateTurnModel(model: string): Promise<void> {
     if (this.projectRuntimePolicy) {
       if (model !== this.projectRuntimePolicy.modelId) {
@@ -2395,10 +2401,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
     const catalog = await this.nativeModelCatalog();
     if (catalog.some(row => row.model === model || row.id === model)) return;
-    const available = ids(parseCodexModelList({data: catalog}));
-    throw new Error(available.length
-      ? `unknown model ${model}; available: ${available.join(", ")}`
-      : "Codex returned no selectable models");
+    if (!catalog.length) throw new Error("Codex returned no selectable models");
+    throw this.unknownModelError(model, catalog);
   }
 
   async changeModel(sessionId: string, model: string): Promise<ControlResult> {
@@ -2493,9 +2497,8 @@ export class CodexAppServerAdapter implements HarnessAdapter {
     }
     const catalog = await this.nativeModelCatalog().catch(() => []);
     const capability = model ? catalog.find(row => row.model === model || row.id === model) : useDefault ? catalog.find(row => row.isDefault) : undefined;
-    if (options.model && !capability) {
-      const available = ids(parseCodexModelList({data: catalog}));
-      if (available.length) throw new Error(`unknown model ${options.model}; available: ${available.join(", ")}`);
+    if (options.model && !capability && catalog.length) {
+      throw this.unknownModelError(options.model, catalog);
     }
     const candidate = chooseSettings(options, task, capability, true);
     if (candidate.serviceTier === "normal") return candidate;

@@ -24,6 +24,11 @@ it("advertises and accepts an explicit Claude Web wait without a requestId", asy
   cleanup.push(async()=>{await client.close();await server.close();});
   const tool=(await client.listTools()).tools.find(t=>t.name==="resume_after");
   expect(JSON.stringify(tool?.inputSchema)).toContain('"const":"wait"');
+  expect(tool?.inputSchema.properties).toMatchObject({
+    action:{enum:["wait","status","cancel"]},
+    trigger:{},
+    owner:{properties:{hostId:{type:"string"}}},
+  });
   const owner={harness:"claude",hostId:"claude-web",sessionId:"session_acceptanceFixture"};
   const args={action:"wait",owner,trigger:{kind:"delay",delayMs:60_000},message:"Wake this exact session"};
   for(let call=0;call<2;call++){
