@@ -260,18 +260,21 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                 });
                 let Ok(Some(lease)) = lease else { continue };
                 let sent = sink.send(&lease.item);
-                let _ = authority.callback_store(|writer| {
+                let settled = authority.settle_callback(|writer| {
                     let mut core = CompletionCore::new(writer, now);
                     match sent {
                         Ok(receipt) => {
-                            let _ = core.complete(&event, lease, receipt);
+                            core.complete(&event, lease, receipt)
                         }
                         Err(error) => {
                             eprintln!("parent completion callback unconfirmed: {}", error.code);
-                            let _ = core.release(&event, lease, &error);
+                            core.release(&event, lease, &error)
                         }
                     }
                 });
+                if !matches!(settled, Ok(Ok(true))) {
+                    eprintln!("parent completion callback outcome remains unsettled");
+                }
             }
         }
     }

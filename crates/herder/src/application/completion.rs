@@ -45,6 +45,8 @@ struct Record {
     attempts: u8,
     ready_at: u64,
     finished: bool,
+    #[serde(default)]
+    cloud_dispatch_unsettled: Option<bool>,
     receipt: Option<Value>,
 }
 pub struct Lease {
@@ -63,6 +65,11 @@ pub enum OutboxError {
 }
 
 const SCOPE: &str = "completion-outbox-v1";
+const LEGACY_CLOUD_LEASE_MS: u64 = 600_000;
+
+fn cloud_callback(record: &Record) -> bool {
+    record.item.parent.0.starts_with("claude-web:")
+}
 
 fn key(event: &ChildCompletion) -> String {
     let address = serde_json::to_vec(&(&event.child.0, &event.event_id)).expect("string tuple");
@@ -135,6 +142,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             attempts: 0,
             ready_at: 0,
             finished: false,
+            cloud_dispatch_unsettled: None,
             receipt: None,
         };
         let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
@@ -164,6 +172,18 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         {
             return Err(OutboxError::LeaseUnavailable);
         }
+        if cloud_callback(&record) {
+            // The CLI does not send an idempotency key. A restart can lose
+            // the acknowledgement after the parent has received the message.
+            if record.cloud_dispatch_unsettled == Some(true)
+                || (record.cloud_dispatch_unsettled.is_none()
+                    && record.attempts > 0
+                    && self.legacy_unsettled_cloud_dispatch(&key, record.ready_at)?)
+            {
+                return Err(OutboxError::LeaseUnavailable);
+            }
+            record.cloud_dispatch_unsettled = Some(true);
+        }
         record.ready_at = now.saturating_add(ttl_ms);
         record.attempts = record.attempts.saturating_add(1);
         if !self.update(&key, revision, &record)? {
@@ -175,6 +195,17 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             record,
         })
     }
+    fn legacy_unsettled_cloud_dispatch(&self, key: &str, ready_at: u64) -> Result<bool, OutboxError> {
+        let updated_at: String = self.writer.connection().query_row(
+            "SELECT updated_at FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params![SCOPE, key], |row| row.get(0),
+        ).map_err(|_| OutboxError::StoreUnavailable)?;
+        let updated_at = updated_at.parse::<u64>().map_err(|_| OutboxError::StoreUnavailable)?;
+        // The old lease and CAS took consecutive wall-clock readings.
+        Ok((LEGACY_CLOUD_LEASE_MS - 1000..=LEGACY_CLOUD_LEASE_MS)
+            .contains(&ready_at.saturating_sub(updated_at)))
+    }
+
     pub fn complete(
         &mut self,
         event: &ChildCompletion,
@@ -183,12 +214,21 @@ impl<F: Fn() -> u64> CompletionCore<F> {
     ) -> Result<bool, OutboxError> {
         let mut record = lease.record;
         record.finished = true;
+        record.cloud_dispatch_unsettled = None;
         record.receipt = receipt;
         self.update(&key(event), lease.revision, &record)
     }
     pub fn release(&mut self, event: &ChildCompletion, lease: Lease, error: &ParentSinkError) -> Result<bool, OutboxError> {
         let mut record = lease.record;
         let delay = (1000u64 << record.attempts.saturating_sub(1).min(6)).min(180_000);
+        if cloud_callback(&record) {
+            if error.retry_at.is_none() && error.code != "cloud_sender_unreachable" {
+                // Preserve ambiguous dispatch for reconciliation instead of
+                // treating lease expiry as proof the parent got no message.
+                return Ok(false);
+            }
+            record.cloud_dispatch_unsettled = Some(false);
+        }
         record.ready_at = error.retry_at.unwrap_or_else(|| (self.clock)().saturating_add(delay));
         self.update(&key(event), lease.revision, &record)
     }
@@ -199,6 +239,55 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn cloud_dispatch_is_not_replayed_after_a_restart_without_an_ack() {
+        let path = std::env::temp_dir().join(format!(
+            "herder-cloud-callback-{}-{}.sqlite", std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        drop(Writer::create_file(&path).unwrap());
+        let now = Cell::new(100);
+        let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+        let event = ChildCompletion {
+            event_id: "native-turn".into(),
+            child: SessionRef("native-child".into()),
+            parent: Some(SessionRef("claude-web:session_fixture".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let mut core = open();
+        assert_eq!(core.accept_payload(&event, json!({"message":"completion"})).unwrap(), Admission::Accepted);
+        let dispatched = core.acquire_lease(&event, 600_000).unwrap();
+        drop(core);
+        now.set(700_000);
+        let mut restarted = open();
+        assert!(restarted.acquire_lease(&event, 600_000).is_err());
+        assert!(restarted.complete(&event, dispatched, Some(json!({"ok":true}))).unwrap());
+        assert!(open().acquire_lease(&event, 600_000).is_err());
+
+        let legacy = ChildCompletion { event_id: "legacy-turn".into(), ..event.clone() };
+        restarted.accept_payload(&legacy, json!({"message":"legacy"})).unwrap();
+        restarted.acquire_lease(&legacy, 600_000).unwrap();
+        let legacy_key = key(&legacy);
+        let (revision, mut record) = restarted.load(&legacy_key).unwrap().unwrap();
+        record.cloud_dispatch_unsettled = None;
+        assert!(restarted.update(&legacy_key, revision, &record).unwrap());
+        now.set(1_400_000);
+        assert!(open().acquire_lease(&legacy, 600_000).is_err());
+
+        let rejected = ChildCompletion { event_id: "rejected-turn".into(), ..event };
+        restarted.accept_payload(&rejected, json!({"message":"retry"})).unwrap();
+        let rejected_lease = restarted.acquire_lease(&rejected, 600_000).unwrap();
+        let rate_limit = ParentSinkError {
+            code: "cloud_send_failed", retry_at: Some(1_410_000), message: "rate limited".into(),
+        };
+        assert!(restarted.release(&rejected, rejected_lease, &rate_limit).unwrap());
+        assert!(open().acquire_lease(&rejected, 600_000).is_err());
+        now.set(1_410_000);
+        assert!(open().acquire_lease(&rejected, 600_000).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn restart_and_unknown_preserve_the_original_wake_and_fence_stale_ack() {
