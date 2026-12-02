@@ -357,7 +357,7 @@ pub(super) async fn launch(authority: &ScopedAuthority, args: Value) -> CallTool
                 quota = true;
                 continue 'accounts;
             }
-            if mode == Mode::Repo && repo_lookup.is_some() && environment_rejected(&output) {
+            if mode == Mode::Repo && repo_key.is_some() && environment_rejected(&output) {
                 mode = Mode::Generic;
                 continue;
             }
@@ -608,6 +608,22 @@ pub(super) async fn tick(authority: Arc<ScopedAuthority>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_prompt_preserves_the_target_and_original_request() {
+        let launch: Launch = serde_json::from_value(json!({
+            "mode":"generic", "repo":"owner/project", "host":"server-a", "path":"/srv/project",
+            "name":"fixture", "prompt":"Check a file",
+            "sender":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_fixture"}
+        }))
+        .unwrap();
+        let prompt = generic_prompt(&launch);
+        assert!(
+            prompt.contains("Repository: owner/project. Checkout: /srv/project. Host: server-a.")
+        );
+        assert!(prompt.contains("deploy, live-check the result, then push to main"));
+        assert!(prompt.ends_with("Check a file"));
+    }
 
     #[test]
     fn failed_callback_uses_terminal_outcome_and_available_urls() {

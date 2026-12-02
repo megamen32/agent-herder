@@ -250,6 +250,21 @@ fn default_environment(repo: &str, repo_id: &str) -> Value {
 mod tests {
     use super::*;
     #[test]
+    fn codex_cloud_final_report_uses_the_last_assistant_message() {
+        let result = json!({"current_assistant_turn":{"output_items":[
+            {"type":"message","role":"assistant","content":[{"content_type":"text","text":"Earlier update"}]},
+            {"type":"message","role":"assistant","content":[{"content_type":"text","text":"Final report"}]},
+            {"type":"message","role":"user","content":[{"content_type":"text","text":"User input"}]}
+        ]}});
+        assert_eq!(assistant_report(&result), Some("Final report"));
+        let worklog = json!({"current_assistant_turn":{"worklog":{"messages":[
+            {"author":{"role":"assistant"},"content":{"parts":["Worklog report"]}},
+            {"author":{"role":"user"},"content":{"parts":["User input"]}}
+        ]}}});
+        assert_eq!(assistant_report(&worklog), Some("Worklog report"));
+    }
+
+    #[test]
     fn codex_cloud_environment_defaults_use_private_exact_repo() {
         let body = default_environment("owner/project", "github-123");
         assert_eq!(body["label"], "owner/project");
@@ -430,13 +445,13 @@ pub(super) async fn final_report(home: &std::path::Path, task: &str) -> Option<S
         .request(Method::GET, &format!("/tasks/{task}"), &[], None)
         .await
         .ok()?;
-    let mut report: String = assistant_report(&result)?.chars().take(3500).collect();
+    let mut report = assistant_report(&result)?.to_owned();
     if let Some(config) = hub_config() {
         if let Some(token) = config.authorization.strip_prefix("Bearer ") {
             report = report.replace(token, "[redacted]");
         }
     }
-    Some(report)
+    Some(report.chars().take(3500).collect())
 }
 
 fn assistant_report(result: &Value) -> Option<&str> {
