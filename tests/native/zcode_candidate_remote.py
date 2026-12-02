@@ -23,7 +23,7 @@ def candidate_archive_filter(member):
 
 
 REMOTE = r'''
-import hashlib,json,os,shutil,subprocess,sys,tarfile,tempfile
+import hashlib,os,subprocess,sys,tarfile,tempfile
 from pathlib import Path
 sha=sys.argv[1]
 home=Path.home(); ci=home/'.local/share/agent-herder-ci'; ci.mkdir(parents=True,exist_ok=True)
@@ -39,10 +39,14 @@ with tempfile.TemporaryDirectory(prefix='zcode-release-ci-',dir=ci) as tmp:
    path=Path(member.name)
    if path.is_absolute() or '..' in path.parts or not (member.isfile() or member.isdir()): raise RuntimeError('unsafe candidate archive')
    archive.extract(member,release)
- current=(home/'.local/share/agent-herder/fleet/current').resolve(strict=True)
- if hashlib.sha256((release/'package-lock.json').read_bytes()).digest()!=hashlib.sha256((current/'package-lock.json').read_bytes()).digest(): raise RuntimeError('ZCode dependency lock differs from installed store')
- os.symlink(str(current.parent.parent/'shared-node-modules'),root/'shared-node-modules')
- shutil.copytree(current/'node_modules',release/'node_modules',symlinks=True)
+ # The live node can legitimately have a different lock from this candidate.
+ lock=release/'package-lock.json'
+ lock_digest=hashlib.sha256(lock.read_bytes()).digest()
+ install=subprocess.run(['npm','ci','--omit=dev','--no-audit','--no-fund','--cache',str(root/'npm-cache')],cwd=release,
+                        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                        timeout=240,check=False)
+ if install.returncode: raise RuntimeError('ZCode candidate dependency install failed (exit '+str(install.returncode)+')')
+ if hashlib.sha256(lock.read_bytes()).digest()!=lock_digest: raise RuntimeError('ZCode candidate lock changed during install')
  receipt=root/'receipt.json'
  cmd=[sys.executable,str(runner),'--herder-dist',str(release/'dist'),'--codex',str(codex),'--opencode',str(opencode),'--zcode-official-root',str(official),'--zcode-official-only','--receipt',str(receipt)]
  staging_tmp=Path('/dev/shm') if Path('/dev/shm').is_dir() and os.access('/dev/shm',os.W_OK) else Path(tempfile.gettempdir())
@@ -80,7 +84,7 @@ def run_zcode_candidate(release, sha):
         result = subprocess.run(['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
                                  '-o', 'ConnectTimeout=10', 'roomhacker@192.168.2.5', remote],
                                 stdin=stream, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, timeout=240, check=False)
+                                text=True, timeout=480, check=False)
     if result.returncode:
         raise RuntimeError('ZCode server-44 candidate failed: ' + result.stderr[-1200:])
     report = json.loads(result.stdout)
