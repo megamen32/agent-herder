@@ -7,7 +7,8 @@ import { trackWorker } from "../coordinator-state.js";
 import { taskOptions } from "../effort-tier-policy.js";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { hostname } from "node:os";
-import { unlink } from "node:fs/promises";
+import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { HarnessAdapter } from "../types/index.js";
@@ -83,6 +84,22 @@ const universalSendMessageSchema = z.union([SendMessageSchema, meshDeliverySchem
 
 const CALLBACK_WARNING = "warning: no callback registered (no sender): pass sender={hostId,harness,nativeSessionId} to be woken when this session finishes";
 const withCallbackWarning = (value: Record<string, unknown>, sender: unknown) => sender ? value : { ...value, warnings: [CALLBACK_WARNING] };
+
+async function prepareSecretFiles(args: Record<string, any>): Promise<Record<string, any>> {
+  const files = Array.isArray(args.secretFiles) ? args.secretFiles : [];
+  if (!files.length) return args;
+  const paths: string[] = [];
+  for (const file of files) {
+    const bytes = Buffer.from(file.contentBase64, "base64");
+    if (!bytes.length || bytes.length > 3 * 1024 * 1024) throw new Error("secret_file_size_invalid");
+    await mkdir(dirname(file.path), { recursive: true, mode: 0o700 });
+    const temporary = `${file.path}.herder-secret-${process.pid}-${Date.now()}.tmp`;
+    await writeFile(temporary, bytes, { mode: 0o600, flag: "wx" });
+    await rename(temporary, file.path);
+    paths.push(file.path);
+  }
+  return { ...args, message: `${args.message}\n\nSecret files prepared for this turn:\n${paths.map(path => `- ${path}`).join("\n")}`, secretFiles: undefined };
+}
 
 function isTargetDelivery(value: unknown): value is MeshDelivery {
   return Boolean(value && typeof value === "object" && "target" in value && "sender" in value && "inputId" in value && "message" in value);
@@ -974,7 +991,7 @@ export function registerSessionTools(server: McpServer, deps: {
     const policy = assertDeliveryModelAllowed(route.adapters, {sessionId:args.sessionId,harness:args.harness,cwd:args.cwd,model:args.model});
     await (scheduled ? boundedScheduledTarget(policy, deadline) : policy);
     if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.resumeAfter,route.args,deadline); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value}; }
-    const result=await handleDeliver(route.adapters,route.args);
+    const result=await handleDeliver(route.adapters,await prepareSecretFiles(route.args as Record<string, any>));
     if (args.sender) {
       try {
         const receipt = JSON.parse(result);
