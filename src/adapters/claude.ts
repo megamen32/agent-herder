@@ -11,6 +11,30 @@ import { spawnDetachedWorkload } from "../workload-launcher.js";
 
 const execFileAsync = promisify(execFile);
 
+const CLAUDE_WEB_API = "https://api.anthropic.com/v1/sessions";
+async function claudeWebToken(): Promise<string> {
+  const dir = process.env.HERDER_CLAUDE_WEB_CONFIG_DIR || "/home/roomhacker/.claude-web";
+  const raw = JSON.parse(await readFile(join(dir, ".credentials.json"), "utf8")) as Record<string, any>;
+  const token = raw.claudeAiOauth?.accessToken;
+  if (typeof token !== "string" || !token) throw new Error("Claude Web OAuth token unavailable");
+  return token;
+}
+async function claudeWebRequest(path: string, query = ""): Promise<any> {
+  const response = await fetch(`${CLAUDE_WEB_API}/${path}${query}`, { headers: {
+    authorization: `Bearer ${await claudeWebToken()}`,
+    "anthropic-version": "2023-06-01",
+    "anthropic-beta": "ccr-byoc-2025-07-29",
+  }});
+  if (!response.ok) throw new Error(`Claude Web API ${response.status}`);
+  return response.json();
+}
+function claudeWebSession(row: any): AgentSession {
+  return { id: row.id, harness: "claude", status: row.connection_status === "connected" ? "running" : "stopped",
+    title: row.title || "Untitled session", cwd: row.session_context?.cwd || "", hostId: "claude-web",
+    lastActivity: row.updated_at || row.created_at || new Date().toISOString(), model: row.configured_model,
+    needsPermission: false, meta: { claudeWeb: true, origin: row.origin, parentSessionId: row.parent_session_id ?? null } };
+}
+
 interface ParsedSession {
   title: string;
   cwd: string;
@@ -70,6 +94,9 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   }
 
   async getSession(id: string): Promise<AgentSession | null> {
+    if (id.startsWith("session_")) {
+      try { return claudeWebSession(await claudeWebRequest(id)); } catch { /* local Claude session */ }
+    }
     const all = await this.listSessions();
     const found = all.find((s) => s.id === id);
     if (!found) {
@@ -122,6 +149,36 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
       } catch { /* keep sampled metadata */ }
     }
     return found;
+  }
+
+  async getParent(id: string): Promise<AgentSession | null> {
+    if (!id.startsWith("session_")) return null;
+    const row = await claudeWebRequest(id);
+    return typeof row.parent_session_id === "string" ? this.getSession(row.parent_session_id) : null;
+  }
+
+  async listChildren(id: string): Promise<AgentSession[]> {
+    if (!id.startsWith("session_")) return [];
+    const children = new Map<string, AgentSession>();
+    let after: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const query = `?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ""}`;
+      const body = await claudeWebRequest(`${id}/events`, query);
+      for (const event of body.data || []) {
+        const text = JSON.stringify(event);
+        const ids = text.match(/session_[A-Za-z0-9]+/g) || [];
+        for (const childId of ids) {
+          if (childId === id || children.has(childId)) continue;
+          try {
+            const child = await claudeWebRequest(childId);
+            if (child.parent_session_id === id) children.set(childId, claudeWebSession(child));
+          } catch { /* event payloads can contain stale references */ }
+        }
+      }
+      if (!body.has_more || !body.last_id) break;
+      after = body.last_id;
+    }
+    return [...children.values()];
   }
 
   async createSession(options: CreateSessionOptions): Promise<AgentSession> {
