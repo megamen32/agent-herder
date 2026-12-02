@@ -40,6 +40,24 @@ export type LockAcquireOptions = {
   staleMs?: number;
 };
 
+function lockOwnerIsAlive(raw: string): boolean {
+  const pid = Number.parseInt(raw.trim(), 10);
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export async function forceUnlock(path: string): Promise<boolean> {
+  const owner = await readFile(path, "utf8").catch(() => null);
+  if (owner === null || !/^\d+\s*$/.test(owner) || lockOwnerIsAlive(owner)) return false;
+  await unlink(path).catch(() => undefined);
+  return true;
+}
+
 export type AutopilotHookDeps = {
   judge: Parameters<typeof createAutopilotCore>[0]["judge"];
   notify: Parameters<typeof createAutopilotCore>[0]["notify"];
@@ -400,19 +418,14 @@ export async function acquireLock(
   for (;;) {
     try {
       const handle = await open(path, "wx");
+      await handle.writeFile(`${process.pid}\n`, "utf8");
       await handle.close();
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 
       const existing = await stat(path).catch(() => null);
-      if (existing && Date.now() - existing.mtimeMs > staleMs) {
-        try {
-          await unlink(path);
-        } catch {
-          // The owner may have released the stale lock between stat/unlink.
-        }
-      }
+      if (existing && Date.now() - existing.mtimeMs > staleMs) await forceUnlock(path);
 
       if (Date.now() >= deadline) return null;
       const delayMs = Math.min(retryIntervalMs, deadline - Date.now());

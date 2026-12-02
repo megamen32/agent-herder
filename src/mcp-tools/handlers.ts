@@ -8,6 +8,8 @@ import { HarnessAdapter, AgentSession } from "../types/index.js";
 import { isShortSessionId, sessionShortId } from "../session-short-id.js";
 import { z } from "zod";
 import { getHumanStopStore } from "../human-stop-store.js";
+import { resolveAutopilotStateDir } from "../autopilot/state-dir.js";
+import { forceUnlock } from "../autopilot-hook.js";
 import { readExactCodexActiveSession } from "../adapters/codex-active-runtime.js";
 import { MeshDeliveryLedger } from "../mesh/delivery-ledger.js";
 import {
@@ -1053,6 +1055,12 @@ export async function handleResumeAgent(
   const parsed = ResumeAgentSchema.parse(args);
   const found = await findSession(adapters, parsed.sessionId, parsed.harness);
   if (!found) return `Session '${parsed.sessionId}' not found.`;
+  if (parsed.forceUnlock) {
+    if (!parsed.humanRequested) return "Failed to resume: forceUnlock requires humanRequested=true.";
+    const harness = parsed.harness ?? found.session.harness;
+    const lockPath = join(resolveAutopilotStateDir(), "session-locks", `${createHash("sha256").update(`${harness}:${parsed.sessionId}`).digest("hex")}.lock`);
+    if (!await forceUnlock(lockPath)) return `Failed to resume: writer lock is absent or still owned by a live process (${lockPath}).`;
+  }
   if (await automaticDeliveryHeld(found.session, parsed.humanRequested, found.adapter)) return HUMAN_STOP_MESSAGE;
 
   if (found.adapter.resumeSession) {

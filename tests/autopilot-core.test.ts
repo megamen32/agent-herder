@@ -15,7 +15,7 @@ import {
   type StopHookInput,
 } from "../src/autopilot/index.js";
 import { ChoiceRegistry } from "../src/autopilot/choice-registry.js";
-import { acquireLock, isAllSessionsOptIn } from "../src/autopilot-hook.js";
+import { acquireLock, forceUnlock, isAllSessionsOptIn } from "../src/autopilot-hook.js";
 
 const baseInput: StopHookInput = {
   hook_event_name: "Stop",
@@ -383,12 +383,17 @@ describe("autopilot core", () => {
       ).resolves.toBeNull();
       expect(Date.now() - boundedStart).toBeGreaterThanOrEqual(40);
 
-      await writeFile(lockPath, "stale", "utf8");
+      await writeFile(lockPath, "999999\n", "utf8");
       const staleAt = new Date(Date.now() - 121_000);
       await utimes(lockPath, staleAt, staleAt);
       const staleRelease = await acquireLock(lockPath, { waitMs: 50, retryIntervalMs: 10 });
       expect(staleRelease).not.toBeNull();
       await staleRelease?.();
+
+      await writeFile(lockPath, `${process.pid}\n`, "utf8");
+      await expect(forceUnlock(lockPath)).resolves.toBe(false);
+      await writeFile(lockPath, "999999\n", "utf8");
+      await expect(forceUnlock(lockPath)).resolves.toBe(true);
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

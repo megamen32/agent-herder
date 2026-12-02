@@ -241,6 +241,7 @@ export const SetPermissionsSchema = z.object({
 
 export const ResumeAgentSchema = z.object({
   humanRequested: z.boolean().optional().describe("Required true to release an explicit stop, only when the human explicitly requested it. Automatic recovery must omit it."),
+  forceUnlock: z.boolean().optional().describe("Remove a stale dead-PID native writer lock before resuming. Requires humanRequested=true."),
   sessionId: z.string().describe("Session ID to resume."),
   harness: z.enum(["opencode", "claude", "codex", "qoder", "hermes", "zcode", "fast-agent", "chatgpt", "zai", "browser-chat"]).optional(),
   message: z.string().optional().describe("Optional message to send when resuming."),
