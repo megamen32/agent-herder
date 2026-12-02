@@ -352,6 +352,18 @@ fn scan_leases(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
 }
 
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
+    let cloud_bindings = bindings.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(owners) = cloud_bindings.upgrade() else { break; };
+            // A restart can pick a different primary if an adapter is offline.
+            let mut authorities = std::collections::HashSet::new();
+            for owner in owners.iter().filter(|owner| authorities.insert(&owner.policy.db)) {
+                owner.server.poll_codex_cloud().await;
+            }
+        }
+    });
     let lease_bindings = bindings.clone();
     let lease_runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
