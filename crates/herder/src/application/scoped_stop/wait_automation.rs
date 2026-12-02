@@ -11,6 +11,7 @@ use super::{
     wait_sources::{self, SessionProof},
 };
 use crate::{
+    application::claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, cloud_wait_session},
     auth::identity::{ConnectionIdentity, Grant},
     domain::address::{InstanceRef, SessionAddress, SessionRef},
     mcp::{
@@ -393,6 +394,13 @@ impl WaitAutomationApplication {
         let rule = self
             .read_rule(principal, rule_ref)?
             .ok_or("rule_not_found")?;
+        if cloud_wait_session(&rule.session_ref).is_some() {
+            let source = self.registry.for_proof(identity, &rule.target, write)?;
+            if source.instance != self.source.instance {
+                return Err("session_binding_changed");
+            }
+            return Ok((rule, Vec::new()));
+        }
         let session = SessionRef(rule.session_ref.clone());
         let grants = self.source.grants(identity, &session, write)?;
         let (address, generation) = self
@@ -439,9 +447,14 @@ impl WaitAutomationApplication {
             "native_turn_id":p.native_turn.as_ref().map(|t|&t.turn_id),"captured_status":p.native_turn.as_ref().map(|t|&t.status),
             "authority_generation":p.authority_generation,"scope_generation":p.scope_generation,
             "completion":state.completed_dependencies.get(&p.session_ref)})).collect();
+        let mut owner = rule.target.owner.clone();
+        if cloud_wait_session(&rule.session_ref).is_some() {
+            owner.harness = "claude".into();
+            owner.node_ref = "claude-web".into();
+        }
         Ok(
-            json!({"rule_ref":rule.rule_ref,"kind":rule.kind(),"session_ref":rule.session_ref,"owner":rule.target.owner,
-            "automatic_continuation":self.automatic_continuation,
+            json!({"rule_ref":rule.rule_ref,"kind":rule.kind(),"session_ref":rule.session_ref,"owner":owner,
+            "automatic_continuation":self.automatic_continuation || cloud_wait_session(&rule.session_ref).is_some(),
             "request_key":rule.request_key,"rule":rule.rule,"created_at":rule.created_at,
             "due_at":rule.due_unix_ms.map(utc_millis).transpose()?,"due_unix_ms":rule.due_unix_ms,
             "dependencies":dependencies,"revision":revision,"status":state.phase,"wait":state,
@@ -498,12 +511,14 @@ impl WaitAutomationApplication {
             self.ensure_state(&existing)?;
             return self.snapshot(&existing);
         }
-        if !self.automatic_continuation {
+        if !self.automatic_continuation && cloud_wait_session(&session_ref).is_none() {
             return Err("automatic_continuation_unsupported");
         }
-        let target = self
-            .source
-            .capture(identity, &SessionRef(session_ref.clone()), true)?;
+        let session = SessionRef(session_ref.clone());
+        let target = match cloud_wait_session(&session_ref) {
+            Some(native) => self.source.capture_cloud(identity, &session, native)?,
+            None => self.source.capture(identity, &session, true)?,
+        };
         let mut dependencies = Vec::new();
         if let catalog::AutomationRule::SessionCompletion {
             dependencies: refs, ..
@@ -684,7 +699,7 @@ impl WaitAutomationApplication {
         if state.settled() {
             return self.snapshot(rule);
         }
-        if !self.automatic_continuation {
+        if !self.automatic_continuation && cloud_wait_session(&rule.session_ref).is_none() {
             state.detail = Some("automatic_continuation_unsupported".into());
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
@@ -810,6 +825,34 @@ impl WaitAutomationApplication {
             state.wake_message.as_deref().unwrap_or(rule.message()),
             serde_json::to_string(&evidence).map_err(|_| "store_unavailable")?
         );
+        if let Some(session) = cloud_wait_session(&rule.session_ref) {
+            let session = session.to_owned();
+            let key = Self::task_key(rule);
+            let result = tokio::task::spawn_blocking(move || {
+                ClaudeWebParent {
+                    session_id: &session,
+                    sender: &ClaudeCliCloudSessionSender::default(),
+                }.send_message(&format!("[herder callback] outcome=completed: {message}"), &key)
+            }).await;
+            drop(dependency_guards);
+            let (revision, mut state) = self.read_state(rule)?;
+            match result {
+                Ok(Ok(_receipt)) => {
+                    state.phase = "confirmed".into();
+                    state.completed_at = Some(utc_millis(now_ms()?)?);
+                }
+                Ok(Err(error)) => {
+                    state.phase = "delivery_unknown".into();
+                    state.detail = Some(error.code.into());
+                }
+                Err(_) => {
+                    state.phase = "delivery_unknown".into();
+                    state.detail = Some("cloud_send_unconfirmed".into());
+                }
+            }
+            let _ = self.state_cas(rule, revision, &state)?;
+            return self.snapshot(rule);
+        }
         let result = self
             .deliver
             .call(

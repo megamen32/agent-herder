@@ -9,7 +9,11 @@ import type { ResumeAfterBackend, ResumeAfterRequest, ResumeAfterTrigger, Resume
 type ObjectValue = Record<string, unknown>;
 type CanonicalRule = { kind: "timer"; trigger: { kind: "delay"; delay_ms: number } | { kind: "at"; at: string }; wake_message: string }
   | { kind: "session_completion"; dependencies: string[]; wake_message: string };
-const key = (ref: SessionRef): string => JSON.stringify([ref.harness, ref.sessionId]);
+const key = (ref: SessionRef): string => JSON.stringify(
+  ref.hostId === undefined ? [ref.harness, ref.sessionId] : [ref.harness, ref.sessionId, ref.hostId],
+);
+const cloudWaitRef = (ref: SessionRef): string | undefined =>
+  ref.harness === "claude" && ref.hostId === "claude-web" ? `claude-web:${ref.sessionId}` : undefined;
 const object = (value: unknown): ObjectValue => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("canonical_wait_projection_invalid");
   return value as ObjectValue;
@@ -35,7 +39,7 @@ function fingerprint(wait: Pick<ResumeAfterWait, "owner" | "dependencies" | "mes
 export function canonicalResumeRequest(input: ResumeAfterRequest): {
   legacyId: string; requestKey: string; owner: SessionRef; dependencies: SessionRef[]; message: string; fingerprint: string;
 } {
-  const valid = (ref: SessionRef): boolean => Boolean(ref && exact(ref.harness) && exact(ref.sessionId));
+  const valid = (ref: SessionRef): boolean => Boolean(ref && exact(ref.harness) && exact(ref.sessionId) && (ref.hostId === undefined || exact(ref.hostId)));
   if (!valid(input.owner)) throw new Error("An exact owner session is required");
   if (input.humanRequestId !== undefined || input.expiresAt !== undefined) throw new Error("canonical_human_request_wait_unsupported");
   const requested = input.dependencies ?? [];
@@ -61,7 +65,9 @@ export function canonicalResumeRequest(input: ResumeAfterRequest): {
 function nativeOwner(value: unknown): SessionRef {
   const owner = object(value);
   if (!exact(owner.harness) || !exact(owner.native_session_id) || !exact(owner.node_ref) || !exact(owner.instance_ref)) throw new Error("canonical_wait_owner_invalid");
-  return { harness: owner.harness, sessionId: owner.native_session_id };
+  return { harness: owner.harness, sessionId: owner.native_session_id,
+    ...(owner.node_ref === "claude-web" ? { hostId: owner.node_ref } : {}),
+  };
 }
 
 function projection(value: unknown, epoch: string): { raw: ObjectValue; wait: ResumeAfterWait; rule: CanonicalRule } {
@@ -157,20 +163,33 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
       return existing;
     }
     await requireCanonicalMigrationReady(this.client);
-    const [owner, ...dependencies] = await Promise.all([normalized.owner, ...normalized.dependencies]
-      .map(ref => this.client.resolveNative(ref.harness, ref.sessionId)));
+    const [ownerRef, ...dependencies] = await Promise.all([
+      this.resolveOwner(normalized.owner),
+      ...normalized.dependencies.map(ref => this.client.resolveNative(ref.harness, ref.sessionId)),
+    ]);
     const rule: CanonicalRule = input.trigger ? {
       kind: "timer", trigger: input.trigger.kind === "delay" ? { kind: "delay", delay_ms: input.trigger.delayMs }
         : { kind: "at", at: input.trigger.at }, wake_message: normalized.message,
     } : { kind: "session_completion", dependencies: dependencies.map(ref => ref.sessionRef).sort(), wake_message: normalized.message };
     const result = projection(await this.client.call("automation", {
-      action: "create", session_ref: owner!.sessionRef, request_key: normalized.requestKey, rule,
+      action: "create", session_ref: ownerRef, request_key: normalized.requestKey, rule,
     }), this.client.epoch);
-    if (result.raw.session_ref !== owner!.sessionRef || result.raw.request_key !== normalized.requestKey
-      || !isDeepStrictEqual(result.rule, rule) || key(result.wait.owner) !== key(normalized.owner)) {
+    if (result.raw.session_ref !== ownerRef || result.raw.request_key !== normalized.requestKey
+      || !isDeepStrictEqual(result.rule, rule) || !this.ownerMatches(result, normalized.owner)) {
       throw new Error("canonical_wait_admission_identity_mismatch");
     }
     return result.wait;
+  }
+
+  private async resolveOwner(owner: SessionRef): Promise<string> {
+    return cloudWaitRef(owner) ?? (await this.client.resolveNative(owner.harness, owner.sessionId, owner.hostId)).sessionRef;
+  }
+
+  private ownerMatches(result: ReturnType<typeof projection>, owner: SessionRef): boolean {
+    const actual = result.wait.owner;
+    return actual.harness === owner.harness && actual.sessionId === owner.sessionId
+      && (actual.hostId !== undefined || owner.hostId !== undefined
+        ? object(result.raw.owner).node_ref === owner.hostId : true);
   }
 
   async get(id: string): Promise<ResumeAfterWait | null> {
@@ -206,9 +225,9 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
     if (!publicId(id)) throw new Error("Invalid wait id");
     const before = await this.readCanonical(id);
     if (!before) return null;
-    if (before.wait.id !== id || key(before.wait.owner) !== key(owner)) throw new Error("Only the waiting session may cancel this wait");
-    const resolved = await this.client.resolveNative(owner.harness, owner.sessionId);
-    if (resolved.sessionRef !== before.raw.session_ref) throw new Error("canonical_wait_owner_changed");
+    if (before.wait.id !== id || !this.ownerMatches(before, owner)) throw new Error("Only the waiting session may cancel this wait");
+    const resolved = await this.resolveOwner(owner);
+    if (resolved !== before.raw.session_ref) throw new Error("canonical_wait_owner_changed");
     const after = projection(await this.client.call("automation", {
       action: "delete", rule_ref: id, revision: before.raw.revision,
     }), this.client.epoch);

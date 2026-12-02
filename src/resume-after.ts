@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export interface SessionRef { harness: string; sessionId: string }
+export interface SessionRef { harness: string; sessionId: string; hostId?: string }
 interface TurnObservation { at: string; kind: string; turnId?: string }
 export interface DependencySnapshot {
   busy: boolean;

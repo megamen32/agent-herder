@@ -1,7 +1,7 @@
 //! Exact, read-only native turn proofs routed through configured canonical owners.
 use super::{ScopedAuthority, create_prompt::FreshSessionGrantPolicy};
 use crate::{
-    application::target_gate::PinnedTargetGateGuard,
+    application::{claude_web_parent::cloud_wait_session, target_gate::PinnedTargetGateGuard},
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::{
         adapter::ReadError,
@@ -301,6 +301,29 @@ impl DependencySource {
         self.validate_locked(&proof, &writer)?;
         Ok(proof)
     }
+    pub(super) fn capture_cloud(
+        &self,
+        identity: &ConnectionIdentity,
+        session: &SessionRef,
+        native: &str,
+    ) -> Result<SessionProof> {
+        self.principal(identity)?;
+        let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+        let proof = SessionProof {
+            session_ref: session.0.clone(),
+            owner: self.owner(&SessionAddress {
+                instance: self.instance.clone(),
+                native_session_id: native.into(),
+            }),
+            authority_ref: self.authority_ref()?,
+            authority_generation: self.authority.generation.clone(),
+            scope_generation: self.authority.generation.clone(),
+            stop_epochs: BTreeMap::new(),
+            native_turn: None,
+        };
+        self.validate_locked(&proof, &writer)?;
+        Ok(proof)
+    }
     pub(super) fn validate_locked(&self, proof: &SessionProof, writer: &Writer) -> Result<()> {
         if proof.authority_ref != self.authority_ref()?
             || proof.authority_generation != self.authority.generation
@@ -308,6 +331,17 @@ impl DependencySource {
             || proof.owner.address().instance != self.instance
         {
             return Err("session_binding_changed");
+        }
+        if let Some(native) = cloud_wait_session(&proof.session_ref) {
+            if native != proof.owner.native_session_id {
+                return Err("session_binding_changed");
+            }
+            let held = writer.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL)
+                 OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",
+                [], |row| row.get::<_, bool>(0),
+            ).map_err(|_| "store_unavailable")?;
+            return if held { Err("human_stop_active") } else { Ok(()) };
         }
         let address = proof.owner.address();
         let binding = super::ReceiptBinding {
@@ -425,8 +459,17 @@ impl DependencyRegistry {
         proof: &SessionProof,
         write: bool,
     ) -> Result<Arc<DependencySource>> {
-        let source = self.by_session(identity, &SessionRef(proof.session_ref.clone()))?;
-        source.grants(identity, &SessionRef(proof.session_ref.clone()), write)?;
+        let source = if cloud_wait_session(&proof.session_ref).is_some() {
+            let source = self.sources()?.iter()
+                .find(|source| source.instance == proof.owner.address().instance)
+                .ok_or("session_unavailable")?;
+            source.principal(identity)?;
+            source.clone()
+        } else {
+            let source = self.by_session(identity, &SessionRef(proof.session_ref.clone()))?;
+            source.grants(identity, &SessionRef(proof.session_ref.clone()), write)?;
+            source
+        };
         if source.instance != proof.owner.address().instance
             || source.harness != proof.owner.harness
             || source.authority_ref() != Ok(proof.authority_ref.clone())

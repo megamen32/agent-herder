@@ -5,6 +5,7 @@ import type { HumanRequestRegistry } from "../human-request/registry.js";
 import { structuredResult } from "./results.js";
 import { callerSessionFromMcpContext } from "./caller-session.js";
 const ref=z.object({harness:z.enum(["opencode","claude","codex","qoder","hermes","zcode","fast-agent","chatgpt","zai","minimax-code", "browser-chat"]),sessionId:z.string().trim().min(1).max(512)});
+const ownerRef=ref.extend({hostId:z.string().trim().min(1).max(512).optional().describe("Explicit owner host, for example claude-web")});
 const trigger=z.discriminatedUnion("kind",[
   z.object({kind:z.literal("delay"),delayMs:z.number().int().positive().max(Number.MAX_SAFE_INTEGER)}),
   z.object({kind:z.literal("at"),at:z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/)}),
@@ -31,9 +32,9 @@ function refineHumanRequestJoin(value:{humanRequestId?:string;expiresAt?:string;
   }
 }
 const resumeRequest=z.union([
-  z.object({owner:ref.optional(),dependencies:z.array(ref).min(1).max(32),message:z.string().trim().min(1).max(16000).optional(),requestId:z.string().trim().min(1).max(256).optional(),...humanRequestFields}).strict()
+  z.object({owner:ownerRef.optional(),dependencies:z.array(ref).min(1).max(32),message:z.string().trim().min(1).max(16000).optional(),requestId:z.string().trim().min(1).max(256).optional(),...humanRequestFields}).strict()
     .superRefine((value,ctx)=>refineHumanRequestJoin(value,ctx)),
-  z.object({owner:ref.optional(),message:z.string().trim().min(1).max(16000),requestId:z.string().trim().min(1).max(256),trigger,...humanRequestFields}).strict()
+  z.object({owner:ownerRef.optional(),message:z.string().trim().min(1).max(16000),requestId:z.string().trim().min(1).max(256),trigger,...humanRequestFields}).strict()
     .superRefine((value,ctx)=>refineHumanRequestJoin(value,ctx)),
 ]);
 /** The durable HumanRequest seam this route binds answered questions to. */
@@ -81,6 +82,6 @@ export function registerResumeAfterTools(server:McpServer,service?:ResumeAfterBa
   },async args=>structuredResult(args.waitId?{wait:await requireService().get(args.waitId)}:{waits:await requireService().list()}));
   server.registerTool("resume_after_cancel",{
     description:"Cancel your own dependency wait without stopping any session.",
-    inputSchema:z.object({waitId:z.string(),owner:ref}),
+    inputSchema:z.object({waitId:z.string(),owner:ownerRef}),
   },async args=>structuredResult({wait:await requireService().cancel(args.waitId,args.owner)}));
 }

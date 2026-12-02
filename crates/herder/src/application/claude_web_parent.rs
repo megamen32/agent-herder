@@ -58,6 +58,10 @@ pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
         && valid_session(&peer.native_session_id)
 }
 
+pub fn cloud_wait_session(reference: &str) -> Option<&str> {
+    reference.strip_prefix("claude-web:").filter(|session| valid_session(session))
+}
+
 fn valid_session(session: &str) -> bool {
     session
         .strip_prefix("session_")
@@ -202,17 +206,21 @@ pub struct ClaudeWebParent<'a, S> {
 
 impl<S: CloudSessionSender> ParentSink for ClaudeWebParent<'_, S> {
     fn send(&self, item: &OutboxItem) -> Result<Option<Value>, ParentSinkError> {
-        if !valid_session(self.session_id) {
-            return Err(ParentSinkError::unknown("invalid_cloud_session"));
-        }
         let message = item.payload["message"]
             .as_str()
             .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-        let receipt = self
-            .sender
-            .send_message(self.session_id, message, &item.request_key)?;
+        self.send_message(message, &item.request_key).map(Some)
+    }
+}
+
+impl<S: CloudSessionSender> ClaudeWebParent<'_, S> {
+    pub fn send_message(&self, message: &str, request_key: &str) -> Result<Value, ParentSinkError> {
+        if !valid_session(self.session_id) {
+            return Err(ParentSinkError::unknown("invalid_cloud_session"));
+        }
+        let receipt = self.sender.send_message(self.session_id, message, request_key)?;
         if receipt["ok"] == true && receipt["session_id"] == self.session_id {
-            Ok(Some(receipt))
+            Ok(receipt)
         } else {
             Err(ParentSinkError::unknown("cloud_send_unconfirmed"))
         }

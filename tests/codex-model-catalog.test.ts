@@ -39,6 +39,15 @@ describe('native Codex model discovery',()=>{
   const g=fake([]);g.request.mockRejectedValueOnce(new Error('transport unavailable'));
   await expect(g.adapter.listModels()).rejects.toThrow('transport unavailable');
  });
+ it('reports an unknown model before validating its reasoning effort',async()=>{
+  const {adapter,request}=fake([{data:[{model:'gpt-6-luna'}],nextCursor:null}]);
+  vi.spyOn(adapter,'getSession').mockResolvedValue({id:'model-probe',harness:'codex',title:'probe',cwd:process.cwd(),status:'idle',lastActivity:new Date().toISOString(),needsPermission:false});
+  vi.spyOn(adapter,'resumeSession').mockResolvedValue({ok:true});
+  await expect(adapter.sendMessage('model-probe',{
+   message:'test',model:'gpt-6.1-sol',reasoningEffort:'low',origin:'human',queue:true,
+  })).resolves.toMatchObject({ok:false,notSubmitted:true,error:'unknown model gpt-6.1-sol; available: gpt-6-luna'});
+  expect(request.mock.calls.map(([method])=>method)).toEqual(['model/list']);
+ });
  it('bounds a repeated pagination cursor',async()=>{
   const f=fake([{data:[],nextCursor:'repeat'},{data:[],nextCursor:'repeat'}]);
   await expect(f.adapter.listModels()).rejects.toThrow(/cursor/i);
@@ -55,11 +64,13 @@ describe('model actually submitted to native Codex inference',()=>{
   vi.spyOn(adapter as any,'ensureReady').mockResolvedValue(undefined);
   vi.spyOn(adapter,'getSession').mockResolvedValue({id:'turn-model-proof',harness:'codex',title:'read-only test',cwd:process.cwd(),status:'idle',lastActivity:new Date().toISOString(),needsPermission:false,model:'prior-luna'});
   vi.spyOn(adapter,'resumeSession').mockResolvedValue({ok:true});
-  const request=vi.spyOn(adapter as any,'request').mockResolvedValue({turn:{id:'new-turn',status:'inProgress'}});
+  const request=vi.spyOn(adapter as any,'request')
+   .mockResolvedValueOnce({data:[{model:'selected-sol'}],nextCursor:null})
+   .mockResolvedValueOnce({turn:{id:'new-turn',status:'inProgress'}});
   const result=await adapter.sendMessage('turn-model-proof',{message:'test only',model:'selected-sol',origin:'human',queue:true} as any);
   expect(result.ok).toBe(true);
-  expect(request.mock.calls.map(([method]) => method)).toEqual(['turn/start']);
-  const [, params] = request.mock.calls[0]!;
+  expect(request.mock.calls.map(([method]) => method)).toEqual(['model/list','turn/start']);
+  const [, params] = request.mock.calls[1]!;
   expect(params).toMatchObject({model:'selected-sol'});
   expect(params).not.toMatchObject({model:'prior-luna'});
  });
