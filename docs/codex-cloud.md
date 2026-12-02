@@ -47,7 +47,10 @@ choose that profile explicitly. Automatic selection tries known matches in
 registry order, with the default first. If no existing match can run the
 task, Herder checks the GitHub installation, creates a private environment
 with default settings for the exact repo, and submits there. It reports
-connector errors and can continue to the next account. A definite quota or capacity rejection can advance
-to the next confirmed match. A lost or ambiguous submission acknowledgement
+connector errors and continues to the next account during automatic selection.
+Connect GitHub once in ChatGPT for each Cloud account and grant the Codex app
+access to the target repository. An account with “GitHub connection not found
+for user” is skipped for automatic repository provisioning. A definite quota or
+capacity rejection can advance to the next confirmed match. A lost or ambiguous submission acknowledgement
 does not trigger another submission. Existing jobs retain the original profile
 path across restarts, so keep that directory available while its tasks run.
