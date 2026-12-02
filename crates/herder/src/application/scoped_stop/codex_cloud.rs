@@ -512,7 +512,7 @@ fn deliver(authority: &ScopedAuthority, id: &str, job: &Job) -> bool {
     };
     let result = sink.send(&lease.item);
     authority
-        .callback_store(|writer| {
+        .settle_callback(|writer| {
             let mut core = CompletionCore::new(writer, now);
             match result {
                 Ok(receipt) => core.complete(&event, lease, receipt).unwrap_or(false),
