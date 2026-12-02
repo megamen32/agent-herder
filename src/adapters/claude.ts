@@ -19,14 +19,27 @@ async function claudeWebToken(): Promise<string> {
   if (typeof token !== "string" || !token) throw new Error("Claude Web OAuth token unavailable");
   return token;
 }
-async function claudeWebRequest(path: string, query = ""): Promise<any> {
-  const response = await fetch(`${CLAUDE_WEB_API}/${path}${query}`, { headers: {
+async function claudeWebRequest(path: string, query = "", init: RequestInit = {}): Promise<any> {
+  const response = await fetch(`${CLAUDE_WEB_API}/${path}${query}`, { ...init, headers: {
     authorization: `Bearer ${await claudeWebToken()}`,
     "anthropic-version": "2023-06-01",
     "anthropic-beta": "ccr-byoc-2025-07-29",
+    ...(init.body ? { "content-type": "application/json" } : {}),
   }});
   if (!response.ok) throw new Error(`Claude Web API ${response.status}`);
   return response.json();
+}
+async function claudeWebList(parent?: string): Promise<any[]> {
+  const rows: any[] = [];
+  let after: string | undefined;
+  for (let page = 0; page < 20; page++) {
+    const query = `?limit=100${parent ? `&parent_session_id=${encodeURIComponent(parent)}` : ""}${after ? `&after_id=${encodeURIComponent(after)}` : ""}`;
+    const body = await claudeWebRequest("", query);
+    rows.push(...(body.data || []).filter((row: any) => !parent || row.parent_session_id === parent));
+    if (!body.has_more || !body.last_id) break;
+    after = body.last_id;
+  }
+  return rows;
 }
 function claudeWebSession(row: any): AgentSession {
   return { id: row.id, harness: "claude", status: row.connection_status === "connected" ? "running" : "stopped",
@@ -86,10 +99,12 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   async listSessions(): Promise<AgentSession[]> {
     const sessions = await this.listSessionsFromDisk();
     const runningPids = await this.getRunningClaudePids();
-
-    return sessions.map((s) => ({
+    let remote: AgentSession[] = [];
+    try { remote = (await claudeWebList()).map(claudeWebSession); } catch { /* local Claude remains available */ }
+    const merged = [...remote, ...sessions].filter((session, index, all) => all.findIndex((other) => other.id === session.id && other.hostId === session.hostId) === index);
+    return merged.map((s) => ({
       ...s,
-      status: runningPids.has(s.id) ? ("running" as const) : ("stopped" as const),
+      status: s.hostId === "claude-web" ? s.status : (runningPids.has(s.id) ? ("running" as const) : ("stopped" as const)),
     }));
   }
 
@@ -160,6 +175,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   async listChildren(id: string): Promise<AgentSession[]> {
     if (!id.startsWith("session_")) return [];
     const children = new Map<string, AgentSession>();
+    for (const child of await claudeWebList(id)) children.set(child.id, claudeWebSession(child));
     let after: string | undefined;
     for (let page = 0; page < 20; page++) {
       const query = `?limit=100${after ? `&after_id=${encodeURIComponent(after)}` : ""}`;
@@ -180,6 +196,25 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
     return [...children.values()];
   }
+
+  async renameSession(id: string, options: { title: string }) {
+    if (!id.startsWith("session_")) return { ok: false, error: "Claude Web session required" };
+    await claudeWebRequest(id, "", { method: "PATCH", body: JSON.stringify({ title: options.title }) });
+    return { ok: true, sessionId: id, title: options.title };
+  }
+
+  async cancelTurn(id: string) {
+    if (!id.startsWith("session_")) return { ok: false, error: "Claude Web session required" };
+    await claudeWebRequest(`${id}/interrupt`, "", { method: "POST", body: "{}" });
+    return { ok: true };
+  }
+
+  async archiveSession(id: string) {
+    if (!id.startsWith("session_")) return { ok: false, error: "Claude Web session required" };
+    await claudeWebRequest(`${id}/archive`, "", { method: "POST", body: "{}" });
+    return { ok: true };
+  }
+
 
   async createSession(options: CreateSessionOptions): Promise<AgentSession> {
     if (options.reasoningEffort !== undefined || options.serviceTier !== undefined) {
