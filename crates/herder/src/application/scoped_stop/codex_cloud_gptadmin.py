@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Call the fleet GPTAdmin MCP from the generic Codex Cloud environment."""
 import json
-import pathlib
+import os
 import sys
 import urllib.error
 import urllib.request
 
 if len(sys.argv) != 3:
-    sys.exit("Usage: python3 ~/.herder-gptadmin/client.py TOOL JSON_ARGUMENTS")
-config = pathlib.Path(__file__).parent
-endpoint = (config / "url").read_text().strip()
-authorization = (config / "authorization").read_text().strip()
+    sys.exit("Usage: python3 /tmp/herder-gptadmin/client.py TOOL JSON_ARGUMENTS")
+endpoint = os.environ.get("HERDER_GPTADMIN_URL", "")
+authorization = os.environ.get("HERDER_GPTADMIN_AUTHORIZATION", "")
+if not endpoint or not authorization:
+    sys.exit("GPTAdmin agent-phase environment missing: " + ", ".join(
+        name for name, value in (
+            ("HERDER_GPTADMIN_URL", endpoint),
+            ("HERDER_GPTADMIN_AUTHORIZATION", authorization),
+        ) if not value
+    ))
 request = {
     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
     "params": {"name": sys.argv[1], "arguments": json.loads(sys.argv[2])},

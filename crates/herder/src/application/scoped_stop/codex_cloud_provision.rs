@@ -316,18 +316,7 @@ mod live_probe {
     }
 }
 
-const GENERIC_LABEL: &str = "agent-herder-generic";
-const GPTADMIN_SETUP: &str = concat!(
-    r#"set +x
-umask 077
-mkdir -p "$HOME/.herder-gptadmin"
-printf '%s' "$HERDER_GPTADMIN_URL" > "$HOME/.herder-gptadmin/url"
-printf '%s' "$HERDER_GPTADMIN_AUTHORIZATION" > "$HOME/.herder-gptadmin/authorization"
-cat > "$HOME/.herder-gptadmin/client.py" <<'HERDER_GPTADMIN_CLIENT'
-"#,
-    include_str!("codex_cloud_gptadmin.py"),
-    "HERDER_GPTADMIN_CLIENT\n",
-);
+const GENERIC_LABEL: &str = "agent-herder-generic-v2";
 
 #[derive(serde::Deserialize)]
 struct HubConfig {
@@ -382,12 +371,10 @@ pub(super) async fn ensure_generic(account: &Account) -> Result<String, Failure>
     let mut body = default_environment(GENERIC_LABEL, "");
     body["repos"] = json!([]);
     body["agent_network_access"] = json!({"mode":"on","preset_allowlist":"all"});
-    body["setup"] = json!(GPTADMIN_SETUP);
-    body["cache_settings"] = json!({"post_setup_cache_enabled":false});
-    body["env_vars"] = json!({"HERDER_GPTADMIN_URL":hub.url});
-    body["secrets_with_domains"] = json!([{
-        "name":"HERDER_GPTADMIN_AUTHORIZATION", "domain":null, "value":hub.authorization
-    }]);
+    body["env_vars"] = json!({
+        "HERDER_GPTADMIN_URL": hub.url,
+        "HERDER_GPTADMIN_AUTHORIZATION": hub.authorization,
+    });
     // Some accounts have no GitHub connector. Try repo-less provisioning first.
     let created = match api
         .request(Method::POST, "/environments", &[], Some(body.clone()))

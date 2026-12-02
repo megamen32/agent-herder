@@ -157,7 +157,9 @@ fn quota_rejection(output: &std::process::Output) -> bool {
 fn generic_prompt(args: &Launch) -> String {
     format!(
         "Work on the real host through GPTAdmin. Repository: {}. Checkout: {}. Host: {}.\n\
-         Run `python3 ~/.herder-gptadmin/client.py TOOL JSON_ARGUMENTS` to call GPTAdmin. \
+         Before calling GPTAdmin, install the client in the current sandbox by running this shell block exactly:\n\
+         ```sh\numask 077\nmkdir -p /tmp/herder-gptadmin\ncat > /tmp/herder-gptadmin/client.py <<'HERDER_GPTADMIN_CLIENT'\n{}HERDER_GPTADMIN_CLIENT\n```\n\
+         Run `python3 /tmp/herder-gptadmin/client.py TOOL JSON_ARGUMENTS` to call GPTAdmin. \
          Use discover/schema as needed; use exec with `mcp.call` for the real host. Keep credentials private. \
          For requested changes, edit on the real host, deploy, live-check the result, then push to main \
          (or open a PR if requested). Apply only the actions requested below; a file-only check does not \
@@ -165,6 +167,7 @@ fn generic_prompt(args: &Launch) -> String {
         args.repo.as_deref().unwrap_or("(see task)"),
         args.path.as_deref().unwrap_or("(resolve on host)"),
         args.host.as_deref().unwrap_or("(see task)"),
+        include_str!("codex_cloud_gptadmin.py"),
         args.prompt
     )
 }
@@ -622,6 +625,8 @@ mod tests {
             prompt.contains("Repository: owner/project. Checkout: /srv/project. Host: server-a.")
         );
         assert!(prompt.contains("deploy, live-check the result, then push to main"));
+        assert!(prompt.contains("cat > /tmp/herder-gptadmin/client.py <<'HERDER_GPTADMIN_CLIENT'"));
+        assert!(prompt.contains("HERDER_GPTADMIN_AUTHORIZATION"));
         assert!(prompt.ends_with("Check a file"));
     }
 
