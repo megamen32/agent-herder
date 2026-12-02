@@ -124,6 +124,7 @@ import { trustedMeshIngressForOwnerStdio, trustedMeshIngressFromMcpAuthInfo } fr
 import { localCodexHealth } from "./mesh/fleet-codex-health.js";
 import { FleetDirectTransport, fleetPeers } from "./mesh/fleet-direct-transport.js";
 import { registerWorkspaceTools } from "./mesh/workspace-tools.js";
+import { registerFleetFileTools } from "./mesh/fleet-file-tools.js";
 import { registerBackgroundTools } from "./mcp/background-tools.js";
 import { registerRagTools } from "./mcp/rag-tools.js";
 import { registerActiveSessionTools } from "./mcp/active-session-tools.js";
@@ -801,6 +802,7 @@ function registerTools(
   registerSessionSearchTools(server,{transport:new FleetDirectTransport(fleetPeers()),peers:fleetPeers().map(peer=>({hostId:peer.hostId,target:`mcp:shell:${peer.hostId}:AgentHerder`}))});
   registerHarnessMeshTools(server, { adapters, gptadmin: new FleetDirectTransport(fleetPeers()), deliveryPolicy: readLaunchPolicyStateForGate, canonicalClient, userMessageDelivery, trustedIngress: trustedMeshIngress, ...(inventorySupervisor?{supervisor:inventorySupervisor}:{}) });
   registerWorkspaceTools(server, { transport: workspaceTransport, locateTransport: new FleetDirectTransport(fleetPeers()) });
+  registerFleetFileTools(server, { transport: workspaceTransport });
   registerFleetNodeTools(server, { adapters, browserInlineAttachments: Boolean(canonicalClient), readSupervisor:inventorySupervisor, inventorySnapshot: inventorySupervisor ? () => inventorySupervisor.sessionInventorySnapshot() : undefined, integratorRuntime: integratorFleetRuntime, launchPolicy: readLaunchPolicyForGate, launchPolicyRevision: readLaunchPolicyRevision, fleetTransport: workspaceTransport, fleetPeers: fleetPeers().filter(peer => peer.hostId !== "MacBook-Pro-User.local").map(peer => ({ hostId: peer.hostId, target: `mcp:shell:${peer.hostId}:AgentHerder` })), policyRevisionLedgerPath: fleetPolicyRevisionLedgerPath(autopilotStateDir), settings: settingsStore });
   // The common settings of the fleet: a node that has no owner of the document
   // named in its environment registers no tool and claims nothing.
