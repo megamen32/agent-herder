@@ -157,6 +157,8 @@ def materialize_packages(worktree: Path, package_root: Path = REPO):
                 cache.unlink()
                 if entry.is_dir():
                     cache.mkdir(exist_ok=True)
+            elif entry.is_file():
+                shutil.copy2(entry, cache)
         return
     target.mkdir(parents=True, exist_ok=True)
     for entry in sorted(store.iterdir()):
@@ -168,6 +170,8 @@ def materialize_packages(worktree: Path, package_root: Path = REPO):
             cache = target / entry.name
             if entry.is_dir() and not entry.is_symlink():
                 cache.mkdir(exist_ok=True)
+            elif entry.is_file():
+                shutil.copy2(entry, cache)
             continue
         if entry.name == ".bin":
             binary = target / ".bin"
