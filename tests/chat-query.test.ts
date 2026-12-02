@@ -47,4 +47,17 @@ describe("Chats inventory",()=>{
     const html=renderToStaticMarkup(createElement(SessionQuickFilters,{counts:{total:1,waiting:0,working:1,byHarness:[]},status:"working",harness:"",onStatusChange:()=>{},onHarnessChange:()=>{}}));
     expect(html).toContain("Работают");expect(html).not.toContain("Ждут задачи");
   });
+
+  it("keeps the working chip visible at zero and counts needs-input as working", () => {
+    const html = renderToStaticMarkup(createElement(SessionQuickFilters, { counts: { total: 0, waiting: 0, working: 0, byHarness: [] }, status: "all", harness: "", onStatusChange: () => {}, onHarnessChange: () => {} }));
+    expect(html).toContain("Работают");
+    expect(queryChats([row("needs", "needs_input")], new URLSearchParams("status=working"), hosts, now).counts.working).toBe(1);
+  });
+
+  it("exposes browser and cloud harness labels", () => {
+    const html = renderToStaticMarkup(createElement(SessionQuickFilters, { counts: { total: 3, waiting: 3, working: 0, byHarness: [{ harness: "chatgpt", count: 1 }, { harness: "claude-web", count: 1 }, { harness: "codex-cloud", count: 1 }] }, status: "all", harness: "", onStatusChange: () => {}, onHarnessChange: () => {} }));
+    expect(html).toContain("ChatGPT");
+    expect(html).toContain("Claude Web");
+    expect(html).toContain("Codex Cloud");
+  });
 });

@@ -3,6 +3,7 @@ import {sessionPinKey} from "../web-ui/session-pins.js";
 import {compareSessions, matchesSessionQuery, projectFor, sessionKey, type SessionListSession} from "../web-ui/session-list.js";
 
 import {chatFilters, type ChatOptions} from "../chat-filters.js";
+import {WORKING_STATUSES} from "../web-ui/session-list-scope.js";
 
 const unique = (values:string[]) => [...new Set(values.filter(Boolean))].sort();
 
@@ -21,7 +22,7 @@ export function queryChats(rows:SessionListSession[], params:URLSearchParams, ho
     if(applied.scope==="recent" && age>86400000 && row.status!=="running") return false;
     return matchesSessionQuery(row,applied.search);
   });
-  const byStatus=(r:SessionListSession)=>applied.status==="all" || r.status===(applied.status==="working"?"running":"idle");
+  const byStatus=(r:SessionListSession)=>applied.status==="all" || (applied.status==="working" ? WORKING_STATUSES.includes(r.status) : r.status==="idle");
   const forHarness=base.filter(r=>!applied.harness || applied.harness===r.harness);
   const counts=new Map<string,number>();
   for(const row of base.filter(byStatus)) counts.set(row.harness,(counts.get(row.harness)??0)+1);
@@ -33,7 +34,7 @@ export function queryChats(rows:SessionListSession[], params:URLSearchParams, ho
   const sessions=sessionListWindow(filtered.slice(offset,offset+limit),limit);
   const next=offset+sessions.length;
   return {sessions,total:filtered.length,nextCursor:next<filtered.length?String(next):null,options,applied,
-    counts:{total:forHarness.length,working:forHarness.filter(r=>r.status==="running").length,waiting:forHarness.filter(r=>r.status==="idle").length,
+    counts:{total:forHarness.length,working:forHarness.filter(r=>WORKING_STATUSES.includes(r.status)).length,waiting:forHarness.filter(r=>r.status==="idle").length,
       byHarness:[...counts].sort(([a],[b])=>a.localeCompare(b)).map(([harness,count])=>({harness,count}))}};
 }
 export type ChatPage = ReturnType<typeof queryChats> & {warming:boolean;partial?:boolean};

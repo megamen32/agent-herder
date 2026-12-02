@@ -46,6 +46,8 @@ export function harnessLabel(harness: string): string {
     fastagent: "Fast Agent",
     qoder: "Qoder",
     claude: "Claude",
+    "claude-web": "Claude Web",
+    "codex-cloud": "Codex Cloud",
   };
   return known[harness] || harness;
 }
@@ -67,7 +69,7 @@ export function SessionQuickFilters({ counts, status, onStatusChange, harness, o
     });
   }
   return <div className="session-quick-filters" role="group" aria-label="Быстрый фильтр сессий">
-    {buttons.filter(button=>button.key==="all" || (button.count??0)>0).map((button) => <button key={button.key} type="button" className={`session-quick-chip ${button.pressed ? "pressed" : ""}`}
+    {buttons.filter(button=>button.key==="all" || button.key==="working" || (button.count??0)>0).map((button) => <button key={button.key} type="button" className={`session-quick-chip ${button.pressed ? "pressed" : ""}`}
       aria-pressed={button.pressed} onClick={button.onClick} title={button.pressed ? `${button.label}: фильтр включён` : `Показать только: ${button.label}`}>
       <span>{button.label}</span>{button.count !== undefined && <b>{button.count}</b>}
     </button>)}
