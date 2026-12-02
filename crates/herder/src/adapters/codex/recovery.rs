@@ -126,10 +126,6 @@ fn recheck_same_route_retry(
     };
     let retry = retry_after_throttle(turn, boundary, now.as_secs());
     if overload {
-        capacity_route::observe(turn, &boundary.provider, || {
-            read_recovery_providers(connection, &boundary.cwd, deadline)
-                .map(|providers| providers[&boundary.provider].clone())
-        });
         if retry != SameRouteRetry::Ready || recovery_failure(turn) != Some(RecoveryFailure::Overloaded) {
             return SameRouteRetry::Hold;
         }
@@ -940,7 +936,9 @@ fn read_observation(
     ) else {
         return Ok(None);
     };
-    capacity_route::observe(turn, provider, read_recovery_providers(connection, cwd, deadline).ok().and_then(|providers| providers.get(provider).cloned()));
+    capacity_route::observe(turn, provider, || {
+        read_recovery_providers(connection, cwd, deadline)?.get(provider).cloned()
+    });
     let root_turn_id = match turn.get("rootTurnId") {
         None | Some(Value::Null) => None,
         Some(_) => {

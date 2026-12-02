@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 static OBSERVED_FAILURES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
-pub(super) fn observe(turn: &Value, provider: &str, config: Option<Value>) {
+pub(super) fn observe(turn: &Value, provider: &str, config: impl FnOnce() -> Option<Value>) {
     let error = &turn["error"];
     let code = error
         .get("codexErrorInfo")
@@ -30,7 +30,7 @@ pub(super) fn observe(turn: &Value, provider: &str, config: Option<Value>) {
     drop(seen);
 
     let provider = provider.to_owned();
-    let endpoint = config.as_ref()
+    let endpoint = config().as_ref()
         .and_then(|c| c["base_url"].as_str())
         .unwrap_or_default()
         .to_owned();
