@@ -151,6 +151,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         )
     }
 
+    pub fn is_finished(&self, event: &ChildCompletion) -> Result<bool, OutboxError> {
+        Ok(self.load(&key(event))?.is_some_and(|(_, record)| record.finished))
+    }
+
     pub fn acquire_lease(
         &mut self,
         event: &ChildCompletion,

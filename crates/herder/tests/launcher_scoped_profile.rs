@@ -3025,3 +3025,127 @@ fn real_codex_owner_archive_and_filtered_readback() {
     drop(input);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn codex_cloud_mcp_callback_survives_restart() {
+    use serde_json::{Value, json};
+    use std::{io::{BufRead, BufReader, Write}, time::{Duration, Instant}};
+
+    let fixture = Fixture::new();
+    fixture.migrate_v4();
+    fs::write(&fixture.profile, json!({
+        "database":fixture.db, "gate":fixture.gate, "generation":"generation",
+        "owner":{
+            "kind":"hermes", "principal":"cloud-fixture", "node":"local", "instance":"cloud-fixture",
+            "executable":fs::canonicalize("/usr/bin/true").unwrap(),
+            "code_home":fixture.root, "cwd":fixture.root
+        }
+    }).to_string()).unwrap();
+
+    let codex = fixture.root.join("fake-codex");
+    let claude = fixture.root.join("fake-claude");
+    for (path, script) in [
+        (&codex, r#"#!/bin/sh
+[ "$1" = cloud ] || exit 81
+cd "$CLOUD_FIXTURE" || exit 82
+case "$2" in
+  exec)
+    [ "$3" = --env=env_fixture ] && [ "$4" = --branch=main ] &&
+      [ "$5" = --attempts=2 ] && [ "$6" = -- ] && [ "$7" = "Tiny test" ] || exit 83
+    printf 'https://chatgpt.com/codex/tasks/task_fixture\n' ;;
+  status)
+    [ "$3" = task_fixture ] || exit 84
+    echo poll >> polls
+    if [ -f terminal ]; then
+      printf '[READY] Tiny test\nfixture • just now • +1/-0 • 1 file\n'
+    else
+      printf 'simulated network error\n' >&2
+      exit 1
+    fi ;;
+  diff)
+    printf 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n base\n+hello\n' ;;
+  *) exit 85 ;;
+esac
+"#),
+        (&claude, r#"#!/bin/sh
+[ "$1" = -p ] && [ "$2" = --cloud ] && [ "$3" = session_fixture ] || exit 91
+printf '%s\n' "$6" >> "$CLOUD_FIXTURE/callbacks"
+printf '{"ok":true,"session_id":"session_fixture"}\n'
+"#),
+    ] {
+        fs::write(path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let start = || {
+        Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .arg("--trusted-owner-profile").arg(&fixture.profile)
+            .env("HERDER_CODEX_CLOUD_CLI", &codex)
+            .env("HERDER_CLAUDE_WEB_CLI", &claude)
+            .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &fixture.root)
+            .env("CLOUD_FIXTURE", &fixture.root)
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+    };
+    let mut child = start();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |id, method, params: Value| {
+        let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities":{}});
+    let listing = send(1, "tools/list", json!({"_meta":meta}));
+    assert!(listing["result"]["tools"].as_array().unwrap().iter()
+        .any(|tool| tool["name"] == "launch_codex_cloud"), "{listing}");
+    let launch = send(2, "tools/call", json!({
+        "_meta":meta, "name":"launch_codex_cloud", "arguments":{
+            "envId":"env_fixture", "branch":"main", "attempts":2, "prompt":"Tiny test", "name":"cloud test",
+            "sender":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_fixture"}
+        }
+    }));
+    assert_eq!(launch["result"]["structuredContent"]["taskId"], "task_fixture", "{launch}");
+    let job = || {
+        let raw = Writer::open_file(&fixture.db).unwrap()
+            .get_setting("codex-cloud-v1", "task_fixture").unwrap().unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()
+    };
+    let wait = |condition: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !condition() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(condition());
+    };
+    let callbacks = fixture.root.join("callbacks");
+    wait(&|| job()["delay"] == 2_000);
+    assert_eq!(job()["status"], "pending");
+    assert!(!callbacks.exists());
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    fs::write(fixture.root.join("terminal"), "").unwrap();
+    let mut child = start();
+    wait(&|| job()["delivered"] == true);
+    assert_eq!(job()["status"], "completed");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let mut child = start();
+    std::thread::sleep(Duration::from_millis(2400));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let message = fs::read_to_string(callbacks).unwrap();
+    assert_eq!(message, concat!(
+        "[herder callback] Codex cloud test (task_fixture) outcome=completed: finished: Tiny test\n",
+        "Task: https://chatgpt.com/codex/tasks/task_fixture\n",
+        "Diff: 1 file(s), +1/-0\n",
+    ));
+    assert_eq!(fs::read_to_string(fixture.root.join("polls")).unwrap(), "poll\npoll\n");
+    let outbox = Writer::open_file(&fixture.db).unwrap().list_settings("completion-outbox-v1", "").unwrap();
+    assert_eq!(outbox.len(), 1);
+    let receipt: Value = serde_json::from_str(&outbox[0].1).unwrap();
+    assert_eq!(receipt["finished"], true);
+    assert_eq!(receipt["receipt"]["session_id"], "session_fixture");
+}

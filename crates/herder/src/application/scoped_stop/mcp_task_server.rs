@@ -47,6 +47,10 @@ impl ScopedTaskServer {
             reconciler: None,
         }
     }
+    pub async fn poll_codex_cloud(&self) {
+        super::codex_cloud::tick(self.authority.clone()).await;
+    }
+
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.inner.set_node_slots(slots);
     }
@@ -259,6 +263,9 @@ impl ServerHandler for ScopedTaskServer {
         self.inner.supported_protocol_versions()
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if name == super::codex_cloud::TOOL {
+            return Some(super::codex_cloud::tool());
+        }
         self.inner.get_tool(name)
     }
     async fn list_tools(
@@ -266,7 +273,9 @@ impl ServerHandler for ScopedTaskServer {
         request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        self.inner.list_tools(request, ctx).await
+        let mut result = self.inner.list_tools(request, ctx).await?;
+        result.tools.push(super::codex_cloud::tool());
+        Ok(result)
     }
     async fn call_tool(
         &self,
@@ -276,6 +285,10 @@ impl ServerHandler for ScopedTaskServer {
         // A one-shot continuation uses the same durable admission and HumanStop
         // gate as a human message. Replaying the key cannot enqueue it twice.
         let mut request = request;
+        if request.name.as_ref() == super::codex_cloud::TOOL {
+            let args = Value::Object(request.arguments.take().unwrap_or_default());
+            return Ok(super::codex_cloud::launch(&self.authority, args).await.into());
+        }
         if request.name.as_ref() == "resume" {
             use crate::mcp::catalog::{self, Request, Resume};
             let args = Value::Object(request.arguments.take().unwrap_or_default());

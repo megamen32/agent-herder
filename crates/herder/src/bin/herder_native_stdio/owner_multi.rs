@@ -123,8 +123,8 @@ impl ServerHandler for MultiOwner {
         if request.name.as_ref() == "watch" {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
-        if self.bindings.len() == 1 {
-            return self.bindings[0].server.call_tool(request, ctx).await;
+        if self.bindings.len() == 1 || request.name.as_ref() == "launch_codex_cloud" {
+            return self.primary().server.call_tool(request, ctx).await;
         }
         let args = request.arguments.as_ref();
         let queue = matches!(request.name.as_ref(), "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume");
