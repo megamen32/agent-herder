@@ -7,6 +7,7 @@ import { trackWorker } from "../coordinator-state.js";
 import { taskOptions } from "../effort-tier-policy.js";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { hostname } from "node:os";
+import { unlink } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { HarnessAdapter } from "../types/index.js";
@@ -23,6 +24,7 @@ import { captureDeliveryResponseBaseline, nativeDeliveryResponseComplete, native
 import { callerSessionFromMcpContext } from "./caller-session.js";
 import type { SendMessageResult } from "../types/index.js";
 import { trustedMeshIngressForOwnerStdio, trustedMeshIngressFromMcpAuthInfo } from "../mesh/authenticated-ingress.js";
+import { awaitCloudCompletionEnrollment, spoolCloudCompletion, type CallbackEnrollmentStatus } from "../cloud-completion-spool.js";
 import {
   SendMessageSchema,
   CreateSessionSchema,
@@ -979,6 +981,7 @@ export function registerSessionTools(server: McpServer, deps: {
         if (receipt.sessionId) await rememberSessionParent(args.harness ?? "", receipt.sessionId, args.sender);
       } catch { /* The delivery result remains authoritative. */ }
     }
+    let callbackEnrollment: CallbackEnrollmentStatus | undefined;
     if (args.sender && args.harness === "codex") {
       const http = ctx && typeof ctx === "object" && "http" in ctx
         ? (ctx as { http?: { authInfo?: unknown } }).http
@@ -991,24 +994,46 @@ export function registerSessionTools(server: McpServer, deps: {
       );
       if (ingress && client && profiles?.length === 1 && (receipt.ok || receipt.admitted)
           && !receipt.admissionUnknown && receipt.sessionId && receipt.turnId) {
+        // Enrollment is handed to the local Rust owner through its spool; no
+        // GPTAdmin hop, so a Hub outage cannot lose the callback.
         try {
-          const enrolled = await client.call("session", {
-            action: "register", instance_ref: profiles[0].instance_ref,
-            native_session_id: receipt.sessionId,
-            request_key: `cloud-completion:${receipt.sessionId}:${receipt.turnId}`,
-            cloud_completion: { sender: args.sender, turn_id: receipt.turnId, name: args.name },
+          const path = await spoolCloudCompletion({
+            instance_ref: profiles[0].instance_ref, native_session_id: receipt.sessionId,
+            turn_id: receipt.turnId, sender: args.sender, name: args.name,
           });
-          if (enrolled.cloud_completion_enrolled !== true) console.error("Claude Web callback enrollment failed");
-        } catch {
-          console.error("Claude Web callback enrollment failed");
+          callbackEnrollment = await awaitCloudCompletionEnrollment(path, 3_000);
+          if (callbackEnrollment === "queued") {
+            // Optional remote path for an owner that does not ingest the spool
+            // yet. The spool entry stays until one of them confirms.
+            try {
+              const enrolled = await client.call("session", {
+                action: "register", instance_ref: profiles[0].instance_ref,
+                native_session_id: receipt.sessionId,
+                request_key: `cloud-completion:${receipt.sessionId}:${receipt.turnId}`,
+                cloud_completion: { sender: args.sender, turn_id: receipt.turnId, name: args.name },
+              });
+              if (enrolled.cloud_completion_enrolled === true) {
+                callbackEnrollment = "enrolled";
+                await unlink(path).catch(() => undefined);
+              } else console.error(`Claude Web callback enrollment queued (remote refused): ${path}`);
+            } catch (error) {
+              console.error(`Claude Web callback enrollment queued (remote ${error instanceof Error ? error.message : String(error)}): ${path}`);
+            }
+          }
+        } catch (error) {
+          callbackEnrollment = "failed";
+          console.error(`Claude Web callback enrollment failed: ${error instanceof Error ? error.message : String(error)}`);
         }
+      } else {
+        callbackEnrollment = "failed";
+        console.error(`Claude Web callback enrollment skipped: ingress=${Boolean(ingress)} client=${Boolean(client)} profiles=${profiles?.length ?? 0} receipt=${Boolean(receipt.sessionId && receipt.turnId)}`);
       }
     }
     if(args.project && args.name && args.harness){
       const receipt=JSON.parse(result);
       if(receipt.ok && receipt.sessionId) trackWorker(args.project,args.harness,receipt.sessionId,args.name);
     }
-    publishSessionsChanged(); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value};
+    publishSessionsChanged(); const value=withCallbackWarning({...JSON.parse(result), ...(callbackEnrollment ? {callbackEnrollment} : {})}, args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value};
   });
   server.registerTool("stop_agent", { description: "Stop / abort a running agent session. A session of another machine is stopped there, through its own native session. inputId deduplicates retries of one stable stop intent; the structured receipt carries the admission state (admitted/not_attempted/unknown) and the manual-stop hold.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional().describe("Machine that owns the session. Omitted stops a session of this machine."), inputId: z.string().trim().min(1).max(256).optional().describe("Stable intent key: a retried stop with the same inputId is answered from the receipt ledger instead of stopping twice.") }), outputSchema: z.object({ state: z.enum(["admitted", "not_attempted", "unknown"]), held: z.boolean(), hostId: z.string(), harness: z.string().optional(), sessionId: z.string(), reason: z.string().optional(), retryable: z.boolean().optional(), inputId: z.string().optional() }) }, async (args) => {
     const owner = typeof args.hostId === "string" ? normalizeHostId(args.hostId, hostname()) : hostname();

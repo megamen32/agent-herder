@@ -351,6 +351,94 @@ fn scan_leases(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
     }
 }
 
+/// Cloud-completion enrollments the local TypeScript daemon spooled on this
+/// host. Ingesting them here keeps callback registration free of any network
+/// hop (GPTAdmin is not on the path); the owner identity, policy and authority
+/// gate are the same ones a remote `session register` call would use.
+const SPOOL_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn spool_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|home| {
+        std::path::PathBuf::from(home).join(".local/state/agent-herder/cloud-completion-spool")
+    })
+}
+
+#[derive(Debug, PartialEq)]
+enum SpoolEntry {
+    Drop(&'static str),
+    Register { instance_ref: String, arguments: Value },
+}
+
+fn spool_entry(raw: &[u8], now_ms: u64) -> SpoolEntry {
+    let Ok(Value::Object(mut value)) = serde_json::from_slice::<Value>(raw) else {
+        return SpoolEntry::Drop("invalid_json");
+    };
+    let created = value.remove("created_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+    if created == 0 || now_ms.saturating_sub(created) > SPOOL_MAX_AGE_MS {
+        return SpoolEntry::Drop("expired");
+    }
+    if value.get("action").and_then(Value::as_str) != Some("register")
+        || value.get("native_session_id").and_then(Value::as_str).is_none_or(str::is_empty)
+        || value.get("request_key").and_then(Value::as_str).is_none_or(str::is_empty)
+        || value.get("cloud_completion").is_none()
+    {
+        return SpoolEntry::Drop("invalid_entry");
+    }
+    let Some(instance_ref) = value.get("instance_ref").and_then(Value::as_str).map(str::to_owned) else {
+        return SpoolEntry::Drop("invalid_entry");
+    };
+    SpoolEntry::Register { instance_ref, arguments: Value::Object(value) }
+}
+
+async fn ingest_spool(owners: &[BoundOwner]) {
+    let Some(dir) = spool_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(&path) else { continue };
+        let (instance_ref, arguments) = match spool_entry(&raw, now()) {
+            SpoolEntry::Drop(reason) => {
+                eprintln!("cloud completion spool dropped {}: {reason}", path.display());
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            SpoolEntry::Register { instance_ref, arguments } => (instance_ref, arguments),
+        };
+        // Another owner process on this host may own that instance.
+        let Some(owner) = owners.iter().find(|o| o.instance.instance_id == instance_ref) else {
+            continue;
+        };
+        let request = match herder::mcp::catalog::dispatch("session", arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                eprintln!("cloud completion spool dropped {}: {error:?}", path.display());
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+        };
+        let result = owner.server.panel_call(request).await;
+        let enrolled = result.as_ref().is_some_and(|r| {
+            r.is_error != Some(true)
+                && r.structured_content.as_ref()
+                    .and_then(|v| v.get("cloud_completion_enrolled"))
+                    .and_then(Value::as_bool) == Some(true)
+        });
+        if enrolled {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let detail = result
+                .and_then(|r| r.structured_content)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "unsupported".into());
+            eprintln!("cloud completion spool enrollment pending {}: {}", path.display(),
+                detail.chars().take(300).collect::<String>());
+        }
+    }
+}
+
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     let cloud_bindings = bindings.clone();
     tokio::spawn(async move {
@@ -383,6 +471,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             let Some(owners) = bindings.upgrade() else {
                 break;
             };
+            ingest_spool(&owners).await;
             let runtime = runtime.clone();
             let _ = tokio::task::spawn_blocking(move || scan(&owners, &runtime)).await;
         }
@@ -397,5 +486,26 @@ mod tests {
         let parents = std::collections::HashMap::from([("a", "b"), ("b", "a"), ("leaf", "root")]);
         assert!(cyclic(&"a", &parents));
         assert!(!cyclic(&"leaf", &parents));
+    }
+
+    #[test]
+    fn spooled_enrollment_becomes_a_local_register_call() {
+        let now = 1_800_000_000_000;
+        let raw = json!({
+            "action": "register", "instance_ref": "codex-100", "native_session_id": "019a",
+            "request_key": "cloud-completion:019a:turn", "created_at_ms": now - 1000,
+            "cloud_completion": {"sender": {"hostId": "claude-web", "harness": "claude",
+                "nativeSessionId": "session_01abc"}, "turn_id": "turn", "name": "w1"},
+        }).to_string();
+        let SpoolEntry::Register { instance_ref, arguments } = spool_entry(raw.as_bytes(), now) else {
+            panic!("valid spool entry rejected");
+        };
+        assert_eq!(instance_ref, "codex-100");
+        assert!(arguments.get("created_at_ms").is_none());
+        let request = herder::mcp::catalog::dispatch("session", arguments).expect("register request");
+        assert!(matches!(request.request, herder::mcp::catalog::Request::Session(
+            herder::mcp::catalog::Session::Register { cloud_completion: Some(_), .. })));
+        assert_eq!(spool_entry(raw.as_bytes(), now + SPOOL_MAX_AGE_MS + 2000), SpoolEntry::Drop("expired"));
+        assert_eq!(spool_entry(b"not json", now), SpoolEntry::Drop("invalid_json"));
     }
 }

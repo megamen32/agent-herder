@@ -33,6 +33,8 @@ export function openCodeAutomaticInputId(sessionId: string, inputId: string): st
     .update(JSON.stringify(["herder-opencode-synthetic-queue-v1", sessionId, inputId])).digest("hex");
 }
 
+const OPENCODE_PROMPT_TIMEOUT_MS = 15_000;
+
 interface OpenCodeSessionPayload {
   id: string;
   title?: string;
@@ -1237,14 +1239,22 @@ export class OpenCodeClient implements HarnessClient {
     await this.probeProtocol();
     if (this.isV22) return this.sendV22Start(id, request);
     try {
-      const res = await this.fetch(this.api(`/session/${encodeURIComponent(id)}/prompt`), {
-        method: "POST",
-        body: JSON.stringify({
-          text: request.message,
-          delivery: request.delivery,
-          ...(request.inputId ? { metadata: { agentHerderInputId: request.inputId } } : {}),
-        }),
-      });
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), OPENCODE_PROMPT_TIMEOUT_MS);
+      let res: Response;
+      try {
+        res = await this.fetch(this.api(`/session/${encodeURIComponent(id)}/prompt`), {
+          method: "POST",
+          signal: controller.signal,
+          body: JSON.stringify({
+            text: request.message,
+            delivery: request.delivery,
+            ...(request.inputId ? { metadata: { agentHerderInputId: request.inputId } } : {}),
+          }),
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
       if (res.ok) {
         const body = await res.json().catch(() => undefined) as unknown;
         const receipt = unwrapEnvelope<Record<string, unknown>>(body);
@@ -1269,6 +1279,10 @@ export class OpenCodeClient implements HarnessClient {
           ? { notSubmitted: true, admission: "not_submitted" as const, ...(explicitQuota ? { quotaFailure: { classification: "quota_exhausted" as const } } : {}) }
           : { admissionUnknown: true, admission: "unknown" as const }) };
     } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        await this.interrupt(id).catch(() => undefined);
+        return { ok: false, admissionUnknown: true, admission: "unknown", error: "OpenCode prompt timed out; native session was interrupted for reconciliation" };
+      }
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   }
