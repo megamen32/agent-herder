@@ -1417,7 +1417,10 @@ def archive_superseded_releases(fleet: Path, candidate_sha: str, previous_sha: s
         while destination.exists() or destination.is_symlink():
             suffix += 1
             destination = rollback / f"{source.name}-{suffix}"
-        source.rename(destination)
+        try:
+            source.rename(destination)
+        except OSError as error:
+            raise RuntimeError(f"release_archive_failed:{source.name}:{destination}:{error.errno}") from error
         moved.append(source.name)
     return moved
 
