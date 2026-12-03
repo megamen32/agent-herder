@@ -56,8 +56,9 @@ export class WorkflowService {
     const latest = await this.store.run(runId); if (latest?.pending?.[key]) { latest.pending[key].sessionId = sessionId; latest.pending[key].dispatched = true; await this.store.saveRun(latest); }
   }
   private async observe(event: HarnessEvent): Promise<void> {
-    if (event.kind !== "turn.completed" || !event.sessionId) return;
+    if ((event.kind !== "turn.completed" && event.kind !== "turn.failed") || !event.sessionId) return;
     for (const run of await this.store.runs()) for (const [key, pending] of Object.entries(run.pending ?? {})) if (pending.kind === "agent.ask" && pending.sessionId === event.sessionId) {
+      if (event.kind === "turn.failed") { await this.runner.completeCall(run.id, key, { ok: false, error: String(event.data?.error ?? "native turn failed") }); continue; }
       const adapter = this.options.adapters.get(event.harness); const messages = await adapter?.getSessionMessages?.(event.sessionId, 20); const last = messages?.slice().reverse().find(message => message.role === "assistant")?.text ?? event.data?.text ?? "";
       const text = typeof last === "string" ? last : String(last); let value: unknown = text; try { value = JSON.parse(text); } catch { /* plain assistant text */ }
       await this.runner.completeCall(run.id, key, { ok: true, value });
