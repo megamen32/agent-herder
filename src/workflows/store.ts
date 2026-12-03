@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import ts from "typescript";
 
 export type WorkflowRecord = { name: string; source: string; updatedAt: string };
-export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; error?: string };
+export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; pending?: Record<string, { kind: string; args: unknown }>; error?: string };
 
 export class WorkflowStore {
   constructor(private readonly root = process.env.AGENT_HERDER_WORKFLOW_STATE || join(process.cwd(), ".herder-workflows")) {}
