@@ -117,6 +117,22 @@ class CoordinatorContracts(unittest.TestCase):
         tools = tools_schema(process)
         return {**base, "method": "mcp_tools", "tools": tools, "schema_sha256": rollout.json_hash(tools)}
 
+    def test_scheduler_proof_refresh_runs_before_validation_input_is_read(self):
+        refresh = self.root / "refresh-proof"
+        proof = self.root / "refresh-output.json"
+        refresh.write_text("#!/bin/sh\nprintf refreshed > \"$1\"\n")
+        refresh.chmod(0o700)
+        args = argparse.Namespace(scheduler_proof_refresh=refresh, scheduler_proof=proof)
+        rollout.refresh_scheduler_proof(args)
+        self.assertEqual(proof.read_text(), "refreshed")
+
+    def test_scheduler_proof_refresh_rejects_non_executable(self):
+        refresh = self.root / "refresh-proof"
+        refresh.write_text("exit 0\n")
+        args = argparse.Namespace(scheduler_proof_refresh=refresh, scheduler_proof=self.scheduler_proof)
+        with self.assertRaisesRegex(ValueError, "executable file"):
+            rollout.refresh_scheduler_proof(args)
+
     def publish_receipts(self, process=True, restart_update=None):
         state = rollout.read_state(self.args.job_dir)
         if state["phase"] != "awaiting_restart":

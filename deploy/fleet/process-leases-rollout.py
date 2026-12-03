@@ -820,6 +820,16 @@ def scheduler_source(git_dir, proposed, migration, receipt):
     return installed
 
 
+def refresh_scheduler_proof(args):
+    command = getattr(args, "scheduler_proof_refresh", None)
+    if command is None:
+        return
+    if not command.is_absolute() or not command.is_file() or not os.access(command, os.X_OK):
+        raise ValueError("scheduler proof refresh command is not an executable file")
+    subprocess.run([str(command), str(args.scheduler_proof)], check=True,
+                   cwd=str(command.parent), timeout=120)
+
+
 def check_supersede_pointer(pointer, old_job):
     active = pointer and pointer["phase"] == "active"
     if old_job is None:
@@ -1005,6 +1015,9 @@ def admit(args, gate):
         raise ValueError("running baseline changed during admission")
     # This proof is fresh but needs no native call: a newly installed canonical
     # TS service may safely fail closed while the old core lacks wait_status.
+    # Acquire the provider-bound proof at the last possible moment. The
+    # existing typed validation and freshness window remain unchanged.
+    refresh_scheduler_proof(args)
     proof_bytes, _ = scheduler.read_file(str(args.scheduler_proof))
     scheduler_receipt = json.loads(proof_bytes)
     scheduler_evidence = scheduler.validate_receipt(scheduler_receipt,
@@ -1272,6 +1285,8 @@ def main():
     r = sub.add_parser("run")
     for name in ("candidate", "selector", "launcher", "backup", "job-dir", "proof", "scheduler-proof"):
         r.add_argument("--" + name, type=Path, required=True)
+    r.add_argument("--scheduler-proof-refresh", type=Path,
+                   help="provider-bound executable that refreshes scheduler-proof immediately before validation")
     r.add_argument("--release-state", type=Path)
     r.add_argument("--supersede-job", type=Path, help="exact active UNKNOWN checkpoint directory")
     r.add_argument("--supersede-restart-provider", type=Path, help="original completed GPTAdmin restart job")
