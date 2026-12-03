@@ -117,6 +117,19 @@ export class HerderJobRegistry {
     return job ? publicJob(job.record as HerderJob<T>) : null;
   }
 
+  recordCompleted<T>(input: { id: string; kind: string; ownerSessionId: string; onceKey: string; requestFingerprint: string; result: T }): HerderJob<T> {
+    const existing = this.jobs.get(input.id);
+    if (existing) return clone(existing.record as HerderJob<T>);
+    const now = new Date().toISOString();
+    const record: HerderJob<T> = { id: input.id, kind: input.kind, state: "completed", createdAt: now, updatedAt: now,
+      ownerSessionId: input.ownerSessionId, resultRef: jobResourceUri(input.id), requestFingerprint: input.requestFingerprint,
+      durableOnce: true, onceKey: input.onceKey, result: input.result };
+    this.jobs.set(input.id, { record, controller: new AbortController() });
+    this.persist(true);
+    this.publish(record, "created");
+    return clone(record);
+  }
+
   findDurableDeliveryByInputId<T = unknown>(inputId: string): HerderJob<T> | null {
     for (const { record } of this.jobs.values()) {
       if (!record.durableOnce || !record.kind.startsWith("Доставка сообщения")) continue;

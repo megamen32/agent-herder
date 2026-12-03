@@ -991,7 +991,8 @@ export function registerSessionTools(server: McpServer, deps: {
     const policy = assertDeliveryModelAllowed(route.adapters, {sessionId:args.sessionId,harness:args.harness,cwd:args.cwd,model:args.model});
     await (scheduled ? boundedScheduledTarget(policy, deadline) : policy);
     if (scheduled) { const result=await scheduleDeliver(route.adapters,deps.resumeAfter,route.args,deadline); const value=withCallbackWarning(JSON.parse(result), args.sender); return {content:[{type:"text" as const,text:JSON.stringify(value)}],structuredContent:value}; }
-    const result=await handleDeliver(route.adapters,await prepareSecretFiles(route.args as Record<string, any>));
+    const result=await handleDeliver(route.adapters,await prepareSecretFiles(route.args as Record<string, any>),
+      (input, receipt) => { userMessageDelivery.recordExternalReceipt(input, receipt); });
     if (args.sender) {
       try {
         const receipt = JSON.parse(result);

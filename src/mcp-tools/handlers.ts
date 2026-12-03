@@ -4,7 +4,7 @@ import { recordProjectLifecycle } from "../project-integration.js";
 import { projectReleaseLeases } from "../project-release-lease.js";
 import {meshDiscoveryTimeoutMs} from "../mesh/discovery-timeout.js";
 import type { ResumeAfterBackend } from "../resume-after.js";
-import { HarnessAdapter, AgentSession } from "../types/index.js";
+import { HarnessAdapter, AgentSession, type SendMessageResult } from "../types/index.js";
 import { isShortSessionId, sessionShortId } from "../session-short-id.js";
 import { z } from "zod";
 import { getHumanStopStore } from "../human-stop-store.js";
@@ -35,7 +35,7 @@ import { throwIfAborted } from "../abort-utils.js";
 import { automaticDeliveryHeld, holdManualStop, HUMAN_STOP_MESSAGE } from "../human-stop-actions.js";
 import { buildMessageProvenanceHeader } from "../message-provenance.js";
 import { compactAutomaticMessage, readLongMessage, saveLongMessageToWorkspace } from "../long-messages.js";
-import { createNamedSession, newOrResumeNamedSession, deliverNamedSession, selectDeliveryModel, registeredChildren, rememberSessionParent } from "../named-session.js";
+import { createNamedSession, newOrResumeNamedSession, deliverNamedSession, selectDeliveryModel, registeredChildren, rememberSessionParent, type ExternalDeliveryRecorder } from "../named-session.js";
 import { automationDisarmDecisionWithWork, sessionWorkKey, AutomationDisarmStore } from "../automation-disarm/index.js";
 import { homedir, hostname } from "node:os";
 import { createHash } from "node:crypto";
@@ -788,14 +788,14 @@ export async function handleNewOrResume(
   return JSON.stringify(result);
 }
 
-export async function handleDeliver(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<string> {
+export async function handleDeliver(adapters: Map<string, HarnessAdapter>, args: unknown, externalRecorder?: ExternalDeliveryRecorder): Promise<string> {
   const parsed = DeliverSchema.parse(args);
   if (parsed.deliverIn !== undefined || parsed.deliverAt !== undefined) throw new Error("scheduled_delivery_wrong_path: scheduled delivery is executed by the deliver tool path, which persists the schedule durably; direct handleDeliver calls must omit deliverIn/deliverAt");
   return deliveryBudgetFor(adapters).run({target: `${parsed.harness || "auto"}:${parsed.sessionId || `${parsed.name}:${parsed.cwd}`}`,
-    inputId: parsed.inputId, message: parsed.message}, () => deliverOnce(adapters, parsed));
+    inputId: parsed.inputId, message: parsed.message}, () => deliverOnce(adapters, parsed, externalRecorder));
 }
 
-async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown): Promise<string> {
+async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown, externalRecorder?: ExternalDeliveryRecorder): Promise<string> {
   const parsed = DeliverSchema.parse(args);
   const deliveredMessage = parsed.message;
   if (parsed.harness && parsed.harness !== "codex" && (parsed.serviceTier || parsed.reasoningEffort))
@@ -849,13 +849,17 @@ async function deliverOnce(adapters: Map<string, HarnessAdapter>, args: unknown)
       ...(sent.turnId ? {turnId:sent.turnId} : {}),
       ...(sent.admissionUnknown ? {admissionUnknown:true,nonRetryable:true} : {}),
     };
-    return JSON.stringify({...receipt,...(sent.ok
+    const outcome = sent.ok
       ? sent.pending
         ? {ok:true,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"accepted_unconfirmed",activated:false}
         : {ok:true,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:parsed.mode==="queue"?"accepted":"completed",activated:activation !== 'if_running'}
-      : {ok:false,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"failed",activated:false,...(sent.nonRetryable?{nonRetryable:true}:{}),error:sent.error||"Message delivery failed"})});
+      : {ok:false,sessionId:fresh.id,harness:fresh.harness,sessionStatus:fresh.status,delivery:"failed",activated:false,
+        ...(sent.nonRetryable ? {nonRetryable:true} : {}), error:sent.error||"Message delivery failed"};
+    const result = {...receipt, ...outcome};
+    if (parsed.inputId) externalRecorder?.({harness:fresh.harness,sessionId:fresh.id,inputId:parsed.inputId,message:deliveredMessage,mode:parsed.mode}, result as SendMessageResult);
+    return JSON.stringify(result);
   }
-  return JSON.stringify(await deliverNamedSession(adapters,{...taskOptions(parsed, parsed.message),harness:parsed.harness!,name:parsed.name!,cwd:parsed.cwd!,message:await compactAutomaticMessage(deliveredMessage),inputId:parsed.inputId ?? createHash("sha256").update(parsed.message).digest("hex"),create:parsed.create,activation:parsed.activation,mode:parsed.mode,model:parsed.model,sourceSessionId:parsed.sourceSessionId,sourceHarness:parsed.sourceHarness,sourceSessions:parsed.sourceSessions}));
+  return JSON.stringify(await deliverNamedSession(adapters,{...taskOptions(parsed, parsed.message),harness:parsed.harness!,name:parsed.name!,cwd:parsed.cwd!,message:await compactAutomaticMessage(deliveredMessage),inputId:parsed.inputId ?? createHash("sha256").update(parsed.message).digest("hex"),create:parsed.create,activation:parsed.activation,mode:parsed.mode,model:parsed.model,sourceSessionId:parsed.sourceSessionId,sourceHarness:parsed.sourceHarness,sourceSessions:parsed.sourceSessions}, externalRecorder));
 }
 
 /** The admission receipt of one stop: the fleet peer transport reads the same

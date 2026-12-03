@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import lockfile from "proper-lockfile";
-import type { AgentSession, ClaudeCreateSettings, CodexServiceTier, HarnessAdapter, EffectiveSessionSettings } from "./types/common.js";
+import type { AgentSession, ClaudeCreateSettings, CodexServiceTier, HarnessAdapter, EffectiveSessionSettings, SendMessageResult } from "./types/common.js";
 import { coordinationNotes } from "./coordination-notes.js";
 import { deferredMessages, isBusyCodexWriter, parkForDelivery, withDeferred } from "./deferred-messages.js";
 import { getHumanStopStore } from "./human-stop-store.js";
@@ -840,6 +840,7 @@ function createdCodexServiceTierResult(session: AgentSession, requested?: CodexS
 export type DeliverActivation = "always" | "if_running" | "defer";
 export type DeliverCreate = "if_missing" | "never";
 export interface DeliverNamedRequest extends NewOrResumeNamedSessionRequest { create?: DeliverCreate; activation?: DeliverActivation; }
+export type ExternalDeliveryRecorder = (input: { harness: string; sessionId: string; inputId: string; message: string; mode: "queue" | "steer" | "sync" }, result: SendMessageResult) => void;
 export type DeliverResult = Omit<NamedSessionResult, "delivery"> & { sessionStatus?: AgentSession["status"]; activated?: boolean; delivery?: NamedSessionResult["delivery"] | "deferred" | "skipped_inactive" | "not_found"; };
 
 /** Apply an explicitly selected model before an idle delivery, never ignore it. */
@@ -861,7 +862,7 @@ export async function selectDeliveryModel(adapter: HarnessAdapter, session: Agen
   } catch (error) { return error instanceof Error ? error.message : String(error); }
 }
 
-export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, request: DeliverNamedRequest): Promise<DeliverResult> {
+export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, request: DeliverNamedRequest, recordExternal?: ExternalDeliveryRecorder): Promise<DeliverResult> {
   return withNamedSessionLock(request, async normalized => {
     const sourceError = await namedAutomationError(adapters, request, normalized);
     if (sourceError) return { ...failed(normalized, sourceError, "not_attempted"), activated: false };
@@ -923,6 +924,8 @@ export async function deliverNamedSession(adapters: Map<string,HarnessAdapter>, 
       return result;
     }
     if (sent.ok && sent.admissionKind !== "current_turn_context" && pending.ids.length) await deferredMessages.remove(pending.ids);
-    return sent.ok ? {ok:true,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:(request.mode||"queue")==="queue"?"accepted":"completed",activated:activation !== 'if_running',...normalized,...receipt} : {ok:false,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:"failed",activated:false,error:sent.error||"Message delivery failed",...normalized,...receipt};
+    const result = sent.ok ? {ok:true,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:(request.mode||"queue")==="queue"?"accepted":"completed",activated:activation !== 'if_running',...normalized,...receipt} : {ok:false,created,sessionId:fresh.id,sessionStatus:fresh.status,delivery:"failed",activated:false,error:sent.error||"Message delivery failed",...normalized,...receipt};
+    if (request.inputId) recordExternal?.({harness: fresh.harness, sessionId: fresh.id, inputId: request.inputId, message: request.message, mode: request.mode === "sync" ? "sync" : "queue"}, result as SendMessageResult);
+    return result;
   });
 }

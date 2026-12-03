@@ -509,6 +509,16 @@ export class UserMessageDelivery {
     return job ? this.receipt(job, inputId) : null;
   }
 
+  recordExternalReceipt(input: UserMessageInput, result: SendMessageResult): UserMessageReceipt {
+    const key = messageKey(input.harness, input.sessionId, input.inputId);
+    const fingerprint = messageFingerprint(input);
+    const job = this.jobs.recordCompleted({
+      id: userMessageJobId(input), kind: "Доставка сообщения", ownerSessionId: input.sessionId,
+      onceKey: `user-message\0${key}`, requestFingerprint: fingerprint, result: { ...result, inputId: input.inputId },
+    });
+    return this.receipt(job, input.inputId);
+  }
+
   async reconcile(harness: string, sessionId: string, inputId: string, routedAdapter?: HarnessAdapter): Promise<UserMessageReceipt | null> {
     const receipt = this.get(harness, sessionId, inputId);
     const job = receipt?.job;
