@@ -50,7 +50,7 @@ export class WorkflowService {
     const request = (args[0] ?? {}) as { harness?: string; model?: string; prompt?: string; session?: string; cwd?: string };
     const harness = request.harness ?? "codex"; const adapter = this.options.adapters.get(harness); if (!adapter) throw new Error(`Unknown workflow harness '${harness}'`);
     let sessionId = request.session;
-    const result = JSON.parse(await handleNewOrResume(this.options.adapters, { harness, ...(sessionId ? { sessionId } : { name: `wf_${runId}_${key.replace(/:/g, "_")}`, cwd: request.cwd ?? process.env.AGENT_HERDER_WORKFLOW_STATE ?? process.cwd() }), message: request.prompt ?? "", ...(request.model ? { model: request.model } : {}), inputId: `${runId}+${key}`, humanRequested: false }));
+    const result = JSON.parse(await handleNewOrResume(this.options.adapters, { harness, ...(sessionId ? { sessionId } : { name: `wf_${runId}_${key.replace(/:/g, "_")}`, cwd: request.cwd ?? process.env.AGENT_HERDER_WORKFLOW_STATE ?? process.cwd() }), message: request.prompt ?? "", ...(request.model ? { model: request.model } : {}), inputId: `${runId}+${key}`, humanRequested: false, mode: "queue" }));
     if (result.ok === false) throw new Error(String(result.reason ?? result.error ?? "workflow delivery failed"));
     sessionId = String(result.sessionId ?? sessionId ?? ""); if (!sessionId) throw new Error("workflow delivery did not return a sessionId");
     const latest = await this.store.run(runId); if (latest?.pending?.[key]) { latest.pending[key].sessionId = sessionId; latest.pending[key].dispatched = true; await this.store.saveRun(latest); }
