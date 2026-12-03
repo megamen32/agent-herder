@@ -1724,7 +1724,7 @@ def main(argv=None, stopped_generation=None) -> int:
         with ReleaseGate(args.release_proof, target={"fleetDir": str(Path(args.fleet_dir).expanduser().resolve()), "unit": args.unit}) as gate:
             return _main(rest + ["--fleet-dir", args.fleet_dir, "--unit", args.unit], stopped_generation=stopped_generation, release_gate=gate)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
-        print("release gate refused:", type(error).__name__)
+        print("release gate refused:", type(error).__name__, str(error))
         return 1
 
 
