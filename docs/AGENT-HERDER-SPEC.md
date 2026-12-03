@@ -12,6 +12,21 @@
 
 Agent Herder — единый MCP/application control plane для независимых harness instances и native sessions на нескольких нодах. Rust владеет доменными решениями, authority, durable intents, receipts, ACL, HumanStop, Tasks и recovery. Existing TypeScript adapters остаются временной compatibility границей, пока для конкретного harness не доказан Rust port.
 
+### Legacy boundary: TypeScript
+
+TypeScript runtime and adapters are **legacy compatibility code**. Do not add
+new capabilities, refactor for quality, or improve behavior there. New product
+work, bug fixes, session control and protocol support belong in the Rust
+runtime. A TypeScript change is allowed only when it is required to keep an
+existing consumer working during migration, to fix a security or production
+blocker, or to remove code as part of a reviewed Rust migration. Such a change
+must name the compatibility reason and must not become a new source of truth.
+
+Rust is the only forward development path. The TypeScript runtime may remain
+installed for legacy consumers until the corresponding Rust capability has a
+verified installed consumer readback; its presence does not authorize further
+feature development.
+
 Первый рабочий результат — один полностью доказанный OpenCode vertical slice с детерминированной loopback fake model. После него расширяется общий cross-host mesh и подключаются следующие adapters. Полный перенос всех adapters не должен задерживать первый работающий путь.
 
 ## Источник истины и границы
