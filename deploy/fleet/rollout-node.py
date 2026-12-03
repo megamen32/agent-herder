@@ -1412,11 +1412,7 @@ def archive_superseded_releases(fleet: Path, candidate_sha: str, previous_sha: s
     for source in sorted(releases.iterdir(), key=lambda path: path.stat().st_mtime):
         if not source.is_dir() or source.name in kept:
             continue
-        destination = rollback / source.name
-        suffix = 0
-        while destination.exists() or destination.is_symlink():
-            suffix += 1
-            destination = rollback / f"{source.name}-{suffix}"
+        destination = rollback / f"{source.name}-superseded-{time.time_ns()}"
         try:
             shutil.move(str(source), str(destination))
         except OSError as error:
