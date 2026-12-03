@@ -1414,7 +1414,8 @@ def archive_superseded_releases(fleet: Path, candidate_sha: str, previous_sha: s
             continue
         destination = rollback / f"{source.name}-superseded-{time.time_ns()}"
         try:
-            shutil.move(str(source), str(destination))
+            shutil.copytree(source, destination, symlinks=True)
+            shutil.rmtree(source)
         except OSError as error:
             raise RuntimeError(f"release_archive_failed:{source.name}:{destination}:{error.errno}") from error
         moved.append(source.name)
