@@ -5,7 +5,7 @@ import ts from "typescript";
 export type WorkflowRecord = { name: string; source: string; updatedAt: string };
 export type BlockRecord = { name: string; signature: string; source: string; updatedAt: string };
 const githubWaitCi: BlockRecord = { name: "github.waitCI", signature: "(args: { repo: string; sha: string }) => Promise<unknown>", source: "var github = { waitCI: async function (args) { return await mcp('github', 'checks', args); } };", updatedAt: "builtin" };
-export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; pending?: Record<string, { kind: string; args: unknown }>; error?: string };
+export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; pending?: Record<string, { kind: string; args: unknown; dispatched?: boolean; dueAt?: string; sessionId?: string; turnId?: string }>; error?: string };
 
 export class WorkflowStore {
   constructor(private readonly root = process.env.AGENT_HERDER_WORKFLOW_STATE || join(process.cwd(), ".herder-workflows")) {}
