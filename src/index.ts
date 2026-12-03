@@ -155,7 +155,7 @@ const ENABLE_ZCODE = parseEnvBool(process.env.ENABLE_ZCODE, true);
 const ENABLE_FAST_AGENT = parseEnvBool(process.env.ENABLE_FAST_AGENT, false);
 const ENABLE_MINIMAX_CODE = parseEnvBool(process.env.ENABLE_MINIMAX_CODE, true);
 const ACP_AGENT_COMMAND = process.env.ACP_AGENT_COMMAND;
-const LAZY_ADAPTERS = new Set(["codex", "hermes", "zcode"]);
+const LAZY_ADAPTERS = new Set(["codex", "hermes"]);
 let trustedOperatorProfile: TrustedOperatorProfile | undefined;
 
 function parseEnvBool(val: string | undefined, fallback: boolean): boolean {

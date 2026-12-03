@@ -1022,7 +1022,7 @@ export class ZcodeAdapter implements HarnessAdapter {
   readonly type = "zcode" as const;
   readonly name = "ZCode";
   readonly runtimeCapabilities = RUNTIME_CAPS;
-  readonly lazyStart = true;
+  readonly lazyStart = false;
   // Sessions live in workspace-scoped app-server storage that is readable
   // without starting a run; discovery must not wait for lazyStart. The
   // persisted listing reads the tasks-index/native DB directly and never
