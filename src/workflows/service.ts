@@ -2,7 +2,7 @@ import type { HarnessAdapter, HarnessEvent } from "../types/index.js";
 import type { SessionSupervisor } from "../session-supervisor.js";
 import { WorkflowRunner } from "./runner.js";
 import { WorkflowStore, type WorkflowRun } from "./store.js";
-import { handleCreateSession } from "../mcp-tools/handlers.js";
+import { handleNewOrResume } from "../mcp-tools/handlers.js";
 
 type ServiceOptions = { store?: WorkflowStore; adapters: Map<string, HarnessAdapter>; supervisor: Pick<SessionSupervisor, "sendMessage">; tickMs?: number };
 
@@ -47,18 +47,13 @@ export class WorkflowService {
     const run = await this.store.run(runId); if (!run?.pending?.[key] || run.pending[key].dispatched) return;
     const pending = run.pending[key]; if (kind === "sleep") { const value = pending.args as { ms?: number }; pending.dueAt = pending.dueAt ?? new Date(Date.now() + Number(value?.ms ?? 0)).toISOString(); pending.dispatched = true; await this.store.saveRun(run); return; }
     if (kind !== "agent.ask") { await this.store.saveRun(run); return; }
-    const request = (args[0] ?? {}) as { harness?: string; model?: string; prompt?: string; session?: string };
+    const request = (args[0] ?? {}) as { harness?: string; model?: string; prompt?: string; session?: string; cwd?: string };
     const harness = request.harness ?? "codex"; const adapter = this.options.adapters.get(harness); if (!adapter) throw new Error(`Unknown workflow harness '${harness}'`);
     let sessionId = request.session;
-    if (!sessionId) {
-      const created = JSON.parse(await handleCreateSession(this.options.adapters, { harness, name: `wf_${runId}_${key.replace(/:/g, "_")}`, cwd: (request as { cwd?: string }).cwd ?? process.env.AGENT_HERDER_WORKFLOW_STATE ?? process.cwd(), ...(request.model ? { model: request.model } : {}) }));
-      if (created.ok === false) throw new Error(String(created.reason ?? "create_session_failed"));
-      sessionId = String(created.sessionId ?? "");
-    }
-    if (!sessionId) throw new Error("workflow agent.ask requires a session or a harness with createSession");
-    pending.sessionId = sessionId; await this.store.saveRun(run);
-    await this.options.supervisor.sendMessage(harness, sessionId, { message: request.prompt ?? "", inputId: `${runId}+${key}`, origin: "automation", queue: true });
-    const latest = await this.store.run(runId); if (latest?.pending?.[key]) { latest.pending[key].dispatched = true; await this.store.saveRun(latest); }
+    const result = JSON.parse(await handleNewOrResume(this.options.adapters, { harness, ...(sessionId ? { sessionId } : { name: `wf_${runId}_${key.replace(/:/g, "_")}`, cwd: request.cwd ?? process.env.AGENT_HERDER_WORKFLOW_STATE ?? process.cwd() }), message: request.prompt ?? "", ...(request.model ? { model: request.model } : {}), inputId: `${runId}+${key}`, humanRequested: false }));
+    if (result.ok === false) throw new Error(String(result.reason ?? result.error ?? "workflow delivery failed"));
+    sessionId = String(result.sessionId ?? sessionId ?? ""); if (!sessionId) throw new Error("workflow delivery did not return a sessionId");
+    const latest = await this.store.run(runId); if (latest?.pending?.[key]) { latest.pending[key].sessionId = sessionId; latest.pending[key].dispatched = true; await this.store.saveRun(latest); }
   }
   private async observe(event: HarnessEvent): Promise<void> {
     if (event.kind !== "turn.completed" || !event.sessionId) return;
