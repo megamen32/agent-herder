@@ -98,7 +98,7 @@ export const SendMessageSchema = z.object({
   awaitMs:z.number().int().min(1).max(50000).optional().describe("Bound the entire local send-and-await call. Requires stable inputId and exact harness; continue observation with the returned cursor."),
   humanCitations,
   attachments: z.never().optional().describe("Inline files require an exact target and sender."),
-  secretFiles: z.array(z.object({ path: z.string().startsWith("/").max(4096), contentBase64: z.string().max(4 * 1024 * 1024) }).strict()).max(16).optional().describe("Write mode-0600 files before the turn. The model receives paths only."),
+  secretFiles: z.array(z.object({ path: z.string().startsWith("/").max(4096), contentBase64: z.string().max(4 * 1024 * 1024).optional(), sourcePath: z.string().startsWith("/").max(4096).optional() }).strict().refine(file => Boolean(file.contentBase64 || file.sourcePath), "contentBase64 or sourcePath is required")).max(16).optional().describe("Write mode-0600 files before the turn. The model receives paths only."),
   inputId: z.string().min(1).max(256).optional().describe("Stable delivery ID. Retry with the same ID; Codex deduplicates native admission for 24 hours."),
   humanRequested: z.boolean().optional().describe("True only for an explicit human new task/send/resume. Otherwise coordination is active-turn-only and never wakes or defers to an inactive chat."),
   sessionId: z.string().describe("Target session ID."),

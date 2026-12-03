@@ -7,7 +7,7 @@ import { trackWorker } from "../coordinator-state.js";
 import { taskOptions } from "../effort-tier-policy.js";
 import type { McpServer } from "@modelcontextprotocol/server";
 import { hostname } from "node:os";
-import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
@@ -90,7 +90,7 @@ async function prepareSecretFiles(args: Record<string, any>): Promise<Record<str
   if (!files.length) return args;
   const paths: string[] = [];
   for (const file of files) {
-    const bytes = Buffer.from(file.contentBase64, "base64");
+    const bytes = file.sourcePath ? await readFile(file.sourcePath) : Buffer.from(file.contentBase64, "base64");
     if (!bytes.length || bytes.length > 3 * 1024 * 1024) throw new Error("secret_file_size_invalid");
     await mkdir(dirname(file.path), { recursive: true, mode: 0o700 });
     const temporary = `${file.path}.herder-secret-${process.pid}-${Date.now()}.tmp`;
