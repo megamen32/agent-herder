@@ -10,6 +10,7 @@ import { handleSaveMessageToFile } from "../mcp-tools/handlers.js";
 import { awaitCompletion } from "../session-completion.js";
 import type { HarnessAdapter } from "../types/index.js";
 import type { UserMessageDelivery } from "../user-message-delivery.js";
+import { callbackStatus } from "../callback-status.js";
 
 const jobSchema = z.object({
   id: z.string(), kind: z.string(), state: z.string(), createdAt: z.string(), updatedAt: z.string(),
@@ -92,6 +93,11 @@ export function registerControlPlaneTools(server: McpServer, deps: {
     inputSchema: z.object({ inputId: z.string().trim().min(1).max(512) }),
     outputSchema: z.object({ receipt: z.unknown().nullable() }),
   }, async (args) => structuredResult({ receipt: deps.userMessageDelivery!.getByInputId(args.inputId) }));
+
+  server.registerTool("callback_status", {
+    description: "Read durable Claude Web callback outbox status, including attempts and outcomes. Filters by session, job, turn or input ID, or returns recent callbacks.",
+    inputSchema: z.object({ sessionId: z.string().optional(), jobId: z.string().optional(), turnId: z.string().optional(), inputId: z.string().optional(), recent: z.number().int().min(1).max(100).optional().default(20) }),
+  }, async (args) => structuredResult(await callbackStatus(args)));
 
   server.registerTool("session_await", {
     description: "Wait for any watched native Codex thread to finish a turn. Omit afterSequence for current status, then pass the returned cursor. Set includeMessages:true to also receive session message updates. A timeout returns completion:null without a message. On truncated replay, read current status.",

@@ -48,6 +48,16 @@ struct Record {
     #[serde(default)]
     cloud_dispatch_unsettled: Option<bool>,
     receipt: Option<Value>,
+    #[serde(default)]
+    attempt_log: Vec<AttemptRecord>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct AttemptRecord {
+    attempt: u8,
+    started_at: u64,
+    finished_at: Option<u64>,
+    outcome: String,
+    error: Option<String>,
 }
 pub struct Lease {
     pub item: OutboxItem,
@@ -144,6 +154,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             finished: false,
             cloud_dispatch_unsettled: None,
             receipt: None,
+            attempt_log: Vec::new(),
         };
         let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
         Ok(
@@ -190,6 +201,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         }
         record.ready_at = now.saturating_add(ttl_ms);
         record.attempts = record.attempts.saturating_add(1);
+        record.attempt_log.push(AttemptRecord { attempt: record.attempts, started_at: now, finished_at: None, outcome: "sending".into(), error: None });
         if !self.update(&key, revision, &record)? {
             return Err(OutboxError::LeaseUnavailable);
         }
@@ -220,6 +232,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         record.finished = true;
         record.cloud_dispatch_unsettled = None;
         record.receipt = receipt;
+        if let Some(attempt) = record.attempt_log.last_mut() {
+            attempt.finished_at = Some((self.clock)());
+            attempt.outcome = "delivered".into();
+        }
         self.update(&key(event), lease.revision, &record)
     }
     pub fn release(&mut self, event: &ChildCompletion, lease: Lease, error: &ParentSinkError) -> Result<bool, OutboxError> {
@@ -232,6 +248,11 @@ impl<F: Fn() -> u64> CompletionCore<F> {
                 return Ok(false);
             }
             record.cloud_dispatch_unsettled = Some(false);
+        }
+        if let Some(attempt) = record.attempt_log.last_mut() {
+            attempt.finished_at = Some((self.clock)());
+            attempt.outcome = if error.retry_at.is_some() { "retrying" } else { "failed" }.into();
+            attempt.error = Some(error.message.clone());
         }
         record.ready_at = error.retry_at.unwrap_or_else(|| (self.clock)().saturating_add(delay));
         self.update(&key(event), lease.revision, &record)
