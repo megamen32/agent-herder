@@ -4,9 +4,9 @@ import { WorkflowRunner } from "../workflows/runner.js";
 import { WorkflowStore } from "../workflows/store.js";
 import { structuredResult } from "./results.js";
 
-export function registerWorkflowTools(server: McpServer, options: { store?: WorkflowStore; runner?: WorkflowRunner } = {}): void {
+export function registerWorkflowTools(server: McpServer, options: { store?: WorkflowStore; runner?: WorkflowRunner; service?: { store: WorkflowStore; runner: WorkflowRunner } } = {}): void {
   const store = options.store ?? new WorkflowStore();
-  const runner = options.runner;
+  const runner = options.runner ?? options.service?.runner;
   server.registerTool("workflow", { description: "Manage durable TypeScript workflows. Save type-checks before accepting. A run replays journaled facade calls after restart. Actions are save, list, get, run, status, cancel, trigger.", inputSchema: z.object({ action: z.enum(["save", "list", "get", "run", "status", "cancel", "trigger"]), name: z.string().min(1).optional(), source: z.string().optional(), runId: z.string().optional(), args: z.unknown().optional(), event: z.unknown().optional() }) }, async input => {
     if (input.action === "save") return structuredResult(await store.saveWorkflow(input.name!, input.source!));
     if (input.action === "list") return structuredResult({ workflows: await store.list() });
