@@ -1415,6 +1415,11 @@ def archive_superseded_releases(fleet: Path, candidate_sha: str, previous_sha: s
         destination = rollback / f"{source.name}-superseded-{time.time_ns()}"
         try:
             shutil.copytree(source, destination, symlinks=True)
+            for path in (source, *source.rglob("*")):
+                if path.is_symlink():
+                    continue
+                mode = stat.S_IMODE(path.stat().st_mode)
+                os.chmod(path, mode | (0o700 if path.is_dir() else 0o600))
             shutil.rmtree(source)
         except OSError as error:
             raise RuntimeError(f"release_archive_failed:{source.name}:{destination}:{error.errno}") from error
