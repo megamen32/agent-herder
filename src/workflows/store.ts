@@ -17,7 +17,7 @@ export class WorkflowStore {
   async saveWorkflow(name: string, source: string): Promise<WorkflowRecord> {
     const checkFile = this.file(".workflow-check.ts");
     await mkdir(dirname(checkFile), { recursive: true });
-    await writeFile(checkFile, `declare const args: unknown; declare const workflow: any;\n${source}`);
+    await writeFile(checkFile, `declare const args: unknown; declare const workflow: any; declare function agent(harness: string, model?: string): { ask<T>(prompt: string, options?: unknown): Promise<T> }; declare function sleep(ms: number): Promise<unknown>; declare function wait(condition: unknown): Promise<unknown>; declare function mcp(target: string, tool: string, args: unknown): Promise<unknown>; declare function deliver(request: unknown): Promise<unknown>; declare function callback(session: string, text: string): Promise<unknown>; declare function now(): Promise<unknown>; declare function log(...args: unknown[]): void; declare function phase(name: string): void; declare function retry<T>(attempts: number, fn: (attempt: number) => Promise<T>): Promise<T>; declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;\n${source}`);
     const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([checkFile], { noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, strict: true, skipLibCheck: true }));
     await rm(checkFile, { force: true });
     if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCurrentDirectory: () => this.root, getCanonicalFileName: file => file, getNewLine: () => "\n" }));
