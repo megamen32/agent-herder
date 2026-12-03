@@ -172,6 +172,7 @@ export const DeliverSchema = z.object({
   ...taskFields,
   serviceTier: z.enum(["normal", "fast"]).optional(),
   attachments: z.never().optional().describe("Inline files require an exact target and sender."),
+  secretFiles: z.array(z.object({ path: z.string().startsWith("/").max(4096), contentBase64: z.string().max(4 * 1024 * 1024).optional(), sourcePath: z.string().startsWith("/").max(4096).optional() }).strict().refine(file => Boolean(file.contentBase64 || file.sourcePath), "contentBase64 or sourcePath is required")).max(16).optional().describe("Write mode-0600 files before the turn. The model receives paths only."),
   inputId: z.string().min(1).max(256).optional().describe("Stable delivery ID. Retry with the same ID; Codex deduplicates native admission for 24 hours."),
   sourceSessions: z.array(z.object({ harness: z.enum(["codex", "claude", "zcode", "opencode", "fast-agent"]), sessionId: z.string().min(1).max(512) })).max(32).optional(),
   sourceSessionId: z.string().min(1).max(512).optional().describe("Original native ID for an automatic continuation/replacement; stopped sources prohibit it."),
