@@ -4,6 +4,7 @@ import ts from "typescript";
 
 export type WorkflowRecord = { name: string; source: string; updatedAt: string };
 export type BlockRecord = { name: string; signature: string; source: string; updatedAt: string };
+const githubWaitCi: BlockRecord = { name: "github.waitCI", signature: "(args: { repo: string; sha: string }) => Promise<unknown>", source: "var github = { waitCI: async function (args) { return await mcp('github', 'checks', args); } };", updatedAt: "builtin" };
 export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; pending?: Record<string, { kind: string; args: unknown }>; error?: string };
 
 export class WorkflowStore {
@@ -28,7 +29,7 @@ export class WorkflowStore {
   async runs() { return this.read<WorkflowRun[]>("runs.json", []); }
   async run(id: string) { return (await this.runs()).find(row => row.id === id); }
   async saveRun(run: WorkflowRun) { const rows = (await this.runs()).filter(row => row.id !== run.id); rows.push(run); await this.save("runs.json", rows); }
-  async blocks() { return this.read<BlockRecord[]>("blocks.json", []); }
+  async blocks() { const rows = await this.read<BlockRecord[]>("blocks.json", []); return rows.some(row => row.name === githubWaitCi.name) ? rows : [githubWaitCi, ...rows]; }
   async block(name: string) { return (await this.blocks()).find(row => row.name === name); }
   async saveBlock(name: string, signature: string, source: string): Promise<BlockRecord> {
     const checkFile = this.file(".block-check.ts"); await mkdir(dirname(checkFile), { recursive: true }); await writeFile(checkFile, `${source}\nexport const __signature: ${signature} = undefined as never;`);
