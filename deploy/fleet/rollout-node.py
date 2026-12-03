@@ -1397,6 +1397,31 @@ def release_budget_admitted(count: int, size: int) -> bool:
     return count <= 2 and size <= 512 * 1024**2
 
 
+def archive_superseded_releases(fleet: Path, candidate_sha: str, previous_sha: str) -> list[str]:
+    """Move obsolete candidate directories aside before the budget census.
+
+    The live and rollback releases stay in ``releases/``. Older candidates are
+    retained under ``rollback/`` so cleanup removes catalog pressure without
+    deleting the rollback bytes.
+    """
+    releases = fleet / "releases"
+    rollback = fleet / "rollback"
+    rollback.mkdir(parents=True, exist_ok=True)
+    kept = {candidate_sha, previous_sha}
+    moved: list[str] = []
+    for source in sorted(releases.iterdir(), key=lambda path: path.stat().st_mtime):
+        if not source.is_dir() or source.name in kept:
+            continue
+        destination = rollback / source.name
+        suffix = 0
+        while destination.exists() or destination.is_symlink():
+            suffix += 1
+            destination = rollback / f"{source.name}-{suffix}"
+        source.rename(destination)
+        moved.append(source.name)
+    return moved
+
+
 def wait_codex_socket(config: dict, attempts: int = 30) -> bool:
     """The managed Codex socket must exist before the node is restarted.
 
@@ -1477,6 +1502,10 @@ def _main(argv=None, stopped_generation=None, release_gate=None) -> int:
         print("imported agent-resume is not the exact package inside this release; nothing was switched")
         return 1
 
+    release_gate.compare_cleanup_revision(config_path, (arguments.previous_sha,))
+    moved = archive_superseded_releases(fleet, arguments.sha, arguments.previous_sha)
+    if moved:
+        print("archived superseded releases:", ", ".join(moved))
     release_count, release_bytes = release_budget(fleet, arguments.sha)
     print(f"release budget: directories={release_count} bytes={release_bytes}")
     if not release_budget_admitted(release_count, release_bytes):
