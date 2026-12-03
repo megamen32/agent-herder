@@ -95,6 +95,7 @@ import { registerDeliveryResponseResource, type DeliveryResponseResourceBinding 
 import { createDeliveryResponseOwnerReader } from "./mcp/delivery-response-owner-routing.js";
 import { registerControlPlaneTools } from "./mcp/control-plane-tools.js";
 import { registerResumeAfterTools } from "./mcp/resume-after-tools.js";
+import { registerWorkflowTools } from "./mcp/workflow-tools.js";
 import { resumeAfterRuntimeForClient } from "./resume-after-runtime.js";
 import { createCanonicalAutomationClient, type CanonicalAutomationClient } from "./canonical-herder.js";
 import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
@@ -764,6 +765,7 @@ function registerTools(
     jobs, events, coordination: coordinationNotes, userMessageDelivery, autopilot: { command: input => autopilotSessionCommand(input, canonicalClient) },
   });
   registerResumeAfterTools(server, resumeAfter, humanRequestsRegistry);
+  registerWorkflowTools(server);
   registerCadenceTools(server, cadence);
 
   // ChatGPT supplies no routable conversation identity in MCP metadata, so

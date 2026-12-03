@@ -99,6 +99,7 @@
     "@modelcontextprotocol/server": "^2.0.0",
     "agent-resume-mcp": "0.2.2",
     "proper-lockfile": "^4.1.2",
+    "quickjs-emscripten": "^0.32.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-markdown": "^10.1.0",

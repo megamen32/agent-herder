@@ -1,0 +1,30 @@
+import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import ts from "typescript";
+
+export type WorkflowRecord = { name: string; source: string; updatedAt: string };
+export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; error?: string };
+
+export class WorkflowStore {
+  constructor(private readonly root = process.env.AGENT_HERDER_WORKFLOW_STATE || join(process.cwd(), ".herder-workflows")) {}
+  private file(name: string) { return join(this.root, name); }
+  private async read<T>(name: string, fallback: T): Promise<T> { try { return JSON.parse(await readFile(this.file(name), "utf8")) as T; } catch { return fallback; } }
+  private async save(name: string, value: unknown) { await mkdir(dirname(this.file(name)), { recursive: true }); await writeFile(this.file(name), JSON.stringify(value, null, 2)); }
+  async list() { return this.read<WorkflowRecord[]>("workflows.json", []); }
+  async get(name: string) { return (await this.list()).find(row => row.name === name); }
+  async saveWorkflow(name: string, source: string): Promise<WorkflowRecord> {
+    const checkFile = this.file(".workflow-check.ts");
+    await mkdir(dirname(checkFile), { recursive: true });
+    await writeFile(checkFile, `declare const args: unknown; declare const workflow: any;\n${source}`);
+    const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([checkFile], { noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, strict: true, skipLibCheck: true }));
+    await rm(checkFile, { force: true });
+    if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCurrentDirectory: () => this.root, getCanonicalFileName: file => file, getNewLine: () => "\n" }));
+    const result = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+    if (!result.outputText.trim()) throw new Error("Workflow source is empty");
+    const row = { name, source, updatedAt: new Date().toISOString() };
+    const rows = (await this.list()).filter(item => item.name !== name); rows.push(row); await this.save("workflows.json", rows); return row;
+  }
+  async runs() { return this.read<WorkflowRun[]>("runs.json", []); }
+  async run(id: string) { return (await this.runs()).find(row => row.id === id); }
+  async saveRun(run: WorkflowRun) { const rows = (await this.runs()).filter(row => row.id !== run.id); rows.push(run); await this.save("runs.json", rows); }
+}
