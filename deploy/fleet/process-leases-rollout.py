@@ -13,9 +13,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -40,6 +42,7 @@ TERMINAL = {"completed", "recovered_baseline", "recovered_candidate"}
 CHANGED_COMPONENTS = ("core", "process_worker", "process_wait_reader", "resource_bridge", "process_remote_bridge")
 CONTROLLER = "shell:roomhacker-server-100"
 CHILD = "AgentHerder"
+DEFAULT_SCHEDULER_REFRESH = Path("/home/roomhacker/herder-artifacts/callback-spool-rollout-20261202/refresh-preflight.sh")
 
 
 def now_ms():
@@ -814,20 +817,60 @@ def scheduler_source(git_dir, proposed, migration, receipt):
                          "deploy/fleet/process-leases-migration-launcher-test.py",
                          "integrations/chrome/agent-herder"))
     paths = [":(top,exclude)" + path for path in excluded]
-    if (subprocess.run(git + ["merge-base", "--is-ancestor", installed, source]).returncode
-            or subprocess.run(git + ["diff", "--quiet", "--no-ext-diff", installed, source, "--", *paths]).returncode):
-        raise ValueError("native recovery candidate changes installed scheduler inputs")
+    if subprocess.run(git + ["merge-base", "--is-ancestor", installed, source]).returncode:
+        raise ValueError(
+            "The live scheduler commit is not on main, so the candidate cannot prove what it replaces. "
+            "Inspect the live and candidate commits with: "
+            f"git --git-dir {shlex.quote(str(git_dir))} log --oneline --decorate {installed}..{source}")
+    if subprocess.run(git + ["diff", "--quiet", "--no-ext-diff", installed, source, "--", *paths]).returncode:
+        raise ValueError(
+            "native recovery candidate changes installed scheduler inputs. "
+            "The candidate changes scheduler inputs outside the live-to-candidate commit range. "
+            "This matters because an unexplained scheduler change can alter which sessions are resumed. "
+            "Inspect and fix it with: "
+            f"git --git-dir {shlex.quote(str(git_dir))} diff --no-ext-diff {installed} {source} -- "
+            + " ".join(shlex.quote(path.removeprefix(":(top,exclude)")) for path in paths))
+    print(f"scheduler inputs explained by main commit range {installed[:12]}..{source[:12]}", file=sys.stderr)
     return installed
 
 
 def refresh_scheduler_proof(args):
-    command = getattr(args, "scheduler_proof_refresh", None)
-    if command is None:
+    supplied = getattr(args, "scheduler_proof_refresh", None)
+    if supplied is None and not getattr(args, "scheduler_proof_internal", False):
         return
+    command = supplied or DEFAULT_SCHEDULER_REFRESH
     if not command.is_absolute() or not command.is_file() or not os.access(command, os.X_OK):
         raise ValueError("scheduler proof refresh command is not an executable file")
-    subprocess.run([str(command), str(args.scheduler_proof)], check=True,
-                   cwd=str(command.parent), timeout=120)
+    output = Path(getattr(args, "scheduler_proof", ""))
+    if not output:
+        raise ValueError("internal scheduler proof output is missing")
+    if supplied is not None:
+        subprocess.run([str(command), str(output)], check=True, cwd=str(command.parent), timeout=120)
+        return
+    tag = "rollout-" + uuid.uuid4().hex
+    raw = command.parent / f"scheduler-{tag}.raw.json"
+    provider = command.parent / f"scheduler-{tag}.provider.json"
+    for attempt in range(3):
+        try:
+            subprocess.run([str(command), tag], check=True, cwd=str(command.parent), timeout=120)
+            proof = json.loads(raw.read_text())
+            provider_result = json.loads(provider.read_text())
+            operation = provider_result.get("task_id") or provider_result.get("job_id")
+            if not isinstance(operation, str) or not operation:
+                raise ValueError("provider scheduler proof has no operation ID")
+            proof["provider_operation_id"] = operation
+            candidate.create(output, candidate.encoded(proof), 0o400)
+            return
+        except (OSError, ValueError, json.JSONDecodeError, subprocess.SubprocessError) as error:
+            if attempt == 2:
+                raise ValueError(f"scheduler proof remained unreadable after retries: {error}") from error
+            time.sleep(0.5 * (attempt + 1))
+        finally:
+            for path in (raw, provider):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
 
 
 def check_supersede_pointer(pointer, old_job):
@@ -1152,6 +1195,15 @@ def observe_completion(state, gate):
 
 
 def run(args):
+    proof_output = None
+    if getattr(args, "scheduler_proof", None) is None:
+        fd, filename = tempfile.mkstemp(prefix="scheduler-preflight-", suffix=".json",
+                                         dir=str(Path(args.job_dir).parent))
+        os.close(fd)
+        Path(filename).unlink()
+        args.scheduler_proof = Path(filename)
+        args.scheduler_proof_internal = True
+        proof_output = args.scheduler_proof
     selector = candidate.private_file(args.selector)
     candidate.private_file(args.proof)
     with candidate.selector_lock(selector):
@@ -1205,6 +1257,12 @@ def run(args):
             except (OSError, ValueError, KeyError):
                 pass
         raise
+    finally:
+        if proof_output is not None:
+            try:
+                proof_output.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def recover(args):
@@ -1283,10 +1341,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run")
-    for name in ("candidate", "selector", "launcher", "backup", "job-dir", "proof", "scheduler-proof"):
+    for name in ("candidate", "selector", "launcher", "backup", "job-dir", "proof"):
         r.add_argument("--" + name, type=Path, required=True)
-    r.add_argument("--scheduler-proof-refresh", type=Path,
-                   help="provider-bound executable that refreshes scheduler-proof immediately before validation")
     r.add_argument("--release-state", type=Path)
     r.add_argument("--supersede-job", type=Path, help="exact active UNKNOWN checkpoint directory")
     r.add_argument("--supersede-restart-provider", type=Path, help="original completed GPTAdmin restart job")
