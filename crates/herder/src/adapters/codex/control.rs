@@ -286,6 +286,68 @@ impl CodexControl {
         Ok(json!({"ok":true,"sessionId":native_id}))
     }
 
+    /// Rename one existing native thread in place. Codex exposes this as
+    /// `thread/name/set`; read it back so callers never mistake an ACK for the
+    /// applied title.
+    pub fn rename_thread(&self, native_id: &str, name: &str) -> Result<Value, String> {
+        let name = name.trim();
+        if native_id.trim().is_empty() || name.is_empty() {
+            return Err("thread id and name must be non-empty".into());
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| "Codex control connection lock poisoned".to_owned())?;
+        let before = state
+            .connection
+            .request(
+                "thread/read",
+                json!({"threadId":native_id,"includeTurns":false}),
+                self.timeout,
+            )
+            .map_err(|error| error.to_string())?;
+        let previous = before
+            .get("thread")
+            .filter(|thread| thread.get("id").and_then(Value::as_str) == Some(native_id))
+            .and_then(|thread| thread.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if before
+            .get("thread")
+            .and_then(|thread| thread.get("id"))
+            .and_then(Value::as_str)
+            != Some(native_id)
+        {
+            return Err(format!("Codex thread {native_id} was not found"));
+        }
+        state
+            .connection
+            .request(
+                "thread/name/set",
+                json!({"threadId":native_id,"name":name}),
+                self.timeout,
+            )
+            .map_err(|error| error.to_string())?;
+        let after = state
+            .connection
+            .request(
+                "thread/read",
+                json!({"threadId":native_id,"includeTurns":false}),
+                self.timeout,
+            )
+            .map_err(|error| error.to_string())?;
+        let applied = after
+            .get("thread")
+            .filter(|thread| thread.get("id").and_then(Value::as_str) == Some(native_id))
+            .and_then(|thread| thread.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if applied != name {
+            return Err(format!("Codex kept the title {applied:?} instead of {name:?}"));
+        }
+        Ok(json!({"ok":true,"sessionId":native_id,"previousTitle":previous,"title":applied}))
+    }
+
     /// Read the exact thread on this control connection. Fresh Codex threads
     /// may not yet be visible to a different app-server process.
     pub fn read_snapshot_thread(
@@ -892,6 +954,18 @@ mod tests {
 
     fn fixture_lock() -> std::sync::MutexGuard<'static, ()> {
         FIXTURE_LOCK.lock().unwrap()
+    }
+
+    #[test]
+    fn rename_thread_sets_name_and_reads_it_back() {
+        let _fixture = fixture_lock();
+        let server = "import json, os, sys\nname='Before'\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'name':name}}\n elif m == 'thread/name/set': name=p['name']; result={}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n";
+        let (control, root) = fake_control(server, Duration::from_secs(2));
+        let result = control.rename_thread("thread-1", "After").unwrap();
+        assert_eq!(result["previousTitle"], "Before");
+        assert_eq!(result["title"], "After");
+        drop(control);
+        let _ = fs::remove_dir_all(root);
     }
 
     pub(super) fn fake_control(server_body: &str, timeout: Duration) -> (CodexControl, PathBuf) {
