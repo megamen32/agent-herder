@@ -1502,7 +1502,7 @@ def _main(argv=None, stopped_generation=None, release_gate=None) -> int:
         print("imported agent-resume is not the exact package inside this release; nothing was switched")
         return 1
 
-    release_gate.compare_cleanup_revision(config_path, (arguments.previous_sha,))
+    release_gate.check()
     moved = archive_superseded_releases(fleet, arguments.sha, arguments.previous_sha)
     if moved:
         print("archived superseded releases:", ", ".join(moved))
