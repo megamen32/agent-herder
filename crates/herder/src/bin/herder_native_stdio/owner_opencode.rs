@@ -40,6 +40,32 @@ use herder::{
     },
 };
 use std::{sync::Arc, time::Duration};
+
+struct RegistrationProbe {
+    adapter: Arc<AhapOpenCode>,
+    zcode_store: Option<super::owner_zcode::Store>,
+    instance: InstanceRef,
+    harness: String,
+}
+
+impl herder::application::scoped_stop::registration::BoundedSessionProbe for RegistrationProbe {
+    fn instance(&self) -> &InstanceRef {
+        &self.instance
+    }
+
+    fn harness(&self) -> &str {
+        &self.harness
+    }
+
+    fn probe_session(&self, native_session_id: &str) -> Result<herder::domain::adapter::SessionSnapshot, ()> {
+        if self.harness == "zcode" {
+            return self.zcode_store.as_ref().ok_or(()).and_then(|store| store.probe(native_session_id));
+        }
+        herder::application::scoped_stop::registration::BoundedSessionProbe::probe_session(
+            self.adapter.as_ref(), native_session_id,
+        )
+    }
+}
 struct Messages(Arc<AhapOpenCode>);
 impl ScopedMessageReader for Messages {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<serde_json::Value, ()> {
@@ -147,6 +173,8 @@ pub(super) async fn deliver_to_owner(
 struct App {
     models: super::owner_policy::models::Reader,
     native_queue: Option<super::owner_zcode::NativeQueue>,
+    zcode_store: Option<super::owner_zcode::Store>,
+    registration_probe: RegistrationProbe,
     authority: Arc<ScopedAuthority>,
     instance: InstanceRef,
     harness: String,
@@ -182,7 +210,30 @@ impl ApplicationPort for App {
                     Err(_) => Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"job_store_unavailable","effect":"none"}))),
                 };
             }
+            if self.harness == "zcode"
+                && let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request
+            {
+                return Some(super::owner_zcode::status(
+                    identity, &self.policy, self.zcode_store.as_ref(), session_ref,
+                ));
+            }
             let request = request.into_owner_read();
+            if self.harness == "zcode"
+                && let catalog::Request::Sessions(catalog::Sessions::Inventory {
+                    node_ref, instance_ref, cwd, cursor, limit, updated_since_ms, archived
+                }) = &request
+            {
+                return Some(super::owner_zcode::inventory(
+                    identity, &self.policy, self.zcode_store.as_ref(),
+                    node_ref,
+                    instance_ref,
+                    cwd.as_deref(),
+                    cursor.as_deref(),
+                    *limit,
+                    *archived,
+                    *updated_since_ms,
+                ));
+            }
             if self.harness == "claude"
                 && matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { .. }))
             {
@@ -255,7 +306,7 @@ impl ApplicationPort for App {
             if let Some(result) = super::owner_registration::call(
                 identity,
                 &request,
-                self.adapter.as_ref(),
+                &self.registration_probe,
                 &self.policy,
                 &self.instance,
                 &self.authority,
@@ -647,6 +698,15 @@ pub fn build_with_registry(
         Err(error) => return Err(error),
     };
     let native_queue = super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
+    let zcode_store = (harness == "zcode").then(|| {
+        super::owner_zcode::Store::new(opened.owner.code_home.clone(), instance.clone())
+    });
+    let registration_probe = RegistrationProbe {
+        adapter: adapter.clone(),
+        zcode_store: zcode_store.clone(),
+        instance: instance.clone(),
+        harness: harness.clone(),
+    };
     let recovery = opened.owner.browser_recovery;
     if recovery.is_some() && !adapter.guarded_recovery_supported() {
         return Err("browser recovery requires the guarded native send capability".into());
@@ -825,6 +885,8 @@ pub fn build_with_registry(
     let app = Arc::new(App {
         models: super::owner_policy::models::Reader::new(model_source),
         native_queue,
+        zcode_store,
+        registration_probe,
         authority: authority.clone(),
         instance: instance.clone(),
         harness: harness.clone(),
