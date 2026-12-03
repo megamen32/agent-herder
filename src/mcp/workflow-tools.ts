@@ -16,5 +16,9 @@ export function registerWorkflowTools(server: McpServer, options: { store?: Work
     if (input.action === "cancel") { const run = await store.run(input.runId!); if (!run) throw new Error("workflow run not found"); run.status = "cancelled"; await store.saveRun(run); return structuredResult(run); }
     throw new Error("workflow action requires a name");
   });
-  server.registerTool("block", { description: "List or read reusable typed workflow blocks.", inputSchema: z.object({ action: z.enum(["list", "get"]), name: z.string().optional() }) }, async input => structuredResult({ blocks: [], requested: input.name }));
+  server.registerTool("block", { description: "Save, list, or read reusable typed workflow blocks.", inputSchema: z.object({ action: z.enum(["save", "list", "get"]), name: z.string().optional(), signature: z.string().optional(), source: z.string().optional() }) }, async input => {
+    if (input.action === "save") return structuredResult(await store.saveBlock(input.name!, input.signature!, input.source!));
+    if (input.action === "get") return structuredResult({ block: await store.block(input.name!) });
+    return structuredResult({ blocks: await store.blocks() });
+  });
 }

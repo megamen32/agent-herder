@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import ts from "typescript";
 
 export type WorkflowRecord = { name: string; source: string; updatedAt: string };
+export type BlockRecord = { name: string; signature: string; source: string; updatedAt: string };
 export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; pending?: Record<string, { kind: string; args: unknown }>; error?: string };
 
 export class WorkflowStore {
@@ -27,4 +28,12 @@ export class WorkflowStore {
   async runs() { return this.read<WorkflowRun[]>("runs.json", []); }
   async run(id: string) { return (await this.runs()).find(row => row.id === id); }
   async saveRun(run: WorkflowRun) { const rows = (await this.runs()).filter(row => row.id !== run.id); rows.push(run); await this.save("runs.json", rows); }
+  async blocks() { return this.read<BlockRecord[]>("blocks.json", []); }
+  async block(name: string) { return (await this.blocks()).find(row => row.name === name); }
+  async saveBlock(name: string, signature: string, source: string): Promise<BlockRecord> {
+    const checkFile = this.file(".block-check.ts"); await mkdir(dirname(checkFile), { recursive: true }); await writeFile(checkFile, `${source}\nexport const __signature: ${signature} = undefined as never;`);
+    const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([checkFile], { noEmit: true, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext, strict: true, skipLibCheck: true })); await rm(checkFile, { force: true });
+    if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCurrentDirectory: () => this.root, getCanonicalFileName: file => file, getNewLine: () => "\n" }));
+    const row = { name, signature, source, updatedAt: new Date().toISOString() }; const rows = (await this.blocks()).filter(item => item.name !== name); rows.push(row); await this.save("blocks.json", rows); return row;
+  }
 }
