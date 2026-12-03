@@ -38,6 +38,7 @@ export function canonicalMeshHostId(value:string):string{
   if(lower==="localhost"||lower==="127.0.0.1"||lower==="::1"||lower==="[::1]"
     ||lower==="remote-ssh-discovered:104.bezrabotnyi.com"||lower==="104.bezrabotnyi.com"
     ||lower==="remote-ssh-discovered:44.bezrabotnyi.com"||lower==="44.bezrabotnyi.com"
+    ||lower==="remote-ssh-discovered:88.bezrabotnyi.com"||lower==="88.bezrabotnyi.com"
     ||lower===hostname().toLowerCase()) return normalizeHostId(raw,hostname());
   return raw;
 }

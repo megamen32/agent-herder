@@ -64,6 +64,7 @@ fn canonical_host_id(value: &str) -> &str {
             "roomhacker-server-100"
         }
         "44.bezrabotnyi.com" | "remote-ssh-discovered:44.bezrabotnyi.com" => "server-44",
+        "88.bezrabotnyi.com" | "remote-ssh-discovered:88.bezrabotnyi.com" => "roomhacker-server-88",
         other => other,
     }
 }

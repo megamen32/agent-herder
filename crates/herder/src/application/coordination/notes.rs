@@ -192,6 +192,7 @@ impl Filter {
                 "roomhacker-server-100".into()
             }
             "44.bezrabotnyi.com" | "remote-ssh-discovered:44.bezrabotnyi.com" => "server-44".into(),
+            "88.bezrabotnyi.com" | "remote-ssh-discovered:88.bezrabotnyi.com" => "roomhacker-server-88".into(),
             _ => host,
         };
         self.cwd = self

@@ -75,6 +75,7 @@ export function normalizeHostId(input: string | undefined | null, localHostId: s
   if (local && lowered === local.toLowerCase()) return local;
   if (lowered === "remote-ssh-discovered:104.bezrabotnyi.com" || lowered === "104.bezrabotnyi.com") return "roomhacker-server-100";
   if (lowered === "remote-ssh-discovered:44.bezrabotnyi.com" || lowered === "44.bezrabotnyi.com") return "server-44";
+  if (lowered === "remote-ssh-discovered:88.bezrabotnyi.com" || lowered === "88.bezrabotnyi.com") return "roomhacker-server-88";
   return lowered;
 }
 
