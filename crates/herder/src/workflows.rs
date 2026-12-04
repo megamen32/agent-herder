@@ -567,10 +567,13 @@ impl WorkflowApplication {
             };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
-            if let Some(call) = pending.iter().find(|call| call.kind == "agent.ask") {
-                if let Some(native_session_id) =
-                    result["dispatch"][&call.key]["native_session_id"].as_str()
-                {
+            for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                if result["dispatch"][&call.key]["dispatched"] == json!(true) {
+                    let Some(native_session_id) =
+                        result["dispatch"][&call.key]["native_session_id"].as_str()
+                    else {
+                        continue;
+                    };
                     if let Some(host) = &self.host {
                         match host.reader.completion(native_session_id) {
                             Ok(Some(answer)) => {
@@ -628,6 +631,9 @@ impl WorkflowApplication {
                         .lock()
                         .expect("workflow dispatch state is not poisoned");
                     if !inflight.contains_key(&inflight_key) {
+                        if !self.record_dispatch_attempt(&job.id, &call.key) {
+                            continue;
+                        }
                         inflight.insert(inflight_key.clone(), job.id.clone());
                         let application = self.clone_for_task();
                         let source = source.to_owned();
@@ -650,7 +656,7 @@ impl WorkflowApplication {
                 }
             }
             let due_at = result["due_at"].as_u64();
-            if due_at.is_some_and(|due| due <= unix_ms()) || due_at.is_none() {
+            if due_at.is_some_and(|due| due <= unix_ms()) {
                 let mut next = journal;
                 for call in pending.iter().filter(|call| call.kind == "sleep") {
                     next.insert(
@@ -849,9 +855,13 @@ impl WorkflowApplication {
         });
         let _ = self.jobs.update(&id, |job| {
             let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            let attempts = result["dispatch"][&call.key]["attempts"]
+                .as_u64()
+                .unwrap_or(1);
             result["dispatch"][&call.key] = json!({
                 "session_ref": session_ref,
                 "native_session_id": native_session_id,
+                "attempts": attempts,
                 "dispatched": true,
             });
             job.result = Some(result);
@@ -872,8 +882,7 @@ impl WorkflowApplication {
             let mut result = job.result.clone().unwrap_or_else(|| json!({}));
             let attempts = result["dispatch"][&call.key]["attempts"]
                 .as_u64()
-                .unwrap_or(0)
-                .saturating_add(1);
+                .unwrap_or(0);
             result["source"] = json!(source);
             result["journal"] = json!(journal);
             result["pending"] = json!(pending);
@@ -883,6 +892,31 @@ impl WorkflowApplication {
             job.status_message = Some(error.to_owned());
             job.state = JobState::Waiting;
         });
+        eprintln!("[workflow {id} {}] {error}", call.key);
+    }
+
+    fn record_dispatch_attempt(&self, id: &str, key: &str) -> bool {
+        let mut accepted = false;
+        if self
+            .jobs
+            .update(id, |job| {
+                let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+                let attempts = result["dispatch"][key]["attempts"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                if attempts <= 5 {
+                    result["dispatch"][key]["attempts"] = json!(attempts);
+                    result["dispatch"][key]["dispatched"] = json!(false);
+                    job.result = Some(result);
+                    accepted = true;
+                }
+            })
+            .is_err()
+        {
+            eprintln!("[workflow {id} {key}] failed to persist dispatch attempt");
+        }
+        accepted
     }
 
     fn error(code: &str) -> CallToolResult {
@@ -1344,6 +1378,59 @@ mod tests {
             "sleep"
         );
         assert!(saved.result.as_ref().unwrap()["due_at"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn workflow_tick_does_not_replay_an_agent_before_its_result_exists() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "agent-wait-test", None)
+            .unwrap();
+        application
+            .advance(
+                job.id.clone(),
+                "async function main() { return await agent('codex', 'model').ask('hello'); }"
+                    .into(),
+                Journal::new(),
+            )
+            .await;
+        let before = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(before.state, JobState::Waiting);
+        assert_eq!(
+            before.result.as_ref().unwrap()["pending"][0]["kind"],
+            "agent.ask"
+        );
+        application.tick();
+        let after = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(after.updated_at_ms, before.updated_at_ms);
+        assert_eq!(after.result, before.result);
+    }
+
+    #[test]
+    fn dispatch_attempts_are_persisted_before_send_and_stop_after_five() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "dispatch-attempt-test", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+            })
+            .unwrap();
+        for _ in 0..5 {
+            assert!(application.record_dispatch_attempt(&job.id, "0:agent.ask"));
+        }
+        assert!(!application.record_dispatch_attempt(&job.id, "0:agent.ask"));
+        let saved = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(
+            saved.result.unwrap()["dispatch"]["0:agent.ask"]["attempts"],
+            5
+        );
     }
 
     #[test]
