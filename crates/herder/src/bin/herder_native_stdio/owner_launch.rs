@@ -1,18 +1,17 @@
 //! Explicit single-principal local-owner composition. Never used by default.
 use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
 use herder::{
-    application::automation_jobs::JobRegistry,
     adapters::codex::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
         read::{CodexReader, QuotaConfigReader},
     },
+    application::automation_jobs::JobRegistry,
     application::{
         scoped_stop::{
             BoundedFreshRootCreate, BoundedNativeHandoff, BoundedNativeInterrupt, InterruptAttempt,
-            ScopeGenerationIssuer, ScopedAuthority,
-            automation_driver,
+            ScopeGenerationIssuer, ScopedAuthority, automation_driver,
             create_prompt::FreshSessionGrantPolicy,
             mcp_create::ScopedCreateApplication,
             mcp_deliver::ScopedDeliverApplication,
@@ -28,8 +27,6 @@ use herder::{
         },
         target::{RegistryUnavailable, SessionRefIssuer},
     },
-    workflows::WorkflowApplication,
-    workflows::{WorkflowCompletionReader, WorkflowHost},
     auth::identity::{
         Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
     },
@@ -44,7 +41,10 @@ use herder::{
         catalog,
         transport::{ApplicationFuture, ApplicationPort},
     },
+    workflows::WorkflowApplication,
+    workflows::{WorkflowCompletionReader, WorkflowHost},
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs::OpenOptions,
     io::{self, Read},
@@ -53,6 +53,170 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+
+pub(super) fn wait_registration_automation(
+    session_ref: &str,
+    request_key: &str,
+    kind: &catalog::WaitKind,
+    wake_message: &str,
+) -> catalog::Request {
+    let rule = match kind {
+        catalog::WaitKind::Process { execution } => catalog::AutomationRule::ProcessCompletion {
+            execution: execution.clone(),
+            bindings: Vec::new(),
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::Session { session_ref } => catalog::AutomationRule::SessionCompletion {
+            dependencies: vec![session_ref.clone()],
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::Timer { delay_ms } => catalog::AutomationRule::Timer {
+            trigger: catalog::TimerTrigger::Delay {
+                delay_ms: *delay_ms,
+            },
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::Cron {
+            expression,
+            timezone,
+        } => catalog::AutomationRule::CronSchedule {
+            expression: expression.clone(),
+            timezone: timezone.clone(),
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::File { path } => catalog::AutomationRule::FileObservation {
+            path: path.clone(),
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::Url { url } => catalog::AutomationRule::UrlObservation {
+            url: url.clone(),
+            wake_message: wake_message.to_owned(),
+        },
+        catalog::WaitKind::WorkflowRun { run_id } => {
+            catalog::AutomationRule::WorkflowRunCompletion {
+                run_id: run_id.clone(),
+                wake_message: wake_message.to_owned(),
+            }
+        }
+        catalog::WaitKind::Webhook { source, event } => catalog::AutomationRule::WebhookEvent {
+            source: source.clone(),
+            event: event.clone(),
+            token: Sha256::digest(
+                serde_json::to_vec(&("wait-webhook-v1", session_ref, request_key))
+                    .unwrap_or_default(),
+            )
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+            wake_message: wake_message.to_owned(),
+        },
+    };
+    catalog::Request::Automation(catalog::Automation::Create {
+        session_ref: session_ref.to_owned(),
+        request_key: request_key.to_owned(),
+        rule,
+    })
+}
+
+#[cfg(test)]
+mod wait_registration_tests {
+    use super::wait_registration_automation;
+    use herder::mcp::catalog;
+
+    #[test]
+    fn maps_every_wait_kind_to_canonical_automation() {
+        let cases = [
+            (
+                catalog::WaitKind::Process {
+                    execution: catalog::ProcessExecution::Start {
+                        argv: vec!["true".into()],
+                        cwd: "/tmp".into(),
+                        deadline_unix_ms: None,
+                        stop_grace_ms: None,
+                    },
+                },
+                "process_completion",
+            ),
+            (
+                catalog::WaitKind::Session {
+                    session_ref: "dependency".into(),
+                },
+                "session_completion",
+            ),
+            (catalog::WaitKind::Timer { delay_ms: 10 }, "timer"),
+            (
+                catalog::WaitKind::Cron {
+                    expression: "* * * * *".into(),
+                    timezone: "UTC".into(),
+                },
+                "cron_schedule",
+            ),
+            (
+                catalog::WaitKind::File {
+                    path: "/tmp/file".into(),
+                },
+                "file_observation",
+            ),
+            (
+                catalog::WaitKind::Url {
+                    url: "https://example.com".into(),
+                },
+                "url_observation",
+            ),
+            (
+                catalog::WaitKind::WorkflowRun {
+                    run_id: "run".into(),
+                },
+                "workflow_run_completion",
+            ),
+            (
+                catalog::WaitKind::Webhook {
+                    source: "source".into(),
+                    event: Some("event".into()),
+                },
+                "webhook_event",
+            ),
+        ];
+
+        for (kind, expected) in cases {
+            let request = wait_registration_automation("session", "request", &kind, "wake");
+            let catalog::Request::Automation(catalog::Automation::Create { rule, .. }) = request
+            else {
+                panic!("wait registration did not become automation");
+            };
+            assert_eq!(serde_json::to_value(&rule).unwrap()["kind"], expected);
+        }
+
+        let first = wait_registration_automation(
+            "session",
+            "request",
+            &catalog::WaitKind::Webhook {
+                source: "source".into(),
+                event: None,
+            },
+            "wake",
+        );
+        let second = wait_registration_automation(
+            "session",
+            "request",
+            &catalog::WaitKind::Webhook {
+                source: "source".into(),
+                event: None,
+            },
+            "wake",
+        );
+        assert_eq!(first, second);
+        let catalog::Request::Automation(catalog::Automation::Create {
+            rule: catalog::AutomationRule::WebhookEvent { token, .. },
+            ..
+        }) = first
+        else {
+            panic!("webhook registration did not become webhook automation");
+        };
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+}
 
 pub(super) struct Ids;
 fn random_id() -> Result<String, ()> {
@@ -82,7 +246,11 @@ impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
-    fn create_root_with_options(&self, k: &str, s: &str, options: &herder::application::scoped_stop::CodexCreateOptions,
+    fn create_root_with_options(
+        &self,
+        k: &str,
+        s: &str,
+        options: &herder::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
         self.create.create_root_with_options(k, s, options)
     }
@@ -127,10 +295,7 @@ impl BoundedNativeHandoff for Control {
     }
 }
 impl BoundedNativeInterrupt for Control {
-    fn interrupt_exact(
-        &self,
-        target: &SessionAddress,
-        native_turn_id: &str) -> InterruptAttempt {
+    fn interrupt_exact(&self, target: &SessionAddress, native_turn_id: &str) -> InterruptAttempt {
         use herder::adapters::codex::control::InterruptOutcome;
         match self
             .create
@@ -158,14 +323,21 @@ impl BoundedSessionProbe for Control {
             instance: BoundedSessionProbe::instance(self).clone(),
             native_session_id: native_session_id.to_owned(),
         };
-        let thread = self.create.native_control().read_snapshot_thread(&target).map_err(|_| ())?;
-        Ok(super::native_reader::snapshot_from_metadata(&target, &thread,
+        let thread = self
+            .create
+            .native_control()
+            .read_snapshot_thread(&target)
+            .map_err(|_| ())?;
+        Ok(super::native_reader::snapshot_from_metadata(
+            &target, &thread,
         ))
     }
 }
 impl RecoveryListing for Control {
     fn confirms_absence(&self, native_id: &str) -> bool {
-        self.create.native_control().confirms_missing_recovery_thread(native_id)
+        self.create
+            .native_control()
+            .confirms_missing_recovery_thread(native_id)
     }
 
     fn list_recent(&self, cursor: Option<&str>, limit: u32) -> Result<RecoveryPage, ReadError> {
@@ -201,7 +373,12 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
         };
-        let thread = self.control.create.native_control().read_snapshot_thread(&target).map_err(|error| error.0)?;
+        let thread = self
+            .control
+            .create
+            .native_control()
+            .read_snapshot_thread(&target)
+            .map_err(|error| error.0)?;
         let status = thread["status"]["type"].as_str().unwrap_or_default();
         if matches!(status, "failed" | "error" | "systemError") {
             return Err("Codex turn reported an error".into());
@@ -209,12 +386,20 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         if !matches!(status, "idle" | "completed" | "finished") {
             return Ok(None);
         }
-        let mut messages = self.messages.lock().map_err(|_| "Codex reader unavailable".to_owned())?;
-        let page = messages.list_messages(native_session_id, None, 200).map_err(|error| error.to_string())?;
+        let mut messages = self
+            .messages
+            .lock()
+            .map_err(|_| "Codex reader unavailable".to_owned())?;
+        let page = messages
+            .list_messages(native_session_id, None, 200)
+            .map_err(|error| error.to_string())?;
         Ok(page.data.into_iter().rev().find_map(|message| {
-            matches!(message.role, herder::adapters::codex::read::NativeMessageRole::Assistant)
-                .then_some(message.text)
-                .flatten()
+            matches!(
+                message.role,
+                herder::adapters::codex::read::NativeMessageRole::Assistant
+            )
+            .then_some(message.text)
+            .flatten()
         }))
     }
 }
@@ -242,7 +427,9 @@ impl NativeSessionReader for OwnerNativeReader {
         receipt: &NativeReceipt,
         key: &str,
     ) -> Result<Observation, ReadError> {
-        self.reopened.reconcile_admitted_recovery(receipt, key).await
+        self.reopened
+            .reconcile_admitted_recovery(receipt, key)
+            .await
     }
 
     async fn recover_admission(
@@ -288,7 +475,6 @@ struct OwnerApp {
     waits: Arc<WaitAutomationApplication>,
     autopilot: Option<Arc<SessionAutopilot>>,
     workflows: Arc<WorkflowApplication>,
-
 }
 impl ApplicationPort for OwnerApp {
     fn call<'a>(
@@ -297,61 +483,124 @@ impl ApplicationPort for OwnerApp {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if let catalog::Request::HumanRequest(op @ catalog::HumanRequest::Get { .. }) = request {
-                return Some(super::owner_opencode::human_request::call(
-                    identity, op, &self.policy, &self.authority, SendMode::Start,
-                    self.deliver.as_ref(), self.reader.as_ref(),
-                ).await);
+            if let catalog::Request::HumanRequest(op @ catalog::HumanRequest::Get { .. }) = request
+            {
+                return Some(
+                    super::owner_opencode::human_request::call(
+                        identity,
+                        op,
+                        &self.policy,
+                        &self.authority,
+                        SendMode::Start,
+                        self.deliver.as_ref(),
+                        self.reader.as_ref(),
+                    )
+                    .await,
+                );
             }
             let request = request.into_owner_read();
-            if let catalog::Request::Wait(catalog::Wait::Register { session_ref, request_key, kind, wake_message }) = &request {
-                let automation = match kind {
-                    catalog::WaitKind::Timer { delay_ms } => catalog::Request::Automation(catalog::Automation::Create {
-                        session_ref: session_ref.clone(), request_key: request_key.clone(),
-                        rule: catalog::AutomationRule::Timer { trigger: catalog::TimerTrigger::Delay { delay_ms: *delay_ms }, wake_message: wake_message.clone() },
-                    }),
-                    catalog::WaitKind::Session { session_ref: dependency } => catalog::Request::Automation(catalog::Automation::Create {
-                        session_ref: session_ref.clone(), request_key: request_key.clone(),
-                        rule: catalog::AutomationRule::SessionCompletion { dependencies: vec![dependency.clone()], wake_message: wake_message.clone() },
-                    }),
-                    _ => return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"wait_source_unavailable","effect":"none"}))),
-                };
+            if let catalog::Request::Wait(catalog::Wait::Register {
+                session_ref,
+                request_key,
+                kind,
+                wake_message,
+            }) = &request
+            {
+                let automation =
+                    wait_registration_automation(session_ref, request_key, kind, wake_message);
                 return self.waits.call(identity, automation).await;
             }
-            if matches!(&request, catalog::Request::Workflow(_) | catalog::Request::Block(_)) {
+            if matches!(
+                &request,
+                catalog::Request::Workflow(_) | catalog::Request::Block(_)
+            ) {
                 return self.workflows.call(identity, request).await;
             }
-            if matches!(&request, catalog::Request::JobList(_) | catalog::Request::JobGet(_) | catalog::Request::JobCancel(_)) {
-                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal) {
-                    return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
+            if matches!(
+                &request,
+                catalog::Request::JobList(_)
+                    | catalog::Request::JobGet(_)
+                    | catalog::Request::JobCancel(_)
+            ) {
+                if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
+                {
+                    return Some(rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"unauthorized","effect":"none"}),
+                    ));
                 }
-                let path = JobRegistry::owner_path(&self.policy.db, &self.policy.principal.0, &self.instance.node.0, &self.instance.instance_id);
+                let path = JobRegistry::owner_path(
+                    &self.policy.db,
+                    &self.policy.principal.0,
+                    &self.instance.node.0,
+                    &self.instance.instance_id,
+                );
                 return match JobRegistry::open(path) {
                     Ok(jobs) => jobs.call(identity, request).await,
-                    Err(_) => Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"job_store_unavailable","effect":"none"}))),
+                    Err(_) => Some(rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
+                    )),
                 };
             }
-            if let catalog::Request::Session(catalog::Session::Archive { session_ref, request_key } | catalog::Session::Unarchive { session_ref, request_key }) = &request {
-                let archived = matches!(&request, catalog::Request::Session(catalog::Session::Archive { .. }));
+            if let catalog::Request::Session(
+                catalog::Session::Archive {
+                    session_ref,
+                    request_key,
+                }
+                | catalog::Session::Unarchive {
+                    session_ref,
+                    request_key,
+                },
+            ) = &request
+            {
+                let archived = matches!(
+                    &request,
+                    catalog::Request::Session(catalog::Session::Archive { .. })
+                );
                 let session = SessionRef(session_ref.clone());
                 let Caller::Principal(principal) = identity.caller() else {
-                    return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
+                    return Some(rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"unauthorized","effect":"none"}),
+                    ));
                 };
                 let mut grants = self.grants.clone();
-                for grant in [self.policy.session_read_grant(&principal.id, &self.instance, &session),
-                    self.policy.session_write_grant(&principal.id, &self.instance, &session)] {
+                for grant in [
+                    self.policy
+                        .session_read_grant(&principal.id, &self.instance, &session),
+                    self.policy
+                        .session_write_grant(&principal.id, &self.instance, &session),
+                ] {
                     match grant {
                         Ok(Some(grant)) => grants.push(grant),
-                        Ok(None) => {},
-                        Err(_) => return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"policy_unavailable","effect":"none"}))),
+                        Ok(None) => {}
+                        Err(_) => {
+                            return Some(rmcp::model::CallToolResult::structured_error(
+                                serde_json::json!({"code":"policy_unavailable","effect":"none"}),
+                            ));
+                        }
                     }
                 }
-                let result = self.authority.set_archived(identity, &grants, &session, &self.instance, request_key, archived,
-                    |id| self.interrupt.create.native_control().set_thread_archived(id, archived));
+                let result = self.authority.set_archived(
+                    identity,
+                    &grants,
+                    &session,
+                    &self.instance,
+                    request_key,
+                    archived,
+                    |id| {
+                        self.interrupt
+                            .create
+                            .native_control()
+                            .set_thread_archived(id, archived)
+                    },
+                );
                 return Some(match result {
-                    Ok(value) if value["effect"] == "confirmed" => rmcp::model::CallToolResult::structured(value),
+                    Ok(value) if value["effect"] == "confirmed" => {
+                        rmcp::model::CallToolResult::structured(value)
+                    }
                     Ok(value) => rmcp::model::CallToolResult::structured_error(value),
-                    Err(_) => rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"archive_unavailable","effect":"unknown"})),
+                    Err(_) => rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"archive_unavailable","effect":"unknown"}),
+                    ),
                 });
             }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
@@ -468,32 +717,77 @@ impl ApplicationPort for OwnerApp {
                     ),
                 });
             }
-            if let Some(result)=super::owner_reads::native_search(identity,&request,&self.policy,&self.workspace,|address|{
-                let thread=self.interrupt.create.native_control().read_snapshot_thread(address)?;
-                let path=Path::new(thread["path"].as_str().ok_or_else(||ReadError("rollout unavailable".into()))?);
-                let bytes=super::transcript_archive::rollout(&self.code_home,path,&address.native_session_id)
-                    .map_err(|_|ReadError("rollout unavailable".into()))?;
-                Ok((bytes,"jsonl"))
-            }) { return Some(result); }
-            if let Some(result) = super::owner_reads::codex_registered_list(identity,
-                self.authority.caller_session(),
-                &request, &self.policy, &self.messages,
+            if let Some(result) = super::owner_reads::native_search(
+                identity,
+                &request,
+                &self.policy,
+                &self.workspace,
+                |address| {
+                    let thread = self
+                        .interrupt
+                        .create
+                        .native_control()
+                        .read_snapshot_thread(address)?;
+                    let path = Path::new(
+                        thread["path"]
+                            .as_str()
+                            .ok_or_else(|| ReadError("rollout unavailable".into()))?,
+                    );
+                    let bytes = super::transcript_archive::rollout(
+                        &self.code_home,
+                        path,
+                        &address.native_session_id,
+                    )
+                    .map_err(|_| ReadError("rollout unavailable".into()))?;
+                    Ok((bytes, "jsonl"))
+                },
             ) {
                 return Some(result);
             }
-            if let catalog::Request::Sessions(catalog::Sessions::Inventory { node_ref, instance_ref, cwd, cursor, limit, updated_since_ms, archived,
-            }) = &request {
+            if let Some(result) = super::owner_reads::codex_registered_list(
+                identity,
+                self.authority.caller_session(),
+                &request,
+                &self.policy,
+                &self.messages,
+            ) {
+                return Some(result);
+            }
+            if let catalog::Request::Sessions(catalog::Sessions::Inventory {
+                node_ref,
+                instance_ref,
+                cwd,
+                cursor,
+                limit,
+                updated_since_ms,
+                archived,
+            }) = &request
+            {
                 return Some(super::owner_codex_inventory::list(
-                    identity, &self.policy, self.metadata_inventory_home.as_deref(), &self.messages,
-                    node_ref, instance_ref, cwd.as_deref(), cursor.as_deref(), *limit, *updated_since_ms, *archived,
+                    identity,
+                    &self.policy,
+                    self.metadata_inventory_home.as_deref(),
+                    &self.messages,
+                    node_ref,
+                    instance_ref,
+                    cwd.as_deref(),
+                    cursor.as_deref(),
+                    *limit,
+                    *updated_since_ms,
+                    *archived,
                 ));
             }
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
                 return Some(result);
             }
             if let Some(result) = super::owner_registration::call(
-                identity, &request, self.interrupt.as_ref(), &self.policy,
-                &self.instance, &self.authority, &self.grants,
+                identity,
+                &request,
+                self.interrupt.as_ref(),
+                &self.policy,
+                &self.instance,
+                &self.authority,
+                &self.grants,
             ) {
                 return Some(result);
             }
@@ -502,35 +796,51 @@ impl ApplicationPort for OwnerApp {
             }
             if let catalog::Request::Deliver(operation) = request {
                 return super::owner_opencode::deliver_to_owner(
-                    identity, operation, &self.policy, SendMode::Start, &self.waits, self.deliver.as_ref(),
-                ).await;
+                    identity,
+                    operation,
+                    &self.policy,
+                    SendMode::Start,
+                    &self.waits,
+                    self.deliver.as_ref(),
+                )
+                .await;
             }
             if let Some(pilot) = &self.autopilot {
                 if let Some(result) = pilot.call(identity, request.clone()).await {
                     return Some(result);
                 }
-            } else if matches!(&request, catalog::Request::Automation(catalog::Automation::Create {
-                rule: catalog::AutomationRule::Autopilot { .. }, ..
-            })) {
+            } else if matches!(
+                &request,
+                catalog::Request::Automation(catalog::Automation::Create {
+                    rule: catalog::AutomationRule::Autopilot { .. },
+                    ..
+                })
+            ) {
                 return Some(rmcp::model::CallToolResult::structured_error(
                     serde_json::json!({"code":"autopilot_not_configured","effect":"none"}),
                 ));
             }
             if let Some(mut result) = self.waits.call(identity, request.clone()).await {
-                if let (Some(pilot), catalog::Request::Automation(catalog::Automation::List {session_ref,..}),
-                )
-                    = (&self.autopilot, &request)
+                if let (
+                    Some(pilot),
+                    catalog::Request::Automation(catalog::Automation::List { session_ref, .. }),
+                ) = (&self.autopilot, &request)
                     && result.is_error != Some(true)
-                    && let Some(rows) = result.structured_content.as_mut().and_then(|v| v["rules"].as_array_mut()) {
+                    && let Some(rows) = result
+                        .structured_content
+                        .as_mut()
+                        .and_then(|v| v["rules"].as_array_mut())
+                {
                     match pilot.list(identity, session_ref.as_deref()) {
                         Ok(extra) => rows.extend(extra),
                         Err(code) => {
                             return Some(rmcp::model::CallToolResult::structured_error(
-                            serde_json::json!({"code":code,"effect":"none"}),
+                                serde_json::json!({"code":code,"effect":"none"}),
                             ));
                         }
                     }
-                    return Some(rmcp::model::CallToolResult::structured(result.structured_content.take().unwrap(),
+                    return Some(rmcp::model::CallToolResult::structured(
+                        result.structured_content.take().unwrap(),
                     ));
                 }
                 return Some(result);
@@ -624,8 +934,8 @@ impl ApplicationPort for OwnerApp {
                             grants,
                             self.interrupt.clone(),
                         )
-                            .call(identity, request)
-                            .await
+                        .call(identity, request)
+                        .await
                     }
                     Err(_) => None,
                 },
@@ -635,7 +945,9 @@ impl ApplicationPort for OwnerApp {
     }
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    if opened.owner.is_extra_harness() { return super::owner_multi::serve(vec![opened]).await; }
+    if opened.owner.is_extra_harness() {
+        return super::owner_multi::serve(vec![opened]).await;
+    }
     if has_native_opencode_binding(&opened.owner) {
         return super::owner_native_opencode::serve(opened).await;
     }
@@ -741,7 +1053,10 @@ fn build_owner(
     let workspace = process.cwd.clone();
     let quota_config = QuotaConfigReader::new(process.clone());
     let code_home = process.code_home.clone();
-    let metadata_inventory_home = opened.owner.codex_metadata_inventory.then(|| process.code_home.clone());
+    let metadata_inventory_home = opened
+        .owner
+        .codex_metadata_inventory
+        .then(|| process.code_home.clone());
     let timeout = Duration::from_secs(20);
     let reopened = Arc::new(NativeReader::open(
         process.clone(),
@@ -783,7 +1098,9 @@ fn build_owner(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority
+    let authority = Arc::new(
+        opened
+            .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
@@ -835,22 +1152,37 @@ fn build_owner(
         policy.clone(),
         reopened,
     ));
-    let handoff = opened.owner.codex_recovery.as_ref().and_then(|profile| profile.legacy_handoff.clone());
-    let waits = Arc::new(WaitAutomationApplication::new(
-        source.clone(),
-        registry,
-        deliver.clone(),
-        catalog::DeliveryMode::Start,
-        reconciler.clone(),
-        policy.clone(),
-    ).with_recovery_handoff(handoff, control.clone()),
+    let handoff = opened
+        .owner
+        .codex_recovery
+        .as_ref()
+        .and_then(|profile| profile.legacy_handoff.clone());
+    let waits = Arc::new(
+        WaitAutomationApplication::new(
+            source.clone(),
+            registry,
+            deliver.clone(),
+            catalog::DeliveryMode::Start,
+            reconciler.clone(),
+            policy.clone(),
+        )
+        .with_recovery_handoff(handoff, control.clone()),
     );
-    let autopilot = opened.owner.codex_autopilot.map(|profile| {
+    let autopilot = opened
+        .owner
+        .codex_autopilot
+        .map(|profile| {
             SessionAutopilot::new(
-        source.clone(), control.create.share_native_control(), reconciler.clone(),
-        policy.clone(), &policy.principal.0, profile,
-    ).map(Arc::new)
-        }).transpose()?;
+                source.clone(),
+                control.create.share_native_control(),
+                reconciler.clone(),
+                policy.clone(),
+                &policy.principal.0,
+                profile,
+            )
+            .map(Arc::new)
+        })
+        .transpose()?;
     let session_recovery = opened
         .owner
         .codex_recovery
@@ -874,17 +1206,24 @@ fn build_owner(
         ) as Arc<dyn ApplicationPort>),
         None => None,
     };
-    let workflows = Arc::new(WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
-        identity: identity.clone(),
-        create: create.clone(),
-        deliver: deliver.clone(),
-        reader: Arc::new(CodexWorkflowReader { control: control.clone(), messages: messages.clone() }),
-        instance_ref: instance.instance_id.clone(),
-        cwd: workspace.to_string_lossy().into_owned(),
-    }));
+    let workflows = Arc::new(
+        WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
+            identity: identity.clone(),
+            create: create.clone(),
+            deliver: deliver.clone(),
+            reader: Arc::new(CodexWorkflowReader {
+                control: control.clone(),
+                messages: messages.clone(),
+            }),
+            instance_ref: instance.instance_id.clone(),
+            cwd: workspace.to_string_lossy().into_owned(),
+        }),
+    );
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
-        models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::Codex(messages.clone())),
+        models: super::owner_policy::models::Reader::new(
+            super::owner_policy::models::Source::Codex(messages.clone()),
+        ),
         quota_config,
         workspace,
         code_home,
@@ -902,7 +1241,6 @@ fn build_owner(
         waits: waits.clone(),
         autopilot: autopilot.clone(),
         workflows,
-
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
