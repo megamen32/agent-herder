@@ -760,6 +760,15 @@ impl WorkflowApplication {
     }
 
     async fn advance(&self, id: String, source: String, mut journal: Journal) {
+        let mut events = self
+            .jobs
+            .get(&id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| metadata.get("events").cloned())
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
         loop {
             match run_step(&source, &journal) {
                 StepResult::Completed(value) => {
@@ -779,6 +788,7 @@ impl WorkflowApplication {
                             "source": source.clone(),
                             "journal": journal.clone(),
                             "dispatch": dispatch,
+                            "events": events.clone(),
                         }));
                     });
                     return;
@@ -797,6 +807,7 @@ impl WorkflowApplication {
                             "source": source.clone(),
                             "journal": journal.clone(),
                             "dispatch": dispatch,
+                            "events": events.clone(),
                         }));
                     });
                     return;
@@ -817,6 +828,11 @@ impl WorkflowApplication {
                                 changed = true;
                             }
                             "log" | "phase" => {
+                                events.push(json!({
+                                    "key": call.key,
+                                    "kind": call.kind,
+                                    "value": call.args.get("value").cloned().unwrap_or(Value::Null),
+                                }));
                                 journal.insert(
                                     call.key.clone(),
                                     JournalValue::Ok {
@@ -870,6 +886,7 @@ impl WorkflowApplication {
                             "pending": pending.clone(),
                             "due_at": due_at,
                             "dispatch": dispatch,
+                            "events": events.clone(),
                         }));
                     });
                     return;
