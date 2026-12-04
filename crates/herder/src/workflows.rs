@@ -497,6 +497,22 @@ pub trait WorkflowCompletionReader: Send + Sync {
     fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
 }
 
+pub trait WorkflowCallback: Send + Sync {
+    fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String>;
+}
+
+pub struct CloudWorkflowCallback;
+
+impl WorkflowCallback for CloudWorkflowCallback {
+    fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
+        use crate::application::claude_web_parent::{CloudSessionSender, ClaudeCliCloudSessionSender};
+
+        ClaudeCliCloudSessionSender::default()
+            .send_message(session_id, text, input_id)
+            .map_err(|error| error.message)
+    }
+}
+
 pub trait WorkflowCreateResolver: Send + Sync {
     fn resolve_create<'a>(&'a self, task_id: &'a str) -> ApplicationFuture<'a>;
 }
@@ -506,6 +522,8 @@ pub struct WorkflowHost {
     pub create: Arc<dyn ApplicationPort>,
     pub create_resolver: Option<Arc<dyn WorkflowCreateResolver>>,
     pub deliver: Arc<dyn ApplicationPort>,
+    pub mcp: Option<Arc<crate::application::fleet::relay::Relay>>,
+    pub callback: Option<Arc<dyn WorkflowCallback>>,
     pub reader: Arc<dyn WorkflowCompletionReader>,
     pub instance_ref: String,
     pub cwd: String,
@@ -798,7 +816,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "log" | "phase" | "deliver" | "callback" => {
+                            "log" | "phase" => {
                                 journal.insert(
                                     call.key.clone(),
                                     JournalValue::Ok {
@@ -806,6 +824,15 @@ impl WorkflowApplication {
                                         value: Value::Null,
                                     },
                                 );
+                                changed = true;
+                            }
+                            "mcp" | "deliver" | "callback" => {
+                                let outcome = self.execute_immediate(call).await;
+                                let value = match outcome {
+                                    Ok(value) => JournalValue::Ok { ok: true, value },
+                                    Err(error) => JournalValue::Err { ok: false, error },
+                                };
+                                journal.insert(call.key.clone(), value);
                                 changed = true;
                             }
                             "sleep" => {
@@ -849,6 +876,86 @@ impl WorkflowApplication {
                 }
             }
         }
+    }
+
+    async fn execute_immediate(&self, call: &PendingCall) -> Result<Value, String> {
+        let Some(host) = &self.host else {
+            return Err("workflow host is unavailable".into());
+        };
+        match call.kind.as_str() {
+            "mcp" => {
+                let target = call.args["target"]
+                    .as_str()
+                    .ok_or_else(|| "mcp target is required".to_owned())?;
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "mcp tool is required".to_owned())?;
+                let args = call.args.get("args").cloned().unwrap_or(Value::Null);
+                let relay = host
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                relay
+                    .call(target, tool, args)
+                    .await
+                    .map_err(str::to_owned)
+            }
+            "deliver" => {
+                let session_ref = call.args["session_ref"]
+                    .as_str()
+                    .or_else(|| call.args["sessionRef"].as_str())
+                    .ok_or_else(|| "deliver session_ref is required".to_owned())?;
+                let message = call.args["message"]
+                    .as_str()
+                    .ok_or_else(|| "deliver message is required".to_owned())?;
+                self.deliver_value(host, session_ref, message, &call.key)
+                    .await
+            }
+            "callback" => {
+                let session_ref = call.args["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| "callback sessionId is required".to_owned())?;
+                let message = call.args["text"]
+                    .as_str()
+                    .ok_or_else(|| "callback text is required".to_owned())?;
+                let callback = host
+                    .callback
+                    .as_ref()
+                    .ok_or_else(|| "cloud callback is unavailable".to_owned())?;
+                callback.send(session_ref, message, &call.key)
+            }
+            _ => Err("unsupported immediate workflow call".into()),
+        }
+    }
+
+    async fn deliver_value(
+        &self,
+        host: &WorkflowHost,
+        session_ref: &str,
+        message: &str,
+        key: &str,
+    ) -> Result<Value, String> {
+        let request = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            session_ref: session_ref.to_owned(),
+            message: message.to_owned(),
+            attachments: None,
+            mode: catalog::DeliveryMode::Start,
+            request_key: format!("workflow:{key}"),
+            sender: None,
+        });
+        let result = host
+            .deliver
+            .call(&host.identity, request)
+            .await
+            .ok_or_else(|| "workflow delivery is unavailable".to_owned())?;
+        if result.is_error == Some(true) {
+            return Err(result
+                .structured_content
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "workflow delivery failed".into()));
+        }
+        Ok(result.structured_content.unwrap_or(Value::Null))
     }
 
     async fn dispatch_agent(

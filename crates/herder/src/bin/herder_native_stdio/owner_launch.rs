@@ -9,6 +9,7 @@ use herder::{
     },
     application::automation_jobs::JobRegistry,
     application::{
+        fleet::relay::Relay,
         scoped_stop::{
             BoundedFreshRootCreate, BoundedNativeHandoff, BoundedNativeInterrupt, InterruptAttempt,
             ScopeGenerationIssuer, ScopedAuthority, automation_driver,
@@ -43,7 +44,7 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{WorkflowCompletionReader, WorkflowHost},
+    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -1374,6 +1375,8 @@ fn build_owner(
                 Some(reconciler.clone()),
             ))),
             deliver: deliver.clone(),
+            mcp: Relay::configured().map(Arc::new),
+            callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
                 control: control.clone(),
                 messages: messages.clone(),
