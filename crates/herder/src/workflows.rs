@@ -216,6 +216,21 @@ pub struct WorkflowApplication {
     workflows: WorkflowRepository,
     blocks: BlockRepository,
     jobs: Arc<JobRegistry>,
+    host: Option<Arc<WorkflowHost>>,
+    inflight: Arc<Mutex<BTreeMap<String, String>>>,
+}
+
+pub trait WorkflowCompletionReader: Send + Sync {
+    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
+}
+
+pub struct WorkflowHost {
+    pub identity: ConnectionIdentity,
+    pub create: Arc<dyn ApplicationPort>,
+    pub deliver: Arc<dyn ApplicationPort>,
+    pub reader: Arc<dyn WorkflowCompletionReader>,
+    pub instance_ref: String,
+    pub cwd: String,
 }
 
 impl WorkflowApplication {
@@ -226,7 +241,12 @@ impl WorkflowApplication {
             blocks.save(github_wait_ci())?;
         }
         let jobs = Arc::new(JobRegistry::open(database.with_extension("workflow-jobs.json"))?);
-        Ok(Self { workflows, blocks, jobs })
+        Ok(Self { workflows, blocks, jobs, host: None, inflight: Arc::new(Mutex::new(BTreeMap::new())) })
+    }
+
+    pub fn with_host(mut self, host: WorkflowHost) -> Self {
+        self.host = Some(Arc::new(host));
+        self
     }
 
     pub fn start_tick(self: &Arc<Self>) {
@@ -244,6 +264,8 @@ impl WorkflowApplication {
             workflows: self.workflows.clone(),
             blocks: self.blocks.clone(),
             jobs: Arc::clone(&self.jobs),
+            host: self.host.clone(),
+            inflight: Arc::clone(&self.inflight),
         })
     }
 
@@ -273,9 +295,62 @@ impl WorkflowApplication {
             let Some(result) = job.result.as_ref() else { continue };
             let Some(source) = result["source"].as_str() else { continue };
             let journal: Journal = match serde_json::from_value(result["journal"].clone()) { Ok(journal) => journal, Err(_) => continue };
+            let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+            if let Some(call) = pending.iter().find(|call| call.kind == "agent.ask") {
+                if let Some(native_session_id) = result["dispatch"][&call.key]["native_session_id"].as_str() {
+                    if let Some(host) = &self.host {
+                        match host.reader.completion(native_session_id) {
+                            Ok(Some(answer)) => {
+                                let mut completed = journal.clone();
+                                let value = serde_json::from_str(&answer).unwrap_or(Value::String(answer));
+                                completed.insert(call.key.clone(), JournalValue::Ok { ok: true, value });
+                                let application = self.clone_for_task();
+                                let id = job.id.clone();
+                                let source = source.to_owned();
+                                tokio::spawn(async move { application.advance(id, source, completed).await; });
+                            }
+                            Err(error) => {
+                                let mut failed = journal.clone();
+                                failed.insert(call.key.clone(), JournalValue::Err { ok: false, error });
+                                let application = self.clone_for_task();
+                                let id = job.id.clone();
+                                let source = source.to_owned();
+                                tokio::spawn(async move { application.advance(id, source, failed).await; });
+                            }
+                            Ok(None) => {}
+                        }
+                    }
+                } else if let Some(host) = &self.host {
+                    if result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0) >= 5 {
+                        let mut failed = journal.clone();
+                        let error = result["dispatch"][&call.key]["last_error"].as_str().unwrap_or("agent dispatch failed").to_owned();
+                        failed.insert(call.key.clone(), JournalValue::Err { ok: false, error });
+                        let application = self.clone_for_task();
+                        let id = job.id.clone();
+                        let source = source.to_owned();
+                        tokio::spawn(async move { application.advance(id, source, failed).await; });
+                        continue;
+                    }
+                    let inflight_key = format!("{}:{}", job.id, call.key);
+                    let mut inflight = self.inflight.lock().expect("workflow dispatch state is not poisoned");
+                    if !inflight.contains_key(&inflight_key) {
+                        inflight.insert(inflight_key.clone(), job.id.clone());
+                        let application = self.clone_for_task();
+                        let source = source.to_owned();
+                        let journal = journal.clone();
+                        let pending = pending.clone();
+                        let call = call.clone();
+                        let host = Arc::clone(host);
+                        let job_id = job.id.clone();
+                        tokio::spawn(async move {
+                            application.dispatch_agent(job_id, source, journal, pending, call, host).await;
+                            application.inflight.lock().expect("workflow dispatch state is not poisoned").remove(&inflight_key);
+                        });
+                    }
+                }
+            }
             let due_at = result["due_at"].as_u64();
             if due_at.is_some_and(|due| due <= unix_ms()) || due_at.is_none() {
-                let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).unwrap_or_default();
                 let mut next = journal;
                 for call in pending.iter().filter(|call| call.kind == "sleep") {
                     next.insert(call.key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
@@ -311,6 +386,105 @@ impl WorkflowApplication {
                 }
             }
         }
+    }
+
+    async fn dispatch_agent(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        pending: Vec<PendingCall>,
+        call: PendingCall,
+        host: Arc<WorkflowHost>,
+    ) {
+        let args = &call.args;
+        let dispatch = self.jobs.get(&id).ok().flatten().and_then(|job| job.result).unwrap_or_else(|| json!({}));
+        let existing_session = dispatch["dispatch"][&call.key]["session_ref"].as_str().map(str::to_owned);
+        let (session_ref, created_native_session_id) = match existing_session {
+            Some(session_ref) => (session_ref, None),
+            None => {
+                let name = format!("wf_{}_{}", id, call.key.replace(':', "_"));
+                let request = catalog::Request::Create(catalog::Create::Named {
+                    instance_ref: host.instance_ref.clone(),
+                    name,
+                    cwd: host.cwd.clone(),
+                    model: args["model"].as_str().map(str::to_owned),
+                    reasoning_effort: None,
+                    service_tier: None,
+                });
+                let Some(result) = host.create.call(&host.identity, request).await else {
+                    self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "create session unsupported");
+                    return;
+                };
+                let Some(content) = result.structured_content else {
+                    self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "create session failed");
+                    return;
+                };
+                match content["session_ref"].as_str() {
+                    Some(session_ref) => (
+                        session_ref.to_owned(),
+                        content["address"]["native_session_id"].as_str()
+                            .or_else(|| content["address"]["nativeSessionId"].as_str())
+                            .map(str::to_owned),
+                    ),
+                    None => {
+                        self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "create session returned no session_ref");
+                        return;
+                    }
+                }
+            }
+        };
+        let request_key = format!("{}:{}", id, call.key);
+        let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            session_ref: session_ref.clone(),
+            message: call.args["prompt"].as_str().unwrap_or_default().to_owned(),
+            attachments: None,
+            mode: catalog::DeliveryMode::Start,
+            request_key,
+            sender: None,
+        });
+        let Some(result) = host.deliver.call(&host.identity, deliver).await else {
+            self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "deliver unsupported");
+            return;
+        };
+        if result.is_error == Some(true) {
+            self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "deliver failed");
+            return;
+        }
+        let native_session_id = created_native_session_id.unwrap_or_else(|| {
+            dispatch["dispatch"][&call.key]["native_session_id"]
+                .as_str()
+                .or_else(|| dispatch["dispatch"][&call.key]["address"]["native_session_id"].as_str())
+                .or_else(|| dispatch["dispatch"][&call.key]["address"]["nativeSessionId"].as_str())
+                .unwrap_or(&session_ref)
+                .to_owned()
+        });
+        let _ = self.jobs.update(&id, |job| {
+            let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            result["dispatch"][&call.key] = json!({
+                "session_ref": session_ref,
+                "native_session_id": native_session_id,
+                "dispatched": true,
+            });
+            job.result = Some(result);
+            job.state = JobState::Waiting;
+        });
+    }
+
+    fn record_dispatch_failure(&self, id: &str, source: &str, journal: &Journal, pending: &[PendingCall], call: &PendingCall, error: &str) {
+        let _ = self.jobs.update(id, |job| {
+            let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            let attempts = result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0).saturating_add(1);
+            result["source"] = json!(source);
+            result["journal"] = json!(journal);
+            result["pending"] = json!(pending);
+            result["dispatch"][&call.key]["attempts"] = json!(attempts);
+            result["dispatch"][&call.key]["last_error"] = json!(error);
+            job.result = Some(result);
+            job.status_message = Some(error.to_owned());
+            job.state = JobState::Waiting;
+        });
     }
 
     fn error(code: &str) -> CallToolResult {

@@ -29,6 +29,7 @@ use herder::{
         target::{RegistryUnavailable, SessionRefIssuer},
     },
     workflows::WorkflowApplication,
+    workflows::{WorkflowCompletionReader, WorkflowHost},
     auth::identity::{
         Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
     },
@@ -187,6 +188,35 @@ impl RecoveryListing for Control {
 struct OwnerNativeReader {
     control: Arc<Control>,
     reopened: Arc<NativeReader>,
+}
+
+struct CodexWorkflowReader {
+    control: Arc<Control>,
+    messages: Arc<Mutex<CodexReader>>,
+}
+
+impl WorkflowCompletionReader for CodexWorkflowReader {
+    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+        let target = SessionAddress {
+            instance: self.control.create.native_control().instance().clone(),
+            native_session_id: native_session_id.to_owned(),
+        };
+        let thread = self.control.create.native_control().read_snapshot_thread(&target).map_err(|error| error.0)?;
+        let status = thread["status"]["type"].as_str().unwrap_or_default();
+        if matches!(status, "failed" | "error" | "systemError") {
+            return Err("Codex turn reported an error".into());
+        }
+        if !matches!(status, "idle" | "completed" | "finished") {
+            return Ok(None);
+        }
+        let mut messages = self.messages.lock().map_err(|_| "Codex reader unavailable".to_owned())?;
+        let page = messages.list_messages(native_session_id, None, 200).map_err(|error| error.to_string())?;
+        Ok(page.data.into_iter().rev().find_map(|message| {
+            matches!(message.role, herder::adapters::codex::read::NativeMessageRole::Assistant)
+                .then_some(message.text)
+                .flatten()
+        }))
+    }
 }
 #[cfg(test)]
 #[path = "owner_recovery_receipt_tests.rs"]
@@ -844,7 +874,14 @@ fn build_owner(
         ) as Arc<dyn ApplicationPort>),
         None => None,
     };
-    let workflows = Arc::new(WorkflowApplication::open(&policy.db)?);
+    let workflows = Arc::new(WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
+        identity: identity.clone(),
+        create: create.clone(),
+        deliver: deliver.clone(),
+        reader: Arc::new(CodexWorkflowReader { control: control.clone(), messages: messages.clone() }),
+        instance_ref: instance.instance_id.clone(),
+        cwd: workspace.to_string_lossy().into_owned(),
+    }));
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::Codex(messages.clone())),
