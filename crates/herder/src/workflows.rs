@@ -754,6 +754,8 @@ impl WorkflowApplication {
                             .unwrap_or_else(|| json!({}));
                         job.state = JobState::Completed;
                         job.progress = 100;
+                        job.error = None;
+                        job.status_message = Some("workflow completed".into());
                         job.result = Some(value.clone());
                         job.metadata = Some(json!({
                             "source": source.clone(),
