@@ -272,6 +272,8 @@ impl WorkflowApplication {
     fn start_run(&self, name: String, source: String, args: Value) -> Result<JobRecord, &'static str> {
         let request_key = format!("{}:{}", name, serde_json::to_string(&args).unwrap_or_default());
         let job = self.jobs.start("workflow", request_key, None).map_err(|_| "workflow_store_unavailable")?;
+        let blocks = self.blocks.list().map_err(|_| "workflow_store_unavailable")?;
+        let source = compose_source(&blocks, &source);
         let application = self.clone_for_task();
         let job_id = job.id.clone();
         tokio::spawn(async move { application.advance(job_id, source, Journal::new()).await; });
@@ -722,6 +724,33 @@ mod tests {
         assert!(repository.list().unwrap()[0].signature.contains("Promise"));
         let source = compose_source(&[github], "globalThis.main = async function main() { return github.waitCI('o', 'r', 1); }");
         validate_source(&source).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_run_executes_saved_block_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        application.blocks.save(BlockDefinition {
+            name: "test.value".into(),
+            signature: "test.value: number".into(),
+            source: "globalThis.test = { value: 7 };".into(),
+        }).unwrap();
+
+        let job = application.start_run(
+            "uses-block".into(),
+            "async function main() { return test.value; }".into(),
+            Value::Null,
+        ).unwrap();
+        for _ in 0..20 {
+            if let Some(record) = application.jobs.get(&job.id).unwrap() {
+                if record.state == JobState::Completed {
+                    assert_eq!(record.result, Some(json!(7)));
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("workflow did not complete using the saved block");
     }
 
     #[tokio::test]
