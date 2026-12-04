@@ -14,6 +14,7 @@ use herder::{
     application::automation_jobs::JobRegistry,
     application::scoped_stop::{
         ScopedAuthority,
+        zcode_queue::{QueueTarget, SessionQueue, ZcodeHarness},
         automation::ScopedAutomationApplication,
         automation_driver::{self, AutomationOwner, AutomationTick},
         create_prompt::FreshSessionGrantPolicy,
@@ -40,6 +41,29 @@ use herder::{
     },
 };
 use std::{sync::Arc, time::Duration};
+
+fn zcode_queue_request(request: &catalog::Request) -> Option<SessionQueue> {
+    let target = |host_id: &str, harness: &str, session_id: &str| {
+        (harness == "zcode").then(|| QueueTarget {
+            host_id: host_id.to_owned(),
+            harness: ZcodeHarness::Zcode,
+            session_id: session_id.to_owned(),
+        })
+    };
+    match request {
+        catalog::Request::Session(catalog::Session::QueueGet { host_id, harness, session_id }) => {
+            target(host_id, harness, session_id).map(|target| SessionQueue::Get { target })
+        }
+        catalog::Request::Session(catalog::Session::QueueResume { host_id, harness, session_id, input_id, expected_revision }) => {
+            target(host_id, harness, session_id).map(|target| SessionQueue::Resume {
+                target,
+                input_id: input_id.clone(),
+                expected_revision: *expected_revision,
+            })
+        }
+        _ => None,
+    }
+}
 struct Messages(Arc<AhapOpenCode>);
 impl ScopedMessageReader for Messages {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<serde_json::Value, ()> {
@@ -256,10 +280,10 @@ impl ApplicationPort for App {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
-            if let catalog::Request::SessionQueue(op) = &request {
+            if let Some(op) = zcode_queue_request(&request) {
                 return Some(
                     super::owner_zcode::call(
-                        op,
+                        &op,
                         identity,
                         &self.policy,
                         &self.authority,

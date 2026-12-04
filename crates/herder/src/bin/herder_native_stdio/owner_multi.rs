@@ -162,16 +162,16 @@ impl ServerHandler for MultiOwner {
         if self.bindings.len() == 1
             || matches!(
                 request.name.as_ref(),
-                "launch_codex_cloud" | "list_codex_cloud_accounts"
+                "accounts" | "create"
             )
         {
             return self.primary().server.call_tool(request, ctx).await;
         }
         let args = request.arguments.as_ref();
-        let queue = matches!(
-            request.name.as_ref(),
-            "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume"
-        );
+        let queue = request.name.as_ref() == "session"
+            && args
+                .and_then(|a| a.get("action"))
+                .is_some_and(|action| matches!(action.as_str(), Some("queue_get" | "queue_resume")));
         if queue || request.name.as_ref() == "export" {
             let Some(id) = args
                 .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))

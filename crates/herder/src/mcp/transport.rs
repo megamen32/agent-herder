@@ -446,11 +446,6 @@ impl ServerHandler for NativeServer {
                 .into());
             }
         }
-        if self.application.is_none()
-            && let catalog::Request::SessionQueue(op) = &parsed.request
-        {
-            return Ok(CallToolResult::structured(op.unavailable()).into());
-        }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
                 && !matches!(self.identity.caller(), Caller::Principal(_))
