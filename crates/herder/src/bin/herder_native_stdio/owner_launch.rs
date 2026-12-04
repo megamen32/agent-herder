@@ -28,6 +28,7 @@ use herder::{
         },
         target::{RegistryUnavailable, SessionRefIssuer},
     },
+    workflows::WorkflowApplication,
     auth::identity::{
         Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
     },
@@ -89,6 +90,9 @@ impl BoundedFreshRootCreate for Control {
     }
 }
 impl BoundedNativeHandoff for Control {
+    fn preferred_delivery_mode(&self) -> Option<herder::domain::adapter::SendMode> {
+        Some(herder::domain::adapter::SendMode::Start)
+    }
     fn current_turn_settings(
         &self,
         address: &SessionAddress,
@@ -253,6 +257,7 @@ struct OwnerApp {
     interrupt: Arc<Control>,
     waits: Arc<WaitAutomationApplication>,
     autopilot: Option<Arc<SessionAutopilot>>,
+    workflows: Arc<WorkflowApplication>,
 
 }
 impl ApplicationPort for OwnerApp {
@@ -269,6 +274,9 @@ impl ApplicationPort for OwnerApp {
                 ).await);
             }
             let request = request.into_owner_read();
+            if matches!(&request, catalog::Request::Workflow(_) | catalog::Request::Block(_)) {
+                return self.workflows.call(identity, request).await;
+            }
             if matches!(&request, catalog::Request::JobList(_) | catalog::Request::JobGet(_) | catalog::Request::JobCancel(_)) {
                 if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal) {
                     return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"unauthorized","effect":"none"})));
@@ -840,6 +848,7 @@ fn build_owner(
         interrupt: control.clone(),
         waits: waits.clone(),
         autopilot: autopilot.clone(),
+        workflows: Arc::new(WorkflowApplication::open(&policy.db)?),
 
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());

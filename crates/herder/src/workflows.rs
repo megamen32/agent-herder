@@ -6,6 +6,8 @@
 //! is recorded.
 
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
+use crate::{auth::identity::{Caller, ConnectionIdentity}, mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}}};
+use rmcp::model::CallToolResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -203,6 +205,55 @@ github.waitCI = async (owner, repo, runId) => {
   await wait({ kind: "timer", delayMs: 30000 });
   return github.waitCI(owner, repo, runId);
 };"#.into(),
+    }
+}
+
+pub struct WorkflowApplication {
+    workflows: WorkflowRepository,
+    blocks: BlockRepository,
+}
+
+impl WorkflowApplication {
+    pub fn open(database: &Path) -> io::Result<Self> {
+        let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
+        let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
+        if blocks.get("github.waitCI")?.is_none() {
+            blocks.save(github_wait_ci())?;
+        }
+        Ok(Self { workflows, blocks })
+    }
+
+    fn error(code: &str) -> CallToolResult {
+        CallToolResult::structured_error(json!({"code": code, "effect": "none"}))
+    }
+}
+
+impl ApplicationPort for WorkflowApplication {
+    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            if !matches!(identity.caller(), Caller::Principal(_)) {
+                return Some(Self::error("unauthorized"));
+            }
+            match request {
+                catalog::Request::Workflow(catalog::Workflow::Save { name, source, triggers }) => {
+                    let blocks = match self.blocks.list() { Ok(blocks) => blocks, Err(_) => return Some(Self::error("workflow_store_unavailable")) };
+                    let composed = compose_source(&blocks, &source);
+                    if let Err(_) = validate_source(&composed) { return Some(Self::error("workflow_compile_failed")); }
+                    match self.workflows.save(WorkflowDefinition { name, source, triggers }) {
+                        Ok(definition) => Some(CallToolResult::structured(json!({"workflow": definition}))),
+                        Err(_) => Some(Self::error("workflow_store_unavailable")),
+                    }
+                }
+                catalog::Request::Workflow(catalog::Workflow::List {}) => self.workflows.list().ok().map(|workflows| CallToolResult::structured(json!({"workflows": workflows}))).or(Some(Self::error("workflow_store_unavailable"))),
+                catalog::Request::Workflow(catalog::Workflow::Get { name }) => self.workflows.get(&name).ok().flatten().map(|workflow| CallToolResult::structured(json!({"workflow": workflow}))).or(Some(Self::error("workflow_not_found"))),
+                catalog::Request::Block(catalog::Block::Save { name, source, signature }) => match self.blocks.save(BlockDefinition { name, source, signature }) { Ok(block) => Some(CallToolResult::structured(json!({"block": block}))), Err(_) => Some(Self::error("block_compile_failed")) },
+                catalog::Request::Block(catalog::Block::List {}) => self.blocks.list().ok().map(|blocks| CallToolResult::structured(json!({"blocks": blocks}))).or(Some(Self::error("block_store_unavailable"))),
+                catalog::Request::Block(catalog::Block::Get { name }) => self.blocks.get(&name).ok().flatten().map(|block| CallToolResult::structured(json!({"block": block}))).or(Some(Self::error("block_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Run { .. } | catalog::Workflow::Status { .. } | catalog::Workflow::Cancel { .. } | catalog::Workflow::Trigger { .. }) => Some(Self::error("workflow_runtime_not_connected")),
+                catalog::Request::Wait(_) => Some(Self::error("wait_runtime_not_connected")),
+                _ => None,
+            }
+        })
     }
 }
 
