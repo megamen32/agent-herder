@@ -8,7 +8,13 @@
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+use std::{
+    collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -32,6 +38,83 @@ pub enum StepResult {
 }
 
 pub type Journal = BTreeMap<String, JournalValue>;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowDefinition {
+    pub name: String,
+    pub source: String,
+    pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct WorkflowFile {
+    workflows: Vec<WorkflowDefinition>,
+}
+
+/// Durable workflow source storage. The file is replaced atomically so a
+/// restart observes either the previous definition or the complete new one.
+#[derive(Debug, Clone)]
+pub struct WorkflowRepository {
+    path: PathBuf,
+}
+
+impl WorkflowRepository {
+    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        Ok(Self { path })
+    }
+
+    pub fn save(&self, definition: WorkflowDefinition) -> io::Result<WorkflowDefinition> {
+        validate_definition(&definition)?;
+        let mut file = self.read()?;
+        if let Some(existing) = file.workflows.iter_mut().find(|item| item.name == definition.name) {
+            *existing = definition.clone();
+        } else {
+            file.workflows.push(definition.clone());
+        }
+        file.workflows.sort_by(|left, right| left.name.cmp(&right.name));
+        self.write(&file)?;
+        Ok(definition)
+    }
+
+    pub fn list(&self) -> io::Result<Vec<WorkflowDefinition>> {
+        Ok(self.read()?.workflows)
+    }
+
+    pub fn get(&self, name: &str) -> io::Result<Option<WorkflowDefinition>> {
+        Ok(self.read()?.workflows.into_iter().find(|item| item.name == name))
+    }
+
+    fn read(&self) -> io::Result<WorkflowFile> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WorkflowFile::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write(&self, file: &WorkflowFile) -> io::Result<()> {
+        let temporary = self.path.with_extension("tmp");
+        let mut output = OpenOptions::new().create(true).truncate(true).write(true).open(&temporary)?;
+        serde_json::to_writer(&mut output, file)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        std::io::Write::flush(&mut output)?;
+        output.sync_all()?;
+        fs::rename(temporary, &self.path)
+    }
+}
+
+fn validate_definition(definition: &WorkflowDefinition) -> io::Result<()> {
+    if definition.name.is_empty() || definition.name.len() > 128 || definition.source.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid workflow definition"));
+    }
+    match run_step(&definition.source, &Journal::new()) {
+        StepResult::Failed(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+        StepResult::Completed(_) | StepResult::Suspended(_) => Ok(()),
+    }
+}
 
 #[derive(Default)]
 struct HostState {
@@ -175,5 +258,33 @@ mod tests {
         add(&mut journal, "3:mcp", json!(4));
         add(&mut journal, "4:mcp", json!(5));
         assert_eq!(run_step(source, &journal), StepResult::Completed(json!([1, 2, null, 4, 5])));
+    }
+
+    #[test]
+    fn repository_replaces_definitions_atomically_and_reopens() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let definition = WorkflowDefinition {
+            name: "pong".into(),
+            source: "async function main() { return await now(); }".into(),
+            triggers: None,
+        };
+        repository.save(definition.clone()).unwrap();
+        assert_eq!(repository.get("pong").unwrap(), Some(definition.clone()));
+        let reopened = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        assert_eq!(reopened.list().unwrap(), vec![definition]);
+    }
+
+    #[test]
+    fn repository_rejects_javascript_parse_errors_before_persisting() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let result = repository.save(WorkflowDefinition {
+            name: "broken".into(),
+            source: "async function main( {".into(),
+            triggers: None,
+        });
+        assert!(result.is_err());
+        assert!(repository.list().unwrap().is_empty());
     }
 }
