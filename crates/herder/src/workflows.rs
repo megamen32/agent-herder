@@ -816,7 +816,15 @@ impl WorkflowApplication {
                     if changed {
                         continue;
                     }
-                    let waiting = serde_json::json!({"source": source, "journal": journal, "pending": pending, "due_at": due_at});
+                    let dispatch = self
+                        .jobs
+                        .get(&id)
+                        .ok()
+                        .flatten()
+                        .and_then(|job| job.result)
+                        .and_then(|result| result.get("dispatch").cloned())
+                        .unwrap_or_else(|| json!({}));
+                    let waiting = serde_json::json!({"source": source, "journal": journal, "pending": pending, "due_at": due_at, "dispatch": dispatch});
                     let _ = self.jobs.update(&id, |job| {
                         let dispatch = job
                             .result
