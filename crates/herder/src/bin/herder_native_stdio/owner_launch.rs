@@ -830,6 +830,8 @@ fn build_owner(
         ) as Arc<dyn ApplicationPort>),
         None => None,
     };
+    let workflows = Arc::new(WorkflowApplication::open(&policy.db)?);
+    workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::Codex(messages.clone())),
         quota_config,
@@ -848,7 +850,7 @@ fn build_owner(
         interrupt: control.clone(),
         waits: waits.clone(),
         autopilot: autopilot.clone(),
-        workflows: Arc::new(WorkflowApplication::open(&policy.db)?),
+        workflows,
 
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());

@@ -6,7 +6,11 @@
 //! is recorded.
 
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
-use crate::{auth::identity::{Caller, ConnectionIdentity}, mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}}};
+use crate::{
+    application::automation_jobs::{JobRegistry, JobState},
+    auth::identity::{Caller, ConnectionIdentity},
+    mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}},
+};
 use rmcp::model::CallToolResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -211,6 +215,7 @@ github.waitCI = async (owner, repo, runId) => {
 pub struct WorkflowApplication {
     workflows: WorkflowRepository,
     blocks: BlockRepository,
+    jobs: Arc<JobRegistry>,
 }
 
 impl WorkflowApplication {
@@ -220,12 +225,82 @@ impl WorkflowApplication {
         if blocks.get("github.waitCI")?.is_none() {
             blocks.save(github_wait_ci())?;
         }
-        Ok(Self { workflows, blocks })
+        let jobs = Arc::new(JobRegistry::open(database.with_extension("workflow-jobs.json"))?);
+        Ok(Self { workflows, blocks, jobs })
+    }
+
+    pub fn start_tick(self: &Arc<Self>) {
+        let application = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                application.tick();
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    fn clone_for_task(&self) -> Arc<Self> {
+        Arc::new(Self {
+            workflows: self.workflows.clone(),
+            blocks: self.blocks.clone(),
+            jobs: Arc::clone(&self.jobs),
+        })
+    }
+
+    fn tick(&self) {
+        let jobs = match self.jobs.list() { Ok(jobs) => jobs, Err(_) => return };
+        for job in jobs {
+            if !matches!(job.state, JobState::Waiting | JobState::Interrupted) { continue; }
+            let Some(result) = job.result.as_ref() else { continue };
+            let Some(source) = result["source"].as_str() else { continue };
+            let journal: Journal = match serde_json::from_value(result["journal"].clone()) { Ok(journal) => journal, Err(_) => continue };
+            let due_at = result["due_at"].as_u64();
+            if due_at.is_some_and(|due| due <= unix_ms()) || due_at.is_none() {
+                let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+                let mut next = journal;
+                for call in pending.iter().filter(|call| call.kind == "sleep") {
+                    next.insert(call.key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+                }
+                let application = self.clone_for_task();
+                let id = job.id.clone();
+                let source = source.to_owned();
+                tokio::spawn(async move { application.advance(id, source, next).await; });
+            }
+        }
+    }
+
+    async fn advance(&self, id: String, source: String, mut journal: Journal) {
+        loop {
+            match run_step(&source, &journal) {
+                StepResult::Completed(value) => { let _ = self.jobs.update(&id, |job| { job.state = JobState::Completed; job.progress = 100; job.result = Some(value.clone()); }); return; }
+                StepResult::Failed(error) => { let _ = self.jobs.update(&id, |job| { job.state = JobState::Failed; job.error = Some(error.clone()); }); return; }
+                StepResult::Suspended(pending) => {
+                    let mut due_at = None;
+                    let mut changed = false;
+                    for call in &pending {
+                        match call.kind.as_str() {
+                            "now" => { journal.insert(call.key.clone(), JournalValue::Ok { ok: true, value: json!(unix_ms()) }); changed = true; }
+                            "log" | "phase" | "deliver" | "callback" => { journal.insert(call.key.clone(), JournalValue::Ok { ok: true, value: Value::Null }); changed = true; }
+                            "sleep" => { let delay = call.args["value"].as_u64().unwrap_or(0); due_at = Some(unix_ms().saturating_add(delay)); }
+                            _ => {}
+                        }
+                    }
+                    if changed { continue; }
+                    let waiting = serde_json::json!({"source": source, "journal": journal, "pending": pending, "due_at": due_at});
+                    let _ = self.jobs.update(&id, |job| { job.state = JobState::Waiting; job.status_message = Some("workflow suspended".into()); job.result = Some(waiting.clone()); });
+                    return;
+                }
+            }
+        }
     }
 
     fn error(code: &str) -> CallToolResult {
         CallToolResult::structured_error(json!({"code": code, "effect": "none"}))
     }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
 impl ApplicationPort for WorkflowApplication {
@@ -249,7 +324,18 @@ impl ApplicationPort for WorkflowApplication {
                 catalog::Request::Block(catalog::Block::Save { name, source, signature }) => match self.blocks.save(BlockDefinition { name, source, signature }) { Ok(block) => Some(CallToolResult::structured(json!({"block": block}))), Err(_) => Some(Self::error("block_compile_failed")) },
                 catalog::Request::Block(catalog::Block::List {}) => self.blocks.list().ok().map(|blocks| CallToolResult::structured(json!({"blocks": blocks}))).or(Some(Self::error("block_store_unavailable"))),
                 catalog::Request::Block(catalog::Block::Get { name }) => self.blocks.get(&name).ok().flatten().map(|block| CallToolResult::structured(json!({"block": block}))).or(Some(Self::error("block_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Run { .. } | catalog::Workflow::Status { .. } | catalog::Workflow::Cancel { .. } | catalog::Workflow::Trigger { .. }) => Some(Self::error("workflow_runtime_not_connected")),
+                catalog::Request::Workflow(catalog::Workflow::Run { name, args }) => {
+                    let workflow = match self.workflows.get(&name) { Ok(Some(workflow)) => workflow, Ok(None) => return Some(Self::error("workflow_not_found")), Err(_) => return Some(Self::error("workflow_store_unavailable")) };
+                    let request_key = format!("{}:{}", name, serde_json::to_string(&args).unwrap_or_default());
+                    let job = match self.jobs.start("workflow", request_key, None) { Ok(job) => job, Err(_) => return Some(Self::error("workflow_store_unavailable")) };
+                    let application = self.clone_for_task();
+                    let job_id = job.id.clone();
+                    tokio::spawn(async move { application.advance(job_id, workflow.source, Journal::new()).await; });
+                    Some(CallToolResult::structured(json!({"run_id": job.id, "status": job.state})))
+                }
+                catalog::Request::Workflow(catalog::Workflow::Status { run_id }) => self.jobs.get(&run_id).ok().flatten().map(|job| CallToolResult::structured(json!({"run": job}))).or(Some(Self::error("workflow_run_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id }) => self.jobs.cancel(&run_id).ok().flatten().map(|job| CallToolResult::structured(json!({"run": job}))).or(Some(Self::error("workflow_run_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Trigger { .. }) => Some(Self::error("workflow_trigger_not_connected")),
                 catalog::Request::Wait(_) => Some(Self::error("wait_runtime_not_connected")),
                 _ => None,
             }
@@ -439,5 +525,23 @@ mod tests {
         assert!(repository.list().unwrap()[0].signature.contains("Promise"));
         let source = compose_source(&[github], "globalThis.main = async function main() { return github.waitCI('o', 'r', 1); }");
         validate_source(&source).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_run_persists_waiting_sleep_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.jobs.start("workflow", "sleep-test", None).unwrap();
+        application
+            .advance(
+                job.id.clone(),
+                "async function main() { await sleep(60000); return 'done'; }".into(),
+                Journal::new(),
+            )
+            .await;
+        let saved = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Waiting);
+        assert_eq!(saved.result.as_ref().unwrap()["pending"][0]["kind"], "sleep");
+        assert!(saved.result.as_ref().unwrap()["due_at"].as_u64().is_some());
     }
 }
