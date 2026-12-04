@@ -555,6 +555,11 @@ impl WorkflowApplication {
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
                 continue;
             }
+            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
+            {
+                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
+                continue;
+            }
             let Some(result) = job.result.as_ref() else {
                 continue;
             };
@@ -1406,6 +1411,46 @@ mod tests {
         let after = application.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(after.updated_at_ms, before.updated_at_ms);
         assert_eq!(after.result, before.result);
+    }
+
+    #[tokio::test]
+    async fn waiting_sleep_resumes_after_reopening_the_workflow_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let first = WorkflowApplication::open(&database).unwrap();
+        let job = first
+            .jobs
+            .start("workflow", "restart-sleep-test", None)
+            .unwrap();
+        first
+            .advance(
+                job.id.clone(),
+                "async function main() { await sleep(0); return 'done'; }".into(),
+                Journal::new(),
+            )
+            .await;
+        assert_eq!(
+            first.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        drop(first);
+
+        let second = WorkflowApplication::open(&database).unwrap();
+        second.tick();
+        for _ in 0..20 {
+            if second.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                assert_eq!(
+                    second.jobs.get(&job.id).unwrap().unwrap().result,
+                    Some(json!("done"))
+                );
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "reopened workflow did not resume its due sleep: {:?}",
+            second.jobs.get(&job.id).unwrap()
+        );
     }
 
     #[test]
