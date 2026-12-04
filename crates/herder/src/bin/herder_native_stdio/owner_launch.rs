@@ -274,6 +274,20 @@ impl ApplicationPort for OwnerApp {
                 ).await);
             }
             let request = request.into_owner_read();
+            if let catalog::Request::Wait(catalog::Wait::Register { session_ref, request_key, kind, wake_message }) = &request {
+                let automation = match kind {
+                    catalog::WaitKind::Timer { delay_ms } => catalog::Request::Automation(catalog::Automation::Create {
+                        session_ref: session_ref.clone(), request_key: request_key.clone(),
+                        rule: catalog::AutomationRule::Timer { trigger: catalog::TimerTrigger::Delay { delay_ms: *delay_ms }, wake_message: wake_message.clone() },
+                    }),
+                    catalog::WaitKind::Session { session_ref: dependency } => catalog::Request::Automation(catalog::Automation::Create {
+                        session_ref: session_ref.clone(), request_key: request_key.clone(),
+                        rule: catalog::AutomationRule::SessionCompletion { dependencies: vec![dependency.clone()], wake_message: wake_message.clone() },
+                    }),
+                    _ => return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"wait_source_unavailable","effect":"none"}))),
+                };
+                return self.waits.call(identity, automation).await;
+            }
             if matches!(&request, catalog::Request::Workflow(_) | catalog::Request::Block(_)) {
                 return self.workflows.call(identity, request).await;
             }
