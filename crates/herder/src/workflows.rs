@@ -270,6 +270,77 @@ fn validate_definition(definition: &WorkflowDefinition) -> io::Result<()> {
     validate_source(&definition.source)
 }
 
+fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTrigger>> {
+    let marker = "export const on";
+    let start = source.find(marker)?.checked_add(marker.len())?;
+    let equals = source[start..].find('=')?.checked_add(start)?;
+    let object_start = source[equals + 1..].find('{')?.checked_add(equals + 1)?;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut object_end = None;
+    for (offset, character) in source[object_start..].char_indices() {
+        match (quote, character) {
+            (Some(current), value) if value == current => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(character),
+            (None, '{') => depth += 1,
+            (None, '}') if depth == 1 => {
+                object_end = Some(object_start + offset + 1);
+                break;
+            }
+            (None, '}') if depth > 0 => depth -= 1,
+            _ => {}
+        }
+    }
+    let object = source.get(object_start..object_end?)?;
+    let mut json_object = String::with_capacity(object.len());
+    let mut chars = object.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character == '\'' {
+            json_object.push('"');
+            for value in chars.by_ref() {
+                if value == '\'' {
+                    break;
+                }
+                json_object.push(value);
+            }
+            json_object.push('"');
+        } else {
+            json_object.push(character);
+        }
+    }
+    let mut normalized = String::with_capacity(json_object.len());
+    let mut chars = json_object.chars().peekable();
+    while let Some(character) = chars.next() {
+        if character.is_ascii_alphabetic() || character == '_' {
+            let mut identifier = character.to_string();
+            while let Some(next) = chars.peek().copied()
+                && (next.is_ascii_alphanumeric() || next == '_')
+            {
+                identifier.push(next);
+                chars.next();
+            }
+            if chars.peek() == Some(&':') {
+                normalized.push('"');
+                normalized.push_str(&identifier);
+                normalized.push('"');
+            } else {
+                normalized.push_str(&identifier);
+            }
+        } else {
+            normalized.push(character);
+        }
+    }
+    let value: Value = serde_json::from_str(&normalized.replace(",}", "}")).ok()?;
+    let object = value.as_object()?;
+    let webhook = object.get("webhook").cloned();
+    let cron = object.get("cron").and_then(Value::as_str).map(str::to_owned);
+    (webhook.is_some() || cron.is_some()).then_some(vec![catalog::WorkflowTrigger {
+        webhook,
+        cron,
+    }])
+}
+
 pub fn validate_source(source: &str) -> io::Result<()> {
     let compiled = compile_workflow(source)?;
     match run_step(&compiled, &Journal::new()) {
@@ -740,7 +811,10 @@ impl WorkflowApplication {
             let due_at = result["due_at"].as_u64();
             if due_at.is_some_and(|due| due <= unix_ms()) {
                 let mut next = journal;
-                for call in pending.iter().filter(|call| call.kind == "sleep") {
+                for call in pending.iter().filter(|call| {
+                    call.kind == "sleep"
+                        || (call.kind == "wait" && call.args["kind"] == "timer")
+                }) {
                     next.insert(
                         call.key.clone(),
                         JournalValue::Ok {
@@ -853,6 +927,10 @@ impl WorkflowApplication {
                             }
                             "sleep" => {
                                 let delay = call.args["value"].as_u64().unwrap_or(0);
+                                due_at = Some(unix_ms().saturating_add(delay));
+                            }
+                            "wait" if call.args["kind"] == "timer" => {
+                                let delay = call.args["delayMs"].as_u64().unwrap_or(0);
                                 due_at = Some(unix_ms().saturating_add(delay));
                             }
                             _ => {}
@@ -1254,6 +1332,7 @@ impl ApplicationPort for WorkflowApplication {
                     if let Err(_) = validate_source(&composed) {
                         return Some(Self::error("workflow_compile_failed"));
                     }
+                    let triggers = triggers.or_else(|| workflow_triggers_from_source(&source));
                     match self.workflows.save(WorkflowDefinition {
                         name,
                         source,
@@ -1550,6 +1629,44 @@ mod tests {
         assert_eq!(
             run_step(source, &journal),
             StepResult::Completed(json!([1, 2, null, 4, 5]))
+        );
+    }
+
+    #[test]
+    fn extracts_exported_webhook_trigger_metadata() {
+        let source = r#"
+            export const on = {
+                webhook: {
+                    source: "github",
+                    event: "check_suite",
+                    match: { conclusion: "failure" }
+                }
+            };
+            export default async function main() { return await now(); }
+        "#;
+        assert_eq!(
+            workflow_triggers_from_source(source),
+            Some(vec![catalog::WorkflowTrigger {
+                webhook: Some(json!({
+                    "source": "github",
+                    "event": "check_suite",
+                    "match": {"conclusion": "failure"}
+                })),
+                cron: None,
+            }])
+        );
+    }
+
+    #[test]
+    fn wait_timer_is_a_durable_pending_call() {
+        let source = "async function main() { await wait({ kind: 'timer', delayMs: 10 }); return 1; }";
+        assert_eq!(
+            run_step(source, &Journal::new()),
+            StepResult::Suspended(vec![PendingCall {
+                key: "0:wait".into(),
+                kind: "wait".into(),
+                args: json!({"kind":"timer","delayMs":10})
+            }])
         );
     }
 
