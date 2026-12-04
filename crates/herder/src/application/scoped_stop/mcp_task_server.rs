@@ -223,6 +223,17 @@ impl ScopedTaskServer {
         Some(result)
     }
 
+    /// Deliver a verified webhook event through the same owner application
+    /// used by the native MCP path.
+    pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
+        self.inner
+            .call_application_entry(catalog::Dispatched {
+                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event }),
+                access: catalog::Access::Mutate,
+            })
+            .await
+    }
+
     async fn completed_tool_result(&self, id: &str, is_create: bool) -> CallToolResult {
         // Ordinary MCP clients do not poll `tasks/get`. Reconcile the same
         // durable task before returning, then project its completed tool

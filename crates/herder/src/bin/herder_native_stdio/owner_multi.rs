@@ -526,6 +526,19 @@ pub(super) async fn serve_bindings(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bindings = Arc::new(bindings);
     super::owner_callbacks::start(Arc::downgrade(&bindings));
+    if let Some(address) = std::env::var_os("AGENT_HERDER_WORKFLOW_HOOK_ADDR") {
+        let address = address.to_string_lossy().into_owned();
+        let secret = std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
+            .map(std::path::PathBuf::from)
+            .ok_or("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE is required with workflow hooks")?;
+        let server = bindings
+            .iter()
+            .find(|binding| binding.adapter_available)
+            .unwrap_or(&bindings[0])
+            .server
+            .clone();
+        super::owner_launch::start_workflow_hook_server(&address, secret, server).await?;
+    }
     MultiOwner { bindings }
         .serve(rmcp::transport::stdio())
         .await?
