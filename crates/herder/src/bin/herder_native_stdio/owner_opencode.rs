@@ -183,6 +183,24 @@ impl ApplicationPort for App {
                 };
             }
             let request = request.into_owner_read();
+            let request = match request {
+                catalog::Request::Wait(catalog::Wait::Register { session_ref, request_key, kind, wake_message }) => match kind {
+                    catalog::WaitKind::Process { execution } => catalog::Request::Automation(catalog::Automation::Create {
+                        session_ref, request_key,
+                        rule: catalog::AutomationRule::ProcessCompletion { execution, bindings: Vec::new(), wake_message },
+                    }),
+                    catalog::WaitKind::Timer { delay_ms } => catalog::Request::Automation(catalog::Automation::Create {
+                        session_ref, request_key,
+                        rule: catalog::AutomationRule::Timer { trigger: catalog::TimerTrigger::Delay { delay_ms }, wake_message },
+                    }),
+                    catalog::WaitKind::Session { session_ref: dependency } => catalog::Request::Automation(catalog::Automation::Create {
+                        session_ref, request_key,
+                        rule: catalog::AutomationRule::SessionCompletion { dependencies: vec![dependency], wake_message },
+                    }),
+                    _ => return Some(rmcp::model::CallToolResult::structured_error(serde_json::json!({"code":"wait_source_unavailable","effect":"none"}))),
+                },
+                request => request,
+            };
             if self.harness == "claude"
                 && matches!(&request, catalog::Request::Sessions(catalog::Sessions::List { .. }))
             {
