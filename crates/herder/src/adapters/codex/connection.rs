@@ -251,6 +251,7 @@ impl CodexConnection {
         require_directory("working directory", &instance.cwd)?;
 
         let path = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
+        let auth_token = env::var_os("OPENCODEX_API_AUTH_TOKEN");
         let mut command = Command::new(&instance.executable);
         command
             .arg("app-server")
@@ -260,6 +261,9 @@ impl CodexConnection {
             .env("HOME", &instance.code_home)
             .env("CODEX_HOME", &instance.code_home)
             .stderr(Stdio::null());
+        if let Some(auth_token) = auth_token {
+            command.env("OPENCODEX_API_AUTH_TOKEN", auth_token);
+        }
 
         let proxy_stream = if let Some(path) = &instance.socket_path {
             let socket = resolve_socket(path, unsafe { libc::geteuid() }).map_err(|source| {
@@ -825,7 +829,7 @@ with open(os.path.join(home, 'launches'), 'a') as launches:
     print(' '.join(sys.argv[:3]), file=launches)
 assert sys.argv == ['app-server', 'proxy', '--sock', os.path.join(home, 'socket')]
 assert os.environ['HOME'] == os.getcwd() == home
-assert set(os.environ) <= {'CODEX_HOME', 'HOME', 'PATH', 'LC_CTYPE'}
+assert set(os.environ) <= {'CODEX_HOME', 'HOME', 'PATH', 'LC_CTYPE', 'OPENCODEX_API_AUTH_TOKEN'}
 with socket.socket(socket.AF_UNIX) as peer:
     peer.connect(sys.argv[3])
     def upstream():

@@ -746,16 +746,38 @@ impl WorkflowApplication {
             match run_step(&source, &journal) {
                 StepResult::Completed(value) => {
                     let _ = self.jobs.update(&id, |job| {
+                        let dispatch = job
+                            .result
+                            .as_ref()
+                            .and_then(|result| result.get("dispatch"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
                         job.state = JobState::Completed;
                         job.progress = 100;
                         job.result = Some(value.clone());
+                        job.metadata = Some(json!({
+                            "source": source.clone(),
+                            "journal": journal.clone(),
+                            "dispatch": dispatch,
+                        }));
                     });
                     return;
                 }
                 StepResult::Failed(error) => {
                     let _ = self.jobs.update(&id, |job| {
+                        let dispatch = job
+                            .result
+                            .as_ref()
+                            .and_then(|result| result.get("dispatch"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
                         job.state = JobState::Failed;
                         job.error = Some(error.clone());
+                        job.metadata = Some(json!({
+                            "source": source.clone(),
+                            "journal": journal.clone(),
+                            "dispatch": dispatch,
+                        }));
                     });
                     return;
                 }
@@ -796,9 +818,22 @@ impl WorkflowApplication {
                     }
                     let waiting = serde_json::json!({"source": source, "journal": journal, "pending": pending, "due_at": due_at});
                     let _ = self.jobs.update(&id, |job| {
+                        let dispatch = job
+                            .result
+                            .as_ref()
+                            .and_then(|result| result.get("dispatch"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({}));
                         job.state = JobState::Waiting;
                         job.status_message = Some("workflow suspended".into());
                         job.result = Some(waiting.clone());
+                        job.metadata = Some(json!({
+                            "source": source.clone(),
+                            "journal": journal.clone(),
+                            "pending": pending.clone(),
+                            "due_at": due_at,
+                            "dispatch": dispatch,
+                        }));
                     });
                     return;
                 }
@@ -1455,6 +1490,7 @@ mod tests {
             if let Some(record) = application.jobs.get(&job.id).unwrap() {
                 if record.state == JobState::Completed {
                     assert_eq!(record.result, Some(json!(7)));
+                    assert_eq!(record.metadata.as_ref().unwrap()["journal"], json!({}));
                     return;
                 }
             }
@@ -1485,6 +1521,10 @@ mod tests {
             "sleep"
         );
         assert!(saved.result.as_ref().unwrap()["due_at"].as_u64().is_some());
+        assert_eq!(
+            saved.metadata.as_ref().unwrap()["pending"][0]["kind"],
+            "sleep"
+        );
     }
 
     #[tokio::test]

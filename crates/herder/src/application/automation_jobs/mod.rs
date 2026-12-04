@@ -54,6 +54,8 @@ pub struct JobRecord {
     pub progress: u8,
     pub status_message: Option<String>,
     pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
     pub error: Option<String>,
 }
 
@@ -165,6 +167,7 @@ impl JobRegistry {
             progress: 0,
             status_message: None,
             result: None,
+            metadata: None,
             error: None,
         };
         let owner = self.owner_file(&job.id)?;
