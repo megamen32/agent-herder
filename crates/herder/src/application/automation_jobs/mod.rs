@@ -54,6 +54,8 @@ pub struct JobRecord {
     pub progress: u8,
     pub status_message: Option<String>,
     pub result: Option<serde_json::Value>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
     pub error: Option<String>,
 }
 
@@ -165,6 +167,7 @@ impl JobRegistry {
             progress: 0,
             status_message: None,
             result: None,
+            metadata: None,
             error: None,
         };
         let owner = self.owner_file(&job.id)?;
@@ -215,6 +218,35 @@ impl JobRegistry {
         if result.state.terminal() {
             self.owned.lock().map_err(lock_error)?.remove(id);
         }
+        Ok(Some(result))
+    }
+
+    /// Reopen a job whose owner process exited before it completed. Callers
+    /// must have their own idempotent recovery protocol before using this.
+    pub fn resume_interrupted(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        self.update_allow_interrupted(id, |job| {
+            if job.state == JobState::Interrupted {
+                job.state = JobState::Waiting;
+                job.status_message = Some("job resumed after owner restart".into());
+            }
+        })
+    }
+
+    fn update_allow_interrupted<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.state.terminal() && job.state != JobState::Interrupted {
+            return Ok(Some(job.clone()));
+        }
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        self.persist(&store)?;
         Ok(Some(result))
     }
 
@@ -337,6 +369,28 @@ mod tests {
         assert_eq!(
             reopened.get(&pending.id).unwrap().unwrap().state,
             JobState::Interrupted
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_job_can_be_reopened_without_reopening_other_terminal_states() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-resume-{}", now_ms()));
+        let path = root.join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "resume", None).unwrap();
+        drop(registry);
+        let registry = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            registry.resume_interrupted(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        registry
+            .update(&job.id, |job| job.state = JobState::Completed)
+            .unwrap();
+        assert_eq!(
+            registry.resume_interrupted(&job.id).unwrap().unwrap().state,
+            JobState::Completed
         );
         fs::remove_dir_all(root).unwrap();
     }
