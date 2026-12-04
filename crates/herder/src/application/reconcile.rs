@@ -17,7 +17,13 @@ pub fn dispatch_payload_binding<'a>(
         SendMode::Queue => "queue",
         SendMode::Start => "start",
     };
-    let input = (1u8, &plan.target, mode, &plan.expected_turn, message.into().binding());
+    let input = (
+        1u8,
+        &plan.target,
+        mode,
+        &plan.expected_turn,
+        message.into().binding(),
+    );
     let bytes = serde_json::to_vec(&input).expect("serializing a dispatch plan cannot fail");
     binding_hash("sha256-dispatch-v1:", &bytes)
 }
@@ -35,7 +41,8 @@ pub fn dispatch_payload_binding_with_sender<'a>(
 }
 
 pub(crate) fn create_payload_binding(
-    instance: &InstanceRef, specification: SendPayload<'_>,
+    instance: &InstanceRef,
+    specification: SendPayload<'_>,
 ) -> String {
     let bytes = serde_json::to_vec(&(1u8, instance, specification.binding()))
         .expect("instance and create payload serialize");
@@ -612,20 +619,39 @@ mod tests {
 
     #[test]
     fn attachments_binding_preserves_text_keys_and_cannot_be_forged_by_prompt_text() {
-        use crate::domain::{adapter::{DispatchPlan, SendMode}, attachment::InlineAttachment};
-        let plan = DispatchPlan { target: receipt().target, mode: SendMode::Start, expected_turn: None };
+        use crate::domain::{
+            adapter::{DispatchPlan, SendMode},
+            attachment::InlineAttachment,
+        };
+        let plan = DispatchPlan {
+            target: receipt().target,
+            mode: SendMode::Start,
+            expected_turn: None,
+        };
         let instance = &plan.target.instance;
         let text = "Привет \"QA\"\nline\\path";
         let plain = SendPayload::new(text, &[]).unwrap();
-        assert_eq!(create_payload_binding(instance, plain),
-            "create-v1:8be53d21a4b814b127248682413f0f98865d19863a8d82fdac9f07e7ab7627e5");
+        assert_eq!(
+            create_payload_binding(instance, plain),
+            "create-v1:8be53d21a4b814b127248682413f0f98865d19863a8d82fdac9f07e7ab7627e5"
+        );
 
-        let files = [InlineAttachment { name: "file".into(), mime_type: "text/plain".into(), data_base64: "YQ==".into() }];
+        let files = [InlineAttachment {
+            name: "file".into(),
+            mime_type: "text/plain".into(),
+            data_base64: "YQ==".into(),
+        }];
         let upload = SendPayload::new(text, &files).unwrap();
         let forged = serde_json::to_string(&upload.binding()).unwrap();
         for other in [plain, forged.as_str().into()] {
-            assert_ne!(create_payload_binding(instance, other), create_payload_binding(instance, upload));
-            assert_ne!(dispatch_payload_binding(&plan, other), dispatch_payload_binding(&plan, upload));
+            assert_ne!(
+                create_payload_binding(instance, other),
+                create_payload_binding(instance, upload)
+            );
+            assert_ne!(
+                dispatch_payload_binding(&plan, other),
+                dispatch_payload_binding(&plan, upload)
+            );
         }
     }
 

@@ -58,20 +58,32 @@ impl DeliverySnapshot {
         }
     }
     fn completed_unknown(&self) -> bool {
-        self.task_result.as_deref()
+        self.task_result
+            .as_deref()
             .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .is_some_and(|value| {
                 value.get("isError").and_then(Value::as_bool) == Some(true)
-                    && value.pointer("/structuredContent/effect").and_then(Value::as_str) == Some("unknown")
+                    && value
+                        .pointer("/structuredContent/effect")
+                        .and_then(Value::as_str)
+                        == Some("unknown")
             })
     }
     fn already_confirmed(&self, receipt: &NativeReceipt) -> bool {
-        self.state == "confirmed" && self.task_status == "completed"
-            && self.task_result.as_deref()
+        self.state == "confirmed"
+            && self.task_status == "completed"
+            && self
+                .task_result
+                .as_deref()
                 .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                 .is_some_and(|value| {
-                    value.pointer("/structuredContent/outcome").and_then(Value::as_str) == Some("confirmed")
-                        && value.pointer("/structuredContent/native_receipt_id").and_then(Value::as_str)
+                    value
+                        .pointer("/structuredContent/outcome")
+                        .and_then(Value::as_str)
+                        == Some("confirmed")
+                        && value
+                            .pointer("/structuredContent/native_receipt_id")
+                            .and_then(Value::as_str)
                             == Some(receipt.native_id.as_str())
                 })
     }
@@ -84,7 +96,7 @@ impl DeliverySnapshot {
             && self.raw_receipt.is_some()
             && self.intent.strip_prefix("codex-recovery-intent:") == Some(suffix)
             && self.task.strip_prefix("codex-recovery-task:") == Some(suffix))
-            .then_some(self.key.as_str())
+        .then_some(self.key.as_str())
     }
     fn dispatch_binding_valid(&self) -> bool {
         match self.dispatch_phase.as_deref() {
@@ -157,12 +169,25 @@ impl ScopedAuthority {
         let (snapshot, persisted) = {
             let (_guard, writer) = self.lock()?;
             let Some(snapshot) = delivery_snapshot(
-                writer.connection(), task_id, &principal.id.0, &self.generation,
-            )? else { return Ok(Reconciliation::Unknown) };
-            identity.authorize(
-                grants, &PrivateResource::Session(SessionRef(snapshot.target.clone())), Action::Read,
-            ).map_err(|_| GateError::Invalid)?;
-            if !matches!(snapshot.state.as_str(), "dispatching" | "admitted" | "unknown" | "confirmed") {
+                writer.connection(),
+                task_id,
+                &principal.id.0,
+                &self.generation,
+            )?
+            else {
+                return Ok(Reconciliation::Unknown);
+            };
+            identity
+                .authorize(
+                    grants,
+                    &PrivateResource::Session(SessionRef(snapshot.target.clone())),
+                    Action::Read,
+                )
+                .map_err(|_| GateError::Invalid)?;
+            if !matches!(
+                snapshot.state.as_str(),
+                "dispatching" | "admitted" | "unknown" | "confirmed"
+            ) {
                 return Ok(Reconciliation::Unknown);
             }
             if !snapshot.dispatch_binding_valid() {
@@ -170,7 +195,8 @@ impl ScopedAuthority {
             }
             let persisted = match snapshot.raw_receipt.as_ref() {
                 Some(_) => match load_native_receipt(writer.connection(), &snapshot.binding())
-                    .map_err(|_| GateError::Store)? {
+                    .map_err(|_| GateError::Store)?
+                {
                     StoredReceipt::Found(receipt) => Some(receipt),
                     StoredReceipt::Unknown => return Ok(Reconciliation::Unknown),
                 },
@@ -182,8 +208,11 @@ impl ScopedAuthority {
                     return Ok(Reconciliation::Confirmed(receipt.clone()));
                 }
             }
-            if snapshot.task_status == "completed" && !snapshot.completed_unknown()
-                && !persisted.as_ref().is_some_and(|receipt| snapshot.already_confirmed(receipt))
+            if snapshot.task_status == "completed"
+                && !snapshot.completed_unknown()
+                && !persisted
+                    .as_ref()
+                    .is_some_and(|receipt| snapshot.already_confirmed(receipt))
             {
                 return Ok(Reconciliation::Unknown);
             }
@@ -192,7 +221,10 @@ impl ScopedAuthority {
         let recovered_ack = persisted.is_none();
         let receipt = match persisted {
             Some(receipt) => receipt,
-            None => match reader.recover_admission(&snapshot.address, &RequestKey(snapshot.key.clone())).await {
+            None => match reader
+                .recover_admission(&snapshot.address, &RequestKey(snapshot.key.clone()))
+                .await
+            {
                 Ok(Some(receipt)) if receipt.target == snapshot.address => receipt,
                 _ => return Ok(Reconciliation::Unknown),
             },
@@ -200,20 +232,29 @@ impl ScopedAuthority {
         let Some(encoded) = encode_native_receipt(&snapshot.binding(), &receipt) else {
             return Ok(Reconciliation::Unknown);
         };
-        let observed = reconcile_bound_receipt(reader, &receipt, snapshot.admitted_recovery_key()).await;
+        let observed =
+            reconcile_bound_receipt(reader, &receipt, snapshot.admitted_recovery_key()).await;
         if !matches!(&observed, Reconciliation::Confirmed(value) if *value == receipt) {
             return Ok(observed);
         }
 
         let (_guard, mut writer) = self.lock()?;
-        let tx = writer.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)
+        let tx = writer
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| GateError::Store)?;
-        if delivery_snapshot(&tx, task_id, &principal.id.0, &self.generation)?.as_ref() != Some(&snapshot) {
+        if delivery_snapshot(&tx, task_id, &principal.id.0, &self.generation)?.as_ref()
+            != Some(&snapshot)
+        {
             return Ok(Reconciliation::Unknown);
         }
-        identity.authorize(
-            grants, &PrivateResource::Session(SessionRef(snapshot.target.clone())), Action::Read,
-        ).map_err(|_| GateError::Invalid)?;
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Session(SessionRef(snapshot.target.clone())),
+                Action::Read,
+            )
+            .map_err(|_| GateError::Invalid)?;
         let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
         if snapshot.dispatch_needs_finalization() {
             // An exact native admission settles only its own durable handoff.
@@ -224,7 +265,9 @@ impl ScopedAuthority {
                  WHERE intent_id=?1 AND scope_generation=?2 AND phase='handing_off' AND updated_at=?3",
                 params![snapshot.intent, snapshot.dispatch_generation, snapshot.dispatch_updated, now],
             ).map_err(|_| GateError::Store)?;
-            if changed != 1 { return Ok(Reconciliation::Unknown) }
+            if changed != 1 {
+                return Ok(Reconciliation::Unknown);
+            }
         }
         if snapshot.already_confirmed(&receipt) {
             // Repair an earlier confirmed receipt with an unfinished dispatch
@@ -238,7 +281,9 @@ impl ScopedAuthority {
             "UPDATE intents SET state='confirmed',native_receipt=?2,updated_at=?3 WHERE intent_id=?1",
             params![snapshot.intent, raw, now],
         ).map_err(|_| GateError::Store)?;
-        if changed != 1 { return Ok(Reconciliation::Unknown) }
+        if changed != 1 {
+            return Ok(Reconciliation::Unknown);
+        }
         let mut body = json!({
             "outcome": "confirmed",
             "native_receipt_id": receipt.native_id,
@@ -262,7 +307,9 @@ impl ScopedAuthority {
             "UPDATE tasks SET status='completed',result_json=?2,updated_at=?3 WHERE task_id=?1 AND principal=?4",
             params![task_id, serialized, now, principal.id.0],
         ).map_err(|_| GateError::Store)?;
-        if changed != 1 { return Ok(Reconciliation::Unknown) }
+        if changed != 1 {
+            return Ok(Reconciliation::Unknown);
+        }
         tx.commit().map_err(|_| GateError::Store)?;
         Ok(Reconciliation::Confirmed(receipt))
     }
@@ -295,20 +342,32 @@ impl<R: NativeSessionReader + Send + Sync + 'static> TaskReconciler for ScopedRe
         task_id: String,
         policy: Option<Arc<dyn FreshSessionGrantPolicy + Send + Sync>>,
     ) {
-        let target = match self.authority.create_child_for_reconciliation(&identity, &grants, &task_id) {
+        let target = match self
+            .authority
+            .create_child_for_reconciliation(&identity, &grants, &task_id)
+        {
             Ok(Some(child)) => child,
             Ok(None) => task_id,
             Err(_) => return,
         };
         let grants = match self.authority.current_task_read_grants(
-            &identity, &grants, &target, policy.as_deref(),
+            &identity,
+            &grants,
+            &target,
+            policy.as_deref(),
         ) {
             Ok(Some(grants)) => grants,
             _ => return,
         };
-        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
             let _ = runtime.block_on(self.authority.reconcile_delivery_task(
-                &identity, &grants, &target, self.reader.as_ref(),
+                &identity,
+                &grants,
+                &target,
+                self.reader.as_ref(),
             ));
         }
     }

@@ -1,13 +1,21 @@
 //! Several existing AHAP instances behind one native MCP process.
 //! Each binding retains its own trusted authority, account state and grants.
-use super::{owner_launch, owner_native_opencode, owner_opencode::{self, BoundOwner}, scoped_profile::OpenedOwner,
+use super::{
+    owner_launch, owner_native_opencode,
+    owner_opencode::{self, BoundOwner},
+    scoped_profile::OpenedOwner,
 };
-use herder::{application::scoped_stop::create_prompt::FreshSessionGrantPolicy,
+use herder::{
+    application::scoped_stop::{
+        create_prompt::FreshSessionGrantPolicy, mcp_task_server::ScopedTaskServer,
+    },
     domain::address::SessionRef,
 };
-use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt,
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult, GetTaskParams,
-        GetTaskResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerConfig,
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResponse, CallToolResult, GetTaskParams, GetTaskResult,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerConfig,
     },
     service::RequestContext,
 };
@@ -17,9 +25,12 @@ use std::{borrow::Cow, collections::HashSet, sync::Arc};
 #[path = "owner_fleet.rs"]
 mod owner_fleet;
 
-struct MultiOwner { bindings: Arc<Vec<BoundOwner>>,
+struct MultiOwner {
+    bindings: Arc<Vec<BoundOwner>>,
 }
-fn unavailable() -> ErrorData { ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None) }
+fn unavailable() -> ErrorData {
+    ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None)
+}
 fn denied(code: &str) -> CallToolResponse {
     CallToolResult::structured_error(json!({"code":code,"effect":"none"})).into()
 }
@@ -35,19 +46,33 @@ pub(super) fn canonical_host_id(value: &str) -> &str {
 }
 impl MultiOwner {
     fn primary(&self) -> &BoundOwner {
-        self.bindings.iter().find(|binding| binding.adapter_available).unwrap_or(&self.bindings[0])
+        self.bindings
+            .iter()
+            .find(|binding| binding.adapter_available)
+            .unwrap_or(&self.bindings[0])
     }
     fn by_instance(&self, instance: &str) -> Result<&BoundOwner, ErrorData> {
-        self.bindings.iter().find(|binding| binding.instance.instance_id == instance).ok_or_else(unavailable)
+        self.bindings
+            .iter()
+            .find(|binding| binding.instance.instance_id == instance)
+            .ok_or_else(unavailable)
     }
     fn by_session(&self, session: &str) -> Result<&BoundOwner, ErrorData> {
         let mut found = None;
         for binding in self.bindings.iter() {
             let policy = &binding.policy;
-            if policy.session_read_grant(&policy.principal, &binding.instance, &SessionRef(session.into()),
+            if policy
+                .session_read_grant(
+                    &policy.principal,
+                    &binding.instance,
+                    &SessionRef(session.into()),
                 )
-                .map_err(|_| unavailable())?.is_some() {
-                if found.is_some() { return Err(unavailable()); }
+                .map_err(|_| unavailable())?
+                .is_some()
+            {
+                if found.is_some() {
+                    return Err(unavailable());
+                }
                 found = Some(binding);
             }
         }
@@ -61,7 +86,11 @@ impl MultiOwner {
     ) -> Result<CallToolResponse, ErrorData> {
         // An offline owner still owns its native namespace. A bare native ID
         // cannot be selected by excluding an unavailable candidate.
-        if self.bindings.iter().any(|binding| !binding.adapter_available) {
+        if self
+            .bindings
+            .iter()
+            .any(|binding| !binding.adapter_available)
+        {
             return Ok(denied("owner_adapter_unavailable"));
         }
         // A native ID is scoped to one owner profile. Probe only read paths;
@@ -69,7 +98,10 @@ impl MultiOwner {
         let mut winner = None;
         let mut first_error = None;
         for binding in self.bindings.iter() {
-            let response = binding.server.call_tool(request.clone(), ctx.clone()).await?;
+            let response = binding
+                .server
+                .call_tool(request.clone(), ctx.clone())
+                .await?;
             let successful = matches!(
                 &response,
                 CallToolResponse::Complete(result) if result.is_error != Some(true)
@@ -98,7 +130,10 @@ impl ServerHandler for MultiOwner {
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
         self.primary().server.supported_protocol_versions()
     }
-    async fn list_tools(&self, request: Option<PaginatedRequestParams>, ctx: RequestContext<RoleServer>,
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.primary().server.list_tools(request, ctx).await
     }
@@ -124,11 +159,19 @@ impl ServerHandler for MultiOwner {
         if request.name.as_ref() == "watch" {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
-        if self.bindings.len() == 1 || matches!(request.name.as_ref(), "launch_codex_cloud" | "list_codex_cloud_accounts") {
+        if self.bindings.len() == 1
+            || matches!(
+                request.name.as_ref(),
+                "launch_codex_cloud" | "list_codex_cloud_accounts"
+            )
+        {
             return self.primary().server.call_tool(request, ctx).await;
         }
         let args = request.arguments.as_ref();
-        let queue = matches!(request.name.as_ref(), "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume");
+        let queue = matches!(
+            request.name.as_ref(),
+            "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume"
+        );
         if queue || request.name.as_ref() == "export" {
             let Some(id) = args
                 .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
@@ -139,7 +182,9 @@ impl ServerHandler for MultiOwner {
             let host = args.and_then(|a| a.get("hostId")).and_then(Value::as_str);
             let mut selected = None;
             for binding in self.bindings.iter() {
-                if queue && binding.harness != "zcode" { continue; }
+                if queue && binding.harness != "zcode" {
+                    continue;
+                }
                 if host.is_some_and(|h| {
                     canonical_host_id(h) != canonical_host_id(&binding.instance.node.0)
                 }) {
@@ -182,13 +227,19 @@ impl ServerHandler for MultiOwner {
             let Some(harness) = target.get("harness").and_then(Value::as_str) else {
                 return Ok(denied("invalid_target"));
             };
-            let Some(native_session_id) = target.get("nativeSessionId").and_then(Value::as_str) else {
+            let Some(native_session_id) = target.get("nativeSessionId").and_then(Value::as_str)
+            else {
                 return Ok(denied("invalid_target"));
             };
             let host = canonical_host_id(host);
-            let candidates: Vec<_> = self.bindings.iter().filter(|binding| {
-                    canonical_host_id(&binding.instance.node.0) == host && binding.harness == harness
-                }).collect();
+            let candidates: Vec<_> = self
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    canonical_host_id(&binding.instance.node.0) == host
+                        && binding.harness == harness
+                })
+                .collect();
             if candidates.is_empty() {
                 return Ok(denied("owner_profile_mismatch"));
             }
@@ -203,8 +254,7 @@ impl ServerHandler for MultiOwner {
             resolve_args.insert("harness".into(), json!(harness));
             resolve_args.insert("native_session_id".into(), json!(native_session_id));
             resolve_args.insert("node_ref".into(), json!(host));
-            let resolve = CallToolRequestParams::new("session")
-                .with_arguments(resolve_args);
+            let resolve = CallToolRequestParams::new("session").with_arguments(resolve_args);
             let resolved = candidates[0].server.call_tool(resolve, ctx.clone()).await?;
             let CallToolResponse::Complete(result) = &resolved else {
                 return Ok(denied("native_session_not_registered"));
@@ -212,19 +262,31 @@ impl ServerHandler for MultiOwner {
             if result.is_error == Some(true) {
                 return Ok(resolved);
             }
-            let instance = result.structured_content.as_ref()
+            let instance = result
+                .structured_content
+                .as_ref()
                 .and_then(|value| value["owner"]["instance_ref"].as_str());
-            return match candidates.into_iter().find(|binding| Some(binding.instance.instance_id.as_str()) == instance) {
+            return match candidates
+                .into_iter()
+                .find(|binding| Some(binding.instance.instance_id.as_str()) == instance)
+            {
                 Some(binding) => binding.server.call_tool(request, ctx).await,
                 None => Ok(denied("native_session_not_registered")),
             };
         }
-        if request.name.as_ref()=="session" && args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("resolve"){
+        if request.name.as_ref() == "session"
+            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("resolve")
+        {
             // The shared registry resolves exact canonical metadata with fresh ACLs.
-            return self.primary().server.call_tool(request,ctx).await;
+            return self.primary().server.call_tool(request, ctx).await;
         }
-        if let Some(instance) = args.and_then(|a| a.get("instance_ref")).and_then(Value::as_str) {
-            let Ok(binding) = self.by_instance(instance) else { return Ok(denied("invalid_instance")); };
+        if let Some(instance) = args
+            .and_then(|a| a.get("instance_ref"))
+            .and_then(Value::as_str)
+        {
+            let Ok(binding) = self.by_instance(instance) else {
+                return Ok(denied("invalid_instance"));
+            };
             return binding.server.call_tool(request, ctx).await;
         }
         if let Some(session) = args
@@ -250,125 +312,199 @@ impl ServerHandler for MultiOwner {
             {
                 return self.bindings[0].server.call_tool(request, ctx).await;
             }
-            let Ok(binding) = self.by_session(session) else { return Ok(denied("session_unavailable")); };
+            let Ok(binding) = self.by_session(session) else {
+                return Ok(denied("session_unavailable"));
+            };
             return binding.server.call_tool(request, ctx).await;
         }
-        if request.name.as_ref()=="automation" && args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("wait_status"){
-            let Some(arguments)=args else{return Ok(denied("invalid_request"));
+        if request.name.as_ref() == "automation"
+            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("wait_status")
+        {
+            let Some(arguments) = args else {
+                return Ok(denied("invalid_request"));
             };
-            let dispatched=herder::mcp::catalog::dispatch("automation",Value::Object(arguments.clone()));
-            let Ok(herder::mcp::catalog::Dispatched{request:herder::mcp::catalog::Request::Automation(
-                herder::mcp::catalog::Automation::WaitStatus{harness,node_ref,..},
-                    ),..})=dispatched else{return Ok(denied("invalid_request"));
+            let dispatched =
+                herder::mcp::catalog::dispatch("automation", Value::Object(arguments.clone()));
+            let Ok(herder::mcp::catalog::Dispatched {
+                request:
+                    herder::mcp::catalog::Request::Automation(
+                        herder::mcp::catalog::Automation::WaitStatus {
+                            harness, node_ref, ..
+                        },
+                    ),
+                ..
+            }) = dispatched
+            else {
+                return Ok(denied("invalid_request"));
             };
-            let mut mapped=Vec::new();let mut count=0usize;let mut observed=None;let mut blocking_unmapped=None;
-            let mut migration_authorities=Vec::new();
-            for binding in self.bindings.iter(){
-                if binding.harness!=harness || node_ref.as_ref().is_some_and(|n|n!=&binding.instance.node.0){continue;
+            let mut mapped = Vec::new();
+            let mut count = 0usize;
+            let mut observed = None;
+            let mut blocking_unmapped = None;
+            let mut migration_authorities = Vec::new();
+            for binding in self.bindings.iter() {
+                if binding.harness != harness
+                    || node_ref
+                        .as_ref()
+                        .is_some_and(|n| n != &binding.instance.node.0)
+                {
+                    continue;
                 }
-                count+=1;
-                let result=binding.server.call_tool(request.clone(),ctx.clone()).await?;
-                let CallToolResponse::Complete(result)=result else{return Ok(denied("process_wait_unavailable"));
+                count += 1;
+                let result = binding
+                    .server
+                    .call_tool(request.clone(), ctx.clone())
+                    .await?;
+                let CallToolResponse::Complete(result) = result else {
+                    return Ok(denied("process_wait_unavailable"));
                 };
-                if result.is_error==Some(true){return Ok(result.into());
+                if result.is_error == Some(true) {
+                    return Ok(result.into());
                 }
-                let Some(value)=result.structured_content else{return Ok(denied("process_wait_unavailable"));
+                let Some(value) = result.structured_content else {
+                    return Ok(denied("process_wait_unavailable"));
                 };
-                if value.get("version")!=Some(&json!(1)) || value.get("configured")!=Some(&Value::Bool(true))
-                    || value.get("complete")!=Some(&Value::Bool(true))
+                if value.get("version") != Some(&json!(1))
+                    || value.get("configured") != Some(&Value::Bool(true))
+                    || value.get("complete") != Some(&Value::Bool(true))
                     || value.get("blocked").and_then(Value::as_bool).is_none()
                     || value.get("mapped").and_then(Value::as_bool).is_none()
                     || value.get("observedAt").and_then(Value::as_str).is_none()
-                    {return Ok(denied("process_wait_unavailable"));
+                {
+                    return Ok(denied("process_wait_unavailable"));
                 }
-                observed=value.get("observedAt").cloned();
-                let Some(proof)=value.get("migration") else{return Ok(denied("legacy_migration_unavailable"));
+                observed = value.get("observedAt").cloned();
+                let Some(proof) = value.get("migration") else {
+                    return Ok(denied("legacy_migration_unavailable"));
                 };
                 if proof.get("configured") == Some(&Value::Bool(true)) {
                     migration_authorities.push(proof.clone());
-                } else if proof.get("configured") != Some(&Value::Bool(false)) || proof.get("required_epoch") != Some(&Value::Null) {
+                } else if proof.get("configured") != Some(&Value::Bool(false))
+                    || proof.get("required_epoch") != Some(&Value::Null)
+                {
                     return Ok(denied("legacy_migration_unavailable"));
                 }
-                if value.get("mapped")==Some(&Value::Bool(true)){mapped.push(value)}
-                else if value.get("blocked")==Some(&Value::Bool(true)){blocking_unmapped=Some(value)}
+                if value.get("mapped") == Some(&Value::Bool(true)) {
+                    mapped.push(value)
+                } else if value.get("blocked") == Some(&Value::Bool(true)) {
+                    blocking_unmapped = Some(value)
+                }
             }
-            if count==0{return Ok(denied("harness_authority_not_configured"));
+            if count == 0 {
+                return Ok(denied("harness_authority_not_configured"));
             }
-            let mut value=if mapped.len()>1{
+            let mut value = if mapped.len() > 1 {
                 json!({"version":1,"configured":true,"complete":true,"blocked":true,"reason":"ambiguous_native_session",
                     "mapped":true,"sessionRefs":[],"ruleRefs":[],"observedAt":observed})
-            }else if let Some(value)=blocking_unmapped{value}
-            else if let Some(value)=mapped.pop(){value}else{
+            } else if let Some(value) = blocking_unmapped {
+                value
+            } else if let Some(value) = mapped.pop() {
+                value
+            } else {
                 json!({"version":1,"configured":true,"complete":true,"blocked":false,"reason":"native_session_not_registered",
                     "mapped":false,"sessionRefs":[],"ruleRefs":[],"observedAt":observed})
             };
-            value["migration_authorities"]=json!(migration_authorities);
+            value["migration_authorities"] = json!(migration_authorities);
             return Ok(CallToolResult::structured(value).into());
         }
         // Process rule refs are located in the exact owner authority. No
         // adapter request or native session probe is used for this routing.
-        if request.name.as_ref()=="automation" {
-            if let Some(rule_ref)=args.and_then(|a|a.get("rule_ref")).and_then(Value::as_str) {
-                if rule_ref.starts_with("process-rule:") || rule_ref.starts_with("wait-rule:") || rule_ref.starts_with("autopilot-rule:") {
-                    let mut selected=None;
+        if request.name.as_ref() == "automation" {
+            if let Some(rule_ref) = args.and_then(|a| a.get("rule_ref")).and_then(Value::as_str) {
+                if rule_ref.starts_with("process-rule:")
+                    || rule_ref.starts_with("wait-rule:")
+                    || rule_ref.starts_with("autopilot-rule:")
+                {
+                    let mut selected = None;
                     for binding in self.bindings.iter() {
-                        if let Some(pilot)=&binding.autopilot
-                            && pilot.owns_rule(rule_ref).map_err(|_|unavailable())? {
-                            if selected.is_some(){return Ok(denied("ambiguous_automation_rule"));
+                        if let Some(pilot) = &binding.autopilot
+                            && pilot.owns_rule(rule_ref).map_err(|_| unavailable())?
+                        {
+                            if selected.is_some() {
+                                return Ok(denied("ambiguous_automation_rule"));
                             }
-                            selected=Some(binding);
+                            selected = Some(binding);
                         }
-                        if rule_ref.starts_with("wait-rule:") && binding.waits.owns_rule(&binding.policy.principal.0,rule_ref).map_err(|_|unavailable())?{
-                            if selected.is_some(){return Ok(denied("ambiguous_automation_rule"));
+                        if rule_ref.starts_with("wait-rule:")
+                            && binding
+                                .waits
+                                .owns_rule(&binding.policy.principal.0, rule_ref)
+                                .map_err(|_| unavailable())?
+                        {
+                            if selected.is_some() {
+                                return Ok(denied("ambiguous_automation_rule"));
                             }
-                            selected=Some(binding);
+                            selected = Some(binding);
                         }
-                        if let Some(process)=&binding.process {
-                            if process.owns_rule(&binding.policy.principal.0,rule_ref).map_err(|_|unavailable())? {
-                                if selected.is_some(){return Ok(denied("ambiguous_process_rule"));
+                        if let Some(process) = &binding.process {
+                            if process
+                                .owns_rule(&binding.policy.principal.0, rule_ref)
+                                .map_err(|_| unavailable())?
+                            {
+                                if selected.is_some() {
+                                    return Ok(denied("ambiguous_process_rule"));
                                 }
-                                selected=Some(binding);
+                                selected = Some(binding);
                             }
                         }
                     }
-                    let Some(binding)=selected else{return Ok(denied("rule_not_found"));
+                    let Some(binding) = selected else {
+                        return Ok(denied("rule_not_found"));
                     };
-                    return binding.server.call_tool(request,ctx).await;
+                    return binding.server.call_tool(request, ctx).await;
                 }
             }
         }
-        if request.name.as_ref()=="resource" {
-            if args.and_then(|a|a.get("action")).and_then(Value::as_str)==Some("bind") {
-                let Some(execution)=args.and_then(|a|a.get("execution_ref")).and_then(Value::as_str) else{return Ok(denied("execution_ref_required"));
+        if request.name.as_ref() == "resource" {
+            if args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("bind") {
+                let Some(execution) = args
+                    .and_then(|a| a.get("execution_ref"))
+                    .and_then(Value::as_str)
+                else {
+                    return Ok(denied("execution_ref_required"));
                 };
-                let Some(process)=&self.primary().process else{return Ok(denied("process_runtime_not_configured"));
+                let Some(process) = &self.primary().process else {
+                    return Ok(denied("process_runtime_not_configured"));
                 };
-                let Some(session)=process.execution_session(&self.primary().policy.principal.0,execution)
-                    .map_err(|_|unavailable())? else{return Ok(denied("execution_unavailable"));
+                let Some(session) = process
+                    .execution_session(&self.primary().policy.principal.0, execution)
+                    .map_err(|_| unavailable())?
+                else {
+                    return Ok(denied("execution_unavailable"));
                 };
-                let Ok(binding)=self.by_session(&session) else{return Ok(denied("session_unavailable"));
+                let Ok(binding) = self.by_session(&session) else {
+                    return Ok(denied("session_unavailable"));
                 };
-                return binding.server.call_tool(request,ctx).await;
+                return binding.server.call_tool(request, ctx).await;
             }
             // All configured owners share one launcher-pinned resource authority
             // and one authenticated principal (validated by serve).
-            return self.primary().server.call_tool(request,ctx).await;
+            return self.primary().server.call_tool(request, ctx).await;
         }
         // A completion callback routes only through its exact registered child.
         // The selected authority verifies the rule's parent/child binding.
         if request.name.as_ref() == "automation"
-            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("reconcile") {
-            let Some(child) = args.and_then(|a| a.get("child_ref")).and_then(Value::as_str) else {
+            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("reconcile")
+        {
+            let Some(child) = args
+                .and_then(|a| a.get("child_ref"))
+                .and_then(Value::as_str)
+            else {
                 return Ok(denied("child_binding_required"));
             };
-            let Ok(binding) = self.by_session(child) else { return Ok(denied("session_unavailable")); };
+            let Ok(binding) = self.by_session(child) else {
+                return Ok(denied("session_unavailable"));
+            };
             return binding.server.call_tool(request, ctx).await;
         }
         if herder::mcp::catalog::COORDINATION_TOOLS.contains(&request.name.as_ref()) {
             return self.primary().server.call_tool(request, ctx).await;
         }
         // Only these read operations may fan out. Mutations never probe adapters.
-        let action = args.and_then(|a| a.get("action")).and_then(Value::as_str).unwrap_or("");
+        let action = args
+            .and_then(|a| a.get("action"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if request.name.as_ref() == "session" && action == "context" {
             // A shared account can invoke this core from several conversations.
             // Neither the first configured profile nor a previous registration
@@ -379,13 +515,21 @@ impl ServerHandler for MultiOwner {
                 "correction":"Register the exact native session and pass its session_ref to session.context."
             })).into());
         }
-        let indexed = request.name.as_ref()=="agent_herder_search" || request.name.as_ref()=="search" &&
-            (action=="indexed" || args.is_some_and(|a|a.contains_key("mode") || a.get("scope")==Some(&json!("indexed"))));
+        let indexed = request.name.as_ref() == "agent_herder_search"
+            || request.name.as_ref() == "search"
+                && (action == "indexed"
+                    || args.is_some_and(|a| {
+                        a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
+                    }));
         let field = match (request.name.as_ref(), action) {
             _ if indexed => "results",
-            ("discover", "nodes") => "nodes", ("discover", "instances") => "instances",
-            ("discover", "projects") => "projects", ("sessions", "list") => "sessions",
-            ("search", "search") => "hits", ("automation", "list") => "rules", _ => return Ok(denied("instance_or_session_required")),
+            ("discover", "nodes") => "nodes",
+            ("discover", "instances") => "instances",
+            ("discover", "projects") => "projects",
+            ("sessions", "list") => "sessions",
+            ("search", "search") => "hits",
+            ("automation", "list") => "rules",
+            _ => return Ok(denied("instance_or_session_required")),
         };
         let node = args.and_then(|a| a.get("node_ref")).and_then(Value::as_str);
         let mut rows = Vec::new();
@@ -393,63 +537,134 @@ impl ServerHandler for MultiOwner {
         let mut complete = true;
         let mut total_hits = 0u64;
         let mut has_more = false;
-        let reads = self.bindings.iter()
-            .filter(|binding| node.is_none_or(|node| node == binding.instance.node.0) && (!indexed || matches!(binding.harness.as_str(),"codex"|"zcode"|"opencode")))
+        let reads = self
+            .bindings
+            .iter()
+            .filter(|binding| {
+                node.is_none_or(|node| node == binding.instance.node.0)
+                    && (!indexed
+                        || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
+            })
             .map(|binding| {
                 let call = binding.server.call_tool(request.clone(), ctx.clone());
                 async move { (binding, call.await) }
             });
+        let mut failed_sources = Vec::new();
         for (binding, result) in futures_util::future::join_all(reads).await {
             let result = result?;
-            let CallToolResponse::Complete(result) = result else { return Err(unavailable()); };
+            let CallToolResponse::Complete(result) = result else {
+                return Err(unavailable());
+            };
             if result.is_error == Some(true) {
-                let code = result.structured_content.as_ref()
-                    .and_then(|error| error.get("code")).and_then(Value::as_str);
+                let code = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|error| error.get("code"))
+                    .and_then(Value::as_str);
+                // One unreachable or busy instance must not discard the other
+                // instances' verified data. Its failure stays visible.
                 if owner_fleet::optional_read_error(code) {
                     complete = false;
-                    sources.push(owner_fleet::unavailable_source(binding,code.unwrap_or("source_unavailable")));
+                    failed_sources.push(owner_fleet::unavailable_source(
+                        binding,
+                        code.unwrap_or("source_unavailable"),
+                    ));
                     continue;
                 }
                 return Ok(result.into());
             }
-            let Some(data) = result.structured_content else { return Err(unavailable()); };
-            let Some(items) = data.get(field).and_then(Value::as_array) else { return Err(unavailable()); };
-            for item in items { if !rows.contains(item) { rows.push(item.clone()); } }
-            complete &= binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
+            let Some(data) = result.structured_content else {
+                return Err(unavailable());
+            };
+            let Some(items) = data.get(field).and_then(Value::as_array) else {
+                return Err(unavailable());
+            };
+            for item in items {
+                if !rows.contains(item) {
+                    rows.push(item.clone());
+                }
+            }
+            complete &=
+                binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
+        // Every source failed: report the concrete reason instead of an empty
+        // result that would look like an empty fleet.
+        if sources.is_empty() && !failed_sources.is_empty() {
+            return Ok(CallToolResult::structured_error(json!({
+                "code":"fleet_read_unavailable","effect":"none","sources":failed_sources,
+                "message":"No configured instance returned a verified read result.",
+            }))
+            .into());
+        }
+        sources.extend(failed_sources);
         let mut value = json!({"complete":complete,"next_cursor":null,"scope":"configured_owner_instances", "sources":sources});
         if field == "rules" {
-            let process_rows: Vec<_> = rows.iter()
+            let process_rows: Vec<_> = rows
+                .iter()
                 .filter(|row| row.get("kind").and_then(Value::as_str) == Some("process_completion"))
-                .cloned().collect();
-            value["process_gauges"] = json!(
-                herder::application::process_diagnostics::list_gauges(&process_rows, complete));
+                .cloned()
+                .collect();
+            value["process_gauges"] = json!(herder::application::process_diagnostics::list_gauges(
+                &process_rows,
+                complete
+            ));
         }
         value[field] = json!(rows);
         if indexed {
-            let limit=args.and_then(|a|a.get("limit")).and_then(Value::as_u64).unwrap_or(12) as usize;
-            let all=value["results"].as_array().unwrap();
-            let mut results=Vec::new();
-            for source in ["exact","semantic"] {
-                let mut stage:Vec<_>=all.iter().filter(|r|r["source"]==source).cloned().collect();
-                stage.sort_by(|a,b| b["score"].as_f64().partial_cmp(&a["score"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-                if stage.len()>limit {has_more=true;complete=false;}
+            let limit = args
+                .and_then(|a| a.get("limit"))
+                .and_then(Value::as_u64)
+                .unwrap_or(12) as usize;
+            let all = value["results"].as_array().unwrap();
+            let mut results = Vec::new();
+            for source in ["exact", "semantic"] {
+                let mut stage: Vec<_> = all
+                    .iter()
+                    .filter(|r| r["source"] == source)
+                    .cloned()
+                    .collect();
+                stage.sort_by(|a, b| {
+                    b["score"]
+                        .as_f64()
+                        .partial_cmp(&a["score"].as_f64())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                if stage.len() > limit {
+                    has_more = true;
+                    complete = false;
+                }
                 results.extend(stage.into_iter().take(limit));
             }
-            value["mode"]=args.and_then(|a|a.get("mode")).cloned().unwrap_or(json!("hybrid"));
-            if value["mode"]!="exact" {
-                value["semantic"]=json!(if sources.iter().any(|r|r.get("error").is_some() || r["result"]["semantic"]=="unavailable") {"unavailable"}else{"available"});
+            value["mode"] = args
+                .and_then(|a| a.get("mode"))
+                .cloned()
+                .unwrap_or(json!("hybrid"));
+            if value["mode"] != "exact" {
+                value["semantic"] = json!(if sources
+                    .iter()
+                    .any(|r| r.get("error").is_some() || r["result"]["semantic"] == "unavailable")
+                {
+                    "unavailable"
+                } else {
+                    "available"
+                });
             }
-            value["hits"]=json!(results.iter().map(|r|json!({"session_ref":r["session_ref"],"excerpt":r["excerpt"]})).collect::<Vec<_>>());
-            value["results"]=json!(results);
-            value["complete"]=json!(complete);
+            value["hits"] = json!(
+                results
+                    .iter()
+                    .map(|r| json!({"session_ref":r["session_ref"],"excerpt":r["excerpt"]}))
+                    .collect::<Vec<_>>()
+            );
+            value["results"] = json!(results);
+            value["complete"] = json!(complete);
         }
         if field == "hits" || indexed {
-            value["total_hits"] = json!(total_hits); value["has_more"] = json!(has_more);
-            value["coverage"] = json!(if complete {"complete"} else {"partial"});
+            value["total_hits"] = json!(total_hits);
+            value["has_more"] = json!(has_more);
+            value["coverage"] = json!(if complete { "complete" } else { "partial" });
         }
         Ok(CallToolResult::structured(value).into())
     }
@@ -463,62 +678,106 @@ impl ServerHandler for MultiOwner {
         }
         let mut owner = None;
         for binding in self.bindings.iter() {
-            if binding.server.has_task(&request.task_id).map_err(|_| unavailable())? {
-                if owner.is_some() { return Err(unavailable()); }
+            if binding
+                .server
+                .has_task(&request.task_id)
+                .map_err(|_| unavailable())?
+            {
+                if owner.is_some() {
+                    return Err(unavailable());
+                }
                 owner = Some(binding);
             }
         }
-        owner.ok_or_else(unavailable)?.server.get_task(request, ctx).await
+        owner
+            .ok_or_else(unavailable)?
+            .server
+            .get_task(request, ctx)
+            .await
     }
 }
-pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
-    let principal = &profiles.first().ok_or("owner profiles required")?.owner.principal;
+async fn build_bindings(
+    profiles: Vec<OpenedOwner>,
+) -> Result<Vec<BoundOwner>, Box<dyn std::error::Error>> {
+    let principal = &profiles
+        .first()
+        .ok_or("owner profiles required")?
+        .owner
+        .principal;
     let mut instances = HashSet::new();
     // Validate the complete set before starting any adapter.
     for profile in &profiles {
-        let native_binding = profile.owner.is_extra_harness() || profile.owner.has_native_codex_binding()
+        let native_binding = profile.owner.is_extra_harness()
+            || profile.owner.has_native_codex_binding()
             || owner_launch::has_native_opencode_binding(&profile.owner);
         if &profile.owner.principal != principal
             || (!native_binding && !profile.owner.has_ahap_runner())
-            || !instances.insert(profile.owner.instance.clone()) {
-            return Err("multi-owner requires one principal and distinct AHAP instance refs".into(),
+            || !instances.insert(profile.owner.instance.clone())
+        {
+            return Err(
+                "multi-owner requires one principal and distinct AHAP instance refs".into(),
             );
         }
     }
-    let registry=Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
+    let registry =
+        Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
-    let pending = profiles.into_iter().map(|profile| {
-        let registry = registry.clone();
-        let runtime = runtime.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = if profile.owner.is_extra_harness() {
-                super::owner_unavailable::build(profile, registry)
-            } else if profile.owner.has_native_codex_binding() {
-                owner_launch::build_with_registry(profile, registry)
-            } else if owner_launch::has_native_opencode_binding(&profile.owner) {
-                runtime.block_on(owner_native_opencode::build(profile, registry))
-            } else {
-                owner_opencode::build_with_registry(profile, registry)
-            };
-            result.map_err(|error| error.to_string())
+    let pending = profiles
+        .into_iter()
+        .map(|profile| {
+            let registry = registry.clone();
+            let runtime = runtime.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = if profile.owner.is_extra_harness() {
+                    super::owner_unavailable::build(profile, registry)
+                } else if profile.owner.has_native_codex_binding() {
+                    owner_launch::build_with_registry(profile, registry)
+                } else if owner_launch::has_native_opencode_binding(&profile.owner) {
+                    runtime.block_on(owner_native_opencode::build(profile, registry))
+                } else {
+                    owner_opencode::build_with_registry(profile, registry)
+                };
+                result.map_err(|error| error.to_string())
+            })
         })
-    }).collect::<Vec<_>>();
+        .collect::<Vec<_>>();
     // Join every startup before propagating a static configuration failure.
     let results = futures_util::future::join_all(pending).await;
     let mut bindings = Vec::with_capacity(results.len());
     let mut nodes = std::collections::HashMap::new();
     for result in results {
         let mut binding = result??;
-        let slots = nodes.entry(canonical_host_id(&binding.instance.node.0).to_owned())
+        let slots = nodes
+            .entry(canonical_host_id(&binding.instance.node.0).to_owned())
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(8)));
         binding.server.set_node_slots(slots.clone());
         bindings.push(binding);
     }
-    registry.configure(bindings.iter().map(|b|b.source.clone()).collect())?;
-    herder::application::scoped_stop::automation_driver::start(bindings.iter().map(BoundOwner::driver_owner).collect(),
+    registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
+    herder::application::scoped_stop::automation_driver::start(
+        bindings.iter().map(BoundOwner::driver_owner).collect(),
     )?;
+    Ok(bindings)
+}
+
+pub async fn build_http(
+    profiles: Vec<OpenedOwner>,
+) -> Result<(Arc<impl ServerHandler>, Arc<ScopedTaskServer>), Box<dyn std::error::Error>> {
+    let bindings = Arc::new(build_bindings(profiles).await?);
+    let primary = bindings
+        .iter()
+        .find(|binding| binding.adapter_available)
+        .unwrap_or(&bindings[0])
+        .server
+        .clone();
+    super::owner_callbacks::start(Arc::downgrade(&bindings));
+    Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary)))
+}
+
+pub async fn serve(profiles: Vec<OpenedOwner>) -> Result<(), Box<dyn std::error::Error>> {
+    let bindings = build_bindings(profiles).await?;
     serve_bindings(bindings).await
 }
 pub(super) async fn serve_bindings(

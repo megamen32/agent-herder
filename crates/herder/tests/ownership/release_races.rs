@@ -1,8 +1,12 @@
 use crate::domain::address::{Authorization, NodeRef};
-use crate::domain::resource::{ResourceClaim, ResourceDescriptor, ResourceKind, ResourceRef, ResourceScope};
+use crate::domain::resource::{
+    ResourceClaim, ResourceDescriptor, ResourceKind, ResourceRef, ResourceScope,
+};
 use crate::ownership::claim;
-use crate::ownership::manifest::{AuthorityRoute, ResourceMarker, StorageAuthority, StorageId, StorageMarker};
-use crate::ownership::release_receipt::{self, spawn_admitted, ReceiptStatus};
+use crate::ownership::manifest::{
+    AuthorityRoute, ResourceMarker, StorageAuthority, StorageId, StorageMarker,
+};
+use crate::ownership::release_receipt::{self, ReceiptStatus, spawn_admitted};
 use crate::ownership::release_runner::TargetExecutionLock;
 use std::fs;
 use std::process::Command;
@@ -84,12 +88,8 @@ fn rejects_admitted_effect_after_owner_changes_before_spawn() {
         request(&resource_ref, "principal-old", old_claim_id),
     )
     .unwrap();
-    let lock = TargetExecutionLock::acquire(
-        &authority,
-        &resource_ref,
-        Authorization::Authorized,
-    )
-    .unwrap();
+    let lock =
+        TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized).unwrap();
     let admission = release_receipt::admit(
         &authority,
         &lock,
@@ -129,22 +129,22 @@ fn rejects_admitted_effect_after_owner_changes_before_spawn() {
         .unwrap();
         released_tx.send(()).unwrap();
     });
-    assert!(released_rx
-        .recv_timeout(std::time::Duration::from_millis(50))
-        .is_err());
+    assert!(
+        released_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
     drop(lock);
     // The worker is intentionally serialized behind the target lock. Keep the
     // wait bounded, but leave enough room for the full parallel Rust suite to
     // schedule the release thread after the lock is dropped.
-    released_rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    released_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
     release_worker.join().unwrap();
 
-    let replacement_lock = TargetExecutionLock::acquire(
-        &authority,
-        &resource_ref,
-        Authorization::Authorized,
-    )
-    .unwrap();
+    let replacement_lock =
+        TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized).unwrap();
     assert_eq!(
         spawn_admitted(
             &authority,
@@ -187,12 +187,8 @@ fn confirmed_request_key_replays_as_readback_without_second_effect() {
         request(&resource_ref, "principal-a", claim_id),
     )
     .unwrap();
-    let lock = TargetExecutionLock::acquire(
-        &authority,
-        &resource_ref,
-        Authorization::Authorized,
-    )
-    .unwrap();
+    let lock =
+        TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized).unwrap();
     let first = release_receipt::admit(
         &authority,
         &lock,
@@ -222,13 +218,8 @@ fn confirmed_request_key_replays_as_readback_without_second_effect() {
     )
     .unwrap();
     assert!(child.wait().unwrap().success());
-    release_receipt::finish_under_lock(
-        &authority,
-        &lock,
-        request_key,
-        ReceiptStatus::Confirmed,
-    )
-    .unwrap();
+    release_receipt::finish_under_lock(&authority, &lock, request_key, ReceiptStatus::Confirmed)
+        .unwrap();
 
     let replay = release_receipt::admit(
         &authority,

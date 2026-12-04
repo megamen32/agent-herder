@@ -679,7 +679,7 @@ export class MinimaxCodeAdapter implements HarnessAdapter {
     if (!actorMatchesOrigin || options.steer === true || options.activeTurnOnly === true || options.images?.length
       || !options.inputId || !claim || claim.inputId !== options.inputId || claim.jobId !== expectedJob
       || !validDeliveryMode || !validPolicy || !/^[a-f0-9]{64}$/.test(claim.requestFingerprint) || !verifyDurableUserDeliveryClaim(claim, expectedClaim, options.message, options.images)
-      || (options.model && options.model !== "minimax/MiniMax-M3.1-Flash")) {
+      || (options.model && options.model !== "minimax/minimax-m4")) {
       return { ok: false, notSubmitted: true, error: "MiniMax Code idle delivery requires an exact durable queue claim" };
     }
 
@@ -718,7 +718,7 @@ export class MinimaxCodeAdapter implements HarnessAdapter {
     if (!entry) return { ok: false, notSubmitted: true, error: "MiniMax Code session is not present in the local session store" };
     const native = await this.toSession(entry);
     if (native.id !== id || native.hostId !== localSessionHostId() || native.harness !== "minimax-code"
-      || native.model !== "minimax/MiniMax-M3.1-Flash") {
+      || native.model !== "minimax/minimax-m4") {
       return { ok: false, notSubmitted: true, error: "MiniMax Code native target identity or persisted model changed" };
     }
     // Recheck the exact target and lease after slower local-store reads, just
@@ -744,7 +744,7 @@ export class MinimaxCodeAdapter implements HarnessAdapter {
     }
     const body = result.body as { sessionId?: string; turnId?: string; status?: string; model?: { providerId?: string; modelId?: string; providerKind?: string } };
     if (body.sessionId !== id || !body.turnId || body.status !== "succeeded"
-      || body.model?.providerId !== "minimax" || body.model.modelId !== "MiniMax-M3.1-Flash" || body.model.providerKind !== "minimax-managed") {
+      || body.model?.providerId !== "minimax" || body.model.modelId !== "minimax-m4" || body.model.providerKind !== "minimax-managed") {
       return { ok: false, admissionUnknown: true, nonRetryable: true, inputId: options.inputId, error: "MiniMax Code CLI receipt did not prove the exact native session and model; do not retry" };
     }
     return { ok: true, admitted: true, admission: "accepted", turnId: body.turnId, inputId: options.inputId };

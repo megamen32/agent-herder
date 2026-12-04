@@ -27,8 +27,9 @@ fn probe_tool() -> Tool {
 
 impl ServerHandler for WireProbe {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("herder-wire-probe", env!("CARGO_PKG_VERSION")))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
+            Implementation::new("herder-wire-probe", env!("CARGO_PKG_VERSION")),
+        )
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
@@ -57,8 +58,15 @@ impl ServerHandler for WireProbe {
         if request.name != "wire_probe" {
             return Err(ErrorData::invalid_params("Unknown probe tool", None));
         }
-        if request.arguments.as_ref().is_some_and(|args| !args.is_empty()) {
-            return Err(ErrorData::invalid_params("wire_probe takes no arguments", None));
+        if request
+            .arguments
+            .as_ref()
+            .is_some_and(|args| !args.is_empty())
+        {
+            return Err(ErrorData::invalid_params(
+                "wire_probe takes no arguments",
+                None,
+            ));
         }
         Ok(CallToolResult::structured(json!({"probe": "ok"})).into())
     }
@@ -66,6 +74,10 @@ impl ServerHandler for WireProbe {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    WireProbe.serve(rmcp::transport::stdio()).await?.waiting().await?;
+    WireProbe
+        .serve(rmcp::transport::stdio())
+        .await?
+        .waiting()
+        .await?;
     Ok(())
 }

@@ -40,7 +40,12 @@ impl ZcodeCreateTransport for ZcodeConnection {
 
     async fn create_session(&mut self, args: Value) -> Result<Value, ZcodeConnectionError> {
         Ok(self
-            .request("zcode-agent", "createSession", json!([args]), CREATE_TIMEOUT)
+            .request(
+                "zcode-agent",
+                "createSession",
+                json!([args]),
+                CREATE_TIMEOUT,
+            )
             .await?
             .payload)
     }
@@ -90,7 +95,9 @@ pub async fn create_once<T: ZcodeCreateTransport>(
         .get("session")
         .and_then(|session| session.get("sessionId"))
         .and_then(Value::as_str)
-        .filter(|id| !id.trim().is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control))
+        .filter(|id| {
+            !id.trim().is_empty() && id.len() <= 4096 && !id.chars().any(char::is_control)
+        })
     else {
         // A response without a valid ID may still follow a successful create.
         return NativeCreateOutcome::Unknown;
@@ -130,7 +137,14 @@ pub async fn create_on_instance(
             };
         }
     };
-    create_once(&instance, workspace_path, request_key, specification, &mut connection).await
+    create_once(
+        &instance,
+        workspace_path,
+        request_key,
+        specification,
+        &mut connection,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -181,9 +195,18 @@ mod tests {
     #[tokio::test]
     async fn one_matching_create_response_returns_exact_id_and_never_sends_specification() {
         let mut transport = fake(Ok(json!({"session":{"sessionId":"native-exact-42"}})));
-        let outcome = create_once(&instance(), "/workspace/project", "request-42", "task text", &mut transport).await;
-        assert!(matches!(outcome, NativeCreateOutcome::Confirmed { ref native_session_id, ref request_key, .. }
-            if native_session_id == "native-exact-42" && request_key == "request-42"));
+        let outcome = create_once(
+            &instance(),
+            "/workspace/project",
+            "request-42",
+            "task text",
+            &mut transport,
+        )
+        .await;
+        assert!(
+            matches!(outcome, NativeCreateOutcome::Confirmed { ref native_session_id, ref request_key, .. }
+            if native_session_id == "native-exact-42" && request_key == "request-42")
+        );
         assert_eq!(transport.creates.get(), 1);
         let args = transport.args.unwrap();
         assert_eq!(args["persistence"], "deferred");
@@ -192,15 +215,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_request_is_definitely_not_sent_and_unknown_after_possible_write_is_not_retried() {
+    async fn invalid_request_is_definitely_not_sent_and_unknown_after_possible_write_is_not_retried()
+     {
         let mut invalid = fake(Ok(json!({"session":{"sessionId":"must-not-exist"}})));
-        assert!(matches!(create_once(&instance(), "relative", "key", "task", &mut invalid).await,
-            NativeCreateOutcome::DefinitelyNotSent { .. }));
+        assert!(matches!(
+            create_once(&instance(), "relative", "key", "task", &mut invalid).await,
+            NativeCreateOutcome::DefinitelyNotSent { .. }
+        ));
         assert_eq!(invalid.creates.get(), 0);
 
         let mut uncertain = fake(Err(ZcodeConnectionError::OutcomeUnknown));
-        assert!(matches!(create_once(&instance(), "/workspace", "key", "task", &mut uncertain).await,
-            NativeCreateOutcome::Unknown));
+        assert!(matches!(
+            create_once(&instance(), "/workspace", "key", "task", &mut uncertain).await,
+            NativeCreateOutcome::Unknown
+        ));
         assert_eq!(uncertain.creates.get(), 1);
     }
 
@@ -208,8 +236,10 @@ mod tests {
     async fn initialization_failure_is_definitely_not_sent() {
         let mut transport = fake(Ok(json!({"session":{"sessionId":"must-not-exist"}})));
         transport.init_result = Err(ZcodeConnectionError::ServerUnavailable);
-        assert!(matches!(create_once(&instance(), "/workspace", "key", "task", &mut transport).await,
-            NativeCreateOutcome::DefinitelyNotSent { .. }));
+        assert!(matches!(
+            create_once(&instance(), "/workspace", "key", "task", &mut transport).await,
+            NativeCreateOutcome::DefinitelyNotSent { .. }
+        ));
         assert_eq!(transport.creates.get(), 0);
     }
 }

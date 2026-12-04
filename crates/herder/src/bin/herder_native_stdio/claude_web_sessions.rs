@@ -3,13 +3,14 @@
 //! Authentication is deliberately loaded inside this owner boundary. The
 //! token is never included in an error or returned value.
 use reqwest::Client;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 
 const API: &str = "https://api.anthropic.com/v1/sessions";
 
 fn access_token(config_dir: &Path) -> Result<String, &'static str> {
-    let bytes = std::fs::read(config_dir.join(".credentials.json")).map_err(|_| "cloud_credentials_unavailable")?;
+    let bytes = std::fs::read(config_dir.join(".credentials.json"))
+        .map_err(|_| "cloud_credentials_unavailable")?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| "cloud_credentials_invalid")?;
     value["claudeAiOauth"]["accessToken"]
         .as_str()
@@ -28,15 +29,22 @@ fn project_root(row: &Value) -> bool {
     row["parent_session_id"].is_null()
         && (row["project_id"].as_str().is_some_and(|id| !id.is_empty())
             || row["origin"] == "claude-in-hearth"
-            || row["title"].as_str().is_some_and(|title| title.starts_with("Project coordinator (")))
+            || row["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("Project coordinator (")))
 }
 
 fn project_name(row: &Value) -> Option<&str> {
-    row["project_name"].as_str().or_else(|| row["project"]["name"].as_str())
+    row["project_name"]
+        .as_str()
+        .or_else(|| row["project"]["name"].as_str())
 }
 
 fn normalize(row: Value) -> Value {
-    let id = row["id"].as_str().or_else(|| row["session_id"].as_str()).unwrap_or_default();
+    let id = row["id"]
+        .as_str()
+        .or_else(|| row["session_id"].as_str())
+        .unwrap_or_default();
     let parent = row["parent_session_id"].as_str();
     let coordinator = project_root(&row);
     let mut result = json!({
@@ -68,12 +76,24 @@ pub(super) async fn list() -> Result<Value, &'static str> {
         .bearer_auth(token)
         .header("anthropic-version", "2023-06-01")
         .header("anthropic-beta", "ccr-byoc-2025-07-29")
-        .send().await.map_err(|_| "cloud_sessions_unavailable")?;
-    if !response.status().is_success() { return Err("cloud_sessions_unavailable"); }
-    let body: Value = response.json().await.map_err(|_| "cloud_sessions_invalid")?;
-    let rows = body["data"].as_array().or_else(|| body.as_array()).ok_or("cloud_sessions_invalid")?;
+        .send()
+        .await
+        .map_err(|_| "cloud_sessions_unavailable")?;
+    if !response.status().is_success() {
+        return Err("cloud_sessions_unavailable");
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| "cloud_sessions_invalid")?;
+    let rows = body["data"]
+        .as_array()
+        .or_else(|| body.as_array())
+        .ok_or("cloud_sessions_invalid")?;
     let sessions: Vec<Value> = rows.iter().cloned().map(normalize).collect();
-    Ok(json!({"sessions": sessions, "next_cursor": body["next_page"], "complete": body["has_more"] != true, "source":"claude-web-api"}))
+    Ok(
+        json!({"sessions": sessions, "next_cursor": body["next_page"], "complete": body["has_more"] != true, "source":"claude-web-api"}),
+    )
 }
 
 #[cfg(test)]
@@ -81,10 +101,13 @@ mod tests {
     use super::*;
     #[test]
     fn projects_become_coordinators_and_threads_keep_parent() {
-        let coordinator = normalize(json!({"id":"session_root","project_id":"p","project_name":"Demo"}));
+        let coordinator =
+            normalize(json!({"id":"session_root","project_id":"p","project_name":"Demo"}));
         assert_eq!(coordinator["kind"], "project_coordinator");
         assert_eq!(coordinator["title"], "Project coordinator (\"Demo\")");
-        let thread = normalize(json!({"id":"session_thread","project_id":"p","parent_session_id":"session_root"}));
+        let thread = normalize(
+            json!({"id":"session_thread","project_id":"p","parent_session_id":"session_root"}),
+        );
         assert_eq!(thread["parentSessionId"], "session_root");
         assert_eq!(thread["kind"], "project_thread");
     }

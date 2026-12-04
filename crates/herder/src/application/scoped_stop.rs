@@ -3,12 +3,13 @@
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("scoped HumanStop gate requires supported Unix inode semantics");
 
-#[path = "../adapters/zcode/control.rs"]
-pub mod zcode_queue;
 pub mod archive;
 pub mod attribution;
 pub mod automation;
 pub mod automation_driver;
+mod codex_cloud;
+mod codex_cloud_accounts;
+mod codex_cloud_provision;
 pub mod create_prompt;
 pub mod create_recovery;
 pub mod create_task;
@@ -18,9 +19,6 @@ pub mod mcp_deliver;
 pub mod mcp_read;
 pub mod mcp_stop;
 pub mod mcp_task;
-mod codex_cloud;
-mod codex_cloud_accounts;
-mod codex_cloud_provision;
 pub mod mcp_task_server;
 pub mod migration_quarantine;
 pub mod process_automation;
@@ -33,6 +31,8 @@ pub mod task_grants;
 pub mod task_reconcile;
 pub mod wait_automation;
 mod wait_sources;
+#[path = "../adapters/zcode/control.rs"]
+pub mod zcode_queue;
 pub use wait_sources::{NativeTurn, NativeTurnStatus};
 
 use crate::auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource};
@@ -40,8 +40,8 @@ use crate::domain::address::SessionRef;
 use crate::{
     application::{
         reconcile::{
-            DurableDispatch, ReceiptBinding, StoreReceipt, StoredReceipt,
-            create_payload_binding, dispatch_payload_binding_with_sender, load_native_receipt,
+            DurableDispatch, ReceiptBinding, StoreReceipt, StoredReceipt, create_payload_binding,
+            dispatch_payload_binding_with_sender, load_native_receipt,
             store_native_receipt_with_sender,
         },
         target_gate::{PinnedTargetGateGuard, acquire_pinned, acquire_pinned_wait},
@@ -50,9 +50,7 @@ use crate::{
     store::Writer,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use std::{
-    os::unix::fs::MetadataExt,
-    path::PathBuf};
+use std::{os::unix::fs::MetadataExt, path::PathBuf};
 
 /// Synchronous and bounded native write+admission. Returning guarantees that
 /// this call has no surviving delegated writer. A timeout/disconnect after a
@@ -91,6 +89,12 @@ pub trait BoundedNativeHandoff {
     }
     fn codex_turn_settings(&self) -> bool {
         false
+    }
+
+    /// The mode this adapter prefers when the caller did not name a supported
+    /// one. Trusted composition, never an MCP argument.
+    fn preferred_delivery_mode(&self) -> Option<crate::domain::adapter::SendMode> {
+        None
     }
 
     fn check_attachment_support(&self, payload: SendPayload<'_>) -> Result<(), GateError> {
@@ -200,10 +204,15 @@ pub struct CodexCreateOptions {
 }
 
 impl CodexCreateOptions {
-    fn payload_hash(&self, instance: &crate::domain::address::InstanceRef, payload: SendPayload<'_>,
+    fn payload_hash(
+        &self,
+        instance: &crate::domain::address::InstanceRef,
+        payload: SendPayload<'_>,
     ) -> String {
         let legacy = create_payload_binding(instance, payload);
-        if *self == Self::default() { return legacy; }
+        if *self == Self::default() {
+            return legacy;
+        }
         let encoded = serde_json::to_vec(&(legacy, self)).expect("serializable create options");
         crate::application::reconcile::binding_hash("create-v1:", &encoded)
     }
@@ -218,11 +227,15 @@ pub trait BoundedFreshRootCreate {
         crate::domain::adapter::SendMode::Start
     }
     fn instance(&self) -> &crate::domain::address::InstanceRef;
-    fn create_root_with_options(&self, key: &str, specification: &str, options: &CodexCreateOptions,
-    )
-        -> Result<crate::domain::address::SessionAddress, SubmitError> {
+    fn create_root_with_options(
+        &self,
+        key: &str,
+        specification: &str,
+        options: &CodexCreateOptions,
+    ) -> Result<crate::domain::address::SessionAddress, SubmitError> {
         if *options != CodexCreateOptions::default() {
-            return Err(SubmitError::DefinitelyNotSent { reason: "unsupported create options".into(),
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "unsupported create options".into(),
             });
         }
         self.create_root_bounded(key, specification)
@@ -277,15 +290,22 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         }
         let migration_epoch = match std::env::var("AGENT_HERDER_MIGRATION_EPOCH") {
-            Ok(value) if !value.is_empty() && value.len() <= 128 && value.trim() == value
-                && !value.chars().any(char::is_control) =>
+            Ok(value)
+                if !value.is_empty()
+                    && value.len() <= 128
+                    && value.trim() == value
+                    && !value.chars().any(char::is_control) =>
             {
                 Some(value)
             }
             Err(std::env::VarError::NotPresent) => None,
             _ => return Err(GateError::Invalid),
         };
-        Ok(Self { db, gate, generation, migration_epoch,
+        Ok(Self {
+            db,
+            gate,
+            generation,
+            migration_epoch,
             caller_session: None,
         })
     }
@@ -309,11 +329,67 @@ impl ScopedAuthority {
         self
     }
 
+    /// How long the first durable claim of an intent waits for a legitimately
+    /// contended gate before the delivery is refused as `scope_busy`. A burst
+    /// of parallel operations queues behind each other here.
+    const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    /// How long the phases after the admission wait for the gate. The intent
+    /// is already claimed, so the operation continues instead of failing.
+    const CONTENTION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     fn lock(&self) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         self.lock_inner(false)
     }
     fn lock_wait(&self) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         self.lock_inner(true)
+    }
+    /// Wait a bounded time for the exclusive gate instead of failing at once.
+    /// Concurrent operations on the same instance queue behind each other
+    /// rather than reporting a false unknown outcome.
+    pub fn lock_bounded(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            match self.lock_inner(false) {
+                Err(GateError::Busy) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => return other,
+            }
+        }
+    }
+    /// A read snapshot of the pinned authoritative store. It never takes the
+    /// exclusive write gate, so one adapter inside a native handoff cannot make
+    /// an unrelated session unreadable. The pinned gate and database identity
+    /// are still verified exactly as for a write.
+    pub fn read_snapshot(&self) -> Result<Writer, GateError> {
+        let gm = std::fs::symlink_metadata(&self.gate).map_err(|_| GateError::Unavailable)?;
+        let dm = std::fs::symlink_metadata(&self.db).map_err(|_| GateError::Unavailable)?;
+        let db_parent = self.db.parent().and_then(|path| path.canonicalize().ok());
+        let gate_parent = self.gate.parent().and_then(|path| path.canonicalize().ok());
+        if !dm.is_file()
+            || dm.nlink() != 1
+            || dm.mode() & 0o077 != 0
+            || dm.uid() != gm.uid()
+            || db_parent.is_none()
+            || db_parent != gate_parent
+        {
+            return Err(GateError::Unavailable);
+        }
+        let writer = Writer::open_read_only(&self.db).map_err(|_| GateError::Unavailable)?;
+        let row: Option<(String,i64,i64,i64,i64)> = writer.connection().query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|_| GateError::Unavailable)?;
+        let expected = (
+            self.generation.clone(),
+            i64::try_from(gm.dev()).map_err(|_| GateError::Unavailable)?,
+            i64::try_from(gm.ino()).map_err(|_| GateError::Unavailable)?,
+            i64::try_from(dm.dev()).map_err(|_| GateError::Unavailable)?,
+            i64::try_from(dm.ino()).map_err(|_| GateError::Unavailable)?,
+        );
+        if row != Some(expected) {
+            return Err(GateError::Unavailable);
+        }
+        Ok(writer)
     }
     fn lock_inner(&self, wait: bool) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         let gm = std::fs::symlink_metadata(&self.gate).map_err(|_| GateError::Unavailable)?;
@@ -370,7 +446,14 @@ impl ScopedAuthority {
         generations: &G,
         request: crate::application::target::CreateRequest<'_>,
     ) -> Result<crate::application::target::CreateResult, GateError> {
-        self.create_bound_root(identity, grants, control, issuer, generations, &request.into_payload_request(), &CodexCreateOptions::default(),
+        self.create_bound_root(
+            identity,
+            grants,
+            control,
+            issuer,
+            generations,
+            &request.into_payload_request(),
+            &CodexCreateOptions::default(),
         )
     }
 
@@ -410,7 +493,7 @@ impl ScopedAuthority {
         if request.request_key.is_empty() || specification.is_empty() {
             return Err(GateError::Invalid);
         }
-        let (gate, mut writer) = self.lock()?;
+        let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
         let held: bool = writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='global' AND released_at IS NULL) OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",[],|r|r.get(0)).map_err(|_|GateError::Store)?;
         if held {
             return Err(GateError::Invalid);
@@ -423,12 +506,22 @@ impl ScopedAuthority {
             params![principal.id.0, target, request.request_key], |r| r.get(0),
         ).optional().map_err(|_| GateError::Store)?;
         if let Some(existing) = existing {
-            return if existing == payload { Ok(CreateResult::Existing) } else { Err(GateError::IdempotencyConflict) };
+            return if existing == payload {
+                Ok(CreateResult::Existing)
+            } else {
+                Err(GateError::IdempotencyConflict)
+            };
         }
         if migration_quarantine::check_locked(
-            writer.connection(), &self.generation, self.migration_epoch.as_deref(),
-            instance, None, Some(request.request_key),
-        )?.blocked {
+            writer.connection(),
+            &self.generation,
+            self.migration_epoch.as_deref(),
+            instance,
+            None,
+            Some(request.request_key),
+        )?
+        .blocked
+        {
             return Err(GateError::Invalid);
         }
         let intent = NewCreateLineageIntent {
@@ -482,9 +575,17 @@ impl ScopedAuthority {
         {
             return Ok(CreateResult::Existing);
         }
-        let address = match control.create_root_with_options(request.request_key, specification.text, options,
-        )
-        {
+        // The durable intent is claimed above. Release the canonical gate for
+        // the native creation: a slow create must not serialize every other
+        // session behind it, and a lost answer stays recoverable through the
+        // claimed intent and its request key.
+        drop(writer);
+        drop(gate);
+        let created =
+            control.create_root_with_options(request.request_key, specification.text, options);
+        // Re-acquire the gate to commit the mapping of the created session.
+        let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+        let address = match created {
             Err(SubmitError::DefinitelyNotSent { reason }) => {
                 writer
                     .mark_create_rejected(&intent, &reason)
@@ -559,20 +660,29 @@ impl ScopedAuthority {
         session: &SessionRef,
         instance: &crate::domain::address::InstanceRef,
     ) -> Result<bool, GateError> {
-        identity.authorize(grants, &PrivateResource::Session(session.clone()), Action::Read,
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Session(session.clone()),
+                Action::Read,
             )
             .map_err(|_| GateError::Invalid)?;
-        let (_gate, writer) = self.lock()?;
+        let writer = self.read_snapshot()?;
         use crate::application::target::SessionRegistry;
-        let address = writer.resolve(session).map_err(|_| GateError::Store)?
+        let address = writer
+            .resolve(session)
+            .map_err(|_| GateError::Store)?
             .ok_or(GateError::Unavailable)?;
-        if address.instance != *instance { return Err(GateError::Invalid); }
+        if address.instance != *instance {
+            return Err(GateError::Invalid);
+        }
         let scope_generation: Option<String> = writer.connection().query_row(
             "SELECT scope_generation FROM humanstop_sessions WHERE session_ref=?1 AND authority_generation=?2",
             params![session.0, self.generation], |row| row.get(0),
         ).optional().map_err(|_| GateError::Store)?;
         let scope_generation = scope_generation.ok_or(GateError::Unavailable)?;
-        let Caller::Principal(principal) = identity.caller() else { return Err(GateError::Invalid);
+        let Caller::Principal(principal) = identity.caller() else {
+            return Err(GateError::Invalid);
         };
         let principal_id = &principal.id.0;
         let binding = ReceiptBinding {
@@ -582,7 +692,11 @@ impl ScopedAuthority {
             request_key: "human-stop-read",
             address: &address,
         };
-        if !scope_identity_valid(writer.connection(), &binding, &scope_generation, &self.generation,
+        if !scope_identity_valid(
+            writer.connection(),
+            &binding,
+            &scope_generation,
+            &self.generation,
         )? {
             return Err(GateError::Unavailable);
         }
@@ -598,12 +712,12 @@ impl ScopedAuthority {
         action: Action,
     ) -> Result<(crate::domain::address::SessionAddress, String), GateError> {
         identity
-            .authorize(
-                grants,
-                &PrivateResource::Session(session.clone()),
-                action)
+            .authorize(grants, &PrivateResource::Session(session.clone()), action)
             .map_err(|_| GateError::Invalid)?;
-        let (_gate, writer) = self.lock()?;
+        // Resolving a binding is a read. It never contends with the exclusive
+        // write gate, so a slow adapter in a native handoff cannot make an
+        // unrelated session unreadable. The mutation rechecks under the gate.
+        let writer = self.read_snapshot()?;
         use crate::application::target::SessionRegistry;
         let address = writer
             .resolve(session)
@@ -615,7 +729,6 @@ impl ScopedAuthority {
         let scope: Option<String> = writer.connection().query_row("SELECT scope_generation FROM humanstop_sessions WHERE session_ref=?1 AND authority_generation=?2", params![session.0,self.generation], |r|r.get(0)).optional().map_err(|_|GateError::Store)?;
         Ok((address, scope.ok_or(GateError::Invalid)?))
     }
-
     /// Atomically prepare an intent only after exact scoped identity and hold
     /// checks. The subsequent claim and handoff each independently recheck.
     pub fn prepare(
@@ -659,7 +772,7 @@ impl ScopedAuthority {
     ) -> Result<Option<String>, GateError> {
         use crate::store::intents::{NewIntent, PrepareResult};
         authorize_session(identity, grants, b)?;
-        let (_gate, mut writer) = self.lock()?;
+        let (_gate, mut writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
         if plan.target != *b.address
             || !scope_allowed(writer.connection(), b, scope_generation, &self.generation)?
         {
@@ -712,7 +825,7 @@ impl ScopedAuthority {
         sender: Option<&crate::mcp::catalog::DeliveryPeer>,
     ) -> Result<bool, GateError> {
         authorize_session(identity, grants, b)?;
-        let (_gate, mut writer) = self.lock()?;
+        let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
         let tx = writer
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -740,7 +853,8 @@ impl ScopedAuthority {
         now: &str,
         control: &C,
     ) -> Result<DurableDispatch, GateError> {
-        self.handoff_with_sender(identity, grants, b, generation, plan, message, now, None, control,
+        self.handoff_with_sender(
+            identity, grants, b, generation, plan, message, now, None, control,
         )
     }
 
@@ -758,12 +872,18 @@ impl ScopedAuthority {
     ) -> Result<DurableDispatch, GateError> {
         let message = message.into();
         authorize_session(identity, grants, b)?;
-        let (_gate, mut writer) = self.lock()?;
+        let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
         let pending_wait = control.requires_clear_waits()
             && !wait_automation::WaitAutomationApplication::blocking_rules_locked(
-                &writer, b.principal, b.target_ref, &b.address.instance,
-            ).map_err(|_| GateError::Store)?.is_empty();
-        let ancestor_held = self.recovery_ancestors_held(&writer, b, control.recovery_ancestors())?;
+                &writer,
+                b.principal,
+                b.target_ref,
+                &b.address.instance,
+            )
+            .map_err(|_| GateError::Store)?
+            .is_empty();
+        let ancestor_held =
+            self.recovery_ancestors_held(&writer, b, control.recovery_ancestors())?;
         let claim_current = control.permits_claim_locked(&writer)?;
         {
             let tx = writer
@@ -788,15 +908,26 @@ impl ScopedAuthority {
             // Resolve trusted lineage from this same authority transaction.
             if !migration.blocked {
                 let origins = [
-                    process_automation::migration_origin_key(&tx,b.principal,b.target_ref,b.request_key,
+                    process_automation::migration_origin_key(
+                        &tx,
+                        b.principal,
+                        b.target_ref,
+                        b.request_key,
                     )?,
-                    wait_automation::migration_origin_key(&tx,b.principal,b.target_ref,b.request_key,b.address,
+                    wait_automation::migration_origin_key(
+                        &tx,
+                        b.principal,
+                        b.target_ref,
+                        b.request_key,
+                        b.address,
                     )?,
-                    create_prompt::migration_origin_key(&tx,b)?,
+                    create_prompt::migration_origin_key(&tx, b)?,
                 ];
                 for key in origins.into_iter().flatten() {
-                    let decision=self.migration_for_address(&tx,b.address,&key)?;
-                    if decision.blocked {migration=decision;break;
+                    let decision = self.migration_for_address(&tx, b.address, &key)?;
+                    if decision.blocked {
+                        migration = decision;
+                        break;
                     }
                 }
             }
@@ -833,11 +964,41 @@ impl ScopedAuthority {
             }
             tx.commit().map_err(|_| GateError::Store)?;
         }
-        let outcome = if control.codex_turn_settings() {
-            codex_settings::submit(&writer, b, plan, message, now, control)?
+        let effective_mode = plan.mode;
+        // The durable 'handing_off' row is committed above. Release the
+        // canonical gate for the bounded native call: an unrelated session is
+        // no longer serialized behind this adapter, and a stop arriving during
+        // the call still sees the in-flight intent and demands reconciliation.
+        let codex = control.codex_turn_settings();
+        drop(writer);
+        drop(_gate);
+        let (decision, outcome) = if codex {
+            match codex_settings::decide(control, &plan.target, message) {
+                Ok(decision) => {
+                    let mut payload = message;
+                    payload.decision = Some(&decision.settings);
+                    let outcome = control.submit_bounded_payload(
+                        plan,
+                        payload,
+                        &RequestKey(b.request_key.into()),
+                    );
+                    (Some(decision), outcome)
+                }
+                Err(error) => (None, Err(error)),
+            }
         } else {
-            control.submit_bounded_payload(plan, message, &RequestKey(b.request_key.into()))
+            (
+                None,
+                control.submit_bounded_payload(plan, message, &RequestKey(b.request_key.into())),
+            )
         };
+        // Re-acquire the gate to record the outcome durably. The intent state
+        // guards below make a concurrent stop authoritative.
+        let (_gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
+        if let Some(decision) = &decision {
+            codex_settings::save_decision(&writer, b, decision, now)?;
+        }
+        codex_settings::record_delivery_mode(&writer, b.intent_id, effective_mode, now)?;
         if let Err(SubmitError::DefinitelyNotSent { reason }) = &outcome {
             let diagnostic = serde_json::json!({"outcome": "rejected", "native_submit": "definitely_not_sent", "reason": reason}).to_string();
             let tx = writer
@@ -855,7 +1016,9 @@ impl ScopedAuthority {
         }
         if let Err(SubmitError::BrowserOutcomeUnknown(diagnostic)) = &outcome {
             let raw = serde_json::json!({"browser_diagnostic": diagnostic}).to_string();
-            let tx = writer.connection_mut().transaction_with_behavior(TransactionBehavior::Immediate)
+            let tx = writer
+                .connection_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|_| GateError::Store)?;
             let intent = tx.execute("UPDATE intents SET state='unknown',updated_at=?2 WHERE intent_id=?1 AND state='dispatching' AND native_receipt IS NULL", params![b.intent_id,now]).map_err(|_| GateError::Store)?;
             let phase = tx.execute("UPDATE humanstop_dispatches SET phase='finished',updated_at=?2 WHERE intent_id=?1 AND phase='handing_off'",params![b.intent_id,now]).map_err(|_| GateError::Store)?;
@@ -876,8 +1039,9 @@ impl ScopedAuthority {
             _ => None,
         };
         if let Some(receipt) = receipt {
-            let stored = store_native_receipt_with_sender(writer.connection_mut(), b, &receipt, now, sender)
-                .map_err(|_| GateError::Store)?;
+            let stored =
+                store_native_receipt_with_sender(writer.connection_mut(), b, &receipt, now, sender)
+                    .map_err(|_| GateError::Store)?;
             if matches!(stored, StoreReceipt::Stored | StoreReceipt::AlreadyStored) {
                 let n=writer.connection().execute("UPDATE intents SET state='admitted',updated_at=?2 WHERE intent_id=?1 AND state='dispatching' AND native_receipt IS NOT NULL", params![b.intent_id,now]).map_err(|_|GateError::Store)?;
                 if n == 1 {
@@ -929,8 +1093,8 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         }
         tx.execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at,released_at) VALUES (?1,?2,?3,NULL) ON CONFLICT(scope_ref) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,released_at=NULL",params![scope,reason,now]).map_err(|_|GateError::Store)?;
-        process_automation::cancel_for_stop(&tx,scope,now)?;
-        wait_automation::cancel_for_stop(&tx,scope,now)?;
+        process_automation::cancel_for_stop(&tx, scope, now)?;
+        wait_automation::cancel_for_stop(&tx, scope, now)?;
         let possible: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM intents i JOIN humanstop_scopes s ON s.session_ref=i.target WHERE s.scope_ref=?1 AND i.state IN ('dispatching','admitted','unknown','confirmed'))", [scope], |r|r.get(0)).map_err(|_|GateError::Store)?;
         tx.commit().map_err(|_| GateError::Store)?;
         Ok(if possible {
@@ -1045,8 +1209,8 @@ impl ScopedAuthority {
                 request_key: &request_key,
                 address: &address,
             };
-            if let StoredReceipt::Found(receipt) = load_native_receipt(writer.connection(), &binding)
-                .map_err(|_| GateError::Store)?
+            if let StoredReceipt::Found(receipt) =
+                load_native_receipt(writer.connection(), &binding).map_err(|_| GateError::Store)?
             {
                 return Ok(Some(NativeInterruptBinding {
                     intent_id,
@@ -1101,9 +1265,11 @@ fn scope_identity_valid(
     c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_sessions s JOIN session_bindings b ON b.session_ref=s.session_ref WHERE s.session_ref=?1 AND s.authority_generation=?2 AND s.scope_generation=?3 AND b.node_ref=?4 AND b.instance_id=?5 AND b.native_session_id=?6 AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref))",params![b.target_ref,authority_generation,scope_generation,b.address.instance.node.0,b.address.instance.instance_id,b.address.native_session_id],|r|r.get(0)).map_err(|_|GateError::Store)
 }
 fn scope_held(c: &rusqlite::Connection, b: &ReceiptBinding<'_>) -> Result<bool, GateError> {
-    if process_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true);
+    if process_automation::wake_cancelled(c, b.principal, b.target_ref, b.request_key)? {
+        return Ok(true);
     }
-    if wait_automation::wake_cancelled(c,b.principal,b.target_ref,b.request_key)? {return Ok(true);
+    if wait_automation::wake_cancelled(c, b.principal, b.target_ref, b.request_key)? {
+        return Ok(true);
     }
     c.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_scopes s JOIN humanstop_holds h ON h.scope_ref=s.scope_ref WHERE s.session_ref=?1 AND h.released_at IS NULL) OR EXISTS(SELECT 1 FROM holds h WHERE h.released_at IS NULL AND (h.session_ref=?1 OR h.session_ref IN (SELECT scope_ref FROM humanstop_scopes WHERE session_ref=?1)))",[b.target_ref],|r|r.get(0)).map_err(|_|GateError::Store)
 }

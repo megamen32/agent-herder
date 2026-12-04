@@ -3,6 +3,30 @@
 #[cfg(unix)]
 pub mod authority_channel;
 pub mod fleet_api;
+
+/// Collect the trusted owner profiles passed to the HTTP runtime.
+pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static str> {
+    let mut profiles = Vec::new();
+    let mut index = 1;
+    while index < args.len() {
+        match args[index] {
+            "--trusted-owner-profile" => {
+                let path = args.get(index + 1).ok_or("missing profile path")?;
+                profiles.push((*path).into());
+                index += 2;
+            }
+            "--listen" | "--auth-config" | "--web-root" | "--public-origin" => {
+                index += 2;
+            }
+            "--insecure-no-auth" => index += 1,
+            _ => return Err("unknown option"),
+        }
+    }
+    if profiles.is_empty() {
+        return Err("--trusted-owner-profile required");
+    }
+    Ok(profiles)
+}
 use axum::{
     Router,
     extract::{Request, State},

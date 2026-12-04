@@ -76,7 +76,12 @@ impl NativePages {
         // for the existing sweep. The head probe never advances its cursor.
         let now = Instant::now();
         if self.in_progress()
-            && Self::default().visit(&mut list, 1, now + deadline.saturating_duration_since(now) / 2, &mut visit)
+            && Self::default().visit(
+                &mut list,
+                1,
+                now + deadline.saturating_duration_since(now) / 2,
+                &mut visit,
+            )
         {
             return;
         }
@@ -387,7 +392,10 @@ mod tests {
                         (0, _) => vec![("overloaded".into(), 10)],
                         _ => vec![(format!("tail-{page}"), 1)],
                     };
-                    Ok(RecoveryPage { sessions, next_cursor: Some((page + 1).to_string()) })
+                    Ok(RecoveryPage {
+                        sessions,
+                        next_cursor: Some((page + 1).to_string()),
+                    })
                 },
                 Instant::now() + Duration::from_secs(1),
                 |id, _| {

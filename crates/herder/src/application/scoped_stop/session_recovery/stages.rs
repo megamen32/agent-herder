@@ -248,9 +248,10 @@ impl<'a> RecoveryHistory<'a> {
 
     fn quota_probe_recent(delivery: &Delivery, now: &str) -> bool {
         if delivery.state != DeliveryState::DefinitelyNotSent
-            || !delivery.task_result.as_deref().is_some_and(|result| {
-                result.contains("quota") && result.contains("unconfirmed")
-            })
+            || !delivery
+                .task_result
+                .as_deref()
+                .is_some_and(|result| result.contains("quota") && result.contains("unconfirmed"))
         {
             return false;
         }
@@ -274,7 +275,9 @@ impl<'a> RecoveryHistory<'a> {
         }
         let receipt =
             load_native_receipt(db, &self.binding(delivery)).map_err(|_| GateError::Store)?;
-        Ok(matches!(receipt, StoredReceipt::Found(receipt) if receipt.native_id == self.native_id.as_ref()))
+        Ok(
+            matches!(receipt, StoredReceipt::Found(receipt) if receipt.native_id == self.native_id.as_ref()),
+        )
     }
 
     pub fn next_attempt(
@@ -437,8 +440,7 @@ impl<'a> RecoveryHistory<'a> {
             if delivery.state != DeliveryState::Settled {
                 if matches!(
                     delivery.state,
-                    DeliveryState::Prepared
-                        | DeliveryState::DefinitelyNotSent
+                    DeliveryState::Prepared | DeliveryState::DefinitelyNotSent
                 ) {
                     continue;
                 }
@@ -515,8 +517,7 @@ impl<'a> RecoveryHistory<'a> {
             Some((retry, row))
                 if matches!(
                     row.state,
-                    DeliveryState::DefinitelyNotSent
-                        | DeliveryState::Uncertain
+                    DeliveryState::DefinitelyNotSent | DeliveryState::Uncertain
                 ) =>
             {
                 (increment_retry(&retry), false)
@@ -991,7 +992,13 @@ mod tests {
     #[test]
     fn retry_counter_continues_past_u32_without_a_terminal_cap() {
         assert_eq!(increment_retry("4294967295"), "4294967296");
-        assert_eq!(increment_retry("999999999999999999999999"), "1000000000000000000000000");
-        assert!(retry_is_newer("1000000000000000000000000", "999999999999999999999999"));
+        assert_eq!(
+            increment_retry("999999999999999999999999"),
+            "1000000000000000000000000"
+        );
+        assert!(retry_is_newer(
+            "1000000000000000000000000",
+            "999999999999999999999999"
+        ));
     }
 }

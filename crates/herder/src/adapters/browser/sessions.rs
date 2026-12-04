@@ -264,7 +264,9 @@ impl Sessions {
             SessionId::Draft(key) => {
                 self.anchor.verify_scope(config).await?;
                 draft = self.drafts.get(&key).map_err(stored_error)?;
-                let (DraftState::Admitted, Some(remote)) = (draft.state, draft.remote_id.as_deref()) else {
+                let (DraftState::Admitted, Some(remote)) =
+                    (draft.state, draft.remote_id.as_deref())
+                else {
                     return Ok(Value::Null);
                 };
                 remote

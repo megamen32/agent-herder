@@ -120,13 +120,17 @@ fn recheck_same_route_retry(
     let Some(turns) = page["data"].as_array() else {
         return SameRouteRetry::Hold;
     };
-    let Some(turn) = turns.first() else { return SameRouteRetry::Hold };
+    let Some(turn) = turns.first() else {
+        return SameRouteRetry::Hold;
+    };
     let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return SameRouteRetry::Hold;
     };
     let retry = retry_after_throttle(turn, boundary, now.as_secs());
     if overload {
-        if retry != SameRouteRetry::Ready || recovery_failure(turn) != Some(RecoveryFailure::Overloaded) {
+        if retry != SameRouteRetry::Ready
+            || recovery_failure(turn) != Some(RecoveryFailure::Overloaded)
+        {
             return SameRouteRetry::Hold;
         }
         let mut delay = 30u64;
@@ -134,16 +138,25 @@ fn recheck_same_route_retry(
             if recovery_failure(&pair[1]) != Some(RecoveryFailure::Overloaded) {
                 break;
             }
-            let Some(id) = required_string(&pair[0], "id") else { return SameRouteRetry::Hold };
-            let Ok(users) = receipt::user_items(connection, &target.native_session_id, id, 2, deadline) else {
+            let Some(id) = required_string(&pair[0], "id") else {
                 return SameRouteRetry::Hold;
             };
-            if !matches!(users.as_slice(), [user] if user["clientId"].as_str().is_some_and(receipt::staged_recovery_key)) {
+            let Ok(users) =
+                receipt::user_items(connection, &target.native_session_id, id, 2, deadline)
+            else {
+                return SameRouteRetry::Hold;
+            };
+            if !matches!(users.as_slice(), [user] if user["clientId"].as_str().is_some_and(receipt::staged_recovery_key))
+            {
                 break;
             }
             delay = (delay * 2).min(600);
         }
-        return if turn["completedAt"].as_u64().and_then(|end| now.as_secs().checked_sub(end)).is_some_and(|age| age >= delay) {
+        return if turn["completedAt"]
+            .as_u64()
+            .and_then(|end| now.as_secs().checked_sub(end))
+            .is_some_and(|age| age >= delay)
+        {
             SameRouteRetry::Ready
         } else {
             SameRouteRetry::Hold
@@ -191,7 +204,10 @@ fn retry_after_throttle(turn: &Value, boundary: &RecoveryBoundary, now: u64) -> 
     if turn["id"] != boundary.turn_id
         || turn["startedAt"].as_u64().and_then(|s| s.checked_mul(1000))
             != Some(boundary.started_at_ms)
-        || !matches!(recovery_failure(turn), Some(RecoveryFailure::Throttled | RecoveryFailure::Overloaded))
+        || !matches!(
+            recovery_failure(turn),
+            Some(RecoveryFailure::Throttled | RecoveryFailure::Overloaded)
+        )
     {
         return SameRouteRetry::Hold;
     }
@@ -202,7 +218,10 @@ fn retry_after_throttle(turn: &Value, boundary: &RecoveryBoundary, now: u64) -> 
     let age = turn["completedAt"]
         .as_u64()
         .and_then(|end| now.checked_sub(end));
-    let capacity = matches!(info.as_str(), Some("serverOverloaded" | "server_overloaded"));
+    let capacity = matches!(
+        info.as_str(),
+        Some("serverOverloaded" | "server_overloaded")
+    );
     if (capacity || is_retry_limit(info))
         && boundary.model.as_deref().is_some_and(bounded_model_id)
         && age.is_some_and(|age| age >= RETRY_429_COOLDOWN.as_secs())
@@ -276,10 +295,17 @@ impl RecoveryControl for CodexControl {
         target: &SessionAddress,
         boundary: &RecoveryBoundary,
     ) -> SameRouteRetry {
-        if target.instance != self.instance || !matches!(boundary.failure, RecoveryFailure::Overloaded | RecoveryFailure::Throttled) {
+        if target.instance != self.instance
+            || !matches!(
+                boundary.failure,
+                RecoveryFailure::Overloaded | RecoveryFailure::Throttled
+            )
+        {
             return SameRouteRetry::Hold;
         }
-        if boundary.failure != RecoveryFailure::Overloaded && !custom_provider_id(&boundary.provider) {
+        if boundary.failure != RecoveryFailure::Overloaded
+            && !custom_provider_id(&boundary.provider)
+        {
             return SameRouteRetry::UseQuotaPolicy;
         }
         let (Ok(deadline), Ok(mut state)) =
@@ -307,7 +333,9 @@ impl RecoveryControl for CodexControl {
         if state.owned_threads.contains(&target.native_session_id) {
             return false;
         }
-        let own_subscription = state.recovery_subscriptions.contains(&target.native_session_id);
+        let own_subscription = state
+            .recovery_subscriptions
+            .contains(&target.native_session_id);
         let connection = &mut state.connection;
         let thread = read_thread(connection, &target.native_session_id, deadline).ok();
         let thread_ok = thread.as_ref().is_some_and(|thread| {
@@ -418,33 +446,50 @@ impl RecoveryControl for CodexControl {
                 if owned_threads.contains(&target.native_session_id)
                     || !recovery_subscriptions.contains(&target.native_session_id)
                 {
-                    return Err(not_sent("Codex alternate recovery requires an unloaded thread; external attachment remains"));
+                    return Err(not_sent(
+                        "Codex alternate recovery requires an unloaded thread; external attachment remains",
+                    ));
                 }
                 // The latest failed turn must be the exact, delivered primary
                 // recovery input before this connection gives up its subscription.
-                let users = receipt::user_items(connection, &target.native_session_id,
-                    &boundary.turn_id, 2, deadline)
-                    .map_err(|_| not_sent("Codex primary receipt read is unavailable"))?;
+                let users = receipt::user_items(
+                    connection,
+                    &target.native_session_id,
+                    &boundary.turn_id,
+                    2,
+                    deadline,
+                )
+                .map_err(|_| not_sent("Codex primary receipt read is unavailable"))?;
                 let exact_primary = matches!(users.as_slice(), [user]
                     if user["id"].as_str() == Some(boundary.input_item_id.as_str())
                     && user["clientId"].as_str().is_some_and(|key|
                         receipt::staged_recovery_key(key)
                         && key.split(':').nth(2) == Some("primary")));
                 if !exact_primary || !still_allowed() {
-                    return Err(not_sent("Codex primary receipt or owner permit is unconfirmed before unsubscribe"));
+                    return Err(not_sent(
+                        "Codex primary receipt or owner permit is unconfirmed before unsubscribe",
+                    ));
                 }
-                let reply = connection.request("thread/unsubscribe",
-                    json!({"threadId": target.native_session_id}),
-                    remaining_time(deadline).map_err(read_refusal)?)
+                let reply = connection
+                    .request(
+                        "thread/unsubscribe",
+                        json!({"threadId": target.native_session_id}),
+                        remaining_time(deadline).map_err(read_refusal)?,
+                    )
                     .map_err(|_| not_sent("Codex recovery unsubscribe outcome is unconfirmed"))?;
-                if !matches!(reply["status"].as_str(), Some("unsubscribed" | "notSubscribed" | "notLoaded")) {
+                if !matches!(
+                    reply["status"].as_str(),
+                    Some("unsubscribed" | "notSubscribed" | "notLoaded")
+                ) {
                     return Err(not_sent("Codex recovery unsubscribe was not acknowledged"));
                 }
                 // Keep the owner subscription marker until a later scan has
                 // verified the cold state. Unsubscribe may be asynchronous,
                 // and clearing the marker here would make the same owner look
                 // like an external attachment on the next scan.
-                return Err(not_sent("Codex recovery unsubscribed; awaiting verified cold thread"));
+                return Err(not_sent(
+                    "Codex recovery unsubscribed; awaiting verified cold thread",
+                ));
             }
             // Use the provider identity already saved by Codex. Replacing its
             // endpoint and bearer in this resume does not write the profile.
@@ -467,7 +512,8 @@ impl RecoveryControl for CodexControl {
             params["modelProvider"] = json!(boundary.provider);
             params["model"] = json!(expected_model);
             params["config"] = selected.overrides(&boundary.provider);
-        } else if before.unloaded && let Some(model) = expected_model
+        } else if before.unloaded
+            && let Some(model) = expected_model
         {
             // On cold resume Codex can select today's default instead of the
             // model saved on this thread. Keep its original provider binding.
@@ -554,7 +600,9 @@ impl RecoveryControl for CodexControl {
             return Err(not_sent("Codex recovery boundary changed after resume"));
         }
         if !alternate
-            && (boundary.failure == RecoveryFailure::Overloaded || (custom_provider_id(&boundary.provider) && boundary.failure == RecoveryFailure::Throttled))
+            && (boundary.failure == RecoveryFailure::Overloaded
+                || (custom_provider_id(&boundary.provider)
+                    && boundary.failure == RecoveryFailure::Throttled))
             && matches!(
                 recheck_same_route_retry(connection, target, &after.boundary, deadline),
                 SameRouteRetry::Hold
@@ -574,7 +622,11 @@ impl RecoveryControl for CodexControl {
         });
         if boundary.failure == RecoveryFailure::Overloaded {
             params["model"] = json!(expected_model);
-            if let Some(effort) = before.effort.as_deref().or_else(|| resumed["reasoningEffort"].as_str()) {
+            if let Some(effort) = before
+                .effort
+                .as_deref()
+                .or_else(|| resumed["reasoningEffort"].as_str())
+            {
                 params["effort"] = json!(effort);
             }
         }
@@ -937,7 +989,9 @@ fn read_observation(
         return Ok(None);
     };
     capacity_route::observe(turn, provider, || {
-        read_recovery_providers(connection, cwd, deadline)?.get(provider).cloned()
+        read_recovery_providers(connection, cwd, deadline)?
+            .get(provider)
+            .cloned()
     });
     let root_turn_id = match turn.get("rootTurnId") {
         None | Some(Value::Null) => None,
@@ -1012,7 +1066,10 @@ fn read_observation(
         },
         root_turn_id: root_turn_id.map(str::to_owned),
         unloaded,
-        effort: turn["effort"].as_str().or_else(|| thread["reasoningEffort"].as_str()).map(str::to_owned),
+        effort: turn["effort"]
+            .as_str()
+            .or_else(|| thread["reasoningEffort"].as_str())
+            .map(str::to_owned),
     }))
 }
 
@@ -1351,8 +1408,10 @@ fn classify_terminal_error(info: &Value) -> RecoveryFailure {
                 .or_else(|| details.get("http_status_code"))
         })
         .and_then(Value::as_u64);
-    if matches!(info.as_str(), Some("serverOverloaded" | "server_overloaded"))
-    {
+    if matches!(
+        info.as_str(),
+        Some("serverOverloaded" | "server_overloaded")
+    ) {
         return RecoveryFailure::Overloaded;
     }
     if http_status == Some(429) {
@@ -1518,7 +1577,6 @@ fn read_refusal(error: ReadError) -> SubmitError {
     SubmitError::DefinitelyNotSent { reason: error.0 }
 }
 
-
 impl CodexControl {
     /// Reattach an authorized, idle thread selected by a durable owner binding.
     /// The external turn/start entry point still requires a controller binding.
@@ -1527,31 +1585,61 @@ impl CodexControl {
             return Err(not_sent("Codex reattach instance mismatch"));
         }
         let id = &target.native_session_id;
-        let mut state = self.state.try_lock().map_err(|_| not_sent("Codex reattach control busy"))?;
-        if state.owned_threads.contains(id) { return Ok(()); }
+        let mut state = self
+            .state
+            .try_lock()
+            .map_err(|_| not_sent("Codex reattach control busy"))?;
+        if state.owned_threads.contains(id) {
+            return Ok(());
+        }
         let deadline = Instant::now() + self.timeout;
         let remaining = || deadline.saturating_duration_since(Instant::now());
-        let read = state.connection.request("thread/read", json!({"threadId":id,"includeTurns":true}), remaining())
+        let read = state
+            .connection
+            .request(
+                "thread/read",
+                json!({"threadId":id,"includeTurns":true}),
+                remaining(),
+            )
             .map_err(map_rpc_error)?;
         let thread = &read["thread"];
         if thread["id"] != *id || !is_quiescent(thread) {
             return Err(not_sent("Codex reattach target is unavailable or busy"));
         }
         let last = thread["turns"].as_array().and_then(|turns| turns.last());
-        let last_id = last.and_then(|turn| required_string(turn,"id"))
+        let last_id = last
+            .and_then(|turn| required_string(turn, "id"))
             .ok_or_else(|| not_sent("Missing Codex turn boundary"))?;
-        if !matches!(last.and_then(|turn| turn["status"].as_str()), Some("completed"|"failed"|"interrupted")) {
+        if !matches!(
+            last.and_then(|turn| turn["status"].as_str()),
+            Some("completed" | "failed" | "interrupted")
+        ) {
             return Err(not_sent("Codex turn is still active"));
         }
-        let provider = required_string(thread, "modelProvider").ok_or_else(|| not_sent("Missing Codex provider"))?;
-        let cwd = required_string(thread, "cwd").filter(|path| Path::new(path).is_absolute())
+        let provider = required_string(thread, "modelProvider")
+            .ok_or_else(|| not_sent("Missing Codex provider"))?;
+        let cwd = required_string(thread, "cwd")
+            .filter(|path| Path::new(path).is_absolute())
             .ok_or_else(|| not_sent("Missing Codex working directory"))?;
         let mut params = json!({"threadId":id,"modelProvider":provider,"cwd":cwd});
-        if let Some(model) = required_string(thread, "model") { params["model"] = json!(model); }
-        let resumed = state.connection.request("thread/resume", params, remaining()).map_err(map_rpc_error)?;
+        if let Some(model) = required_string(thread, "model") {
+            params["model"] = json!(model);
+        }
+        let resumed = state
+            .connection
+            .request("thread/resume", params, remaining())
+            .map_err(map_rpc_error)?;
         let after = &resumed["thread"];
-        if after["id"] != *id || !is_quiescent(after) || after["cwd"] != cwd || resumed["modelProvider"] != provider
-            || after["turns"].as_array().and_then(|turns| turns.last()).and_then(|t| required_string(t,"id")) != Some(last_id) {
+        if after["id"] != *id
+            || !is_quiescent(after)
+            || after["cwd"] != cwd
+            || resumed["modelProvider"] != provider
+            || after["turns"]
+                .as_array()
+                .and_then(|turns| turns.last())
+                .and_then(|t| required_string(t, "id"))
+                != Some(last_id)
+        {
             return Err(not_sent("Codex thread changed during reattach"));
         }
         state.owned_threads.insert(id.clone());
@@ -2117,28 +2205,71 @@ for line in sys.stdin:
     #[test]
     fn alternate_capability_is_read_only_and_only_own_exact_primary_may_unsubscribe() {
         for case in ["already-loaded", "own-warm", "own-bad-key", "own-held"] {
-            let root = std::env::temp_dir().join(format!("herder-codex-detach-{}-{case}", std::process::id()));
+            let root = std::env::temp_dir()
+                .join(format!("herder-codex-detach-{}-{case}", std::process::id()));
             fs::create_dir(&root).unwrap();
             let root = root.canonicalize().unwrap();
             fs::write(root.join("app-server"), RPC_FIXTURE).unwrap();
             fs::write(root.join("case"), case).unwrap();
-            let target = SessionAddress { instance: InstanceRef { node: NodeRef("local".into()),
-                instance_id: "test".into() }, native_session_id: "saved-thread".into() };
-            let control = CodexControl::open(CodexInstance { instance_id: "test".into(),
-                executable: PathBuf::from("/usr/bin/python3"), code_home: root.clone(), cwd: root.clone(),
-                socket_path: None }, target.instance.clone(), Duration::from_secs(3)).unwrap();
+            let target = SessionAddress {
+                instance: InstanceRef {
+                    node: NodeRef("local".into()),
+                    instance_id: "test".into(),
+                },
+                native_session_id: "saved-thread".into(),
+            };
+            let control = CodexControl::open(
+                CodexInstance {
+                    instance_id: "test".into(),
+                    executable: PathBuf::from("/usr/bin/python3"),
+                    code_home: root.clone(),
+                    cwd: root.clone(),
+                    socket_path: None,
+                },
+                target.instance.clone(),
+                Duration::from_secs(3),
+            )
+            .unwrap();
             let boundary = control.read_boundary(&target).unwrap().unwrap();
             if case != "already-loaded" {
-                control.state.lock().unwrap().recovery_subscriptions.insert(target.native_session_id.clone());
+                control
+                    .state
+                    .lock()
+                    .unwrap()
+                    .recovery_subscriptions
+                    .insert(target.native_session_id.clone());
             }
-            let route = RecoveryRoute { provider: "alternate".into(), model: Some("model".into()) };
-            assert_eq!(control.supports_alternate(&target, &boundary, &route), case != "already-loaded");
-            assert!(!fs::read_to_string(root.join("calls")).unwrap().contains("thread/unsubscribe"));
-            let result = control.submit(&target, &boundary, &route, RecoveryPermit { reserve: 0,
-                quota_proof: None, still_allowed: &|| case != "own-held" }, "continue", &RequestKey("key".into()));
+            let route = RecoveryRoute {
+                provider: "alternate".into(),
+                model: Some("model".into()),
+            };
+            assert_eq!(
+                control.supports_alternate(&target, &boundary, &route),
+                case != "already-loaded"
+            );
+            assert!(
+                !fs::read_to_string(root.join("calls"))
+                    .unwrap()
+                    .contains("thread/unsubscribe")
+            );
+            let result = control.submit(
+                &target,
+                &boundary,
+                &route,
+                RecoveryPermit {
+                    reserve: 0,
+                    quota_proof: None,
+                    still_allowed: &|| case != "own-held",
+                },
+                "continue",
+                &RequestKey("key".into()),
+            );
             assert!(matches!(result, Err(SubmitError::DefinitelyNotSent { .. })));
             let calls = fs::read_to_string(root.join("calls")).unwrap();
-            assert_eq!(calls.lines().filter(|m| *m == "thread/unsubscribe").count(), usize::from(case == "own-warm"));
+            assert_eq!(
+                calls.lines().filter(|m| *m == "thread/unsubscribe").count(),
+                usize::from(case == "own-warm")
+            );
             assert!(!calls.contains("thread/resume") && !calls.contains("turn/start"));
             drop(control);
             fs::remove_dir_all(root).unwrap();

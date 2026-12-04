@@ -1,11 +1,14 @@
 //! Generic client of existing TypeScript AHAP adapters (historical OpenCode name).
 //! This module owns no ledger; the scoped authority persists intents/receipts.
-mod browser_interrupt;
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
+mod browser_interrupt;
 
 use crate::{
-    adapters::{ahap::{AhapClient, AhapError}, browser::RecoveryInput},
+    adapters::{
+        ahap::{AhapClient, AhapError},
+        browser::RecoveryInput,
+    },
     application::{
         scoped_stop::{
             BoundedFreshRootCreate, BoundedNativeHandoff,
@@ -23,8 +26,8 @@ use crate::{
             SessionAddress, Support,
         },
         recovery::{
-            RecoveryBoundary, RecoveryControl, RecoveryCredential, RecoveryPermit,
-            RecoveryRoute, SameRouteRetry,
+            RecoveryBoundary, RecoveryControl, RecoveryCredential, RecoveryPermit, RecoveryRoute,
+            SameRouteRetry,
         },
     },
 };
@@ -110,14 +113,18 @@ impl RecoveryControl for AhapOpenCode {
             }
             if evidence["id"].as_str() != Some(target.native_session_id.as_str())
                 || evidence["status"].as_str() != Some("failed")
-                || evidence["turnId"].as_str().is_none_or(|id| !valid_native_id(id))
-                || evidence["inputItemId"].as_str().is_none_or(|id| !valid_native_id(id))
+                || evidence["turnId"]
+                    .as_str()
+                    .is_none_or(|id| !valid_native_id(id))
+                || evidence["inputItemId"]
+                    .as_str()
+                    .is_none_or(|id| !valid_native_id(id))
             {
                 return Err(ReadError("invalid AHAP typed recovery boundary".into()));
             }
-            let timestamp = evidence["startedAtMs"].as_u64().ok_or_else(|| {
-                ReadError("AHAP recovery boundary timestamp unavailable".into())
-            })?;
+            let timestamp = evidence["startedAtMs"]
+                .as_u64()
+                .ok_or_else(|| ReadError("AHAP recovery boundary timestamp unavailable".into()))?;
             return Ok(Some(RecoveryBoundary {
                 turn_id: evidence["turnId"].as_str().unwrap().to_owned(),
                 input_item_id: evidence["inputItemId"].as_str().unwrap().to_owned(),
@@ -130,10 +137,8 @@ impl RecoveryControl for AhapOpenCode {
             }));
         }
         let session = self.raw_call("getSession", json!({"id": target.native_session_id}))?;
-        if session.get("id").and_then(Value::as_str)
-            != Some(target.native_session_id.as_str())
-            || session.get("harness").and_then(Value::as_str)
-                != Some(self.policy.harness.as_str())
+        if session.get("id").and_then(Value::as_str) != Some(target.native_session_id.as_str())
+            || session.get("harness").and_then(Value::as_str) != Some(self.policy.harness.as_str())
         {
             return Err(ReadError("AHAP recovery session identity mismatch".into()));
         }
@@ -193,7 +198,8 @@ impl RecoveryControl for AhapOpenCode {
             turn_id: boundary.turn_id.clone(),
             input_item_id: boundary.input_item_id.clone(),
         };
-        let options = json!({"message":message,"queue":true,"activeTurnOnly":false,"inputId":key.0});
+        let options =
+            json!({"message":message,"queue":true,"activeTurnOnly":false,"inputId":key.0});
         self.send_message(target.clone(), options, key, Some(&guard))
     }
 
@@ -377,7 +383,11 @@ impl AhapOpenCode {
             && self.automatic_continuation_supported()
             && self.client.supports("getQueuedContinuationState");
         let result = self.raw_call(
-            if cold_queue { "getQueuedContinuationState" } else { "getSession" },
+            if cold_queue {
+                "getQueuedContinuationState"
+            } else {
+                "getSession"
+            },
             json!({"id":target.native_session_id}),
         )?;
         if result.get("id").and_then(Value::as_str) != Some(target.native_session_id.as_str())
@@ -386,13 +396,17 @@ impl AhapOpenCode {
             return Err(ReadError("AHAP session identity mismatch".into()));
         }
         let status = result.get("status").and_then(Value::as_str);
-        let cold_preparable = cold_queue && zcode_cold_preparable(&result, &target.native_session_id);
+        let cold_preparable =
+            cold_queue && zcode_cold_preparable(&result, &target.native_session_id);
         // An unloaded catalog status is not an observed user stop when the
         // exact current cold-continuation proof is present. Explicit stop
         // evidence and cancelled native turns still take precedence.
         let human_stop = (status == Some("stopped") && !cold_preparable)
             || (cold_queue
-                && result.pointer("/meta/nativeLastTurn/cancelledByUser").and_then(Value::as_bool) == Some(true))
+                && result
+                    .pointer("/meta/nativeLastTurn/cancelledByUser")
+                    .and_then(Value::as_bool)
+                    == Some(true))
             || ["/humanStop", "/meta/humanStop", "/meta/automationStop"]
                 .iter()
                 .any(|path| result.pointer(path).and_then(Value::as_bool) == Some(true))
@@ -400,11 +414,15 @@ impl AhapOpenCode {
                 .pointer("/meta/automationStop")
                 .is_some_and(Value::is_object);
         let unloaded_zcode = self.policy.harness == "zcode"
-            && result.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false);
-        let observed_status = if unloaded_zcode || result
-            .pointer("/meta/nativeStateObserved")
-            .and_then(Value::as_bool)
-            == Some(false)
+            && result
+                .pointer("/meta/nativeLoaded")
+                .and_then(Value::as_bool)
+                == Some(false);
+        let observed_status = if unloaded_zcode
+            || result
+                .pointer("/meta/nativeStateObserved")
+                .and_then(Value::as_bool)
+                == Some(false)
         {
             None
         } else {
@@ -412,25 +430,27 @@ impl AhapOpenCode {
         };
         let activity = if cold_preparable {
             SessionActivity::ColdPreparable
-        } else { match observed_status {
-            Some("idle") => SessionActivity::Idle,
-            Some("running" | "busy") if self.client.supports("getCoordinationActiveTurnId") => {
-                match self
-                    .raw_call(
-                        "getCoordinationActiveTurnId",
-                        json!({"id":target.native_session_id}),
-                    )?
-                    .as_str()
-                    .filter(|id| valid_native_id(id))
-                {
-                    Some(id) => SessionActivity::Busy {
-                        turn_id: id.to_owned(),
-                    },
-                    None => SessionActivity::Unknown,
+        } else {
+            match observed_status {
+                Some("idle") => SessionActivity::Idle,
+                Some("running" | "busy") if self.client.supports("getCoordinationActiveTurnId") => {
+                    match self
+                        .raw_call(
+                            "getCoordinationActiveTurnId",
+                            json!({"id":target.native_session_id}),
+                        )?
+                        .as_str()
+                        .filter(|id| valid_native_id(id))
+                    {
+                        Some(id) => SessionActivity::Busy {
+                            turn_id: id.to_owned(),
+                        },
+                        None => SessionActivity::Unknown,
+                    }
                 }
+                _ => SessionActivity::Unknown,
             }
-            _ => SessionActivity::Unknown,
-        }};
+        };
         let modes = self
             .capabilities()
             .get("deliveryModes")
@@ -648,13 +668,19 @@ fn is_opencode_synthetic_input(row: &Value, session: &str) -> bool {
     {
         return false;
     }
-    let Some(key) = row.get("inputId").and_then(Value::as_str).filter(|key| !key.is_empty()) else {
+    let Some(key) = row
+        .get("inputId")
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+    else {
         return false;
     };
     let binding = serde_json::to_vec(&("herder-opencode-synthetic-queue-v1", session, key))
         .expect("string binding");
-    let digest = Sha256::digest(binding).iter()
-        .map(|byte| format!("{byte:02x}")).collect::<String>();
+    let digest = Sha256::digest(binding)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let expected = format!("msg_herderauto{digest}");
     row.get("id").and_then(Value::as_str) == Some(expected.as_str())
         && row.get("nativeMessageId").and_then(Value::as_str) == Some(expected.as_str())
@@ -710,8 +736,7 @@ fn recovered_message_id(
     // requested SessionAddress cannot be substituted as positive evidence.
     if !(row.get("role").and_then(Value::as_str) == Some("user")
         || harness == "opencode" && is_opencode_synthetic_input(row, session))
-        || (harness == "opencode"
-            && row.get("sessionId").and_then(Value::as_str) != Some(session))
+        || (harness == "opencode" && row.get("sessionId").and_then(Value::as_str) != Some(session))
         || (harness != "opencode"
             && row
                 .get("sessionId")
@@ -805,7 +830,12 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     fn create_root_bounded(&self, key: &str, prompt: &str) -> Result<SessionAddress, SubmitError> {
         self.create_root_with_options(key, prompt, &Default::default())
     }
-    fn create_root_with_options(&self, key: &str, _prompt: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+    fn create_root_with_options(
+        &self,
+        key: &str,
+        _prompt: &str,
+        options: &crate::application::scoped_stop::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
         if !self.mutation_ready() || !self.client.supports("createSession") || !valid_native_id(key)
         {
             return Err(SubmitError::DefinitelyNotSent {
@@ -813,22 +843,35 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             });
         }
         let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
-        let method = if options.name.is_none() && *options != Default::default() || options.model.is_some() || options.reasoning_effort.is_some() || options.service_tier.is_some() {
+        let method = if options.name.is_none() && *options != Default::default()
+            || options.model.is_some()
+            || options.reasoning_effort.is_some()
+            || options.service_tier.is_some()
+        {
             if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
-                return Err(SubmitError::DefinitelyNotSent { reason:"Codex executor lacks create options support".into() });
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "Codex executor lacks create options support".into(),
+                });
             }
-            if let Some(v) = &options.model { native["model"] = json!(v); }
-            if let Some(v) = &options.cwd { native["cwd"] = json!(v); }
-            if let Some(v) = &options.reasoning_effort { native["reasoningEffort"] = json!(v); }
-            if let Some(v) = &options.service_tier { native["serviceTier"] = json!(v); }
+            if let Some(v) = &options.model {
+                native["model"] = json!(v);
+            }
+            if let Some(v) = &options.cwd {
+                native["cwd"] = json!(v);
+            }
+            if let Some(v) = &options.reasoning_effort {
+                native["reasoningEffort"] = json!(v);
+            }
+            if let Some(v) = &options.service_tier {
+                native["serviceTier"] = json!(v);
+            }
             "createSessionWithOptions"
-        } else { "createSession" };
+        } else {
+            "createSession"
+        };
         let result = self
             .client
-            .call(
-                method,
-                json!({"options":native}),
-            )
+            .call(method, json!({"options":native}))
             .map_err(transport_failure)?;
         let id = result
             .get("id")
@@ -849,10 +892,49 @@ impl BoundedFreshRootCreate for AhapOpenCode {
     }
 }
 impl BoundedNativeHandoff for AhapOpenCode {
+    fn preferred_delivery_mode(&self) -> Option<SendMode> {
+        Some(self.policy.initial_delivery_mode)
+    }
+    /// The AHAP Codex port carries the per-turn model and reasoning effort in
+    /// its sendMessage options. Other harnesses have no such contract.
+    fn codex_turn_settings(&self) -> bool {
+        self.policy.harness == "codex" && self.mutation_ready()
+    }
+    fn current_turn_settings(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<crate::domain::turn_settings::TurnSettings, SubmitError> {
+        use crate::domain::turn_settings::TurnSettings;
+        if self.policy.harness != "codex" || !self.matches(address) {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "Codex turn settings unavailable".into(),
+            });
+        }
+        let session = self
+            .raw_call("getSession", json!({"id":address.native_session_id}))
+            .map_err(|_| SubmitError::DefinitelyNotSent {
+                reason: "Codex session settings unavailable".into(),
+            })?;
+        Ok(TurnSettings {
+            model: session
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            reasoning_effort: session
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            service_tier: session
+                .get("serviceTier")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
     fn requires_attachment_caption(&self) -> bool {
         self.capabilities()
             .pointer("/browserFeatures/attachmentCaptionRequired")
-            .and_then(Value::as_bool) == Some(true)
+            .and_then(Value::as_bool)
+            == Some(true)
     }
 
     fn supports_attachments(&self) -> bool {
@@ -936,6 +1018,30 @@ impl BoundedNativeHandoff for AhapOpenCode {
         if !payload.attachments().is_empty() {
             options["attachments"] = json!(payload.attachments());
         }
+        // The decided Codex settings travel with the turn. The model of an
+        // existing session is fixed at creation, so a different model is
+        // refused instead of being silently dropped.
+        if let Some(decided) = payload.decided() {
+            if let Some(model) = decided.model.as_ref() {
+                let current = self
+                    .current_turn_settings(&plan.target)
+                    .ok()
+                    .and_then(|settings| settings.model);
+                if current.as_deref().is_some_and(|current| current != model) {
+                    return Err(SubmitError::DefinitelyNotSent {
+                        reason: "the session model is fixed at creation; create a new session for another model"
+                            .into(),
+                    });
+                }
+                options["model"] = json!(model);
+            }
+            if let Some(effort) = decided.reasoning_effort.as_ref() {
+                options["reasoningEffort"] = json!(effort);
+            }
+            if let Some(tier) = decided.service_tier.as_ref() {
+                options["serviceTier"] = json!(tier);
+            }
+        }
         if let Some(turn) = &plan.expected_turn {
             options["expectedTurnId"] = json!(turn);
         }
@@ -957,7 +1063,10 @@ impl AhapOpenCode {
         if let Some(guard) = recovery {
             params["expectedRecovery"] = json!(guard);
         }
-        let result = self.client.call("sendMessage", params).map_err(transport_failure)?;
+        let result = self
+            .client
+            .call("sendMessage", params)
+            .map_err(transport_failure)?;
         let admitted = result.get("admitted").and_then(Value::as_bool) == Some(true)
             || matches!(
                 result.get("admission").and_then(Value::as_str),
@@ -972,12 +1081,12 @@ impl AhapOpenCode {
         let correlated = result
             .get("inputId")
             .map_or(recovery.is_none(), |v| v.as_str() == Some(key.0.as_str()))
-            && result
-                .get("sessionId")
-                .map_or(recovery.is_none(), |v| v.as_str() == Some(target.native_session_id.as_str()))
-            && result
-                .get("harness")
-                .map_or(recovery.is_none(), |v| v.as_str() == Some(self.policy.harness.as_str()));
+            && result.get("sessionId").map_or(recovery.is_none(), |v| {
+                v.as_str() == Some(target.native_session_id.as_str())
+            })
+            && result.get("harness").map_or(recovery.is_none(), |v| {
+                v.as_str() == Some(self.policy.harness.as_str())
+            });
         if correlated
             && !admitted
             && !unknown
@@ -991,11 +1100,15 @@ impl AhapOpenCode {
         let id = result
             .get("nativeInputMessageId")
             .and_then(Value::as_str)
-            .filter(|s| valid_native_id(s) && recovery.is_none_or(|guard| *s != guard.input_item_id && *s != guard.turn_id))
+            .filter(|s| {
+                valid_native_id(s)
+                    && recovery.is_none_or(|guard| *s != guard.input_item_id && *s != guard.turn_id)
+            })
             .map(|id| ReceiptReference::Message(id.into()).encode())
             .or_else(|| {
                 // A turn ID without explicit admission is not evidence of a send.
-                (recovery.is_none() && result.get("admitted").and_then(Value::as_bool) == Some(true)
+                (recovery.is_none()
+                    && result.get("admitted").and_then(Value::as_bool) == Some(true)
                     && result.get("admissionKind").and_then(Value::as_str)
                         != Some("current_turn_context"))
                 .then(|| {
@@ -1101,7 +1214,10 @@ impl NativeSessionReader for AhapOpenCode {
             if matches.len() == 1
                 && (matches[0].get("role").and_then(Value::as_str) == Some("user")
                     || self.policy.harness == "opencode"
-                        && is_opencode_synthetic_input(matches[0], &receipt.target.native_session_id))
+                        && is_opencode_synthetic_input(
+                            matches[0],
+                            &receipt.target.native_session_id,
+                        ))
             {
                 Observation::Confirmed {
                     receipt: receipt.clone(),
@@ -1191,13 +1307,8 @@ mod tests {
     #[test]
     fn browser_recovery_composes_but_does_not_infer_failure_or_absence() {
         for harness in ["chatgpt", "zai"] {
-            let (_fixture, adapter) = setup_with_policy(
-                "normal",
-                harness,
-                SendMode::Queue,
-                "browser-session",
-            )
-            .unwrap();
+            let (_fixture, adapter) =
+                setup_with_policy("normal", harness, SendMode::Queue, "browser-session").unwrap();
             let target = SessionAddress {
                 instance: adapter.instance.clone(),
                 native_session_id: "browser-session".into(),
@@ -1215,7 +1326,10 @@ mod tests {
                     failure: crate::domain::recovery::RecoveryFailure::Retryable,
                     ancestors: vec![],
                 },
-                &RecoveryRoute { provider: "other".into(), model: None },
+                &RecoveryRoute {
+                    provider: "other".into(),
+                    model: None
+                },
             ));
             assert!(adapter.list_recent(None, 32).unwrap().sessions.is_empty());
             assert!(!adapter.confirms_absence("missing-session"));
@@ -1224,13 +1338,8 @@ mod tests {
 
     #[test]
     fn chatgpt_typed_failure_boundary_is_pinned_to_exact_latest_input() {
-        let (_fixture, adapter) = setup_with_policy(
-            "recovery",
-            "chatgpt",
-            SendMode::Queue,
-            "browser-session",
-        )
-        .unwrap();
+        let (_fixture, adapter) =
+            setup_with_policy("recovery", "chatgpt", SendMode::Queue, "browser-session").unwrap();
         let target = SessionAddress {
             instance: adapter.instance.clone(),
             native_session_id: "browser-session".into(),
@@ -1240,14 +1349,25 @@ mod tests {
         assert_eq!(boundary.input_item_id, "latest-user");
         assert_eq!(boundary.provider, "chatgpt");
         assert_eq!(boundary.model, None);
-        assert!(adapter.submit(
-            &target,
-            &boundary,
-            &RecoveryRoute { provider: "chatgpt".into(), model: None },
-            RecoveryPermit { reserve: 0, quota_proof: None, still_allowed: &|| true },
-            "resume",
-            &RequestKey("a".repeat(64)),
-        ).is_err());
+        assert!(
+            adapter
+                .submit(
+                    &target,
+                    &boundary,
+                    &RecoveryRoute {
+                        provider: "chatgpt".into(),
+                        model: None
+                    },
+                    RecoveryPermit {
+                        reserve: 0,
+                        quota_proof: None,
+                        still_allowed: &|| true
+                    },
+                    "resume",
+                    &RequestKey("a".repeat(64)),
+                )
+                .is_err()
+        );
     }
     struct Temp(PathBuf);
     impl Drop for Temp {
@@ -1370,18 +1490,40 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn zcode_cold_queue_uses_typed_read_and_one_bounded_handoff() {
-        for mode in ["cold", "cold_catalog_stopped", "cold_invalid", "cold_stopped", "cold_unknown",
-            "cold_catalog_invalid", "cold_catalog_stale", "cold_catalog_future",
-            "cold_catalog_observed", "cold_catalog_loaded", "cold_catalog_user_cancelled",
-            "cold_catalog_human_stop", "cold_catalog_automation_stop",
-            "cold_catalog_automation_hold", "cold_catalog_top_human_stop"] {
-            let (fixture, adapter) = setup_with_policy(mode, "zcode", SendMode::Queue, "cold-exact").unwrap();
+        for mode in [
+            "cold",
+            "cold_catalog_stopped",
+            "cold_invalid",
+            "cold_stopped",
+            "cold_unknown",
+            "cold_catalog_invalid",
+            "cold_catalog_stale",
+            "cold_catalog_future",
+            "cold_catalog_observed",
+            "cold_catalog_loaded",
+            "cold_catalog_user_cancelled",
+            "cold_catalog_human_stop",
+            "cold_catalog_automation_stop",
+            "cold_catalog_automation_hold",
+            "cold_catalog_top_human_stop",
+        ] {
+            let (fixture, adapter) =
+                setup_with_policy(mode, "zcode", SendMode::Queue, "cold-exact").unwrap();
             assert!(adapter.automatic_continuation_supported());
-            let address = SessionAddress { instance: adapter.instance.clone(), native_session_id: "cold-exact".into() };
+            let address = SessionAddress {
+                instance: adapter.instance.clone(),
+                native_session_id: "cold-exact".into(),
+            };
             let snapshot = adapter.snapshot(&address).await.unwrap();
-            let invalid = matches!(mode, "cold_invalid" | "cold_catalog_invalid"
-                | "cold_catalog_stale" | "cold_catalog_future"
-                | "cold_catalog_observed" | "cold_catalog_loaded");
+            let invalid = matches!(
+                mode,
+                "cold_invalid"
+                    | "cold_catalog_invalid"
+                    | "cold_catalog_stale"
+                    | "cold_catalog_future"
+                    | "cold_catalog_observed"
+                    | "cold_catalog_loaded"
+            );
             let stopped = mode == "cold_stopped"
                 || (mode.starts_with("cold_catalog_") && mode != "cold_catalog_stopped");
             assert_eq!(snapshot.human_stop, stopped, "{mode}");
@@ -1390,11 +1532,17 @@ for line in sys.stdin:
             } else {
                 assert_eq!(snapshot.activity, SessionActivity::ColdPreparable);
             }
-            let plan = crate::domain::adapter::decide_send(&snapshot, &crate::domain::adapter::SendCommand { mode: SendMode::Queue });
+            let plan = crate::domain::adapter::decide_send(
+                &snapshot,
+                &crate::domain::adapter::SendCommand {
+                    mode: SendMode::Queue,
+                },
+            );
             if invalid || stopped {
                 assert!(plan.is_err());
             } else {
-                let outcome = adapter.submit_bounded(plan.unwrap(), "hi", &RequestKey("key".into()));
+                let outcome =
+                    adapter.submit_bounded(plan.unwrap(), "hi", &RequestKey("key".into()));
                 if mode == "cold_unknown" {
                     assert!(matches!(outcome, Err(SubmitError::OutcomeUnknown { .. })));
                 } else {
@@ -1402,28 +1550,59 @@ for line in sys.stdin:
                 }
             }
             let trace = fs::read_to_string(fixture.0.join("trace")).unwrap();
-            assert!(trace.lines().any(|line| line == "getQueuedContinuationState"));
+            assert!(
+                trace
+                    .lines()
+                    .any(|line| line == "getQueuedContinuationState")
+            );
             assert!(!trace.lines().any(|line| line == "getSession"));
-            assert_eq!(trace.lines().filter(|line| *line == "sendMessage").count(),
-                usize::from(!invalid && !stopped));
+            assert_eq!(
+                trace.lines().filter(|line| *line == "sendMessage").count(),
+                usize::from(!invalid && !stopped)
+            );
         }
     }
 
     #[tokio::test]
     async fn automatic_composition_sets_typed_origin_and_confirms_exact_synthetic_receipt() {
         for automatic in [false, true] {
-            let (fixture, adapter) = setup_with_policy("automatic", "opencode", SendMode::Queue, "ses_ABC").unwrap();
+            let (fixture, adapter) =
+                setup_with_policy("automatic", "opencode", SendMode::Queue, "ses_ABC").unwrap();
             assert!(adapter.automatic_continuation_supported());
-            let control = if automatic { adapter.for_automatic_continuation() } else { adapter.clone() };
-            let address = SessionAddress { instance: adapter.instance.clone(), native_session_id: "ses_ABC".into() };
+            let control = if automatic {
+                adapter.for_automatic_continuation()
+            } else {
+                adapter.clone()
+            };
+            let address = SessionAddress {
+                instance: adapter.instance.clone(),
+                native_session_id: "ses_ABC".into(),
+            };
             let snapshot = adapter.snapshot(&address).await.unwrap();
-            let plan = crate::domain::adapter::decide_send(&snapshot, &crate::domain::adapter::SendCommand { mode: SendMode::Queue }).unwrap();
-            let admission = control.submit_bounded(plan, "hi", &RequestKey("key".into())).unwrap();
-            assert!(matches!(adapter.reconcile(&admission.receipt).await.unwrap(), Observation::Confirmed { .. }));
+            let plan = crate::domain::adapter::decide_send(
+                &snapshot,
+                &crate::domain::adapter::SendCommand {
+                    mode: SendMode::Queue,
+                },
+            )
+            .unwrap();
+            let admission = control
+                .submit_bounded(plan, "hi", &RequestKey("key".into()))
+                .unwrap();
+            assert!(matches!(
+                adapter.reconcile(&admission.receipt).await.unwrap(),
+                Observation::Confirmed { .. }
+            ));
             let wire = fs::read_to_string(fixture.0.join("trace.wire")).unwrap();
-            let rows: Vec<Value> = wire.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+            let rows: Vec<Value> = wire
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].pointer("/options/origin").and_then(Value::as_str), automatic.then_some("automation"));
+            assert_eq!(
+                rows[0].pointer("/options/origin").and_then(Value::as_str),
+                automatic.then_some("automation")
+            );
             assert_eq!(rows[0].pointer("/options/queue"), Some(&json!(true)));
         }
     }
@@ -1433,50 +1612,92 @@ for line in sys.stdin:
         use crate::domain::attachment::InlineAttachment;
         let (fixture, adapter) = setup("upload-marker");
         assert!(!adapter.supports_attachments());
-        let files = [InlineAttachment { name: "x".into(), mime_type: "text/plain".into(), data_base64: "eA==".into() }];
+        let files = [InlineAttachment {
+            name: "x".into(),
+            mime_type: "text/plain".into(),
+            data_base64: "eA==".into(),
+        }];
         let payload = SendPayload::new("caption", &files).unwrap();
         let plan = DispatchPlan {
-            target: SessionAddress { instance: adapter.instance.clone(), native_session_id: "sesABC".into() },
+            target: SessionAddress {
+                instance: adapter.instance.clone(),
+                native_session_id: "sesABC".into(),
+            },
             mode: SendMode::Start,
             expected_turn: None,
         };
-        assert!(matches!(adapter.submit_bounded_payload(plan, payload, &RequestKey("key".into())),
-            Err(SubmitError::DefinitelyNotSent { .. })));
-        assert!(!fs::read_to_string(fixture.0.join("trace")).unwrap().lines().any(|m| m == "sendMessage"));
+        assert!(matches!(
+            adapter.submit_bounded_payload(plan, payload, &RequestKey("key".into())),
+            Err(SubmitError::DefinitelyNotSent { .. })
+        ));
+        assert!(
+            !fs::read_to_string(fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|m| m == "sendMessage")
+        );
     }
 
     #[test]
     fn automatic_clone_refuses_without_the_explicit_native_capability() {
         let (fixture, adapter) = setup("success");
         let plan = DispatchPlan {
-            target: SessionAddress { instance: adapter.instance.clone(), native_session_id: "sesABC".into() },
-            mode: SendMode::Queue, expected_turn: None,
+            target: SessionAddress {
+                instance: adapter.instance.clone(),
+                native_session_id: "sesABC".into(),
+            },
+            mode: SendMode::Queue,
+            expected_turn: None,
         };
         assert!(matches!(
-            adapter.for_automatic_continuation().submit_bounded(plan, "hi", &RequestKey("key".into())),
+            adapter.for_automatic_continuation().submit_bounded(
+                plan,
+                "hi",
+                &RequestKey("key".into())
+            ),
             Err(SubmitError::DefinitelyNotSent { .. })
         ));
-        assert!(!fs::read_to_string(fixture.0.join("trace")).unwrap().lines().any(|line| line == "sendMessage"));
+        assert!(
+            !fs::read_to_string(fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|line| line == "sendMessage")
+        );
     }
 
     #[test]
     fn remote_codex_create_options_reach_only_a_capable_executor() {
         let options = crate::application::scoped_stop::CodexCreateOptions {
-            name:None, model: Some("gpt-6.2-sol".into()),
+            name: None,
+            model: Some("gpt-6.2-sol".into()),
             cwd: Some("/target/project".into()),
             reasoning_effort: Some("low".into()),
             service_tier: Some("normal".into()),
         };
-        let (old, legacy) = setup_with_policy("success", "codex", SendMode::Queue, "thread").unwrap();
-        assert!(matches!(legacy.create_root_with_options("key", "", &options),
-            Err(SubmitError::DefinitelyNotSent { .. })));
-        assert!(!fs::read_to_string(old.0.join("trace")).unwrap().contains("createSession"));
+        let (old, legacy) =
+            setup_with_policy("success", "codex", SendMode::Queue, "thread").unwrap();
+        assert!(matches!(
+            legacy.create_root_with_options("key", "", &options),
+            Err(SubmitError::DefinitelyNotSent { .. })
+        ));
+        assert!(
+            !fs::read_to_string(old.0.join("trace"))
+                .unwrap()
+                .contains("createSession")
+        );
 
-        let (current, adapter) = setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
-        let address = adapter.create_root_with_options("key", "", &options).unwrap();
+        let (current, adapter) =
+            setup_with_policy("owner-options", "codex", SendMode::Queue, "thread").unwrap();
+        let address = adapter
+            .create_root_with_options("key", "", &options)
+            .unwrap();
         assert_eq!(address.native_session_id, "thread");
-        let wire: Value = serde_json::from_slice(&fs::read(current.0.join("trace.create")).unwrap()).unwrap();
-        assert_eq!(wire, json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"}));
+        let wire: Value =
+            serde_json::from_slice(&fs::read(current.0.join("trace.create")).unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
+        );
     }
     #[tokio::test]
     async fn existing_session_send_does_not_require_create_capability() {
@@ -1826,22 +2047,53 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn zcode_unloaded_idle_requires_cold_proof() {
-        let (_fixture, port) = setup_with_policy("cold_unloaded_idle", "zcode", SendMode::Queue, "cold").unwrap();
-        let address = SessionAddress { instance: port.instance.clone(), native_session_id: "cold".into() };
-        assert_eq!(port.snapshot(&address).await.unwrap().activity, SessionActivity::Unknown);
+        let (_fixture, port) =
+            setup_with_policy("cold_unloaded_idle", "zcode", SendMode::Queue, "cold").unwrap();
+        let address = SessionAddress {
+            instance: port.instance.clone(),
+            native_session_id: "cold".into(),
+        };
+        assert_eq!(
+            port.snapshot(&address).await.unwrap().activity,
+            SessionActivity::Unknown
+        );
     }
 
     #[tokio::test]
     async fn zcode_recovers_original_queue_after_runner_eof() {
-        let (fixture, port) = setup_with_policy("zcode_eof", "zcode", SendMode::Queue, "existing").unwrap();
-        let address = SessionAddress { instance: port.instance.clone(), native_session_id: "existing".into() };
+        let (fixture, port) =
+            setup_with_policy("zcode_eof", "zcode", SendMode::Queue, "existing").unwrap();
+        let address = SessionAddress {
+            instance: port.instance.clone(),
+            native_session_id: "existing".into(),
+        };
         let key = RequestKey("key".into());
-        let plan = DispatchPlan { target: address.clone(), mode: SendMode::Queue, expected_turn: None };
-        assert!(matches!(port.submit_bounded(plan, "hi", &key), Err(SubmitError::OutcomeUnknown { .. })));
-        let receipt = port.recover_admission(&address, &key).await.unwrap().unwrap();
-        assert!(matches!(port.reconcile(&receipt).await.unwrap(), Observation::Confirmed { .. }));
+        let plan = DispatchPlan {
+            target: address.clone(),
+            mode: SendMode::Queue,
+            expected_turn: None,
+        };
+        assert!(matches!(
+            port.submit_bounded(plan, "hi", &key),
+            Err(SubmitError::OutcomeUnknown { .. })
+        ));
+        let receipt = port
+            .recover_admission(&address, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            port.reconcile(&receipt).await.unwrap(),
+            Observation::Confirmed { .. }
+        ));
         let trace = fs::read_to_string(fixture.0.join("trace")).unwrap();
-        assert_eq!(trace.lines().filter(|method| *method == "sendMessage").count(), 1);
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|method| *method == "sendMessage")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -1881,18 +2133,30 @@ for line in sys.stdin:
 }
 
 fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool {
-    let admission = capabilities.get("nativeAutomaticContinuation").and_then(Value::as_str);
+    let admission = capabilities
+        .get("nativeAutomaticContinuation")
+        .and_then(Value::as_str);
     if harness == "opencode" {
         capabilities.get("nativeProtocol").and_then(Value::as_str) == Some("v2")
             && admission == Some("synthetic-queue-v1")
-            && capabilities.get("deliveryModes").and_then(Value::as_array)
+            && capabilities
+                .get("deliveryModes")
+                .and_then(Value::as_array)
                 .is_some_and(|modes| modes.iter().any(|mode| mode.as_str() == Some("queue")))
     } else if harness == "zcode" {
         admission == Some("cold-queue-subscription-v1")
-            && capabilities.get("deliveryModes").and_then(Value::as_array)
+            && capabilities
+                .get("deliveryModes")
+                .and_then(Value::as_array)
                 .is_some_and(|modes| modes.iter().any(|mode| mode.as_str() == Some("queue")))
-            && capabilities.get("methods").and_then(Value::as_array)
-                .is_some_and(|methods| methods.iter().any(|method| method.as_str() == Some("getQueuedContinuationState")))
+            && capabilities
+                .get("methods")
+                .and_then(Value::as_array)
+                .is_some_and(|methods| {
+                    methods
+                        .iter()
+                        .any(|method| method.as_str() == Some("getQueuedContinuationState"))
+                })
     } else {
         admission != Some("unsupported-no-idle-admission-v1")
     }
@@ -1900,17 +2164,43 @@ fn automatic_continuation_supported(harness: &str, capabilities: &Value) -> bool
 
 fn zcode_cold_preparable(value: &Value, session_id: &str) -> bool {
     value.pointer("/meta/nativeLoaded").and_then(Value::as_bool) == Some(false)
-        && value.pointer("/meta/nativeStateObserved").and_then(Value::as_bool) == Some(false)
-        && value.pointer("/meta/nativeColdContinuation/contract").and_then(Value::as_str) == Some("cold-queue-subscription-v1")
-        && value.pointer("/meta/nativeColdContinuation/state").and_then(Value::as_str) == Some("cold_preparable")
-        && value.pointer("/meta/nativeColdContinuation/sessionId").and_then(Value::as_str) == Some(session_id)
-        && value.pointer("/meta/nativeColdContinuation/fingerprint").and_then(Value::as_str)
-            .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        && value.pointer("/meta/nativeColdContinuation/observedAtMs").and_then(Value::as_u64)
+        && value
+            .pointer("/meta/nativeStateObserved")
+            .and_then(Value::as_bool)
+            == Some(false)
+        && value
+            .pointer("/meta/nativeColdContinuation/contract")
+            .and_then(Value::as_str)
+            == Some("cold-queue-subscription-v1")
+        && value
+            .pointer("/meta/nativeColdContinuation/state")
+            .and_then(Value::as_str)
+            == Some("cold_preparable")
+        && value
+            .pointer("/meta/nativeColdContinuation/sessionId")
+            .and_then(Value::as_str)
+            == Some(session_id)
+        && value
+            .pointer("/meta/nativeColdContinuation/fingerprint")
+            .and_then(Value::as_str)
+            .is_some_and(|hash| {
+                hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        && value
+            .pointer("/meta/nativeColdContinuation/observedAtMs")
+            .and_then(Value::as_u64)
             .is_some_and(|observed| {
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
-                    .is_some_and(|now| observed > 0 && u128::from(observed) <= now.as_millis()
-                        && now.as_millis() - u128::from(observed) <= 10_000)
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .is_some_and(|now| {
+                        observed > 0
+                            && u128::from(observed) <= now.as_millis()
+                            && now.as_millis() - u128::from(observed) <= 10_000
+                    })
             })
 }
 
@@ -1933,23 +2223,30 @@ mod canonical_wait_turn_tests {
             value.as_object_mut().unwrap().remove(missing);
             assert!(!automatic_continuation_supported("zcode", &value));
         }
-        let observed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+        let observed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         let exact = json!({"status":"error","meta":{"nativeLoaded":false,"nativeStateObserved":false,
             "nativeColdContinuation":{"contract":"cold-queue-subscription-v1","state":"cold_preparable",
                 "sessionId":"native-exact","fingerprint":"a".repeat(64),"observedAtMs":observed}}});
         assert!(zcode_cold_preparable(&exact, "native-exact"));
         assert!(!zcode_cold_preparable(&exact, "native-other"));
         for (field, replacement) in [
-            ("contract", json!("unknown")), ("state", json!("idle")),
-            ("fingerprint", json!("g".repeat(64))), ("fingerprint", json!("a")),
-            ("observedAtMs", json!(0)), ("observedAtMs", json!(-1)),
+            ("contract", json!("unknown")),
+            ("state", json!("idle")),
+            ("fingerprint", json!("g".repeat(64))),
+            ("fingerprint", json!("a")),
+            ("observedAtMs", json!(0)),
+            ("observedAtMs", json!(-1)),
         ] {
             let mut value = exact.clone();
             value["meta"]["nativeColdContinuation"][field] = replacement;
             assert!(!zcode_cold_preparable(&value, "native-exact"));
         }
         for field in ["nativeLoaded", "nativeStateObserved"] {
-            let mut value = exact.clone(); value["meta"][field] = json!(true);
+            let mut value = exact.clone();
+            value["meta"][field] = json!(true);
             assert!(!zcode_cold_preparable(&value, "native-exact"));
         }
     }
@@ -1964,10 +2261,13 @@ mod canonical_wait_turn_tests {
         ] {
             assert!(!automatic_continuation_supported("opencode", &capabilities));
         }
-        assert!(automatic_continuation_supported("opencode", &json!({
-            "nativeProtocol":"v2", "deliveryModes":["queue"],
-            "nativeAutomaticContinuation":"synthetic-queue-v1"
-        })));
+        assert!(automatic_continuation_supported(
+            "opencode",
+            &json!({
+                "nativeProtocol":"v2", "deliveryModes":["queue"],
+                "nativeAutomaticContinuation":"synthetic-queue-v1"
+            })
+        ));
         for unsupported in [
             json!({"nativeProtocol":"v22","deliveryModes":["queue"],"nativeAutomaticContinuation":"synthetic-queue-v1"}),
             json!({"nativeProtocol":"v2","deliveryModes":["start"],"nativeAutomaticContinuation":"synthetic-queue-v1"}),
@@ -1985,13 +2285,26 @@ mod canonical_wait_turn_tests {
     fn synthetic_receipt_requires_exact_native_type_session_key_and_digest() {
         let key = "process-wake:exact-key";
         let session = "ses_exact";
-        let binding = serde_json::to_vec(&("herder-opencode-synthetic-queue-v1", session, key)).unwrap();
-        let id = format!("msg_herderauto{}", Sha256::digest(binding).iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+        let binding =
+            serde_json::to_vec(&("herder-opencode-synthetic-queue-v1", session, key)).unwrap();
+        let id = format!(
+            "msg_herderauto{}",
+            Sha256::digest(binding)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
         let row = json!({"id":id,"nativeMessageId":id,"role":"system",
             "nativeInputType":"synthetic","inputId":key,"sessionId":session});
         assert!(is_opencode_synthetic_input(&row, session));
-        assert_eq!(recovered_message_id(&json!([row.clone()]), session, key, "opencode"), Some(id));
-        assert_eq!(recovered_message_id(&json!([row.clone()]), session, key, "codex"), None);
+        assert_eq!(
+            recovered_message_id(&json!([row.clone()]), session, key, "opencode"),
+            Some(id)
+        );
+        assert_eq!(
+            recovered_message_id(&json!([row.clone()]), session, key, "codex"),
+            None
+        );
         for (field, value) in [
             ("nativeInputType", json!("other")),
             ("id", json!("msg_other")),
@@ -2003,7 +2316,10 @@ mod canonical_wait_turn_tests {
             let mut invalid = row.clone();
             invalid[field] = value;
             assert!(!is_opencode_synthetic_input(&invalid, session));
-            assert_eq!(recovered_message_id(&json!([invalid]), session, key, "opencode"), None);
+            assert_eq!(
+                recovered_message_id(&json!([invalid]), session, key, "opencode"),
+                None
+            );
         }
     }
 

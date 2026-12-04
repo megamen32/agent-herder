@@ -125,6 +125,39 @@ impl Diagnostic {
         }
     }
 
+    /// The canonical instance gate is held by another operation. Nothing was
+    /// submitted, so the same request key may be retried once the gate frees.
+    pub fn scope_busy() -> Self {
+        Self {
+            code: "scope_busy",
+            field: None,
+            received: None,
+            expected: Some(vec!["the canonical instance gate to be released"]),
+            fix: None,
+            effect: Effect::None,
+            retry: Retry::SafeSameKey,
+            receipt_ref: None,
+            diagnostic_ref: None,
+        }
+    }
+
+    /// A create whose native outcome is unknown. The identical request with the
+    /// same request key recovers the created session instead of making a
+    /// second one, so the safe next action is a same-key repeat.
+    pub fn create_unknown(receipt_ref: Option<String>) -> Self {
+        Self {
+            code: "create_outcome_unknown",
+            field: None,
+            received: None,
+            expected: Some(vec!["the same request to recover the created session"]),
+            fix: None,
+            effect: Effect::Unknown,
+            retry: Retry::SafeSameKey,
+            receipt_ref: receipt_ref.filter(|r| !r.is_empty()),
+            diagnostic_ref: None,
+        }
+    }
+
     /// An unknown outcome must never be resubmitted; reconcile a known receipt.
     pub fn outcome_unknown(receipt_ref: Option<String>) -> Self {
         let retry = if receipt_ref.as_deref().is_some_and(|r| !r.is_empty()) {
@@ -155,12 +188,22 @@ impl Diagnostic {
 }
 
 pub(crate) fn browser_send_diagnostic(value: &Value) -> Option<BrowserSendDiagnostic> {
-    BrowserSendDiagnostic::from_pair(value.get("stage")?.as_str()?, value.get("reason")?.as_str()?)
+    BrowserSendDiagnostic::from_pair(
+        value.get("stage")?.as_str()?,
+        value.get("reason")?.as_str()?,
+    )
 }
 
-pub(crate) fn stored_browser_send_diagnostic(raw: Option<&str>, projected: bool) -> Option<BrowserSendDiagnostic> {
+pub(crate) fn stored_browser_send_diagnostic(
+    raw: Option<&str>,
+    projected: bool,
+) -> Option<BrowserSendDiagnostic> {
     let data: Value = serde_json::from_str(raw?).ok()?;
-    let body = if projected { data.get("structuredContent")? } else { &data };
+    let body = if projected {
+        data.get("structuredContent")?
+    } else {
+        &data
+    };
     browser_send_diagnostic(body.get("browser_diagnostic")?)
 }
 

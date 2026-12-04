@@ -5,11 +5,12 @@ import { join } from 'node:path';
 import { createWebServer } from '../src/web/server.js';
 import type { HarnessAdapter } from '../src/types/index.js';
 import { dispatchProjectLaunch, ProjectLaunchAttemptLog } from '../src/automation/project-launch-dispatch.js';
+import { INCIDENT_EXECUTION, healthModelForHarness } from '../src/health-remediation.js';
 
 const direct = {
   runtime: 'opencode' as const,
   provider: 'minimax-coding-plan' as const,
-  model: 'MiniMax-M3.1-Flash',
+  model: INCIDENT_EXECUTION.model,
   reasoning: 'default' as const,
   topic: 'health' as const,
 };
@@ -31,7 +32,7 @@ it('admits the selected subscription profile and refuses a model the policy deni
     projectRoutes: {
       '/tmp': {
         harnesses: ['opencode' as const],
-        models: { opencode: 'minimax-coding-plan/MiniMax-M3.1-Flash' },
+        models: { opencode: healthModelForHarness('opencode', INCIDENT_EXECUTION) },
         deniedModels: ['*gpt*', '*claude*', '*codex*', '*anthropic*'],
       },
     },
@@ -62,7 +63,7 @@ it('admits the selected subscription profile and refuses a model the policy deni
     // The selected subscription profile runs on the route of the project.
     const admitted = await post();
     expect(admitted.status).toBe(200);
-    expect(await admitted.json()).toMatchObject({ model: 'minimax-coding-plan/MiniMax-M3.1-Flash' });
+    expect(await admitted.json()).toMatchObject({ model: healthModelForHarness('opencode', INCIDENT_EXECUTION) });
     expect(creates).toBe(1);
     // A model the policy denies is refused before any native execution, and
     // no other provider takes its place.

@@ -3,7 +3,11 @@
 use super::{ExecutionRecord, ExecutionRequest, ExecutionSnapshot, ExecutionStore, StartRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs, io, os::unix::fs::MetadataExt, path::{Component, Path, PathBuf}};
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Component, Path, PathBuf},
+};
 
 pub const REMOTE_VERSION: u8 = 1;
 pub const MAX_PERMIT_MS: u64 = 4_000;
@@ -62,9 +66,13 @@ pub struct RemoteStartRequest {
 impl RemoteStartRequest {
     pub fn command(&self) -> StartRequest {
         StartRequest {
-            principal_ref: self.principal_ref.clone(), session_ref: self.session_ref.clone(),
-            request_key: self.request_key.clone(), argv: self.argv.clone(), cwd: self.cwd.clone(),
-            deadline_unix_ms: Some(self.deadline_unix_ms), stop_grace_ms: self.stop_grace_ms,
+            principal_ref: self.principal_ref.clone(),
+            session_ref: self.session_ref.clone(),
+            request_key: self.request_key.clone(),
+            argv: self.argv.clone(),
+            cwd: self.cwd.clone(),
+            deadline_unix_ms: Some(self.deadline_unix_ms),
+            stop_grace_ms: self.stop_grace_ms,
         }
     }
     pub fn validate(&self, controller_node: &str) -> io::Result<()> {
@@ -72,12 +80,18 @@ impl RemoteStartRequest {
         if self.executor.deadline_capability != RemoteDeadlineCapability::LinuxBootWatchdogV1 {
             return Err(unsupported("remote_executor_deadline_unavailable"));
         }
-        for s in [&self.principal_ref, &self.session_ref, &self.request_key] { bounded(s, 4096)?; }
+        for s in [&self.principal_ref, &self.session_ref, &self.request_key] {
+            bounded(s, 4096)?;
+        }
         absolute(&self.cwd)?;
-        if self.argv.is_empty() || self.argv.len() > 128 || self.argv[0].is_empty()
+        if self.argv.is_empty()
+            || self.argv.len() > 128
+            || self.argv[0].is_empty()
             || self.argv.iter().any(|v| v.contains('\0'))
             || self.argv.iter().map(String::len).sum::<usize>() > 16_384
-            || self.stop_grace_ms > 30_000 || self.deadline_unix_ms == 0 {
+            || self.stop_grace_ms > 30_000
+            || self.deadline_unix_ms == 0
+        {
             return Err(invalid("remote_request_invalid"));
         }
         Ok(())
@@ -85,22 +99,42 @@ impl RemoteStartRequest {
 }
 impl RemoteExecutorConfig {
     pub fn validate(&self, controller_node: &str) -> io::Result<()> {
-        bounded(&self.executor_ref, 128)?; bounded(&self.node_ref, 256)?;
+        bounded(&self.executor_ref, 128)?;
+        bounded(&self.node_ref, 256)?;
         bounded(&self.transport.target, 256)?;
-        if self.node_ref == controller_node || self.root_inode == 0
-            || !(1_000..=MAX_REMOTE_RUNTIME_MS).contains(&self.max_runtime_ms) {
+        if self.node_ref == controller_node
+            || self.root_inode == 0
+            || !(1_000..=MAX_REMOTE_RUNTIME_MS).contains(&self.max_runtime_ms)
+        {
             return Err(unsupported("remote_executor_deadline_unavailable"));
         }
-        for p in [&self.worker, &self.endpoint_config, &self.execution_root,
-            &self.transport.node_binary, &self.transport.bridge, &self.transport.fleet_mesh_config] {
+        for p in [
+            &self.worker,
+            &self.endpoint_config,
+            &self.execution_root,
+            &self.transport.node_binary,
+            &self.transport.bridge,
+            &self.transport.fleet_mesh_config,
+        ] {
             absolute(p)?;
         }
-        for h in [&self.worker_sha256, &self.endpoint_config_sha256, &self.transport.node_sha256,
-            &self.transport.bridge_sha256, &self.transport.credential_pin] { hash_string(h)?; }
+        for h in [
+            &self.worker_sha256,
+            &self.endpoint_config_sha256,
+            &self.transport.node_sha256,
+            &self.transport.bridge_sha256,
+            &self.transport.credential_pin,
+        ] {
+            hash_string(h)?;
+        }
         Ok(())
     }
     pub fn verify_local_transport(&self) -> io::Result<()> {
-        verify_pinned_file(&self.transport.node_binary, &self.transport.node_sha256, false)?;
+        verify_pinned_file(
+            &self.transport.node_binary,
+            &self.transport.node_sha256,
+            false,
+        )?;
         verify_pinned_file(&self.transport.bridge, &self.transport.bridge_sha256, false)?;
         private_file(&self.transport.fleet_mesh_config)?;
         Ok(())
@@ -127,7 +161,8 @@ pub struct RemoteEndpointConfig {
 impl RemoteEndpointConfig {
     pub fn load(path: &Path, expected_hash: &str) -> io::Result<Self> {
         let bytes = verify_pinned_file(path, expected_hash, true)?;
-        let config: Self = serde_json::from_slice(&bytes).map_err(|_| invalid("remote_config_invalid"))?;
+        let config: Self =
+            serde_json::from_slice(&bytes).map_err(|_| invalid("remote_config_invalid"))?;
         config.validate()?;
         if std::env::current_exe()?.canonicalize()? != config.worker {
             return Err(invalid("remote_worker_identity_mismatch"));
@@ -135,22 +170,32 @@ impl RemoteEndpointConfig {
         Ok(config)
     }
     pub fn validate(&self) -> io::Result<()> {
-        if self.version != REMOTE_VERSION || self.controller_node_ref == self.node_ref
+        if self.version != REMOTE_VERSION
+            || self.controller_node_ref == self.node_ref
             || !(1_000..=MAX_REMOTE_RUNTIME_MS).contains(&self.max_runtime_ms)
-            || self.deadline_capability != RemoteDeadlineCapability::LinuxBootWatchdogV1 {
+            || self.deadline_capability != RemoteDeadlineCapability::LinuxBootWatchdogV1
+        {
             return Err(unsupported("remote_executor_deadline_unavailable"));
         }
-        bounded(&self.controller_node_ref, 256)?; bounded(&self.node_ref, 256)?;
-        bounded(&self.executor_ref, 128)?; absolute(&self.execution_root)?;
+        bounded(&self.controller_node_ref, 256)?;
+        bounded(&self.node_ref, 256)?;
+        bounded(&self.executor_ref, 128)?;
+        absolute(&self.execution_root)?;
         verify_pinned_file(&self.worker, &self.worker_sha256, false)?;
         let m = fs::symlink_metadata(&self.execution_root)?;
-        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0
-            || m.dev() != self.root_device || m.ino() != self.root_inode
-            || self.execution_root.canonicalize()? != self.execution_root {
+        if !m.is_dir()
+            || m.uid() != unsafe { libc::geteuid() }
+            || m.mode() & 0o077 != 0
+            || m.dev() != self.root_device
+            || m.ino() != self.root_inode
+            || self.execution_root.canonicalize()? != self.execution_root
+        {
             return Err(invalid("remote_store_identity_mismatch"));
         }
         let store = ExecutionStore::from_existing_root(&self.execution_root)?;
-        if store.node_ref() != self.node_ref { return Err(invalid("remote_store_node_mismatch")); }
+        if store.node_ref() != self.node_ref {
+            return Err(invalid("remote_store_node_mismatch"));
+        }
         Ok(())
     }
 }
@@ -183,10 +228,13 @@ pub struct StartPermit {
 }
 impl StartPermit {
     pub fn validate(&self, boot: &str, now: u64, deadline: u64) -> io::Result<()> {
-        if self.boot_id != boot || now < self.observed_boot_ms || now >= self.expires_boot_ms
+        if self.boot_id != boot
+            || now < self.observed_boot_ms
+            || now >= self.expires_boot_ms
             || self.expires_boot_ms <= self.observed_boot_ms
             || self.expires_boot_ms - self.observed_boot_ms > MAX_PERMIT_MS
-            || self.expires_boot_ms > deadline {
+            || self.expires_boot_ms > deadline
+        {
             return Err(invalid("remote_start_permit_expired"));
         }
         Ok(())
@@ -195,11 +243,23 @@ impl StartPermit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RemoteAction {
-    Prepare { controller_payload_hash: String, command: StartRequest },
-    Start { handle: RemoteHandle, permit: StartPermit },
-    Status { handle: RemoteHandle },
-    Reconcile { handle: RemoteHandle },
-    Cancel { handle: RemoteHandle },
+    Prepare {
+        controller_payload_hash: String,
+        command: StartRequest,
+    },
+    Start {
+        handle: RemoteHandle,
+        permit: StartPermit,
+    },
+    Status {
+        handle: RemoteHandle,
+    },
+    Reconcile {
+        handle: RemoteHandle,
+    },
+    Cancel {
+        handle: RemoteHandle,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -231,49 +291,80 @@ pub struct RemoteResponse {
     pub observation: RemoteObservation,
 }
 impl RemoteResponse {
-    pub fn verify(&self, request: &RemoteRequest, original: &ExecutionRecord,
-        expected_handle: Option<&RemoteHandle>) -> io::Result<()> {
+    pub fn verify(
+        &self,
+        request: &RemoteRequest,
+        original: &ExecutionRecord,
+        expected_handle: Option<&RemoteHandle>,
+    ) -> io::Result<()> {
         let ExecutionRequest::RemoteStart(spec) = &original.request else {
             return Err(invalid("remote_controller_request_mismatch"));
         };
         let h = &self.observation.handle;
         let r = &self.observation.snapshot.record;
-        if self.version != REMOTE_VERSION || self.request_id != request.request_id
+        if self.version != REMOTE_VERSION
+            || self.request_id != request.request_id
             || self.controller_node_ref != original.node_ref
             || self.controller_node_ref != request.controller_node_ref
-            || self.executor_node_ref != spec.executor.node_ref || self.executor_node_ref != request.executor_node_ref
-            || self.executor_ref != spec.executor.executor_ref || self.executor_ref != request.executor_ref
-            || h.version != REMOTE_VERSION || h.controller_node_ref != original.node_ref
-            || h.executor_node_ref != spec.executor.node_ref || h.executor_ref != spec.executor.executor_ref
-            || h.execution_ref != original.execution_ref || h.controller_payload_hash != original.payload_hash
+            || self.executor_node_ref != spec.executor.node_ref
+            || self.executor_node_ref != request.executor_node_ref
+            || self.executor_ref != spec.executor.executor_ref
+            || self.executor_ref != request.executor_ref
+            || h.version != REMOTE_VERSION
+            || h.controller_node_ref != original.node_ref
+            || h.executor_node_ref != spec.executor.node_ref
+            || h.executor_ref != spec.executor.executor_ref
+            || h.execution_ref != original.execution_ref
+            || h.controller_payload_hash != original.payload_hash
             || h.command_hash != hash_json(&ExecutionRequest::Start(spec.command()))?
             || h.worker_sha256 != spec.executor.worker_sha256
             || h.endpoint_config_sha256 != spec.executor.endpoint_config_sha256
-            || h.root_device != spec.executor.root_device || h.root_inode != spec.executor.root_inode
-            || h.deadline_unix_ms != spec.deadline_unix_ms || h.deadline_boot_ms == 0
+            || h.root_device != spec.executor.root_device
+            || h.root_inode != spec.executor.root_inode
+            || h.deadline_unix_ms != spec.deadline_unix_ms
+            || h.deadline_boot_ms == 0
             || expected_handle.is_some_and(|expected| h != expected)
-            || r.execution_ref != original.execution_ref || r.node_ref != spec.executor.node_ref
-            || r.principal_ref != original.principal_ref || r.session_ref != original.session_ref
-            || r.request_key != original.request_key || r.payload_hash != h.command_hash
+            || r.execution_ref != original.execution_ref
+            || r.node_ref != spec.executor.node_ref
+            || r.principal_ref != original.principal_ref
+            || r.session_ref != original.session_ref
+            || r.request_key != original.request_key
+            || r.payload_hash != h.command_hash
             || r.request != ExecutionRequest::Start(spec.command())
-            || r.worker.as_ref().is_some_and(|p| p.node_ref != spec.executor.node_ref)
-            || r.process.as_ref().is_some_and(|p| p.node_ref != spec.executor.node_ref)
-            || r.observed_members.iter().any(|p| p.node_ref != spec.executor.node_ref)
-            || r.receipt.as_ref().is_some_and(|v| v.execution_ref != original.execution_ref
-                || v.node_ref != spec.executor.node_ref || v.tree_complete == v.process_may_be_running)
-            || (self.observation.snapshot.confirmed_live && (r.receipt.is_some()
-                || r.state != super::ExecutionState::Running || self.observation.observed_boot_id != h.boot_id
-                || self.observation.snapshot.observation != super::ExecutionObservation::ConfirmedLive
-                || !self.observation.snapshot.worker_lock_held || r.worker.is_none()
-                || (r.process.is_none() && r.observed_members.is_empty())
-                || r.heartbeat_at_unix_ms.is_none()
-                || r.worker.as_ref().is_some_and(|p|p.boot_id!=h.boot_id))) {
+            || r.worker
+                .as_ref()
+                .is_some_and(|p| p.node_ref != spec.executor.node_ref)
+            || r.process
+                .as_ref()
+                .is_some_and(|p| p.node_ref != spec.executor.node_ref)
+            || r.observed_members
+                .iter()
+                .any(|p| p.node_ref != spec.executor.node_ref)
+            || r.receipt.as_ref().is_some_and(|v| {
+                v.execution_ref != original.execution_ref
+                    || v.node_ref != spec.executor.node_ref
+                    || v.tree_complete == v.process_may_be_running
+            })
+            || (self.observation.snapshot.confirmed_live
+                && (r.receipt.is_some()
+                    || r.state != super::ExecutionState::Running
+                    || self.observation.observed_boot_id != h.boot_id
+                    || self.observation.snapshot.observation
+                        != super::ExecutionObservation::ConfirmedLive
+                    || !self.observation.snapshot.worker_lock_held
+                    || r.worker.is_none()
+                    || (r.process.is_none() && r.observed_members.is_empty())
+                    || r.heartbeat_at_unix_ms.is_none()
+                    || r.worker.as_ref().is_some_and(|p| p.boot_id != h.boot_id)))
+        {
             return Err(invalid("remote_response_identity_mismatch"));
         }
-        hash_string(&h.nonce)?; hash_string(&h.command_hash)?;
+        hash_string(&h.nonce)?;
+        hash_string(&h.command_hash)?;
         if self.observation.source["execution_ref"] != original.execution_ref
             || self.observation.source["executor_node"] != spec.executor.node_ref
-            || self.observation.source["request_digest"] != h.command_hash {
+            || self.observation.source["request_digest"] != h.command_hash
+        {
             return Err(invalid("remote_source_identity_mismatch"));
         }
         Ok(())
@@ -281,13 +372,22 @@ impl RemoteResponse {
 }
 
 pub(crate) fn hash_json(value: &impl Serialize) -> io::Result<String> {
-    Ok(hash_bytes(&serde_json::to_vec(value).map_err(io::Error::other)?))
+    Ok(hash_bytes(
+        &serde_json::to_vec(value).map_err(io::Error::other)?,
+    ))
 }
 pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
-    Sha256::digest(bytes).iter().map(|v| format!("{v:02x}")).collect()
+    Sha256::digest(bytes)
+        .iter()
+        .map(|v| format!("{v:02x}"))
+        .collect()
 }
 pub(crate) fn hash_string(value: &str) -> io::Result<()> {
-    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
         return Err(invalid("remote_digest_invalid"));
     }
     Ok(())
@@ -299,8 +399,12 @@ pub(crate) fn bounded(value: &str, max: usize) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn absolute(path: &Path) -> io::Result<()> {
-    if !path.is_absolute() || path.as_os_str().len() > 4096
-        || path.components().any(|v| matches!(v, Component::ParentDir | Component::CurDir)) {
+    if !path.is_absolute()
+        || path.as_os_str().len() > 4096
+        || path
+            .components()
+            .any(|v| matches!(v, Component::ParentDir | Component::CurDir))
+    {
         return Err(invalid("remote_path_invalid"));
     }
     Ok(())
@@ -308,22 +412,38 @@ pub(crate) fn absolute(path: &Path) -> io::Result<()> {
 pub(crate) fn private_file(path: &Path) -> io::Result<()> {
     absolute(path)?;
     let m = fs::symlink_metadata(path)?;
-    if !m.is_file() || m.nlink() != 1 || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0 || path.canonicalize()? != path {
+    if !m.is_file()
+        || m.nlink() != 1
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || path.canonicalize()? != path
+    {
         return Err(invalid("remote_private_file_invalid"));
     }
     Ok(())
 }
-pub(crate) fn verify_pinned_file(path: &Path, expected: &str, private: bool) -> io::Result<Vec<u8>> {
-    absolute(path)?; hash_string(expected)?;
+pub(crate) fn verify_pinned_file(
+    path: &Path,
+    expected: &str,
+    private: bool,
+) -> io::Result<Vec<u8>> {
+    absolute(path)?;
+    hash_string(expected)?;
     let m = fs::symlink_metadata(path)?;
-    if !m.is_file() || m.mode() & 0o022 != 0
-        || (m.uid() != unsafe { libc::geteuid() } && m.uid() != 0) || path.canonicalize()? != path {
+    if !m.is_file()
+        || m.mode() & 0o022 != 0
+        || (m.uid() != unsafe { libc::geteuid() } && m.uid() != 0)
+        || path.canonicalize()? != path
+    {
         return Err(invalid("remote_artifact_invalid"));
     }
-    if private { private_file(path)?; }
+    if private {
+        private_file(path)?;
+    }
     let bytes = fs::read(path)?;
-    if hash_bytes(&bytes) != expected { return Err(invalid("remote_artifact_changed")); }
+    if hash_bytes(&bytes) != expected {
+        return Err(invalid("remote_artifact_changed"));
+    }
     Ok(bytes)
 }
 pub(crate) fn random_id() -> io::Result<String> {
@@ -332,5 +452,9 @@ pub(crate) fn random_id() -> io::Result<String> {
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|v| format!("{v:02x}")).collect())
 }
-pub(crate) fn invalid(message: &str) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, message) }
-pub(crate) fn unsupported(message: &str) -> io::Error { io::Error::new(io::ErrorKind::Unsupported, message) }
+pub(crate) fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+pub(crate) fn unsupported(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}

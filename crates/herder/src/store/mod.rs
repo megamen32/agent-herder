@@ -13,11 +13,40 @@ pub struct Writer {
     connection: Connection,
 }
 
+/// The reference schema for one store version: every expected object and the
+/// total object count. A pure function of `version` (compile-time DDL and
+/// migrations), so it is built once per process. Rebuilding it on every open
+/// cost ~10ms, and one delivery opens the store more than ten times under the
+/// canonical gate. The file is still compared object by object on every open;
+/// only the reference is reused.
+struct Reference {
+    rows: Vec<(String, String, Option<String>)>,
+    expected: i64,
+}
+
 impl Writer {
     /// Verify required definitions, including the old fences and the v2
     /// immutability triggers. An integer version alone is not a schema identity.
-    fn validate_schema(connection: &Connection, version: i32) -> Result<()> {
-        use rusqlite::OptionalExtension;
+    fn reference_schema(version: i32) -> Result<&'static Reference> {
+        // The reference is built from compile-time DDL in memory: it either
+        // always succeeds or always fails, so a cached failure is the same
+        // failure every open would have reported.
+        static V2: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        static V3: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        static V4: std::sync::OnceLock<Reference> = std::sync::OnceLock::new();
+        let slot: &'static std::sync::OnceLock<Reference> = match version {
+            2 => &V2,
+            3 => &V3,
+            4 => &V4,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        // The reference is compile-time DDL built in memory; failing here is a
+        // build defect, not a property of the opened file, so it is reported
+        // loudly instead of being turned into a per-open "bad store" error.
+        Ok(slot.get_or_init(|| Self::build_reference(version).expect("reference schema builds")))
+    }
+
+    fn build_reference(version: i32) -> Result<Reference> {
         let reference = Self::configure(Connection::open_in_memory()?, WRITER_VERSION)?;
         reference.execute_batch(&format!("BEGIN EXCLUSIVE;\n{SCHEMA}\nCOMMIT;"))?;
         reference.execute_batch(include_str!("migration_v1_v2.sql"))?;
@@ -35,8 +64,16 @@ impl Writer {
                 r.get::<_, Option<String>>(2)?,
             ))
         })?;
-        for row in rows {
-            let (kind, name, sql) = row?;
+        let rows = rows.collect::<Result<Vec<_>>>()?;
+        let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
+        let expected: i64 = reference.query_row(count_sql, [], |r| r.get(0))?;
+        Ok(Reference { rows, expected })
+    }
+
+    fn validate_schema(connection: &Connection, version: i32) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let reference = Self::reference_schema(version)?;
+        for (kind, name, sql) in &reference.rows {
             let actual: Option<Option<String>> = connection
                 .query_row(
                     "SELECT sql FROM sqlite_schema WHERE type=?1 AND name=?2",
@@ -44,7 +81,7 @@ impl Writer {
                     |r| r.get(0),
                 )
                 .optional()?;
-            if actual != Some(sql) {
+            if actual != Some(sql.clone()) {
                 return Err(rusqlite::Error::SqliteFailure(
                     rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                     Some(format!("v2 store schema mismatch: {kind} {name}")),
@@ -52,9 +89,8 @@ impl Writer {
             }
         }
         let count_sql = "SELECT count(*) FROM sqlite_schema WHERE type IN ('table','index','trigger','view') AND name NOT LIKE 'sqlite_%'";
-        let expected: i64 = reference.query_row(count_sql, [], |r| r.get(0))?;
         let actual: i64 = connection.query_row(count_sql, [], |r| r.get(0))?;
-        if expected != actual {
+        if reference.expected != actual {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                 Some("unexpected v2 schema objects".into()),
@@ -174,6 +210,23 @@ impl Writer {
         }
         if version >= 2 {
             Self::validate_schema(&connection, version)?;
+        }
+        let connection = Self::configure(connection, version)?;
+        Ok(Self { connection })
+    }
+
+    /// Open an existing supported database for reading only. A read snapshot
+    /// never needs the exclusive write gate, so it stays available while one
+    /// adapter is inside a native handoff.
+    pub fn open_read_only(path: &Path) -> Result<Self> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if !matches!(version, 1 | 2 | 3 | 4) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
+                Some(format!("unsupported store schema version {version}")),
+            ));
         }
         let connection = Self::configure(connection, version)?;
         Ok(Self { connection })

@@ -81,7 +81,11 @@ pub fn describe(error: &Value) -> Value {
             Cause::ModelUnavailable
         }
         Some(502) => Cause::ProviderUnreachable,
-        _ if evidence.contains("serveroverloaded") || evidence.contains("selected model is at capacity") => Cause::ModelCapacity,
+        _ if evidence.contains("serveroverloaded")
+            || evidence.contains("selected model is at capacity") =>
+        {
+            Cause::ModelCapacity
+        }
         _ if matches!(
             class,
             Some("usage_limit" | "UsageLimitReached" | "UsageLimitExceeded")

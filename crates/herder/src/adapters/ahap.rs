@@ -104,7 +104,9 @@ impl State {
             if let Some(group) = self.process_group.take() {
                 // The unreaped leader reserves this PID/PGID until cleanup.
                 // Only descendants of this newly spawned adapter are signalled.
-                unsafe { libc::kill(-group, libc::SIGKILL); }
+                unsafe {
+                    libc::kill(-group, libc::SIGKILL);
+                }
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
@@ -193,12 +195,17 @@ fn codex_create_quota_not_submitted(harness: &str, method: &str, error: &Value) 
         )
 }
 
-fn browser_send_unconfirmed(harness: &str, method: &str, error: &Value) -> Option<BrowserSendDiagnostic> {
+fn browser_send_unconfirmed(
+    harness: &str,
+    method: &str,
+    error: &Value,
+) -> Option<BrowserSendDiagnostic> {
     if method != "sendMessage" || error["code"].as_i64() != Some(-32000) {
         return None;
     }
     let data = error.get("data")?;
-    if data["method"] != "sendMessage" || data["outcome"] != "unknown" || data["retryable"] != false {
+    if data["method"] != "sendMessage" || data["outcome"] != "unknown" || data["retryable"] != false
+    {
         return None;
     }
     browser_send_diagnostic(data).filter(|d| d.belongs_to(harness))
@@ -250,7 +257,8 @@ fn rpc(
     match ack_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(())) => (),
         failure => {
-            s.transport_closed = matches!(failure, Ok(Err(())) | Err(RecvTimeoutError::Disconnected));
+            s.transport_closed =
+                matches!(failure, Ok(Err(())) | Err(RecvTimeoutError::Disconnected));
             s.poison();
             return Err(AhapError::OutcomeUnknown);
         }
@@ -309,11 +317,20 @@ fn rpc(
                     && codex_create_quota_not_submitted(harness, method, &object["error"])
                 {
                     AhapError::CodexCreateQuotaNotSubmitted
-                } else if harness == "codex" && method == "createSessionWithOptions"
+                } else if harness == "codex"
+                    && method == "createSessionWithOptions"
                     && object["error"]["code"] == -32602
-                    && matches!(object["error"]["message"].as_str(), Some("canonical target directory required" | "invalid Codex create settings")) {
+                    && matches!(
+                        object["error"]["message"].as_str(),
+                        Some(
+                            "canonical target directory required" | "invalid Codex create settings"
+                        )
+                    )
+                {
                     AhapError::CodexInvalidCreateOptions
-                } else if let Some(diagnostic) = browser_send_unconfirmed(harness, method, &object["error"]) {
+                } else if let Some(diagnostic) =
+                    browser_send_unconfirmed(harness, method, &object["error"])
+                {
                     AhapError::BrowserSendUnconfirmed(diagnostic)
                 } else {
                     AhapError::Remote
@@ -357,7 +374,10 @@ impl AhapClient {
         {
             return Err(AhapError::InvalidConfig);
         }
-        let deadline = Instant::now() + startup_timeout.unwrap_or(config.timeout).min(config.timeout);
+        let deadline = Instant::now()
+            + startup_timeout
+                .unwrap_or(config.timeout)
+                .min(config.timeout);
         let mut cmd = Command::new(&config.executable);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
@@ -464,17 +484,23 @@ impl AhapClient {
     }
     fn checkout(&self, deadline: Instant) -> Result<StateLease<'_>, AhapError> {
         let slot = self.state.lock().map_err(|_| AhapError::Unavailable)?;
-        let (mut slot, _) = self.available.wait_timeout_while(
-            slot,
-            deadline.saturating_duration_since(Instant::now()),
-            |state| state.is_none(),
-        ).map_err(|_| AhapError::Unavailable)?;
+        let (mut slot, _) = self
+            .available
+            .wait_timeout_while(
+                slot,
+                deadline.saturating_duration_since(Instant::now()),
+                |state| state.is_none(),
+            )
+            .map_err(|_| AhapError::Unavailable)?;
         if slot.is_none() || Instant::now() >= deadline {
             // This caller has not written anything. The in-flight caller keeps
             // ownership of the runner and its outcome is left untouched.
             return Err(AhapError::BeforeSend);
         }
-        Ok(StateLease { client: self, state: slot.take() })
+        Ok(StateLease {
+            client: self,
+            state: slot.take(),
+        })
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value, AhapError> {
@@ -489,26 +515,46 @@ impl AhapClient {
                 return Err(AhapError::Unavailable);
             }
             let replacement = Self::open_bounded_startup(
-                self.config.clone(), false, deadline.saturating_duration_since(Instant::now()),
+                self.config.clone(),
+                false,
+                deadline.saturating_duration_since(Instant::now()),
             )?;
             if replacement.capabilities != self.capabilities {
                 return Err(AhapError::Protocol);
             }
-            *s = replacement.state.into_inner().map_err(|_| AhapError::Unavailable)?
+            *s = replacement
+                .state
+                .into_inner()
+                .map_err(|_| AhapError::Unavailable)?
                 .ok_or(AhapError::Unavailable)?;
         }
         if s.init_pending {
-            let result = rpc(s, "init", json!({}), deadline.saturating_duration_since(Instant::now()), &self.harness);
+            let result = rpc(
+                s,
+                "init",
+                json!({}),
+                deadline.saturating_duration_since(Instant::now()),
+                &self.harness,
+            );
             if let Err(cause) = result {
                 s.poison();
-                return Err(AhapError::Initialization { phase: "init", cause: Box::new(cause) });
+                return Err(AhapError::Initialization {
+                    phase: "init",
+                    cause: Box::new(cause),
+                });
             }
             s.init_pending = false;
             if method == "init" {
                 return result;
             }
         }
-        rpc(s, method, params, deadline.saturating_duration_since(Instant::now()), &self.harness)
+        rpc(
+            s,
+            method,
+            params,
+            deadline.saturating_duration_since(Instant::now()),
+            &self.harness,
+        )
     }
 }
 
@@ -554,7 +600,12 @@ mod tests {
             )],
             timeout,
         };
-        let c = if lazy { AhapClient::open_lazy_init(config) } else { AhapClient::open(config) }.unwrap();
+        let c = if lazy {
+            AhapClient::open_lazy_init(config)
+        } else {
+            AhapClient::open(config)
+        }
+        .unwrap();
         (Fixture(dir), c)
     }
     const SCRIPT: &str = r##"#!/usr/bin/python3
@@ -576,13 +627,25 @@ for line in sys.stdin:
         let script = format!("{SCRIPT} if m=='getSessionMessages': sys.exit(0)\n");
         let (_fixture, client) = fixture(&script, Duration::from_secs(2));
         assert!(client.call("getSessionMessages", json!({})).is_ok());
-        let lease = client.checkout(Instant::now() + Duration::from_secs(2)).unwrap();
+        let lease = client
+            .checkout(Instant::now() + Duration::from_secs(2))
+            .unwrap();
         // EOF proves the child closed stdout after its last complete reply.
-        assert!(matches!(lease.state.as_ref().unwrap().rx.recv_timeout(Duration::from_secs(2)),
-                         Err(RecvTimeoutError::Disconnected)));
+        assert!(matches!(
+            lease
+                .state
+                .as_ref()
+                .unwrap()
+                .rx
+                .recv_timeout(Duration::from_secs(2)),
+            Err(RecvTimeoutError::Disconnected)
+        ));
         drop(lease);
         assert!(client.call("getSessionMessages", json!({})).is_err());
-        assert_eq!(client.call("getSessionMessages", json!({})).unwrap(), json!([]));
+        assert_eq!(
+            client.call("getSessionMessages", json!({})).unwrap(),
+            json!([])
+        );
     }
 
     #[test]
@@ -591,7 +654,10 @@ for line in sys.stdin:
         let (f, client) = fixture(&script, Duration::from_secs(2));
         assert!(client.call("getSessionMessages", json!({})).is_ok());
         assert!(client.call("sendMessage", json!({})).is_err());
-        assert_eq!(client.call("getSessionMessages", json!({})).unwrap(), json!([]));
+        assert_eq!(
+            client.call("getSessionMessages", json!({})).unwrap(),
+            json!([])
+        );
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
     }
@@ -636,22 +702,51 @@ for line in sys.stdin:
     #[test]
     fn lazy_init_is_deferred_and_serialized() {
         let (f, c) = fixture_mode(LAZY_SCRIPT, Duration::from_secs(2), true);
-        assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\n");
+        assert_eq!(
+            fs::read_to_string(f.0.join("trace")).unwrap(),
+            "initialize\n"
+        );
         assert!(c.supports("getSessionMessages"));
         let c = std::sync::Arc::new(c);
-        let workers: Vec<_> = (0..4).map(|_| { let c = c.clone(); std::thread::spawn(move || c.call("getSessionMessages", json!({})).unwrap()) }).collect();
-        for worker in workers { assert_eq!(worker.join().unwrap()["data"], "fixture"); }
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let c = c.clone();
+                std::thread::spawn(move || c.call("getSessionMessages", json!({})).unwrap())
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap()["data"], "fixture");
+        }
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
-        assert_eq!(trace.lines().collect::<Vec<_>>(), ["initialize","init","getSessionMessages","getSessionMessages","getSessionMessages","getSessionMessages"]);
+        assert_eq!(
+            trace.lines().collect::<Vec<_>>(),
+            [
+                "initialize",
+                "init",
+                "getSessionMessages",
+                "getSessionMessages",
+                "getSessionMessages",
+                "getSessionMessages"
+            ]
+        );
     }
     #[test]
     fn lazy_init_wrong_scope_and_timeout_fail_closed_without_replay() {
         for mode in ["denied", "timeout"] {
             let (f, c) = fixture_mode(LAZY_SCRIPT, Duration::from_millis(300), true);
             fs::write(f.0.join("mode"), mode).unwrap();
-            assert!(matches!(c.call("sendMessage", json!({})), Err(AhapError::Initialization { phase: "init", .. })));
-            assert!(matches!(c.call("getSessionMessages", json!({})), Err(AhapError::Unavailable)));
-            assert_eq!(fs::read_to_string(f.0.join("trace")).unwrap(), "initialize\ninit\n");
+            assert!(matches!(
+                c.call("sendMessage", json!({})),
+                Err(AhapError::Initialization { phase: "init", .. })
+            ));
+            assert!(matches!(
+                c.call("getSessionMessages", json!({})),
+                Err(AhapError::Unavailable)
+            ));
+            assert_eq!(
+                fs::read_to_string(f.0.join("trace")).unwrap(),
+                "initialize\ninit\n"
+            );
         }
     }
     #[test]
@@ -720,17 +815,25 @@ for line in sys.stdin:
         assert!(!text.contains("SECRET"), "{text}");
     }
 
-
     #[test]
     fn unwinding_checked_out_state_poisons_the_runner_without_replay() {
         let (f, client) = fixture(SCRIPT, Duration::from_secs(2));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _lease = client.checkout(Instant::now() + Duration::from_secs(1)).unwrap();
+            let _lease = client
+                .checkout(Instant::now() + Duration::from_secs(1))
+                .unwrap();
             panic!("fixture RPC panic");
         }));
         assert!(result.is_err());
-        assert!(matches!(client.call("createSession", json!({})), Err(AhapError::Unavailable)));
-        assert!(!fs::read_to_string(f.0.join("trace")).unwrap().contains("createSession"));
+        assert!(matches!(
+            client.call("createSession", json!({})),
+            Err(AhapError::Unavailable)
+        ));
+        assert!(
+            !fs::read_to_string(f.0.join("trace"))
+                .unwrap()
+                .contains("createSession")
+        );
     }
 
     #[test]
@@ -738,17 +841,24 @@ for line in sys.stdin:
         let (f, mut client) = fixture(SCRIPT, Duration::from_secs(2));
         client.timeout = Duration::from_millis(100);
         let client = std::sync::Arc::new(client);
-        let lease = client.checkout(Instant::now() + Duration::from_secs(1)).unwrap();
+        let lease = client
+            .checkout(Instant::now() + Duration::from_secs(1))
+            .unwrap();
         let concurrent = client.clone();
         let (sent, received) = mpsc::channel();
         let thread = thread::spawn(move || {
-            sent.send(concurrent.call("createSession", json!({}))).unwrap();
+            sent.send(concurrent.call("createSession", json!({})))
+                .unwrap();
         });
         assert!(matches!(
             received.recv_timeout(Duration::from_secs(1)).unwrap(),
             Err(AhapError::BeforeSend)
         ));
-        assert!(!fs::read_to_string(f.0.join("trace")).unwrap().contains("createSession"));
+        assert!(
+            !fs::read_to_string(f.0.join("trace"))
+                .unwrap()
+                .contains("createSession")
+        );
         drop(lease);
         thread.join().unwrap();
         assert!(client.call("createSession", json!({})).is_ok());
@@ -757,14 +867,23 @@ for line in sys.stdin:
     #[test]
     fn lazy_init_and_operation_share_one_deadline() {
         let script = SCRIPT
-            .replace("elif m=='init':v=None", "elif m=='init':time.sleep(.2);v=None")
+            .replace(
+                "elif m=='init':v=None",
+                "elif m=='init':time.sleep(.2);v=None",
+            )
             .replace("time.sleep(1)", "time.sleep(.2)");
         let (f, mut client) = fixture_mode(&script, Duration::from_secs(2), true);
         client.timeout = Duration::from_millis(300);
         let started = Instant::now();
-        assert!(matches!(client.call("sendMessage", json!({})), Err(AhapError::OutcomeUnknown)));
+        assert!(matches!(
+            client.call("sendMessage", json!({})),
+            Err(AhapError::OutcomeUnknown)
+        ));
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(matches!(client.call("sendMessage", json!({})), Err(AhapError::Unavailable)));
+        assert!(matches!(
+            client.call("sendMessage", json!({})),
+            Err(AhapError::Unavailable)
+        ));
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert_eq!(trace.lines().filter(|m| *m == "init").count(), 1);
         assert_eq!(trace.lines().filter(|m| *m == "sendMessage").count(), 1);
@@ -775,8 +894,14 @@ for line in sys.stdin:
         let (f, client) = fixture(SCRIPT, Duration::from_secs(2));
         drop(client);
         let script = SCRIPT
-            .replace("if m=='initialize':", "if m=='initialize':\n  time.sleep(.2)")
-            .replace("elif m=='init':v=None", "elif m=='init':time.sleep(.2);v=None");
+            .replace(
+                "if m=='initialize':",
+                "if m=='initialize':\n  time.sleep(.2)",
+            )
+            .replace(
+                "elif m=='init':v=None",
+                "elif m=='init':time.sleep(.2);v=None",
+            );
         fs::write(f.0.join("adapter"), script).unwrap();
         let started = Instant::now();
         let result = AhapClient::open(AhapConfig {
@@ -785,7 +910,10 @@ for line in sys.stdin:
             executable: fs::canonicalize("/usr/bin/python3").unwrap(),
             args: vec![f.0.join("adapter").to_string_lossy().into_owned()],
             cwd: f.0.clone(),
-            env: vec![("TRACE".into(), f.0.join("startup-trace").to_string_lossy().into_owned())],
+            env: vec![(
+                "TRACE".into(),
+                f.0.join("startup-trace").to_string_lossy().into_owned(),
+            )],
             timeout: Duration::from_millis(300),
         });
         assert!(matches!(result, Err(AhapError::Initialization { .. })));

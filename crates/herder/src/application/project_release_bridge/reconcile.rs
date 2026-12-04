@@ -70,7 +70,10 @@ struct ReconciliationReceipt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Decision { Candidate, Failed }
+enum Decision {
+    Candidate,
+    Failed,
+}
 impl Decision {
     fn from_action(action: &str) -> Result<Self> {
         match action {
@@ -80,7 +83,10 @@ impl Decision {
         }
     }
     fn outcome(self) -> &'static str {
-        match self { Self::Candidate => "candidate", Self::Failed => "failed" }
+        match self {
+            Self::Candidate => "candidate",
+            Self::Failed => "failed",
+        }
     }
     fn paired_kind(self) -> &'static str {
         match self {
@@ -95,16 +101,28 @@ impl Decision {
         }
     }
     fn suffix(self) -> &'static str {
-        match self { Self::Candidate => "reconciliation.json", Self::Failed => "failed-reconciliation.json" }
+        match self {
+            Self::Candidate => "reconciliation.json",
+            Self::Failed => "failed-reconciliation.json",
+        }
     }
     fn opposite(self) -> Self {
-        match self { Self::Candidate => Self::Failed, Self::Failed => Self::Candidate }
+        match self {
+            Self::Candidate => Self::Failed,
+            Self::Failed => Self::Candidate,
+        }
     }
     fn reference(self) -> &'static str {
-        match self { Self::Candidate => "reconciled", Self::Failed => "failed-reconciled" }
+        match self {
+            Self::Candidate => "reconciled",
+            Self::Failed => "failed-reconciled",
+        }
     }
     fn scheduler_field(self) -> &'static str {
-        match self { Self::Candidate => "scheduler_consumer", Self::Failed => "scheduler_failure" }
+        match self {
+            Self::Candidate => "scheduler_consumer",
+            Self::Failed => "scheduler_failure",
+        }
     }
 }
 fn receipt_present(path: &Path) -> Result<bool> {
@@ -114,9 +132,19 @@ fn receipt_present(path: &Path) -> Result<bool> {
         Err(error) => Err(unavailable(error)),
     }
 }
-fn verify_live_decision(bridge: &Bridge, guard: &GuardEvidence, lock: &TargetExecutionLock) -> Result<()> {
-    lock.verify_owned_claim(&bridge.authority, AUTH, &guard.claim_id,
-        &guard.principal_ref, guard.revision).map_err(claim_error)?;
+fn verify_live_decision(
+    bridge: &Bridge,
+    guard: &GuardEvidence,
+    lock: &TargetExecutionLock,
+) -> Result<()> {
+    lock.verify_owned_claim(
+        &bridge.authority,
+        AUTH,
+        &guard.claim_id,
+        &guard.principal_ref,
+        guard.revision,
+    )
+    .map_err(claim_error)?;
     Ok(())
 }
 
@@ -288,7 +316,11 @@ fn verify_retained_scheduler(
     now: u64,
 ) -> Result<()> {
     equal(state, "/phase", json!("unknown"))?;
-    equal(state, "/scheduler_preflight_evidence/identity", scheduler.clone())?;
+    equal(
+        state,
+        "/scheduler_preflight_evidence/identity",
+        scheduler.clone(),
+    )?;
     let preflight_pin = value_pin(paired, "/original_scheduler_preflight")?;
     if preflight_pin.path != evidence.job_dir.join("scheduler-preflight.json")
         || preflight_pin.sha256 != text_at(state, "/scheduler_preflight_sha256")?
@@ -300,16 +332,27 @@ fn verify_retained_scheduler(
     let operational = pinned_value(paired, "/scheduler_consumer")?;
     equal(&operational, "/stage", json!("consumer"))?;
     equal(&operational, "/job_id", json!(evidence.job_id))?;
-    equal(&operational, "/response/readiness_scope", json!("operational"))?;
+    equal(
+        &operational,
+        "/response/readiness_scope",
+        json!("operational"),
+    )?;
     equal(&operational, "/response/migration_ready", json!(true))?;
-    equal(&operational, "/response/probe/decision/complete", json!(true))?;
+    equal(
+        &operational,
+        "/response/probe/decision/complete",
+        json!(true),
+    )?;
     let challenge = text_at(&operational, "/request/challenge")?;
     if !valid_hash(challenge) {
         return Err(fail("scheduler_proof_changed"));
     }
     equal(&operational, "/response/challenge", json!(challenge))?;
-    for (field, pointer) in [("process", "/response/process"), ("runtime", "/response/runtime"),
-        ("canonical", "/response/canonical")] {
+    for (field, pointer) in [
+        ("process", "/response/process"),
+        ("runtime", "/response/runtime"),
+        ("canonical", "/response/canonical"),
+    ] {
         let expected = scheduler.get(field).ok_or_else(invalid)?;
         equal(&preflight, pointer, expected.clone())?;
         equal(&operational, pointer, expected.clone())?;
@@ -454,7 +497,9 @@ fn verify_decision(
     }
     if decision == Decision::Failed {
         equal(&state, "/phase", json!("unknown"))?;
-        if state.get("canonical_reconciliation").is_some() { return Err(fail("different_terminal_receipt")); }
+        if state.get("canonical_reconciliation").is_some() {
+            return Err(fail("different_terminal_receipt"));
+        }
     }
     require_dead(&evidence.coordinator)?;
     let selector = PathBuf::from(text_at(&state, "/selector")?);
@@ -476,11 +521,7 @@ fn verify_decision(
     equal(&occupancy, "/selector", json!(selector))?;
     let paired: Value = json_pin(&evidence.paired_proof)?;
     equal(&paired, "/version", json!(1))?;
-    equal(
-        &paired,
-        "/kind",
-        json!(decision.paired_kind()),
-    )?;
+    equal(&paired, "/kind", json!(decision.paired_kind()))?;
     equal(&paired, "/outcome", json!(decision.outcome()))?;
     equal(&paired, "/complete", json!(true))?;
     equal(&paired, "/job_id", json!(evidence.job_id))?;
@@ -566,14 +607,22 @@ fn verify_decision(
 }
 
 fn value_pin(value: &Value, pointer: &str) -> Result<FilePin> {
-    serde_json::from_value(value.pointer(pointer).cloned().ok_or_else(|| fail("evidence_invalid"))?)
-        .map_err(|_| fail("evidence_invalid"))
+    serde_json::from_value(
+        value
+            .pointer(pointer)
+            .cloned()
+            .ok_or_else(|| fail("evidence_invalid"))?,
+    )
+    .map_err(|_| fail("evidence_invalid"))
 }
 fn pinned_value(value: &Value, pointer: &str) -> Result<Value> {
     json_pin(&value_pin(value, pointer)?)
 }
 fn unsigned_at(value: &Value, pointer: &str) -> Result<u64> {
-    value.pointer(pointer).and_then(Value::as_u64).ok_or_else(|| fail("evidence_invalid"))
+    value
+        .pointer(pointer)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| fail("evidence_invalid"))
 }
 fn bounded_id(value: &Value, pointer: &str) -> Result<()> {
     let text = text_at(value, pointer)?;
@@ -595,8 +644,13 @@ fn verify_failed_http(evidence: &Evidence, paired: &Value) -> Result<()> {
         ("/http_body_complete", json!(true)),
         ("/authenticated_request", json!(true)),
         ("/response/error", json!("canonical_runtime_unavailable")),
-        ("/request/endpoint", json!("http://127.0.0.1:18787/api/canonical-runtime-status")),
-    ] { equal(&failure, key, value)?; }
+        (
+            "/request/endpoint",
+            json!("http://127.0.0.1:18787/api/canonical-runtime-status"),
+        ),
+    ] {
+        equal(&failure, key, value)?;
+    }
     bounded_id(&failure, "/provider_operation_id")?;
     bounded_id(&failure, "/request/challenge")?;
     bounded_id(&failure, "/request/probe/harness")?;
@@ -604,7 +658,9 @@ fn verify_failed_http(evidence: &Evidence, paired: &Value) -> Result<()> {
     if failure.pointer("/request/probe/node_ref").is_some() {
         bounded_id(&failure, "/request/probe/node_ref")?;
     }
-    let successor = paired.get("successor_scheduler_identity").ok_or_else(invalid)?;
+    let successor = paired
+        .get("successor_scheduler_identity")
+        .ok_or_else(invalid)?;
     equal(&failure, "/before", successor.clone())?;
     equal(&failure, "/after", successor.clone())?;
     let observed = unsigned_at(&failure, "/observed_at_unix_ms")?;
@@ -622,19 +678,45 @@ fn verify_failed_http(evidence: &Evidence, paired: &Value) -> Result<()> {
     let _: Value = pinned_value(&failure, "/provider_result")?;
     let observation = pinned_value(&failure, "/observation")?;
     equal(&observation, "/version", json!(1))?;
-    equal(&observation, "/kind", json!("herder-canonical-http-observation"))?;
-    for key in ["request", "before", "after", "body", "response", "http_status",
-        "http_body_complete", "http_body_sha256", "started_at_unix_ms", "observed_at_unix_ms",
-        "request_receipt", "reconciliation_plan"] {
-        equal(&observation, &format!("/{key}"),
-            failure.get(key).cloned().ok_or_else(invalid)?)?;
+    equal(
+        &observation,
+        "/kind",
+        json!("herder-canonical-http-observation"),
+    )?;
+    for key in [
+        "request",
+        "before",
+        "after",
+        "body",
+        "response",
+        "http_status",
+        "http_body_complete",
+        "http_body_sha256",
+        "started_at_unix_ms",
+        "observed_at_unix_ms",
+        "request_receipt",
+        "reconciliation_plan",
+    ] {
+        equal(
+            &observation,
+            &format!("/{key}"),
+            failure.get(key).cloned().ok_or_else(invalid)?,
+        )?;
     }
     let request_receipt = pinned_value(&failure, "/request_receipt")?;
     equal(&request_receipt, "/version", json!(1))?;
-    equal(&request_receipt, "/kind", json!("herder-reconciliation-http-request"))?;
+    equal(
+        &request_receipt,
+        "/kind",
+        json!("herder-reconciliation-http-request"),
+    )?;
     equal(&request_receipt, "/request", failure["request"].clone())?;
     equal(&request_receipt, "/before", successor.clone())?;
-    equal(&request_receipt, "/plan", failure["reconciliation_plan"].clone())?;
+    equal(
+        &request_receipt,
+        "/plan",
+        failure["reconciliation_plan"].clone(),
+    )?;
     if unsigned_at(&request_receipt, "/created_at_unix_ms")? > started {
         return Err(fail("failure_request_mismatch"));
     }
@@ -644,7 +726,11 @@ fn verify_failed_http(evidence: &Evidence, paired: &Value) -> Result<()> {
     }
     let plan: Value = json_pin(&plan_pin)?;
     equal(&plan, "/version", json!(1))?;
-    equal(&plan, "/kind", json!("herder-canonical-rollout-reconciliation-plan-v1"))?;
+    equal(
+        &plan,
+        "/kind",
+        json!("herder-canonical-rollout-reconciliation-plan-v1"),
+    )?;
     equal(&plan, "/job_id", json!(evidence.job_id))?;
     equal(&plan, "/challenge", failure["request"]["challenge"].clone())?;
     equal(&plan, "/successor_scheduler_identity", successor.clone())?;
@@ -652,8 +738,12 @@ fn verify_failed_http(evidence: &Evidence, paired: &Value) -> Result<()> {
     Ok(())
 }
 fn verify_terminal_repair(
-    bridge: &Bridge, mapping: &ProjectMapping, evidence: &Evidence, state: &Value,
-    effects: &Value, guard: &GuardEvidence,
+    bridge: &Bridge,
+    mapping: &ProjectMapping,
+    evidence: &Evidence,
+    state: &Value,
+    effects: &Value,
+    guard: &GuardEvidence,
 ) -> Result<()> {
     let directory = bridge.resource_dir(mapping)?.join("compat-guards");
     let intent_path = directory.join(format!("{}.ts-repair.intent.json", guard.guard_id));
@@ -676,28 +766,59 @@ fn verify_terminal_repair(
     let receipt: Value = json_pin(&receipt_pin)?;
     equal(&intent, "/version", json!(1))?;
     equal(&receipt, "/version", json!(1))?;
-    equal(&intent, "/kind", json!("herder-project-release-ts-repair-intent-v1"))?;
-    equal(&receipt, "/kind", json!("herder-project-release-ts-repair-receipt-v1"))?;
+    equal(
+        &intent,
+        "/kind",
+        json!("herder-project-release-ts-repair-intent-v1"),
+    )?;
+    equal(
+        &receipt,
+        "/kind",
+        json!("herder-project-release-ts-repair-receipt-v1"),
+    )?;
     equal(&intent, "/guard", json!(guard))?;
-    equal(&intent, "/repair_id", json!(format!("{}:ts-repair", guard.guard_id)))?;
+    equal(
+        &intent,
+        "/repair_id",
+        json!(format!("{}:ts-repair", guard.guard_id)),
+    )?;
     equal(&intent, "/job_id", json!(evidence.job_id))?;
     bounded_id(&intent, "/request_key")?;
     equal(&receipt, "/intent", json!(intent_pin))?;
-    for key in ["repair_id", "request_key", "job_id", "evidence", "operator",
-        "old_process", "started_at_unix_ms"] {
-        equal(&receipt, &format!("/{key}"), intent.get(key).cloned().ok_or_else(invalid)?)?;
+    for key in [
+        "repair_id",
+        "request_key",
+        "job_id",
+        "evidence",
+        "operator",
+        "old_process",
+        "started_at_unix_ms",
+    ] {
+        equal(
+            &receipt,
+            &format!("/{key}"),
+            intent.get(key).cloned().ok_or_else(invalid)?,
+        )?;
     }
-    let result: repair::SystemctlResult = serde_json::from_value(
-        receipt.get("systemctl").cloned().ok_or_else(invalid)?).map_err(|_| invalid())?;
-    if !result.spawned || result.exit_code != Some(0) || result.signal.is_some()
-        || result.timed_out || result.error_code.is_some()
-        || !valid_hash(&result.stdout_sha256) || !valid_hash(&result.stderr_sha256) {
+    let result: repair::SystemctlResult =
+        serde_json::from_value(receipt.get("systemctl").cloned().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+    if !result.spawned
+        || result.exit_code != Some(0)
+        || result.signal.is_some()
+        || result.timed_out
+        || result.error_code.is_some()
+        || !valid_hash(&result.stdout_sha256)
+        || !valid_hash(&result.stderr_sha256)
+    {
         return Err(fail("repair_effect_not_terminal"));
     }
     let started = unsigned_at(&intent, "/started_at_unix_ms")?;
     let finished = unsigned_at(&receipt, "/finished_at_unix_ms")?;
     if started < guard.started_at_seconds.saturating_mul(1000)
-        || finished < started || finished > now_ms()? + 5000 {
+        || finished < started
+        || finished > now_ms()? + 5000
+    {
         return Err(fail("repair_effect_not_terminal"));
     }
     let old = process_from_value(intent.get("old_process").ok_or_else(invalid)?)?;
@@ -705,17 +826,35 @@ fn verify_terminal_repair(
     artifact_pin(&value_pin(&intent, "/operator")?)?;
     let repair_evidence = pinned_value(&intent, "/evidence")?;
     equal(&repair_evidence, "/version", json!(1))?;
-    equal(&repair_evidence, "/kind", json!("herder-project-release-ts-repair-v1"))?;
+    equal(
+        &repair_evidence,
+        "/kind",
+        json!("herder-project-release-ts-repair-v1"),
+    )?;
     equal(&repair_evidence, "/job_id", json!(evidence.job_id))?;
-    equal(&repair_evidence, "/guard_intent", json!(evidence.guard_intent))?;
-    equal(&repair_evidence, "/binding_sha256", json!(evidence.binding_sha256))?;
-    equal(&repair_evidence, "/repair_plan", intent["repair_plan"].clone())?;
+    equal(
+        &repair_evidence,
+        "/guard_intent",
+        json!(evidence.guard_intent),
+    )?;
+    equal(
+        &repair_evidence,
+        "/binding_sha256",
+        json!(evidence.binding_sha256),
+    )?;
+    equal(
+        &repair_evidence,
+        "/repair_plan",
+        intent["repair_plan"].clone(),
+    )?;
     let repair_state_pin = value_pin(&repair_evidence, "/state")?;
     if repair_state_pin.sha256 != evidence.state.sha256 {
         return Err(fail("job_state_mismatch"));
     }
     let repair_state: Value = json_pin(&repair_state_pin)?;
-    if &repair_state != state { return Err(fail("job_state_mismatch")); }
+    if &repair_state != state {
+        return Err(fail("job_state_mismatch"));
+    }
     let _: Value = pinned_value(&intent, "/repair_plan")?;
     let observation = pinned_value(repair, "/observation")?;
     for (key, value) in [
@@ -727,7 +866,9 @@ fn verify_terminal_repair(
         ("/requires_reconciliation", json!(true)),
         ("/operational_readiness", json!(false)),
         ("/native_receipt", json!(receipt_pin)),
-    ] { equal(&observation, key, value)?; }
+    ] {
+        equal(&observation, key, value)?;
+    }
     let original = value_pin(&observation, "/original_state")?;
     if original.sha256 != evidence.state.sha256 {
         return Err(fail("job_state_mismatch"));
@@ -736,51 +877,94 @@ fn verify_terminal_repair(
     Ok(())
 }
 fn verify_failed_details(
-    bridge: &Bridge, mapping: &ProjectMapping, evidence: &Evidence, state: &Value,
-    paired: &Value, guard: &GuardEvidence,
+    bridge: &Bridge,
+    mapping: &ProjectMapping,
+    evidence: &Evidence,
+    state: &Value,
+    paired: &Value,
+    guard: &GuardEvidence,
 ) -> Result<()> {
     verify_failed_http(evidence, paired)?;
     let effects = pinned_value(paired, "/effect_completion")?;
     for (key, value) in [
         ("/version", json!(1)),
-        ("/kind", json!("herder-controlled-rollout-effects-terminal-v1")),
+        (
+            "/kind",
+            json!("herder-controlled-rollout-effects-terminal-v1"),
+        ),
         ("/job_id", json!(evidence.job_id)),
         ("/complete", json!(true)),
-    ] { equal(&effects, key, value)?; }
+    ] {
+        equal(&effects, key, value)?;
+    }
     let original = value_pin(&effects, "/original_state_snapshot")?;
     if original.sha256 != evidence.state.sha256 {
         return Err(fail("job_state_mismatch"));
     }
     let original_state: Value = json_pin(&original)?;
-    if &original_state != state { return Err(fail("job_state_mismatch")); }
+    if &original_state != state {
+        return Err(fail("job_state_mismatch"));
+    }
     // All effects need durable terminal evidence. Loss of a remote task archive
     // does not erase a source-pinned local driver that reaped the installer.
-    for pointer in ["/install/receipt", "/install/plan", "/install/recipe",
-        "/install/driver", "/install/intent", "/install/start_intent",
-        "/native_restart/binding", "/native_restart/provider_result",
-        "/coordinator/provider_result", "/coordinator/driver"] {
+    for pointer in [
+        "/install/receipt",
+        "/install/plan",
+        "/install/recipe",
+        "/install/driver",
+        "/install/intent",
+        "/install/start_intent",
+        "/native_restart/binding",
+        "/native_restart/provider_result",
+        "/coordinator/provider_result",
+        "/coordinator/driver",
+    ] {
         let _: Value = pinned_value(&effects, pointer)?;
     }
-    file_bytes(&value_pin(&effects, "/install/driver_source")?, true, MAX_FILE)?;
+    file_bytes(
+        &value_pin(&effects, "/install/driver_source")?,
+        true,
+        MAX_FILE,
+    )?;
     bounded_id(&effects, "/coordinator/provider_operation_id")?;
     let install = pinned_value(&effects, "/install/receipt")?;
     equal(&install, "/version", json!(1))?;
     equal(&install, "/kind", json!("canonical-ts-installed"))?;
-    equal(&install, "/state", json!("started_pending_paired_readiness"))?;
+    equal(
+        &install,
+        "/state",
+        json!("started_pending_paired_readiness"),
+    )?;
     let old = state.get("scheduler_identity").ok_or_else(invalid)?;
     for (to, from) in [
-        ("/source_commit", "/runtime/source_commit"), ("/pid", "/process/pid"),
-        ("/start_ticks", "/process/start_ticks"), ("/entry", "/process/entry"),
+        ("/source_commit", "/runtime/source_commit"),
+        ("/pid", "/process/pid"),
+        ("/start_ticks", "/process/start_ticks"),
+        ("/entry", "/process/entry"),
         ("/node_binary", "/process/node_binary"),
-    ] { equal(&install, to, old.pointer(from).cloned().ok_or_else(invalid)?)?; }
-    equal(&install, "/plan_sha256", json!(value_pin(&effects, "/install/plan")?.sha256))?;
+    ] {
+        equal(
+            &install,
+            to,
+            old.pointer(from).cloned().ok_or_else(invalid)?,
+        )?;
+    }
+    equal(
+        &install,
+        "/plan_sha256",
+        json!(value_pin(&effects, "/install/plan")?.sha256),
+    )?;
     let driver = pinned_value(&effects, "/install/driver")?;
     equal(&driver, "/returncode", json!(0))?;
     let stdout: Value = serde_json::from_str(text_at(&driver, "/stdout")?)
         .map_err(|_| fail("effect_completion_invalid"))?;
     equal(&stdout, "/status", json!("installed_listener_ready"))?;
     for key in ["source_commit", "pid", "start_ticks"] {
-        equal(&stdout, &format!("/{key}"), install.get(key).cloned().ok_or_else(invalid)?)?;
+        equal(
+            &stdout,
+            &format!("/{key}"),
+            install.get(key).cloned().ok_or_else(invalid)?,
+        )?;
     }
     let coordinator = pinned_value(&effects, "/coordinator/driver")?;
     equal(&coordinator, "/phase", json!("unknown"))?;
@@ -809,7 +993,12 @@ fn operator_pin() -> Result<FilePin> {
         sha256: hex(&digest.finalize()),
     })
 }
-fn response(path: &Path, receipt: &ReconciliationReceipt, bytes: &[u8], decision: Decision) -> Value {
+fn response(
+    path: &Path,
+    receipt: &ReconciliationReceipt,
+    bytes: &[u8],
+    decision: Decision,
+) -> Value {
     let sha = hex(&Sha256::digest(bytes));
     let mut value = json!({"finished":true,"reconciled":true,"guardId":receipt.guard.guard_id,
         "receiptRef":format!("{}:{}:{sha}",receipt.guard.execution_ref,decision.reference()),
@@ -821,10 +1010,14 @@ fn response(path: &Path, receipt: &ReconciliationReceipt, bytes: &[u8], decision
     value
 }
 pub fn reconcile(config_path: &Path, request: ReconcileRequest) -> Result<Value> {
-    if request.version != 1 { return Err(invalid()); }
+    if request.version != 1 {
+        return Err(invalid());
+    }
     let decision = Decision::from_action(&request.action)?;
     let evidence: Evidence = json_pin(&request.evidence)?;
-    if evidence.outcome != decision.outcome() { return Err(invalid()); }
+    if evidence.outcome != decision.outcome() {
+        return Err(invalid());
+    }
     artifact_pin(&evidence.sealed_bridge)?;
     // This separate operator authenticates the pinned sealed bridge as provenance.
     // Bridge::open still accepts only its own registered executable.
@@ -851,7 +1044,11 @@ pub fn reconcile(config_path: &Path, request: ReconcileRequest) -> Result<Value>
     let directory = bridge.resource_dir(&mapping)?.join("compat-guards");
     let path = directory.join(format!("{}.{}", guard.guard_id, decision.suffix()));
     let ordinary = directory.join(format!("{}.receipt.json", guard.guard_id));
-    let opposite = directory.join(format!("{}.{}", guard.guard_id, decision.opposite().suffix()));
+    let opposite = directory.join(format!(
+        "{}.{}",
+        guard.guard_id,
+        decision.opposite().suffix()
+    ));
     if receipt_present(&ordinary)? || receipt_present(&opposite)? {
         return Err(fail("different_terminal_receipt"));
     }
@@ -877,7 +1074,9 @@ pub fn reconcile(config_path: &Path, request: ReconcileRequest) -> Result<Value>
             if binding.resolved_receipt.is_some() {
                 return Err(fail("different_terminal_receipt"));
             }
-            if decision == Decision::Failed { verify_live_decision(&bridge, &guard, &_lock)?; }
+            if decision == Decision::Failed {
+                verify_live_decision(&bridge, &guard, &_lock)?;
+            }
             expected_file(
                 &bridge
                     .resource_dir(&mapping)?
@@ -906,7 +1105,9 @@ pub fn reconcile(config_path: &Path, request: ReconcileRequest) -> Result<Value>
             if now_ms()?.saturating_sub(evidence.validated_at_unix_ms) > 60000 {
                 return Err(fail("candidate_evidence_invalid_or_stale"));
             }
-            if decision == Decision::Failed { verify_live_decision(&bridge, &guard, &_lock)?; }
+            if decision == Decision::Failed {
+                verify_live_decision(&bridge, &guard, &_lock)?;
+            }
             atomic_json(&path, &receipt).map_err(unavailable)?;
             receipt
         }

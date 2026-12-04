@@ -273,9 +273,15 @@ impl DependencySource {
     }
     /// Observe a terminal native turn through the same protected session
     /// binding as session waits. Used by the background parent notifier.
-    pub fn callback_turn(&self, identity: &ConnectionIdentity, session: &SessionRef) -> Result<Option<NativeTurn>> {
-        let proof = self.capture(identity,session,false)?;
-        self.reader.current_turn(&proof.owner.address()).map_err(|_| "terminal_events_unavailable")
+    pub fn callback_turn(
+        &self,
+        identity: &ConnectionIdentity,
+        session: &SessionRef,
+    ) -> Result<Option<NativeTurn>> {
+        let proof = self.capture(identity, session, false)?;
+        self.reader
+            .current_turn(&proof.owner.address())
+            .map_err(|_| "terminal_events_unavailable")
     }
     pub(super) fn capture(
         &self,
@@ -341,7 +347,11 @@ impl DependencySource {
                  OR EXISTS(SELECT 1 FROM holds WHERE session_ref='global' AND released_at IS NULL)",
                 [], |row| row.get::<_, bool>(0),
             ).map_err(|_| "store_unavailable")?;
-            return if held { Err("human_stop_active") } else { Ok(()) };
+            return if held {
+                Err("human_stop_active")
+            } else {
+                Ok(())
+            };
         }
         let address = proof.owner.address();
         let binding = super::ReceiptBinding {
@@ -460,7 +470,9 @@ impl DependencyRegistry {
         write: bool,
     ) -> Result<Arc<DependencySource>> {
         let source = if cloud_wait_session(&proof.session_ref).is_some() {
-            let source = self.sources()?.iter()
+            let source = self
+                .sources()?
+                .iter()
                 .find(|source| source.instance == proof.owner.address().instance)
                 .ok_or("session_unavailable")?;
             source.principal(identity)?;

@@ -590,7 +590,9 @@ fn derive_observation(
         }
         let error = &assistant["error"];
         let terminal_error = &idle["error"];
-        if !error.is_object() || !terminal_error.is_object() || error.is_null()
+        if !error.is_object()
+            || !terminal_error.is_object()
+            || error.is_null()
             || error != terminal_error
         {
             return None;
@@ -681,12 +683,16 @@ fn recovery_input(row: &Value, sid: &str) -> bool {
 }
 
 fn typed_failure(error: &Value) -> Option<RecoveryFailure> {
-    if !error.is_object() || error.as_object()?.is_empty() { return None; }
+    if !error.is_object() || error.as_object()?.is_empty() {
+        return None;
+    }
     let kind = match error.get("type") {
         None => "",
         Some(value) => {
             let kind = value.as_str()?.trim();
-            if kind.is_empty() { return None; }
+            if kind.is_empty() {
+                return None;
+            }
             kind
         }
     };
@@ -700,8 +706,20 @@ fn typed_failure(error: &Value) -> Option<RecoveryFailure> {
         ("", _) if error.get("type").is_none() => Some(RecoveryFailure::Retryable),
         // Preserve forward compatibility for future nonempty provider error
         // types, while malformed known types/statuses remain fail-closed.
-        (other, _) if !other.is_empty()
-            && !matches!(other, "provider.quota" | "provider.rate-limit" | "provider.internal" | "provider.error" | "system.error" | "provider.timeout") => Some(RecoveryFailure::Retryable),
+        (other, _)
+            if !other.is_empty()
+                && !matches!(
+                    other,
+                    "provider.quota"
+                        | "provider.rate-limit"
+                        | "provider.internal"
+                        | "provider.error"
+                        | "system.error"
+                        | "provider.timeout"
+                ) =>
+        {
+            Some(RecoveryFailure::Retryable)
+        }
         ("provider.rate-limit", Some(100..=599)) => Some(RecoveryFailure::Retryable),
         _ => None,
     }
@@ -969,10 +987,21 @@ mod tests {
             assert!(observe(&failed_history(error)).is_none());
         }
         let ordinary_status = json!({"type":"provider.rate-limit","status":503});
-        assert_eq!(observe(&failed_history(ordinary_status)).unwrap().boundary.failure,
-                   RecoveryFailure::Retryable);
+        assert_eq!(
+            observe(&failed_history(ordinary_status))
+                .unwrap()
+                .boundary
+                .failure,
+            RecoveryFailure::Retryable
+        );
         let other_http = json!({"type":"provider.rate-limit","status":418});
-        assert_eq!(observe(&failed_history(other_http)).unwrap().boundary.failure, RecoveryFailure::Retryable);
+        assert_eq!(
+            observe(&failed_history(other_http))
+                .unwrap()
+                .boundary
+                .failure,
+            RecoveryFailure::Retryable
+        );
     }
 
     #[test]
@@ -985,13 +1014,21 @@ mod tests {
                 session(Some(1040), Some("failed")),
                 &failed_history(error),
                 None,
-            ).expect("paired unknown native terminal failure");
+            )
+            .expect("paired unknown native terminal failure");
             assert_eq!(observed.boundary.failure, RecoveryFailure::Retryable);
             assert_eq!(observed.boundary.provider, "fixture");
             assert_eq!(observed.boundary.model.as_deref(), Some("main"));
         }
         for error in [json!({}), Value::Null] {
-            assert!(derive_observation(session(Some(1040), Some("failed")), &failed_history(error), None).is_none());
+            assert!(
+                derive_observation(
+                    session(Some(1040), Some("failed")),
+                    &failed_history(error),
+                    None
+                )
+                .is_none()
+            );
         }
     }
 
@@ -1003,17 +1040,20 @@ mod tests {
             {"type":"text","text":"partial answer"},
             {"type":"reasoning","text":"partial reasoning"}
         ]);
-        history[1]["time"] = json!({"created":1020,"firstToken":1025,"streamed":12,"completed":1035});
+        history[1]["time"] =
+            json!({"created":1020,"firstToken":1025,"streamed":12,"completed":1035});
         history[1]["snapshot"] = json!("opaque-snapshot-ref");
-        let observed = derive_observation(
-            session(Some(1040), Some("failed")), &history, None,
-        ).expect("terminal error after a partial response");
+        let observed = derive_observation(session(Some(1040), Some("failed")), &history, None)
+            .expect("terminal error after a partial response");
         assert_eq!(observed.boundary.failure, RecoveryFailure::Retryable);
         assert_eq!(observed.boundary.input_item_id, "msg_User");
 
         for (path, value) in [
             ("finish", json!("stop")),
-            ("content", json!([{"type":"text","text":"completed answer"}])),
+            (
+                "content",
+                json!([{"type":"text","text":"completed answer"}]),
+            ),
         ] {
             let mut completed = history.clone();
             if path == "content" {
@@ -1021,13 +1061,19 @@ mod tests {
             } else {
                 completed[1][path] = value;
             }
-            assert!(derive_observation(session(Some(1040), Some("failed")), &completed, None).is_none());
+            assert!(
+                derive_observation(session(Some(1040), Some("failed")), &completed, None).is_none()
+            );
         }
 
-        assert!(derive_observation(session(Some(1040), Some("interrupted")), &history, None).is_none());
+        assert!(
+            derive_observation(session(Some(1040), Some("interrupted")), &history, None).is_none()
+        );
         let mut malformed = history;
         malformed[0]["error"] = json!({"message":"different terminal event"});
-        assert!(derive_observation(session(Some(1040), Some("failed")), &malformed, None).is_none());
+        assert!(
+            derive_observation(session(Some(1040), Some("failed")), &malformed, None).is_none()
+        );
     }
 
     #[test]

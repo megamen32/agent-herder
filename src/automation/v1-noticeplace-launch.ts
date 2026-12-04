@@ -2,7 +2,7 @@ import type { ProjectLaunchDispatcher, ProjectLaunchDispatchResult } from './pro
 import { NOTICEPLACE_HEALTH_AUTHORIZED, NOTICEPLACE_HEALTH_PURPOSE } from './noticeplace-health-launch.js';
 
 /** Exact provider-qualified route required for NoticePlace incident repair. */
-export const NOTICEPLACE_V1_MODEL = 'minimax-coding-plan/MiniMax-M3.1-Flash';
+export const NOTICEPLACE_V1_MODEL = 'minimax-coding-plan/minimax-m4';
 
 /** Original NoticePlace identity is carried intact to the existing durable launch seam. */
 export type NoticePlaceV1Launch = {

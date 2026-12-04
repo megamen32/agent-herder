@@ -1,26 +1,26 @@
 //! Shared trusted-profile composition for local transports.
+#[path = "claude_web_sessions.rs"]
+mod claude_web_sessions;
 #[path = "native_reader.rs"]
 mod native_reader;
+#[path = "owner_claude.rs"]
+mod owner_claude;
 #[path = "owner_codex_inventory.rs"]
 mod owner_codex_inventory;
-#[path = "owner_enroll.rs"]
-pub mod owner_enroll;
 #[path = "owner_coordination.rs"]
 mod owner_coordination;
+#[path = "owner_enroll.rs"]
+pub mod owner_enroll;
+#[path = "owner_extra_harnesses.rs"]
+mod owner_extra_harnesses;
 #[path = "owner_launch.rs"]
 pub mod owner_launch;
 #[path = "owner_multi.rs"]
 pub mod owner_multi;
-#[path = "owner_zcode.rs"]
-mod owner_zcode;
 #[path = "owner_native_opencode.rs"]
 mod owner_native_opencode;
 #[path = "owner_opencode.rs"]
 mod owner_opencode;
-#[path = "owner_claude.rs"]
-mod owner_claude;
-#[path = "claude_web_sessions.rs"]
-mod claude_web_sessions;
 #[path = "owner_policy.rs"]
 mod owner_policy;
 #[path = "owner_rag.rs"]
@@ -29,10 +29,10 @@ mod owner_rag;
 mod owner_reads;
 #[path = "owner_registration.rs"]
 mod owner_registration;
-#[path = "owner_extra_harnesses.rs"]
-mod owner_extra_harnesses;
 #[path = "owner_unavailable.rs"]
 mod owner_unavailable;
+#[path = "owner_zcode.rs"]
+mod owner_zcode;
 #[path = "scoped_profile.rs"]
 pub mod scoped_profile;
 

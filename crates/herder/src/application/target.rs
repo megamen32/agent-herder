@@ -2,10 +2,13 @@
 //!
 //! A production implementation must read immutable, uniquely issued bindings
 //! from the authoritative store. The existing v1 schema has no such mapping.
-use crate::application::reconcile::{DurableDispatch, ReceiptBinding, create_payload_binding, dispatch_payload_binding};
+use crate::application::reconcile::{
+    DurableDispatch, ReceiptBinding, create_payload_binding, dispatch_payload_binding,
+};
 use crate::auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource};
 use crate::domain::adapter::{
-    DecisionError, NativeSessionControl, NativeSessionReader, SendCommand, SendPayload, decide_send,
+    DecisionError, NativeSessionControl, NativeSessionReader, SendCommand, SendMode, SendPayload,
+    decide_send,
 };
 use crate::domain::address::{InstanceRef, SessionAddress, SessionRef};
 use crate::store::{
@@ -221,6 +224,9 @@ pub enum TargetError {
     AttachmentsUnsupported,
     InvalidAttachments(&'static str),
     Conflict,
+    /// The canonical instance gate is held by another operation. No native
+    /// effect happened, so the same request key stays safe to retry.
+    Busy,
     Store,
 }
 
@@ -348,6 +354,41 @@ pub async fn deliver<R: SessionRegistry, N: NativeSessionReader + NativeSessionC
         .map_err(|_| TargetError::Store)
 }
 
+/// Choose a delivery mode the adapter actually supports. The requested mode
+/// wins when the live capability snapshot proves it; otherwise the adapter's
+/// own preferred mode is used before any generic fallback.
+pub fn negotiate_delivery_mode(
+    snapshot: &crate::domain::adapter::SessionSnapshot,
+    requested: SendMode,
+    preferred: Option<SendMode>,
+) -> Result<SendMode, DecisionError> {
+    use crate::domain::address::{Authorization, Availability, Support};
+    let supported = |mode: SendMode| {
+        snapshot
+            .capabilities
+            .iter()
+            .find(|c| c.name == mode.capability_name())
+            .is_some_and(|c| {
+                c.supported == Support::Supported
+                    && c.available == Availability::Available
+                    && c.authorized == Authorization::Authorized
+            })
+    };
+    if supported(requested) {
+        return Ok(requested);
+    }
+    for alternative in
+        preferred
+            .into_iter()
+            .chain([SendMode::Start, SendMode::Queue, SendMode::Current])
+    {
+        if supported(alternative) {
+            return Ok(alternative);
+        }
+    }
+    Err(DecisionError::UnsupportedMode(requested))
+}
+
 /// Scoped delivery for fresh isolated sessions. Every native handoff is
 /// serialized with HumanStop through the authority's canonical gate.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -365,6 +406,13 @@ pub async fn deliver_scoped<
     request: DeliverRequest<'a, impl Into<SendPayload<'a>>>,
 ) -> Result<DurableDispatch, TargetError> {
     use crate::application::scoped_stop::GateError;
+    // A busy canonical gate is not a store failure and never a native effect.
+    let gate = |error: GateError| match error {
+        GateError::Busy => TargetError::Busy,
+        GateError::InvalidAttachments(reason) => TargetError::InvalidAttachments(reason),
+        GateError::AttachmentsUnsupported => TargetError::AttachmentsUnsupported,
+        _ => TargetError::Store,
+    };
 
     identity
         .authorize(
@@ -378,7 +426,10 @@ pub async fn deliver_scoped<
     };
     let (address, generation) = authority
         .resolve_session(identity, grants, request.session, instance)
-        .map_err(|_| TargetError::RegistryUnavailable)?;
+        .map_err(|error| match error {
+            GateError::Busy => TargetError::Busy,
+            _ => TargetError::RegistryUnavailable,
+        })?;
     let payload = request.message.into();
     control
         .check_attachment_support(payload)
@@ -394,7 +445,27 @@ pub async fn deliver_scoped<
     if snapshot.address != address {
         return Err(TargetError::SnapshotMismatch);
     }
-    let plan = decide_send(&snapshot, &request.command).map_err(TargetError::Decision)?;
+    // The caller must not guess a transport mode. The adapter's advertised
+    // capabilities decide; the requested mode wins when it is supported.
+    let mode = negotiate_delivery_mode(
+        &snapshot,
+        request.command.mode,
+        control.preferred_delivery_mode(),
+    )
+    .map_err(TargetError::Decision)?;
+    let mut snapshot = snapshot;
+    // Queue replay binding carries no expected turn; never admit a busy
+    // snapshot that would require a turn-specific hash we cannot reconstruct.
+    if mode == SendMode::Queue
+        && !matches!(
+            snapshot.activity,
+            crate::domain::adapter::SessionActivity::Idle
+                | crate::domain::adapter::SessionActivity::ColdPreparable
+        )
+    {
+        snapshot.activity = crate::domain::adapter::SessionActivity::Unknown;
+    }
+    let plan = decide_send(&snapshot, &SendCommand { mode }).map_err(TargetError::Decision)?;
     let initial = ReceiptBinding {
         intent_id: request.intent_id,
         principal: &principal.id.0,
@@ -415,7 +486,7 @@ pub async fn deliver_scoped<
             request.retain_until,
             request.sender,
         )
-        .map_err(|_| TargetError::Store)?
+        .map_err(gate)?
     else {
         return Ok(DurableDispatch::NotClaimed);
     };
@@ -434,7 +505,7 @@ pub async fn deliver_scoped<
             request.now,
             request.sender,
         )
-        .map_err(|_| TargetError::Store)?
+        .map_err(gate)?
     {
         return Ok(DurableDispatch::NotClaimed);
     }
@@ -450,5 +521,5 @@ pub async fn deliver_scoped<
             request.sender,
             control,
         )
-        .map_err(|_| TargetError::Store)
+        .map_err(gate)
 }

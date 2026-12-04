@@ -2,14 +2,14 @@
 pub mod adapters {
     pub mod ahap;
     pub mod ahap_opencode;
-    pub mod claude;
     pub mod browser;
     pub mod cdp;
+    pub mod claude;
     pub mod codex {
         pub mod connection;
-        pub mod inventory;
         pub mod control;
         pub mod create;
+        pub mod inventory;
         pub mod read;
     }
     pub mod opencode {
@@ -22,6 +22,7 @@ pub mod adapters {
     pub mod chatgpt;
     pub mod zai;
     pub mod zcode {
+        pub mod app_server;
         pub mod connection;
         pub mod create;
         pub mod read;
@@ -29,15 +30,17 @@ pub mod adapters {
 }
 pub mod application {
     pub mod automation_jobs;
-    pub mod human_request;
-    pub mod coordination;
     pub mod claude_web_parent;
     pub mod codex_cloud;
-    pub mod completion_message;
     pub mod completion;
+    pub mod completion_message;
+    pub mod coordination;
     pub mod delivery_keys;
-    pub mod interface_quota;
     pub mod fleet;
+    pub mod human_request;
+    pub mod interface_quota;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub mod lease_queue;
     pub mod list;
     pub mod model_quotas;
     pub mod models;
@@ -49,8 +52,6 @@ pub mod application {
     pub mod process_evidence;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_resources;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub mod lease_queue;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod project_release_bridge;
     #[cfg(unix)]
@@ -69,8 +70,8 @@ pub mod application {
 pub mod auth {
     pub mod identity;
 }
-pub mod config;
 pub mod cli;
+pub mod config;
 pub mod domain {
     pub mod adapter;
     pub mod address;
@@ -91,12 +92,12 @@ pub mod store;
 pub mod workflows;
 
 pub mod ownership {
-    pub mod migration_hold;
     pub mod claim;
     pub mod manifest;
-    pub mod resource;
-    pub mod release_runner;
+    pub mod migration_hold;
     pub mod release_receipt;
+    pub mod release_runner;
+    pub mod resource;
 }
 
 pub mod mcp {

@@ -28,11 +28,16 @@ pub struct DeliveryEnvelope {
 }
 
 fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
-    if let Some(branches) = schema.get_mut("oneOf").and_then(serde_json::Value::as_array_mut) {
+    if let Some(branches) = schema
+        .get_mut("oneOf")
+        .and_then(serde_json::Value::as_array_mut)
+    {
         branches.retain(|branch| {
             branch["properties"]["action"]["const"] != serde_json::Value::String("envelope".into())
         });
-        branches.push(serde_json::to_value(schemars::schema_for!(DeliveryEnvelope)).expect("schema serializes"),
+        branches.push(
+            serde_json::to_value(schemars::schema_for!(DeliveryEnvelope))
+                .expect("schema serializes"),
         );
     }
     schema
@@ -381,7 +386,10 @@ pub enum Create {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum OnComplete { NotifyParent, None }
+pub enum OnComplete {
+    NotifyParent,
+    None,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
@@ -432,8 +440,13 @@ pub enum Watch {
     },
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all="lowercase")]
-pub enum SearchMode { Exact, Semantic, #[default] Hybrid }
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    Exact,
+    Semantic,
+    #[default]
+    Hybrid,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IndexedSearch {
@@ -447,9 +460,13 @@ pub struct IndexedSearch {
     pub mode: SearchMode,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Search {
-    Search { query: String, project_ref: Option<String>, cursor: Option<String> },
+    Search {
+        query: String,
+        project_ref: Option<String>,
+        cursor: Option<String>,
+    },
     Indexed(IndexedSearch),
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -520,7 +537,6 @@ fn export_schema(mut schema: serde_json::Value) -> serde_json::Value {
     schema
 }
 
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcessExecution {
@@ -550,7 +566,9 @@ pub enum ProcessExecution {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ProcessLeaseExit { Release, Handback,
+pub enum ProcessLeaseExit {
+    Release,
+    Handback,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -581,40 +599,84 @@ pub struct WorkflowTrigger {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Workflow {
-    Save { name: String, source: String, triggers: Option<Vec<WorkflowTrigger>> },
+    Save {
+        name: String,
+        source: String,
+        triggers: Option<Vec<WorkflowTrigger>>,
+    },
     List {},
-    Get { name: String },
-    Run { name: String, args: serde_json::Value },
-    Status { run_id: String },
-    Cancel { run_id: String },
-    Trigger { event: serde_json::Value },
+    Get {
+        name: String,
+    },
+    Run {
+        name: String,
+        args: serde_json::Value,
+    },
+    Status {
+        run_id: String,
+    },
+    Cancel {
+        run_id: String,
+    },
+    Trigger {
+        event: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Block {
-    Save { name: String, source: String, signature: String },
+    Save {
+        name: String,
+        source: String,
+        signature: String,
+    },
     List {},
-    Get { name: String },
+    Get {
+        name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WaitKind {
-    Process { execution: ProcessExecution },
-    Session { session_ref: String },
-    Timer { delay_ms: u64 },
-    Cron { expression: String, timezone: String },
-    File { path: String },
-    Url { url: String },
-    WorkflowRun { run_id: String },
-    Webhook { source: String, event: Option<String> },
+    Process {
+        execution: ProcessExecution,
+    },
+    Session {
+        session_ref: String,
+    },
+    Timer {
+        delay_ms: u64,
+    },
+    Cron {
+        expression: String,
+        timezone: String,
+    },
+    File {
+        path: String,
+    },
+    Url {
+        url: String,
+    },
+    WorkflowRun {
+        run_id: String,
+    },
+    Webhook {
+        source: String,
+        event: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Wait {
-    Register { session_ref: String, request_key: String, kind: WaitKind, wake_message: String },
+    Register {
+        session_ref: String,
+        request_key: String,
+        kind: WaitKind,
+        wake_message: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -623,6 +685,38 @@ pub enum AutomationRule {
     /// A one-shot wait; its due time is captured only on the first admission.
     Timer {
         trigger: TimerTrigger,
+        wake_message: String,
+    },
+    /// Observe a local filesystem path; this one-shot wait completes when the
+    /// observed metadata revision differs from the revision captured at admission.
+    FileObservation {
+        path: String,
+        wake_message: String,
+    },
+    /// Poll an HTTP endpoint once per owner tick; a transport error arms a
+    /// bounded retry and any response completes the wait with durable evidence.
+    UrlObservation {
+        url: String,
+        wake_message: String,
+    },
+    /// Complete when the stored workflow run reaches a terminal state.
+    WorkflowRunCompletion {
+        run_id: String,
+        wake_message: String,
+    },
+    /// Admission stores the next fire time captured from the exact schedule;
+    /// a late tick delivers at most the missed wake once.
+    CronSchedule {
+        expression: String,
+        timezone: String,
+        wake_message: String,
+    },
+    /// Armed before dispatch, completed only by an admitted event with the
+    /// exact durable webhook token.
+    WebhookEvent {
+        source: String,
+        event: Option<String>,
+        token: String,
         wake_message: String,
     },
     /// Capture and wait for the exact current native turn of each canonical session.
@@ -747,17 +841,37 @@ mod tests {
             ("job_list", json!({"limit":5}), Access::Read),
             ("job_get", json!({"jobId":"test"}), Access::Read),
             ("job_cancel", json!({"jobId":"test"}), Access::Mutate),
-            ("session_queue", json!({"action":"get","hostId":"n","harness":"zcode","sessionId":"s"}), Access::Read),
-            ("session_queue", json!({"action":"resume","hostId":"n","harness":"zcode","sessionId":"s","inputId":"k","expectedRevision":2}), Access::Mutate),
-            ("session", json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read,
+            (
+                "session_queue",
+                json!({"action":"get","hostId":"n","harness":"zcode","sessionId":"s"}),
+                Access::Read,
             ),
-            ("deliver", json!({"action":"receipt","session_ref":"session","request_key":"original"}), Access::Read,
+            (
+                "session_queue",
+                json!({"action":"resume","hostId":"n","harness":"zcode","sessionId":"s","inputId":"k","expectedRevision":2}),
+                Access::Mutate,
             ),
-            ("automation", json!({"action":"wait_status","harness":"codex","native_session_id":"native","node_ref":"node"}), Access::Read,
+            (
+                "session",
+                json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}),
+                Access::Read,
+            ),
+            (
+                "deliver",
+                json!({"action":"receipt","session_ref":"session","request_key":"original"}),
+                Access::Read,
+            ),
+            (
+                "automation",
+                json!({"action":"wait_status","harness":"codex","native_session_id":"native","node_ref":"node"}),
+                Access::Read,
             ),
             ("discover", json!({"action":"nodes"}), Access::Read),
             ("discover", json!({"action":"instances"}), Access::Read),
-            ("discover", json!({"action":"projects","instance_ref":"i"}), Access::Read,
+            (
+                "discover",
+                json!({"action":"projects","instance_ref":"i"}),
+                Access::Read,
             ),
             (
                 "discover",
@@ -805,7 +919,10 @@ mod tests {
                 Access::Read,
             ),
             ("session", json!({"action":"context"}), Access::Read),
-            ("session", json!({"action":"context","session_ref":"s"}), Access::Read,
+            (
+                "session",
+                json!({"action":"context","session_ref":"s"}),
+                Access::Read,
             ),
             (
                 "session",
@@ -867,7 +984,11 @@ mod tests {
                 json!({"action":"stop","session_ref":"s","request_key":"k"}),
                 Access::Mutate,
             ),
-            ("search", json!({"action":"indexed","query":"literal text","mode":"exact"}), Access::Read),
+            (
+                "search",
+                json!({"action":"indexed","query":"literal text","mode":"exact"}),
+                Access::Read,
+            ),
             (
                 "search",
                 json!({"action":"search","query":"q"}),
@@ -913,16 +1034,42 @@ mod tests {
                 json!({"action":"reconcile","rule_ref":"r","child_ref":"child","event_id":"event"}),
                 Access::Mutate,
             ),
-            ("automation", json!({"action":"reconcile_process","rule_ref":"r"}), Access::Mutate,
+            (
+                "automation",
+                json!({"action":"reconcile_process","rule_ref":"r"}),
+                Access::Mutate,
             ),
-            ("automation", json!({"action":"cancel_execution","rule_ref":"r","request_key":"k"}), Access::Mutate,
+            (
+                "automation",
+                json!({"action":"cancel_execution","rule_ref":"r","request_key":"k"}),
+                Access::Mutate,
             ),
             ("resource", json!({"action":"list"}), Access::Read),
-            ("resource", json!({"action":"acquire","resource_ref":"r","holder":"owner"}), Access::Mutate),
-            ("resource", json!({"action":"heartbeat","resource_ref":"r","holder":"owner"}), Access::Mutate),
-            ("resource", json!({"action":"lease_release","resource_ref":"r","holder":"owner"}), Access::Mutate),
-            ("resource", json!({"action":"status","resource_ref":"r"}), Access::Read),
-            ("resource", json!({"action":"cancel","resource_ref":"r","queue_id":"q"}), Access::Mutate),
+            (
+                "resource",
+                json!({"action":"acquire","resource_ref":"r","holder":"owner"}),
+                Access::Mutate,
+            ),
+            (
+                "resource",
+                json!({"action":"heartbeat","resource_ref":"r","holder":"owner"}),
+                Access::Mutate,
+            ),
+            (
+                "resource",
+                json!({"action":"lease_release","resource_ref":"r","holder":"owner"}),
+                Access::Mutate,
+            ),
+            (
+                "resource",
+                json!({"action":"status","resource_ref":"r"}),
+                Access::Read,
+            ),
+            (
+                "resource",
+                json!({"action":"cancel","resource_ref":"r","queue_id":"q"}),
+                Access::Mutate,
+            ),
             (
                 "resource",
                 json!({"action":"get","resource_ref":"r"}),
@@ -958,7 +1105,10 @@ mod tests {
                 json!({"action":"declare","resource_ref":"r","declaration":{"operation":"remove","declaration_ref":"d"}}),
                 Access::Mutate,
             ),
-            ("resource", json!({"action":"bind","execution_ref":"e","binding":{"resource_ref":"r","claim_id":"c","revision":1,"ttl_seconds":60,"on_exit":"release"}}), Access::Mutate,
+            (
+                "resource",
+                json!({"action":"bind","execution_ref":"e","binding":{"resource_ref":"r","claim_id":"c","revision":1,"ttl_seconds":60,"on_exit":"release"}}),
+                Access::Mutate,
             ),
             (
                 "configure",
@@ -985,15 +1135,28 @@ mod tests {
                 json!({"action":"create","session_ref":"s","question":"q","request_key":"k"}),
                 Access::Mutate,
             ),
-            ("human_request", json!({"action":"get","session_ref":"s","request_id":"id"}), Access::Read),
-            ("human_request", json!({"action":"resolve","session_ref":"s","request_id":"id","resolution_ref":"ref"}), Access::Mutate),
-            ("human_request", json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}), Access::Mutate),
+            (
+                "human_request",
+                json!({"action":"get","session_ref":"s","request_id":"id"}),
+                Access::Read,
+            ),
+            (
+                "human_request",
+                json!({"action":"resolve","session_ref":"s","request_id":"id","resolution_ref":"ref"}),
+                Access::Mutate,
+            ),
+            (
+                "human_request",
+                json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}),
+                Access::Mutate,
+            ),
         ];
-        let tools: Vec<_> = discovery().into_iter()
+        let tools: Vec<_> = discovery()
+            .into_iter()
             .filter(|tool| !COORDINATION_TOOLS.contains(&tool.name))
             .collect();
         assert_eq!(tools.len(), 20);
-        for tool in tools.iter().filter(|t|t.name!="agent_herder_search") {
+        for tool in tools.iter().filter(|t| t.name != "agent_herder_search") {
             if matches!(tool.name, "job_list" | "job_get" | "job_cancel") {
                 assert_eq!(tool.input_schema["additionalProperties"], false);
                 continue;
@@ -1249,15 +1412,26 @@ mod tests {
         let peer = json!({"hostId":"node","harness":"chatgpt","nativeSessionId":"native"});
         let tools = discovery();
         for (tool, mut args) in [
-            ("create", json!({"action":"create","instance_ref":"i","prompt":"","request_key":"k"}),
+            (
+                "create",
+                json!({"action":"create","instance_ref":"i","prompt":"","request_key":"k"}),
             ),
-            ("deliver", json!({"action":"session","session_ref":"s","message":"","mode":"queue","request_key":"k"}),
+            (
+                "deliver",
+                json!({"action":"session","session_ref":"s","message":"","mode":"queue","request_key":"k"}),
             ),
-            ("deliver", json!({"target":peer,"sender":peer,"inputId":"k","message":""}),
+            (
+                "deliver",
+                json!({"target":peer,"sender":peer,"inputId":"k","message":""}),
             ),
         ] {
-            args["attachments"] = json!([{"name":"file","mime_type":"text/plain","data_base64":"YQ=="}]);
-            let schema = &tools.iter().find(|definition| definition.name == tool).unwrap().input_schema;
+            args["attachments"] =
+                json!([{"name":"file","mime_type":"text/plain","data_base64":"YQ=="}]);
+            let schema = &tools
+                .iter()
+                .find(|definition| definition.name == tool)
+                .unwrap()
+                .input_schema;
             let validator = jsonschema::validator_for(schema).unwrap();
             assert!(validator.is_valid(&args));
             assert_eq!(dispatch(tool, args.clone()).unwrap().access, Access::Mutate);
@@ -1297,10 +1471,17 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         }
 
-        let schema = &discovery().into_iter().find(|tool| tool.name == "deliver").unwrap().input_schema;
+        let schema = &discovery()
+            .into_iter()
+            .find(|tool| tool.name == "deliver")
+            .unwrap()
+            .input_schema;
         assert!(jsonschema::validator_for(schema).unwrap().is_valid(&input));
         assert!(matches!(
-            dispatch("deliver", json!({"target": input["target"], "sender": input["sender"], "inputId":"stable-input-1"})),
+            dispatch(
+                "deliver",
+                json!({"target": input["target"], "sender": input["sender"], "inputId":"stable-input-1"})
+            ),
             Err(DispatchError::InvalidInput(_))
         ));
     }

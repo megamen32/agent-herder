@@ -41,7 +41,11 @@ pub struct OwnedAttribution {
 }
 
 /// Select only among rows the caller has already been authorized to read.
-pub fn selected(scope: Scope, caller: Option<&DeliveryPeer>, rows: &[OwnedAttribution]) -> HashSet<String> {
+pub fn selected(
+    scope: Scope,
+    caller: Option<&DeliveryPeer>,
+    rows: &[OwnedAttribution],
+) -> HashSet<String> {
     let Some(root) = caller.filter(|_| scope != Scope::All) else {
         return rows.iter().map(|r| r.session_ref.clone()).collect();
     };
@@ -51,12 +55,15 @@ pub fn selected(scope: Scope, caller: Option<&DeliveryPeer>, rows: &[OwnedAttrib
     while let Some(parent) = queue.pop_front() {
         for row in rows {
             if row.record.created_by_session.as_ref() != Some(&parent)
-                && !(scope == Scope::Tree && row.record.parent_session.as_ref() == Some(&parent)) {
+                && !(scope == Scope::Tree && row.record.parent_session.as_ref() == Some(&parent))
+            {
                 continue;
             }
             if seen.insert(row.target.clone()) {
                 selected.insert(row.session_ref.clone());
-                if scope == Scope::Tree { queue.push_back(row.target.clone()); }
+                if scope == Scope::Tree {
+                    queue.push_back(row.target.clone());
+                }
             }
         }
     }
@@ -174,7 +181,7 @@ impl ScopedAuthority {
                 parent_session: caller.cloned(),
                 first_delivered_by_session: None,
                 created_by_label: None,
-            callback_disabled: false,
+                callback_disabled: false,
             };
             connection
                 .execute(
@@ -278,17 +285,22 @@ impl ScopedAuthority {
     }
 }
 
-
 impl ScopedAuthority {
     /// Fence each short outbox transaction with the configured generation.
     /// No network or harness call may run while this closure holds the gate.
-    pub fn callback_store<T>(&self, f: impl FnOnce(crate::store::Writer) -> T) -> Result<T, &'static str> {
+    pub fn callback_store<T>(
+        &self,
+        f: impl FnOnce(crate::store::Writer) -> T,
+    ) -> Result<T, &'static str> {
         let (_gate, writer) = self.lock().map_err(|_| "callback_store_busy")?;
         Ok(f(writer))
     }
 
     /// Persist the transport outcome even if another local writer holds the gate.
-    pub fn settle_callback<T>(&self, f: impl FnOnce(crate::store::Writer) -> T) -> Result<T, &'static str> {
+    pub fn settle_callback<T>(
+        &self,
+        f: impl FnOnce(crate::store::Writer) -> T,
+    ) -> Result<T, &'static str> {
         let (_gate, writer) = self.lock_wait().map_err(|_| "callback_store_unavailable")?;
         Ok(f(writer))
     }
@@ -309,16 +321,28 @@ mod tests {
     #[test]
     fn scope_uses_only_visible_rows_and_terminates_on_cycles() {
         let row = |id: &str, creator: Option<&str>, parent: Option<&str>| OwnedAttribution {
-            target: peer(id), session_ref: id.into(), record: AttributionRecord {
-                created_by_session: creator.map(peer), parent_session: parent.map(peer), ..Default::default()
+            target: peer(id),
+            session_ref: id.into(),
+            record: AttributionRecord {
+                created_by_session: creator.map(peer),
+                parent_session: parent.map(peer),
+                ..Default::default()
             },
         };
-        let rows = [row("one",Some("a"),None), row("two",None,Some("one")),
-            row("a",None,Some("two")),row("unknown",None,None)];
-        for (scope,caller,expected) in [(Scope::Mine,Some("a"),vec!["one"]), (Scope::Tree,Some("a"),vec!["one","two"]),
-            (Scope::Mine,Some("b"),vec![]),(Scope::Mine,None,vec!["a","one","two","unknown"])] {
-            let found = selected(scope,caller.map(peer).as_ref(),&rows);
-            assert_eq!(found,expected.into_iter().map(String::from).collect());
+        let rows = [
+            row("one", Some("a"), None),
+            row("two", None, Some("one")),
+            row("a", None, Some("two")),
+            row("unknown", None, None),
+        ];
+        for (scope, caller, expected) in [
+            (Scope::Mine, Some("a"), vec!["one"]),
+            (Scope::Tree, Some("a"), vec!["one", "two"]),
+            (Scope::Mine, Some("b"), vec![]),
+            (Scope::Mine, None, vec!["a", "one", "two", "unknown"]),
+        ] {
+            let found = selected(scope, caller.map(peer).as_ref(), &rows);
+            assert_eq!(found, expected.into_iter().map(String::from).collect());
         }
     }
 }

@@ -27,7 +27,7 @@ impl ScopedAuthority {
         if task_id.is_empty() {
             return Err(GateError::Invalid);
         }
-        let (_gate, mut writer) = self.lock()?;
+        let (_gate, mut writer) = self.lock_bounded(std::time::Duration::from_secs(5))?;
         let tx = writer
             .connection_mut()
             .transaction()
@@ -79,7 +79,10 @@ impl ScopedAuthority {
         } else {
             let terminal = match state.as_str() {
                 "unknown" => Some(CallToolResult::structured_error(
-                    Diagnostic::browser_send_unknown(stored_browser_send_diagnostic(stored.as_deref(), false)),
+                    Diagnostic::browser_send_unknown(stored_browser_send_diagnostic(
+                        stored.as_deref(),
+                        false,
+                    )),
                 )),
                 "rejected" => {
                     let diagnostic: Value = stored

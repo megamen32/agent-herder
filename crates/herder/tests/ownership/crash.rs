@@ -175,13 +175,15 @@ fn release_failure_before_unlink_preserves_owner_and_after_unlink_reports_unknow
         .unwrap();
 
         inject(failpoint);
-        assert!(release(
-            &authority,
-            &resource_ref,
-            Authorization::Authorized,
-            &request.claim_id,
-        )
-        .is_err());
+        assert!(
+            release(
+                &authority,
+                &resource_ref,
+                Authorization::Authorized,
+                &request.claim_id,
+            )
+            .is_err()
+        );
         assert_eq!(
             resource_dir_owner_exists(&root),
             owner_remains,
@@ -254,7 +256,10 @@ fn owner_guard_inode_survives_claim_renew_and_release() {
     .unwrap();
     let final_guard = fs::metadata(&guard_path).unwrap();
 
-    assert_eq!((initial.dev(), initial.ino()), (final_guard.dev(), final_guard.ino()));
+    assert_eq!(
+        (initial.dev(), initial.ino()),
+        (final_guard.dev(), final_guard.ino())
+    );
     assert!(!resource_dir.join("owner.json").exists());
     fs::remove_dir_all(root).unwrap();
 }

@@ -23,8 +23,8 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
     let authority = load_authority(&options.authority)?;
     let principal_ref = authorize_local_storage(&authority).map_err(user_error)?;
     let resource_ref = ResourceRef(options.resource);
-    let descriptor = resource::get(&authority, &resource_ref, Authorization::Authorized)
-        .map_err(user_error)?;
+    let descriptor =
+        resource::get(&authority, &resource_ref, Authorization::Authorized).map_err(user_error)?;
 
     if action == "status" {
         let owner = authority
@@ -33,12 +33,16 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
             .map(|bytes| {
                 let record: OwnerRecord =
                     serde_json::from_slice(&bytes).map_err(|_| ownership_unavailable())?;
-                validate_owner_record(&authority, &resource_ref, &record)
-                    .map_err(user_error)?;
+                validate_owner_record(&authority, &resource_ref, &record).map_err(user_error)?;
                 Ok::<_, String>(record)
             })
             .transpose()?;
-        let migration = crate::ownership::migration_hold::read(&authority, &resource_ref, Authorization::Authorized).map_err(user_error)?;
+        let migration = crate::ownership::migration_hold::read(
+            &authority,
+            &resource_ref,
+            Authorization::Authorized,
+        )
+        .map_err(user_error)?;
         return Ok(json!({
             "status": if migration.is_some() { "quarantined" } else if owner.is_some() { "owned" } else { "free" },
             "migration_occupancy": migration,
@@ -63,8 +67,13 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
         }));
     }
     if action == "release" {
-        claim::release(&authority, &resource_ref, Authorization::Authorized, &claim_id)
-            .map_err(user_error)?;
+        claim::release(
+            &authority,
+            &resource_ref,
+            Authorization::Authorized,
+            &claim_id,
+        )
+        .map_err(user_error)?;
         return Ok(json!({"status": "released", "resource": descriptor.resource_ref()}));
     }
     if action == "renew" {
@@ -77,7 +86,9 @@ pub fn execute(args: &[String]) -> Result<Value, String> {
             Some(expires_at),
         )
         .map_err(user_error)?;
-        return Ok(json!({"status": "renewed", "resource": descriptor.resource_ref(), "claim": claim}));
+        return Ok(
+            json!({"status": "renewed", "resource": descriptor.resource_ref(), "claim": claim}),
+        );
     }
     let purpose = options.purpose.ok_or_else(usage)?;
     let acquired_at = SystemTime::now()
@@ -181,17 +192,18 @@ fn authorize_local_storage(authority: &StorageAuthority) -> io::Result<String> {
             ));
         }
         let metadata = fs::metadata(&authority.root)?;
-        if !metadata.is_dir()
-            || metadata.uid() != effective_uid
-            || metadata.mode() & 0o022 != 0
-        {
+        if !metadata.is_dir() || metadata.uid() != effective_uid || metadata.mode() & 0o022 != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "caller does not own a private local authority",
             ));
         }
         // Keep existing Linux owner identities stable across this migration.
-        let platform = if cfg!(target_os = "linux") { "linux" } else { "macos" };
+        let platform = if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            "macos"
+        };
         return Ok(format!("{platform}-euid:{effective_uid}"));
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -224,9 +236,13 @@ fn validate_owner_record(
 fn user_error(error: io::Error) -> String {
     match error.kind() {
         io::ErrorKind::PermissionDenied => "Нет доступа к authority или ресурсу.".into(),
-        io::ErrorKind::NotFound => "Ресурс не зарегистрирован или запись владельца отсутствует.".into(),
+        io::ErrorKind::NotFound => {
+            "Ресурс не зарегистрирован или запись владельца отсутствует.".into()
+        }
         io::ErrorKind::AlreadyExists => "Ресурс с такой идентичностью уже зарегистрирован.".into(),
-        io::ErrorKind::WouldBlock => "Описание ресурса изменилось; перечитайте его и повторите.".into(),
+        io::ErrorKind::WouldBlock => {
+            "Описание ресурса изменилось; перечитайте его и повторите.".into()
+        }
         _ => "Не удалось проверить или изменить владение ресурсом.".into(),
     }
 }

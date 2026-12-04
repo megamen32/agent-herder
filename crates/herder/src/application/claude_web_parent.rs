@@ -23,24 +23,48 @@ fn now_ms() -> u64 {
 
 pub fn parse_usage_reset(message: &str) -> Option<u64> {
     let lower = message.to_ascii_lowercase();
-    if !["usage limit", "rate limit", "ratelimit", "quota"].iter().any(|marker| lower.contains(marker)) {
+    if !["usage limit", "rate limit", "ratelimit", "quota"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
         return None;
     }
-    if let Some(seconds) = lower.split("retry-after:").nth(1)
+    if let Some(seconds) = lower
+        .split("retry-after:")
+        .nth(1)
         .and_then(|value| value.split_whitespace().next())
-        .and_then(|value| value.parse::<u64>().ok()) {
-        return Some(now_ms().saturating_add(seconds.saturating_mul(1_000)).saturating_add(3_000));
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Some(
+            now_ms()
+                .saturating_add(seconds.saturating_mul(1_000))
+                .saturating_add(3_000),
+        );
     }
-    for marker in ["anthropic-ratelimit-requests-reset:", "anthropic-ratelimit-tokens-reset:"] {
-        if let Some(value) = lower.split(marker).nth(1)
+    for marker in [
+        "anthropic-ratelimit-requests-reset:",
+        "anthropic-ratelimit-tokens-reset:",
+    ] {
+        if let Some(value) = lower
+            .split(marker)
+            .nth(1)
             .and_then(|value| value.split_whitespace().next())
-            .and_then(|value| value.parse::<u64>().ok()) {
-            return Some(if value < 10_000_000_000 { value.saturating_mul(1_000) } else { value }.saturating_add(3_000));
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            return Some(
+                if value < 10_000_000_000 {
+                    value.saturating_mul(1_000)
+                } else {
+                    value
+                }
+                .saturating_add(3_000),
+            );
         }
     }
     let after = lower.split("resets at").nth(1)?;
     let candidate = after.split(" UTC").next().unwrap_or(after).trim();
-    chrono::DateTime::parse_from_rfc3339(candidate).ok()
+    chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
         .map(|value| value.timestamp_millis().max(0) as u64 + 3_000)
 }
 
@@ -59,7 +83,9 @@ pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
 }
 
 pub fn cloud_wait_session(reference: &str) -> Option<&str> {
-    reference.strip_prefix("claude-web:").filter(|session| valid_session(session))
+    reference
+        .strip_prefix("claude-web:")
+        .filter(|session| valid_session(session))
 }
 
 fn valid_session(session: &str) -> bool {
@@ -168,11 +194,19 @@ impl ClaudeCliCloudSessionSender {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match child.try_wait() {
                 Ok(Some(status)) if !status.success() => {
-                    let message = child.stderr.take().and_then(|mut stderr| {
-                        let mut value = String::new();
-                        stderr.read_to_string(&mut value).ok().map(|_| value)
-                    }).unwrap_or_default();
-                    return Err(ParentSinkError { code: "cloud_send_failed", retry_at: parse_usage_reset(&message), message });
+                    let message = child
+                        .stderr
+                        .take()
+                        .and_then(|mut stderr| {
+                            let mut value = String::new();
+                            stderr.read_to_string(&mut value).ok().map(|_| value)
+                        })
+                        .unwrap_or_default();
+                    return Err(ParentSinkError {
+                        code: "cloud_send_failed",
+                        retry_at: parse_usage_reset(&message),
+                        message,
+                    });
                 }
                 Ok(Some(_)) => match receive.recv_timeout(remaining) {
                     Ok(Ok(output)) => {
@@ -218,7 +252,9 @@ impl<S: CloudSessionSender> ClaudeWebParent<'_, S> {
         if !valid_session(self.session_id) {
             return Err(ParentSinkError::unknown("invalid_cloud_session"));
         }
-        let receipt = self.sender.send_message(self.session_id, message, request_key)?;
+        let receipt = self
+            .sender
+            .send_message(self.session_id, message, request_key)?;
         if receipt["ok"] == true && receipt["session_id"] == self.session_id {
             Ok(receipt)
         } else {
@@ -345,7 +381,14 @@ mod tests {
             sink.send(&attempt.item).unwrap_err().code,
             "cloud_send_timeout"
         );
-        assert!(core.release(&event, attempt, &ParentSinkError::unknown("cloud_sender_unreachable")).unwrap());
+        assert!(
+            core.release(
+                &event,
+                attempt,
+                &ParentSinkError::unknown("cloud_sender_unreachable")
+            )
+            .unwrap()
+        );
         drop(core);
         let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || clock.get());
         assert!(core.acquire_lease(&event, 120_000).is_err());

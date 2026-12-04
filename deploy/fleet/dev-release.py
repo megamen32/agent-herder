@@ -24,10 +24,18 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / "deploy/fleet/build-release-candidate.py"
+RUST_BUILD = ROOT / "deploy/fleet/build-rust-http.py"
+RUST_CHECK = ROOT / "deploy/fleet/check-rust-http.py"
 ROLLOUT = ROOT / "deploy/fleet/rollout-node.py"
+RUST_ROLLOUT = ROOT / "deploy/fleet/rollout-rust-http.py"
 CANDIDATE_GATE = ROOT / "tests/native/candidate_release_gate.py"
 DEFAULT_CATALOG = Path(os.environ.get("AGENT_HERDER_DEV_FLEET_DIR", str(Path.home() / "agents-projects/.fleet-candidate"))).expanduser()
 DEFAULT_STATE = Path(os.environ.get("AGENT_HERDER_DEV_RELEASE_STATE", str(Path.home() / ".local/state/agent-herder/dev-releases"))).expanduser()
+DEFAULT_OWNER_PROFILES = [
+    Path.home() / "herder-artifacts/installed-v1/herder-owner-home/authority/profile-process-leases-native-3b1169868914-d16539f44e0e9f35af4f.json",
+    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/zcode-install13/herder-owner-home/authority/profile-process-leases-dbfdf4cdac41-eecbbdaaca3f87bf34c8.json",
+    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/browser-profile-stage/herder-owner-home/authority/profile-browser-diagnostic-a7fbc548-chatgpt.json",
+]
 
 
 def full_sha(repo: Path, value: str | None) -> str:
@@ -93,6 +101,11 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
 
 
 def build_command(args: argparse.Namespace, sha: str) -> list[str]:
+    if args.runtime == "rust-http":
+        if not args.rust_binary:
+            raise RuntimeError("--rust-binary is required for rust-http build")
+        return [sys.executable, str(RUST_BUILD), "--binary", str(args.rust_binary),
+                "--catalog", str(args.catalog), "--source-sha", sha, "--port", str(args.port)]
     command = [sys.executable, str(BUILD), "--sha", sha, "--catalog", str(args.catalog)]
     if args.skip_zcode:
         command.append("--skip-zcode")
@@ -106,6 +119,8 @@ def build_command(args: argparse.Namespace, sha: str) -> list[str]:
 
 
 def green_command(args: argparse.Namespace, sha: str) -> list[str]:
+    if args.runtime == "rust-http":
+        return [sys.executable, str(RUST_CHECK), str(candidate_path(args.catalog, sha))]
     codex = args.codex_bin or shutil.which("codex") or "codex"
     opencode = args.opencode_bin or str(Path.home() / ".npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe")
     return [sys.executable, str(CANDIDATE_GATE), str(candidate_path(args.catalog, sha)), sha,
@@ -118,6 +133,13 @@ def green_command(args: argparse.Namespace, sha: str) -> list[str]:
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
     if not args.release_proof:
         raise RuntimeError("--release-proof is required for promote")
+    if args.runtime == "rust-http":
+        return [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
+                "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
+                "--previous-sha", previous, "--port", str(args.port),
+                "--restart-cmd", args.restart_cmd,
+                *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
+                "--apply"]
     return [sys.executable, str(ROLLOUT), "--release-proof", str(args.release_proof), "--fleet-dir", str(args.catalog),
             "--unit", args.unit, "--kind", "owner", "--sha", sha, "--previous-sha", previous,
             "--port", str(args.port), "--restart-cmd", args.restart_cmd]
@@ -190,7 +212,8 @@ def status(args: argparse.Namespace) -> int:
         staged = [path for path in (args.catalog / "releases").glob("*") if path.is_dir() and path.name not in {blue, rollback_target}]
         if staged:
             green = sorted(staged, key=lambda path: path.stat().st_mtime_ns, reverse=True)[0].name
-    result: dict[str, Any] = {"blue": {"sha": blue, "release": str(candidate_path(args.catalog, blue)) if blue else None},
+    result: dict[str, Any] = {"runtime": args.runtime,
+                              "blue": {"sha": blue, "release": str(candidate_path(args.catalog, blue)) if blue else None},
                               "green": {"sha": green, "release": str(candidate_path(args.catalog, green)) if green else None},
                               "unit": args.unit, "port": args.port}
     if blue:
@@ -205,6 +228,8 @@ def status(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
+    root.add_argument("--runtime", choices=("node", "rust-http"), default="node")
+    root.add_argument("--rust-binary", type=Path)
     root.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     root.add_argument("--unit", default="agent-herder.service")
     root.add_argument("--port", type=int, default=18787)
@@ -214,6 +239,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--opencode-bin", default="")
     root.add_argument("--apply", action="store_true")
     root.add_argument("--skip-zcode", action="store_true")
+    root.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append", default=[])
     sub = root.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     build = sub.add_parser("build"); build.add_argument("--sha"); build.add_argument("--skip-build", action="store_true")

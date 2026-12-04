@@ -19,7 +19,11 @@ pub struct ParentSinkError {
 }
 impl ParentSinkError {
     pub fn unknown(code: &'static str) -> Self {
-        Self { code, retry_at: None, message: code.into() }
+        Self {
+            code,
+            retry_at: None,
+            message: code.into(),
+        }
     }
 }
 
@@ -171,7 +175,9 @@ impl<F: Fn() -> u64> CompletionCore<F> {
     }
 
     pub fn is_finished(&self, event: &ChildCompletion) -> Result<bool, OutboxError> {
-        Ok(self.load(&key(event))?.is_some_and(|(_, record)| record.finished))
+        Ok(self
+            .load(&key(event))?
+            .is_some_and(|(_, record)| record.finished))
     }
 
     pub fn acquire_lease(
@@ -182,9 +188,7 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         let key = key(event);
         let (revision, mut record) = self.load(&key)?.ok_or(OutboxError::LeaseUnavailable)?;
         let now = (self.clock)();
-        if record.finished || now < record.ready_at
-            || ttl_ms == 0
-        {
+        if record.finished || now < record.ready_at || ttl_ms == 0 {
             return Err(OutboxError::LeaseUnavailable);
         }
         if cloud_callback(&record) {
@@ -201,7 +205,13 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         }
         record.ready_at = now.saturating_add(ttl_ms);
         record.attempts = record.attempts.saturating_add(1);
-        record.attempt_log.push(AttemptRecord { attempt: record.attempts, started_at: now, finished_at: None, outcome: "sending".into(), error: None });
+        record.attempt_log.push(AttemptRecord {
+            attempt: record.attempts,
+            started_at: now,
+            finished_at: None,
+            outcome: "sending".into(),
+            error: None,
+        });
         if !self.update(&key, revision, &record)? {
             return Err(OutboxError::LeaseUnavailable);
         }
@@ -211,12 +221,23 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             record,
         })
     }
-    fn legacy_unsettled_cloud_dispatch(&self, key: &str, ready_at: u64) -> Result<bool, OutboxError> {
-        let updated_at: String = self.writer.connection().query_row(
-            "SELECT updated_at FROM settings WHERE scope=?1 AND setting_key=?2",
-            rusqlite::params![SCOPE, key], |row| row.get(0),
-        ).map_err(|_| OutboxError::StoreUnavailable)?;
-        let updated_at = updated_at.parse::<u64>().map_err(|_| OutboxError::StoreUnavailable)?;
+    fn legacy_unsettled_cloud_dispatch(
+        &self,
+        key: &str,
+        ready_at: u64,
+    ) -> Result<bool, OutboxError> {
+        let updated_at: String = self
+            .writer
+            .connection()
+            .query_row(
+                "SELECT updated_at FROM settings WHERE scope=?1 AND setting_key=?2",
+                rusqlite::params![SCOPE, key],
+                |row| row.get(0),
+            )
+            .map_err(|_| OutboxError::StoreUnavailable)?;
+        let updated_at = updated_at
+            .parse::<u64>()
+            .map_err(|_| OutboxError::StoreUnavailable)?;
         // The old lease and CAS took consecutive wall-clock readings.
         Ok((LEGACY_CLOUD_LEASE_MS - 1000..=LEGACY_CLOUD_LEASE_MS)
             .contains(&ready_at.saturating_sub(updated_at)))
@@ -238,7 +259,12 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         }
         self.update(&key(event), lease.revision, &record)
     }
-    pub fn release(&mut self, event: &ChildCompletion, lease: Lease, error: &ParentSinkError) -> Result<bool, OutboxError> {
+    pub fn release(
+        &mut self,
+        event: &ChildCompletion,
+        lease: Lease,
+        error: &ParentSinkError,
+    ) -> Result<bool, OutboxError> {
         let mut record = lease.record;
         let delay = (1000u64 << record.attempts.saturating_sub(1).min(6)).min(180_000);
         if cloud_callback(&record) {
@@ -251,10 +277,17 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         }
         if let Some(attempt) = record.attempt_log.last_mut() {
             attempt.finished_at = Some((self.clock)());
-            attempt.outcome = if error.retry_at.is_some() { "retrying" } else { "failed" }.into();
+            attempt.outcome = if error.retry_at.is_some() {
+                "retrying"
+            } else {
+                "failed"
+            }
+            .into();
             attempt.error = Some(error.message.clone());
         }
-        record.ready_at = error.retry_at.unwrap_or_else(|| (self.clock)().saturating_add(delay));
+        record.ready_at = error
+            .retry_at
+            .unwrap_or_else(|| (self.clock)().saturating_add(delay));
         self.update(&key(event), lease.revision, &record)
     }
 }
@@ -268,7 +301,8 @@ mod tests {
     #[test]
     fn cloud_dispatch_is_not_replayed_after_a_restart_without_an_ack() {
         let path = std::env::temp_dir().join(format!(
-            "herder-cloud-callback-{}-{}.sqlite", std::process::id(),
+            "herder-cloud-callback-{}-{}.sqlite",
+            std::process::id(),
             chrono::Utc::now().timestamp_nanos_opt().unwrap()
         ));
         drop(Writer::create_file(&path).unwrap());
@@ -282,17 +316,30 @@ mod tests {
             parent_stopped: false,
         };
         let mut core = open();
-        assert_eq!(core.accept_payload(&event, json!({"message":"completion"})).unwrap(), Admission::Accepted);
+        assert_eq!(
+            core.accept_payload(&event, json!({"message":"completion"}))
+                .unwrap(),
+            Admission::Accepted
+        );
         let dispatched = core.acquire_lease(&event, 600_000).unwrap();
         drop(core);
         now.set(700_000);
         let mut restarted = open();
         assert!(restarted.acquire_lease(&event, 600_000).is_err());
-        assert!(restarted.complete(&event, dispatched, Some(json!({"ok":true}))).unwrap());
+        assert!(
+            restarted
+                .complete(&event, dispatched, Some(json!({"ok":true})))
+                .unwrap()
+        );
         assert!(open().acquire_lease(&event, 600_000).is_err());
 
-        let legacy = ChildCompletion { event_id: "legacy-turn".into(), ..event.clone() };
-        restarted.accept_payload(&legacy, json!({"message":"legacy"})).unwrap();
+        let legacy = ChildCompletion {
+            event_id: "legacy-turn".into(),
+            ..event.clone()
+        };
+        restarted
+            .accept_payload(&legacy, json!({"message":"legacy"}))
+            .unwrap();
         restarted.acquire_lease(&legacy, 600_000).unwrap();
         let legacy_key = key(&legacy);
         let (revision, mut record) = restarted.load(&legacy_key).unwrap().unwrap();
@@ -301,13 +348,24 @@ mod tests {
         now.set(1_400_000);
         assert!(open().acquire_lease(&legacy, 600_000).is_err());
 
-        let rejected = ChildCompletion { event_id: "rejected-turn".into(), ..event };
-        restarted.accept_payload(&rejected, json!({"message":"retry"})).unwrap();
+        let rejected = ChildCompletion {
+            event_id: "rejected-turn".into(),
+            ..event
+        };
+        restarted
+            .accept_payload(&rejected, json!({"message":"retry"}))
+            .unwrap();
         let rejected_lease = restarted.acquire_lease(&rejected, 600_000).unwrap();
         let rate_limit = ParentSinkError {
-            code: "cloud_send_failed", retry_at: Some(1_410_000), message: "rate limited".into(),
+            code: "cloud_send_failed",
+            retry_at: Some(1_410_000),
+            message: "rate limited".into(),
         };
-        assert!(restarted.release(&rejected, rejected_lease, &rate_limit).unwrap());
+        assert!(
+            restarted
+                .release(&rejected, rejected_lease, &rate_limit)
+                .unwrap()
+        );
         assert!(open().acquire_lease(&rejected, 600_000).is_err());
         now.set(1_410_000);
         assert!(open().acquire_lease(&rejected, 600_000).is_ok());
@@ -345,7 +403,10 @@ mod tests {
         let retry = core.acquire_lease(&event, 2000).unwrap();
         assert_eq!(stale.item.request_key, retry.item.request_key);
         assert!(!core.complete(&event, stale, None).unwrap());
-        assert!(core.release(&event, retry, &ParentSinkError::unknown("test")).unwrap());
+        assert!(
+            core.release(&event, retry, &ParentSinkError::unknown("test"))
+                .unwrap()
+        );
         assert!(core.acquire_lease(&event, 2000).is_err());
         now.set(5000);
         assert_eq!(
