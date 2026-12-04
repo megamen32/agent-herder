@@ -17,7 +17,7 @@ use herder::{
             mcp_deliver::ScopedDeliverApplication,
             mcp_read::{ScopedMessageReader, ScopedReadApplication},
             mcp_stop::ScopedStopApplication,
-            mcp_task_server::ScopedTaskServer,
+            mcp_task_server::{ScopedCreateResolver, ScopedTaskServer},
             registration::BoundedSessionProbe,
             session_autopilot::SessionAutopilot,
             session_recovery::{
@@ -1341,6 +1341,13 @@ fn build_owner(
         WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
             identity: identity.clone(),
             create: create.clone(),
+            create_resolver: Some(Arc::new(ScopedCreateResolver::new(
+                identity.clone(),
+                grants.clone(),
+                authority.clone(),
+                Some(policy.clone()),
+                Some(reconciler.clone()),
+            ))),
             deliver: deliver.clone(),
             reader: Arc::new(CodexWorkflowReader {
                 control: control.clone(),

@@ -30,23 +30,54 @@ use std::{
 /// The comparison is constant-time and accepts only the documented sha256
 /// prefix.
 pub fn verify_github_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
-    let Some(encoded) = header.strip_prefix("sha256=") else { return false; };
+    let Some(encoded) = header.strip_prefix("sha256=") else {
+        return false;
+    };
     let expected = hmac_sha256(secret, body);
-    let Ok(actual) = hex_bytes(encoded) else { return false; };
-    actual.len() == expected.len() && actual.iter().zip(expected.iter()).fold(0u8, |d, (l, r)| d | (l ^ r)) == 0
+    let Ok(actual) = hex_bytes(encoded) else {
+        return false;
+    };
+    actual.len() == expected.len()
+        && actual
+            .iter()
+            .zip(expected.iter())
+            .fold(0u8, |difference, (left, right)| difference | (left ^ right))
+            == 0
 }
+
 fn hmac_sha256(secret: &[u8], body: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
+
     let mut key = [0u8; 64];
-    if secret.len() > key.len() { key[..32].copy_from_slice(&Sha256::digest(secret)); } else { key[..secret.len()].copy_from_slice(secret); }
-    let mut inner = [0u8; 64]; let mut outer = [0u8; 64];
-    for index in 0..64 { inner[index] = key[index] ^ 0x36; outer[index] = key[index] ^ 0x5c; }
-    let mut digest = Sha256::new(); digest.update(inner); digest.update(body); let inner_digest = digest.finalize();
-    let mut digest = Sha256::new(); digest.update(outer); digest.update(inner_digest); digest.finalize().into()
+    if secret.len() > key.len() {
+        key[..32].copy_from_slice(&Sha256::digest(secret));
+    } else {
+        key[..secret.len()].copy_from_slice(secret);
+    }
+    let mut inner = [0u8; 64];
+    let mut outer = [0u8; 64];
+    for index in 0..64 {
+        inner[index] = key[index] ^ 0x36;
+        outer[index] = key[index] ^ 0x5c;
+    }
+    let mut digest = Sha256::new();
+    digest.update(inner);
+    digest.update(body);
+    let inner_digest = digest.finalize();
+    let mut digest = Sha256::new();
+    digest.update(outer);
+    digest.update(inner_digest);
+    digest.finalize().into()
 }
+
 fn hex_bytes(value: &str) -> Result<Vec<u8>, ()> {
-    if value.len() % 2 != 0 { return Err(()); }
-    (0..value.len()).step_by(2).map(|i| u8::from_str_radix(&value[i..i+2], 16).map_err(|_| ())).collect()
+    if value.len() % 2 != 0 {
+        return Err(());
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).map_err(|_| ()))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -466,9 +497,14 @@ pub trait WorkflowCompletionReader: Send + Sync {
     fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
 }
 
+pub trait WorkflowCreateResolver: Send + Sync {
+    fn resolve_create<'a>(&'a self, task_id: &'a str) -> ApplicationFuture<'a>;
+}
+
 pub struct WorkflowHost {
     pub identity: ConnectionIdentity,
     pub create: Arc<dyn ApplicationPort>,
+    pub create_resolver: Option<Arc<dyn WorkflowCreateResolver>>,
     pub deliver: Arc<dyn ApplicationPort>,
     pub reader: Arc<dyn WorkflowCompletionReader>,
     pub instance_ref: String,
@@ -813,7 +849,7 @@ impl WorkflowApplication {
                     );
                     return;
                 };
-                let Some(content) = result.structured_content else {
+                let Some(mut content) = result.structured_content else {
                     self.record_dispatch_failure(
                         &id,
                         &source,
@@ -824,14 +860,47 @@ impl WorkflowApplication {
                     );
                     return;
                 };
-                match content["session_ref"].as_str() {
-                    Some(session_ref) => (
-                        session_ref.to_owned(),
-                        content["address"]["native_session_id"]
-                            .as_str()
-                            .or_else(|| content["address"]["nativeSessionId"].as_str())
-                            .map(str::to_owned),
-                    ),
+                if session_ref_from_create_content(&content).is_none()
+                    && let Some(task_id) = content.get("_herder_create_task").and_then(Value::as_str)
+                    && let Some(resolver) = &host.create_resolver
+                {
+                    let Some(resolved) = resolver.resolve_create(task_id).await else {
+                        self.record_dispatch_failure(
+                            &id,
+                            &source,
+                            &journal,
+                            &pending,
+                            &call,
+                            "create session task unavailable",
+                        );
+                        return;
+                    };
+                    if resolved.is_error == Some(true) {
+                        self.record_dispatch_failure(
+                            &id,
+                            &source,
+                            &journal,
+                            &pending,
+                            &call,
+                            "create session task failed",
+                        );
+                        return;
+                    }
+                    let Some(resolved_content) = resolved.structured_content else {
+                        self.record_dispatch_failure(
+                            &id,
+                            &source,
+                            &journal,
+                            &pending,
+                            &call,
+                            "create session task returned no result",
+                        );
+                        return;
+                    };
+                    content = resolved_content;
+                }
+                match session_ref_from_create_content(&content) {
+                    Some((session_ref, native_session_id)) => (session_ref, native_session_id),
                     None => {
                         self.record_dispatch_failure(
                             &id,
@@ -957,6 +1026,16 @@ fn unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<String>)> {
+    let content = content.get("create").unwrap_or(content);
+    let session_ref = content.get("session_ref")?.as_str()?.to_owned();
+    let native_session_id = content["address"]["native_session_id"]
+        .as_str()
+        .or_else(|| content["address"]["nativeSessionId"].as_str())
+        .map(str::to_owned);
+    Some((session_ref, native_session_id))
 }
 
 fn webhook_matches(trigger: &Value, event: &Value) -> bool {
@@ -1512,5 +1591,39 @@ mod tests {
             &trigger,
             &json!({"source":"github","event":"check_suite","payload":{"conclusion":"success"}})
         ));
+    }
+
+    #[test]
+    fn github_signature_uses_hmac_sha256_and_rejects_modified_requests() {
+        let secret = [0x0b; 20];
+        let body = b"Hi There";
+        let signature = "sha256=b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
+        assert!(verify_github_signature(&secret, body, signature));
+        assert!(!verify_github_signature(&secret, b"Hi there", signature));
+        assert!(!verify_github_signature(&secret, body, "sha1=invalid"));
+    }
+
+    #[test]
+    fn create_result_accepts_direct_and_reconciled_task_shapes() {
+        assert_eq!(
+            session_ref_from_create_content(&json!({
+                "session_ref": "direct",
+                "address": {"native_session_id": "native-direct"}
+            })),
+            Some(("direct".into(), Some("native-direct".into())))
+        );
+        assert_eq!(
+            session_ref_from_create_content(&json!({
+                "create": {
+                    "session_ref": "reconciled",
+                    "address": {"nativeSessionId": "native-reconciled"}
+                }
+            })),
+            Some(("reconciled".into(), Some("native-reconciled".into())))
+        );
+        assert_eq!(
+            session_ref_from_create_content(&json!({"_herder_create_task": "task"})),
+            None
+        );
     }
 }
