@@ -112,6 +112,8 @@ macro_rules! catalog {
                 let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
                 if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
             } }),*];
+            // LLM clients send integers as strings; the server parses both.
+            for tool in &mut tools { crate::mcp::lax_int::widen_integers(&mut tool.input_schema); }
             tools.push(ToolDefinition { name: "agent_herder_search", input_schema: serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes") });
             tools.extend(COORDINATION_TOOLS.iter().map(|&name| ToolDefinition {
                 name, input_schema: serde_json::json!({"type":"object"}),
@@ -172,6 +174,13 @@ macro_rules! catalog {
             }.map(str::to_owned);
             match name {
                 $($name => {
+                    // LLM clients spell integers as strings; rewrite exactly the
+                    // properties this tool's advertised schema declares as integers.
+                    let mut schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
+                    schema = if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema };
+                    crate::mcp::lax_int::widen_integers(&mut schema);
+                    let mut input = input;
+                    crate::mcp::lax_int::coerce_integer_strings(&schema, &mut input);
                     let request = serde_json::from_value::<$ty>(input)
                         .map(Request::$variant).map_err(DispatchError::InvalidInput)?;
                     let access = match action.as_deref() {
@@ -221,6 +230,9 @@ catalog! {
     "watch" => Watch(Watch) { read: ["list","status"], mutate: ["pin","unpin","mark_reported"] },
     "export" => Export(Export) { read: ["export"], mutate: [] },
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
+    "workflow" => Workflow(Workflow) { read: ["list", "get", "status"], mutate: ["save", "run", "cancel", "trigger"] },
+    "block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
+    "wait" => Wait(Wait) { read: [], mutate: ["register"] },
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
     "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
@@ -557,6 +569,52 @@ pub struct ProcessLeaseBinding {
 pub enum TimerTrigger {
     Delay { delay_ms: u64 },
     At { at: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowTrigger {
+    pub webhook: Option<serde_json::Value>,
+    pub cron: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Workflow {
+    Save { name: String, source: String, triggers: Option<Vec<WorkflowTrigger>> },
+    List {},
+    Get { name: String },
+    Run { name: String, args: serde_json::Value },
+    Status { run_id: String },
+    Cancel { run_id: String },
+    Trigger { event: serde_json::Value },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Block {
+    Save { name: String, source: String, signature: String },
+    List {},
+    Get { name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WaitKind {
+    Process { execution: ProcessExecution },
+    Session { session_ref: String },
+    Timer { delay_ms: u64 },
+    Cron { expression: String, timezone: String },
+    File { path: String },
+    Url { url: String },
+    WorkflowRun { run_id: String },
+    Webhook { source: String, event: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Wait {
+    Register { session_ref: String, request_key: String, kind: WaitKind, wake_message: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
