@@ -39,10 +39,17 @@ The target is the Rust implementation in `crates/herder`. The older
   `github.waitCI`, durable sleep, durable agent dispatch, restart recovery,
   universal wait routing, trigger matching, and native webhook ingress are
   present in the current branch.
-- The targeted Rust tests and native build have passed.
-- The isolated live run reached native Codex session creation but failed
-  because the workflow host received `_herder_create_task` instead of a
-  resolved `session_ref`. This is the current first blocker.
+- The targeted Rust workflow, wait, and process-automation tests pass, and the
+  native binary builds.
+- Native create-task reconciliation now resolves `_herder_create_task`,
+  persists the named session and native session identity, and prevents a
+  duplicate delivery after restart.
+- The native workflow host wires the GPTAdmin relay for `mcp`, the native
+  delivery path for `deliver`, and the existing cloud sender for `callback`.
+- Source-declared `export const on` webhook metadata and timer waits are
+  persisted and replayed by the native workflow runner.
+- The isolated live restart check completed with `pong`, one agent delivery,
+  and a journaled sleep result after a real process kill and restart.
 - The worktree contains unrelated foreign WIP. Workflow changes must be
   staged by exact path or hunk.
 
