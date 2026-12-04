@@ -18,6 +18,7 @@ use herder::{
             mcp_read::{ScopedMessageReader, ScopedReadApplication},
             mcp_stop::ScopedStopApplication,
             mcp_task_server::{ScopedCreateResolver, ScopedTaskServer},
+            process_automation::ProcessAutomationApplication,
             registration::BoundedSessionProbe,
             session_autopilot::SessionAutopilot,
             session_recovery::{
@@ -604,6 +605,7 @@ struct OwnerApp {
     resources: Option<Arc<dyn ApplicationPort>>,
     interrupt: Arc<Control>,
     waits: Arc<WaitAutomationApplication>,
+    process: Option<Arc<ProcessAutomationApplication>>,
     autopilot: Option<Arc<SessionAutopilot>>,
     workflows: Arc<WorkflowApplication>,
 }
@@ -639,6 +641,14 @@ impl ApplicationPort for OwnerApp {
             {
                 let automation =
                     wait_registration_automation(session_ref, request_key, kind, wake_message);
+                if matches!(kind, catalog::WaitKind::Process { .. }) {
+                    return match &self.process {
+                        Some(process) => process.call(identity, automation).await,
+                        None => Some(rmcp::model::CallToolResult::structured_error(
+                            serde_json::json!({"code":"process_runtime_not_configured","effect":"none"}),
+                        )),
+                    };
+                }
                 return self.waits.call(identity, automation).await;
             }
             if matches!(
@@ -1337,6 +1347,21 @@ fn build_owner(
         ) as Arc<dyn ApplicationPort>),
         None => None,
     };
+    let process = config
+        .map(|config| {
+            ProcessAutomationApplication::new(
+                authority.clone(),
+                instance.clone(),
+                grants.clone(),
+                policy.clone(),
+                deliver.clone(),
+                catalog::DeliveryMode::Start,
+                reconciler.clone(),
+                config,
+            )
+            .map(|process| Arc::new(process.with_automatic_continuation(true)))
+        })
+        .transpose()?;
     let workflows = Arc::new(
         WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
             identity: identity.clone(),
@@ -1377,6 +1402,7 @@ fn build_owner(
         resources,
         interrupt: control.clone(),
         waits: waits.clone(),
+        process: process.clone(),
         autopilot: autopilot.clone(),
         workflows,
     });
@@ -1392,9 +1418,9 @@ fn build_owner(
         }),
         adapter_available: true,
         autopilot,
+        process,
         harness: "codex".into(),
         session_recovery,
-        process: None,
         waits,
         source,
         identity: identity.clone(),
