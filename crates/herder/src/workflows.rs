@@ -46,6 +46,13 @@ pub struct WorkflowDefinition {
     pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockDefinition {
+    pub name: String,
+    pub source: String,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct WorkflowFile {
     workflows: Vec<WorkflowDefinition>,
@@ -55,6 +62,11 @@ struct WorkflowFile {
 /// restart observes either the previous definition or the complete new one.
 #[derive(Debug, Clone)]
 pub struct WorkflowRepository {
+    path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockRepository {
     path: PathBuf,
 }
 
@@ -106,13 +118,91 @@ impl WorkflowRepository {
     }
 }
 
+impl BlockRepository {
+    pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        let path = path.into();
+        fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        Ok(Self { path })
+    }
+
+    pub fn save(&self, block: BlockDefinition) -> io::Result<BlockDefinition> {
+        if block.name.is_empty() || block.name.len() > 128 || block.source.is_empty() || block.signature.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid block definition"));
+        }
+        validate_fragment(&block.source)?;
+        let mut blocks = self.read()?;
+        if let Some(existing) = blocks.iter_mut().find(|item| item.name == block.name) {
+            *existing = block.clone();
+        } else {
+            blocks.push(block.clone());
+        }
+        blocks.sort_by(|left, right| left.name.cmp(&right.name));
+        self.write(&blocks)?;
+        Ok(block)
+    }
+
+    pub fn list(&self) -> io::Result<Vec<BlockDefinition>> { self.read() }
+
+    pub fn get(&self, name: &str) -> io::Result<Option<BlockDefinition>> {
+        Ok(self.read()?.into_iter().find(|item| item.name == name))
+    }
+
+    fn read(&self) -> io::Result<Vec<BlockDefinition>> {
+        match fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn write(&self, blocks: &[BlockDefinition]) -> io::Result<()> {
+        let temporary = self.path.with_extension("tmp");
+        let mut output = OpenOptions::new().create(true).truncate(true).write(true).open(&temporary)?;
+        serde_json::to_writer(&mut output, blocks)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        std::io::Write::flush(&mut output)?;
+        output.sync_all()?;
+        fs::rename(temporary, &self.path)
+    }
+}
+
 fn validate_definition(definition: &WorkflowDefinition) -> io::Result<()> {
     if definition.name.is_empty() || definition.name.len() > 128 || definition.source.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid workflow definition"));
     }
-    match run_step(&definition.source, &Journal::new()) {
+    validate_source(&definition.source)
+}
+
+pub fn validate_source(source: &str) -> io::Result<()> {
+    match run_step(source, &Journal::new()) {
         StepResult::Failed(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
         StepResult::Completed(_) | StepResult::Suspended(_) => Ok(()),
+    }
+}
+
+fn validate_fragment(source: &str) -> io::Result<()> {
+    validate_source(&format!("{}\nglobalThis.main = async () => undefined;", source))
+}
+
+pub fn compose_source(blocks: &[BlockDefinition], source: &str) -> String {
+    let mut composed = blocks.iter().map(|block| block.source.as_str()).collect::<Vec<_>>().join("\n");
+    if !composed.is_empty() { composed.push('\n'); }
+    composed.push_str(source);
+    composed
+}
+
+pub fn github_wait_ci() -> BlockDefinition {
+    BlockDefinition {
+        name: "github.waitCI".into(),
+        signature: "github.waitCI(owner: string, repo: string, runId: number): Promise<object>".into(),
+        source: r#"globalThis.github = globalThis.github || {};
+github.waitCI = async (owner, repo, runId) => {
+  const result = await mcp("github", "checks.get", { owner, repo, runId });
+  if (result && (result.status === "completed" || result.conclusion)) return result;
+  await wait({ kind: "timer", delayMs: 30000 });
+  return github.waitCI(owner, repo, runId);
+};"#.into(),
     }
 }
 
@@ -286,5 +376,17 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(repository.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn block_repository_lists_typed_blocks_and_composes_github_wait_ci() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = BlockRepository::open(directory.path().join("blocks.json")).unwrap();
+        let github = github_wait_ci();
+        repository.save(github.clone()).unwrap();
+        assert_eq!(repository.get("github.waitCI").unwrap(), Some(github.clone()));
+        assert!(repository.list().unwrap()[0].signature.contains("Promise"));
+        let source = compose_source(&[github], "globalThis.main = async function main() { return github.waitCI('o', 'r', 1); }");
+        validate_source(&source).unwrap();
     }
 }
