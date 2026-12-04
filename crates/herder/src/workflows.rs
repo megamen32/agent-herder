@@ -5,20 +5,24 @@
 //! host can discard the runtime and resume from the beginning after a result
 //! is recorded.
 
-use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use crate::{
     application::automation_jobs::{JobRecord, JobRegistry, JobState},
     auth::identity::{Caller, ConnectionIdentity},
-    mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}},
+    mcp::{
+        catalog,
+        transport::{ApplicationFuture, ApplicationPort},
+    },
 };
 use rmcp::model::CallToolResult;
+use rquickjs::{function::Func, Context, Runtime, Value as JsValue};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{Arc, Mutex},
 };
 
@@ -86,12 +90,17 @@ impl WorkflowRepository {
     pub fn save(&self, definition: WorkflowDefinition) -> io::Result<WorkflowDefinition> {
         validate_definition(&definition)?;
         let mut file = self.read()?;
-        if let Some(existing) = file.workflows.iter_mut().find(|item| item.name == definition.name) {
+        if let Some(existing) = file
+            .workflows
+            .iter_mut()
+            .find(|item| item.name == definition.name)
+        {
             *existing = definition.clone();
         } else {
             file.workflows.push(definition.clone());
         }
-        file.workflows.sort_by(|left, right| left.name.cmp(&right.name));
+        file.workflows
+            .sort_by(|left, right| left.name.cmp(&right.name));
         self.write(&file)?;
         Ok(definition)
     }
@@ -101,7 +110,11 @@ impl WorkflowRepository {
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<WorkflowDefinition>> {
-        Ok(self.read()?.workflows.into_iter().find(|item| item.name == name))
+        Ok(self
+            .read()?
+            .workflows
+            .into_iter()
+            .find(|item| item.name == name))
     }
 
     fn read(&self) -> io::Result<WorkflowFile> {
@@ -115,7 +128,11 @@ impl WorkflowRepository {
 
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
         let temporary = self.path.with_extension("tmp");
-        let mut output = OpenOptions::new().create(true).truncate(true).write(true).open(&temporary)?;
+        let mut output = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary)?;
         serde_json::to_writer(&mut output, file)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         std::io::Write::flush(&mut output)?;
@@ -132,10 +149,20 @@ impl BlockRepository {
     }
 
     pub fn save(&self, block: BlockDefinition) -> io::Result<BlockDefinition> {
-        if block.name.is_empty() || block.name.len() > 128 || block.source.is_empty() || block.signature.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid block definition"));
+        if block.name.is_empty()
+            || block.name.len() > 128
+            || block.source.is_empty()
+            || block.signature.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid block definition",
+            ));
         }
-        validate_fragment(&block.source)?;
+        let declaration = block_declaration(&block.signature).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "invalid block signature")
+        })?;
+        validate_fragment(&declaration, &block.source)?;
         let mut blocks = self.read()?;
         if let Some(existing) = blocks.iter_mut().find(|item| item.name == block.name) {
             *existing = block.clone();
@@ -147,7 +174,9 @@ impl BlockRepository {
         Ok(block)
     }
 
-    pub fn list(&self) -> io::Result<Vec<BlockDefinition>> { self.read() }
+    pub fn list(&self) -> io::Result<Vec<BlockDefinition>> {
+        self.read()
+    }
 
     pub fn get(&self, name: &str) -> io::Result<Option<BlockDefinition>> {
         Ok(self.read()?.into_iter().find(|item| item.name == name))
@@ -164,7 +193,11 @@ impl BlockRepository {
 
     fn write(&self, blocks: &[BlockDefinition]) -> io::Result<()> {
         let temporary = self.path.with_extension("tmp");
-        let mut output = OpenOptions::new().create(true).truncate(true).write(true).open(&temporary)?;
+        let mut output = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary)?;
         serde_json::to_writer(&mut output, blocks)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         std::io::Write::flush(&mut output)?;
@@ -175,40 +208,226 @@ impl BlockRepository {
 
 fn validate_definition(definition: &WorkflowDefinition) -> io::Result<()> {
     if definition.name.is_empty() || definition.name.len() > 128 || definition.source.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid workflow definition"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid workflow definition",
+        ));
     }
     validate_source(&definition.source)
 }
 
 pub fn validate_source(source: &str) -> io::Result<()> {
-    match run_step(source, &Journal::new()) {
+    let compiled = compile_workflow(source)?;
+    match run_step(&compiled, &Journal::new()) {
         StepResult::Failed(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
         StepResult::Completed(_) | StepResult::Suspended(_) => Ok(()),
     }
 }
 
-fn validate_fragment(source: &str) -> io::Result<()> {
-    validate_source(&format!("{}\nglobalThis.main = async () => undefined;", source))
+const FACADE_DTS: &str = r#"
+declare var globalThis: any;
+declare var workflowGlobal: any;
+declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
+declare function sleep(value: number): Promise<null>;
+declare function wait(condition: unknown): Promise<unknown>;
+declare function mcp(target: string, tool: string, args: unknown): Promise<any>;
+declare function deliver(value: unknown): Promise<null>;
+declare function callback(sessionId: string, text: string): Promise<null>;
+declare function now(): Promise<number>;
+declare function log(value: unknown): Promise<null>;
+declare function phase(value: string): Promise<null>;
+declare function retry<T>(count: number, fn: (attempt: number) => Promise<T>): Promise<T>;
+declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
+"#;
+
+const TYPESCRIPT_DRIVER: &str = r#"
+const fs = require('fs');
+const ts = require(process.argv[1]);
+const sourcePath = process.argv[2];
+const facadePath = process.argv[3];
+const source = fs.readFileSync(sourcePath, 'utf8');
+const typecheckSource = source.replace(/\bglobalThis\./g, 'workflowGlobal.');
+fs.writeFileSync(sourcePath + '.typecheck.ts', typecheckSource);
+const options = {
+  strict: true,
+  target: ts.ScriptTarget.ES2020,
+  module: ts.ModuleKind.ESNext,
+  lib: ['lib.es2020.d.ts'],
+  noEmit: true,
+  skipLibCheck: true,
+};
+const typecheckPath = sourcePath + '.typecheck.ts';
+const program = ts.createProgram([typecheckPath, facadePath], options);
+const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => !d.file || d.file.fileName === typecheckPath);
+if (diagnostics.length) {
+  const host = { getCanonicalFileName: f => f, getCurrentDirectory: () => process.cwd(), getNewLine: () => '\n' };
+  process.stderr.write(ts.formatDiagnosticsWithColorAndContext(diagnostics, host));
+  process.exit(2);
+}
+const runnable = source
+  .replace(/export\s+default\s+/g, 'globalThis.main = ')
+  .replace(/export\s+(?=(const|let|var|function|class)\b)/g, '');
+process.stdout.write(ts.transpileModule(runnable, {
+  compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
+}).outputText);
+"#;
+
+fn typescript_module() -> Option<PathBuf> {
+    let configured = std::env::var_os("AGENT_HERDER_TYPESCRIPT_MODULE").map(PathBuf::from);
+    let discovered = std::env::current_dir().ok().into_iter().flat_map(|dir| {
+        dir.ancestors()
+            .map(|ancestor| ancestor.join("node_modules/typescript/lib/typescript.js"))
+            .collect::<Vec<_>>()
+    });
+    configured
+        .into_iter()
+        .chain(discovered)
+        .find(|path| path.is_file())
+}
+
+pub fn compile_workflow(source: &str) -> io::Result<String> {
+    for (needle, message) in [
+        (
+            "Date.now",
+            "Date.now is unavailable in workflows; use now()",
+        ),
+        ("Math.random", "Math.random is unavailable in workflows"),
+        (
+            "setTimeout",
+            "timers are unavailable in workflows; use sleep()",
+        ),
+        (
+            "setInterval",
+            "timers are unavailable in workflows; use sleep()",
+        ),
+    ] {
+        if source.contains(needle) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+    }
+    let module = typescript_module().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "TypeScript compiler is unavailable",
+        )
+    })?;
+    let directory = tempfile::tempdir()?;
+    let source_path = directory.path().join("workflow.ts");
+    let facade_path = directory.path().join("workflow-facade.d.ts");
+    fs::write(&source_path, source)?;
+    fs::write(&facade_path, FACADE_DTS)?;
+    let output = Command::new("node")
+        .arg("-e")
+        .arg(TYPESCRIPT_DRIVER)
+        .arg(&module)
+        .arg(&source_path)
+        .arg(&facade_path)
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            if detail.is_empty() {
+                "workflow typecheck failed".into()
+            } else {
+                detail
+            },
+        ));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn validate_fragment(declaration: &str, source: &str) -> io::Result<()> {
+    validate_source(&format!(
+        "{}\n{}\nglobalThis.main = async () => undefined;",
+        declaration, source
+    ))
 }
 
 pub fn compose_source(blocks: &[BlockDefinition], source: &str) -> String {
-    let mut composed = blocks.iter().map(|block| block.source.as_str()).collect::<Vec<_>>().join("\n");
-    if !composed.is_empty() { composed.push('\n'); }
+    let declarations = blocks
+        .iter()
+        .filter_map(|block| block_declaration(&block.signature))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut composed = blocks
+        .iter()
+        .map(|block| block.source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut prefix = declarations;
+    if !prefix.is_empty() {
+        prefix.push('\n');
+    }
+    prefix.push_str(&composed);
+    composed = prefix;
+    if !composed.is_empty() {
+        composed.push('\n');
+    }
     composed.push_str(source);
     composed
+}
+
+fn block_declaration(signature: &str) -> Option<String> {
+    let signature = signature.trim().trim_end_matches(';').trim();
+    let (path, tail) = if let Some(open) = signature.find('(') {
+        (&signature[..open], &signature[open..])
+    } else {
+        signature
+            .split_once(':')
+            .map(|(path, _)| (path, &signature[path.len()..]))?
+    };
+    let mut names = path.trim().split('.').collect::<Vec<_>>();
+    let member = names.pop()?.trim();
+    if names.is_empty()
+        || member.is_empty()
+        || names
+            .iter()
+            .any(|name| name.is_empty() || !is_identifier(name))
+        || !is_identifier(member)
+    {
+        return None;
+    }
+    let namespace = names.join(".");
+    if tail.starts_with('(') {
+        let function_type = tail.replacen("):", ") =>", 1);
+        Some(format!(
+            "declare var {namespace}: {{ {member}: {function_type}; }}"
+        ))
+    } else {
+        let ty = tail.strip_prefix(':')?.trim();
+        if ty.is_empty() {
+            return None;
+        }
+        Some(format!("declare var {namespace}: {{ {member}: {ty}; }}"))
+    }
+}
+
+fn is_identifier(value: &str) -> bool {
+    value.chars().enumerate().all(|(index, ch)| {
+        if index == 0 {
+            ch == '_' || ch == '$' || ch.is_ascii_alphabetic()
+        } else {
+            ch == '_' || ch == '$' || ch.is_ascii_alphanumeric()
+        }
+    })
 }
 
 pub fn github_wait_ci() -> BlockDefinition {
     BlockDefinition {
         name: "github.waitCI".into(),
-        signature: "github.waitCI(owner: string, repo: string, runId: number): Promise<object>".into(),
+        signature: "github.waitCI(owner: string, repo: string, runId: number): Promise<object>"
+            .into(),
         source: r#"globalThis.github = globalThis.github || {};
-github.waitCI = async (owner, repo, runId) => {
+github.waitCI = async (owner: string, repo: string, runId: number) => {
   const result = await mcp("github", "checks.get", { owner, repo, runId });
   if (result && (result.status === "completed" || result.conclusion)) return result;
   await wait({ kind: "timer", delayMs: 30000 });
   return github.waitCI(owner, repo, runId);
-};"#.into(),
+};"#
+        .into(),
     }
 }
 
@@ -240,8 +459,16 @@ impl WorkflowApplication {
         if blocks.get("github.waitCI")?.is_none() {
             blocks.save(github_wait_ci())?;
         }
-        let jobs = Arc::new(JobRegistry::open(database.with_extension("workflow-jobs.json"))?);
-        Ok(Self { workflows, blocks, jobs, host: None, inflight: Arc::new(Mutex::new(BTreeMap::new())) })
+        let jobs = Arc::new(JobRegistry::open(
+            database.with_extension("workflow-jobs.json"),
+        )?);
+        Ok(Self {
+            workflows,
+            blocks,
+            jobs,
+            host: None,
+            inflight: Arc::new(Mutex::new(BTreeMap::new())),
+        })
     }
 
     pub fn with_host(mut self, host: WorkflowHost) -> Self {
@@ -269,72 +496,137 @@ impl WorkflowApplication {
         })
     }
 
-    fn start_run(&self, name: String, source: String, args: Value) -> Result<JobRecord, &'static str> {
-        let request_key = format!("{}:{}", name, serde_json::to_string(&args).unwrap_or_default());
-        let job = self.jobs.start("workflow", request_key, None).map_err(|_| "workflow_store_unavailable")?;
-        let blocks = self.blocks.list().map_err(|_| "workflow_store_unavailable")?;
-        let source = compose_source(&blocks, &source);
+    fn start_run(
+        &self,
+        name: String,
+        source: String,
+        args: Value,
+    ) -> Result<JobRecord, &'static str> {
+        let request_key = format!(
+            "{}:{}",
+            name,
+            serde_json::to_string(&args).unwrap_or_default()
+        );
+        let job = self
+            .jobs
+            .start("workflow", request_key, None)
+            .map_err(|_| "workflow_store_unavailable")?;
+        let blocks = self
+            .blocks
+            .list()
+            .map_err(|_| "workflow_store_unavailable")?;
+        let source = compile_workflow(&compose_source(&blocks, &source))
+            .map_err(|_| "workflow_compile_failed")?;
         let application = self.clone_for_task();
         let job_id = job.id.clone();
-        tokio::spawn(async move { application.advance(job_id, source, Journal::new()).await; });
+        tokio::spawn(async move {
+            application.advance(job_id, source, Journal::new()).await;
+        });
         Ok(job)
     }
 
     fn trigger_event(&self, event: &Value) -> Result<Vec<JobRecord>, &'static str> {
-        self.workflows.list().map_err(|_| "workflow_store_unavailable")?.into_iter().try_fold(Vec::new(), |mut runs, workflow| {
-            let matched = workflow.triggers.as_ref().is_some_and(|triggers| triggers.iter().any(|trigger| {
-                trigger.webhook.as_ref().is_some_and(|webhook| webhook_matches(webhook, event))
-            }));
-            if matched { runs.push(self.start_run(workflow.name, workflow.source, event.clone())?); }
-            Ok(runs)
-        })
+        self.workflows
+            .list()
+            .map_err(|_| "workflow_store_unavailable")?
+            .into_iter()
+            .try_fold(Vec::new(), |mut runs, workflow| {
+                let matched = workflow.triggers.as_ref().is_some_and(|triggers| {
+                    triggers.iter().any(|trigger| {
+                        trigger
+                            .webhook
+                            .as_ref()
+                            .is_some_and(|webhook| webhook_matches(webhook, event))
+                    })
+                });
+                if matched {
+                    runs.push(self.start_run(workflow.name, workflow.source, event.clone())?);
+                }
+                Ok(runs)
+            })
     }
 
     fn tick(&self) {
-        let jobs = match self.jobs.list() { Ok(jobs) => jobs, Err(_) => return };
+        let jobs = match self.jobs.list() {
+            Ok(jobs) => jobs,
+            Err(_) => return,
+        };
         for job in jobs {
-            if !matches!(job.state, JobState::Waiting | JobState::Interrupted) { continue; }
-            let Some(result) = job.result.as_ref() else { continue };
-            let Some(source) = result["source"].as_str() else { continue };
-            let journal: Journal = match serde_json::from_value(result["journal"].clone()) { Ok(journal) => journal, Err(_) => continue };
-            let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+            if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
+                continue;
+            }
+            let Some(result) = job.result.as_ref() else {
+                continue;
+            };
+            let Some(source) = result["source"].as_str() else {
+                continue;
+            };
+            let journal: Journal = match serde_json::from_value(result["journal"].clone()) {
+                Ok(journal) => journal,
+                Err(_) => continue,
+            };
+            let pending: Vec<PendingCall> =
+                serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             if let Some(call) = pending.iter().find(|call| call.kind == "agent.ask") {
-                if let Some(native_session_id) = result["dispatch"][&call.key]["native_session_id"].as_str() {
+                if let Some(native_session_id) =
+                    result["dispatch"][&call.key]["native_session_id"].as_str()
+                {
                     if let Some(host) = &self.host {
                         match host.reader.completion(native_session_id) {
                             Ok(Some(answer)) => {
                                 let mut completed = journal.clone();
-                                let value = serde_json::from_str(&answer).unwrap_or(Value::String(answer));
-                                completed.insert(call.key.clone(), JournalValue::Ok { ok: true, value });
+                                let value =
+                                    serde_json::from_str(&answer).unwrap_or(Value::String(answer));
+                                completed
+                                    .insert(call.key.clone(), JournalValue::Ok { ok: true, value });
                                 let application = self.clone_for_task();
                                 let id = job.id.clone();
                                 let source = source.to_owned();
-                                tokio::spawn(async move { application.advance(id, source, completed).await; });
+                                tokio::spawn(async move {
+                                    application.advance(id, source, completed).await;
+                                });
                             }
                             Err(error) => {
                                 let mut failed = journal.clone();
-                                failed.insert(call.key.clone(), JournalValue::Err { ok: false, error });
+                                failed.insert(
+                                    call.key.clone(),
+                                    JournalValue::Err { ok: false, error },
+                                );
                                 let application = self.clone_for_task();
                                 let id = job.id.clone();
                                 let source = source.to_owned();
-                                tokio::spawn(async move { application.advance(id, source, failed).await; });
+                                tokio::spawn(async move {
+                                    application.advance(id, source, failed).await;
+                                });
                             }
                             Ok(None) => {}
                         }
                     }
                 } else if let Some(host) = &self.host {
-                    if result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0) >= 5 {
+                    if result["dispatch"][&call.key]["attempts"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        >= 5
+                    {
                         let mut failed = journal.clone();
-                        let error = result["dispatch"][&call.key]["last_error"].as_str().unwrap_or("agent dispatch failed").to_owned();
+                        let error = result["dispatch"][&call.key]["last_error"]
+                            .as_str()
+                            .unwrap_or("agent dispatch failed")
+                            .to_owned();
                         failed.insert(call.key.clone(), JournalValue::Err { ok: false, error });
                         let application = self.clone_for_task();
                         let id = job.id.clone();
                         let source = source.to_owned();
-                        tokio::spawn(async move { application.advance(id, source, failed).await; });
+                        tokio::spawn(async move {
+                            application.advance(id, source, failed).await;
+                        });
                         continue;
                     }
                     let inflight_key = format!("{}:{}", job.id, call.key);
-                    let mut inflight = self.inflight.lock().expect("workflow dispatch state is not poisoned");
+                    let mut inflight = self
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned");
                     if !inflight.contains_key(&inflight_key) {
                         inflight.insert(inflight_key.clone(), job.id.clone());
                         let application = self.clone_for_task();
@@ -345,8 +637,14 @@ impl WorkflowApplication {
                         let host = Arc::clone(host);
                         let job_id = job.id.clone();
                         tokio::spawn(async move {
-                            application.dispatch_agent(job_id, source, journal, pending, call, host).await;
-                            application.inflight.lock().expect("workflow dispatch state is not poisoned").remove(&inflight_key);
+                            application
+                                .dispatch_agent(job_id, source, journal, pending, call, host)
+                                .await;
+                            application
+                                .inflight
+                                .lock()
+                                .expect("workflow dispatch state is not poisoned")
+                                .remove(&inflight_key);
                         });
                     }
                 }
@@ -355,12 +653,20 @@ impl WorkflowApplication {
             if due_at.is_some_and(|due| due <= unix_ms()) || due_at.is_none() {
                 let mut next = journal;
                 for call in pending.iter().filter(|call| call.kind == "sleep") {
-                    next.insert(call.key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+                    next.insert(
+                        call.key.clone(),
+                        JournalValue::Ok {
+                            ok: true,
+                            value: Value::Null,
+                        },
+                    );
                 }
                 let application = self.clone_for_task();
                 let id = job.id.clone();
                 let source = source.to_owned();
-                tokio::spawn(async move { application.advance(id, source, next).await; });
+                tokio::spawn(async move {
+                    application.advance(id, source, next).await;
+                });
             }
         }
     }
@@ -368,22 +674,62 @@ impl WorkflowApplication {
     async fn advance(&self, id: String, source: String, mut journal: Journal) {
         loop {
             match run_step(&source, &journal) {
-                StepResult::Completed(value) => { let _ = self.jobs.update(&id, |job| { job.state = JobState::Completed; job.progress = 100; job.result = Some(value.clone()); }); return; }
-                StepResult::Failed(error) => { let _ = self.jobs.update(&id, |job| { job.state = JobState::Failed; job.error = Some(error.clone()); }); return; }
+                StepResult::Completed(value) => {
+                    let _ = self.jobs.update(&id, |job| {
+                        job.state = JobState::Completed;
+                        job.progress = 100;
+                        job.result = Some(value.clone());
+                    });
+                    return;
+                }
+                StepResult::Failed(error) => {
+                    let _ = self.jobs.update(&id, |job| {
+                        job.state = JobState::Failed;
+                        job.error = Some(error.clone());
+                    });
+                    return;
+                }
                 StepResult::Suspended(pending) => {
                     let mut due_at = None;
                     let mut changed = false;
                     for call in &pending {
                         match call.kind.as_str() {
-                            "now" => { journal.insert(call.key.clone(), JournalValue::Ok { ok: true, value: json!(unix_ms()) }); changed = true; }
-                            "log" | "phase" | "deliver" | "callback" => { journal.insert(call.key.clone(), JournalValue::Ok { ok: true, value: Value::Null }); changed = true; }
-                            "sleep" => { let delay = call.args["value"].as_u64().unwrap_or(0); due_at = Some(unix_ms().saturating_add(delay)); }
+                            "now" => {
+                                journal.insert(
+                                    call.key.clone(),
+                                    JournalValue::Ok {
+                                        ok: true,
+                                        value: json!(unix_ms()),
+                                    },
+                                );
+                                changed = true;
+                            }
+                            "log" | "phase" | "deliver" | "callback" => {
+                                journal.insert(
+                                    call.key.clone(),
+                                    JournalValue::Ok {
+                                        ok: true,
+                                        value: Value::Null,
+                                    },
+                                );
+                                changed = true;
+                            }
+                            "sleep" => {
+                                let delay = call.args["value"].as_u64().unwrap_or(0);
+                                due_at = Some(unix_ms().saturating_add(delay));
+                            }
                             _ => {}
                         }
                     }
-                    if changed { continue; }
+                    if changed {
+                        continue;
+                    }
                     let waiting = serde_json::json!({"source": source, "journal": journal, "pending": pending, "due_at": due_at});
-                    let _ = self.jobs.update(&id, |job| { job.state = JobState::Waiting; job.status_message = Some("workflow suspended".into()); job.result = Some(waiting.clone()); });
+                    let _ = self.jobs.update(&id, |job| {
+                        job.state = JobState::Waiting;
+                        job.status_message = Some("workflow suspended".into());
+                        job.result = Some(waiting.clone());
+                    });
                     return;
                 }
             }
@@ -400,8 +746,16 @@ impl WorkflowApplication {
         host: Arc<WorkflowHost>,
     ) {
         let args = &call.args;
-        let dispatch = self.jobs.get(&id).ok().flatten().and_then(|job| job.result).unwrap_or_else(|| json!({}));
-        let existing_session = dispatch["dispatch"][&call.key]["session_ref"].as_str().map(str::to_owned);
+        let dispatch = self
+            .jobs
+            .get(&id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.result)
+            .unwrap_or_else(|| json!({}));
+        let existing_session = dispatch["dispatch"][&call.key]["session_ref"]
+            .as_str()
+            .map(str::to_owned);
         let (session_ref, created_native_session_id) = match existing_session {
             Some(session_ref) => (session_ref, None),
             None => {
@@ -415,22 +769,44 @@ impl WorkflowApplication {
                     service_tier: None,
                 });
                 let Some(result) = host.create.call(&host.identity, request).await else {
-                    self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "create session unsupported");
+                    self.record_dispatch_failure(
+                        &id,
+                        &source,
+                        &journal,
+                        &pending,
+                        &call,
+                        "create session unsupported",
+                    );
                     return;
                 };
                 let Some(content) = result.structured_content else {
-                    self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "create session failed");
+                    self.record_dispatch_failure(
+                        &id,
+                        &source,
+                        &journal,
+                        &pending,
+                        &call,
+                        "create session failed",
+                    );
                     return;
                 };
                 match content["session_ref"].as_str() {
                     Some(session_ref) => (
                         session_ref.to_owned(),
-                        content["address"]["native_session_id"].as_str()
+                        content["address"]["native_session_id"]
+                            .as_str()
                             .or_else(|| content["address"]["nativeSessionId"].as_str())
                             .map(str::to_owned),
                     ),
                     None => {
-                        self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "create session returned no session_ref");
+                        self.record_dispatch_failure(
+                            &id,
+                            &source,
+                            &journal,
+                            &pending,
+                            &call,
+                            "create session returned no session_ref",
+                        );
                         return;
                     }
                 }
@@ -447,7 +823,14 @@ impl WorkflowApplication {
             sender: None,
         });
         let Some(result) = host.deliver.call(&host.identity, deliver).await else {
-            self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "deliver unsupported");
+            self.record_dispatch_failure(
+                &id,
+                &source,
+                &journal,
+                &pending,
+                &call,
+                "deliver unsupported",
+            );
             return;
         };
         if result.is_error == Some(true) {
@@ -457,7 +840,9 @@ impl WorkflowApplication {
         let native_session_id = created_native_session_id.unwrap_or_else(|| {
             dispatch["dispatch"][&call.key]["native_session_id"]
                 .as_str()
-                .or_else(|| dispatch["dispatch"][&call.key]["address"]["native_session_id"].as_str())
+                .or_else(|| {
+                    dispatch["dispatch"][&call.key]["address"]["native_session_id"].as_str()
+                })
                 .or_else(|| dispatch["dispatch"][&call.key]["address"]["nativeSessionId"].as_str())
                 .unwrap_or(&session_ref)
                 .to_owned()
@@ -474,10 +859,21 @@ impl WorkflowApplication {
         });
     }
 
-    fn record_dispatch_failure(&self, id: &str, source: &str, journal: &Journal, pending: &[PendingCall], call: &PendingCall, error: &str) {
+    fn record_dispatch_failure(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        pending: &[PendingCall],
+        call: &PendingCall,
+        error: &str,
+    ) {
         let _ = self.jobs.update(id, |job| {
             let mut result = job.result.clone().unwrap_or_else(|| json!({}));
-            let attempts = result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0).saturating_add(1);
+            let attempts = result["dispatch"][&call.key]["attempts"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_add(1);
             result["source"] = json!(source);
             result["journal"] = json!(journal);
             result["pending"] = json!(pending);
@@ -495,46 +891,142 @@ impl WorkflowApplication {
 }
 
 fn unix_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn webhook_matches(trigger: &Value, event: &Value) -> bool {
-    if trigger.get("source").is_some_and(|source| source != &event["source"]) { return false; }
-    if trigger.get("event").is_some_and(|kind| kind != &event["event"]) { return false; }
-    trigger.get("match").and_then(Value::as_object).is_none_or(|fields| {
-        fields.iter().all(|(key, value)| event["payload"].get(key) == Some(value))
-    })
+    if trigger
+        .get("source")
+        .is_some_and(|source| source != &event["source"])
+    {
+        return false;
+    }
+    if trigger
+        .get("event")
+        .is_some_and(|kind| kind != &event["event"])
+    {
+        return false;
+    }
+    trigger
+        .get("match")
+        .and_then(Value::as_object)
+        .is_none_or(|fields| {
+            fields
+                .iter()
+                .all(|(key, value)| event["payload"].get(key) == Some(value))
+        })
 }
 
 impl ApplicationPort for WorkflowApplication {
-    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
+    fn call<'a>(
+        &'a self,
+        identity: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             if !matches!(identity.caller(), Caller::Principal(_)) {
                 return Some(Self::error("unauthorized"));
             }
             match request {
-                catalog::Request::Workflow(catalog::Workflow::Save { name, source, triggers }) => {
-                    let blocks = match self.blocks.list() { Ok(blocks) => blocks, Err(_) => return Some(Self::error("workflow_store_unavailable")) };
+                catalog::Request::Workflow(catalog::Workflow::Save {
+                    name,
+                    source,
+                    triggers,
+                }) => {
+                    let blocks = match self.blocks.list() {
+                        Ok(blocks) => blocks,
+                        Err(_) => return Some(Self::error("workflow_store_unavailable")),
+                    };
                     let composed = compose_source(&blocks, &source);
-                    if let Err(_) = validate_source(&composed) { return Some(Self::error("workflow_compile_failed")); }
-                    match self.workflows.save(WorkflowDefinition { name, source, triggers }) {
-                        Ok(definition) => Some(CallToolResult::structured(json!({"workflow": definition}))),
+                    if let Err(_) = validate_source(&composed) {
+                        return Some(Self::error("workflow_compile_failed"));
+                    }
+                    match self.workflows.save(WorkflowDefinition {
+                        name,
+                        source,
+                        triggers,
+                    }) {
+                        Ok(definition) => {
+                            Some(CallToolResult::structured(json!({"workflow": definition})))
+                        }
                         Err(_) => Some(Self::error("workflow_store_unavailable")),
                     }
                 }
-                catalog::Request::Workflow(catalog::Workflow::List {}) => self.workflows.list().ok().map(|workflows| CallToolResult::structured(json!({"workflows": workflows}))).or(Some(Self::error("workflow_store_unavailable"))),
-                catalog::Request::Workflow(catalog::Workflow::Get { name }) => self.workflows.get(&name).ok().flatten().map(|workflow| CallToolResult::structured(json!({"workflow": workflow}))).or(Some(Self::error("workflow_not_found"))),
-                catalog::Request::Block(catalog::Block::Save { name, source, signature }) => match self.blocks.save(BlockDefinition { name, source, signature }) { Ok(block) => Some(CallToolResult::structured(json!({"block": block}))), Err(_) => Some(Self::error("block_compile_failed")) },
-                catalog::Request::Block(catalog::Block::List {}) => self.blocks.list().ok().map(|blocks| CallToolResult::structured(json!({"blocks": blocks}))).or(Some(Self::error("block_store_unavailable"))),
-                catalog::Request::Block(catalog::Block::Get { name }) => self.blocks.get(&name).ok().flatten().map(|block| CallToolResult::structured(json!({"block": block}))).or(Some(Self::error("block_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::List {}) => self
+                    .workflows
+                    .list()
+                    .ok()
+                    .map(|workflows| CallToolResult::structured(json!({"workflows": workflows})))
+                    .or(Some(Self::error("workflow_store_unavailable"))),
+                catalog::Request::Workflow(catalog::Workflow::Get { name }) => self
+                    .workflows
+                    .get(&name)
+                    .ok()
+                    .flatten()
+                    .map(|workflow| CallToolResult::structured(json!({"workflow": workflow})))
+                    .or(Some(Self::error("workflow_not_found"))),
+                catalog::Request::Block(catalog::Block::Save {
+                    name,
+                    source,
+                    signature,
+                }) => match self.blocks.save(BlockDefinition {
+                    name,
+                    source,
+                    signature,
+                }) {
+                    Ok(block) => Some(CallToolResult::structured(json!({"block": block}))),
+                    Err(_) => Some(Self::error("block_compile_failed")),
+                },
+                catalog::Request::Block(catalog::Block::List {}) => self
+                    .blocks
+                    .list()
+                    .ok()
+                    .map(|blocks| CallToolResult::structured(json!({"blocks": blocks})))
+                    .or(Some(Self::error("block_store_unavailable"))),
+                catalog::Request::Block(catalog::Block::Get { name }) => self
+                    .blocks
+                    .get(&name)
+                    .ok()
+                    .flatten()
+                    .map(|block| CallToolResult::structured(json!({"block": block})))
+                    .or(Some(Self::error("block_not_found"))),
                 catalog::Request::Workflow(catalog::Workflow::Run { name, args }) => {
-                    let workflow = match self.workflows.get(&name) { Ok(Some(workflow)) => workflow, Ok(None) => return Some(Self::error("workflow_not_found")), Err(_) => return Some(Self::error("workflow_store_unavailable")) };
-                    let job = match self.start_run(name, workflow.source, args) { Ok(job) => job, Err(code) => return Some(Self::error(code)) };
-                    Some(CallToolResult::structured(json!({"run_id": job.id, "status": job.state})))
+                    let workflow = match self.workflows.get(&name) {
+                        Ok(Some(workflow)) => workflow,
+                        Ok(None) => return Some(Self::error("workflow_not_found")),
+                        Err(_) => return Some(Self::error("workflow_store_unavailable")),
+                    };
+                    let job = match self.start_run(name, workflow.source, args) {
+                        Ok(job) => job,
+                        Err(code) => return Some(Self::error(code)),
+                    };
+                    Some(CallToolResult::structured(
+                        json!({"run_id": job.id, "status": job.state}),
+                    ))
                 }
-                catalog::Request::Workflow(catalog::Workflow::Status { run_id }) => self.jobs.get(&run_id).ok().flatten().map(|job| CallToolResult::structured(json!({"run": job}))).or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id }) => self.jobs.cancel(&run_id).ok().flatten().map(|job| CallToolResult::structured(json!({"run": job}))).or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Trigger { event }) => match self.trigger_event(&event) { Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))), Err(code) => Some(Self::error(code)) },
+                catalog::Request::Workflow(catalog::Workflow::Status { run_id }) => self
+                    .jobs
+                    .get(&run_id)
+                    .ok()
+                    .flatten()
+                    .map(|job| CallToolResult::structured(json!({"run": job})))
+                    .or(Some(Self::error("workflow_run_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id }) => self
+                    .jobs
+                    .cancel(&run_id)
+                    .ok()
+                    .flatten()
+                    .map(|job| CallToolResult::structured(json!({"run": job})))
+                    .or(Some(Self::error("workflow_run_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Trigger { event }) => {
+                    match self.trigger_event(&event) {
+                        Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))),
+                        Err(code) => Some(Self::error(code)),
+                    }
+                }
                 catalog::Request::Wait(_) => Some(Self::error("wait_runtime_not_connected")),
                 _ => None,
             }
@@ -598,44 +1090,74 @@ pub fn run_step(source: &str, journal: &Journal) -> StepResult {
         Ok(context) => context,
         Err(error) => return StepResult::Failed(error.to_string()),
     };
-    let state = Arc::new(Mutex::new(HostState { journal: journal.clone(), pending: Vec::new() }));
+    let state = Arc::new(Mutex::new(HostState {
+        journal: journal.clone(),
+        pending: Vec::new(),
+    }));
     let host_state = Arc::clone(&state);
     let host_call = Func::from(move |key: String, kind: String, args: String| -> String {
         let parsed_args = serde_json::from_str(&args).unwrap_or(Value::Null);
-        let mut state = host_state.lock().expect("workflow host state is not poisoned");
+        let mut state = host_state
+            .lock()
+            .expect("workflow host state is not poisoned");
         if let Some(result) = state.journal.get(&key) {
             return serde_json::to_string(&match result {
                 JournalValue::Ok { value, .. } => json!({"done": true, "ok": true, "value": value}),
-                JournalValue::Err { error, .. } => json!({"done": true, "ok": false, "error": error}),
-            }).expect("workflow journal result serializes");
+                JournalValue::Err { error, .. } => {
+                    json!({"done": true, "ok": false, "error": error})
+                }
+            })
+            .expect("workflow journal result serializes");
         }
         if !state.pending.iter().any(|call| call.key == key) {
-            state.pending.push(PendingCall { key, kind, args: parsed_args });
+            state.pending.push(PendingCall {
+                key,
+                kind,
+                args: parsed_args,
+            });
         }
         r#"{"done":false}"#.to_owned()
     });
 
     let result = context.with(|ctx| {
-        ctx.globals().set("__call", host_call).map_err(|error| error.to_string())?;
-        ctx.eval::<(), _>(format!("{}\n{}\n{}", PRELUDE, source, r#"
+        ctx.globals()
+            .set("__call", host_call)
+            .map_err(|error| error.to_string())?;
+        ctx.eval::<(), _>(format!(
+            "{}\n{}\n{}",
+            PRELUDE,
+            source,
+            r#"
 globalThis.__result = undefined;
 globalThis.__error = undefined;
 (async () => {
   try { globalThis.__result = await main(); }
   catch (error) { globalThis.__error = String(error); }
 })();
-"#)).map_err(|error| error.to_string())?;
+"#
+        ))
+        .map_err(|error| error.to_string())?;
         // `drain_jobs` executes every currently queued promise job. An
         // unresolved facade promise contributes no job, which is exactly the
         // suspended state required by replay.
         ctx.drain_jobs().map_err(|error| error.to_string())?;
-        let error: Option<String> = ctx.globals().get("__error").map_err(|error| error.to_string())?;
-        let result: Option<JsValue> = ctx.globals().get("__result").map_err(|error| error.to_string())?;
+        let error: Option<String> = ctx
+            .globals()
+            .get("__error")
+            .map_err(|error| error.to_string())?;
+        let result: Option<JsValue> = ctx
+            .globals()
+            .get("__result")
+            .map_err(|error| error.to_string())?;
         let json_result = result
             .map(|value| ctx.json_stringify(value))
-            .transpose().map_err(|error| error.to_string())?
+            .transpose()
+            .map_err(|error| error.to_string())?
             .flatten()
-            .map(|value| serde_json::from_str::<Value>(&value.to_string().unwrap_or_default()).unwrap_or(Value::Null));
+            .map(|value| {
+                serde_json::from_str::<Value>(&value.to_string().unwrap_or_default())
+                    .unwrap_or(Value::Null)
+            });
         Ok::<_, String>((error, json_result))
     });
 
@@ -643,7 +1165,13 @@ globalThis.__error = undefined;
         Err(error) => StepResult::Failed(error),
         Ok((Some(error), _)) => StepResult::Failed(error),
         Ok((None, Some(value))) => StepResult::Completed(value),
-        Ok((None, None)) => StepResult::Suspended(state.lock().expect("workflow host state is not poisoned").pending.clone()),
+        Ok((None, None)) => StepResult::Suspended(
+            state
+                .lock()
+                .expect("workflow host state is not poisoned")
+                .pending
+                .clone(),
+        ),
     }
 }
 
@@ -665,25 +1193,54 @@ mod tests {
             return [a, b, c, d, e];
         }"#;
         let mut journal = Journal::new();
-        assert_eq!(run_step(source, &journal), StepResult::Suspended(vec![
-            PendingCall { key: "0:now".into(), kind: "now".into(), args: json!({}) },
-        ]));
+        assert_eq!(
+            run_step(source, &journal),
+            StepResult::Suspended(vec![PendingCall {
+                key: "0:now".into(),
+                kind: "now".into(),
+                args: json!({})
+            },])
+        );
         add(&mut journal, "0:now", json!(1));
-        assert_eq!(run_step(source, &journal), StepResult::Suspended(vec![
-            PendingCall { key: "1:mcp".into(), kind: "mcp".into(), args: json!({"target":"target","tool":"one","args":{}}) },
-        ]));
+        assert_eq!(
+            run_step(source, &journal),
+            StepResult::Suspended(vec![PendingCall {
+                key: "1:mcp".into(),
+                kind: "mcp".into(),
+                args: json!({"target":"target","tool":"one","args":{}})
+            },])
+        );
         add(&mut journal, "1:mcp", json!(2));
-        assert_eq!(run_step(source, &journal), StepResult::Suspended(vec![
-            PendingCall { key: "2:sleep".into(), kind: "sleep".into(), args: json!({"value":10}) },
-        ]));
+        assert_eq!(
+            run_step(source, &journal),
+            StepResult::Suspended(vec![PendingCall {
+                key: "2:sleep".into(),
+                kind: "sleep".into(),
+                args: json!({"value":10})
+            },])
+        );
         add(&mut journal, "2:sleep", Value::Null);
-        assert_eq!(run_step(source, &journal), StepResult::Suspended(vec![
-            PendingCall { key: "3:mcp".into(), kind: "mcp".into(), args: json!({"target":"target","tool":"two","args":{}}) },
-            PendingCall { key: "4:mcp".into(), kind: "mcp".into(), args: json!({"target":"target","tool":"three","args":{}}) },
-        ]));
+        assert_eq!(
+            run_step(source, &journal),
+            StepResult::Suspended(vec![
+                PendingCall {
+                    key: "3:mcp".into(),
+                    kind: "mcp".into(),
+                    args: json!({"target":"target","tool":"two","args":{}})
+                },
+                PendingCall {
+                    key: "4:mcp".into(),
+                    kind: "mcp".into(),
+                    args: json!({"target":"target","tool":"three","args":{}})
+                },
+            ])
+        );
         add(&mut journal, "3:mcp", json!(4));
         add(&mut journal, "4:mcp", json!(5));
-        assert_eq!(run_step(source, &journal), StepResult::Completed(json!([1, 2, null, 4, 5])));
+        assert_eq!(
+            run_step(source, &journal),
+            StepResult::Completed(json!([1, 2, null, 4, 5]))
+        );
     }
 
     #[test]
@@ -720,9 +1277,16 @@ mod tests {
         let repository = BlockRepository::open(directory.path().join("blocks.json")).unwrap();
         let github = github_wait_ci();
         repository.save(github.clone()).unwrap();
-        assert_eq!(repository.get("github.waitCI").unwrap(), Some(github.clone()));
+        assert_eq!(
+            repository.get("github.waitCI").unwrap(),
+            Some(github.clone())
+        );
         assert!(repository.list().unwrap()[0].signature.contains("Promise"));
-        let source = compose_source(&[github], "globalThis.main = async function main() { return github.waitCI('o', 'r', 1); }");
+        let source = compose_source(
+            &[github],
+            "globalThis.main = async function main() { return github.waitCI('o', 'r', 1); }",
+        );
+        assert!(source.contains("declare var github"), "{source}");
         validate_source(&source).unwrap();
     }
 
@@ -730,17 +1294,22 @@ mod tests {
     async fn workflow_run_executes_saved_block_source() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        application.blocks.save(BlockDefinition {
-            name: "test.value".into(),
-            signature: "test.value: number".into(),
-            source: "globalThis.test = { value: 7 };".into(),
-        }).unwrap();
+        application
+            .blocks
+            .save(BlockDefinition {
+                name: "test.value".into(),
+                signature: "test.value: number".into(),
+                source: "globalThis.test = { value: 7 };".into(),
+            })
+            .unwrap();
 
-        let job = application.start_run(
-            "uses-block".into(),
-            "async function main() { return test.value; }".into(),
-            Value::Null,
-        ).unwrap();
+        let job = application
+            .start_run(
+                "uses-block".into(),
+                "async function main() { return test.value; }".into(),
+                Value::Null,
+            )
+            .unwrap();
         for _ in 0..20 {
             if let Some(record) = application.jobs.get(&job.id).unwrap() {
                 if record.state == JobState::Completed {
@@ -757,7 +1326,10 @@ mod tests {
     async fn workflow_run_persists_waiting_sleep_state() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application.jobs.start("workflow", "sleep-test", None).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "sleep-test", None)
+            .unwrap();
         application
             .advance(
                 job.id.clone(),
@@ -767,15 +1339,23 @@ mod tests {
             .await;
         let saved = application.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(saved.state, JobState::Waiting);
-        assert_eq!(saved.result.as_ref().unwrap()["pending"][0]["kind"], "sleep");
+        assert_eq!(
+            saved.result.as_ref().unwrap()["pending"][0]["kind"],
+            "sleep"
+        );
         assert!(saved.result.as_ref().unwrap()["due_at"].as_u64().is_some());
     }
 
     #[test]
     fn webhook_trigger_matches_source_event_and_payload_fields() {
-        let trigger = json!({"source":"github","event":"check_suite","match":{"conclusion":"failure"}});
-        let event = json!({"source":"github","event":"check_suite","payload":{"conclusion":"failure"}});
+        let trigger =
+            json!({"source":"github","event":"check_suite","match":{"conclusion":"failure"}});
+        let event =
+            json!({"source":"github","event":"check_suite","payload":{"conclusion":"failure"}});
         assert!(webhook_matches(&trigger, &event));
-        assert!(!webhook_matches(&trigger, &json!({"source":"github","event":"check_suite","payload":{"conclusion":"success"}})));
+        assert!(!webhook_matches(
+            &trigger,
+            &json!({"source":"github","event":"check_suite","payload":{"conclusion":"success"}})
+        ));
     }
 }
