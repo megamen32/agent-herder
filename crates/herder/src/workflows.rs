@@ -7,7 +7,7 @@
 
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use crate::{
-    application::automation_jobs::{JobRegistry, JobState},
+    application::automation_jobs::{JobRecord, JobRegistry, JobState},
     auth::identity::{Caller, ConnectionIdentity},
     mcp::{catalog, transport::{ApplicationFuture, ApplicationPort}},
 };
@@ -247,6 +247,25 @@ impl WorkflowApplication {
         })
     }
 
+    fn start_run(&self, name: String, source: String, args: Value) -> Result<JobRecord, &'static str> {
+        let request_key = format!("{}:{}", name, serde_json::to_string(&args).unwrap_or_default());
+        let job = self.jobs.start("workflow", request_key, None).map_err(|_| "workflow_store_unavailable")?;
+        let application = self.clone_for_task();
+        let job_id = job.id.clone();
+        tokio::spawn(async move { application.advance(job_id, source, Journal::new()).await; });
+        Ok(job)
+    }
+
+    fn trigger_event(&self, event: &Value) -> Result<Vec<JobRecord>, &'static str> {
+        self.workflows.list().map_err(|_| "workflow_store_unavailable")?.into_iter().try_fold(Vec::new(), |mut runs, workflow| {
+            let matched = workflow.triggers.as_ref().is_some_and(|triggers| triggers.iter().any(|trigger| {
+                trigger.webhook.as_ref().is_some_and(|webhook| webhook_matches(webhook, event))
+            }));
+            if matched { runs.push(self.start_run(workflow.name, workflow.source, event.clone())?); }
+            Ok(runs)
+        })
+    }
+
     fn tick(&self) {
         let jobs = match self.jobs.list() { Ok(jobs) => jobs, Err(_) => return };
         for job in jobs {
@@ -303,6 +322,14 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+fn webhook_matches(trigger: &Value, event: &Value) -> bool {
+    if trigger.get("source").is_some_and(|source| source != &event["source"]) { return false; }
+    if trigger.get("event").is_some_and(|kind| kind != &event["event"]) { return false; }
+    trigger.get("match").and_then(Value::as_object).is_none_or(|fields| {
+        fields.iter().all(|(key, value)| event["payload"].get(key) == Some(value))
+    })
+}
+
 impl ApplicationPort for WorkflowApplication {
     fn call<'a>(&'a self, identity: &'a ConnectionIdentity, request: catalog::Request) -> ApplicationFuture<'a> {
         Box::pin(async move {
@@ -326,16 +353,12 @@ impl ApplicationPort for WorkflowApplication {
                 catalog::Request::Block(catalog::Block::Get { name }) => self.blocks.get(&name).ok().flatten().map(|block| CallToolResult::structured(json!({"block": block}))).or(Some(Self::error("block_not_found"))),
                 catalog::Request::Workflow(catalog::Workflow::Run { name, args }) => {
                     let workflow = match self.workflows.get(&name) { Ok(Some(workflow)) => workflow, Ok(None) => return Some(Self::error("workflow_not_found")), Err(_) => return Some(Self::error("workflow_store_unavailable")) };
-                    let request_key = format!("{}:{}", name, serde_json::to_string(&args).unwrap_or_default());
-                    let job = match self.jobs.start("workflow", request_key, None) { Ok(job) => job, Err(_) => return Some(Self::error("workflow_store_unavailable")) };
-                    let application = self.clone_for_task();
-                    let job_id = job.id.clone();
-                    tokio::spawn(async move { application.advance(job_id, workflow.source, Journal::new()).await; });
+                    let job = match self.start_run(name, workflow.source, args) { Ok(job) => job, Err(code) => return Some(Self::error(code)) };
                     Some(CallToolResult::structured(json!({"run_id": job.id, "status": job.state})))
                 }
                 catalog::Request::Workflow(catalog::Workflow::Status { run_id }) => self.jobs.get(&run_id).ok().flatten().map(|job| CallToolResult::structured(json!({"run": job}))).or(Some(Self::error("workflow_run_not_found"))),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id }) => self.jobs.cancel(&run_id).ok().flatten().map(|job| CallToolResult::structured(json!({"run": job}))).or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Trigger { .. }) => Some(Self::error("workflow_trigger_not_connected")),
+                catalog::Request::Workflow(catalog::Workflow::Trigger { event }) => match self.trigger_event(&event) { Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))), Err(code) => Some(Self::error(code)) },
                 catalog::Request::Wait(_) => Some(Self::error("wait_runtime_not_connected")),
                 _ => None,
             }
@@ -543,5 +566,13 @@ mod tests {
         assert_eq!(saved.state, JobState::Waiting);
         assert_eq!(saved.result.as_ref().unwrap()["pending"][0]["kind"], "sleep");
         assert!(saved.result.as_ref().unwrap()["due_at"].as_u64().is_some());
+    }
+
+    #[test]
+    fn webhook_trigger_matches_source_event_and_payload_fields() {
+        let trigger = json!({"source":"github","event":"check_suite","match":{"conclusion":"failure"}});
+        let event = json!({"source":"github","event":"check_suite","payload":{"conclusion":"failure"}});
+        assert!(webhook_matches(&trigger, &event));
+        assert!(!webhook_matches(&trigger, &json!({"source":"github","event":"check_suite","payload":{"conclusion":"success"}})));
     }
 }
