@@ -90,9 +90,9 @@ class RustRuntimeReleaseTests(unittest.TestCase):
             18787,
             [],
             Path("/web"),
-            "https://agent.bezrabotnyi.com",
+            "https://herder.example.test",
         ).decode()
-        self.assertIn("--public-origin https://agent.bezrabotnyi.com", rendered)
+        self.assertIn("--public-origin https://herder.example.test", rendered)
         self.assertNotIn("--public-origin http://127.0.0.1:18787", rendered)
 
 

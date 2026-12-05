@@ -86,13 +86,15 @@ def green_command(args: argparse.Namespace, sha: str) -> list[str]:
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
     if not args.release_proof:
         raise RuntimeError("--release-proof is required for promote")
-    return [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
+    public_origin_args = ["--public-origin", args.public_origin] if args.public_origin else []
+    command = [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
             "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
             "--previous-sha", previous, "--port", str(args.port),
-            "--public-origin", args.public_origin,
+            *public_origin_args,
             "--restart-cmd", args.restart_cmd,
             *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
             "--apply"]
+    return command
 
 
 def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
@@ -160,7 +162,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     root.add_argument("--unit", default="agent-herder.service")
     root.add_argument("--port", type=int, default=18787)
-    root.add_argument("--public-origin", default="https://agent.bezrabotnyi.com")
+    root.add_argument("--public-origin")
     root.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     root.add_argument("--release-proof", type=Path)
     root.add_argument("--codex-bin", default="")

@@ -106,8 +106,9 @@ def apply(args: argparse.Namespace) -> dict[str, object]:
     if old_link is not None:
         (backup / "current-target").write_text(old_link + "\n")
     profiles = args.owner_profiles or DEFAULT_OWNER_PROFILES
+    public_origin = args.public_origin or f"http://127.0.0.1:{args.port}"
     command = render_service_command(
-        release / "herder-http", args.port, profiles, args.web_root, args.public_origin
+        release / "herder-http", args.port, profiles, args.web_root, public_origin
     )
     new_config = {
         "sourceSha": args.sha,
@@ -159,7 +160,7 @@ def main() -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--previous-sha", required=True)
     parser.add_argument("--port", type=int, default=18787)
-    parser.add_argument("--public-origin", default="https://agent.bezrabotnyi.com")
+    parser.add_argument("--public-origin")
     parser.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
     parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")
