@@ -196,6 +196,19 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.probe.call_args.args[:2], (19999, "https://old.example.test"))
         self.assertEqual(result["sha"], self.BLUE)
 
+    def test_first_rust_rollout_pins_the_public_https_origin(self):
+        # No earlier Rust launch to inherit from: the public HTTPS origin keeps
+        # the built-in OAuth door on instead of an unlocked loopback origin.
+        current = json.loads(self.config.read_bytes())
+        current["runtime"] = "node"
+        self.config.write_bytes(json.dumps(current).encode())
+        self.dropin.unlink()
+        ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.assertIn(f"--public-origin {ROLLOUT_MODULE.DEFAULT_PUBLIC_ORIGIN}\n",
+                      self.dropin.read_text())
+        self.assertEqual(self.probe.call_args.args[:2],
+                         (18787, ROLLOUT_MODULE.DEFAULT_PUBLIC_ORIGIN))
+
 
 class RustMcpProbeTests(unittest.TestCase):
     def test_probe_requires_native_tools_list_at_canonical_origin(self):
@@ -225,6 +238,37 @@ class RustMcpProbeTests(unittest.TestCase):
                 server.body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
                 self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
                 server.body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32603}}'
+                self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_probe_accepts_the_oauth_challenge_of_a_locked_door(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(401)
+                if self.server.challenge:
+                    self.send_header("WWW-Authenticate", self.server.challenge)
+                self.end_headers()
+                self.wfile.write(b'{"code":"unauthorized","effect":"none"}')
+            def log_message(self, *args):
+                pass
+
+        origin = "https://herder.example.test"
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                server.challenge = (
+                    f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp"'
+                )
+                self.assertTrue(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+                server.challenge = (
+                    'Bearer resource_metadata="https://other.example.test/.well-known/oauth-protected-resource/mcp"'
+                )
+                self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+                server.challenge = None
                 self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
             finally:
                 server.shutdown()
