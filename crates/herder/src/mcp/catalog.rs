@@ -629,6 +629,7 @@ pub struct WorkflowTrigger {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Workflow {
     Save {
+        instance_ref: Option<String>,
         name: String,
         source: String,
         triggers: Option<Vec<WorkflowTrigger>>,
@@ -638,10 +639,12 @@ pub enum Workflow {
         name: String,
     },
     Run {
+        instance_ref: Option<String>,
         name: String,
         args: serde_json::Value,
     },
     Status {
+        instance_ref: Option<String>,
         run_id: String,
     },
     Cancel {
@@ -1460,6 +1463,27 @@ mod tests {
         assert!(!parses::<Deliver>(
             json!({"action":"session","session_ref":"s","message":"m","mode":"implicit","request_key":"k"})
         ));
+    }
+
+    #[test]
+    fn workflow_owner_scope_is_accepted_for_routing() {
+        assert!(parses::<Workflow>(json!({
+            "action":"save",
+            "instance_ref":"codex-local",
+            "name":"smoke",
+            "source":"globalThis.main = async function main() { return true; }"
+        })));
+        assert!(parses::<Workflow>(json!({
+            "action":"run",
+            "instance_ref":"codex-local",
+            "name":"smoke",
+            "args":{}
+        })));
+        assert!(parses::<Workflow>(json!({
+            "action":"status",
+            "instance_ref":"codex-local",
+            "run_id":"run"
+        })));
     }
     #[test]
     fn resource_actions_have_separate_strict_shapes() {

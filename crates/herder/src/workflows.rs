@@ -1320,6 +1320,7 @@ impl ApplicationPort for WorkflowApplication {
             }
             match request {
                 catalog::Request::Workflow(catalog::Workflow::Save {
+                    instance_ref: _,
                     name,
                     source,
                     triggers,
@@ -1382,7 +1383,7 @@ impl ApplicationPort for WorkflowApplication {
                     .flatten()
                     .map(|block| CallToolResult::structured(json!({"block": block})))
                     .or(Some(Self::error("block_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Run { name, args }) => {
+                catalog::Request::Workflow(catalog::Workflow::Run { instance_ref: _, name, args }) => {
                     let workflow = match self.workflows.get(&name) {
                         Ok(Some(workflow)) => workflow,
                         Ok(None) => return Some(Self::error("workflow_not_found")),
@@ -1396,7 +1397,7 @@ impl ApplicationPort for WorkflowApplication {
                         json!({"run_id": job.id, "status": job.state}),
                     ))
                 }
-                catalog::Request::Workflow(catalog::Workflow::Status { run_id }) => self
+                catalog::Request::Workflow(catalog::Workflow::Status { instance_ref: _, run_id }) => self
                     .jobs
                     .get(&run_id)
                     .ok()
