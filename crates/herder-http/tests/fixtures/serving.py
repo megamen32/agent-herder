@@ -105,6 +105,13 @@ def serving():
         assert ("--trusted-owner-profile required" if args else "non-loopback mode none") in p.stderr
         record("non-loopback " + ("opt-in accepted; profile required" if args else "refused"))
     with launcher(None) as base:
+        metadata = curl(base, "/.well-known/oauth-authorization-server", "oauth metadata", 200)
+        assert metadata["authorization_endpoint"].endswith("/oauth/authorize")
+        client = curl(base, "/oauth/register", "oauth register", 201, data={
+            "client_name": "fixture", "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "token_endpoint_auth_method": "none",
+        })
+        assert client["token_endpoint_auth_method"] == "none"
         assert tool(base,"discover",{"action":"nodes"})["nodes"][0]["node_ref"]=="http-node"
         assert tool(base,"sessions",{"action":"list"})["sessions"] == []
         ref = tool(base, "create", create)["create"]["session_ref"]
