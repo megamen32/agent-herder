@@ -20,6 +20,7 @@ import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 from release_gate import ReleaseGate
 
+DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
     Path.home() / "herder-artifacts/installed-v1/herder-owner-home/authority/profile-process-leases-native-3b1169868914-d16539f44e0e9f35af4f.json",
     Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/zcode-install13/herder-owner-home/authority/profile-process-leases-dbfdf4cdac41-eecbbdaaca3f87bf34c8.json",
@@ -120,7 +121,8 @@ def canonical_origin(value: str) -> str:
 
 def mcp_ready(port: int, origin: str, timeout: float) -> bool:
     # Connect to this listener only, but exercise the canonical Host/Origin.
-    # This generated unit has no --auth-config; don't mint or forward a token.
+    # Don't mint or forward a token. An HTTPS origin turns the built-in OAuth
+    # door on, so that door's own RFC 9728 challenge is the readiness proof.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         protocol = "2026-07-28"
@@ -138,6 +140,10 @@ def mcp_ready(port: int, origin: str, timeout: float) -> bool:
              "MCP-Protocol-Version": protocol, "Mcp-Method": method,
              "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
         response = connection.getresponse()
+        if response.status == http.client.UNAUTHORIZED:
+            return response.getheader("WWW-Authenticate") == (
+                f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp"'
+            )
         if response.status != 200:
             return False
         body = response.read(262145)
@@ -221,7 +227,9 @@ def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
                 raise ValueError("rust_launch_snapshot_invalid")
             _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]))
         port = args.port
-        public_origin = canonical_origin(public_origin or f"http://127.0.0.1:{port}")
+        # The public origin keeps the built-in OAuth door on; a loopback
+        # origin would leave the door unlocked.
+        public_origin = canonical_origin(public_origin or DEFAULT_PUBLIC_ORIGIN)
         command = render_service_command(
             binary, port, args.owner_profiles or DEFAULT_OWNER_PROFILES, args.web_root, public_origin,
         )
