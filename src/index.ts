@@ -95,7 +95,9 @@ import { registerDeliveryResponseResource, type DeliveryResponseResourceBinding 
 import { createDeliveryResponseOwnerReader } from "./mcp/delivery-response-owner-routing.js";
 import { registerControlPlaneTools } from "./mcp/control-plane-tools.js";
 import { registerResumeAfterTools } from "./mcp/resume-after-tools.js";
+import { registerWaitTool } from "./mcp/wait-tools.js";
 import { registerWorkflowTools } from "./mcp/workflow-tools.js";
+import { WorkflowService } from "./workflows/service.js";
 import { resumeAfterRuntimeForClient } from "./resume-after-runtime.js";
 import { createCanonicalAutomationClient, type CanonicalAutomationClient } from "./canonical-herder.js";
 import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
@@ -748,6 +750,7 @@ function registerTools(
   chatgptWakeAdapters?: Map<string, HarnessAdapter>,
   userioDot?: UserIoDotBinding,
   canonicalClient?: CanonicalAutomationClient,
+  workflowService?: WorkflowService,
 ) {
   // Archive/debug helpers remain available for existing callers. All normal
   // chat control uses the shared HarnessAdapter tools; this optional legacy
@@ -765,7 +768,8 @@ function registerTools(
     jobs, events, coordination: coordinationNotes, userMessageDelivery, autopilot: { command: input => autopilotSessionCommand(input, canonicalClient) },
   });
   registerResumeAfterTools(server, resumeAfter, humanRequestsRegistry);
-  registerWorkflowTools(server);
+  registerWaitTool(server, resumeAfter);
+  registerWorkflowTools(server, { service: workflowService });
   registerCadenceTools(server, cadence);
 
   // ChatGPT supplies no routable conversation identity in MCP metadata, so
@@ -864,6 +868,7 @@ export interface AgentHerderMcpServerOptions {
   /** Shared durable joins, never scoped to an MCP transport. */
   resumeAfter?: ResumeAfterBackend;
   canonicalClient?: CanonicalAutomationClient;
+  workflowService?: WorkflowService;
   /** Durable HumanRequest registry for the resume_after question join. */
   humanRequests?: Pick<HumanRequestRegistry, "get" | "bindResumeWait">;
   cadence?: CadenceScheduler;
@@ -1018,6 +1023,7 @@ export function createAgentHerderMcpServer(cdpChatDriver?: CdpChatDriver, option
     options.chatgptWakeAdapters,
     options.userioDot ?? createUserIoDotBinding(),
     options.canonicalClient,
+    options.workflowService,
     );
     }, hiddenByConsolidation);
   }, hiddenByConsolidation);
@@ -1244,6 +1250,9 @@ async function main() {
     admissionGate: recoveryAdmissionGate,
     permissionNoticeObserver,
   });
+  const workflowService = new WorkflowService({ adapters, supervisor: processSupervisor });
+  const stopWorkflowService = await workflowService.start();
+  process.once("exit", stopWorkflowService);
   const userMessageDelivery = new UserMessageDelivery(adapters,processSupervisor,herderJobs);
   // Deliver durably parked deferred messages once their target is idle; see
   // src/deferred-delivery-sweeper.ts. AGENT_HERDER_DEFERRED_SWEEP_INTERVAL_MS=0 disables it.
@@ -1283,7 +1292,9 @@ async function main() {
       return verdict.settled === "timeout" ? "closed" : "already_answered";
     });
   const cadence = createCadenceRuntime(adapters, processSupervisor, join(autopilotStateDir, "cadence.json"));
-  const stopCadence = cadence.start(error => console.error("[agent-herder] cadence:", error));
+  const stopCadence = process.env.AGENT_HERDER_CADENCE_OWNER === "rust"
+    ? () => {}
+    : cadence.start(error => console.error("[agent-herder] cadence:", error));
   process.once("exit", stopCadence);
   const stopResumeAfter = await resumeAfterRuntime.start();
   await resumePendingProjectIntegrations(input => resumeAfterRuntime.service.register(input));
@@ -1513,7 +1524,7 @@ async function main() {
   const sharedMcpServerOptions = {
     cdpAccountArchive, cdpHistoryArchive, events: herderEvents, humanResume, humanResumeQuery,
     inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, canonicalClient: resumeAfterRuntime.canonicalClient, cadence,
-    sessionQueueControl, humanRequests,
+    sessionQueueControl, humanRequests, workflowService,
   };
   const createHttpMcpServer = (context?: { authInfo?: unknown }) => createAgentHerderMcpServer(cdpChatDriver, {
     ...sharedMcpServerOptions,

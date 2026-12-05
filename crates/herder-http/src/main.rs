@@ -9,6 +9,7 @@ use axum::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::local_owner;
 mod access;
+mod hooks;
 mod oidc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod operator;
@@ -130,7 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             harness.clone(),
         ))
         .merge(panel::routes(panel::Panel {
-            server,
+            server: server.clone(),
             harness,
             host: node,
         }));
@@ -140,7 +141,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         routes = routes.fallback_service(ServeDir::new(root));
     }
-    let app = protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
+    let protected = protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
         let allowed = request
             .headers()
             .get(header::HOST)
@@ -158,6 +159,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 StatusCode::FORBIDDEN.into_response()
             }
         }
+    }));
+    let app = protected.merge(hooks::router(hooks::HookState {
+        server,
+        github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE").map(PathBuf::from),
     }));
     eprintln!("herder-http: listening on {address}");
     axum::serve(

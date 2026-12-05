@@ -15,6 +15,7 @@ describe("durable workflows", () => {
       const host = { call: async (name: string) => { if (name === "agent.ask") asks++; return "ok"; } };
       const first = await new WorkflowRunner(store, host).start("demo", {});
       expect(first.status).toBe("waiting"); expect(asks).toBe(1);
+      await new Promise(resolve => setTimeout(resolve, 10));
       const second = await new WorkflowRunner(store, host).resume(first.id);
       expect(second.status).toBe("completed"); expect(asks).toBe(1);
     } finally { await rm(root, { recursive: true, force: true }); }

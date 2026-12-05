@@ -157,7 +157,7 @@ impl Relay {
     pub async fn call(
         &self,
         target: &str,
-        tool: &'static str,
+        tool: &str,
         args: Value,
     ) -> Result<Value, &'static str> {
         let work = async {

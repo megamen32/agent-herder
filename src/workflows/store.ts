@@ -3,7 +3,9 @@ import { dirname, join } from "node:path";
 import ts from "typescript";
 
 export type WorkflowRecord = { name: string; source: string; updatedAt: string };
-export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; error?: string };
+export type BlockRecord = { name: string; signature: string; source: string; updatedAt: string };
+const githubWaitCi: BlockRecord = { name: "github.waitCI", signature: "(args: { repo: string; sha: string }) => Promise<unknown>", source: "var github = { waitCI: async function (args) { return await mcp('github', 'checks', args); } };", updatedAt: "builtin" };
+export type WorkflowRun = { id: string; workflow: string; args: unknown; status: "running"|"waiting"|"completed"|"failed"|"cancelled"; nextCall: number; journal: Record<string, unknown>; pending?: Record<string, { kind: string; args: unknown; dispatched?: boolean; dueAt?: string; sessionId?: string; turnId?: string; attempts?: number; lastError?: string }>; error?: string };
 
 export class WorkflowStore {
   constructor(private readonly root = process.env.AGENT_HERDER_WORKFLOW_STATE || join(process.cwd(), ".herder-workflows")) {}
@@ -15,7 +17,7 @@ export class WorkflowStore {
   async saveWorkflow(name: string, source: string): Promise<WorkflowRecord> {
     const checkFile = this.file(".workflow-check.ts");
     await mkdir(dirname(checkFile), { recursive: true });
-    await writeFile(checkFile, `declare const args: unknown; declare const workflow: any;\n${source}`);
+    await writeFile(checkFile, `declare const args: unknown; declare const workflow: any; declare function agent(harness: string, model?: string): { ask<T>(prompt: string, options?: unknown): Promise<T> }; declare function sleep(ms: number): Promise<unknown>; declare function wait(condition: unknown): Promise<unknown>; declare function mcp(target: string, tool: string, args: unknown): Promise<unknown>; declare function deliver(request: unknown): Promise<unknown>; declare function callback(session: string, text: string): Promise<unknown>; declare function now(): Promise<unknown>; declare function log(...args: unknown[]): void; declare function phase(name: string): void; declare function retry<T>(attempts: number, fn: (attempt: number) => Promise<T>): Promise<T>; declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;\n${source}`);
     const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([checkFile], { noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, strict: true, skipLibCheck: true }));
     await rm(checkFile, { force: true });
     if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCurrentDirectory: () => this.root, getCanonicalFileName: file => file, getNewLine: () => "\n" }));
@@ -27,4 +29,12 @@ export class WorkflowStore {
   async runs() { return this.read<WorkflowRun[]>("runs.json", []); }
   async run(id: string) { return (await this.runs()).find(row => row.id === id); }
   async saveRun(run: WorkflowRun) { const rows = (await this.runs()).filter(row => row.id !== run.id); rows.push(run); await this.save("runs.json", rows); }
+  async blocks() { const rows = await this.read<BlockRecord[]>("blocks.json", []); return rows.some(row => row.name === githubWaitCi.name) ? rows : [githubWaitCi, ...rows]; }
+  async block(name: string) { return (await this.blocks()).find(row => row.name === name); }
+  async saveBlock(name: string, signature: string, source: string): Promise<BlockRecord> {
+    const checkFile = this.file(".block-check.ts"); await mkdir(dirname(checkFile), { recursive: true }); await writeFile(checkFile, `${source}\nexport const __signature: ${signature} = undefined as never;`);
+    const diagnostics = ts.getPreEmitDiagnostics(ts.createProgram([checkFile], { noEmit: true, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext, strict: true, skipLibCheck: true })); await rm(checkFile, { force: true });
+    if (diagnostics.length) throw new Error(ts.formatDiagnosticsWithColorAndContext(diagnostics, { getCurrentDirectory: () => this.root, getCanonicalFileName: file => file, getNewLine: () => "\n" }));
+    const row = { name, signature, source, updatedAt: new Date().toISOString() }; const rows = (await this.blocks()).filter(item => item.name !== name); rows.push(row); await this.save("blocks.json", rows); return row;
+  }
 }

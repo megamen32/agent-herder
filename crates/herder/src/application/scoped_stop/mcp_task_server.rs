@@ -1,10 +1,11 @@
 //! SEP-2663 bridge around the ordinary NativeServer; no independent task store.
 use crate::{
-    mcp::catalog,
-    domain::address::SessionRef,
     application::scoped_stop::ScopedAuthority,
     auth::identity::{ConnectionIdentity, Grant},
+    domain::address::SessionRef,
+    mcp::catalog,
     mcp::transport::{ApplicationPort, NativeServer},
+    workflows::WorkflowCreateResolver,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
@@ -16,8 +17,8 @@ use rmcp::{
     service::RequestContext,
 };
 use serde_json::{Value, json};
-use std::{borrow::Cow, sync::Arc};
 use sha2::{Digest, Sha256};
+use std::{borrow::Cow, sync::Arc};
 
 #[derive(Clone)]
 pub struct ScopedTaskServer {
@@ -27,6 +28,62 @@ pub struct ScopedTaskServer {
     authority: Arc<ScopedAuthority>,
     create_policy: Option<Arc<dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync>>,
     reconciler: Option<Arc<dyn super::task_reconcile::TaskReconciler>>,
+}
+
+#[derive(Clone)]
+pub struct ScopedCreateResolver {
+    identity: ConnectionIdentity,
+    grants: Vec<Grant>,
+    authority: Arc<ScopedAuthority>,
+    create_policy: Option<Arc<dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync>>,
+    reconciler: Option<Arc<dyn super::task_reconcile::TaskReconciler>>,
+}
+
+impl ScopedCreateResolver {
+    pub fn new(
+        identity: ConnectionIdentity,
+        grants: Vec<Grant>,
+        authority: Arc<ScopedAuthority>,
+        create_policy: Option<Arc<dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync>>,
+        reconciler: Option<Arc<dyn super::task_reconcile::TaskReconciler>>,
+    ) -> Self {
+        Self {
+            identity,
+            grants,
+            authority,
+            create_policy,
+            reconciler,
+        }
+    }
+}
+
+impl WorkflowCreateResolver for ScopedCreateResolver {
+    fn resolve_create<'a>(&'a self, task_id: &'a str) -> crate::mcp::transport::ApplicationFuture<'a> {
+        Box::pin(async move {
+            if let Some(reconciler) = &self.reconciler {
+                let reconciler = reconciler.clone();
+                let identity = self.identity.clone();
+                let grants = self.grants.clone();
+                let task_id = task_id.to_owned();
+                let policy = self.create_policy.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    reconciler.reconcile(identity, grants, task_id, policy)
+                })
+                .await;
+            }
+            let task = self
+                .authority
+                .get_create_task_with_policy(
+                    &self.identity,
+                    &self.grants,
+                    task_id,
+                    self.create_policy.as_deref(),
+                )
+                .ok()
+                .flatten();
+            Some(ScopedTaskServer::ordinary_result(task, task_id))
+        })
+    }
 }
 impl ScopedTaskServer {
     /// Identity and grants are issued by the same trusted ingress as the inner
@@ -58,14 +115,31 @@ impl ScopedTaskServer {
     /// Read-only routing lookup. A multi-instance ingress must select exactly
     /// one owner before invoking reconciliation; this method performs no native I/O.
     pub fn has_task(&self, id: &str) -> Result<bool, ()> {
-        match self.authority.current_task_read_grants(
-            &self.identity, &self.grants, id, self.create_policy.as_deref(),
-        ).map_err(|_| ())? {
-            Some(grants) => self.authority.get_delivery_task(&self.identity, &grants, id)
-                .map(|task| task.is_some()).map_err(|_| ()),
-            None => self.authority.get_create_task_with_policy(
-                &self.identity, &self.grants, id, self.create_policy.as_deref(),
-            ).map(|task| task.is_some()).map_err(|_| ()),
+        match self
+            .authority
+            .current_task_read_grants(
+                &self.identity,
+                &self.grants,
+                id,
+                self.create_policy.as_deref(),
+            )
+            .map_err(|_| ())?
+        {
+            Some(grants) => self
+                .authority
+                .get_delivery_task(&self.identity, &grants, id)
+                .map(|task| task.is_some())
+                .map_err(|_| ()),
+            None => self
+                .authority
+                .get_create_task_with_policy(
+                    &self.identity,
+                    &self.grants,
+                    id,
+                    self.create_policy.as_deref(),
+                )
+                .map(|task| task.is_some())
+                .map_err(|_| ()),
         }
     }
 
@@ -135,12 +209,18 @@ impl ScopedTaskServer {
                 _ => "delivery_refused",
             });
         }
-        let handle = result.structured_content.as_ref().ok_or("missing_delivery_task")?;
+        let handle = result
+            .structured_content
+            .as_ref()
+            .ok_or("missing_delivery_task")?;
         let (id, false) = Self::task_id(handle).ok_or("missing_delivery_task")? else {
             return Err("invalid_delivery_task");
         };
         self.reconcile_task(id).await;
-        let Some(task) = self.task_result(id, false).map_err(|_| "task_unavailable")? else {
+        let Some(task) = self
+            .task_result(id, false)
+            .map_err(|_| "task_unavailable")?
+        else {
             return Err("task_unavailable");
         };
         let TaskPayload::Completed { result } = task.task.payload else {
@@ -148,7 +228,9 @@ impl ScopedTaskServer {
         };
         let result = serde_json::from_value::<CallToolResult>(Value::Object(result))
             .map_err(|_| "invalid_delivery_result")?;
-        result.structured_content.filter(|receipt| result.is_error != Some(true) && receipt["outcome"] == "confirmed")
+        result
+            .structured_content
+            .filter(|receipt| result.is_error != Some(true) && receipt["outcome"] == "confirmed")
             .ok_or("delivery_unconfirmed")
     }
 
@@ -161,15 +243,13 @@ impl ScopedTaskServer {
             let policy = self.create_policy.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 reconciler.reconcile(identity, grants, task_id, policy)
-            }).await;
+            })
+            .await;
         }
     }
 
     fn task_id(content: &Value) -> Option<(&str, bool)> {
-        if let Some(id) = content
-            .get("_herder_delivery_task")
-            .and_then(Value::as_str)
-        {
+        if let Some(id) = content.get("_herder_delivery_task").and_then(Value::as_str) {
             Some((id, false))
         } else {
             content
@@ -179,11 +259,7 @@ impl ScopedTaskServer {
         }
     }
 
-    fn task_result(
-        &self,
-        id: &str,
-        is_create: bool,
-    ) -> Result<Option<GetTaskResult>, ()> {
+    fn task_result(&self, id: &str, is_create: bool) -> Result<Option<GetTaskResult>, ()> {
         let lookup = if is_create {
             self.authority.get_create_task_with_policy(
                 &self.identity,
@@ -221,6 +297,17 @@ impl ScopedTaskServer {
             return Some(self.completed_tool_result(id, is_create).await);
         }
         Some(result)
+    }
+
+    /// Deliver a verified webhook event through the same owner application
+    /// used by the native MCP path.
+    pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
+        self.inner
+            .call_application_entry(catalog::Dispatched {
+                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event }),
+                access: catalog::Access::Mutate,
+            })
+            .await
     }
 
     async fn completed_tool_result(&self, id: &str, is_create: bool) -> CallToolResult {
@@ -271,8 +358,11 @@ impl ServerHandler for ScopedTaskServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let mut result = self.inner.list_tools(request, ctx).await?;
-        result.tools.extend([super::codex_cloud::TOOL, super::codex_cloud::LIST]
-            .into_iter().filter_map(super::codex_cloud::tool));
+        result.tools.extend(
+            [super::codex_cloud::TOOL, super::codex_cloud::LIST]
+                .into_iter()
+                .filter_map(super::codex_cloud::tool),
+        );
         Ok(result)
     }
     async fn call_tool(
@@ -284,14 +374,23 @@ impl ServerHandler for ScopedTaskServer {
         // gate as a human message. Replaying the key cannot enqueue it twice.
         let mut request = request;
         if request.name.as_ref() == super::codex_cloud::LIST {
-            if request.arguments.as_ref().is_some_and(|args| !args.is_empty()) {
-                return Err(ErrorData::invalid_params("list_codex_cloud_accounts takes no arguments", None));
+            if request
+                .arguments
+                .as_ref()
+                .is_some_and(|args| !args.is_empty())
+            {
+                return Err(ErrorData::invalid_params(
+                    "list_codex_cloud_accounts takes no arguments",
+                    None,
+                ));
             }
             return Ok(super::codex_cloud::list().await.into());
         }
         if request.name.as_ref() == super::codex_cloud::TOOL {
             let args = Value::Object(request.arguments.take().unwrap_or_default());
-            return Ok(super::codex_cloud::launch(&self.authority, args).await.into());
+            return Ok(super::codex_cloud::launch(&self.authority, args)
+                .await
+                .into());
         }
         if request.name.as_ref() == "resume" {
             use crate::mcp::catalog::{self, Request, Resume};
@@ -332,10 +431,9 @@ impl ServerHandler for ScopedTaskServer {
             let task = match self.task_result(id, is_create) {
                 Ok(Some(task)) => task,
                 _ => {
-                    let mut diagnostic = serde_json::to_value(
-                        crate::error::Diagnostic::outcome_unknown(None),
-                    )
-                    .expect("static diagnostic");
+                    let mut diagnostic =
+                        serde_json::to_value(crate::error::Diagnostic::outcome_unknown(None))
+                            .expect("static diagnostic");
                     diagnostic["task_ref"] = json!(id);
                     return Ok(rmcp::model::CallToolResult::structured_error(diagnostic).into());
                 }

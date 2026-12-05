@@ -34,6 +34,7 @@ pub mod application {
     pub mod claude_web_parent;
     pub mod codex_cloud;
     pub mod completion_message;
+    pub mod cadence;
     pub mod completion;
     pub mod delivery_keys;
     pub mod interface_quota;
@@ -88,6 +89,7 @@ pub mod process;
 pub mod error;
 pub mod search;
 pub mod store;
+pub mod workflows;
 
 pub mod ownership {
     pub mod migration_hold;
@@ -100,6 +102,7 @@ pub mod ownership {
 
 pub mod mcp {
     pub mod catalog;
+    pub mod lax_int;
     pub mod transport;
 }
 
