@@ -249,6 +249,7 @@ async fn isolated_empty_offline_and_missing_have_distinct_truthful_coverage() {
             cursor: None,
             scope: None,
             archived: None,
+            parent: None,
         });
         let result = app
             .call(&alice, request)
