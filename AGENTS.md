@@ -1,6 +1,7 @@
 ## Состояние проекта
 
 Перед работой прочитай [текущее состояние Agent Herder](docs/AGENT-HERDER-CURRENT-STATE.md). Сверяй установленную версию и сохранённые результаты перед повторной проверкой.
+Порядок первого изолированного запуска из исходников описан в [docs/dev-instance.md](docs/dev-instance.md).
 
 
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:begin -->
