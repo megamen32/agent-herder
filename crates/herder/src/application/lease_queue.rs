@@ -10,6 +10,56 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// FIFO waiters for a model route. Active holders are observed from Codex, so
+/// this queue stores only calls that are waiting for a provider slot.
+#[derive(Default)]
+pub struct AdmissionQueue {
+    waiting: VecDeque<(String, u64)>,
+}
+
+impl AdmissionQueue {
+    pub fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.waiting.len()
+    }
+
+    pub fn push_back(&mut self, holder: String, expires_at: u64) {
+        self.waiting.push_back((holder, expires_at));
+    }
+
+    pub fn contains(&self, holder: &str) -> bool {
+        self.waiting.iter().any(|(id, _)| id == holder)
+    }
+
+    pub fn position(&self, holder: &str) -> Option<usize> {
+        self.waiting
+            .iter()
+            .position(|(id, _)| id == holder)
+            .map(|position| position + 1)
+    }
+
+    pub fn front_is(&self, holder: &str) -> bool {
+        self.waiting.front().is_some_and(|(id, _)| id == holder)
+    }
+
+    pub fn pop_front(&mut self) -> Option<String> {
+        self.waiting.pop_front().map(|(holder, _)| holder)
+    }
+
+    pub fn remove(&mut self, holder: &str) -> bool {
+        let before = self.waiting.len();
+        self.waiting.retain(|(id, _)| id != holder);
+        before != self.waiting.len()
+    }
+
+    pub fn expire(&mut self, now: u64) {
+        self.waiting.retain(|(_, expires_at)| *expires_at > now);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub queue_id: String,

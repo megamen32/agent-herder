@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    env, fs,
     path::PathBuf,
     sync::Mutex,
     time::{Duration, Instant},
@@ -14,6 +14,7 @@ use std::{
 
 use serde_json::{Value, json};
 
+use crate::application::model_admission::{Admission as ModelAdmissionDecision, ModelAdmission};
 use crate::domain::{
     adapter::{
         Admission, DispatchPlan, NativeReceipt, NativeSessionControl, RequestKey, SendMode,
@@ -30,6 +31,9 @@ mod settings;
 #[path = "recovery.rs"]
 mod recovery;
 pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
+#[cfg(test)]
+#[path = "admission_red.rs"]
+mod admission_red;
 #[cfg(test)]
 #[path = "control_catalog_tests.rs"]
 mod catalog_tests;
@@ -50,6 +54,69 @@ fn check_listed_model(
             ),
         }),
     }
+}
+
+fn active_turns(
+    connection: &mut CodexConnection,
+    provider: &str,
+    model: &str,
+    timeout: Duration,
+) -> Result<usize, String> {
+    let mut cursor = Value::Null;
+    let mut seen = HashSet::new();
+    let mut active = 0;
+    for _ in 0..128 {
+        let page = connection
+            .request(
+                "thread/loaded/list",
+                json!({"limit":100,"cursor":cursor}),
+                timeout,
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = page["data"]
+            .as_array()
+            .ok_or_else(|| "thread/loaded/list omitted data".to_owned())?;
+        for id in rows {
+            let id = id
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| "thread/loaded/list returned an invalid thread id".to_owned())?;
+            if !seen.insert(id.to_owned()) {
+                return Err("thread/loaded/list repeated a thread id".into());
+            }
+            let reply = connection
+                .request(
+                    "thread/read",
+                    json!({"threadId":id,"includeTurns":false}),
+                    timeout,
+                )
+                .map_err(|error| error.to_string())?;
+            let thread = reply
+                .get("thread")
+                .ok_or_else(|| "thread/read omitted thread".to_owned())?;
+            if thread["modelProvider"] == provider
+                && thread["model"] == model
+                && thread_is_active(thread)
+            {
+                active += 1;
+            }
+        }
+        match page.get("nextCursor") {
+            None | Some(Value::Null) => return Ok(active),
+            Some(Value::String(next)) if !next.is_empty() && seen.insert(next.clone()) => {
+                cursor = Value::String(next.clone())
+            }
+            _ => return Err("thread/loaded/list returned an invalid cursor".into()),
+        }
+    }
+    Err("thread/loaded/list pagination limit reached".into())
+}
+
+fn thread_is_active(thread: &Value) -> bool {
+    matches!(
+        thread["status"]["type"].as_str(),
+        Some("inProgress" | "active" | "running" | "started")
+    ) || thread["canAcceptDirectInput"] == false
 }
 
 const LOOKUP_PAGE_LIMIT: u32 = 200;
@@ -164,6 +231,9 @@ pub struct CodexControl {
     process: CodexInstance,
     timeout: Duration,
     state: Mutex<ControlState>,
+    admission_connection: Mutex<Option<CodexConnection>>,
+    model_admission: ModelAdmission,
+    model_admission_error: Option<String>,
 }
 
 impl CodexControl {
@@ -172,6 +242,19 @@ impl CodexControl {
         instance: InstanceRef,
         timeout: Duration,
     ) -> Result<Self, CodexControlOpenError> {
+        let admission_home = env::var_os("HERDER_SETTINGS_HOME")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/nonexistent"));
+        Self::open_with_settings_home(process, instance, timeout, &admission_home)
+    }
+
+    fn open_with_settings_home(
+        process: CodexInstance,
+        instance: InstanceRef,
+        timeout: Duration,
+        admission_home: &std::path::Path,
+    ) -> Result<Self, CodexControlOpenError> {
         if timeout.is_zero() {
             return Err(CodexControlOpenError::InvalidTimeout);
         }
@@ -179,6 +262,11 @@ impl CodexControl {
             return Err(CodexControlOpenError::InstanceMismatch);
         }
         let connection = Self::connect(&process, timeout)?;
+        let (model_admission, model_admission_error) =
+            match ModelAdmission::from_home(admission_home) {
+                Ok(admission) => (admission, None),
+                Err(error) => (ModelAdmission::default(), Some(error)),
+            };
         Ok(Self {
             instance,
             process,
@@ -189,6 +277,9 @@ impl CodexControl {
                 initial_settings: HashMap::new(),
                 recovery_subscriptions: HashSet::new(),
             }),
+            admission_connection: Mutex::new(None),
+            model_admission,
+            model_admission_error,
         })
     }
 
@@ -244,6 +335,179 @@ impl CodexControl {
             .listed_model(model, || self.timeout)
             .map(|listed| listed.is_some())
             .map_err(|error| error.to_string())
+    }
+
+    pub fn admit_create(
+        &self,
+        cwd: &str,
+        model: Option<&str>,
+        holder: &str,
+    ) -> ModelAdmissionDecision {
+        let Some(model) = model else {
+            return ModelAdmissionDecision::Proceed;
+        };
+        if let Some(error) = &self.model_admission_error {
+            return ModelAdmissionDecision::Unavailable {
+                reason: format!("admission_unavailable: {error}"),
+            };
+        }
+        if !self.model_admission.has_model_limit(model) {
+            return ModelAdmissionDecision::Proceed;
+        }
+        let Ok((provider, effective_model, active)) =
+            self.read_admission_snapshot(None, cwd, Some(model))
+        else {
+            return ModelAdmissionDecision::Unavailable {
+                reason: "admission_unavailable: Codex provider or active-turn snapshot could not be read".into(),
+            };
+        };
+        self.model_admission
+            .admit(&provider, &effective_model, holder, Ok(active))
+    }
+
+    fn read_admission_snapshot(
+        &self,
+        target: Option<&str>,
+        cwd: &str,
+        requested_model: Option<&str>,
+    ) -> Result<(String, String, usize), String> {
+        if self.process.socket_path.is_none() {
+            let mut state = self
+                .state
+                .try_lock()
+                .map_err(|_| "Codex control connection is busy or unavailable".to_owned())?;
+            return self.read_admission_snapshot_on(
+                &mut state.connection,
+                target,
+                cwd,
+                requested_model,
+            );
+        }
+        let mut slot = self
+            .admission_connection
+            .try_lock()
+            .map_err(|_| "Codex admission connection is busy or unavailable".to_owned())?;
+        if slot.is_none() {
+            *slot = Some(
+                Self::connect(&self.process, self.timeout).map_err(|error| error.to_string())?,
+            );
+        }
+        let connection = slot
+            .as_mut()
+            .ok_or_else(|| "Codex admission connection is unavailable".to_owned())?;
+        self.read_admission_snapshot_on(connection, target, cwd, requested_model)
+    }
+
+    fn read_admission_snapshot_on(
+        &self,
+        connection: &mut CodexConnection,
+        target: Option<&str>,
+        cwd: &str,
+        requested_model: Option<&str>,
+    ) -> Result<(String, String, usize), String> {
+        let (provider, model) = if let Some(target) = target {
+            let reply = connection
+                .request(
+                    "thread/read",
+                    json!({"threadId":target,"includeTurns":false}),
+                    self.timeout,
+                )
+                .map_err(|error| error.to_string())?;
+            let thread = reply
+                .get("thread")
+                .ok_or_else(|| "thread/read omitted thread".to_owned())?;
+            (
+                thread["modelProvider"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "thread/read omitted modelProvider".to_owned())?
+                    .to_owned(),
+                thread["model"]
+                    .as_str()
+                    .or(requested_model)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| "thread/read omitted model".to_owned())?
+                    .to_owned(),
+            )
+        } else {
+            let reply = connection
+                .request(
+                    "config/read",
+                    json!({"cwd":cwd,"includeLayers":false}),
+                    self.timeout,
+                )
+                .map_err(|error| error.to_string())?;
+            let config = reply
+                .get("config")
+                .ok_or_else(|| "config/read omitted config".to_owned())?;
+            (
+                config["model_provider"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| {
+                        config["model_providers"]
+                            .as_object()
+                            .and_then(|providers| providers.keys().next().map(String::as_str))
+                    })
+                    .ok_or_else(|| "config/read omitted model provider".to_owned())?
+                    .to_owned(),
+                requested_model
+                    .map(str::to_owned)
+                    .or_else(|| config["model"].as_str().map(str::to_owned))
+                    .ok_or_else(|| "config/read omitted model".to_owned())?,
+            )
+        };
+        if !self.model_admission.has_limit(&provider, &model) {
+            return Ok((provider, model, 0));
+        }
+        let active = active_turns(connection, &provider, &model, self.timeout)?;
+        Ok((provider, model, active))
+    }
+
+    fn admit_submission(&self, target: &SessionAddress, holder: &str) -> Result<(), SubmitError> {
+        if self.model_admission_error.is_none() && self.model_admission.limits().is_empty() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let snapshot = self.read_admission_snapshot(Some(&target.native_session_id), "", None);
+            let (provider, model, active) = match snapshot {
+                Ok(snapshot) => snapshot,
+                Err(error) if error.contains("busy") && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                    continue;
+                }
+                Err(error) => {
+                    return Err(SubmitError::DefinitelyNotSent {
+                        reason: format!(
+                            "admission_unavailable: Codex active-turn snapshot could not be read ({error})"
+                        ),
+                    });
+                }
+            };
+            if let Some(error) = &self.model_admission_error {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: format!("admission_unavailable: {error}"),
+                });
+            }
+            match self
+                .model_admission
+                .admit(&provider, &model, holder, Ok(active))
+            {
+                ModelAdmissionDecision::Proceed => return Ok(()),
+                ModelAdmissionDecision::Unavailable { reason } => {
+                    return Err(SubmitError::DefinitelyNotSent { reason });
+                }
+                ModelAdmissionDecision::Queued { .. } if Instant::now() >= deadline => {
+                    return Err(SubmitError::DefinitelyNotSent {
+                        reason: "admission_unavailable: model admission wait expired".into(),
+                    });
+                }
+                ModelAdmissionDecision::Queued { .. } => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
 
     /// Create one empty native thread. `thread/start` has no request-key field;
@@ -797,6 +1061,7 @@ impl CodexControl {
                 reason: "Codex input must be a non-empty array".into(),
             });
         }
+        self.admit_submission(&plan.target, &key.0)?;
         let method_and_params = match plan.mode {
             SendMode::Start if plan.expected_turn.is_none() => (
                 "turn/start",

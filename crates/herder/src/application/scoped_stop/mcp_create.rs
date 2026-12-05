@@ -124,6 +124,34 @@ impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, 
         }
         Some(result)
     }
+
+    fn check_admission(
+        &self,
+        options: &super::CodexCreateOptions,
+        holder: &str,
+    ) -> Option<CallToolResult>
+    where
+        C: BoundedFreshRootCreate,
+    {
+        match self.creator.admit_create(options, holder) {
+            crate::application::model_admission::Admission::Proceed => None,
+            crate::application::model_admission::Admission::Queued { position } => {
+                Some(CallToolResult::structured(json!({
+                    "state":"queued",
+                    "jobId":holder,
+                    "position":position,
+                    "effect":"pending"
+                })))
+            }
+            crate::application::model_admission::Admission::Unavailable { reason } => {
+                Some(CallToolResult::structured_error(json!({
+                    "code":"admission_unavailable",
+                    "message":reason,
+                    "effect":"none"
+                })))
+            }
+        }
+    }
 }
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
 where
@@ -186,6 +214,13 @@ where
                     reasoning_effort: reasoning_effort.clone(),
                     service_tier: service_tier.clone(),
                 };
+                let holder = format!(
+                    "mcp-create:named:{}",
+                    crate::application::fleet::browser_scope(name, cwd)
+                );
+                if let Some(result) = self.check_admission(&options, &holder) {
+                    return Some(result);
+                }
                 let authority = self.authority.clone();
                 let creator = self.creator.clone();
                 let issuer = self.issuer.clone();
@@ -389,6 +424,13 @@ where
                 reasoning_effort,
                 service_tier,
             };
+            let holder = format!(
+                "mcp-create:{}",
+                crate::application::fleet::browser_scope(&principal.id.0, &request_key)
+            );
+            if let Some(result) = self.check_admission(&options, &holder) {
+                return Some(result);
+            }
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(

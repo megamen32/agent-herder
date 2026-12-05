@@ -104,7 +104,7 @@ impl Document {
     }
     pub fn view(&self) -> Result<Value> {
         let audit = self.audit(500)?;
-        let mut parts: Vec<String> = [ENV, NODE, PROFILES, PROJECTS, META]
+        let mut parts: Vec<String> = [ENV, NODE, PROFILES, PROJECTS, META, MODEL_ADMISSION]
             .iter()
             .map(|p| self.raw(p).unwrap_or("").into())
             .collect();
@@ -128,6 +128,7 @@ impl Document {
         let profiles = redact(&self.json(PROFILES, profiles())?);
         let projects = redact(&self.json(PROJECTS, json!([]))?);
         let meta = self.json(META, json!({}))?;
+        let model_admission = self.json(MODEL_ADMISSION, json!([]))?;
         let mut values = json!({});
         let mut records = vec![];
         let mut secrets = vec![];
@@ -231,8 +232,17 @@ impl Document {
                 }
             }
         }
+        record(
+            "model-admission",
+            "limits",
+            model_admission.clone(),
+            &Value::Null,
+            self.raw(MODEL_ADMISSION).is_some(),
+            true,
+            MODEL_ADMISSION,
+        );
         Ok(
-            json!({"ok":true,"product":"agent-herder","generatedAt":stamp,"actor":"owner","etag":etag,"records":records,"profiles":profiles,"projects":projects,"secrets":secrets,"commonSettings":{"keys":COMMON},"environment":{"entity":"herder.env","path":self.home.join(ENV),"present":self.raw(ENV).is_some(),"values":values},"fleetNode":{"entity":"node-config","path":self.home.join(NODE),"present":self.raw(NODE).is_some(),"hostId":self.host,"managedKeys":["hostId","sourceSha"],"config":node},"launchPolicy":super::super::automation::launch_policy_view(&self.home),"audit":&audit[audit.len().saturating_sub(20)..]}),
+            json!({"ok":true,"product":"agent-herder","generatedAt":stamp,"actor":"owner","etag":etag,"records":records,"profiles":profiles,"projects":projects,"secrets":secrets,"commonSettings":{"keys":COMMON},"environment":{"entity":"herder.env","path":self.home.join(ENV),"present":self.raw(ENV).is_some(),"values":values},"fleetNode":{"entity":"node-config","path":self.home.join(NODE),"present":self.raw(NODE).is_some(),"hostId":self.host,"managedKeys":["hostId","sourceSha"],"config":node},"modelAdmission":{"path":self.home.join(MODEL_ADMISSION),"present":self.raw(MODEL_ADMISSION).is_some(),"limits":model_admission},"launchPolicy":super::super::automation::launch_policy_view(&self.home),"audit":&audit[audit.len().saturating_sub(20)..]}),
         )
     }
 }

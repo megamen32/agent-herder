@@ -45,7 +45,13 @@ impl Document {
         if body.as_object().ok_or_else(bad)?.keys().any(|k| {
             !matches!(
                 k.as_str(),
-                "environment" | "fleetNode" | "secrets" | "profiles" | "projects" | "baseVersion"
+                "environment"
+                    | "fleetNode"
+                    | "secrets"
+                    | "profiles"
+                    | "projects"
+                    | "baseVersion"
+                    | "modelAdmission"
             )
         }) {
             return Err(bad());
@@ -158,6 +164,11 @@ impl Document {
                 let id = next["id"].as_str().ok_or_else(bad)?.to_owned();
                 applied.push(self.change("project", &id, next, None)?);
             }
+        }
+        if !body["modelAdmission"].is_null() {
+            let value = body["modelAdmission"].clone();
+            herder::application::model_admission::parse_limits(&value).map_err(|_| bad())?;
+            applied.push(self.change("model-admission", "limits", value, None)?);
         }
         self.complete(applied, results)
     }
@@ -343,6 +354,16 @@ impl Document {
                 let mut list = self.json(PROJECTS, json!([]))?;
                 let old = upsert(&mut list, k, next.clone())?;
                 self.save(PROJECTS, &list);
+                old
+            }
+            "model-admission" => {
+                let old = if self.raw(MODEL_ADMISSION).is_some() {
+                    Some(self.json(MODEL_ADMISSION, Value::Null)?)
+                } else {
+                    None
+                };
+                herder::application::model_admission::parse_limits(&next).map_err(|_| bad())?;
+                self.save(MODEL_ADMISSION, &next);
                 old
             }
             _ => return Err(bad()),

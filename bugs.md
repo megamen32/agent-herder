@@ -113,3 +113,7 @@
 ## 2026-12-01 — сбой теста повторного create_with_prompt
 
 При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
+- **2026-12-06 — model admission не видит codex-процессы вне app-server.**
+  - **Симптом.** Учёт занятости для `model-admission.json` читает только `thread/loaded/list` и `thread/read` выбранного демона Codex. Отдельные TUI, `codex exec` и другие процессы, которые не представлены этим демоном, в `active` не попадут.
+  - **Воспроизведение.** Запустить отдельный Codex-процесс с тем же provider/model вне выбранного app-server, затем выполнить create через herder. В снимке допуска будет только поток, видимый через RPC выбранного демона.
+  - **Контекст.** Это ограничение источника наблюдаемости стадии 4.2. Лимит и очередь остаются корректными для потоков, которые видит демон. Расширение учёта до внешних процессов относится к отдельной задаче.

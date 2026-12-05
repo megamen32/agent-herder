@@ -221,6 +221,14 @@ impl CodexCreateOptions {
 /// Only a trusted native adapter that can prove an isolated root creation may
 /// implement this synchronous bounded seam. UNKNOWN must never be retried.
 pub trait BoundedFreshRootCreate {
+    fn admit_create(
+        &self,
+        _options: &CodexCreateOptions,
+        _holder: &str,
+    ) -> crate::application::model_admission::Admission {
+        crate::application::model_admission::Admission::Proceed
+    }
+
     /// Selected by the trusted adapter, never by an MCP request. Existing
     /// adapters retain Start; Queue must be explicitly supported by snapshot.
     fn initial_delivery_mode(&self) -> crate::domain::adapter::SendMode {

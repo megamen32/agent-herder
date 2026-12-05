@@ -117,6 +117,21 @@ impl NativeCreateControl for CodexCreateControl {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateControl {
+    fn admit_create(
+        &self,
+        options: &crate::application::scoped_stop::CodexCreateOptions,
+        holder: &str,
+    ) -> crate::application::model_admission::Admission {
+        self.control.admit_create(
+            options
+                .cwd
+                .as_deref()
+                .unwrap_or_else(|| self.cwd.to_str().unwrap_or("")),
+            options.model.as_deref(),
+            holder,
+        )
+    }
+
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
     }

@@ -405,6 +405,7 @@ impl RecoveryControl for CodexControl {
         if alternate {
             validate_alternate_route(boundary, route)?;
         }
+        self.admit_submission(target, &key.0)?;
         let deadline = recovery_deadline(self.timeout).map_err(read_refusal)?;
         let mut state = self
             .state

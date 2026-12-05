@@ -41,6 +41,7 @@ pub mod application {
     pub mod fleet;
     pub mod list;
     pub mod model_quotas;
+    pub mod model_admission;
     pub mod models;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub mod process_bindings;

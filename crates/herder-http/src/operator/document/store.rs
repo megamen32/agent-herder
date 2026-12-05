@@ -18,13 +18,15 @@ pub(super) const AUDIT: &str = ".local/state/agent-herder/settings/audit.jsonl";
 pub(super) const PROFILES: &str = ".local/state/agent-herder/settings/profiles.json";
 pub(super) const PROJECTS: &str = ".local/state/agent-herder/settings/projects.json";
 pub(super) const META: &str = ".local/state/agent-herder/settings/secrets.json";
-const PATHS: [&str; 9] = [
+pub(super) const MODEL_ADMISSION: &str = ".local/state/agent-herder/settings/model-admission.json";
+const PATHS: [&str; 10] = [
     VAULT,
     ENV,
     NODE,
     PROFILES,
     PROJECTS,
     META,
+    MODEL_ADMISSION,
     HISTORY,
     AUDIT,
     super::super::connection_settings::RECORD,
