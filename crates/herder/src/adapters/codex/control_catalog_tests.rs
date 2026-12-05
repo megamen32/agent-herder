@@ -1,0 +1,177 @@
+//! The instance catalog gates native create: an id it does not list is refused
+//! before `thread/start`; a listed one starts the thread as before.
+use super::*;
+use crate::domain::address::NodeRef;
+use std::path::Path;
+
+const FAKE: &str = r#"
+import json, os, sys
+from pathlib import Path
+
+home = Path(os.environ["CODEX_HOME"])
+case = (home / "case").read_text() if (home / "case").exists() else "ok"
+pages = {
+    None: [{"model": "gpt-6.2-astra", "isDefault": True}, {"model": "gpt-6.2-sol"},
+           {"model": "gpt-5.6-luna", "hidden": True}],
+    "p2": [{"model": "gpt-6.1-terra"}],
+}
+started = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, params = request["method"], request["params"]
+    with (home / "journal").open("a") as journal:
+        print("rpc " + method, file=journal)
+    if method == "initialize":
+        result = {"codexHome": os.path.realpath(str(home))}
+    elif method == "model/list":
+        if case == "unreadable":
+            print(json.dumps({"id": request["id"], "error": {"code": -32000, "message": "catalog offline"}}), flush=True)
+            continue
+        cursor = params.get("cursor")
+        result = {"data": pages.get(cursor, []), "nextCursor": "p2" if cursor is None else None}
+    elif method == "thread/start":
+        started += 1
+        with (home / "journal").open("a") as journal:
+            print("thread/start %s" % params.get("model"), file=journal)
+        result = {"thread": {"id": "t%d" % started, "model": params.get("model")},
+                  "model": params.get("model"), "reasoningEffort": None, "serviceTier": None}
+    else:
+        raise RuntimeError("unexpected method " + method)
+    print(json.dumps({"id": request["id"], "result": result}), flush=True)
+"#;
+
+fn control(case: Option<&str>) -> (CodexControl, PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp")
+        .join(format!(
+            "herder-catalog-gate-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("app-server"),
+        format!("#!/usr/bin/python3\n{FAKE}"),
+    )
+    .unwrap();
+    if let Some(case) = case {
+        fs::write(home.join("case"), case).unwrap();
+    }
+    let instance = InstanceRef {
+        node: NodeRef("catalog-gate-node".into()),
+        instance_id: "catalog-gate".into(),
+    };
+    let control = CodexControl::open(
+        CodexInstance {
+            instance_id: instance.instance_id.clone(),
+            executable: PathBuf::from("/usr/bin/python3"),
+            code_home: home.clone(),
+            cwd: home.clone(),
+            socket_path: None,
+        },
+        instance,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    (control, root)
+}
+
+fn create(
+    control: &CodexControl,
+    root: &Path,
+    model: Option<&str>,
+) -> Result<SessionAddress, SubmitError> {
+    control.start_thread_with_options(
+        root.to_str().unwrap(),
+        &crate::application::scoped_stop::CodexCreateOptions {
+            model: model.map(str::to_owned),
+            ..Default::default()
+        },
+    )
+}
+
+fn journal(root: &Path) -> Vec<String> {
+    fs::read_to_string(root.join("home/journal"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn create_with_unknown_model_is_refused_before_thread_start() {
+    let (control, root) = control(None);
+    let result = create(&control, &root, Some("gpt-9-nope"));
+    let log = journal(&root);
+    drop(control);
+    let _ = fs::remove_dir_all(&root);
+    eprintln!("unknown model -> {result:?}; journal: {log:?}");
+    let Err(SubmitError::DefinitelyNotSent { reason }) = &result else {
+        panic!("unknown model id must be a clear pre-start refusal, got {result:?}")
+    };
+    assert!(reason.contains("unsupported_model"), "{reason}");
+    assert!(
+        !log.iter().any(|line| line.starts_with("thread/start")),
+        "thread/start must not be sent for an unknown model: {log:?}"
+    );
+}
+
+#[test]
+fn hidden_model_is_refused_and_a_listed_one_on_a_later_page_starts() {
+    let (control, root) = control(None);
+    let hidden = create(&control, &root, Some("gpt-5.6-luna"));
+    assert!(matches!(
+        hidden,
+        Err(SubmitError::DefinitelyNotSent { reason }) if reason.contains("unsupported_model")
+    ));
+    let listed = create(&control, &root, Some("gpt-6.1-terra")).unwrap();
+    assert_eq!(listed.native_session_id, "t1");
+    let default = create(&control, &root, None).unwrap();
+    assert_eq!(default.native_session_id, "t2");
+    let log = journal(&root);
+    drop(control);
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(
+        log.iter()
+            .filter(|line| line.starts_with("thread/start"))
+            .collect::<Vec<_>>(),
+        ["thread/start gpt-6.1-terra", "thread/start None"]
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|line| line.as_str() == "rpc model/list")
+            .count(),
+        4,
+        "two pages per explicit model (the listed one sits on page 2), none for the instance default: {log:?}"
+    );
+}
+
+#[test]
+fn unreadable_catalog_refuses_before_thread_start() {
+    let (control, root) = control(Some("unreadable"));
+    let result = create(&control, &root, Some("gpt-6.2-astra"));
+    let log = journal(&root);
+    drop(control);
+    let _ = fs::remove_dir_all(&root);
+    eprintln!("unreadable catalog -> {result:?}; journal: {log:?}");
+    let Err(SubmitError::DefinitelyNotSent { reason }) = &result else {
+        panic!("an unreadable catalog must not pass a model through, got {result:?}")
+    };
+    assert!(reason.contains("model_catalog_unavailable"), "{reason}");
+    assert!(!log.iter().any(|line| line.starts_with("thread/start")));
+}
+
+#[test]
+fn model_in_catalog_reads_the_same_pages() {
+    let (control, root) = control(None);
+    assert_eq!(control.model_in_catalog("gpt-6.2-astra"), Ok(true));
+    assert_eq!(control.model_in_catalog("gpt-6.1-terra"), Ok(true));
+    assert_eq!(control.model_in_catalog("gpt-5.6-luna"), Ok(false));
+    assert_eq!(control.model_in_catalog("gpt-9-nope"), Ok(false));
+    drop(control);
+    let _ = fs::remove_dir_all(&root);
+}

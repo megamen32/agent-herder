@@ -99,6 +99,32 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         })
     }
 }
+impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
+    /// The instance catalog is the only list of models a create may name.
+    fn check_model(&self, model: Option<&str>) -> Option<CallToolResult> {
+        let model = model?;
+        let (code, issue, expected, correction) = match self.creator.model_in_catalog(model) {
+            Ok(true) => return None,
+            Ok(false) => (
+                "unsupported_model",
+                "model is not in the instance catalog",
+                "a model id listed by discover models for this instance",
+                "Call discover models for this instance and retry with a listed id.",
+            ),
+            Err(_) => (
+                "model_catalog_unavailable",
+                "the instance model catalog could not be read",
+                "a reachable instance catalog",
+                "Retry, or omit model to use the instance default.",
+            ),
+        };
+        let mut result = input_error(code, "model", issue, expected, correction);
+        if let Some(value) = result.structured_content.as_mut() {
+            value["model"] = json!(model);
+        }
+        Some(result)
+    }
+}
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
 where
     C: BoundedFreshRootCreate + Send + Sync + 'static,
@@ -134,6 +160,9 @@ where
                     return Some(CallToolResult::structured_error(
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
+                }
+                if let Some(result) = self.check_model(model.as_deref()) {
+                    return Some(result);
                 }
                 let Caller::Principal(principal) = identity.caller() else {
                     return Some(CallToolResult::structured_error(
@@ -322,6 +351,9 @@ where
                     "protected route model",
                     "Select the model supported by the owner binding.",
                 ));
+            }
+            if let Some(result) = self.check_model(model.as_deref()) {
+                return Some(result);
             }
             if reasoning_effort.as_deref().is_some_and(|s| {
                 owner.is_none()
