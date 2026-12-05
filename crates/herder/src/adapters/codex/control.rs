@@ -212,6 +212,11 @@ impl CodexControl {
         &self.instance
     }
 
+    /// The Codex data home this control was opened for.
+    pub fn code_home(&self) -> &std::path::Path {
+        &self.process.code_home
+    }
+
     /// Create one empty native thread. `thread/start` has no request-key field;
     /// any uncertain result must remain UNKNOWN and must not be replayed.
     pub fn start_thread(&self, cwd: &str) -> Result<SessionAddress, SubmitError> {

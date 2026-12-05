@@ -357,6 +357,19 @@ where
                 reasoning_effort,
                 service_tier,
             };
+            if let Some(peer) = sender
+                .as_ref()
+                .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer))
+                && !super::attribution::valid_parent(peer)
+            {
+                return Some(input_error(
+                    "invalid_sender",
+                    "sender",
+                    "sender is not a usable parent address",
+                    "host, harness and native session id of at most 128 characters each, 256 together, without control characters",
+                    "Pass the parent's exact hostId, harness and nativeSessionId, or omit sender.",
+                ));
+            }
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
@@ -454,6 +467,11 @@ where
                         },
                         &options,
                         on_complete == Some(catalog::OnComplete::None),
+                        // A claude.ai sender keeps its explicit enrollment; any
+                        // other sender is the parent the scan will notify.
+                        sender.as_ref().filter(|peer| {
+                            !crate::application::claude_web_parent::is_claude_web(peer)
+                        }),
                     ))?;
                     if on_complete != Some(catalog::OnComplete::None)
                         && let Some(sender) =

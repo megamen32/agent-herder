@@ -70,6 +70,10 @@ pub fn selected(
     selected
 }
 
+pub(super) fn valid_parent(peer: &DeliveryPeer) -> bool {
+    valid_peer(peer)
+}
+
 fn valid_peer(peer: &DeliveryPeer) -> bool {
     let parts = [&peer.host_id, &peer.harness, &peer.native_session_id];
     parts
