@@ -215,16 +215,25 @@ impl RecoveryListing for NativeControl {
 }
 
 impl BoundedFreshRootCreate for NativeControl {
-    fn create_root_with_options(&self,key:&str,spec:&str,options:&herder::application::scoped_stop::CodexCreateOptions)->Result<SessionAddress,SubmitError>{
-        if let Some(name)=&options.name{
-            let mut body=json!({"title":name,"location":{"directory":options.cwd}});
-            if let Some(model)=&options.model{
-                let Some((provider,id))=model.split_once('/') else{return Err(SubmitError::DefinitelyNotSent{reason:"expected provider/model".into()})};
-                body["model"]=json!({"providerID":provider,"id":id});
+    fn create_root_with_options(
+        &self,
+        key: &str,
+        spec: &str,
+        options: &herder::application::scoped_stop::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
+        if let Some(name) = &options.name {
+            let mut body = json!({"title":name,"location":{"directory":options.cwd}});
+            if let Some(model) = &options.model {
+                let Some((provider, id)) = model.split_once('/') else {
+                    return Err(SubmitError::DefinitelyNotSent {
+                        reason: "expected provider/model".into(),
+                    });
+                };
+                body["model"] = json!({"providerID":provider,"id":id});
             }
-            return self.create_root_bounded(key,&body.to_string())
+            return self.create_root_bounded(key, &body.to_string());
         }
-        self.create_root_bounded(key,spec)
+        self.create_root_bounded(key, spec)
     }
     fn instance(&self) -> &InstanceRef {
         self.create.instance()
@@ -309,7 +318,8 @@ impl NativeSessionReader for NativeReader {
             .await
             .map_err(|error| ReadError(error.0))?;
         let activity = match session.time.is_busy() {
-            Some(true) => SessionActivity::Busy { turn_id: "opencode-active".into(),
+            Some(true) => SessionActivity::Busy {
+                turn_id: "opencode-active".into(),
             },
             Some(false) => SessionActivity::Idle,
             None => SessionActivity::Unknown,
@@ -483,7 +493,18 @@ impl ApplicationPort for OwnerApp {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             if let catalog::Request::HumanRequest(op) = request {
-                return Some(super::owner_opencode::human_request::call(identity,op,&self.policy,&self.authority,SendMode::Queue,self.deliver.as_ref(),self.reader.as_ref()).await);
+                return Some(
+                    super::owner_opencode::human_request::call(
+                        identity,
+                        op,
+                        &self.policy,
+                        &self.authority,
+                        SendMode::Queue,
+                        self.deliver.as_ref(),
+                        self.reader.as_ref(),
+                    )
+                    .await,
+                );
             }
             let request = request.into_owner_read();
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
@@ -509,20 +530,47 @@ impl ApplicationPort for OwnerApp {
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
                 return Some(result);
             }
-            if let Some(result)=super::owner_reads::native_search(identity,&request,&self.policy,&self.workspace,|address|{
-                let connection=self.interrupt.control.connection().clone();
-                std::thread::scope(|scope|scope.spawn(move || {
-                    let rt=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|herder::domain::adapter::ReadError(e.to_string()))?;
-                    rt.block_on(async {OpenCodeSessionReader::new(connection).raw_transcript(address).await.map(|(bytes,_)|(bytes,"json-pages"))})
-                }).join().map_err(|_|herder::domain::adapter::ReadError("transcript unavailable".into()))?)
-            }) {return Some(result);}
+            if let Some(result) = super::owner_reads::native_search(
+                identity,
+                &request,
+                &self.policy,
+                &self.workspace,
+                |address| {
+                    let connection = self.interrupt.control.connection().clone();
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(move || {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|e| {
+                                        herder::domain::adapter::ReadError(e.to_string())
+                                    })?;
+                                rt.block_on(async {
+                                    OpenCodeSessionReader::new(connection)
+                                        .raw_transcript(address)
+                                        .await
+                                        .map(|(bytes, _)| (bytes, "json-pages"))
+                                })
+                            })
+                            .join()
+                            .map_err(|_| {
+                                herder::domain::adapter::ReadError("transcript unavailable".into())
+                            })?
+                    })
+                },
+            ) {
+                return Some(result);
+            }
             if let Some(result) = super::owner_reads::native_opencode_registered_list(
                 identity,
                 self.authority.caller_session(),
                 &request,
                 &self.policy,
                 OpenCodeSessionReader::new(self.interrupt.control.connection().clone()),
-            ).await {
+            )
+            .await
+            {
                 return Some(result);
             }
             if matches!(&request, catalog::Request::Create(_)) {
@@ -683,7 +731,9 @@ pub async fn build(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority
+    let authority = Arc::new(
+        opened
+            .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let reader_for_delivery = reader.clone();
@@ -758,7 +808,9 @@ pub async fn build(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let app = Arc::new(OwnerApp {
-        models: super::owner_policy::models::Reader::new(super::owner_policy::models::Source::OpenCode(control.control.connection().clone())),
+        models: super::owner_policy::models::Reader::new(
+            super::owner_policy::models::Source::OpenCode(control.control.connection().clone()),
+        ),
         workspace: opened.owner.cwd.clone(),
         authority: authority.clone(),
         instance: instance.clone(),

@@ -355,7 +355,9 @@ fn child_recovery_uses_active_ancestor_work_without_reading_goals() {
         );
         let calls = fs::read_to_string(stand.home.join("calls")).unwrap();
         assert!(
-            !calls.lines().any(|line| line.starts_with("thread/goal/get ")),
+            !calls
+                .lines()
+                .any(|line| line.starts_with("thread/goal/get ")),
             "{case}"
         );
     }
@@ -380,11 +382,7 @@ fn child_recovery_respects_ancestor_holds_at_both_admission_boundaries() {
 
 #[test]
 fn child_recovery_refuses_changed_native_work_or_unavailable_direct_input() {
-    for case in [
-        "child-turn-replaced",
-        "parent-turn-replaced",
-        "no-input",
-    ] {
+    for case in ["child-turn-replaced", "parent-turn-replaced", "no-input"] {
         let stand = Stand::new(case);
         let control = stand.open();
         let boundary = control.read_boundary(&stand.target).unwrap().unwrap();

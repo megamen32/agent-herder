@@ -7,6 +7,9 @@ pub(super) fn unavailable_source(binding: &BoundOwner, reason: &str) -> Value {
         "harness":binding.harness,"error":{"code":reason,"effect":"none"}})
 }
 
+/// A read that failed on one instance must not discard the other instances'
+/// data. Every one of these codes means "this source has no verified read
+/// result right now", never "the whole fleet is empty".
 pub(super) fn optional_read_error(code: Option<&str>) -> bool {
     matches!(
         code,
@@ -17,6 +20,11 @@ pub(super) fn optional_read_error(code: Option<&str>) -> bool {
                 | "owner_read_cooling_down"
                 | "source_unavailable"
                 | "owner_adapter_unavailable"
+                | "scope_busy"
+                | "scope_unavailable"
+                | "policy_unavailable"
+                | "session_unavailable"
+                | "session_binding_changed"
         )
     )
 }

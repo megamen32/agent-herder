@@ -235,8 +235,14 @@ impl<R: CompletedTurnReader> ApplicationPort for ScopedAutomationApplication<R> 
                             Ok(v) => v,
                             Err(_) => return Some(error("scope_unavailable")),
                         };
-                        match self.authority.migration_for_address(writer.connection(), &parent_address, &request_key) {
-                            Ok(decision) if decision.blocked => return Some(error("legacy_migration_quarantined")),
+                        match self.authority.migration_for_address(
+                            writer.connection(),
+                            &parent_address,
+                            &request_key,
+                        ) {
+                            Ok(decision) if decision.blocked => {
+                                return Some(error("legacy_migration_quarantined"));
+                            }
                             Ok(_) => (),
                             Err(_) => return Some(error("legacy_migration_unavailable")),
                         }
@@ -402,8 +408,14 @@ impl<R: CompletedTurnReader> ApplicationPort for ScopedAutomationApplication<R> 
                             Ok(v) => v,
                             Err(_) => return Some(error("scope_unavailable")),
                         };
-                        match self.authority.migration_for_address(writer.connection(), &parent_address, &request_key) {
-                            Ok(decision) if decision.blocked => return Some(error("legacy_migration_quarantined")),
+                        match self.authority.migration_for_address(
+                            writer.connection(),
+                            &parent_address,
+                            &request_key,
+                        ) {
+                            Ok(decision) if decision.blocked => {
+                                return Some(error("legacy_migration_quarantined"));
+                            }
                             Ok(_) => (),
                             Err(_) => return Some(error("legacy_migration_unavailable")),
                         }

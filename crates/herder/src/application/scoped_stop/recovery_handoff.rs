@@ -231,18 +231,17 @@ impl LegacyRecoveryHandoff {
         harness: &str,
         native_id: &str,
     ) -> io::Result<Option<&'static str>> {
-        legacy_stop_reason(
-            harness,
-            native_id,
-            &self.human_stops,
-            StopCheck::Recovery,
-        )
+        legacy_stop_reason(harness, native_id, &self.human_stops, StopCheck::Recovery)
     }
 
     fn read_held(&self, harness: &str, native_id: &str) -> io::Result<bool> {
         if human_held(
-            harness, native_id, &self.human_stops, &self.human_requests,
-            &self.choices, StopCheck::Recovery,
+            harness,
+            native_id,
+            &self.human_stops,
+            &self.human_requests,
+            &self.choices,
+            StopCheck::Recovery,
         )? {
             return Ok(true);
         }
@@ -481,9 +480,11 @@ fn legacy_stop_reason(
     let holds: Sessions<Hold> = private_json(human_stops)?;
     require_v1(holds.version)?;
     let mut reason = None;
-    for hold in holds.sessions.iter().filter(|hold| {
-        hold.harness == harness && hold.id == native_id && hold.active
-    }) {
+    for hold in holds
+        .sessions
+        .iter()
+        .filter(|hold| hold.harness == harness && hold.id == native_id && hold.active)
+    {
         match hold.reason(check) {
             Some("human_stop_active") => return Ok(Some("human_stop_active")),
             Some(other) => reason = Some(other),
@@ -530,11 +531,7 @@ fn human_held(
             && r.harness.as_deref().unwrap_or("codex") == harness
             && matches!(
                 r.status.as_str(),
-                "pending"
-                    | "claimed"
-                    | "dispatching"
-                    | "expired-needs-human"
-                    | "delivery_unknown"
+                "pending" | "claimed" | "dispatching" | "expired-needs-human" | "delivery_unknown"
             )
     }))
 }
@@ -547,7 +544,14 @@ pub(super) fn read_automation_holds(
     choices: &Path,
     unfinished_sessions: &Path,
 ) -> io::Result<bool> {
-    if human_held(harness, native_id, human_stops, human_requests, choices, StopCheck::Autopilot)? {
+    if human_held(
+        harness,
+        native_id,
+        human_stops,
+        human_requests,
+        choices,
+        StopCheck::Autopilot,
+    )? {
         return Ok(true);
     }
     let previous: Sessions<LegacyAttempt> = private_json(unfinished_sessions)?;
@@ -595,11 +599,10 @@ impl Hold {
         let id = self.stop["id"].as_str().unwrap_or("");
         let scope_stop = format!("owner-scope-stop:{}:{}", self.harness, self.id);
         let explicit = |id: &str| {
-            id.strip_prefix("explicit-stop:").is_some_and(|suffix| !suffix.is_empty())
+            id.strip_prefix("explicit-stop:")
+                .is_some_and(|suffix| !suffix.is_empty())
         };
-        if (self.stop["reason"] == "explicit-stop" && explicit(id))
-            || id == scope_stop
-        {
+        if (self.stop["reason"] == "explicit-stop" && explicit(id)) || id == scope_stop {
             return Some("human_stop_active");
         }
         match check {
@@ -703,7 +706,10 @@ mod handoff_tests {
             Some("human_stop_active"),
         );
         overwritten["releasedOwnerStopIds"] = json!(["explicit-stop:another"]);
-        assert_eq!(parse(overwritten.clone()).reason(StopCheck::Recovery), Some("human_stop_active"));
+        assert_eq!(
+            parse(overwritten.clone()).reason(StopCheck::Recovery),
+            Some("human_stop_active")
+        );
         overwritten["releasedOwnerStopIds"] = json!(["explicit-stop:owner"]);
         assert!(parse(overwritten).reason(StopCheck::Recovery).is_none());
         let mut observed = row.clone();
@@ -717,7 +723,10 @@ mod handoff_tests {
         );
         let mut scope = row;
         scope["stop"]["id"] = json!("owner-scope-stop:codex:chat");
-        assert_eq!(parse(scope).reason(StopCheck::Recovery), Some("human_stop_active"));
+        assert_eq!(
+            parse(scope).reason(StopCheck::Recovery),
+            Some("human_stop_active")
+        );
     }
 
     #[test]

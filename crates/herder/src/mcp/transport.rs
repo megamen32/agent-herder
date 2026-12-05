@@ -221,30 +221,48 @@ impl NativeServer {
             return application.call(&self.identity, request.request).await;
         };
         let read = request.access == catalog::Access::Read;
-        if read && isolation.retry_after.lock().unwrap().is_some_and(|t| std::time::Instant::now() < t) {
+        if read
+            && isolation
+                .retry_after
+                .lock()
+                .unwrap()
+                .is_some_and(|t| std::time::Instant::now() < t)
+        {
             return Some(CallToolResult::structured_error(
                 json!({"code":"owner_read_cooling_down","effect":"none"}),
             ));
         }
-        let node_permit = match self.node_slots.clone().map(|slots| slots.try_acquire_owned()).transpose() {
+        let node_permit = match self
+            .node_slots
+            .clone()
+            .map(|slots| slots.try_acquire_owned())
+            .transpose()
+        {
             Ok(permit) => permit,
-            Err(_) => return Some(CallToolResult::structured_error(
-                json!({"code":"node_busy","effect":"none"}),
-            )),
+            Err(_) => {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"node_busy","effect":"none"}),
+                ));
+            }
         };
         let permit = match isolation.slots.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => return Some(CallToolResult::structured_error(
-                json!({"code":"owner_busy","effect":"none","message":"This owner has too many active requests"}),
-            )),
+            Err(_) => {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"owner_busy","effect":"none","message":"This owner has too many active requests"}),
+                ));
+            }
         };
         let application = application.clone();
         let identity = self.identity.clone();
         let runtime = tokio::runtime::Handle::current();
         let (_read_lifetime, cancelled) = tokio::sync::oneshot::channel::<()>();
         let read_timeout = match &request.request {
-            catalog::Request::Search(catalog::Search::Indexed(input)) if input.mode != catalog::SearchMode::Exact =>
-                isolation.read_timeout + crate::rag::SEARCH_TIMEOUT,
+            catalog::Request::Search(catalog::Search::Indexed(input))
+                if input.mode != catalog::SearchMode::Exact =>
+            {
+                isolation.read_timeout + crate::rag::SEARCH_TIMEOUT
+            }
             _ => isolation.read_timeout,
         };
         let mut task = tokio::task::spawn_blocking(move || {
@@ -268,7 +286,8 @@ impl NativeServer {
             match tokio::time::timeout(read_timeout, task).await {
                 Ok(result) => result,
                 Err(_) => {
-                    *isolation.retry_after.lock().unwrap() = Some(std::time::Instant::now() + isolation.read_timeout);
+                    *isolation.retry_after.lock().unwrap() =
+                        Some(std::time::Instant::now() + isolation.read_timeout);
                     return Some(CallToolResult::structured_error(
                         json!({"code":"owner_read_timeout","effect":"none","message":"Owner read exceeded its response deadline"}),
                     ));
@@ -396,8 +415,12 @@ impl ServerHandler for NativeServer {
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
         let interactive = request.name == "human_request"
-            && request.arguments.as_ref().and_then(|a| a.get("action")) == Some(&json!("resolve_interactive"))
-            && ctx.client_capabilities().and_then(|c| c.elicitation).is_some_and(|e| e.form.is_some());
+            && request.arguments.as_ref().and_then(|a| a.get("action"))
+                == Some(&json!("resolve_interactive"))
+            && ctx
+                .client_capabilities()
+                .and_then(|c| c.elicitation)
+                .is_some_and(|e| e.form.is_some());
         let input = Value::Object(request.arguments.unwrap_or_default());
         let parsed = catalog::dispatch(&request.name, input)
             .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
@@ -423,9 +446,6 @@ impl ServerHandler for NativeServer {
                 .into());
             }
         }
-        if self.application.is_none() && let catalog::Request::SessionQueue(op) = &parsed.request {
-            return Ok(CallToolResult::structured(op.unavailable()).into());
-        }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
                 && !matches!(self.identity.caller(), Caller::Principal(_))
@@ -439,8 +459,11 @@ impl ServerHandler for NativeServer {
                 result = self.call_application(application, parsed) => result,
             };
             if let Some(result) = result {
-                if interactive && let Some(content) = result.structured_content.as_ref()
-                    && content["status"] == "input_required" && let Some(id) = content["request_id"].as_str() {
+                if interactive
+                    && let Some(content) = result.structured_content.as_ref()
+                    && content["status"] == "input_required"
+                    && let Some(id) = content["request_id"].as_str()
+                {
                     return Ok(crate::application::human_request::elicit(id)?.into());
                 }
                 return Ok(result.into());
@@ -476,7 +499,6 @@ mod wire_tests {
     };
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-
     struct SlowApplication {
         calls: AtomicUsize,
     }
@@ -496,10 +518,12 @@ mod wire_tests {
 
     #[tokio::test]
     async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() {
-        let concrete = Arc::new(SlowApplication { calls: AtomicUsize::new(0) });
+        let concrete = Arc::new(SlowApplication {
+            calls: AtomicUsize::new(0),
+        });
         let app: Arc<dyn ApplicationPort> = concrete.clone();
-        let mut server = NativeServer::with_application(Caller::Unknown, app.clone())
-            .with_owner_isolation();
+        let mut server =
+            NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
         server.isolation = Some(Arc::new(OwnerIsolation {
             slots: Arc::new(tokio::sync::Semaphore::new(4)),
             retry_after: Default::default(),
@@ -509,17 +533,30 @@ mod wire_tests {
         let read = || catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
         let started = std::time::Instant::now();
         let result = server.call_application(&app, read()).await.unwrap();
-        assert_eq!(result.structured_content.unwrap()["code"], "owner_read_timeout");
+        assert_eq!(
+            result.structured_content.unwrap()["code"],
+            "owner_read_timeout"
+        );
         assert!(started.elapsed() < Duration::from_millis(150));
-        assert_eq!(server.isolation.as_ref().unwrap().slots.available_permits(), 3);
+        assert_eq!(
+            server.isolation.as_ref().unwrap().slots.available_permits(),
+            3
+        );
         let result = server.call_application(&app, read()).await.unwrap();
-        assert_eq!(result.structured_content.unwrap()["code"], "owner_read_cooling_down");
+        assert_eq!(
+            result.structured_content.unwrap()["code"],
+            "owner_read_cooling_down"
+        );
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
 
         tokio::time::sleep(Duration::from_millis(220)).await;
-        let mutation = catalog::dispatch("stop", json!({
-            "action":"stop","session_ref":"fixture","request_key":"fixture"
-        })).unwrap();
+        let mutation = catalog::dispatch(
+            "stop",
+            json!({
+                "action":"stop","session_ref":"fixture","request_key":"fixture"
+            }),
+        )
+        .unwrap();
         let result = server.call_application(&app, mutation).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["completed"], true);
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 2);
@@ -527,25 +564,37 @@ mod wire_tests {
 
     #[tokio::test]
     async fn mutation_deadline_keeps_node_slot_until_worker_finishes() {
-        let concrete = Arc::new(SlowApplication { calls: AtomicUsize::new(0) });
+        let concrete = Arc::new(SlowApplication {
+            calls: AtomicUsize::new(0),
+        });
         let app: Arc<dyn ApplicationPort> = concrete.clone();
-        let mut owner = NativeServer::with_application(Caller::Unknown, app.clone())
-            .with_owner_isolation();
+        let mut owner =
+            NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
         let node = Arc::new(tokio::sync::Semaphore::new(1));
         owner.set_node_slots(node.clone());
-        Arc::get_mut(owner.isolation.as_mut().unwrap()).unwrap().mutation_timeout = Duration::from_millis(60);
-        let mut sibling = NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        Arc::get_mut(owner.isolation.as_mut().unwrap())
+            .unwrap()
+            .mutation_timeout = Duration::from_millis(60);
+        let mut sibling =
+            NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
         sibling.set_node_slots(node.clone());
-        let mutation = catalog::dispatch("stop", json!({
-            "action":"stop","session_ref":"fixture","request_key":"fixture"
-        })).unwrap();
+        let mutation = catalog::dispatch(
+            "stop",
+            json!({
+                "action":"stop","session_ref":"fixture","request_key":"fixture"
+            }),
+        )
+        .unwrap();
         let result = owner.call_application(&app, mutation).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["retry"], "read_receipt");
         let read = catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
         let result = sibling.call_application(&app, read).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["code"], "node_busy");
         // The worker returns the slot when the submitted operation finishes.
-        let _permit = tokio::time::timeout(Duration::from_secs(2), node.acquire()).await.unwrap().unwrap();
+        let _permit = tokio::time::timeout(Duration::from_secs(2), node.acquire())
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
     }
 

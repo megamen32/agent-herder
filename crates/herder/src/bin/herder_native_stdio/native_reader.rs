@@ -225,8 +225,8 @@ impl NativeSessionReader for NativeReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use herder::domain::address::NodeRef;
+    use serde_json::json;
     #[test]
     fn waits_require_exact_native_turn_and_keep_prior_turn_proof_after_a_new_run() {
         let thread = json!({"status":{"type":"idle"},"turns":[{"id":"old","status":"failed"},{"id":"current","status":"inProgress"}]});

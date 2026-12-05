@@ -2,9 +2,7 @@ use std::{collections::HashSet, path::Path, time::Instant};
 
 use serde_json::{Value, json};
 
-use super::{
-    CodexConnection, THREAD_PAGE_SIZE, absent_or_null, read_rpc, required_string,
-};
+use super::{CodexConnection, THREAD_PAGE_SIZE, absent_or_null, read_rpc, required_string};
 use crate::domain::{adapter::ReadError, address::SessionAddress, recovery::RecoveryAncestor};
 
 const MAX_PARENT_DEPTH: u64 = 8;

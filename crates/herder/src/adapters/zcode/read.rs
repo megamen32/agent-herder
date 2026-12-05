@@ -303,6 +303,9 @@ mod tests {
 
     #[test]
     fn rejects_non_transcript_payload_shape() {
-        assert_eq!(normalize_messages(&json!({"events":[]})), Err(ZcodeReadError::InvalidMessagesResponse));
+        assert_eq!(
+            normalize_messages(&json!({"events":[]})),
+            Err(ZcodeReadError::InvalidMessagesResponse)
+        );
     }
 }

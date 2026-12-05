@@ -6,14 +6,21 @@ use herder::{
         create_prompt::FreshSessionGrantPolicy,
         mcp_task_server::ScopedTaskServer,
         task_reconcile::TaskReconciler,
-        wait_automation::{DependencyRegistry, DependencySource, NativeTurn, NativeTurnReader, WaitAutomationApplication,
+        wait_automation::{
+            DependencyRegistry, DependencySource, NativeTurn, NativeTurnReader,
+            WaitAutomationApplication,
         },
     },
-    auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
+    auth::identity::{
+        Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
     },
-    domain::{adapter::ReadError, address::{InstanceRef, NodeRef, SessionAddress},
+    domain::{
+        adapter::ReadError,
+        address::{InstanceRef, NodeRef, SessionAddress},
     },
-    mcp::{catalog, transport::{ApplicationFuture, ApplicationPort},
+    mcp::{
+        catalog,
+        transport::{ApplicationFuture, ApplicationPort},
     },
 };
 use rmcp::model::CallToolResult;
@@ -45,16 +52,21 @@ impl TaskReconciler for NoReconciliation {
         _: Vec<Grant>,
         _: String,
         _: Option<Arc<dyn FreshSessionGrantPolicy + Send + Sync>>,
-    ) {}
+    ) {
+    }
 }
 struct RefuseNative {
     principal: PrincipalId,
 }
 impl ApplicationPort for RefuseNative {
-    fn call<'a>(&'a self, identity: &'a ConnectionIdentity, _: catalog::Request,
+    fn call<'a>(
+        &'a self,
+        identity: &'a ConnectionIdentity,
+        _: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            let authorized = matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal);
+            let authorized =
+                matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal);
             Some(CallToolResult::structured_error(json!({
                 "code":if authorized {"owner_adapter_unavailable"} else {"unauthorized"},
                 "effect":"none"
@@ -80,17 +92,35 @@ impl ApplicationPort for App {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
-            if let (Some(reader), catalog::Request::Session(catalog::Session::Messages {session_ref,cursor})) = (&self.messages,&request) {
+            if let (
+                Some(reader),
+                catalog::Request::Session(catalog::Session::Messages {
+                    session_ref,
+                    cursor,
+                }),
+            ) = (&self.messages, &request)
+            {
                 use herder::application::scoped_stop::mcp_read::ScopedMessageReader;
-                let result = match super::owner_reads::authorize_reference(identity,&self.policy,&self.policy.instance,session_ref) {
+                let result = match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.policy.instance,
+                    session_ref,
+                ) {
                     Err(code) => Err(code),
                     Ok(_) if cursor.is_some() => Err("unsupported_cursor"),
-                    Ok((reference,address,_)) => reader.lock().map_err(|_|()).and_then(|mut r| r.read_messages(&address))
-                        .map(|page|json!({"session_ref":reference.0,"page":page})).map_err(|_|"source_unavailable"),
+                    Ok((reference, address, _)) => reader
+                        .lock()
+                        .map_err(|_| ())
+                        .and_then(|mut r| r.read_messages(&address))
+                        .map(|page| json!({"session_ref":reference.0,"page":page}))
+                        .map_err(|_| "source_unavailable"),
                 };
                 return Some(match result {
                     Ok(data) => CallToolResult::structured(data),
-                    Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+                    Err(code) => {
+                        CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+                    }
                 });
             }
             if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
@@ -124,7 +154,10 @@ impl ApplicationPort for App {
                     json!({"code":code,"host":self.policy.instance.node.0,"effect":"none"}),
                 ));
             }
-            if matches!(&request, catalog::Request::Session(catalog::Session::Resolve { .. })) {
+            if matches!(
+                &request,
+                catalog::Request::Session(catalog::Session::Resolve { .. })
+            ) {
                 // Canonical owner resolution still includes this profile's pinned
                 // authority; being offline never removes it from ambiguity checks.
                 return self.waits.call(identity, request).await;
@@ -145,21 +178,30 @@ pub(super) fn build(
         node: NodeRef(opened.owner.node.clone()),
         instance_id: opened.owner.instance.clone(),
     };
-    let mounted = super::owner_extra_harnesses::Mounted::from_owner(&opened.owner,instance.clone());
-    let (models,messages) = match mounted {
-        Some(m) => (m.models,m.messages.ok().flatten().map(std::sync::Mutex::new)),
-        None => (super::owner_policy::models::Reader::new(model_source),None),
+    let mounted =
+        super::owner_extra_harnesses::Mounted::from_owner(&opened.owner, instance.clone());
+    let (models, messages) = match mounted {
+        Some(m) => (
+            m.models,
+            m.messages.ok().flatten().map(std::sync::Mutex::new),
+        ),
+        None => (super::owner_policy::models::Reader::new(model_source), None),
     };
     let adapter_available = messages.is_some();
     let harness = opened.owner.kind;
     let principal = PrincipalId(opened.owner.principal);
     let identity = ConnectionIdentity::new(
-        Caller::Principal(VerifiedPrincipal { id: principal.clone(),
-        }), None,
+        Caller::Principal(VerifiedPrincipal {
+            id: principal.clone(),
+        }),
+        None,
     );
     let grants = vec![Grant {
         principal: principal.clone(),
-        resource: PrivateResource::Resource(format!("instance:{}", serde_json::to_string(&instance)?)),
+        resource: PrivateResource::Resource(format!(
+            "instance:{}",
+            serde_json::to_string(&instance)?
+        )),
         action: Action::Write,
     }];
     let policy = Arc::new(OwnerPolicy {
@@ -171,22 +213,38 @@ pub(super) fn build(
         db: opened.database,
         gate: opened.gate,
     });
-    let authority = Arc::new(opened.authority
+    let authority = Arc::new(
+        opened
+            .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let source = Arc::new(DependencySource::new(
-        authority.clone(), instance.clone(), harness.clone(), principal.clone(),
-        grants.clone(), policy.clone(), Arc::new(UnavailableReader),
+        authority.clone(),
+        instance.clone(),
+        harness.clone(),
+        principal.clone(),
+        grants.clone(),
+        policy.clone(),
+        Arc::new(UnavailableReader),
     ));
     let refuse = Arc::new(RefuseNative { principal });
-    let waits = Arc::new(WaitAutomationApplication::new(
-        source.clone(), registry, refuse.clone(), catalog::DeliveryMode::Queue,
-        Arc::new(NoReconciliation), policy.clone(),
-    ).with_automatic_continuation(false),
+    let waits = Arc::new(
+        WaitAutomationApplication::new(
+            source.clone(),
+            registry,
+            refuse.clone(),
+            catalog::DeliveryMode::Queue,
+            Arc::new(NoReconciliation),
+            policy.clone(),
+        )
+        .with_automatic_continuation(false),
     );
     let app = Arc::new(App {
-        models, messages,
-        policy: policy.clone(), waits: waits.clone(), refuse,
+        models,
+        messages,
+        policy: policy.clone(),
+        waits: waits.clone(),
+        refuse,
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)

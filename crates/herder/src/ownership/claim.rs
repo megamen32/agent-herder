@@ -54,12 +54,16 @@ pub fn quarantine_expired_execution_binding(
     if owner.claim.claim_id != claim_id || ensure_live_at(&owner.claim, now_seconds()?).is_ok() {
         return Ok(false);
     }
-    let Some(binding) = read_binding(&dir)? else { return Ok(false); };
+    let Some(binding) = read_binding(&dir)? else {
+        return Ok(false);
+    };
     if binding.claim_id != claim_id || binding.resolved_receipt.is_some() {
         return Ok(false);
     }
     let _execution_lock = match crate::ownership::release_runner::TargetExecutionLock::try_acquire(
-        authority, resource_ref, authorization,
+        authority,
+        resource_ref,
+        authorization,
     ) {
         Ok(lock) => lock,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
@@ -81,7 +85,10 @@ pub fn quarantine_expired_execution_binding(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "quarantine cannot encode"))?;
     match fs::read(&archive_path) {
         Ok(existing) if existing != bytes => {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "quarantine receipt conflict"));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "quarantine receipt conflict",
+            ));
         }
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -163,13 +170,18 @@ fn claim_inner(
                 }
                 // Never wait for an old effect while holding the owner guard.
                 // A surviving effect or an unresolved binding prevents reuse.
-                let _execution_lock = match crate::ownership::release_runner::TargetExecutionLock::try_acquire(
-                    authority, resource_ref, authorization,
-                ) {
-                    Ok(lock) => lock,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(ClaimOutcome::Busy),
-                    Err(error) => return Err(error),
-                };
+                let _execution_lock =
+                    match crate::ownership::release_runner::TargetExecutionLock::try_acquire(
+                        authority,
+                        resource_ref,
+                        authorization,
+                    ) {
+                        Ok(lock) => lock,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            return Ok(ClaimOutcome::Busy);
+                        }
+                        Err(error) => return Err(error),
+                    };
                 retire_nonce(&resource_dir, &current.claim.claim_id)?;
                 let replacement = OwnerRecord {
                     schema: authority.schema.clone(),
@@ -183,8 +195,9 @@ fn claim_inner(
             if current.claim.claim_id == requested.claim_id {
                 // Renewal changes the effective deadline, not the acquisition
                 // request. Recover its immutable payload for a lost-ACK retry.
-                let intent = read_acquisition_intent(authority, resource_ref, &resource_dir, &current)?
-                    .unwrap_or_else(|| current.claim.clone());
+                let intent =
+                    read_acquisition_intent(authority, resource_ref, &resource_dir, &current)?
+                        .unwrap_or_else(|| current.claim.clone());
                 if intent == requested
                     || (recover_acquired_at && same_intent_except_acquired_at(&intent, &requested))
                 {
@@ -258,8 +271,8 @@ pub fn read_current(
     let Some(bytes) = authority.read_owner_bytes(resource_ref, authorization)? else {
         return Ok(None);
     };
-    let owner: OwnerRecord = serde_json::from_slice(&bytes)
-        .map_err(|_| invalid_data("owner record JSON is invalid"))?;
+    let owner: OwnerRecord =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_data("owner record JSON is invalid"))?;
     validate_owner(authority, resource_ref, &owner)?;
     Ok(Some(owner.claim))
 }
@@ -277,7 +290,10 @@ pub fn read_live_by_claim_id(
         ensure_live_at(current, now_seconds()?)?;
         let (dir, _) = authority.read_local_resource_marker(resource_ref, authorization)?;
         if retired_nonce(&dir, claim_id)? {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "claim nonce was retired"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "claim nonce was retired",
+            ));
         }
     }
     Ok(claim)
@@ -291,7 +307,14 @@ pub fn renew(
     claim_id: &str,
     expires_at: Option<String>,
 ) -> io::Result<ResourceClaim> {
-    renew_inner(authority, resource_ref, authorization, claim_id, expires_at, None)
+    renew_inner(
+        authority,
+        resource_ref,
+        authorization,
+        claim_id,
+        expires_at,
+        None,
+    )
 }
 
 /// A delegated renewal cannot change principal, nonce or resource revision and
@@ -307,7 +330,11 @@ pub fn renew_owned(
     expires_at: String,
 ) -> io::Result<ResourceClaim> {
     renew_inner(
-        authority, resource_ref, authorization, claim_id, Some(expires_at),
+        authority,
+        resource_ref,
+        authorization,
+        claim_id,
+        Some(expires_at),
         Some((principal_ref, expected_revision)),
     )
 }
@@ -351,19 +378,31 @@ fn renew_inner(
     }
     if let Some((principal_ref, revision)) = expected_owner {
         if owner.claim.principal_ref != principal_ref {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "claim belongs to another principal"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "claim belongs to another principal",
+            ));
         }
         if marker.descriptor.as_ref().map(|d| d.revision) != Some(revision) {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "resource revision changed"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resource revision changed",
+            ));
         }
     }
     ensure_live_at(&owner.claim, now_seconds()?)?;
     if retired_nonce(&resource_dir, claim_id)? {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "claim nonce was retired"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "claim nonce was retired",
+        ));
     }
     if let Some(expiry) = &expires_at {
         if parse_expiry_seconds(expiry)? <= now_seconds()? {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "new expiry must be in the future"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "new expiry must be in the future",
+            ));
         }
     }
     // Lazily preserve the original request, including its expiry, before the
@@ -395,16 +434,18 @@ pub fn release(
     }
     let (resource_dir, _) = authority.read_local_resource_marker(resource_ref, authorization)?;
     if unresolved_binding(&resource_dir)? {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "execution binding requires terminal reconciliation before release"));
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "execution binding requires terminal reconciliation before release",
+        ));
     }
     // Serialize ownership release with a target's in-flight external effect.
     // New claims may proceed only after the old effect has released this lock.
-    let _execution_lock =
-        crate::ownership::release_runner::TargetExecutionLock::acquire(
-            authority,
-            resource_ref,
-            authorization,
-        )?;
+    let _execution_lock = crate::ownership::release_runner::TargetExecutionLock::acquire(
+        authority,
+        resource_ref,
+        authorization,
+    )?;
     let (resource_dir, marker) =
         authority.read_local_resource_marker(resource_ref, authorization)?;
     require_registered(&marker)?;
@@ -429,7 +470,10 @@ pub fn release(
         ));
     }
     if unresolved_binding(&resource_dir)? {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "execution binding requires terminal reconciliation before release"));
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "execution binding requires terminal reconciliation before release",
+        ));
     }
     #[cfg(test)]
     inject_owner_write_failure(FAIL_BEFORE_OWNER_UNLINK)?;
@@ -454,16 +498,25 @@ pub fn bind_execution(
     execution_ref: &str,
 ) -> io::Result<ExecutionBinding> {
     if execution_ref.is_empty() || execution_ref.len() > 4096 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "execution reference is required"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "execution reference is required",
+        ));
     }
     let (_guard, dir, marker, owner) = locked_owner(authority, resource_ref, authorization)?;
     check_owner(&owner.claim, claim_id, principal_ref)?;
     ensure_live_at(&owner.claim, now_seconds()?)?;
     if retired_nonce(&dir, claim_id)? {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "claim nonce was retired"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "claim nonce was retired",
+        ));
     }
     if marker.descriptor.as_ref().map(|d| d.revision) != Some(expected_revision) {
-        return Err(io::Error::new(io::ErrorKind::WouldBlock, "resource revision changed"));
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "resource revision changed",
+        ));
     }
     crate::ownership::migration_hold::ensure_clear(authority, resource_ref, authorization)?;
     let binding = ExecutionBinding {
@@ -475,12 +528,20 @@ pub fn bind_execution(
         resolved_receipt: None,
     };
     if let Some(current) = read_binding(&dir)? {
-        if current == binding { return Ok(current); }
+        if current == binding {
+            return Ok(current);
+        }
         if current.execution_ref == execution_ref {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "execution reference was already bound with different state"));
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "execution reference was already bound with different state",
+            ));
         }
         if current.resolved_receipt.is_none() {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, "resource has an unresolved execution binding"));
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "resource has an unresolved execution binding",
+            ));
         }
     }
     write_binding_atomic(&dir, &binding)?;
@@ -500,18 +561,33 @@ pub fn clear_execution_binding(
     receipt_ref: &str,
 ) -> io::Result<ExecutionBinding> {
     if receipt_ref.is_empty() || receipt_ref.len() > 4096 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "verified terminal receipt reference is required"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "verified terminal receipt reference is required",
+        ));
     }
     let (_guard, dir, _, owner) = locked_owner(authority, resource_ref, authorization)?;
     check_owner(&owner.claim, claim_id, principal_ref)?;
-    let mut binding = read_binding(&dir)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "execution binding not found"))?;
-    if binding.resource_ref != *resource_ref || binding.claim_id != claim_id
-        || binding.principal_ref != principal_ref || binding.execution_ref != execution_ref {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "execution binding identity does not match"));
+    let mut binding = read_binding(&dir)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "execution binding not found"))?;
+    if binding.resource_ref != *resource_ref
+        || binding.claim_id != claim_id
+        || binding.principal_ref != principal_ref
+        || binding.execution_ref != execution_ref
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "execution binding identity does not match",
+        ));
     }
     if let Some(existing) = &binding.resolved_receipt {
-        if existing == receipt_ref { return Ok(binding); }
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "execution binding already resolved by another receipt"));
+        if existing == receipt_ref {
+            return Ok(binding);
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "execution binding already resolved by another receipt",
+        ));
     }
     binding.resolved_receipt = Some(receipt_ref.into());
     write_binding_atomic(&dir, &binding)?;
@@ -525,7 +601,10 @@ pub fn read_execution_binding(
 ) -> io::Result<Option<ExecutionBinding>> {
     let (dir, _) = authority.read_local_resource_marker(resource_ref, authorization)?;
     let binding = read_binding(&dir)?;
-    if binding.as_ref().is_some_and(|b| b.resource_ref != *resource_ref) {
+    if binding
+        .as_ref()
+        .is_some_and(|b| b.resource_ref != *resource_ref)
+    {
         return Err(invalid_data("execution binding resource identity mismatch"));
     }
     Ok(binding)
@@ -535,29 +614,44 @@ fn locked_owner(
     authority: &StorageAuthority,
     resource_ref: &ResourceRef,
     authorization: Authorization,
-) -> io::Result<(File, std::path::PathBuf, crate::ownership::manifest::ResourceMarker, OwnerRecord)> {
+) -> io::Result<(
+    File,
+    std::path::PathBuf,
+    crate::ownership::manifest::ResourceMarker,
+    OwnerRecord,
+)> {
     let (dir, marker) = authority.read_local_resource_marker(resource_ref, authorization)?;
     require_registered(&marker)?;
     let guard = open_guard(&dir)?;
     guard.lock()?;
-    let (current_dir, current_marker) = authority.read_local_resource_marker(resource_ref, authorization)?;
-    if current_dir != dir || current_marker != marker { return Err(invalid_data("resource identity changed before binding")); }
-    let bytes = authority.read_owner_bytes(resource_ref, authorization)?
+    let (current_dir, current_marker) =
+        authority.read_local_resource_marker(resource_ref, authorization)?;
+    if current_dir != dir || current_marker != marker {
+        return Err(invalid_data("resource identity changed before binding"));
+    }
+    let bytes = authority
+        .read_owner_bytes(resource_ref, authorization)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "resource has no owner"))?;
-    let owner: OwnerRecord = serde_json::from_slice(&bytes).map_err(|_| invalid_data("owner record JSON is invalid"))?;
+    let owner: OwnerRecord =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_data("owner record JSON is invalid"))?;
     validate_owner(authority, resource_ref, &owner)?;
     Ok((guard, dir, marker, owner))
 }
 
 fn check_owner(claim: &ResourceClaim, claim_id: &str, principal_ref: &str) -> io::Result<()> {
     if claim.claim_id != claim_id || claim.principal_ref != principal_ref {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "claim principal or generation does not match"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "claim principal or generation does not match",
+        ));
     }
     Ok(())
 }
 
 fn read_binding(dir: &Path) -> io::Result<Option<ExecutionBinding>> {
-    let Some(bytes) = read_metadata(dir, "execution-binding.json")? else { return Ok(None); };
+    let Some(bytes) = read_metadata(dir, "execution-binding.json")? else {
+        return Ok(None);
+    };
     let binding: ExecutionBinding = serde_json::from_slice(&bytes)
         .map_err(|_| invalid_data("execution binding JSON is invalid"))?;
     if dir.file_name().and_then(|v| v.to_str()) != Some(binding.resource_ref.0.as_str())
@@ -566,7 +660,10 @@ fn read_binding(dir: &Path) -> io::Result<Option<ExecutionBinding>> {
         || binding.resource_revision == 0
         || binding.execution_ref.is_empty()
         || binding.execution_ref.len() > 4096
-        || binding.resolved_receipt.as_ref().is_some_and(|v| v.is_empty() || v.len() > 4096)
+        || binding
+            .resolved_receipt
+            .as_ref()
+            .is_some_and(|v| v.is_empty() || v.len() > 4096)
     {
         return Err(invalid_data("execution binding identity is invalid"));
     }
@@ -578,8 +675,12 @@ fn unresolved_binding(dir: &Path) -> io::Result<bool> {
 }
 
 fn write_binding_atomic(dir: &Path, binding: &ExecutionBinding) -> io::Result<()> {
-    write_metadata_atomic(dir, "execution-binding.json", &serde_json::to_vec(binding)
-        .map_err(|_| invalid_data("execution binding cannot encode"))?)
+    write_metadata_atomic(
+        dir,
+        "execution-binding.json",
+        &serde_json::to_vec(binding)
+            .map_err(|_| invalid_data("execution binding cannot encode"))?,
+    )
 }
 
 fn read_acquisition_intent(
@@ -588,15 +689,21 @@ fn read_acquisition_intent(
     dir: &Path,
     current: &OwnerRecord,
 ) -> io::Result<Option<ResourceClaim>> {
-    let Some(bytes) = read_metadata(dir, "claim-intent.json")? else { return Ok(None); };
-    let intent: OwnerRecord = serde_json::from_slice(&bytes)
-        .map_err(|_| invalid_data("claim intent JSON is invalid"))?;
+    let Some(bytes) = read_metadata(dir, "claim-intent.json")? else {
+        return Ok(None);
+    };
+    let intent: OwnerRecord =
+        serde_json::from_slice(&bytes).map_err(|_| invalid_data("claim intent JSON is invalid"))?;
     validate_owner(authority, resource_ref, &intent)?;
-    if intent.claim.claim_id != current.claim.claim_id { return Ok(None); }
+    if intent.claim.claim_id != current.claim.claim_id {
+        return Ok(None);
+    }
     let mut effective = intent.claim.clone();
     effective.expires_at = current.claim.expires_at.clone();
     if effective != current.claim || intent.scope != current.scope {
-        return Err(invalid_data("claim acquisition intent does not match its owner"));
+        return Err(invalid_data(
+            "claim acquisition intent does not match its owner",
+        ));
     }
     Ok(Some(intent.claim))
 }
@@ -604,7 +711,9 @@ fn read_acquisition_intent(
 fn read_metadata(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
     let path = dir.join(name);
     match fs::symlink_metadata(&path) {
-        Ok(metadata) if !metadata.file_type().is_file() => Err(invalid_data("lease metadata is not a regular file")),
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            Err(invalid_data("lease metadata is not a regular file"))
+        }
         Ok(_) => fs::read(path).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -613,11 +722,19 @@ fn read_metadata(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
 
 fn write_metadata_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-    let temp = dir.join(format!(".lease-meta-{}-{}.tmp", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed)));
+    let temp = dir.join(format!(
+        ".lease-meta-{}-{}.tmp",
+        std::process::id(),
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    ));
     let result = (|| {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
         let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -625,7 +742,9 @@ fn write_metadata_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()>
         fs::rename(&temp, dir.join(name))?;
         File::open(dir)?.sync_all()
     })();
-    if result.is_err() { let _ = fs::remove_file(temp); }
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
     result
 }
 
@@ -642,9 +761,16 @@ fn retire_nonce(dir: &Path, claim_id: &str) -> io::Result<()> {
     fs::create_dir_all(&retired)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; options.mode(0o600); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
     match options.open(retired.join(claim_id)) {
-        Ok(mut file) => { file.write_all(claim_id.as_bytes())?; file.sync_all()?; },
+        Ok(mut file) => {
+            file.write_all(claim_id.as_bytes())?;
+            file.sync_all()?;
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(error),
     }
@@ -653,58 +779,105 @@ fn retire_nonce(dir: &Path, claim_id: &str) -> io::Result<()> {
 }
 
 pub fn now_seconds() -> io::Result<u64> {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs())
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
         .map_err(|_| io::Error::other("system clock unavailable"))
 }
 
 /// Expiry is enforced at second precision. Fractional RFC3339 deadlines are
 /// rounded down so an effect is never authorized past the supplied deadline.
 pub fn ensure_live_at(claim: &ResourceClaim, now_unix_seconds: u64) -> io::Result<()> {
-    if claim_live_at(claim, now_unix_seconds)? { Ok(()) }
-    else { Err(io::Error::new(io::ErrorKind::TimedOut, "claim expired")) }
+    if claim_live_at(claim, now_unix_seconds)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::TimedOut, "claim expired"))
+    }
 }
 
 fn claim_live_at(claim: &ResourceClaim, now_unix_seconds: u64) -> io::Result<bool> {
-    claim.expires_at.as_deref().map(parse_expiry_seconds).transpose()
+    claim
+        .expires_at
+        .as_deref()
+        .map(parse_expiry_seconds)
+        .transpose()
         .map(|expiry| expiry.is_none_or(|t| t > now_unix_seconds))
 }
 
 /// Accept the existing unix-seconds form and strict RFC3339 numeric timestamps.
 pub fn parse_expiry_seconds(value: &str) -> io::Result<u64> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "expiry must be RFC3339 or unix-seconds:N");
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expiry must be RFC3339 or unix-seconds:N",
+        )
+    };
     if let Some(seconds) = value.strip_prefix("unix-seconds:") {
-        if seconds.is_empty() || !seconds.bytes().all(|c| c.is_ascii_digit()) { return Err(invalid()); }
+        if seconds.is_empty() || !seconds.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
         return seconds.parse().map_err(|_| invalid());
     }
-    if !value.is_ascii() || value.len() < 20 || value.len() > 64 { return Err(invalid()); }
+    if !value.is_ascii() || value.len() < 20 || value.len() > 64 {
+        return Err(invalid());
+    }
     let b = value.as_bytes();
-    if b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't') || b[13] != b':' || b[16] != b':' { return Err(invalid()); }
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return Err(invalid());
+    }
     let number = |range: std::ops::Range<usize>| -> io::Result<i64> {
         let v = &value[range];
-        if !v.bytes().all(|c| c.is_ascii_digit()) { return Err(invalid()); }
+        if !v.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(invalid());
+        }
         v.parse().map_err(|_| invalid())
     };
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 { return Err(invalid()); }
+    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return Err(invalid());
+    }
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let max_day = match month { 2 => if leap { 29 } else { 28 }, 4 | 6 | 9 | 11 => 30, _ => 31 };
-    if day < 1 || day > max_day { return Err(invalid()); }
+    let max_day = match month {
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day < 1 || day > max_day {
+        return Err(invalid());
+    }
     let mut index = 19;
     if b[index] == b'.' {
         index += 1;
         let start = index;
-        while index < b.len() && b[index].is_ascii_digit() { index += 1; }
-        if index == start { return Err(invalid()); }
+        while index < b.len() && b[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == start {
+            return Err(invalid());
+        }
     }
     let offset = match b.get(index) {
         Some(b'Z' | b'z') if index + 1 == b.len() => 0,
         Some(sign @ (b'+' | b'-')) if index + 6 == b.len() && b[index + 3] == b':' => {
             let h = number(index + 1..index + 3)?;
             let m = number(index + 4..index + 6)?;
-            if h > 23 || m > 59 { return Err(invalid()); }
+            if h > 23 || m > 59 {
+                return Err(invalid());
+            }
             (h * 3600 + m * 60) * if *sign == b'+' { 1 } else { -1 }
-        },
+        }
         _ => return Err(invalid()),
     };
     let adjusted_year = year - i64::from(month <= 2);
@@ -713,7 +886,8 @@ pub fn parse_expiry_seconds(value: &str) -> io::Result<u64> {
     let shifted_month = month + if month > 2 { -3 } else { 9 };
     let day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
     let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let seconds = (era * 146097 + day_of_era - 719468) * 86400 + hour * 3600 + minute * 60 + second - offset;
+    let seconds =
+        (era * 146097 + day_of_era - 719468) * 86400 + hour * 3600 + minute * 60 + second - offset;
     u64::try_from(seconds).map_err(|_| invalid())
 }
 
@@ -948,63 +1122,176 @@ mod tests {
         }
     }
 
-    fn install_legacy_hold(root:&Path, authority:&StorageAuthority) -> std::path::PathBuf {
+    fn install_legacy_hold(root: &Path, authority: &StorageAuthority) -> std::path::PathBuf {
+        use sha2::{Digest, Sha256};
         use std::os::unix::fs::PermissionsExt;
-        use sha2::{Digest,Sha256};
-        let digest=|bytes:&[u8]| Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
-        let lease=serde_json::json!({"owner":{"hostId":"old-node","harness":"codex","nativeSessionId":"old-native"},
+        let digest = |bytes: &[u8]| {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let lease = serde_json::json!({"owner":{"hostId":"old-node","harness":"codex","nativeSessionId":"old-native"},
             "fence":9,"tokenHash":"a".repeat(64),"acquiredAt":1,"expiresAt":2});
-        let archive=root.join("original-ledger.json");
+        let archive = root.join("original-ledger.json");
         let raw=serde_json::to_vec(&serde_json::json!({"version":1,"projects":{"/old/project/.git":{"fence":9,"lease":lease}}})).unwrap();
-        fs::write(&archive,&raw).unwrap();fs::set_permissions(&archive,fs::Permissions::from_mode(0o400)).unwrap();
-        let hold=crate::ownership::migration_hold::MigrationHold {version:1,kind:"herder-legacy-resource-quarantine".into(),
-            epoch:"migration".into(),schema:authority.schema.clone(),storage_id:authority.storage_id.clone(),
-            resource_ref:ResourceRef("r".into()),resource_revision:1,source_project:"/old/project/.git".into(),
-            source_fence:9,source_owner:lease["owner"].clone(),source_token_hash:"a".repeat(64),
-            source_lease_sha256:digest(&serde_json::to_vec(&lease).unwrap()),
-            archive:crate::ownership::migration_hold::Evidence{path:archive.clone(),sha256:digest(&raw)},outcome:"unknown".into()};
-        let path=root.join("resources/r/migration-hold.json");
-        fs::write(&path,serde_json::to_vec(&hold).unwrap()).unwrap();fs::set_permissions(&path,fs::Permissions::from_mode(0o400)).unwrap();
+        fs::write(&archive, &raw).unwrap();
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o400)).unwrap();
+        let hold = crate::ownership::migration_hold::MigrationHold {
+            version: 1,
+            kind: "herder-legacy-resource-quarantine".into(),
+            epoch: "migration".into(),
+            schema: authority.schema.clone(),
+            storage_id: authority.storage_id.clone(),
+            resource_ref: ResourceRef("r".into()),
+            resource_revision: 1,
+            source_project: "/old/project/.git".into(),
+            source_fence: 9,
+            source_owner: lease["owner"].clone(),
+            source_token_hash: "a".repeat(64),
+            source_lease_sha256: digest(&serde_json::to_vec(&lease).unwrap()),
+            archive: crate::ownership::migration_hold::Evidence {
+                path: archive.clone(),
+                sha256: digest(&raw),
+            },
+            outcome: "unknown".into(),
+        };
+        let path = root.join("resources/r/migration-hold.json");
+        fs::write(&path, serde_json::to_vec(&hold).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
         archive
     }
 
     #[test]
     fn migration_unknown_blocks_claim_and_effect_without_expiry_or_fake_owner() {
-        let (root,authority)=fixture();
-        let resource_ref=ResourceRef("r".into());
-        let first=requested("01234567-89ab-4cde-8fab-0123456789ab");
-        assert_eq!(claim(&authority,&resource_ref,Authorization::Authorized,first.clone()).unwrap(),ClaimOutcome::Acquired);
-        let before=fs::read(root.join("resources/r/owner.json")).unwrap();
-        let archive=install_legacy_hold(&root,&authority);
-        assert_eq!(bind_execution(&authority,&resource_ref,Authorization::Authorized,&first.claim_id,
-            &first.principal_ref,1,"must-not-launch").unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        let (root, authority) = fixture();
+        let resource_ref = ResourceRef("r".into());
+        let first = requested("01234567-89ab-4cde-8fab-0123456789ab");
+        assert_eq!(
+            claim(
+                &authority,
+                &resource_ref,
+                Authorization::Authorized,
+                first.clone()
+            )
+            .unwrap(),
+            ClaimOutcome::Acquired
+        );
+        let before = fs::read(root.join("resources/r/owner.json")).unwrap();
+        let archive = install_legacy_hold(&root, &authority);
+        assert_eq!(
+            bind_execution(
+                &authority,
+                &resource_ref,
+                Authorization::Authorized,
+                &first.claim_id,
+                &first.principal_ref,
+                1,
+                "must-not-launch"
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(!root.join("resources/r/execution-binding.json").exists());
-        let marker:ResourceMarker=serde_json::from_slice(&fs::read(root.join("resources/r/resource.json")).unwrap()).unwrap();
-        let descriptor_bytes=fs::read(root.join("resources/r/resource.json")).unwrap();
-        assert_eq!(crate::ownership::resource::register_or_update(&authority,marker.descriptor.unwrap(),
-            Authorization::Authorized,Some(1)).unwrap_err().kind(),io::ErrorKind::WouldBlock);
-        assert_eq!(fs::read(root.join("resources/r/resource.json")).unwrap(),descriptor_bytes);
-        assert_eq!(claim(&authority,&resource_ref,Authorization::Authorized,first.clone()).unwrap(),ClaimOutcome::Busy);
-        let lock=crate::ownership::release_runner::TargetExecutionLock::acquire(&authority,&resource_ref,Authorization::Authorized).unwrap();
-        assert_eq!(lock.verify_current_claim(&authority,Authorization::Authorized,&first.claim_id,1).unwrap_err().kind(),io::ErrorKind::WouldBlock);
-        assert_eq!(fs::read(root.join("resources/r/owner.json")).unwrap(),before);
-        assert_eq!(crate::ownership::migration_hold::read(&authority,&resource_ref,Authorization::Authorized).unwrap().unwrap().outcome,"unknown");
+        let marker: ResourceMarker =
+            serde_json::from_slice(&fs::read(root.join("resources/r/resource.json")).unwrap())
+                .unwrap();
+        let descriptor_bytes = fs::read(root.join("resources/r/resource.json")).unwrap();
+        assert_eq!(
+            crate::ownership::resource::register_or_update(
+                &authority,
+                marker.descriptor.unwrap(),
+                Authorization::Authorized,
+                Some(1)
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            fs::read(root.join("resources/r/resource.json")).unwrap(),
+            descriptor_bytes
+        );
+        assert_eq!(
+            claim(
+                &authority,
+                &resource_ref,
+                Authorization::Authorized,
+                first.clone()
+            )
+            .unwrap(),
+            ClaimOutcome::Busy
+        );
+        let lock = crate::ownership::release_runner::TargetExecutionLock::acquire(
+            &authority,
+            &resource_ref,
+            Authorization::Authorized,
+        )
+        .unwrap();
+        assert_eq!(
+            lock.verify_current_claim(&authority, Authorization::Authorized, &first.claim_id, 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            fs::read(root.join("resources/r/owner.json")).unwrap(),
+            before
+        );
+        assert_eq!(
+            crate::ownership::migration_hold::read(
+                &authority,
+                &resource_ref,
+                Authorization::Authorized
+            )
+            .unwrap()
+            .unwrap()
+            .outcome,
+            "unknown"
+        );
         fs::remove_file(archive).unwrap();
-        assert!(crate::ownership::migration_hold::read(&authority,&resource_ref,Authorization::Authorized).is_err());
-        drop(lock);fs::remove_dir_all(root).unwrap();
+        assert!(
+            crate::ownership::migration_hold::read(
+                &authority,
+                &resource_ref,
+                Authorization::Authorized
+            )
+            .is_err()
+        );
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn migration_hold_does_not_block_an_unrelated_resource() {
-        let (root,authority)=fixture();
-        install_legacy_hold(&root,&authority);
-        let other_dir=root.join("resources/other");fs::create_dir(&other_dir).unwrap();
-        let mut marker:serde_json::Value=serde_json::from_slice(&fs::read(root.join("resources/r/resource.json")).unwrap()).unwrap();
-        marker["resource_ref"]=serde_json::json!("other");marker["descriptor"]["resource_ref"]=serde_json::json!("other");
-        marker["descriptor"]["external_ref"]=serde_json::json!("other-device");
-        fs::write(other_dir.join("resource.json"),serde_json::to_vec(&marker).unwrap()).unwrap();
-        let mut request=requested("01234567-89ab-4cde-8fab-0123456789ab");request.resource_ref=ResourceRef("other".into());
-        assert_eq!(claim(&authority,&request.resource_ref.clone(),Authorization::Authorized,request).unwrap(),ClaimOutcome::Acquired);
+        let (root, authority) = fixture();
+        install_legacy_hold(&root, &authority);
+        let other_dir = root.join("resources/other");
+        fs::create_dir(&other_dir).unwrap();
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("resources/r/resource.json")).unwrap())
+                .unwrap();
+        marker["resource_ref"] = serde_json::json!("other");
+        marker["descriptor"]["resource_ref"] = serde_json::json!("other");
+        marker["descriptor"]["external_ref"] = serde_json::json!("other-device");
+        fs::write(
+            other_dir.join("resource.json"),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        let mut request = requested("01234567-89ab-4cde-8fab-0123456789ab");
+        request.resource_ref = ResourceRef("other".into());
+        assert_eq!(
+            claim(
+                &authority,
+                &request.resource_ref.clone(),
+                Authorization::Authorized,
+                request
+            )
+            .unwrap(),
+            ClaimOutcome::Acquired
+        );
         assert!(!root.join("resources/r/owner.json").exists());
         fs::remove_dir_all(root).unwrap();
     }

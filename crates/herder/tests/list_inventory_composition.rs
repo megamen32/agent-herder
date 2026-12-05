@@ -205,7 +205,7 @@ async fn sqlite_writer_bindings_control_the_native_mcp_list_and_coverage() {
                 instance_ref: None,
                 cursor: None,
                 scope: None,
-        archived: None,
+                archived: None,
             }),
         )
         .await

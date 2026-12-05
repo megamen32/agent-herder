@@ -8,12 +8,19 @@ use std::{
 
 impl CodexReader {
     pub fn inventory_thread_metadata(&mut self, id: &str, deadline: Instant) -> Option<Value> {
-        self.registered_thread_metadata(id, deadline).map(|(row,_)| row)
+        self.registered_thread_metadata(id, deadline)
+            .map(|(row, _)| row)
     }
 
-    pub fn profile_home(&self) -> &std::path::Path { &self.instance.code_home }
+    pub fn profile_home(&self) -> &std::path::Path {
+        &self.instance.code_home
+    }
 
-    pub fn registered_thread_metadata(&mut self, id: &str, deadline: Instant) -> Option<(Value, Option<std::path::PathBuf>)> {
+    pub fn registered_thread_metadata(
+        &mut self,
+        id: &str,
+        deadline: Instant,
+    ) -> Option<(Value, Option<std::path::PathBuf>)> {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         let result = self
             .connection

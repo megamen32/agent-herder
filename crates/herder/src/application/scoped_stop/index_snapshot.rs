@@ -15,10 +15,17 @@ impl ScopedAuthority {
         content: &str,
         truncated: bool,
     ) -> Result<index::IndexOutcome, GateError> {
-        identity.authorize(grants, &PrivateResource::Session(session.clone()), Action::Read)
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Session(session.clone()),
+                Action::Read,
+            )
             .map_err(|_| GateError::Invalid)?;
         let (_gate, mut writer) = self.lock()?;
-        let address = writer.resolve(session).map_err(|_| GateError::Unavailable)?
+        let address = writer
+            .resolve(session)
+            .map_err(|_| GateError::Unavailable)?
             .ok_or(GateError::Invalid)?;
         if &address.instance != instance || snapshot_id.is_empty() {
             return Err(GateError::Invalid);
@@ -27,10 +34,20 @@ impl ScopedAuthority {
             "SELECT EXISTS(SELECT 1 FROM humanstop_sessions WHERE session_ref=?1 AND authority_generation=?2)",
             params![session.0, self.generation], |r| r.get(0))
             .map_err(|_| GateError::Store)?;
-        let version: i64 = writer.connection().pragma_query_value(None, "user_version", |r| r.get(0))
+        let version: i64 = writer
+            .connection()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
             .map_err(|_| GateError::Store)?;
-        if !valid || version != 4 { return Err(GateError::Invalid); }
-        index::update_session(writer.connection_mut(), &address, snapshot_id, content, truncated)
-            .map_err(|_| GateError::Store)
+        if !valid || version != 4 {
+            return Err(GateError::Invalid);
+        }
+        index::update_session(
+            writer.connection_mut(),
+            &address,
+            snapshot_id,
+            content,
+            truncated,
+        )
+        .map_err(|_| GateError::Store)
     }
 }

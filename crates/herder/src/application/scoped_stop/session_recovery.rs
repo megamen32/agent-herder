@@ -7,7 +7,8 @@ use super::{
     create_prompt::FreshSessionGrantPolicy,
     mcp_deliver::utc_now,
     recovery_handoff::{
-        LegacyRecoveryHandoff, RecoveryWorkspaceProbe, automation_disarm_held, notice_attempt_held, private_json,
+        LegacyRecoveryHandoff, RecoveryWorkspaceProbe, automation_disarm_held, notice_attempt_held,
+        private_json,
     },
     recovery_omniroute,
     task_reconcile::TaskReconciler,
@@ -122,16 +123,20 @@ impl RecoveryProfile {
         self.valid()
             && (harness == "codex"
                 || self.runner == RecoveryRunner::Mcp
-                    && self.legacy_handoff.as_ref().is_none_or(|h| !h.scans_workspaces()))
+                    && self
+                        .legacy_handoff
+                        .as_ref()
+                        .is_none_or(|h| !h.scans_workspaces()))
     }
 
     pub fn valid_for_browser(&self) -> bool {
         self.valid()
             && self.runner == RecoveryRunner::Mcp
             && self.fallback_routes.is_empty()
-            && self.legacy_handoff.as_ref().is_some_and(|handoff| {
-                handoff.cohort().is_some() && !handoff.scans_workspaces()
-            })
+            && self
+                .legacy_handoff
+                .as_ref()
+                .is_some_and(|handoff| handoff.cohort().is_some() && !handoff.scans_workspaces())
     }
 
     pub fn valid(&self) -> bool {
@@ -180,16 +185,32 @@ impl RecoveryProfile {
             })
     }
 
-    fn owns_target(&self, harness: &str, address: &SessionAddress, boundary: &RecoveryBoundary) -> bool {
+    fn owns_target(
+        &self,
+        harness: &str,
+        address: &SessionAddress,
+        boundary: &RecoveryBoundary,
+    ) -> bool {
         self.legacy_handoff.as_ref().is_none_or(|h| {
-            h.owns_boundary(harness, &address.native_session_id, &boundary.cwd, &boundary.provider)
+            h.owns_boundary(
+                harness,
+                &address.native_session_id,
+                &boundary.cwd,
+                &boundary.provider,
+            )
         })
     }
 
-    fn owns_ancestors(&self, harness: &str, address: &SessionAddress, boundary: &RecoveryBoundary) -> bool {
+    fn owns_ancestors(
+        &self,
+        harness: &str,
+        address: &SessionAddress,
+        boundary: &RecoveryBoundary,
+    ) -> bool {
         self.legacy_handoff.as_ref().is_none_or(|h| {
             boundary.ancestors.iter().all(|a| {
-                a.address.instance == address.instance && h.owns_ancestor(harness, &a.address, &a.cwd)
+                a.address.instance == address.instance
+                    && h.owns_ancestor(harness, &a.address, &a.cwd)
             })
         })
     }
@@ -392,7 +413,8 @@ fn select_route(
         model: boundary.model.clone(),
     };
     if boundary.failure == RecoveryFailure::Overloaded {
-        return (native.same_route_retry(target, boundary) == SameRouteRetry::Ready).then_some(saved);
+        return (native.same_route_retry(target, boundary) == SameRouteRetry::Ready)
+            .then_some(saved);
     }
     let find_alternate = || {
         profile.fallback_routes.iter().find_map(|route| {
@@ -437,8 +459,7 @@ fn select_route(
         return alternate;
     }
     if stage == RecoveryStage::Fallback {
-        if alternate.is_none()
-            && native.same_route_retry(target, boundary) == SameRouteRetry::Hold
+        if alternate.is_none() && native.same_route_retry(target, boundary) == SameRouteRetry::Hold
         {
             // Browser adapters expose no provider-switch capability and hold
             // their own retry policy. Do not synthesize a fallback delivery.
@@ -600,7 +621,9 @@ impl SessionRecovery {
             .filter(|b| {
                 !b.turn_id.trim().is_empty()
                     && !b.input_item_id.trim().is_empty()
-                    && !self.profile.recovery_held(harness, &address.native_session_id)
+                    && !self
+                        .profile
+                        .recovery_held(harness, &address.native_session_id)
                     && self.profile.owns_target(harness, address, b)
                     && self.profile.owns_ancestors(harness, address, b)
                     && settings.admits(harness, &address.native_session_id, b)
@@ -723,15 +746,9 @@ impl SessionRecovery {
                 return Ok(false);
             };
             if prepared != intent_id
-                || !self.authority.claim(
-                    identity,
-                    &grants,
-                    &binding,
-                    &scope,
-                    &plan,
-                    message,
-                    &now,
-                )?
+                || !self
+                    .authority
+                    .claim(identity, &grants, &binding, &scope, &plan, message, &now)?
             {
                 return Ok(false);
             }
@@ -753,14 +770,7 @@ impl SessionRecovery {
             profile: &self.profile,
         };
         let outcome = self.authority.handoff(
-            identity,
-            &grants,
-            &binding,
-            &scope,
-            plan,
-            message,
-            &now,
-            &handoff,
+            identity, &grants, &binding, &scope, plan, message, &now, &handoff,
         )?;
         if matches!(
             outcome,
@@ -837,10 +847,17 @@ impl AutomationTick for SessionRecovery {
                 scan.last_tick = Some(Instant::now());
                 let began = Instant::now();
                 let handoff = authority.profile.legacy_handoff.as_ref();
-                if let Some(ids) = handoff.filter(|h| !h.scans_workspaces()).and_then(LegacyRecoveryHandoff::cohort) {
+                if let Some(ids) = handoff
+                    .filter(|h| !h.scans_workspaces())
+                    .and_then(LegacyRecoveryHandoff::cohort)
+                {
                     authority.recover_cohort(
-                        &identity, &principal, ids, &mut scan.cohort_offset,
-                        began + SCAN_BUDGET, MAX_STARTS_PER_TICK,
+                        &identity,
+                        &principal,
+                        ids,
+                        &mut scan.cohort_offset,
+                        began + SCAN_BUDGET,
+                        MAX_STARTS_PER_TICK,
                     );
                     return;
                 }
@@ -952,9 +969,18 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
         let harness = native.harness();
         // The adapter revalidates this native boundary under its control lock.
         // The permit rechecks scope and legacy state without a recursive RPC.
-        let target_allowed = || self.profile.owns_target(harness, &plan.target, &self.boundary)
-            && !self.profile.recovery_held(harness, &plan.target.native_session_id);
-        if !target_allowed() || !self.profile.owns_ancestors(harness, &plan.target, &self.boundary) {
+        let target_allowed = || {
+            self.profile
+                .owns_target(harness, &plan.target, &self.boundary)
+                && !self
+                    .profile
+                    .recovery_held(harness, &plan.target.native_session_id)
+        };
+        if !target_allowed()
+            || !self
+                .profile
+                .owns_ancestors(harness, &plan.target, &self.boundary)
+        {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Native recovery ownership or legacy hold changed".into(),
             });
@@ -983,18 +1009,26 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
             });
         };
         let overload = self.boundary.failure == RecoveryFailure::Overloaded;
-        let router = (!overload).then(|| self.profile.router(
-            &self.route.provider,
-            self.route.model.as_deref(),
-            &self.boundary.cwd,
-        )).flatten();
-        let saved_quota = (!overload).then(|| self.profile.quota(
-            native,
-            &self.boundary.provider,
-            self.boundary.model.as_deref(),
-            &self.boundary.cwd,
-            reserve,
-        )).flatten();
+        let router = (!overload)
+            .then(|| {
+                self.profile.router(
+                    &self.route.provider,
+                    self.route.model.as_deref(),
+                    &self.boundary.cwd,
+                )
+            })
+            .flatten();
+        let saved_quota = (!overload)
+            .then(|| {
+                self.profile.quota(
+                    native,
+                    &self.boundary.provider,
+                    self.boundary.model.as_deref(),
+                    &self.boundary.cwd,
+                    reserve,
+                )
+            })
+            .flatten();
         let credential = router.and_then(|_| {
             native.credential(
                 &self.route.provider,
@@ -1025,7 +1059,8 @@ impl BoundedNativeHandoff for RecoveryHandoff<'_> {
                 || self.route.model != self.boundary.model;
             (!switching || bound.is_some())
                 && bound.and_then(|q| q.available) != Some(false)
-                && target_allowed() && !disarm_held()
+                && target_allowed()
+                && !disarm_held()
         };
         let quota_proof = credential.as_ref().map(|credential| RecoveryQuotaProof {
             credential,

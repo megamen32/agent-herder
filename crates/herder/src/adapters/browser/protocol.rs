@@ -218,7 +218,11 @@ impl Runner {
                 }
                 sessions.messages(config, session_id(params)?, size).await
             }
-            "getRecoveryBoundary" => sessions.recovery_boundary(config, session_id(params)?).await,
+            "getRecoveryBoundary" => {
+                sessions
+                    .recovery_boundary(config, session_id(params)?)
+                    .await
+            }
             "createSession" => {
                 let options = &params["options"];
                 let title = options["name"]
@@ -253,15 +257,22 @@ impl Runner {
             "sendMessage" => {
                 let id = session_id(params)?;
                 let (text, key, files) = send_options(config.provider, &params["options"])?;
-                let recovery = params.get("expectedRecovery")
+                let recovery = params
+                    .get("expectedRecovery")
                     .map(|value| RecoveryInput::deserialize(value).map_err(|_| RpcError::Invalid))
                     .transpose()?;
-                if recovery.as_ref().is_some_and(|input| !input.valid() || !files.is_empty()) {
+                if recovery
+                    .as_ref()
+                    .is_some_and(|input| !input.valid() || !files.is_empty())
+                {
                     return Err(RpcError::Invalid);
                 }
                 let mut result =
                     json!({"inputId":key,"sessionId":id,"harness":config.provider.name()});
-                let admission = match sessions.send(config, id, key, text, &files, recovery.as_ref()).await {
+                let admission = match sessions
+                    .send(config, id, key, text, &files, recovery.as_ref())
+                    .await
+                {
                     Ok(native) => {
                         result["nativeInputMessageId"] = Value::String(native);
                         result["ok"] = Value::Bool(true);

@@ -232,8 +232,14 @@ fn disabled_runtime_occupancy_bypasses_guard_without_writing_binding() {
     assert_eq!(admitted["result"]["guarded"], true);
     assert_eq!(admitted["result"]["bypassed"], true);
     assert!(!f.resource_dir().join("execution-binding.json").exists());
-    assert_eq!(guard.send(json!({"action":"check"}))["result"]["bypassed"], true);
-    assert_eq!(guard.send(json!({"action":"finished"}))["result"]["finished"], true);
+    assert_eq!(
+        guard.send(json!({"action":"check"}))["result"]["bypassed"],
+        true
+    );
+    assert_eq!(
+        guard.send(json!({"action":"finished"}))["result"]["finished"],
+        true
+    );
 }
 
 #[test]
@@ -252,7 +258,7 @@ impl Drop for Fixture {
 }
 fn call(executable: &Path, config: &Path, request: Value) -> Value {
     let mut child = Command::new(executable)
-        .env("HERDER_LEASE_DIR",config.parent().unwrap().join("leases"))
+        .env("HERDER_LEASE_DIR", config.parent().unwrap().join("leases"))
         .args(["--config"])
         .arg(config)
         .stdin(Stdio::piped())
@@ -284,7 +290,7 @@ struct GuardProcess {
 impl GuardProcess {
     fn start(executable: &Path, config: &Path) -> Self {
         let mut child = Command::new(executable)
-        .env("HERDER_LEASE_DIR",config.parent().unwrap().join("leases"))
+            .env("HERDER_LEASE_DIR", config.parent().unwrap().join("leases"))
             .arg("--config")
             .arg(config)
             .stdin(Stdio::piped())

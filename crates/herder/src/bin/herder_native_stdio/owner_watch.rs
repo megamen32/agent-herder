@@ -165,13 +165,22 @@ pub(super) async fn call(
             .map_err(|_| "clock_unavailable")?
             .as_millis() as i64;
         let selection = match &action {
-            Watch::List {scope,..} | Watch::Status {scope,..} | Watch::MarkReported {scope,..}
-                if scope.is_some() || home.caller_session.is_some() => {
+            Watch::List { scope, .. }
+            | Watch::Status { scope, .. }
+            | Watch::MarkReported { scope, .. }
+                if scope.is_some() || home.caller_session.is_some() =>
+            {
                 let scope = match scope.as_deref().unwrap_or("mine") {
-                    "mine" => Scope::Mine, "tree" => Scope::Tree, "all" => Scope::All,
+                    "mine" => Scope::Mine,
+                    "tree" => Scope::Tree,
+                    "all" => Scope::All,
                     _ => return Err("unsupported_scope"),
                 };
-                implicit_targets(scope, home.caller_session.as_ref(), &owned_attribution_rows(&authority, bindings)?)
+                implicit_targets(
+                    scope,
+                    home.caller_session.as_ref(),
+                    &owned_attribution_rows(&authority, bindings)?,
+                )
             }
             _ => Vec::new(),
         };
@@ -185,30 +194,37 @@ pub(super) async fn call(
                 return Err("invalid_stalled_minutes");
             }
             let total = pins.len();
-            let observations = pins.into_iter().take(herder::application::scoped_stop::watchlist::PIN_LIMIT).map(|pin| {
-                let ctx = ctx.clone();
-                async move {
-                    let mut snapshot = observe(bindings, &pin.target, ctx.clone()).await;
-                    for delay in [20, 50, 100] {
-                        if snapshot.as_ref().err().map(String::as_str) != Some("scope_busy") {
-                            break;
+            let observations = pins
+                .into_iter()
+                .take(herder::application::scoped_stop::watchlist::PIN_LIMIT)
+                .map(|pin| {
+                    let ctx = ctx.clone();
+                    async move {
+                        let mut snapshot = observe(bindings, &pin.target, ctx.clone()).await;
+                        for delay in [20, 50, 100] {
+                            if snapshot.as_ref().err().map(String::as_str) != Some("scope_busy") {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                            snapshot = observe(bindings, &pin.target, ctx.clone()).await;
                         }
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        snapshot = observe(bindings, &pin.target, ctx.clone()).await;
+                        let data = herder::application::scoped_stop::watchlist::observation_result(
+                            snapshot,
+                        );
+                        (pin, data)
                     }
-                    let data =
-                        herder::application::scoped_stop::watchlist::observation_result(snapshot);
-                    (pin, data)
-                }
-            });
+                });
             let (observations, plans) = tokio::join!(
                 futures_util::future::join_all(observations),
                 herder::application::model_quotas::read()
             );
             let mut status = herder::application::scoped_stop::watchlist::with_plan_summary(
-                report(list, observations, minutes, now), &plans);
+                report(list, observations, minutes, now),
+                &plans,
+            );
             if total > herder::application::scoped_stop::watchlist::PIN_LIMIT {
-                status["scope"] = json!({"complete":false,"count":total,"limitations":["status row limit"]});
+                status["scope"] =
+                    json!({"complete":false,"count":total,"limitations":["status row limit"]});
             }
             Ok(status)
         } else {
@@ -244,11 +260,9 @@ fn owned_attribution_rows(
             if !seen.insert(target.clone()) {
                 continue;
             }
-            let record = authority.read_attribution(
-                &binding.identity,
-                &binding.policy.principal,
-                &session.0,
-            )?.unwrap_or_default();
+            let record = authority
+                .read_attribution(&binding.identity, &binding.policy.principal, &session.0)?
+                .unwrap_or_default();
             {
                 rows.push(OwnedAttribution {
                     target,

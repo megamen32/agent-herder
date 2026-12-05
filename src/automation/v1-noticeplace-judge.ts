@@ -17,7 +17,7 @@ export type NoticePlaceNativeJudgeOptions = {
   pollIntervalMs?: number;
 };
 type ObjectValue = Record<string, unknown>;
-const MODEL = "minimax-coding-plan/MiniMax-M3.1-Flash";
+const MODEL = "minimax-coding-plan/minimax-m4";
 
 /** Normalize actual MCP Complete/Task envelopes, including text-only compat tools. */
 function object(value: unknown): ObjectValue {

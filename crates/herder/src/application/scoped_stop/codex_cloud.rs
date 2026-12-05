@@ -15,14 +15,12 @@ use crate::{
     mcp::catalog::DeliveryPeer,
     store::intents::SettingAdmission,
 };
-use rmcp::model::{CallToolResult, Tool};
+use rmcp::model::CallToolResult;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-pub(super) const TOOL: &str = "launch_codex_cloud";
-pub(super) const LIST: &str = "list_codex_cloud_accounts";
 const SCOPE: &str = "codex-cloud-v1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, JsonSchema)]
@@ -70,31 +68,6 @@ struct Job {
 
 fn default_account() -> String {
     profiles::DEFAULT.into()
-}
-
-pub(super) fn tool(name: &str) -> Option<Tool> {
-    if name == LIST {
-        return Some(Tool::new(
-            LIST,
-            "List configured Codex Cloud accounts and environment counts.",
-            Arc::new(
-                json!({"type":"object","properties":{},"additionalProperties":false})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            ),
-        ));
-    }
-    if name != TOOL {
-        return None;
-    }
-    let schema =
-        serde_json::to_value(schemars::schema_for!(Launch)).expect("serializable tool schema");
-    Some(Tool::new(
-        TOOL,
-        "Submit an OpenAI-hosted Codex task in repo or generic mode. In generic mode pass the target host and checkout path for GPTAdmin. Herder reports completion to the Claude Web sender.",
-        Arc::new(schema.as_object().expect("object schema").clone()),
-    ))
 }
 
 fn now() -> u64 {

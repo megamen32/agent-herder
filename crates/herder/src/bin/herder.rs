@@ -7,7 +7,10 @@ fn main() {
         _ => Err("Использование: herder ownership status|claim ...".to_owned()),
     };
     match result {
-        Ok(value) => println!("{}", serde_json::to_string(&value).expect("JSON serialization")),
+        Ok(value) => println!(
+            "{}",
+            serde_json::to_string(&value).expect("JSON serialization")
+        ),
         Err(error) => {
             eprintln!("{error}");
             std::process::exit(2);

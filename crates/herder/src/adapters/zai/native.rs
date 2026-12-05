@@ -125,8 +125,12 @@ impl ZaiReader {
         }
         if value["chat_id"].as_str() != Some(id)
             || value["status"].as_str() != Some("failed")
-            || value["turn_id"].as_str().is_none_or(|s| !valid_message_id(s))
-            || value["input_item_id"].as_str().is_none_or(|s| !valid_message_id(s))
+            || value["turn_id"]
+                .as_str()
+                .is_none_or(|s| !valid_message_id(s))
+            || value["input_item_id"]
+                .as_str()
+                .is_none_or(|s| !valid_message_id(s))
         {
             return Err(ZaiReadError::InvalidResponse);
         }

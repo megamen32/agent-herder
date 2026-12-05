@@ -626,7 +626,12 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         &mut out,
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"codex-test","prompt":"unique test prompt","request_key":"one"}}}),
     );
-    assert_eq!(created["result"]["resultType"], "task", "{created}; native trace: {}", fs::read_to_string(f.root.join("native-trace")).unwrap_or_default());
+    assert_eq!(
+        created["result"]["resultType"],
+        "task",
+        "{created}; native trace: {}",
+        fs::read_to_string(f.root.join("native-trace")).unwrap_or_default()
+    );
     assert!(
         f.root.join("sent").exists(),
         "prompt must pass through actual bounded fake port: {created}"
@@ -648,10 +653,23 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         .unwrap();
     let metadata_inventory = serde_json::json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"inventory","node_ref":"local","instance_ref":"codex-test","limit":1}}});
     let off = call(&mut input, &mut out, metadata_inventory.clone());
-    assert_eq!(off["result"]["structuredContent"]["code"], "metadata_inventory_not_enabled", "{off}");
-    let registered = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test"}}}));
-    assert_eq!(registered["result"]["structuredContent"]["sessions"][0]["session_ref"], session, "{registered}");
-    assert_eq!(registered["result"]["structuredContent"]["scope"], "authorized_registered_sessions");
+    assert_eq!(
+        off["result"]["structuredContent"]["code"], "metadata_inventory_not_enabled",
+        "{off}"
+    );
+    let registered = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test"}}}),
+    );
+    assert_eq!(
+        registered["result"]["structuredContent"]["sessions"][0]["session_ref"], session,
+        "{registered}"
+    );
+    assert_eq!(
+        registered["result"]["structuredContent"]["scope"],
+        "authorized_registered_sessions"
+    );
     let response = call(
         &mut input,
         &mut out,
@@ -662,54 +680,131 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         "unique test prompt",
         "{response}"
     );
-    let archived = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}));
-    assert_eq!(archived["result"]["structuredContent"]["archived"], true, "{archived}");
-    let repeat = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}));
-    assert_eq!(repeat["result"]["structuredContent"], archived["result"]["structuredContent"]);
-    let list_args = serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-test"});
-    let listed = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":list_args}}));
-    assert_eq!(listed["result"]["structuredContent"]["sessions"],serde_json::json!([]),"{listed}");
-    let listed = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test","archived":true}}}));
-    assert_eq!(listed["result"]["structuredContent"]["sessions"][0]["session_ref"], session,"{listed}");
-    let restored = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"unarchive","session_ref":session,"request_key":"unarchive-fixture"}}}));
-    assert_eq!(restored["result"]["structuredContent"]["archived"],false,"{restored}");
+    let archived = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}),
+    );
+    assert_eq!(
+        archived["result"]["structuredContent"]["archived"], true,
+        "{archived}"
+    );
+    let repeat = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}),
+    );
+    assert_eq!(
+        repeat["result"]["structuredContent"],
+        archived["result"]["structuredContent"]
+    );
+    let list_args =
+        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-test"});
+    let listed = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":list_args}}),
+    );
+    assert_eq!(
+        listed["result"]["structuredContent"]["sessions"],
+        serde_json::json!([]),
+        "{listed}"
+    );
+    let listed = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test","archived":true}}}),
+    );
+    assert_eq!(
+        listed["result"]["structuredContent"]["sessions"][0]["session_ref"], session,
+        "{listed}"
+    );
+    let restored = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"unarchive","session_ref":session,"request_key":"unarchive-fixture"}}}),
+    );
+    assert_eq!(
+        restored["result"]["structuredContent"]["archived"], false,
+        "{restored}"
+    );
     fs::remove_file(f.root.join("state_5.sqlite")).unwrap();
-    let resolved = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"resolve","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}));
-    assert_eq!(resolved["result"]["structuredContent"]["session_ref"], session, "{resolved}");
-    let instances = call(&mut input, &mut out, serde_json::json!({
-        "jsonrpc":"2.0","id":20,"method":"tools/call","params":{"_meta":meta,
-            "name":"discover","arguments":{"action":"instances","node_ref":"local"}}
-    }));
+    let resolved = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"resolve","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
+    );
+    assert_eq!(
+        resolved["result"]["structuredContent"]["session_ref"], session,
+        "{resolved}"
+    );
+    let instances = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":20,"method":"tools/call","params":{"_meta":meta,
+                "name":"discover","arguments":{"action":"instances","node_ref":"local"}}
+        }),
+    );
     let instance = &instances["result"]["structuredContent"]["instances"][0];
     assert_eq!(instance["instance_ref"], "codex-test", "{instances}");
     assert_eq!(instance["harness"], "codex");
     let mut ordinary = meta.clone();
     ordinary["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
-    let sender = serde_json::json!({"hostId":"remote","harness":"opencode","nativeSessionId":"sender"});
+    let sender =
+        serde_json::json!({"hostId":"remote","harness":"opencode","nativeSessionId":"sender"});
     let delivery = serde_json::json!({"_meta":ordinary,"name":"deliver","arguments":{
         "target":{"hostId":"local","harness":"codex","nativeSessionId":"fake-thread"},
         "sender":sender,"inputId":"cross-host-followup","message":"Follow-up from OpenCode"
     }});
     for id in [21, 22] {
-        let delivered = call(&mut input, &mut out, serde_json::json!({
-            "jsonrpc":"2.0","id":id,"method":"tools/call","params":delivery
-        }));
-        assert_eq!(delivered["result"]["structuredContent"]["outcome"], "confirmed", "{delivered}");
+        let delivered = call(
+            &mut input,
+            &mut out,
+            serde_json::json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":delivery
+            }),
+        );
+        assert_eq!(
+            delivered["result"]["structuredContent"]["outcome"], "confirmed",
+            "{delivered}"
+        );
     }
-    let receipt = call(&mut input, &mut out, serde_json::json!({
-        "jsonrpc":"2.0","id":23,"method":"tools/call","params":{"_meta":ordinary,
-            "name":"deliver","arguments":{"action":"receipt","session_ref":session,"request_key":"cross-host-followup"}}
-    }));
-    assert_eq!(receipt["result"]["structuredContent"]["native_receipt"]["sender"], sender, "{receipt}");
+    let receipt = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({
+            "jsonrpc":"2.0","id":23,"method":"tools/call","params":{"_meta":ordinary,
+                "name":"deliver","arguments":{"action":"receipt","session_ref":session,"request_key":"cross-host-followup"}}
+        }),
+    );
+    assert_eq!(
+        receipt["result"]["structuredContent"]["native_receipt"]["sender"], sender,
+        "{receipt}"
+    );
     let trace = fs::read_to_string(f.root.join("native-trace")).unwrap();
-    assert_eq!(trace.lines().filter(|method| *method == "turn/start").count(), 2, "{trace}");
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|method| *method == "turn/start")
+            .count(),
+        2,
+        "{trace}"
+    );
     let timer_request = serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"create","session_ref":session,"request_key":"owner-stdio-timer","rule":{"kind":"timer","trigger":{"kind":"delay","delay_ms":3600000},"wake_message":"resume after timer"}}}});
     let timer = call(&mut input, &mut out, timer_request.clone());
     let timer = timer["result"]["structuredContent"].clone();
     assert_eq!(timer["status"], "armed", "{timer}");
     let rule_ref = timer["rule_ref"].as_str().unwrap().to_owned();
-    let pending = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"wait_status","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}));
-    assert_eq!(pending["result"]["structuredContent"]["blocked"], true, "{pending}");
+    let pending = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"wait_status","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
+    );
+    assert_eq!(
+        pending["result"]["structuredContent"]["blocked"], true,
+        "{pending}"
+    );
     drop(input);
     let _ = child.wait();
     // A fresh launcher must derive the same exact grant from the durable receipt.
@@ -732,14 +827,25 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let mut out = BufReader::new(reopened.stdout.take().unwrap());
     let inventory = call(&mut input, &mut out, metadata_inventory.clone());
     let data = &inventory["result"]["structuredContent"];
-    assert_eq!(data["sessions"][0]["native_session_id"], "unregistered", "{inventory}");
+    assert_eq!(
+        data["sessions"][0]["native_session_id"], "unregistered",
+        "{inventory}"
+    );
     assert!(data["sessions"][0].get("session_ref").is_none());
-    assert_eq!(data["runtime"]["complete"], false, "a private stdio child cannot assert shared controller coverage");
+    assert_eq!(
+        data["runtime"]["complete"], false,
+        "a private stdio child cannot assert shared controller coverage"
+    );
     let mut wrong_node = metadata_inventory;
     wrong_node["params"]["arguments"]["node_ref"] = serde_json::json!("other");
     let denied_inventory = call(&mut input, &mut out, wrong_node);
-    assert_eq!(denied_inventory["result"]["structuredContent"]["code"], "owner_profile_mismatch");
-    let bound: i64 = db.query_row("SELECT COUNT(*) FROM session_bindings", [], |r| r.get(0)).unwrap();
+    assert_eq!(
+        denied_inventory["result"]["structuredContent"]["code"],
+        "owner_profile_mismatch"
+    );
+    let bound: i64 = db
+        .query_row("SELECT COUNT(*) FROM session_bindings", [], |r| r.get(0))
+        .unwrap();
     assert_eq!(bound, 1, "listing metadata must not bind unregistered IDs");
     let after = call(
         &mut input,
@@ -750,14 +856,32 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         after["result"]["structuredContent"]["page"]["messages"][0]["text"], "unique test prompt",
         "{after}"
     );
-    let restored = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"get","rule_ref":rule_ref}}}));
+    let restored = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"get","rule_ref":rule_ref}}}),
+    );
     assert_eq!(restored["result"]["structuredContent"], timer, "{restored}");
     let retry = call(&mut input, &mut out, timer_request);
     assert_eq!(retry["result"]["structuredContent"], timer, "{retry}");
-    let cancelled = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"delete","rule_ref":rule_ref,"revision":timer["revision"]}}}));
-    assert_eq!(cancelled["result"]["structuredContent"]["status"], "cancelled", "{cancelled}");
-    let settled = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"wait_status","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}));
-    assert_eq!(settled["result"]["structuredContent"]["blocked"], false, "{settled}");
+    let cancelled = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"delete","rule_ref":rule_ref,"revision":timer["revision"]}}}),
+    );
+    assert_eq!(
+        cancelled["result"]["structuredContent"]["status"], "cancelled",
+        "{cancelled}"
+    );
+    let settled = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"wait_status","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
+    );
+    assert_eq!(
+        settled["result"]["structuredContent"]["blocked"], false,
+        "{settled}"
+    );
     let imported = call(
         &mut input,
         &mut out,
@@ -868,7 +992,11 @@ fn launch_recovery_owner(f: &Fixture) -> std::process::Child {
     child
 }
 
-fn recovery_wait_status(child: &mut std::process::Child, harness: &str, target: &str) -> serde_json::Value {
+fn recovery_wait_status(
+    child: &mut std::process::Child,
+    harness: &str,
+    target: &str,
+) -> serde_json::Value {
     use std::io::{BufRead, BufReader, Write};
     let input = child.stdin.as_mut().unwrap();
     writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0","id":target,"method":"tools/call",
@@ -876,7 +1004,9 @@ fn recovery_wait_status(child: &mut std::process::Child, harness: &str, target: 
                   "harness":harness,"native_session_id":target,"node_ref":"local"}}})).unwrap();
     input.flush().unwrap();
     let mut line = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
     serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["structuredContent"].clone()
 }
 
@@ -887,7 +1017,10 @@ fn check_unmapped_recovery_fences(child: &mut std::process::Child, harness: &str
         let status = recovery_wait_status(child, harness, id);
         assert_eq!(status["blocked"], true, "{status}");
         assert_eq!(status["complete"], false, "{status}");
-        assert_eq!(status["reason"], "native_recovery_ownership_unavailable", "{status}");
+        assert_eq!(
+            status["reason"], "native_recovery_ownership_unavailable",
+            "{status}"
+        );
         assert!(status["recoveryOwner"].is_null());
     }
 }
@@ -996,7 +1129,10 @@ fn exercise_codex_owner_recovery(scope: CodexHandoff) {
     let f = Fixture::new();
     let fake = f.root.join("fake-codex");
     let instance_wide = scope == CodexHandoff::Instance;
-    let workspaces = matches!(scope, CodexHandoff::Workspaces | CodexHandoff::WorkspacesOnly);
+    let workspaces = matches!(
+        scope,
+        CodexHandoff::Workspaces | CodexHandoff::WorkspacesOnly
+    );
     if workspaces {
         fs::write(f.root.join("workspace-mode"), "").unwrap();
     }
@@ -1136,14 +1272,35 @@ for line in sys.stdin:
     let close = |mut child: Child| {
         drop(child.stdin.take());
         let result = child.wait_with_output().unwrap();
-        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     };
     let mut provisioning = launch();
     let mut reader = BufReader::new(provisioning.stdout.take().unwrap());
-    let cohort = ["preserve", "quota-reset", "uncertain", "disabled", "unknown-quota", "held",
-        "old-interrupt", "manual-release", "explicit-legacy", "pending-question", "legacy-uncertain"];
-    for (id, target) in cohort.iter().chain([&"outside-cohort"])
-        .filter(|&&target| !instance_wide && target != "preserve" && (!workspaces || target == "outside-cohort")).enumerate() {
+    let cohort = [
+        "preserve",
+        "quota-reset",
+        "uncertain",
+        "disabled",
+        "unknown-quota",
+        "held",
+        "old-interrupt",
+        "manual-release",
+        "explicit-legacy",
+        "pending-question",
+        "legacy-uncertain",
+    ];
+    for (id, target) in cohort
+        .iter()
+        .chain([&"outside-cohort"])
+        .filter(|&&target| {
+            !instance_wide && target != "preserve" && (!workspaces || target == "outside-cohort")
+        })
+        .enumerate()
+    {
         let input = provisioning.stdin.as_mut().unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id+1,"method":"tools/call",
             "params":{"_meta":meta,"name":"session","arguments":{"action":"register","instance_ref":"codex-test",
@@ -1152,29 +1309,45 @@ for line in sys.stdin:
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         let result: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(result["result"]["structuredContent"]["address"]["native_session_id"], *target, "{result}");
+        assert_eq!(
+            result["result"]["structuredContent"]["address"]["native_session_id"], *target,
+            "{result}"
+        );
         if *target == "held" {
             let session = &result["result"]["structuredContent"]["session_ref"];
-            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":50,"method":"tools/call",
+            writeln!(
+                input,
+                "{}",
+                json!({"jsonrpc":"2.0","id":50,"method":"tools/call",
                 "params":{"_meta":meta,"name":"stop","arguments":{"action":"stop",
-                            "session_ref":session,"request_key":"stop-before-recovery"}}})).unwrap();
+                            "session_ref":session,"request_key":"stop-before-recovery"}}})
+            )
+            .unwrap();
             input.flush().unwrap();
             line.clear();
             reader.read_line(&mut line).unwrap();
             let result: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(result["result"]["structuredContent"]["hold"], "active", "{result}");
+            assert_eq!(
+                result["result"]["structuredContent"]["hold"], "active",
+                "{result}"
+            );
         }
     }
     close(provisioning);
     if instance_wide {
         fs::write(f.root.join("new-native-chats"), "").unwrap();
     }
-    fs::write(f.root.join("session-autostart.json"), json!({
-        "version":8,"enabled":true,"recoverOnDisconnect":true,"recoverOnFailure":true,
-        "waitForQuota":true,"fallbackForQuota":true,
-        "sessions":[{"harness":"codex","sessionId":"disabled","cwd":f.root,
-                     "enabled":false,"updatedAt":"2026-01-01T00:00:00Z"}]
-    }).to_string()).unwrap();
+    fs::write(
+        f.root.join("session-autostart.json"),
+        json!({
+            "version":8,"enabled":true,"recoverOnDisconnect":true,"recoverOnFailure":true,
+            "waitForQuota":true,"fallbackForQuota":true,
+            "sessions":[{"harness":"codex","sessionId":"disabled","cwd":f.root,
+                         "enabled":false,"updatedAt":"2026-01-01T00:00:00Z"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let activation = f.root.join("recovery-enabled.json");
     let stops = f.root.join("human-stops.json");
     let questions = f.root.join("human-requests.json");
@@ -1203,7 +1376,8 @@ for line in sys.stdin:
             if !interrupt_active && target != "old-interrupt" {
                 // Model the release as persisted by the legacy writer.
                 row["clearedBy"] = json!(cleared_by);
-                row["clearedAt"] = json!(chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339());
+                row["clearedAt"] =
+                    json!(chrono::DateTime::<chrono::Utc>::from(SystemTime::now()).to_rfc3339());
                 row["ignoredStopIds"] = json!([row["stop"]["id"]]);
             }
             rows.push(row);
@@ -1212,9 +1386,14 @@ for line in sys.stdin:
     };
     write_stops(true);
     fs::write(&choices, r#"{"version":1,"requests":[]}"#).unwrap();
-    fs::write(&questions, json!({"version":1,"requests":[
-        {"target":{"agent":"codex","sessionId":"pending-question"},"status":"pending"}
-    ]}).to_string()).unwrap();
+    fs::write(
+        &questions,
+        json!({"version":1,"requests":[
+            {"target":{"agent":"codex","sessionId":"pending-question"},"status":"pending"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
     fs::write(&unfinished, json!({"version":1,"sessions":[
         {"harness":"codex","sessionId":"legacy-uncertain","deliveryPending":true},
         {"harness":"codex","sessionId":"legacy-fallback","state":"active","quotaRecovery":{"state":"waiting"}}
@@ -1242,7 +1421,8 @@ for line in sys.stdin:
         } else {
             handoff.as_object_mut().unwrap().remove("native_sessions");
         }
-        handoff["workspaces"] = json!([{"cwd": f.root.join("transferred"), "provider": "opencodex"}]);
+        handoff["workspaces"] =
+            json!([{"cwd": f.root.join("transferred"), "provider": "opencodex"}]);
     }
     fs::write(&f.profile, profile.to_string()).unwrap();
 
@@ -1256,8 +1436,17 @@ for line in sys.stdin:
         let mixed = scope == CodexHandoff::Workspaces;
         let explicit = recovery_wait_status(&mut staged, "codex", "preserve");
         assert_eq!(explicit["blocked"], mixed, "{explicit}");
-        assert_eq!(explicit["recoveryOwner"].as_str(), mixed.then_some("rust"), "{explicit}");
-        for id in ["sibling", "outside-cohort", "other-provider", "legacy-fallback"] {
+        assert_eq!(
+            explicit["recoveryOwner"].as_str(),
+            mixed.then_some("rust"),
+            "{explicit}"
+        );
+        for id in [
+            "sibling",
+            "outside-cohort",
+            "other-provider",
+            "legacy-fallback",
+        ] {
             let status = recovery_wait_status(&mut staged, "codex", id);
             assert_eq!(status["blocked"], false, "{id}: {status}");
             assert!(status["recoveryOwner"].is_null(), "{id}: {status}");
@@ -1265,7 +1454,10 @@ for line in sys.stdin:
         }
         check_unmapped_recovery_fences(&mut staged, "codex");
         let unknown = recovery_wait_status(&mut staged, "codex", "missing-provider");
-        assert_eq!(unknown["reason"], "native_recovery_ownership_unavailable", "{unknown}");
+        assert_eq!(
+            unknown["reason"], "native_recovery_ownership_unavailable",
+            "{unknown}"
+        );
         assert_eq!(unknown["complete"], false, "{unknown}");
         assert!(unknown["recoveryOwner"].is_null(), "{unknown}");
         let saved_registry = unfinished.with_extension("staged");
@@ -1274,15 +1466,22 @@ for line in sys.stdin:
         assert_eq!(unknown["blocked"], true, "{unknown}");
         assert_eq!(unknown["complete"], false, "{unknown}");
         assert!(unknown["recoveryOwner"].is_null(), "{unknown}");
-        assert_eq!(recovery_wait_status(&mut staged, "codex", "sibling")["blocked"], false);
+        assert_eq!(
+            recovery_wait_status(&mut staged, "codex", "sibling")["blocked"],
+            false
+        );
         fs::rename(saved_registry, &unfinished).unwrap();
         close(staged);
         assert!(!f.root.join("send-order").exists());
         fs::write(&activation, "true").unwrap();
         let mut child = launch();
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !f.root.join("sent-fresh").exists() || mixed && !f.root.join("sent-preserve").exists() {
-            assert!(Instant::now() < deadline, "expected both the new workspace chat and the unlisted explicit ID");
+        while !f.root.join("sent-fresh").exists() || mixed && !f.root.join("sent-preserve").exists()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "expected both the new workspace chat and the unlisted explicit ID"
+            );
             thread::sleep(Duration::from_millis(40));
         }
         // A read during the bounded dispatch can find the authority gate busy.
@@ -1303,8 +1502,14 @@ for line in sys.stdin:
         }
         close(child);
         let db = Connection::open(&f.db).unwrap();
-        let mut stmt = db.prepare("SELECT native_session_id FROM session_bindings ORDER BY native_session_id").unwrap();
-        let bound = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let mut stmt = db
+            .prepare("SELECT native_session_id FROM session_bindings ORDER BY native_session_id")
+            .unwrap();
+        let bound = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         let sends = fs::read_to_string(f.root.join("send-order")).unwrap();
         let mut ids = sends.lines().collect::<Vec<_>>();
         let reviewed = ids.iter().filter(|id| id.starts_with("reviewed-")).count();
@@ -1312,7 +1517,10 @@ for line in sys.stdin:
         // eligible IDs than the complete start budget. No ID starts twice.
         assert!(reviewed <= 3);
         assert_eq!(ids.iter().filter(|id| **id == "fresh").count(), 1);
-        assert_eq!(ids.iter().filter(|id| **id == "preserve").count(), usize::from(mixed));
+        assert_eq!(
+            ids.iter().filter(|id| **id == "preserve").count(),
+            usize::from(mixed)
+        );
         assert_eq!(ids.len(), 1 + usize::from(mixed) + reviewed);
         ids.extend(["late-fallback", "outside-cohort", "rerouted"]);
         ids.sort_unstable();
@@ -1320,7 +1528,8 @@ for line in sys.stdin:
         return;
     }
     let fence = recovery_wait_status(
-        &mut staged, "codex",
+        &mut staged,
+        "codex",
         if instance_wide { "first" } else { "preserve" },
     );
     assert_eq!(fence["recoveryOwner"], "rust", "{fence}");
@@ -1343,7 +1552,10 @@ for line in sys.stdin:
         check_unmapped_recovery_fences(&mut staged, "codex");
     } else {
         assert!(f.root.join("probed-preserve").exists());
-        assert_eq!(recovery_wait_status(&mut staged, "codex", "outside-cohort")["blocked"], false);
+        assert_eq!(
+            recovery_wait_status(&mut staged, "codex", "outside-cohort")["blocked"],
+            false
+        );
         let foreign = recovery_wait_status(&mut staged, "codex", "foreign-project");
         assert_eq!(foreign["blocked"], false, "{foreign}");
         assert_eq!(foreign["mapped"], false, "{foreign}");
@@ -1351,9 +1563,14 @@ for line in sys.stdin:
     }
     close(staged);
     let db = Connection::open(&f.db).unwrap();
-    let bindings = |id: &str| db.query_row(
-        "SELECT COUNT(*) FROM session_bindings WHERE native_session_id=?1", [id], |r| r.get::<_, usize>(0)
-    ).unwrap();
+    let bindings = |id: &str| {
+        db.query_row(
+            "SELECT COUNT(*) FROM session_bindings WHERE native_session_id=?1",
+            [id],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
     assert_eq!(bindings("preserve"), 0);
     assert!(!f.root.join("touched-foreign-project").exists());
     assert!(!f.root.join("attach-preserve").exists());
@@ -1364,12 +1581,21 @@ for line in sys.stdin:
         let db = Connection::open(&f.db).unwrap();
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
-            let count: usize = db.query_row(
-                "SELECT COUNT(*) FROM intents WHERE request_key LIKE 'codex-recovery:%'
-                 AND state IN ('admitted','confirmed','unknown')", [], |row| row.get(0),
-            ).unwrap();
-            if count == expected { return }
-            assert!(Instant::now() < deadline, "expected {expected} durable admissions, saw {count}");
+            let count: usize = db
+                .query_row(
+                    "SELECT COUNT(*) FROM intents WHERE request_key LIKE 'codex-recovery:%'
+                 AND state IN ('admitted','confirmed','unknown')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if count == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {expected} durable admissions, saw {count}"
+            );
             thread::sleep(Duration::from_millis(40));
         }
     };
@@ -1378,8 +1604,14 @@ for line in sys.stdin:
     close(recovered);
     if scope == CodexHandoff::Cohort {
         for target in ["manual-release", "explicit-legacy", "held"] {
-            assert!(!f.root.join(format!("attach-{target}")).exists(), "{target} resumed while held");
-            assert!(!f.root.join(format!("sent-{target}")).exists(), "{target} started while held");
+            assert!(
+                !f.root.join(format!("attach-{target}")).exists(),
+                "{target} resumed while held"
+            );
+            assert!(
+                !f.root.join(format!("sent-{target}")).exists(),
+                "{target} started while held"
+            );
         }
         write_stops(false);
     }
@@ -1406,7 +1638,13 @@ for line in sys.stdin:
         assert_eq!(registered, ["changed", "first", "later-page"]);
         return;
     }
-    for target in ["preserve", "quota-reset", "uncertain", "old-interrupt", "manual-release"] {
+    for target in [
+        "preserve",
+        "quota-reset",
+        "uncertain",
+        "old-interrupt",
+        "manual-release",
+    ] {
         let sends = fs::read_to_string(f.root.join(format!("sent-{target}"))).unwrap();
         assert_eq!(sends.lines().count(), 1, "{target}");
         assert!(sends.starts_with("codex-recovery:"));
@@ -1417,31 +1655,55 @@ for line in sys.stdin:
         assert!(params.get("modelProvider").is_none(), "{params}");
         assert_eq!(params["model"], "gpt-fixture", "{params}");
     }
-    for target in ["disabled", "held", "explicit-legacy", "unknown-quota", "pending-question", "legacy-uncertain",
-        "outside-cohort"] {
+    for target in [
+        "disabled",
+        "held",
+        "explicit-legacy",
+        "unknown-quota",
+        "pending-question",
+        "legacy-uncertain",
+        "outside-cohort",
+    ] {
         assert!(!f.root.join(format!("sent-{target}")).exists(), "{target}");
-        assert!(!f.root.join(format!("attach-{target}")).exists(), "{target}");
+        assert!(
+            !f.root.join(format!("attach-{target}")).exists(),
+            "{target}"
+        );
     }
     assert!(!f.root.join("listed").exists());
     assert!(!f.root.join("touched-foreign-project").exists());
     assert_eq!(bindings("foreign-project"), 0);
     assert_eq!(bindings("preserve"), 1);
-    let registrations: usize = db.query_row(
-        "SELECT COUNT(*) FROM intents WHERE request_key='codex-recovery-register:preserve'
-         AND native_receipt IS NOT NULL", [], |r| r.get(0)
-    ).unwrap();
+    let registrations: usize = db
+        .query_row(
+            "SELECT COUNT(*) FROM intents WHERE request_key='codex-recovery-register:preserve'
+         AND native_receipt IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(registrations, 1);
     let ids: Vec<String> = db.prepare(
         "SELECT b.native_session_id FROM intents i JOIN session_bindings b ON b.session_ref=i.target
          WHERE i.request_key LIKE 'codex-recovery:%' AND i.native_receipt IS NOT NULL ORDER BY b.native_session_id",
     ).unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-    assert_eq!(ids, ["manual-release", "old-interrupt", "preserve", "quota-reset"]);
-    let held: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM humanstop_holds h JOIN session_bindings b
+    assert_eq!(
+        ids,
+        ["manual-release", "old-interrupt", "preserve", "quota-reset"]
+    );
+    let held: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM humanstop_holds h JOIN session_bindings b
          ON h.scope_ref='session:'||b.session_ref WHERE b.native_session_id='held'
-         AND h.reason='mcp_stop' AND h.released_at IS NULL)", [], |row| row.get(0),
-    ).unwrap();
-    assert!(held, "legacy release must preserve the explicit Rust session stop");
+         AND h.reason='mcp_stop' AND h.released_at IS NULL)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        held,
+        "legacy release must preserve the explicit Rust session stop"
+    );
 }
 
 #[test]
@@ -1529,7 +1791,10 @@ fn trusted_owner_profiles_bind_all_v1_types_to_legacy_runners() {
             "ahap_env":match kind { "zcode" => serde_json::json!({"AHAP_ZCODE_TRANSPORT":"official-server","AHAP_ZCODE_CREATE_MODEL":"4cc673aa-6c6a-418b-8b91-9e601fef99f6/MiniMax-M3.1-Flash$enabled"}), "codex" => serde_json::json!({"AHAP_CODEX_MODEL":"gpt-6-luna"}), "opencode" => serde_json::json!({"AHAP_OPENCODE_MODEL":"minimax-coding-plan/MiniMax-M3.1-Flash"}), _ => serde_json::json!({}) },"code_home":f.root,"cwd":f.root}});
         fs::write(&f.profile, profile.to_string()).unwrap();
         let opened = scoped_profile::open_owner(&f.profile);
-        assert!(opened.is_ok(), "{kind} must accept its trusted TypeScript runner");
+        assert!(
+            opened.is_ok(),
+            "{kind} must accept its trusted TypeScript runner"
+        );
     }
 }
 
@@ -1563,14 +1828,23 @@ fn scriptless_browser_requires_trusted_executable_exact_binding_and_current_auth
         assert!(accepted(&origin_port));
         for key in env.as_object().unwrap().keys() {
             let mut missing = profile.clone();
-            missing["owner"]["ahap_env"].as_object_mut().unwrap().remove(key);
+            missing["owner"]["ahap_env"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
             assert!(!accepted(&missing), "{kind} accepted missing {key}");
         }
     }
     for (key, value) in [
         ("AHAP_BROWSER_TRANSPORT", "userio"),
-        ("AHAP_BROWSER_CDP_WS_URL", "ws://192.0.2.1:9222/devtools/browser/foreign"),
-        ("AHAP_BROWSER_CDP_WS_URL", "ws://localhost:9222/devtools/page/wrong-endpoint"),
+        (
+            "AHAP_BROWSER_CDP_WS_URL",
+            "ws://192.0.2.1:9222/devtools/browser/foreign",
+        ),
+        (
+            "AHAP_BROWSER_CDP_WS_URL",
+            "ws://localhost:9222/devtools/page/wrong-endpoint",
+        ),
         ("AHAP_BROWSER_CDP_ORIGIN_PORT", "65536"),
         ("AHAP_BROWSER_ACCOUNT_SCOPE", "wrong-scope"),
         ("AHAP_BROWSER_PAGE_ID", "1"),
@@ -1584,9 +1858,12 @@ fn scriptless_browser_requires_trusted_executable_exact_binding_and_current_auth
         assert!(!accepted(&mixed), "accepted {key}");
     }
     for (field, value) in [
-        ("args", json!(["--instance","foreign"])),
+        ("args", json!(["--instance", "foreign"])),
         ("ahap_base_url", json!("http://localhost")),
-        ("executable", json!(fs::canonicalize("/usr/bin/true").unwrap())),
+        (
+            "executable",
+            json!(fs::canonicalize("/usr/bin/true").unwrap()),
+        ),
     ] {
         let mut mixed = profile.clone();
         mixed["owner"][field] = value;
@@ -1597,7 +1874,10 @@ fn scriptless_browser_requires_trusted_executable_exact_binding_and_current_auth
     assert!(!accepted(&stale));
     for mode in [0o600, 0o777] {
         fs::set_permissions(&executable, fs::Permissions::from_mode(mode)).unwrap();
-        assert!(!accepted(&profile), "accepted executable with mode {mode:o}");
+        assert!(
+            !accepted(&profile),
+            "accepted executable with mode {mode:o}"
+        );
     }
 }
 
@@ -1607,13 +1887,22 @@ fn trusted_owner_runner_rejects_process_injection_and_cross_family_environment()
     let script = f.root.join("runner.js");
     fs::write(&script, "// trusted thin adapter runner").unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-    for name in ["NODE_OPTIONS", "LD_PRELOAD", "HOME", "AHAP_HARNESS", "AHAP_BROWSER_PAGE_ID"] {
-        let profile=serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+    for name in [
+        "NODE_OPTIONS",
+        "LD_PRELOAD",
+        "HOME",
+        "AHAP_HARNESS",
+        "AHAP_BROWSER_PAGE_ID",
+    ] {
+        let profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
             "kind":"opencode","principal":"owner","node":"node","instance":"one",
             "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,
             "ahap_base_url":"http://127.0.0.1:3456","ahap_env":{name:"bad"},"code_home":f.root,"cwd":f.root}});
         fs::write(&f.profile, profile.to_string()).unwrap();
-        assert!(scoped_profile::open_owner(&f.profile).is_err(), "must reject {name}");
+        assert!(
+            scoped_profile::open_owner(&f.profile).is_err(),
+            "must reject {name}"
+        );
     }
 }
 
@@ -1630,19 +1919,28 @@ fn trusted_owner_codex_profile_accepts_only_exact_isolation_off() {
             "executable":executable,"ahap_script":script,"ahap_env":env,"code_home":f.root,"cwd":f.root}});
         fs::write(&f.profile, profile.to_string()).unwrap();
     };
-    write_profile(serde_json::json!({"AGENT_HERDER_WORKLOAD_ISOLATION":"off"}), "codex");
+    write_profile(
+        serde_json::json!({"AGENT_HERDER_WORKLOAD_ISOLATION":"off"}),
+        "codex",
+    );
     assert!(
         scoped_profile::open_owner(&f.profile).is_ok(),
         "exact workload-isolation off opt-in must be accepted for codex"
     );
     for bad in ["on", "1", "Off", "off "] {
-        write_profile(serde_json::json!({"AGENT_HERDER_WORKLOAD_ISOLATION":bad}), "codex");
+        write_profile(
+            serde_json::json!({"AGENT_HERDER_WORKLOAD_ISOLATION":bad}),
+            "codex",
+        );
         assert!(
             scoped_profile::open_owner(&f.profile).is_err(),
             "must reject AGENT_HERDER_WORKLOAD_ISOLATION value {bad:?}"
         );
     }
-    write_profile(serde_json::json!({"AGENT_HERDER_WORKLOAD_ISOLATION":"off"}), "zcode");
+    write_profile(
+        serde_json::json!({"AGENT_HERDER_WORKLOAD_ISOLATION":"off"}),
+        "zcode",
+    );
     assert!(
         scoped_profile::open_owner(&f.profile).is_err(),
         "workload-isolation switch stays codex-only"
@@ -1656,12 +1954,15 @@ fn trusted_owner_opencode_ahap_create_start_task_and_read() {
 
 #[test]
 fn trusted_owner_other_ahap_types_use_same_public_create_read_and_restart() {
-    for kind in ["codex", "zcode", "chatgpt", "zai"] { owner_ahap_public_flow(kind); }
+    for kind in ["codex", "zcode", "chatgpt", "zai"] {
+        owner_ahap_public_flow(kind);
+    }
 }
 
 fn owner_ahap_public_flow(kind: &str) {
     use std::io::{BufRead, BufReader, Write};
-    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
     let f = Fixture::new();
     f.migrate_v4();
     let script = f.root.join("adapter.py");
@@ -1721,8 +2022,12 @@ for line in sys.stdin:
         serde_json::from_str::<serde_json::Value>(&line).unwrap()
     };
     let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
-    let wrong = call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"foreign-instance","prompt":"forbidden","request_key":"foreign"}}}));
-    assert_eq!(wrong["result"]["isError"],true,"{wrong}");
+    let wrong = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"foreign-instance","prompt":"forbidden","request_key":"foreign"}}}),
+    );
+    assert_eq!(wrong["result"]["isError"], true, "{wrong}");
     assert!(!f.root.join("sent").exists());
     let create = call(
         &mut input,
@@ -1765,31 +2070,76 @@ for line in sys.stdin:
     assert!(direct.to_string().contains("unsupported"), "{direct}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");
     let mode = if kind == "opencode" { "start" } else { "queue" };
-    let second_args=serde_json::json!({"action":"session","session_ref":session,"message":"secondmarker","mode":mode,"request_key":"second-once"});
-    let second=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":second_args}}));
+    let second_args = serde_json::json!({"action":"session","session_ref":session,"message":"secondmarker","mode":mode,"request_key":"second-once"});
+    let second = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":second_args}}),
+    );
     assert_eq!(second["result"]["resultType"], "task", "{second}");
-    let second_id=second["result"]["taskId"].as_str().unwrap();
-    let second_result=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":32,"method":"tasks/get","params":{"_meta":meta,"taskId":second_id}}));
-    assert_eq!(second_result["result"]["status"],"completed","{second_result}");
-    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(),"11");
-    let duplicate=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":second_args}}));
-    assert_eq!(duplicate["result"]["taskId"],second_id,"{duplicate}");
-    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(),"11");
-    let mut conflicting = second_args.clone(); conflicting["message"]=serde_json::json!("different payload");
-    let conflict=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":conflicting}}));
-    assert_eq!(conflict["result"]["structuredContent"]["code"],"idempotency_conflict","{conflict}");
-    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(),"11");
-    let exported=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"action":"export","session_ref":session,"format":"native"}}}));
-    assert_eq!(exported["result"]["structuredContent"]["complete"],true,"{exported}");
-    let searched=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"_meta":meta,"name":"search","arguments":{"action":"search","query":"secondmarker"}}}));
-    assert_eq!(searched["result"]["structuredContent"]["total_hits"],1,"{searched}");
-    let projects=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"projects"}}}));
-    assert_eq!(projects["result"]["isError"],false,"{projects}");
-    let unknown_args=serde_json::json!({"action":"session","session_ref":session,"message":"unknownmarker","mode":mode,"request_key":"unknown-once"});
-    let unknown=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":unknown_args}}));
-    assert_eq!(unknown["result"]["resultType"],"task","{unknown}");
-    let unknown_task=unknown["result"]["taskId"].as_str().unwrap().to_owned();
-    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(),"111");
+    let second_id = second["result"]["taskId"].as_str().unwrap();
+    let second_result = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":32,"method":"tasks/get","params":{"_meta":meta,"taskId":second_id}}),
+    );
+    assert_eq!(
+        second_result["result"]["status"], "completed",
+        "{second_result}"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let duplicate = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":second_args}}),
+    );
+    assert_eq!(duplicate["result"]["taskId"], second_id, "{duplicate}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let mut conflicting = second_args.clone();
+    conflicting["message"] = serde_json::json!("different payload");
+    let conflict = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":conflicting}}),
+    );
+    assert_eq!(
+        conflict["result"]["structuredContent"]["code"], "idempotency_conflict",
+        "{conflict}"
+    );
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
+    let exported = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"action":"export","session_ref":session,"format":"native"}}}),
+    );
+    assert_eq!(
+        exported["result"]["structuredContent"]["complete"], true,
+        "{exported}"
+    );
+    let searched = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"_meta":meta,"name":"search","arguments":{"action":"search","query":"secondmarker"}}}),
+    );
+    assert_eq!(
+        searched["result"]["structuredContent"]["total_hits"], 1,
+        "{searched}"
+    );
+    let projects = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"projects"}}}),
+    );
+    assert_eq!(projects["result"]["isError"], false, "{projects}");
+    let unknown_args = serde_json::json!({"action":"session","session_ref":session,"message":"unknownmarker","mode":mode,"request_key":"unknown-once"});
+    let unknown = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":unknown_args}}),
+    );
+    assert_eq!(unknown["result"]["resultType"], "task", "{unknown}");
+    let unknown_task = unknown["result"]["taskId"].as_str().unwrap().to_owned();
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
     let task_owned = task.to_owned();
     let session_owned = session.to_owned();
     drop(input);
@@ -1821,29 +2171,67 @@ for line in sys.stdin:
     );
     // Archived test conversations preserve messages and receipts; repeating the
     // exact archive key reads the core receipt instead of a second native call.
-    for archive_id in [201,202] {
-        let archived=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":archive_id,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session_owned,"request_key":"cleanup-once"}}}));
-        assert_eq!(archived["result"]["structuredContent"]["archived"],true,"{archived}");
+    for archive_id in [201, 202] {
+        let archived = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":archive_id,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session_owned,"request_key":"cleanup-once"}}}),
+        );
+        assert_eq!(
+            archived["result"]["structuredContent"]["archived"], true,
+            "{archived}"
+        );
     }
-    assert_eq!(fs::read_to_string(f.root.join("archived")).unwrap(),"1");
-    let unresolved=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":103,"method":"tasks/get","params":{"_meta":meta,"taskId":unknown_task}}));
-    assert_eq!(unresolved["result"]["result"]["structuredContent"]["code"],"outcome_unknown","{unresolved}");
-    assert_eq!(unresolved["result"]["result"]["structuredContent"]["retry"],"forbidden","{unresolved}");
+    assert_eq!(fs::read_to_string(f.root.join("archived")).unwrap(), "1");
+    let unresolved = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":103,"method":"tasks/get","params":{"_meta":meta,"taskId":unknown_task}}),
+    );
+    assert_eq!(
+        unresolved["result"]["result"]["structuredContent"]["code"], "outcome_unknown",
+        "{unresolved}"
+    );
+    assert_eq!(
+        unresolved["result"]["result"]["structuredContent"]["retry"], "forbidden",
+        "{unresolved}"
+    );
     let diagnostic = &unresolved["result"]["result"]["structuredContent"]["browser_diagnostic"];
     match kind {
-        "chatgpt" => assert_eq!(diagnostic, &serde_json::json!({"stage":"wait_route","reason":"wrong_native"})),
-        "zai" => assert_eq!(diagnostic, &serde_json::json!({"stage":"userio_preclick","reason":"route_timeout"})),
+        "chatgpt" => assert_eq!(
+            diagnostic,
+            &serde_json::json!({"stage":"wait_route","reason":"wrong_native"})
+        ),
+        "zai" => assert_eq!(
+            diagnostic,
+            &serde_json::json!({"stage":"userio_preclick","reason":"route_timeout"})
+        ),
         _ => assert!(diagnostic.is_null()),
     }
     assert!(!unresolved.to_string().contains("fixture-do-not-forward"));
-    let replay=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":unknown_args}}));
-    assert_eq!(replay["result"]["taskId"],unknown_task,"{replay}");
-    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(),"111");
-    let stopped=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":session_owned,"request_key":"stop-once"}}}));
-    assert_eq!(stopped["result"]["structuredContent"]["hold"],"active","{stopped}");
-    let blocked=call(&mut input,&mut output,serde_json::json!({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":session_owned,"message":"forbidden after stop","mode":mode,"request_key":"after-stop"}}}));
-    assert_eq!(blocked["result"]["isError"],true,"{blocked}");
-    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(),"111");
+    let replay = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":unknown_args}}),
+    );
+    assert_eq!(replay["result"]["taskId"], unknown_task, "{replay}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
+    let stopped = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":session_owned,"request_key":"stop-once"}}}),
+    );
+    assert_eq!(
+        stopped["result"]["structuredContent"]["hold"], "active",
+        "{stopped}"
+    );
+    let blocked = call(
+        &mut input,
+        &mut output,
+        serde_json::json!({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":session_owned,"message":"forbidden after stop","mode":mode,"request_key":"after-stop"}}}),
+    );
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
     drop(input);
     let _ = reopened.wait();
 }
@@ -1888,12 +2276,24 @@ try:
 finally:
  p.stdin.close();p.wait(timeout=5)
 "#).unwrap();
-    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
-    let result = Command::new("/usr/bin/python3").arg(driver).arg(binary).arg(&f.profile).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert_eq!(fs::read_to_string(f.root.join("trace")).unwrap(), "initialize\n");
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let result = Command::new("/usr/bin/python3")
+        .arg(driver)
+        .arg(binary)
+        .arg(&f.profile)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(f.root.join("trace")).unwrap(),
+        "initialize\n"
+    );
 }
-
 
 #[test]
 fn hung_ahap_read_does_not_block_discovery_or_other_instances() {
@@ -1928,10 +2328,15 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#).unwrap();
         fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        fs::write(
+            &f.profile,
+            serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
             "kind":"chatgpt","principal":"owner","node":"node","instance":format!("isolation-{i}"),
             "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":adapter,
-            "code_home":f.root,"cwd":f.root}}).to_string()).unwrap();
+            "code_home":f.root,"cwd":f.root}})
+            .to_string(),
+        )
+        .unwrap();
     }
     fs::write(hung.root.join("hang"), "").unwrap();
     let driver = hung.root.join("probe-isolation.py");
@@ -1999,12 +2404,23 @@ try:
 finally:
  os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
 "#).unwrap();
-    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
-    let result = Command::new("/usr/bin/python3").env_remove("CODEX_THREAD_ID").arg(driver).arg(binary)
-        .arg(&hung.profile).arg(&healthy.profile).arg(mode).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let result = Command::new("/usr/bin/python3")
+        .env_remove("CODEX_THREAD_ID")
+        .arg(driver)
+        .arg(binary)
+        .arg(&hung.profile)
+        .arg(&healthy.profile)
+        .arg(mode)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
-
 
 #[test]
 fn unavailable_ahap_startup_does_not_block_compat_or_other_instances() {
@@ -2022,16 +2438,25 @@ fn invalid_ahap_startup_frame_is_not_treated_as_transport_unavailability() {
 }
 
 fn ahap_startup_isolation_probe(failure: Option<&str>) {
-    let fixtures = [Fixture::new(), Fixture::new(), Fixture::new(), Fixture::new()];
+    let fixtures = [
+        Fixture::new(),
+        Fixture::new(),
+        Fixture::new(),
+        Fixture::new(),
+    ];
     for (i, f) in fixtures.iter().enumerate() {
         f.migrate_v4();
-        fs::write(f.root.join("startup-mode"), if let Some(mode) = failure.filter(|_| i == 0) {
-            mode
-        } else if i < 2 {
-            "hang"
-        } else {
-            "ready"
-        }).unwrap();
+        fs::write(
+            f.root.join("startup-mode"),
+            if let Some(mode) = failure.filter(|_| i == 0) {
+                mode
+            } else if i < 2 {
+                "hang"
+            } else {
+                "ready"
+            },
+        )
+        .unwrap();
         let adapter = f.root.join("startup-adapter.py");
         fs::write(&adapter, r#"import json,os,subprocess,sys,time
 home=os.environ['HOME'];mode=open(os.path.join(home,'startup-mode')).read()
@@ -2055,10 +2480,15 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'1.0' if mode=='protocol' else '2.0','id':r['id'],'result':v}),flush=True)
 "#).unwrap();
         fs::set_permissions(&adapter, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        fs::write(
+            &f.profile,
+            serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
             "kind":"codex","principal":"owner","node":"node","instance":format!("startup-{i}"),
             "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":adapter,
-            "code_home":f.root,"cwd":f.root}}).to_string()).unwrap();
+            "code_home":f.root,"cwd":f.root}})
+            .to_string(),
+        )
+        .unwrap();
     }
     let driver = fixtures[0].root.join("probe-startup.py");
     fs::write(&driver, r#"import json,os,select,signal,sqlite3,subprocess,sys,time
@@ -2138,14 +2568,27 @@ finally:
  except ProcessLookupError:pass
  p.wait(timeout=5)
 "#).unwrap();
-    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
-    let result = Command::new("/usr/bin/python3").env_remove("CODEX_THREAD_ID").arg(driver).arg(binary)
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let result = Command::new("/usr/bin/python3")
+        .env_remove("CODEX_THREAD_ID")
+        .arg(driver)
+        .arg(binary)
         .arg(failure.unwrap_or("hang"))
-        .args(fixtures.iter().map(|f| &f.profile)).output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        .args(fixtures.iter().map(|f| &f.profile))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     if failure.is_none() {
         for f in &fixtures[..2] {
-            assert_eq!(fs::read_to_string(f.root.join("trace")).unwrap(), "initialize\n");
+            assert_eq!(
+                fs::read_to_string(f.root.join("trace")).unwrap(),
+                "initialize\n"
+            );
         }
     }
 }
@@ -2153,7 +2596,8 @@ finally:
 #[test]
 fn one_core_routes_two_chatgpt_accounts_and_restores_tasks_after_restart() {
     use std::io::{BufRead, BufReader, Write};
-    let a = Fixture::new(); let b = Fixture::new();
+    let a = Fixture::new();
+    let b = Fixture::new();
     for (i, f) in [&a, &b].into_iter().enumerate() {
         f.migrate_v4();
         let script = f.root.join("adapter.py");
@@ -2179,82 +2623,198 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        fs::write(
+            &f.profile,
+            serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
             "kind":"chatgpt","principal":"owner","node":"node","instance":format!("chatgpt-{i}"),
             "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,
-            "code_home":f.root,"cwd":f.root}}).to_string()).unwrap();
+            "code_home":f.root,"cwd":f.root}})
+            .to_string(),
+        )
+        .unwrap();
     }
-    let binary=std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(||env!("CARGO_BIN_EXE_herder_native_stdio").into());
-    let meta=serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"two-profiles","version":"1"}});
-    let mut sessions=Vec::new(); let mut tasks=Vec::new();
-    for restart in [false,true] {
-        for f in [&a, &b] { let _ = fs::remove_file(f.root.join("parent-pid")); }
-        let mut child=Command::new(&binary).env_remove("CODEX_THREAD_ID").arg("--trusted-owner-profile").arg(&a.profile)
-            .arg("--trusted-owner-profile").arg(&b.profile)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
-        let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
-        let mut seq=0;
-        let mut call=|method:&str,mut params:serde_json::Value| {
-            seq+=1;params["_meta"]=meta.clone();
-            writeln!(input,"{}",serde_json::json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params})).unwrap();input.flush().unwrap();
-            let mut line=String::new(); output.read_line(&mut line).unwrap();
-            assert!(!line.is_empty(),"core exited before reply");serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"two-profiles","version":"1"}});
+    let mut sessions = Vec::new();
+    let mut tasks = Vec::new();
+    for restart in [false, true] {
+        for f in [&a, &b] {
+            let _ = fs::remove_file(f.root.join("parent-pid"));
+        }
+        let mut child = Command::new(&binary)
+            .env_remove("CODEX_THREAD_ID")
+            .arg("--trusted-owner-profile")
+            .arg(&a.profile)
+            .arg("--trusted-owner-profile")
+            .arg(&b.profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut seq = 0;
+        let mut call = |method: &str, mut params: serde_json::Value| {
+            seq += 1;
+            params["_meta"] = meta.clone();
+            writeln!(
+                input,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params})
+            )
+            .unwrap();
+            input.flush().unwrap();
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            assert!(!line.is_empty(), "core exited before reply");
+            serde_json::from_str::<serde_json::Value>(&line).unwrap()
         };
-        let discover=call("tools/call",serde_json::json!({"name":"discover","arguments":{"action":"instances"}}));
-        assert_eq!(discover["result"]["structuredContent"]["instances"].as_array().unwrap().len(),2,"{discover}");
-        let implicit=call("tools/call",serde_json::json!({"name":"session","arguments":{"action":"context"}}));
-        assert_eq!(implicit["result"]["structuredContent"]["code"],"self_binding_required","{implicit}");
-        for f in [&a, &b] { assert!(!f.root.join("parent-pid").exists()); }
+        let discover = call(
+            "tools/call",
+            serde_json::json!({"name":"discover","arguments":{"action":"instances"}}),
+        );
+        assert_eq!(
+            discover["result"]["structuredContent"]["instances"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{discover}"
+        );
+        let implicit = call(
+            "tools/call",
+            serde_json::json!({"name":"session","arguments":{"action":"context"}}),
+        );
+        assert_eq!(
+            implicit["result"]["structuredContent"]["code"], "self_binding_required",
+            "{implicit}"
+        );
+        for f in [&a, &b] {
+            assert!(!f.root.join("parent-pid").exists());
+        }
         for i in 0..2 {
             if !restart {
-                let create=call("tools/call",serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":format!("chatgpt-{i}"),"prompt":format!("account-{i}"),"request_key":"same-key"}}));
-                let task=create["result"]["taskId"].as_str().unwrap_or_else(|| panic!("missing create task: {create}")).to_owned();
-                let receipt=call("tasks/get",serde_json::json!({"taskId":task}));
-                assert_eq!(receipt["result"]["status"],"completed","{receipt}");
-                sessions.push(receipt["result"]["result"]["structuredContent"]["create"]["session_ref"].as_str().unwrap().to_owned());tasks.push(task);
-                let deliver=call("tools/call",serde_json::json!({"name":"deliver","arguments":{"action":"session","session_ref":sessions[i],"message":format!("follow-{i}"),"mode":"queue","request_key":"same-deliver-key"}}));
-                assert!(deliver["result"]["taskId"].is_string(),"{deliver}");
+                let create = call(
+                    "tools/call",
+                    serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":format!("chatgpt-{i}"),"prompt":format!("account-{i}"),"request_key":"same-key"}}),
+                );
+                let task = create["result"]["taskId"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("missing create task: {create}"))
+                    .to_owned();
+                let receipt = call("tasks/get", serde_json::json!({"taskId":task}));
+                assert_eq!(receipt["result"]["status"], "completed", "{receipt}");
+                sessions.push(
+                    receipt["result"]["result"]["structuredContent"]["create"]["session_ref"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+                tasks.push(task);
+                let deliver = call(
+                    "tools/call",
+                    serde_json::json!({"name":"deliver","arguments":{"action":"session","session_ref":sessions[i],"message":format!("follow-{i}"),"mode":"queue","request_key":"same-deliver-key"}}),
+                );
+                assert!(deliver["result"]["taskId"].is_string(), "{deliver}");
             } else {
-                let receipt=call("tasks/get",serde_json::json!({"taskId":tasks[i]}));
-                assert_eq!(receipt["result"]["status"],"completed","{receipt}");
+                let receipt = call("tasks/get", serde_json::json!({"taskId":tasks[i]}));
+                assert_eq!(receipt["result"]["status"], "completed", "{receipt}");
             }
-            let read=call("tools/call",serde_json::json!({"name":"session","arguments":{"action":"messages","session_ref":sessions[i]}}));
-            assert_eq!(fs::read_to_string([&a, &b][i].root.join("parent-pid")).unwrap(), child.id().to_string());
-            let rows=read["result"]["structuredContent"]["page"]["messages"].as_array().expect("messages");
-            assert_eq!(rows.len(),2,"{read}");assert_eq!(rows[0]["text"],format!("account-{i}"));assert_eq!(rows[1]["text"],format!("follow-{i}"));
-            let context=call("tools/call",serde_json::json!({"name":"session","arguments":{"action":"context","session_ref":sessions[i]}}));
-            assert_eq!(context["result"]["structuredContent"]["session_ref"],sessions[i],"{context}");
-            assert_eq!(context["result"]["structuredContent"]["address"]["instance"]["instance_id"],format!("chatgpt-{i}"),"{context}");
-            assert_eq!(context["result"]["structuredContent"]["is_self"],false,"{context}");
+            let read = call(
+                "tools/call",
+                serde_json::json!({"name":"session","arguments":{"action":"messages","session_ref":sessions[i]}}),
+            );
+            assert_eq!(
+                fs::read_to_string([&a, &b][i].root.join("parent-pid")).unwrap(),
+                child.id().to_string()
+            );
+            let rows = read["result"]["structuredContent"]["page"]["messages"]
+                .as_array()
+                .expect("messages");
+            assert_eq!(rows.len(), 2, "{read}");
+            assert_eq!(rows[0]["text"], format!("account-{i}"));
+            assert_eq!(rows[1]["text"], format!("follow-{i}"));
+            let context = call(
+                "tools/call",
+                serde_json::json!({"name":"session","arguments":{"action":"context","session_ref":sessions[i]}}),
+            );
+            assert_eq!(
+                context["result"]["structuredContent"]["session_ref"], sessions[i],
+                "{context}"
+            );
+            assert_eq!(
+                context["result"]["structuredContent"]["address"]["instance"]["instance_id"],
+                format!("chatgpt-{i}"),
+                "{context}"
+            );
+            assert_eq!(
+                context["result"]["structuredContent"]["is_self"], false,
+                "{context}"
+            );
         }
         // A session known only to B resolves through the shared registry, including
         // when the first server consulted belongs to A and after an owner restart.
-        let register=call("tools/call",serde_json::json!({"name":"session","arguments":{
-            "action":"register","instance_ref":"chatgpt-1","native_session_id":"only-in-b","request_key":"register-b"
-        }}));
-        let registered=&register["result"]["structuredContent"]["session_ref"];
-        assert!(registered.is_string(),"{register}");
-        let resolve=call("tools/call",serde_json::json!({"name":"session","arguments":{
-            "action":"resolve","harness":"chatgpt","node_ref":"node","native_session_id":"only-in-b"
-        }}));
-        assert_eq!(&resolve["result"]["structuredContent"]["session_ref"],registered,"{resolve}");
-        assert_eq!(resolve["result"]["structuredContent"]["owner"]["instance_ref"],"chatgpt-1");
-        let ambiguous=call("tools/call",serde_json::json!({"name":"session","arguments":{
-            "action":"resolve","harness":"chatgpt","node_ref":"node","native_session_id":"same-native-id"
-        }}));
-        assert_eq!(ambiguous["result"]["structuredContent"]["code"],"ambiguous_native_session","{ambiguous}");
-        let archive=call("tools/call",serde_json::json!({"name":"session","arguments":{"action":"archive","session_ref":sessions[0],"request_key":"archive-first"}}));
-        assert_eq!(archive["result"]["structuredContent"]["archived"],true,"{archive}");
-        assert_eq!(fs::read_to_string(a.root.join("archived")).unwrap(),"1");assert!(!b.root.join("archived").exists());
-        let foreign=call("tools/call",serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":"foreign","prompt":"never","request_key":"forbidden"}}));
-        assert_eq!(foreign["result"]["isError"],true);
-        child.kill().unwrap();let _=child.wait();
+        let register = call(
+            "tools/call",
+            serde_json::json!({"name":"session","arguments":{
+                "action":"register","instance_ref":"chatgpt-1","native_session_id":"only-in-b","request_key":"register-b"
+            }}),
+        );
+        let registered = &register["result"]["structuredContent"]["session_ref"];
+        assert!(registered.is_string(), "{register}");
+        let resolve = call(
+            "tools/call",
+            serde_json::json!({"name":"session","arguments":{
+                "action":"resolve","harness":"chatgpt","node_ref":"node","native_session_id":"only-in-b"
+            }}),
+        );
+        assert_eq!(
+            &resolve["result"]["structuredContent"]["session_ref"], registered,
+            "{resolve}"
+        );
+        assert_eq!(
+            resolve["result"]["structuredContent"]["owner"]["instance_ref"],
+            "chatgpt-1"
+        );
+        let ambiguous = call(
+            "tools/call",
+            serde_json::json!({"name":"session","arguments":{
+                "action":"resolve","harness":"chatgpt","node_ref":"node","native_session_id":"same-native-id"
+            }}),
+        );
+        assert_eq!(
+            ambiguous["result"]["structuredContent"]["code"], "ambiguous_native_session",
+            "{ambiguous}"
+        );
+        let archive = call(
+            "tools/call",
+            serde_json::json!({"name":"session","arguments":{"action":"archive","session_ref":sessions[0],"request_key":"archive-first"}}),
+        );
+        assert_eq!(
+            archive["result"]["structuredContent"]["archived"], true,
+            "{archive}"
+        );
+        assert_eq!(fs::read_to_string(a.root.join("archived")).unwrap(), "1");
+        assert!(!b.root.join("archived").exists());
+        let foreign = call(
+            "tools/call",
+            serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":"foreign","prompt":"never","request_key":"forbidden"}}),
+        );
+        assert_eq!(foreign["result"]["isError"], true);
+        child.kill().unwrap();
+        let _ = child.wait();
     }
 }
 
 fn vibe_owner_profile(f: &Fixture, kind: &str, env: serde_json::Value) -> serde_json::Value {
     let script = f.root.join("vibe-runner.js");
-    fs::write(&script, "// profile validation must never launch this runner").unwrap();
+    fs::write(
+        &script,
+        "// profile validation must never launch this runner",
+    )
+    .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
     serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
         "kind":kind,"principal":"owner","node":"node","instance":format!("{kind}-vibe"),
@@ -2304,8 +2864,14 @@ fn fresh_authorities_do_not_require_a_legacy_migration_snapshot() {
     });
     legacy.migrate_v4();
     added.migrate_v4();
-    Writer::open_file(&legacy.db).unwrap()
-        .put_setting_once("migration:legacy", "quarantine:v1", &snapshot.to_string(), "fixture")
+    Writer::open_file(&legacy.db)
+        .unwrap()
+        .put_setting_once(
+            "migration:legacy",
+            "quarantine:v1",
+            &snapshot.to_string(),
+            "fixture",
+        )
         .unwrap();
     for (fixture, instance) in [(&legacy, "zai-existing"), (&added, "zai-added")] {
         let profile = json!({"database":fixture.db,"gate":fixture.gate,"generation":"generation","owner":{
@@ -2335,12 +2901,21 @@ fn fresh_authorities_do_not_require_a_legacy_migration_snapshot() {
     fs::write(&remote_codex.profile, profile.to_string()).unwrap();
 
     let mut child = Command::new(&binary)
-        .arg("--trusted-owner-profile").arg(&legacy.profile)
-        .arg("--trusted-owner-profile").arg(&added.profile)
-        .arg("--trusted-owner-profile").arg(&remote_codex.profile)
-        .env("AGENT_HERDER_MIGRATION_EPOCH","migration-fixture")
-        .env("AGENT_HERDER_MIGRATION_NEW_AUTHORITIES",r#"[["node","zai-added","generation"],["node","codex-added","generation"]]"#)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        .arg("--trusted-owner-profile")
+        .arg(&legacy.profile)
+        .arg("--trusted-owner-profile")
+        .arg(&added.profile)
+        .arg("--trusted-owner-profile")
+        .arg(&remote_codex.profile)
+        .env("AGENT_HERDER_MIGRATION_EPOCH", "migration-fixture")
+        .env(
+            "AGENT_HERDER_MIGRATION_NEW_AUTHORITIES",
+            r#"[["node","zai-added","generation"],["node","codex-added","generation"]]"#,
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let mut wait = |id, native| {
@@ -2377,17 +2952,35 @@ fn trusted_vibe_profile_accepts_exact_browser_binding_and_isolated_relay() {
             let mut env = safe_vibe_env();
             if isolated {
                 env["AHAP_BROWSER_VIBE_TARGET"] = "server-100".into();
-                env.as_object_mut().unwrap().remove("AGENT_HERDER_VIBE_MAC_SSH_TARGET");
-                env.as_object_mut().unwrap().remove("AGENT_HERDER_VIBE_MAC_NODE_PATH");
-                env.as_object_mut().unwrap().remove("AGENT_HERDER_VIBE_MAC_CLI_PATH");
+                env.as_object_mut()
+                    .unwrap()
+                    .remove("AGENT_HERDER_VIBE_MAC_SSH_TARGET");
+                env.as_object_mut()
+                    .unwrap()
+                    .remove("AGENT_HERDER_VIBE_MAC_NODE_PATH");
+                env.as_object_mut()
+                    .unwrap()
+                    .remove("AGENT_HERDER_VIBE_MAC_CLI_PATH");
                 env["AGENT_HERDER_VIBE_SERVER_CLI_PATH"] = "/tmp/fixture-server-vibe-cli".into();
                 env["AHAP_BROWSER_VIBE_RELAY_PORT"] = "19898".into();
-                env["AHAP_BROWSER_VIBE_STATE_DIR"] = "/tmp/agent-herder-fixture/herder-ci-vibe".into();
+                env["AHAP_BROWSER_VIBE_STATE_DIR"] =
+                    "/tmp/agent-herder-fixture/herder-ci-vibe".into();
             }
-            fs::write(&f.profile, vibe_owner_profile(&f, kind, env.clone()).to_string()).unwrap();
+            fs::write(
+                &f.profile,
+                vibe_owner_profile(&f, kind, env.clone()).to_string(),
+            )
+            .unwrap();
             let opened = scoped_profile::open_owner(&f.profile).unwrap();
             assert_eq!(opened.owner.kind, kind);
-            assert_eq!(opened.owner.ahap_env.get("AHAP_BROWSER_VIBE_SESSION_ID").unwrap(), "session_1");
+            assert_eq!(
+                opened
+                    .owner
+                    .ahap_env
+                    .get("AHAP_BROWSER_VIBE_SESSION_ID")
+                    .unwrap(),
+                "session_1"
+            );
             assert_eq!(opened.owner.ahap_env.len(), env.as_object().unwrap().len());
         }
     }
@@ -2396,16 +2989,30 @@ fn trusted_vibe_profile_accepts_exact_browser_binding_and_isolated_relay() {
 #[test]
 fn trusted_vibe_profile_rejects_missing_binding_before_runner_launch() {
     let f = Fixture::new();
-    for missing in ["AHAP_BROWSER_VIBE_TARGET", "AHAP_BROWSER_VIBE_SESSION_ID", "AHAP_BROWSER_ACCOUNT_SCOPE"] {
+    for missing in [
+        "AHAP_BROWSER_VIBE_TARGET",
+        "AHAP_BROWSER_VIBE_SESSION_ID",
+        "AHAP_BROWSER_ACCOUNT_SCOPE",
+    ] {
         let mut env = safe_vibe_env();
         env.as_object_mut().unwrap().remove(missing);
-        fs::write(&f.profile, vibe_owner_profile(&f, "chatgpt", env).to_string()).unwrap();
-        assert!(scoped_profile::open_owner(&f.profile).is_err(), "missing {missing}");
+        fs::write(
+            &f.profile,
+            vibe_owner_profile(&f, "chatgpt", env).to_string(),
+        )
+        .unwrap();
+        assert!(
+            scoped_profile::open_owner(&f.profile).is_err(),
+            "missing {missing}"
+        );
     }
     let mut env = safe_vibe_env();
     env["AHAP_BROWSER_VIBE_RELAY_PORT"] = "19898".into();
     fs::write(&f.profile, vibe_owner_profile(&f, "zai", env).to_string()).unwrap();
-    assert!(scoped_profile::open_owner(&f.profile).is_err(), "a custom relay needs isolated state");
+    assert!(
+        scoped_profile::open_owner(&f.profile).is_err(),
+        "a custom relay needs isolated state"
+    );
 }
 
 #[test]
@@ -2419,36 +3026,67 @@ fn trusted_vibe_profile_rejects_unsafe_binding_and_ambiguous_transport() {
         ("AHAP_BROWSER_VIBE_RELAY_PORT", "65535"),
         ("AHAP_BROWSER_VIBE_RELAY_PORT", "19888;true"),
         ("AHAP_BROWSER_VIBE_STATE_DIR", "relative/state"),
-        ("AHAP_BROWSER_VIBE_STATE_DIR", "/tmp/agent-herder-fixture/../other"),
-        ("AHAP_BROWSER_VIBE_STATE_DIR", "/tmp/agent-herder-fixture/state;true"),
+        (
+            "AHAP_BROWSER_VIBE_STATE_DIR",
+            "/tmp/agent-herder-fixture/../other",
+        ),
+        (
+            "AHAP_BROWSER_VIBE_STATE_DIR",
+            "/tmp/agent-herder-fixture/state;true",
+        ),
         ("AHAP_BROWSER_ACCOUNT_SCOPE", "not-an-account-hash"),
         ("AHAP_BROWSER_TRANSPORT", "mac-mini"),
     ] {
         let mut env = safe_vibe_env();
         env[name] = value.into();
-        fs::write(&f.profile, vibe_owner_profile(&f, "chatgpt", env).to_string()).unwrap();
-        assert!(scoped_profile::open_owner(&f.profile).is_err(), "invalid {name}");
+        fs::write(
+            &f.profile,
+            vibe_owner_profile(&f, "chatgpt", env).to_string(),
+        )
+        .unwrap();
+        assert!(
+            scoped_profile::open_owner(&f.profile).is_err(),
+            "invalid {name}"
+        );
     }
 }
 
 #[test]
 fn trusted_vibe_profile_keeps_unknown_and_process_environment_rejected() {
     let f = Fixture::new();
-    for name in ["AHAP_BROWSER_VIBE_COMMAND", "AHAP_BROWSER_VIBE_ARGS", "AHAP_BROWSER_VIBE_TOKEN", "NODE_OPTIONS", "HOME", "AHAP_HARNESS"] {
+    for name in [
+        "AHAP_BROWSER_VIBE_COMMAND",
+        "AHAP_BROWSER_VIBE_ARGS",
+        "AHAP_BROWSER_VIBE_TOKEN",
+        "NODE_OPTIONS",
+        "HOME",
+        "AHAP_HARNESS",
+    ] {
         let mut env = safe_vibe_env();
         env[name] = "invalid".into();
         fs::write(&f.profile, vibe_owner_profile(&f, "zai", env).to_string()).unwrap();
-        assert!(scoped_profile::open_owner(&f.profile).is_err(), "must reject {name}");
+        assert!(
+            scoped_profile::open_owner(&f.profile).is_err(),
+            "must reject {name}"
+        );
     }
-    fs::write(&f.profile, vibe_owner_profile(&f, "codex", safe_vibe_env()).to_string()).unwrap();
-    assert!(scoped_profile::open_owner(&f.profile).is_err(), "Vibe keys cannot cross into Codex");
+    fs::write(
+        &f.profile,
+        vibe_owner_profile(&f, "codex", safe_vibe_env()).to_string(),
+    )
+    .unwrap();
+    assert!(
+        scoped_profile::open_owner(&f.profile).is_err(),
+        "Vibe keys cannot cross into Codex"
+    );
 }
 
 #[test]
 fn owner_enrolls_exact_existing_chat_and_revokes_profile_membership_without_native_writes() {
     use std::io::{BufRead, BufReader, Write};
-    let f=Fixture::new();f.migrate_v4();
-    let script=f.root.join("existing-adapter.py");
+    let f = Fixture::new();
+    f.migrate_v4();
+    let script = f.root.join("existing-adapter.py");
     fs::write(&script,r#"import json,os,sys
 home=os.environ['HOME']; native='chatgpt::native~conversation'
 for line in sys.stdin:
@@ -2466,53 +3104,125 @@ for line in sys.stdin:
  else:raise Exception('native writes forbidden in enrollment acceptance: '+m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#).unwrap();
-    fs::set_permissions(&script,fs::Permissions::from_mode(0o600)).unwrap();
-    let mut profile=serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut profile = serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
         "kind":"chatgpt","principal":"owner","node":"node","instance":"chatgpt-existing",
         "executable":fs::canonicalize("/usr/bin/python3").unwrap(),"ahap_script":script,
         "code_home":f.root,"cwd":f.root,"ahap_env":{"AHAP_BROWSER_ACCOUNT_SCOPE":"b".repeat(64)},
         "existing_sessions":[{"request_key":"approve-existing","native_session_id":"chatgpt::native~conversation","account_scope":"b".repeat(64)}]
     }});
-    fs::write(&f.profile,profile.to_string()).unwrap();
-    let binary=env!("CARGO_BIN_EXE_herder_native_stdio");
-    let enroll=||Command::new(binary).args(["--enroll-existing-owner-profile"]).arg(&f.profile)
-        .args(["--request-key","approve-existing"]).output().unwrap();
-    let first=enroll();
-    assert!(first.status.success(),"{}",String::from_utf8_lossy(&first.stderr));
-    let receipt:serde_json::Value=serde_json::from_slice(&first.stdout).unwrap();
-    assert_eq!(receipt["provenance"],"owner-explicit-existing-session");
-    let second=enroll();assert!(second.status.success(),"{}",String::from_utf8_lossy(&second.stderr));
-    assert_eq!(receipt,serde_json::from_slice::<serde_json::Value>(&second.stdout).unwrap());
-    let session=receipt["session_ref"].as_str().unwrap();
-    let read=|expected_visible:bool| {
-        let mut child=Command::new(binary).env_remove("CODEX_THREAD_ID").arg("--trusted-owner-profile").arg(&f.profile)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-        let mut input=child.stdin.take().unwrap();let mut output=BufReader::new(child.stdout.take().unwrap());
-        let meta=serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"enrollment-fixture","version":"1"}});
-        let mut call=|id:u64,name:&str,args:serde_json::Value|{
-            writeln!(input,"{}",serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":args}})).unwrap();input.flush().unwrap();
-            let mut line=String::new();assert!(output.read_line(&mut line).unwrap()>0,"owner core exited before reply");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let binary = env!("CARGO_BIN_EXE_herder_native_stdio");
+    let enroll = || {
+        Command::new(binary)
+            .args(["--enroll-existing-owner-profile"])
+            .arg(&f.profile)
+            .args(["--request-key", "approve-existing"])
+            .output()
+            .unwrap()
+    };
+    let first = enroll();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(receipt["provenance"], "owner-explicit-existing-session");
+    let second = enroll();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(
+        receipt,
+        serde_json::from_slice::<serde_json::Value>(&second.stdout).unwrap()
+    );
+    let session = receipt["session_ref"].as_str().unwrap();
+    let read = |expected_visible: bool| {
+        let mut child = Command::new(binary)
+            .env_remove("CODEX_THREAD_ID")
+            .arg("--trusted-owner-profile")
+            .arg(&f.profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"enrollment-fixture","version":"1"}});
+        let mut call = |id: u64, name: &str, args: serde_json::Value| {
+            writeln!(input,"{}",serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":args}})).unwrap();
+            input.flush().unwrap();
+            let mut line = String::new();
+            assert!(
+                output.read_line(&mut line).unwrap() > 0,
+                "owner core exited before reply"
+            );
             serde_json::from_str::<serde_json::Value>(&line).unwrap()
         };
-        let adoption=call(0,"session",serde_json::json!({"action":"register","instance_ref":"chatgpt-existing",
-            "native_session_id":"chatgpt::native~conversation","request_key":"public-adopt-enrolled"}));
-        assert_eq!(adoption["result"]["isError"],true,"{adoption}");
-        assert_eq!(adoption["result"]["structuredContent"]["code"],"session_provenance_unavailable","{adoption}");
-        let list=call(1,"sessions",serde_json::json!({"action":"list","instance_ref":"chatgpt-existing"}));
-        assert_eq!(list["result"]["structuredContent"]["sessions"].as_array().unwrap().len(),usize::from(expected_visible),"{list}");
-        let messages=call(2,"session",serde_json::json!({"action":"messages","session_ref":session}));
+        let adoption = call(
+            0,
+            "session",
+            serde_json::json!({"action":"register","instance_ref":"chatgpt-existing",
+            "native_session_id":"chatgpt::native~conversation","request_key":"public-adopt-enrolled"}),
+        );
+        assert_eq!(adoption["result"]["isError"], true, "{adoption}");
+        assert_eq!(
+            adoption["result"]["structuredContent"]["code"], "session_provenance_unavailable",
+            "{adoption}"
+        );
+        let list = call(
+            1,
+            "sessions",
+            serde_json::json!({"action":"list","instance_ref":"chatgpt-existing"}),
+        );
+        assert_eq!(
+            list["result"]["structuredContent"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            usize::from(expected_visible),
+            "{list}"
+        );
+        let messages = call(
+            2,
+            "session",
+            serde_json::json!({"action":"messages","session_ref":session}),
+        );
         if expected_visible {
-            assert_eq!(messages["result"]["structuredContent"]["page"]["messages"][0]["text"],"existing request","{messages}");
-        } else {assert_eq!(messages["result"]["isError"],true,"{messages}");}
-        drop(call);drop(input);assert!(child.wait().unwrap().success());
+            assert_eq!(
+                messages["result"]["structuredContent"]["page"]["messages"][0]["text"],
+                "existing request",
+                "{messages}"
+            );
+        } else {
+            assert_eq!(messages["result"]["isError"], true, "{messages}");
+        }
+        drop(call);
+        drop(input);
+        assert!(child.wait().unwrap().success());
     };
     read(true);
-    profile["owner"]["existing_sessions"]=serde_json::json!([]);
-    fs::write(&f.profile,profile.to_string()).unwrap();
+    profile["owner"]["existing_sessions"] = serde_json::json!([]);
+    fs::write(&f.profile, profile.to_string()).unwrap();
     read(false);
-    let log=fs::read_to_string(f.root.join("native-methods")).unwrap();
-    assert!(!log.lines().any(|method|matches!(method,"createSession"|"sendMessage")),"{log}");
-    assert_eq!(Connection::open(&f.db).unwrap().query_row("SELECT count(*) FROM session_bindings",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    let log = fs::read_to_string(f.root.join("native-methods")).unwrap();
+    assert!(
+        !log.lines()
+            .any(|method| matches!(method, "createSession" | "sendMessage")),
+        "{log}"
+    );
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM session_bindings", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }
 
 fn all_approved_enrollment_fixture() -> Fixture {
@@ -2541,11 +3251,13 @@ for line in sys.stdin:
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "#).unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o600)).unwrap();
-    let approvals = ["one", "two", "three"].map(|name| serde_json::json!({
-        "request_key":format!("approve-{name}"),
-        "native_session_id":format!("chatgpt::batch-{name}"),
-        "account_scope":"b".repeat(64),
-    }));
+    let approvals = ["one", "two", "three"].map(|name| {
+        serde_json::json!({
+            "request_key":format!("approve-{name}"),
+            "native_session_id":format!("chatgpt::batch-{name}"),
+            "account_scope":"b".repeat(64),
+        })
+    });
     let profile = serde_json::json!({
         "database":f.db, "gate":f.gate, "generation":"generation",
         "owner":{
@@ -2561,43 +3273,70 @@ for line in sys.stdin:
 }
 
 fn all_approved_receipts(bytes: &[u8]) -> Vec<serde_json::Value> {
-    std::str::from_utf8(bytes).unwrap().lines()
-        .map(|line| serde_json::from_str(line).unwrap()).collect()
+    std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn run_all_approved(f: &Fixture) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-        .arg("--enroll-existing-owner-profile").arg(&f.profile)
-        .arg("--all-approved").output().unwrap()
+        .arg("--enroll-existing-owner-profile")
+        .arg(&f.profile)
+        .arg("--all-approved")
+        .output()
+        .unwrap()
 }
 
 #[test]
 fn owner_enroll_all_reuses_one_adapter_keeps_per_entry_reads_and_exact_replay() {
     let f = all_approved_enrollment_fixture();
     let first = run_all_approved(&f);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     let receipts = all_approved_receipts(&first.stdout);
     assert_eq!(receipts.len(), 3);
     for (receipt, name) in receipts.iter().zip(["one", "two", "three"]) {
         assert_eq!(receipt["request_key"], format!("approve-{name}"));
-        assert_eq!(receipt["native_session_id"], format!("chatgpt::batch-{name}"));
+        assert_eq!(
+            receipt["native_session_id"],
+            format!("chatgpt::batch-{name}")
+        );
         assert_eq!(receipt["provenance"], "owner-explicit-existing-session");
     }
     let first_calls = fs::read_to_string(f.root.join("native-methods")).unwrap();
     let expected = [
-        "initialize:", "init:",
-        "listSessions:", "getSession:chatgpt::batch-one",
-        "listSessions:", "getSession:chatgpt::batch-two",
-        "listSessions:", "getSession:chatgpt::batch-three",
+        "initialize:",
+        "init:",
+        "listSessions:",
+        "getSession:chatgpt::batch-one",
+        "listSessions:",
+        "getSession:chatgpt::batch-two",
+        "listSessions:",
+        "getSession:chatgpt::batch-three",
     ];
     assert_eq!(first_calls.lines().collect::<Vec<_>>(), expected);
     let second = run_all_approved(&f);
-    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
     assert_eq!(all_approved_receipts(&second.stdout), receipts);
     let calls = fs::read_to_string(f.root.join("native-methods")).unwrap();
     assert_eq!(calls.lines().collect::<Vec<_>>(), expected.repeat(2));
-    assert_eq!(Connection::open(&f.db).unwrap().query_row(
-        "SELECT count(*) FROM session_bindings", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM session_bindings", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
 }
 
 #[test]
@@ -2610,20 +3349,43 @@ fn owner_enroll_all_stops_on_first_error_and_resumes_without_duplicate_binding()
     assert_eq!(prior.len(), 1);
     assert_eq!(prior[0]["request_key"], "approve-one");
     let calls = fs::read_to_string(f.root.join("native-methods")).unwrap();
-    assert_eq!(calls.lines().collect::<Vec<_>>(), [
-        "initialize:", "init:", "listSessions:", "getSession:chatgpt::batch-one",
-        "listSessions:", "getSession:chatgpt::batch-two",
-    ]);
-    assert_eq!(Connection::open(&f.db).unwrap().query_row(
-        "SELECT count(*) FROM session_bindings", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "initialize:",
+            "init:",
+            "listSessions:",
+            "getSession:chatgpt::batch-one",
+            "listSessions:",
+            "getSession:chatgpt::batch-two",
+        ]
+    );
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM session_bindings", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
     fs::remove_file(f.root.join("refuse-second")).unwrap();
     let resumed = run_all_approved(&f);
-    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    assert!(
+        resumed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
     let after = all_approved_receipts(&resumed.stdout);
     assert_eq!(after.len(), 3);
     assert_eq!(after[0], prior[0]);
-    assert_eq!(Connection::open(&f.db).unwrap().query_row(
-        "SELECT count(*) FROM session_bindings", [], |r| r.get::<_, i64>(0)).unwrap(), 3);
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM session_bindings", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
 }
 
 #[test]
@@ -2636,8 +3398,11 @@ fn owner_enroll_all_rejects_mixed_selectors_and_empty_approval_before_adapter_op
         vec!["--request-key", "not-approved"],
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-            .arg("--enroll-existing-owner-profile").arg(&f.profile)
-            .args(args).output().unwrap();
+            .arg("--enroll-existing-owner-profile")
+            .arg(&f.profile)
+            .args(args)
+            .output()
+            .unwrap();
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
         assert!(!f.root.join("native-methods").exists());
@@ -2650,8 +3415,14 @@ fn owner_enroll_all_rejects_mixed_selectors_and_empty_approval_before_adapter_op
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
     assert!(!f.root.join("native-methods").exists());
-    assert_eq!(Connection::open(&f.db).unwrap().query_row(
-        "SELECT count(*) FROM session_bindings", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    assert_eq!(
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM session_bindings", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
 
 #[test]
@@ -2662,8 +3433,13 @@ fn owner_enroll_all_flushes_receipt_before_later_native_verification_completes()
     let f = all_approved_enrollment_fixture();
     fs::write(f.root.join("pause-second"), b"fixture").unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-        .arg("--enroll-existing-owner-profile").arg(&f.profile).arg("--all-approved")
-        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        .arg("--enroll-existing-owner-profile")
+        .arg(&f.profile)
+        .arg("--all-approved")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
     let stdout = child.stdout.take().unwrap();
     let (send, receive) = mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -2679,7 +3455,11 @@ fn owner_enroll_all_flushes_receipt_before_later_native_verification_completes()
     let completion = child.wait_with_output().unwrap();
     let (read, line, mut output) = first.expect("first confirmed receipt was not flushed");
     assert!(read.unwrap() > 0);
-    assert!(completion.status.success(), "{}", String::from_utf8_lossy(&completion.stderr));
+    assert!(
+        completion.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completion.stderr)
+    );
     let receipt: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(receipt["request_key"], "approve-one");
     let mut remaining = Vec::new();
@@ -2705,7 +3485,9 @@ fn native_codex_primary_dispatches_resources_and_preserves_advisory_fail_open() 
     native.migrate_v4();
     secondary.migrate_v4();
     let fake = native.root.join("resource-fake-codex");
-    fs::write(&fake, r#"#!/usr/bin/python3
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
 import json,os,sys
 home=os.environ['CODEX_HOME']
 for line in sys.stdin:
@@ -2714,7 +3496,9 @@ for line in sys.stdin:
  with open(os.path.join(home,'resource-native-trace'),'a') as trace:trace.write(r['method']+'\n')
  assert r['method']=='initialize',r['method']
  print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(home)}}),flush=True)
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&native.profile, serde_json::json!({
         "database":native.db,"gate":native.gate,"generation":"generation","owner":{
@@ -2750,24 +3534,52 @@ for line in sys.stdin:
         schema: "v1".into(),
         route: AuthorityRoute::Local,
     };
-    fs::write(resources.join("storage.json"), serde_json::to_vec(&StorageMarker {
-        schema: authority.schema.clone(), storage_id: authority.storage_id.clone(),
-    }).unwrap()).unwrap();
-    fs::set_permissions(resources.join("storage.json"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(
+        resources.join("storage.json"),
+        serde_json::to_vec(&StorageMarker {
+            schema: authority.schema.clone(),
+            storage_id: authority.storage_id.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(
+        resources.join("storage.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     // Match a provisioned installation before either native owner opens it.
     herder::application::delivery_keys::DeliveryKeyRegistry::new(authority.clone()).unwrap();
     let resource = ResourceRef("native-resource-slot".into());
-    registry::register_or_update(&authority, ResourceDescriptor::new(
-        resource.clone(), ResourceScope::Global, ResourceKind::Workspace,
-        "fixture:native-resource".into(), authority.storage_id.0.clone(), None, 0,
-    ), Authorization::Authorized, None).unwrap();
-    let (resource_dir, _) = authority.read_local_resource_marker(&resource, Authorization::Authorized).unwrap();
+    registry::register_or_update(
+        &authority,
+        ResourceDescriptor::new(
+            resource.clone(),
+            ResourceScope::Global,
+            ResourceKind::Workspace,
+            "fixture:native-resource".into(),
+            authority.storage_id.0.clone(),
+            None,
+            0,
+        ),
+        Authorization::Authorized,
+        None,
+    )
+    .unwrap();
+    let (resource_dir, _) = authority
+        .read_local_resource_marker(&resource, Authorization::Authorized)
+        .unwrap();
     let config = native.root.join("process-runtime.json");
-    fs::write(&config, serde_json::json!({
-        "version":1,"node_ref":"local","worker":env!("CARGO_BIN_EXE_herder_process_worker"),
-        "execution_root":native.root.join("executions"),"resources":authority,
-        "administrators":["resource-owner"]
-    }).to_string()).unwrap();
+    fs::write(
+        &config,
+        serde_json::json!({
+            "version":1,"node_ref":"local","worker":env!("CARGO_BIN_EXE_herder_process_worker"),
+            "execution_root":native.root.join("executions"),"resources":authority,
+            "administrators":["resource-owner"]
+        })
+        .to_string(),
+    )
+    .unwrap();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
     let driver = native.root.join("probe-native-resources.py");
     fs::write(&driver, r#"import fcntl,json,os,select,signal,subprocess,sys,time
@@ -2854,10 +3666,20 @@ assert (resource_dir/'owner.json').read_bytes()==preserved_owner
     let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herder_native_stdio")));
-    let result = Command::new("/usr/bin/python3").arg(&driver).arg(binary)
-        .arg(&native.profile).arg(&secondary.profile).arg(&config).arg(&resource_dir)
-        .output().unwrap();
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let result = Command::new("/usr/bin/python3")
+        .arg(&driver)
+        .arg(binary)
+        .arg(&native.profile)
+        .arg(&secondary.profile)
+        .arg(&config)
+        .arg(&resource_dir)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let trace = fs::read_to_string(native.root.join("resource-native-trace")).unwrap();
     assert!(trace.lines().count() >= 3);
     assert!(trace.lines().all(|line| line == "initialize"), "{trace}");
@@ -2871,17 +3693,29 @@ fn isolated_owner_reads_job_after_restart() {
     fs::write(&fixture.profile, profile.to_string()).unwrap();
     let binary = fixture.root.join("herder-installed");
     fs::copy(env!("CARGO_BIN_EXE_herder_native_stdio"), &binary).unwrap();
-    let jobs = JobRegistry::open(JobRegistry::owner_path(&fixture.db, "local-owner", "local", "codex-test")).unwrap();
+    let jobs = JobRegistry::open(JobRegistry::owner_path(
+        &fixture.db,
+        "local-owner",
+        "local",
+        "codex-test",
+    ))
+    .unwrap();
     let job = jobs.start("session-convert", "fixture-key", None).unwrap();
     jobs.update(&job.id, |record| {
         record.state = JobState::Completed;
         record.result = Some(serde_json::json!({"receipt":"fixture-terminal"}));
-    }).unwrap();
+    })
+    .unwrap();
     drop(jobs);
     for _ in 0..2 {
         use std::io::Write;
-        let mut child = Command::new(&binary).arg("--trusted-owner-profile").arg(&fixture.profile)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut child = Command::new(&binary)
+            .arg("--trusted-owner-profile")
+            .arg(&fixture.profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
             "name":"job_get","arguments":{"jobId":job.id}
@@ -2890,7 +3724,10 @@ fn isolated_owner_reads_job_after_restart() {
         let result = child.wait_with_output().unwrap();
         assert!(result.status.success());
         let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
-        assert_eq!(response["result"]["structuredContent"]["job"]["result"]["receipt"], "fixture-terminal", "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"]["job"]["result"]["receipt"], "fixture-terminal",
+            "{response}"
+        );
     }
 }
 
@@ -2932,9 +3769,13 @@ for line in sys.stdin:
     start(&b, "owner-b", &nested);
     let run = |fixture: &Fixture, calls: &[(&str, Value)]| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-            .arg("--trusted-owner-profile").arg(&fixture.profile)
-            .env("AGENT_HERDER_COORDINATION_DB",&database)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            .arg("--trusted-owner-profile")
+            .arg(&fixture.profile)
+            .env("AGENT_HERDER_COORDINATION_DB", &database)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut input = child.stdin.take().unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut values = Vec::new();
@@ -2948,36 +3789,64 @@ for line in sys.stdin:
             }})).unwrap();
             let mut line = String::new();
             output.read_line(&mut line).unwrap();
-            let response: Value = serde_json::from_str(&line).unwrap_or_else(|_|panic!("empty or invalid owner response"));
-            assert_eq!(response["result"]["isError"],false,"{response}");
+            let response: Value = serde_json::from_str(&line)
+                .unwrap_or_else(|_| panic!("empty or invalid owner response"));
+            assert_eq!(response["result"]["isError"], false, "{response}");
             values.push(response["result"]["structuredContent"].clone());
         }
         drop(input);
         assert!(child.wait().unwrap().success());
         values
     };
-    let written = run(&a, &[
-        ("coordination_note_create",json!({"kind":"info","cwd":a.root,"message":"shared","authorSessionId":"owner-a"})),
-        ("project_memory",json!({"action":"write","project":"coord","ifMatch":0,"text":"saved"})),
-    ]);
-    let read = run(&b, &[
-        ("coordination_note_list",json!({"cwd":nested})),
-        ("project_memory",json!({"action":"read","project":"coord"})),
-    ]);
-    assert_eq!(read[0]["notes"],json!([written[0]["note"]]));
-    assert_eq!(read[1],json!({"ok":true,"revision":1,"text":"saved"}));
+    let written = run(
+        &a,
+        &[
+            (
+                "coordination_note_create",
+                json!({"kind":"info","cwd":a.root,"message":"shared","authorSessionId":"owner-a"}),
+            ),
+            (
+                "project_memory",
+                json!({"action":"write","project":"coord","ifMatch":0,"text":"saved"}),
+            ),
+        ],
+    );
+    let read = run(
+        &b,
+        &[
+            ("coordination_note_list", json!({"cwd":nested})),
+            ("project_memory", json!({"action":"read","project":"coord"})),
+        ],
+    );
+    assert_eq!(read[0]["notes"], json!([written[0]["note"]]));
+    assert_eq!(read[1], json!({"ok":true,"revision":1,"text":"saved"}));
 }
 
 #[test]
 fn trusted_extra_owner_profiles_open() {
     let fixture = Fixture::new();
     let executable = fs::canonicalize("/usr/bin/true").unwrap();
-    for kind in ["qoder", "hermes", "fast-agent", "minimax", "minimax-code", "acp", "external-ahap", "external"] {
+    for kind in [
+        "qoder",
+        "hermes",
+        "fast-agent",
+        "minimax",
+        "minimax-code",
+        "acp",
+        "external-ahap",
+        "external",
+    ] {
         let profile = serde_json::json!({"database":fixture.db,"gate":fixture.gate,"generation":"generation",
             "owner":{"kind":kind,"principal":"qa","node":"local","instance":"qa","executable":executable,
             "code_home":fixture.root,"cwd":fixture.root}});
         fs::write(&fixture.profile, profile.to_string()).unwrap();
-        assert!(scoped_profile::open_owner(&fixture.profile).unwrap().owner.is_extra_harness(), "{kind}");
+        assert!(
+            scoped_profile::open_owner(&fixture.profile)
+                .unwrap()
+                .owner
+                .is_extra_harness(),
+            "{kind}"
+        );
     }
 }
 
@@ -2990,38 +3859,92 @@ fn real_codex_owner_archive_and_filtered_readback() {
     let f = Fixture::new();
     f.migrate_v4();
     let executable = fs::canonicalize("/home/roomhacker/.opencodex/bin/codex").unwrap();
-    fs::write(&f.profile, serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
-        "kind":"codex","principal":"archive-qa","node":"local","instance":"codex-qa",
-        "executable":executable,"code_home":home,"cwd":home
-    }}).to_string()).unwrap();
-    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY").unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
+    fs::write(
+        &f.profile,
+        serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+            "kind":"codex","principal":"archive-qa","node":"local","instance":"codex-qa",
+            "executable":executable,"code_home":home,"cwd":home
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let binary = std::env::var_os("HERDER_V1_CANDIDATE_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_herder_native_stdio").into());
     let mut child = Command::new(binary)
-        .arg("--trusted-owner-profile").arg(&f.profile)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}});
     let mut call = |id, name, args: serde_json::Value| {
         writeln!(input,"{}",serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":args}})).unwrap();
         input.flush().unwrap();
-        let mut line = String::new(); output.read_line(&mut line).unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         println!("QA {id} {value}");
-        assert_eq!(value["result"]["isError"],false,"{value}");
+        assert_eq!(value["result"]["isError"], false, "{value}");
         value["result"]["structuredContent"].clone()
     };
-    let registered = call(1,"session",serde_json::json!({"action":"register","instance_ref":"codex-qa","native_session_id":native,"request_key":"archive-qa-register"}));
+    let registered = call(
+        1,
+        "session",
+        serde_json::json!({"action":"register","instance_ref":"codex-qa","native_session_id":native,"request_key":"archive-qa-register"}),
+    );
     let session = registered["session_ref"].as_str().unwrap();
-    let before = call(2,"sessions",serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}));
-    assert!(before["sessions"].as_array().unwrap().iter().any(|row| row["session_ref"]==session));
-    let archive = call(3,"session",serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}));
-    assert_eq!(archive["archived"],true);
-    let again = call(4,"session",serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}));
-    assert_eq!(again,archive);
-    let after = call(5,"sessions",serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}));
-    assert!(!after["sessions"].as_array().unwrap().iter().any(|row| row["session_ref"]==session));
-    let archived = call(6,"sessions",serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all","archived":true}));
-    assert!(archived["sessions"].as_array().unwrap().iter().any(|row| row["session_ref"]==session && row["archived"]==true));
+    let before = call(
+        2,
+        "sessions",
+        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}),
+    );
+    assert!(
+        before["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_ref"] == session)
+    );
+    let archive = call(
+        3,
+        "session",
+        serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}),
+    );
+    assert_eq!(archive["archived"], true);
+    let again = call(
+        4,
+        "session",
+        serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}),
+    );
+    assert_eq!(again, archive);
+    let after = call(
+        5,
+        "sessions",
+        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}),
+    );
+    assert!(
+        !after["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_ref"] == session)
+    );
+    let archived = call(
+        6,
+        "sessions",
+        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all","archived":true}),
+    );
+    assert!(
+        archived["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["session_ref"] == session && row["archived"] == true)
+    );
     drop(input);
     assert!(child.wait().unwrap().success());
 }
@@ -3029,7 +3952,10 @@ fn real_codex_owner_archive_and_filtered_readback() {
 #[test]
 fn codex_cloud_mcp_callback_survives_restart() {
     use serde_json::{Value, json};
-    use std::{io::{BufRead, BufReader, Write}, time::{Duration, Instant}};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        time::{Duration, Instant},
+    };
 
     let fixture = codex_cloud_owner_fixture();
     let config_home = fixture.root.join("config");
@@ -3038,12 +3964,18 @@ fn codex_cloud_mcp_callback_survives_restart() {
     let registry = config_dir.join("codex-cloud-accounts.json");
     fs::create_dir_all(config_dir).unwrap();
     fs::create_dir(&second_home).unwrap();
-    fs::write(&registry, json!([{"name":"account2","codexHome":second_home}]).to_string()).unwrap();
+    fs::write(
+        &registry,
+        json!([{"name":"account2","codexHome":second_home}]).to_string(),
+    )
+    .unwrap();
 
     let codex = fixture.root.join("fake-codex");
     let claude = fixture.root.join("fake-claude");
     for (path, script) in [
-        (&codex, r#"#!/bin/sh
+        (
+            &codex,
+            r#"#!/bin/sh
 [ "$1" = cloud ] || exit 81
 case "${CODEX_HOME##*/}" in
   .codex) account=default; count=3; id=aaaaaaaa ;;
@@ -3092,26 +4024,34 @@ case "$2" in
     printf 'diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n base\n+hello\n' ;;
   *) exit 85 ;;
 esac
-"#),
-        (&claude, r#"#!/bin/sh
+"#,
+        ),
+        (
+            &claude,
+            r#"#!/bin/sh
 [ "$1" = -p ] && [ "$2" = --cloud ] && [ "$3" = session_fixture ] || exit 91
 printf '%s\n' "$6" >> "$CLOUD_FIXTURE/callbacks"
 printf '{"ok":true,"session_id":"session_fixture"}\n'
-"#),
+"#,
+        ),
     ] {
         fs::write(path, script).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let start = || {
         Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-            .arg("--trusted-owner-profile").arg(&fixture.profile)
+            .arg("--trusted-owner-profile")
+            .arg(&fixture.profile)
             .env("HOME", &fixture.root)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("HERDER_CODEX_CLOUD_CLI", &codex)
             .env("HERDER_CLAUDE_WEB_CLI", &claude)
             .env("HERDER_CLAUDE_WEB_CONFIG_DIR", &fixture.root)
             .env("CLOUD_FIXTURE", &fixture.root)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap()
     };
     let mut child = start();
     let mut output = BufReader::new(child.stdout.take().unwrap());
@@ -3125,44 +4065,85 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28",
         "io.modelcontextprotocol/clientCapabilities":{}});
     let listing = send(1, "tools/list", json!({"_meta":meta}));
-    assert!(listing["result"]["tools"].as_array().unwrap().iter()
-        .any(|tool| tool["name"] == "launch_codex_cloud"), "{listing}");
-    let listed = send(2, "tools/call", json!({
-        "_meta":meta, "name":"list_codex_cloud_accounts", "arguments":{}
-    }));
-    assert_eq!(listed["result"]["structuredContent"]["accounts"], json!([
-        {"name":"default","accountIdPrefix":"aaaaaaaa","environmentCount":3},
-        {"name":"account2","accountIdPrefix":"bbbbbbbb","environmentCount":2}
-    ]), "{listed}");
+    assert!(
+        listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "launch_codex_cloud"),
+        "{listing}"
+    );
+    let listed = send(
+        2,
+        "tools/call",
+        json!({
+            "_meta":meta, "name":"list_codex_cloud_accounts", "arguments":{}
+        }),
+    );
+    assert_eq!(
+        listed["result"]["structuredContent"]["accounts"],
+        json!([
+            {"name":"default","accountIdPrefix":"aaaaaaaa","environmentCount":3},
+            {"name":"account2","accountIdPrefix":"bbbbbbbb","environmentCount":2}
+        ]),
+        "{listed}"
+    );
     let launch_args = json!({
         "repo":"https://github.com/owner/project.git", "branch":"main", "attempts":2,
         "prompt":"Tiny test", "name":"cloud test",
         "sender":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_fixture"}
     });
-    let mut launch = |id, arguments| send(id, "tools/call", json!({
-        "_meta":meta, "name":"launch_codex_cloud", "arguments":arguments
-    }));
+    let mut launch = |id, arguments| {
+        send(
+            id,
+            "tools/call",
+            json!({
+                "_meta":meta, "name":"launch_codex_cloud", "arguments":arguments
+            }),
+        )
+    };
     let mut explicit = launch_args.clone();
     explicit["account"] = json!("default");
     let unknown_marker = fixture.root.join("default-unknown");
     fs::write(&unknown_marker, "").unwrap();
     let rejected = launch(3, explicit);
     fs::remove_file(unknown_marker).unwrap();
-    assert_eq!(rejected["result"]["structuredContent"]["code"], "cloud_account_quota_exhausted", "{rejected}");
+    assert_eq!(
+        rejected["result"]["structuredContent"]["code"], "cloud_account_quota_exhausted",
+        "{rejected}"
+    );
 
     fs::write(fixture.root.join("unconfirmed"), "").unwrap();
     let unknown = launch(4, launch_args.clone());
-    assert_eq!(unknown["result"]["structuredContent"]["effect"], "unknown", "{unknown}");
+    assert_eq!(
+        unknown["result"]["structuredContent"]["effect"], "unknown",
+        "{unknown}"
+    );
     fs::remove_file(fixture.root.join("unconfirmed")).unwrap();
-    assert_eq!(fs::read_to_string(fixture.root.join("submissions")).unwrap(), "default\ndefault\n");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("submissions")).unwrap(),
+        "default\ndefault\n"
+    );
 
     let launched = launch(5, launch_args);
-    assert_eq!(launched["result"]["structuredContent"]["taskId"], "task_fixture", "{launched}");
-    assert_eq!(launched["result"]["structuredContent"]["account"], "account2", "{launched}");
-    assert_eq!(fs::read_to_string(fixture.root.join("submissions")).unwrap(), "default\ndefault\ndefault\naccount2\n");
+    assert_eq!(
+        launched["result"]["structuredContent"]["taskId"], "task_fixture",
+        "{launched}"
+    );
+    assert_eq!(
+        launched["result"]["structuredContent"]["account"], "account2",
+        "{launched}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("submissions")).unwrap(),
+        "default\ndefault\ndefault\naccount2\n"
+    );
     let job = || {
-        let raw = Writer::open_file(&fixture.db).unwrap()
-            .get_setting("codex-cloud-v1", "task_fixture").unwrap().unwrap();
+        let raw = Writer::open_file(&fixture.db)
+            .unwrap()
+            .get_setting("codex-cloud-v1", "task_fixture")
+            .unwrap()
+            .unwrap();
         serde_json::from_str::<Value>(&raw).unwrap()
     };
     let wait = |condition: &dyn Fn() -> bool| {
@@ -3193,20 +4174,28 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     child.kill().unwrap();
     child.wait().unwrap();
     let message = fs::read_to_string(callbacks).unwrap();
-    assert_eq!(message, concat!(
-        "[herder callback] Codex cloud test (task_fixture) outcome=completed: finished: Tiny test\n",
-        "Task: https://chatgpt.com/codex/tasks/task_fixture\n",
-        "Account: account2\n",
-        "Diff: 1 file(s), +1/-0\n",
-    ));
-    assert_eq!(fs::read_to_string(fixture.root.join("polls")).unwrap(), "poll\npoll\n");
-    let outbox = Writer::open_file(&fixture.db).unwrap().list_settings("completion-outbox-v1", "").unwrap();
+    assert_eq!(
+        message,
+        concat!(
+            "[herder callback] Codex cloud test (task_fixture) outcome=completed: finished: Tiny test\n",
+            "Task: https://chatgpt.com/codex/tasks/task_fixture\n",
+            "Account: account2\n",
+            "Diff: 1 file(s), +1/-0\n",
+        )
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("polls")).unwrap(),
+        "poll\npoll\n"
+    );
+    let outbox = Writer::open_file(&fixture.db)
+        .unwrap()
+        .list_settings("completion-outbox-v1", "")
+        .unwrap();
     assert_eq!(outbox.len(), 1);
     let receipt: Value = serde_json::from_str(&outbox[0].1).unwrap();
     assert_eq!(receipt["finished"], true);
     assert_eq!(receipt["receipt"]["session_id"], "session_fixture");
 }
-
 
 fn codex_cloud_owner_fixture() -> Fixture {
     let fixture = Fixture::new();
@@ -3231,9 +4220,13 @@ fn codex_cloud_live_account_inventory() {
 
     let fixture = codex_cloud_owner_fixture();
     let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-        .arg("--trusted-owner-profile").arg(&fixture.profile)
+        .arg("--trusted-owner-profile")
+        .arg(&fixture.profile)
         .env_remove("HERDER_CODEX_CLOUD_CLI")
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
     let request = json!({
         "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
@@ -3245,13 +4238,20 @@ fn codex_cloud_live_account_inventory() {
     writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
     let mut line = String::new();
     use std::io::BufRead;
-    std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     let response: Value = serde_json::from_str(&line).unwrap();
-    let accounts = response["result"]["structuredContent"]["accounts"].as_array().expect("account inventory");
+    let accounts = response["result"]["structuredContent"]["accounts"]
+        .as_array()
+        .expect("account inventory");
     assert!(!accounts.is_empty());
     for account in accounts {
-        println!("{} id={} environments={}", account["name"], account["accountIdPrefix"], account["environmentCount"]);
+        println!(
+            "{} id={} environments={}",
+            account["name"], account["accountIdPrefix"], account["environmentCount"]
+        );
     }
 }

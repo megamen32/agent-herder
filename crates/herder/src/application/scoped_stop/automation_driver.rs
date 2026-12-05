@@ -176,16 +176,29 @@ mod tests {
     #[tokio::test]
     async fn shutdown_waits_for_the_running_tick() {
         let tick = Arc::new(BlockingTick::default());
-        let owner = AutomationOwner::new(ConnectionIdentity::new(Caller::Unknown, None), vec![tick.clone()]);
+        let owner = AutomationOwner::new(
+            ConnectionIdentity::new(Caller::Unknown, None),
+            vec![tick.clone()],
+        );
         let (stop, stopped) = oneshot::channel();
         let mut driver = start_until_shutdown(vec![owner], async {
             let _ = stopped.await;
-        }).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), tick.started.notified()).await.unwrap();
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), tick.started.notified())
+            .await
+            .unwrap();
         stop.send(()).unwrap();
-        assert!(tokio::time::timeout(Duration::from_millis(20), &mut driver).await.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut driver)
+                .await
+                .is_err()
+        );
         tick.finish.notify_one();
-        tokio::time::timeout(Duration::from_secs(1), driver).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(1), driver)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(tick.completed.load(Ordering::Relaxed), 1);
     }
 }

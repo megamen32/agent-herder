@@ -35,7 +35,8 @@ pub(crate) struct RecoveryInput {
 
 impl RecoveryInput {
     fn valid(&self) -> bool {
-        valid_label(&self.turn_id) && valid_label(&self.input_item_id)
+        valid_label(&self.turn_id)
+            && valid_label(&self.input_item_id)
             && self.turn_id != self.input_item_id
     }
 }
