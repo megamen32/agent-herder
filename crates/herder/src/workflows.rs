@@ -229,11 +229,17 @@ impl BlockRepository {
     }
 
     pub fn list(&self) -> io::Result<Vec<BlockDefinition>> {
-        self.read()
+        let mut blocks = self.read()?;
+        let builtin = github_wait_ci();
+        if !blocks.iter().any(|block| block.name == builtin.name) {
+            blocks.push(builtin);
+            blocks.sort_by(|left, right| left.name.cmp(&right.name));
+        }
+        Ok(blocks)
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<BlockDefinition>> {
-        Ok(self.read()?.into_iter().find(|item| item.name == name))
+        Ok(self.list()?.into_iter().find(|block| block.name == name))
     }
 
     fn read(&self) -> io::Result<Vec<BlockDefinition>> {
@@ -604,9 +610,6 @@ impl WorkflowApplication {
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
-        if blocks.get("github.waitCI")?.is_none() {
-            blocks.save(github_wait_ci())?;
-        }
         let jobs = Arc::new(JobRegistry::open(
             database.with_extension("workflow-jobs.json"),
         )?);
@@ -1345,13 +1348,13 @@ impl ApplicationPort for WorkflowApplication {
                         Err(_) => Some(Self::error("workflow_store_unavailable")),
                     }
                 }
-                catalog::Request::Workflow(catalog::Workflow::List {}) => self
+                catalog::Request::Workflow(catalog::Workflow::List { .. }) => self
                     .workflows
                     .list()
                     .ok()
                     .map(|workflows| CallToolResult::structured(json!({"workflows": workflows})))
                     .or(Some(Self::error("workflow_store_unavailable"))),
-                catalog::Request::Workflow(catalog::Workflow::Get { name }) => self
+                catalog::Request::Workflow(catalog::Workflow::Get { name, .. }) => self
                     .workflows
                     .get(&name)
                     .ok()
@@ -1362,6 +1365,7 @@ impl ApplicationPort for WorkflowApplication {
                     name,
                     source,
                     signature,
+                    ..
                 }) => match self.blocks.save(BlockDefinition {
                     name,
                     source,
@@ -1370,13 +1374,13 @@ impl ApplicationPort for WorkflowApplication {
                     Ok(block) => Some(CallToolResult::structured(json!({"block": block}))),
                     Err(_) => Some(Self::error("block_compile_failed")),
                 },
-                catalog::Request::Block(catalog::Block::List {}) => self
+                catalog::Request::Block(catalog::Block::List { .. }) => self
                     .blocks
                     .list()
                     .ok()
                     .map(|blocks| CallToolResult::structured(json!({"blocks": blocks})))
                     .or(Some(Self::error("block_store_unavailable"))),
-                catalog::Request::Block(catalog::Block::Get { name }) => self
+                catalog::Request::Block(catalog::Block::Get { name, .. }) => self
                     .blocks
                     .get(&name)
                     .ok()
@@ -1404,14 +1408,14 @@ impl ApplicationPort for WorkflowApplication {
                     .flatten()
                     .map(|job| CallToolResult::structured(json!({"run": job})))
                     .or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id }) => self
+                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => self
                     .jobs
                     .cancel(&run_id)
                     .ok()
                     .flatten()
                     .map(|job| CallToolResult::structured(json!({"run": job})))
                     .or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Trigger { event }) => {
+                catalog::Request::Workflow(catalog::Workflow::Trigger { event, .. }) => {
                     match self.trigger_event(&event) {
                         Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))),
                         Err(code) => Some(Self::error(code)),
@@ -1697,6 +1701,15 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(repository.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn opening_owner_exposes_builtin_block_without_persisting_or_compiling_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&db).unwrap();
+        assert_eq!(app.blocks.get("github.waitCI").unwrap(), Some(github_wait_ci()));
+        assert!(!db.with_extension("blocks.json").exists());
     }
 
     #[test]

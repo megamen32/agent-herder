@@ -46,18 +46,24 @@ fn delivery_schema(mut schema: serde_json::Value) -> serde_json::Value {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobList {
+    #[serde(rename = "instance_ref", skip_serializing_if = "Option::is_none")]
+    pub instance_ref: Option<String>,
     pub limit: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobGet {
+    #[serde(rename = "instance_ref", skip_serializing_if = "Option::is_none")]
+    pub instance_ref: Option<String>,
     pub job_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JobCancel {
+    #[serde(rename = "instance_ref", skip_serializing_if = "Option::is_none")]
+    pub instance_ref: Option<String>,
     pub job_id: String,
 }
 
@@ -634,8 +640,11 @@ pub enum Workflow {
         source: String,
         triggers: Option<Vec<WorkflowTrigger>>,
     },
-    List {},
+    List {
+        instance_ref: Option<String>,
+    },
     Get {
+        instance_ref: Option<String>,
         name: String,
     },
     Run {
@@ -648,9 +657,11 @@ pub enum Workflow {
         run_id: String,
     },
     Cancel {
+        instance_ref: Option<String>,
         run_id: String,
     },
     Trigger {
+        instance_ref: Option<String>,
         event: serde_json::Value,
     },
 }
@@ -659,12 +670,16 @@ pub enum Workflow {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Block {
     Save {
+        instance_ref: Option<String>,
         name: String,
         source: String,
         signature: String,
     },
-    List {},
+    List {
+        instance_ref: Option<String>,
+    },
     Get {
+        instance_ref: Option<String>,
         name: String,
     },
 }
@@ -1485,6 +1500,17 @@ mod tests {
             "run_id":"run"
         })));
     }
+    #[test]
+    fn workflow_catalog_and_jobs_accept_explicit_instance() {
+        let list = json!({"action":"list","instance_ref":"codex-local"});
+        assert!(parses::<Workflow>(list.clone()));
+        assert!(parses::<Block>(list));
+        assert!(parses::<JobList>(json!({"instance_ref":"codex-local"})));
+        let get = json!({"jobId":"job-1","instance_ref":"codex-local"});
+        assert!(parses::<JobGet>(get.clone()));
+        assert!(parses::<JobCancel>(get));
+    }
+
     #[test]
     fn resource_actions_have_separate_strict_shapes() {
         assert!(parses::<Resource>(

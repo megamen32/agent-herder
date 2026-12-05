@@ -304,7 +304,7 @@ impl ScopedTaskServer {
     pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
         self.inner
             .call_application_entry(catalog::Dispatched {
-                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event }),
+                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event, instance_ref: None }),
                 access: catalog::Access::Mutate,
             })
             .await
