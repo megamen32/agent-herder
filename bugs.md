@@ -1,5 +1,24 @@
 # Обнаруженные дефекты
 
+## 2026-12-06 — десять lib-тестов красные на исходном main вне изменений контура «чтение»
+
+- **Симптом.** `cargo test --locked --manifest-path crates/herder/Cargo.toml --lib -- application::` на `a3f0efc1` падает в `lease_queue::tests::concurrent_writers_observe_a_single_holder` (`lease_queue.rs:486`) и во всех 9 тестах `project_release_bridge::reconcile::repair::tests` (`tests.rs:172`, `left: Null, right: 122`).
+- **Воспроизведение.** Чистый `git archive a3f0efc1` в отдельный каталог, обе команды выше: 0 passed / 1 failed и 0 passed / 9 failed без единой правки.
+- **Контекст.** Найдено при прогоне соседних тестов квот. К файлам `lease_queue.rs` и `project_release_bridge/` контур не прикасался. Похоже на зависимость от локальной среды (repair-тесты ждут запись 122 в journal). Чинить отдельно.
+
+## 2026-12-05 — create не сохраняет отправителя: у сессий нет родителя
+
+- **Симптом.** В боевом `state.db` у всех 451 привязки `lineage.sender_ref` и `lineage.parent_ref` пусты; в `settings` 27 записей `created_by`, и ни в одной не заполнены `created_by_session`/`parent_session`. `sessions list` и `watch scope=mine` поэтому не могут показать родителя созданной хердером сессии.
+- **Воспроизведение.** Копия боевого `state.db` (только чтение): `select count(*) from settings where setting_key='created_by' and value_json like '%"created_by_session":{%'` → 0.
+- **Причина.** `crates/herder/src/application/scoped_stop/create_prompt.rs:267` берёт `authority.caller_session()`, а на ingress ведущих self-binding пуст (`owner_launch.rs:1222-1227`), поэтому `record_attribution(…, None, …)` пишет null. Явный `sender` из `create` в атрибуцию не попадает.
+- **Контекст.** Найдено в контуре «чтение» (список сессий). Это мутация на пути `create`, вне контура; исправление — одна строка в `create_prompt.rs` (брать `sender` из запроса, когда `caller_session` пуст).
+
+## 2026-12-05 — clippy -D warnings и cargo fmt красные на исходном main
+
+- **Симптом.** `cargo clippy --locked --manifest-path crates/herder/Cargo.toml --lib -- -D warnings` на `a3f0efc1` останавливается на 125 ошибках в 60+ файлах (`scoped_stop.rs`, `create_task.rs`, `ahap.rs`, `remote_controller.rs`…). `cargo fmt --check` переписывает 6 файлов без моих правок.
+- **Воспроизведение.** Обе команды на чистом `a3f0efc1`; в `.github/workflows/fleet-session.yml` шага clippy/fmt нет — гейт только `cargo build --locked`.
+- **Контекст.** Clippy 1.96 строже той версии, на которой писался код. Правки контура «чтение» не добавили ни одного замечания (проверено: 0 попаданий на добавленных строках). Чинить массово — отдельная задача, не смешивать с функциональными правками.
+
 ## 2026-11-28: scoped tools/list на follower GPTAdmin не видит локальный child
 
 - **Симптом.** Автозапуск Agent Herder на server100 проходил initialize, но tools/list возвращал `child schema owner unavailable` с `peer destination does not own the requested local executor`. Установленный GPTAdmin: build1180, commit61ce0778, режим owner_local; server100 follower, writer44.

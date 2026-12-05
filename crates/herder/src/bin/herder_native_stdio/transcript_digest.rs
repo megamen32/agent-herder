@@ -11,6 +11,7 @@ pub(super) struct Records {
     model: Option<String>,
     event: Option<&'static str>,
     finished: Option<i64>,
+    boundary: bool,
     malformed: usize,
     tools: usize,
     errors: usize,
@@ -69,6 +70,7 @@ impl Records {
         };
         if let Some(event) = event {
             self.event = Some(event);
+            self.boundary = true;
             self.failure = (event == "failed").then(|| {
                 herder::application::provider_failure::describe(
                     payload
@@ -163,6 +165,12 @@ pub(super) fn parse(bytes: &[u8]) -> Records {
         }
     }
     records
+}
+impl Records {
+    /// True once the parsed window holds a turn boundary (start or end event).
+    pub(super) fn boundary_seen(&self) -> bool {
+        self.boundary
+    }
 }
 /// Read-only watch projection over the same parsed native records as export.
 pub(super) fn observation(bytes: &[u8], raw: &Value, status: &str) -> Value {
