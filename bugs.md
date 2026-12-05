@@ -1,5 +1,17 @@
 # Обнаруженные дефекты
 
+## 2026-12-06 — `cargo test` крейта herder ничего не запускает: один тестовый файл не компилируется
+
+- **Симптом.** `cargo test --manifest-path crates/herder/Cargo.toml` на main (a3f0efc1) обрывается на компиляции: `error[E0432]: unresolved import herder::adapters::zcode::app_server` в `tests/zcode_app_server_protocol.rs`; `--no-fail-fast` не помогает.
+- **Воспроизведение.** Команда выше в чистом дереве a3f0efc1. Обход — перечислить цели: `cargo test --lib --test <имя>…` без этого файла.
+- **Контекст.** Найдено на гейте стадии 4.1 контура «допуск». На этой машине до правки (a3f0efc1) падают ещё 29 тестов herder, у herder-http `launcher`, `panel_chats`, `settings_owner` («untrusted scoped gate» в фикстуре); `herder-compat` не собирается («failed to get futures-util»); `cargo clippy --all-targets -- -D warnings` даёт 140 ошибок.
+
+## 2026-12-06 — `configure set_session` с корректной моделью отвечает `settings_update_unconfirmed`
+
+- **Симптом.** На codex 0.170.0 `configure{action:set_session, settings:{model:<модель из каталога>}}` ждёт 20 с и возвращает `settings_update_unconfirmed` / `effect:unknown`; модель вне каталога даёт `unsupported_model`.
+- **Воспроизведение.** Dev-инстанс с настоящим codex: боевой бинарарий 6d6386d5 и сборка стадии 4.1 ведут себя одинаково (подтверждение `thread/settings/updated` не приходит).
+- **Контекст.** Найдено при проверке того, что общий цикл `model/list` (`settings.rs`) не меняет поведение `configure`.
+
 ## 2026-12-05 — сканер колбэков монополизирует общий читатель Codex (причина «No current model catalog available»)
 
 - **Симптом.** `discover models(instance_ref=codex-local)` и `sessions inventory` (секция `runtime`) в бою отвечают «No current model catalog available» / `complete:false` за 13–27 мс, хотя `model/list` с нового соединения отдаёт 511 моделей за 6 страниц (~120 мс).
