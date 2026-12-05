@@ -159,15 +159,12 @@ impl ServerHandler for MultiOwner {
         if request.name.as_ref() == "watch" {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
-        if self.bindings.len() == 1
-            || matches!(
-                request.name.as_ref(),
-                "accounts" | "create"
-            )
-        {
+        let args = request.arguments.as_ref();
+        let cloud_create = request.name.as_ref() == "create"
+            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("cloud");
+        if self.bindings.len() == 1 || request.name.as_ref() == "accounts" || cloud_create {
             return self.primary().server.call_tool(request, ctx).await;
         }
-        let args = request.arguments.as_ref();
         let queue = request.name.as_ref() == "session"
             && args
                 .and_then(|a| a.get("action"))
