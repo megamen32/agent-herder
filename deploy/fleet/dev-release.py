@@ -9,25 +9,25 @@ writes current or a systemd drop-in directly.
 from __future__ import annotations
 
 import argparse
-import fcntl
-import importlib
-import importlib.util
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import subprocess
 import sys
 import time
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-BUILD = ROOT / "deploy/fleet/build-release-candidate.py"
-ROLLOUT = ROOT / "deploy/fleet/rollout-node.py"
-CANDIDATE_GATE = ROOT / "tests/native/candidate_release_gate.py"
+RUST_BUILD = ROOT / "deploy/fleet/build-rust-http.py"
+RUST_CHECK = ROOT / "deploy/fleet/check-rust-http.py"
+RUST_ROLLOUT = ROOT / "deploy/fleet/rollout-rust-http.py"
 DEFAULT_CATALOG = Path(os.environ.get("AGENT_HERDER_DEV_FLEET_DIR", str(Path.home() / "agents-projects/.fleet-candidate"))).expanduser()
 DEFAULT_STATE = Path(os.environ.get("AGENT_HERDER_DEV_RELEASE_STATE", str(Path.home() / ".local/state/agent-herder/dev-releases"))).expanduser()
+DEFAULT_OWNER_PROFILES = [
+    Path.home() / "herder-artifacts/installed-v1/herder-owner-home/authority/profile-process-leases-native-3b1169868914-d16539f44e0e9f35af4f.json",
+    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/zcode-install13/herder-owner-home/authority/profile-process-leases-dbfdf4cdac41-eecbbdaaca3f87bf34c8.json",
+    Path.home() / "herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/browser-profile-stage/herder-owner-home/authority/profile-browser-diagnostic-a7fbc548-chatgpt.json",
+]
 
 
 def full_sha(repo: Path, value: str | None) -> str:
@@ -59,26 +59,6 @@ def candidate_path(catalog: Path, sha: str) -> Path:
     return catalog / "releases" / sha
 
 
-def receipt_path(catalog: Path, sha: str) -> Path:
-    return catalog / "ci-receipts" / f"{sha}.json"
-
-
-def release_dropin(unit: str) -> Path:
-    if not unit.endswith(".service") or "/" in unit or ".." in unit:
-        raise ValueError("unit must be a plain systemd .service name")
-    return Path.home() / ".config/systemd/user" / f"{unit}.d/10-release-exec.conf"
-
-
-def load_rollout_node():
-    sys.path.insert(0, str(ROLLOUT.parent))
-    spec = importlib.util.spec_from_file_location("agent_herder_rollout_node", ROLLOUT)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("rollout_node_import_unavailable")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def run_command(command: list[str], label: str, state_dir: Path, apply: bool) -> int:
     state_dir.mkdir(parents=True, exist_ok=True)
     log = state_dir / f"{int(time.time())}-{label}.log"
@@ -93,85 +73,56 @@ def run_command(command: list[str], label: str, state_dir: Path, apply: bool) ->
 
 
 def build_command(args: argparse.Namespace, sha: str) -> list[str]:
-    command = [sys.executable, str(BUILD), "--sha", sha, "--catalog", str(args.catalog)]
-    if args.skip_zcode:
-        command.append("--skip-zcode")
-    if args.codex_bin:
-        command.extend(["--codex-bin", args.codex_bin])
-    if args.opencode_bin:
-        command.extend(["--opencode-bin", args.opencode_bin])
-    if args.skip_build:
-        command.append("--skip-build")
-    return command
+    if not args.rust_binary:
+        raise RuntimeError("--rust-binary is required for rust-http build")
+    return [sys.executable, str(RUST_BUILD), "--binary", str(args.rust_binary),
+            "--catalog", str(args.catalog), "--source-sha", sha, "--port", str(args.port)]
 
 
 def green_command(args: argparse.Namespace, sha: str) -> list[str]:
-    codex = args.codex_bin or shutil.which("codex") or "codex"
-    opencode = args.opencode_bin or str(Path.home() / ".npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe")
-    return [sys.executable, str(CANDIDATE_GATE), str(candidate_path(args.catalog, sha)), sha,
-            str(Path(codex).resolve()) if Path(codex).exists() else codex,
-            str(Path(opencode).resolve()) if Path(opencode).exists() else opencode,
-            str(receipt_path(args.catalog, sha)),
-            *(('--skip-zcode',) if args.skip_zcode else ())]
+    return [sys.executable, str(RUST_CHECK), str(candidate_path(args.catalog, sha))]
 
 
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
     if not args.release_proof:
         raise RuntimeError("--release-proof is required for promote")
-    return [sys.executable, str(ROLLOUT), "--release-proof", str(args.release_proof), "--fleet-dir", str(args.catalog),
-            "--unit", args.unit, "--kind", "owner", "--sha", sha, "--previous-sha", previous,
-            "--port", str(args.port), "--restart-cmd", args.restart_cmd]
-
-
-def rollback_candidates(catalog: Path, current: str) -> list[Path]:
-    return sorted(catalog.glob(f"node-config-before-{current[:8]}*.json"), key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    public_origin_args = ["--public-origin", args.public_origin] if args.public_origin else []
+    command = [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
+            "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
+            "--previous-sha", previous, "--port", str(args.port),
+            *public_origin_args,
+            "--restart-cmd", args.restart_cmd,
+            *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
+            "--apply"]
+    return command
 
 
 def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
     blue = config_sha(args.catalog) or current_sha(args.catalog)
     if not blue or len(blue) != 40:
         raise RuntimeError("rollback_current_revision_unknown")
-    backups = rollback_candidates(args.catalog, blue)
-    if not backups:
-        raise RuntimeError(f"rollback_snapshot_missing:{blue[:8]}")
-    backup = backups[0]
+    receipt_path = args.catalog / "ci-receipts" / f"{blue}.rust.json"
+    if not receipt_path.is_file():
+        raise RuntimeError("rust_rollout_receipt_missing")
+    receipt = json.loads(receipt_path.read_text())
+    if receipt.get("state") != "completed" or receipt.get("sha") != blue:
+        raise RuntimeError("rust_rollout_receipt_invalid")
+    backup = Path(receipt["backup"]) / "node-config.json"
     document = json.loads(backup.read_text())
     target = document.get("sourceSha")
-    if not isinstance(target, str) or len(target) != 40 or target == blue:
+    if (document.get("runtime") != "rust-http" or not isinstance(target, str)
+            or len(target) != 40 or target == blue or any(c not in "0123456789abcdef" for c in target)
+            or backup.parent != args.catalog / "rollback" / f"{target}-before-{blue[:8]}"):
         raise RuntimeError("rollback_snapshot_invalid")
     release = candidate_path(args.catalog, target)
     if not release.is_dir():
         raise RuntimeError(f"rollback_release_missing:{target[:8]}")
-    snapshot = release_dropin(args.unit).with_name(f"10-release-exec.conf.rollback-{blue}.json")
-    return {"blue": blue, "rollbackTo": target, "configBackup": str(backup), "dropinSnapshot": str(snapshot) if snapshot.is_file() else None, "release": str(release), "unit": args.unit}
+    return {"blue": blue, "rollbackTo": target, "configBackup": str(backup), "release": str(release), "unit": args.unit}
 
 
 def apply_rollback(args: argparse.Namespace, plan: dict[str, Any]) -> int:
-    if not args.release_proof:
-        raise RuntimeError("--release-proof is required for rollback")
-    rollout = load_rollout_node()
-    gate_module = importlib.import_module("release_gate")
-    lock_path = args.catalog / ".dev-release.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        if (config_sha(args.catalog) or current_sha(args.catalog)) != plan["blue"]:
-            raise RuntimeError("rollback_live_revision_changed")
-        gate = gate_module.ReleaseGate(str(args.release_proof), target={"fleetDir": str(args.catalog.resolve()), "unit": args.unit})
-        with gate:
-            gate.compare_cleanup_revision(args.catalog / "node-config.json", [plan["blue"], plan["rollbackTo"]])
-            rollout.restore_install(args.catalog, args.catalog / "node-config.json", Path(plan["configBackup"]), plan["blue"], plan["rollbackTo"],
-                                    release_dropin(args.unit), Path(plan["dropinSnapshot"]) if plan["dropinSnapshot"] else None,
-                                    shlex.split(args.restart_cmd))
-            gate.compare_revision(args.catalog / "node-config.json", plan["rollbackTo"])
-    after = config_sha(args.catalog) or current_sha(args.catalog)
-    if after != plan["rollbackTo"]:
-        raise RuntimeError("rollback_readback_mismatch")
-    args.state_dir.mkdir(parents=True, exist_ok=True)
-    receipt = args.state_dir / f"rollback-{int(time.time())}.json"
-    receipt.write_text(json.dumps({**plan, "result": "rollback_green", "after": after}, indent=2) + "\n")
-    print(json.dumps({"state": "rollback_green", "from": plan["blue"], "to": after, "receipt": str(receipt)}))
-    return 0
+    command = promote_command(args, plan["rollbackTo"], plan["blue"])
+    return run_command(command, "rollback", args.state_dir, True)
 
 
 def status(args: argparse.Namespace) -> int:
@@ -190,7 +141,8 @@ def status(args: argparse.Namespace) -> int:
         staged = [path for path in (args.catalog / "releases").glob("*") if path.is_dir() and path.name not in {blue, rollback_target}]
         if staged:
             green = sorted(staged, key=lambda path: path.stat().st_mtime_ns, reverse=True)[0].name
-    result: dict[str, Any] = {"blue": {"sha": blue, "release": str(candidate_path(args.catalog, blue)) if blue else None},
+    result: dict[str, Any] = {"runtime": args.runtime,
+                              "blue": {"sha": blue, "release": str(candidate_path(args.catalog, blue)) if blue else None},
                               "green": {"sha": green, "release": str(candidate_path(args.catalog, green)) if green else None},
                               "unit": args.unit, "port": args.port}
     if blue:
@@ -205,15 +157,19 @@ def status(args: argparse.Namespace) -> int:
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument("--catalog", type=Path, default=DEFAULT_CATALOG)
+    root.add_argument("--runtime", choices=("rust-http",), default="rust-http")
+    root.add_argument("--rust-binary", type=Path)
     root.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     root.add_argument("--unit", default="agent-herder.service")
     root.add_argument("--port", type=int, default=18787)
+    root.add_argument("--public-origin")
     root.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     root.add_argument("--release-proof", type=Path)
     root.add_argument("--codex-bin", default="")
     root.add_argument("--opencode-bin", default="")
     root.add_argument("--apply", action="store_true")
     root.add_argument("--skip-zcode", action="store_true")
+    root.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append", default=[])
     sub = root.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
     build = sub.add_parser("build"); build.add_argument("--sha"); build.add_argument("--skip-build", action="store_true")

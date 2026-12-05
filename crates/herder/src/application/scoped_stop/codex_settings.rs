@@ -40,33 +40,51 @@ impl ScopedAuthority {
     }
 }
 
-pub(super) fn submit<C: BoundedNativeHandoff>(
-    writer: &Writer,
-    b: &ReceiptBinding<'_>,
-    plan: DispatchPlan,
-    message: SendPayload<'_>,
-    now: &str,
+/// Decide the turn settings from the adapter's live session state. It runs
+/// outside the canonical gate because it reads the adapter, and a slow adapter
+/// must not postpone an unrelated session.
+pub(super) fn decide<C: BoundedNativeHandoff>(
     control: &C,
-) -> Result<Result<Admission, SubmitError>, GateError> {
-    use crate::domain::turn_settings::{decide, suggest};
-    let current = match control.current_turn_settings(&plan.target) {
-        Ok(current) => current,
-        Err(error) => return Ok(Err(error)),
-    };
+    target: &crate::domain::address::SessionAddress,
+    message: SendPayload<'_>,
+) -> Result<crate::domain::turn_settings::Decision, SubmitError> {
+    use crate::domain::turn_settings::{decide as decide_settings, suggest};
+    let current = control.current_turn_settings(target)?;
     let explicit = message.settings.cloned().unwrap_or_default();
     let (policy, class) = suggest(message.text);
-    let decision = decide(&explicit, &current, &policy, class);
+    Ok(decide_settings(&explicit, &current, &policy, class))
+}
+
+pub(super) fn save_decision(
+    writer: &Writer,
+    b: &ReceiptBinding<'_>,
+    decision: &crate::domain::turn_settings::Decision,
+    now: &str,
+) -> Result<(), GateError> {
     save(
         writer,
         b.intent_id,
         "codex.turn_decision",
         &json!(decision),
         now,
-    )?;
-    let mut payload = message;
-    payload.decision = Some(&decision.settings);
-    let outcome = control.submit_bounded_payload(plan, payload, &RequestKey(b.request_key.into()));
-    Ok(outcome)
+    )
+}
+
+/// Record the mode the adapter actually accepted for this operation, so the
+/// receipt reports the effective contract instead of the requested guess.
+pub(super) fn record_delivery_mode(
+    writer: &Writer,
+    intent: &str,
+    mode: crate::domain::adapter::SendMode,
+    now: &str,
+) -> Result<(), GateError> {
+    save(
+        writer,
+        intent,
+        "codex.delivery_mode",
+        &json!(mode.as_str()),
+        now,
+    )
 }
 
 pub(super) fn stored_decision(

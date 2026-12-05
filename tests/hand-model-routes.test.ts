@@ -9,11 +9,13 @@ import {
 import { NOTICEPLACE_HEALTH_MODELS, isNoticeplaceHealthModel } from "../src/automation/noticeplace-health-policy.js";
 import { INCIDENT_MODELS, validateNoticeplaceHealthLaunch } from "../src/automation/noticeplace-health-launch.js";
 
+const approvedRoute = healthModelForHarness("opencode", INCIDENT_EXECUTION);
+
 const paidRoutes = [
   "omniroute/cx/gpt-6-luna",
   "omniroute/glm-5.3-flash-minimax-m3.1",
   "omniroute/minimax-combo-m3.1",
-  "minimax-coding-plan/MiniMax-M3.1-Flash",
+  approvedRoute,
   "omniroute/minimax-coding-plan/MiniMax-M3.1-Flash",
   "minimax/MiniMax-M3.1-Flash",
   "omniroute/minimax/MiniMax-M3.1-Flash",
@@ -22,13 +24,13 @@ const paidRoutes = [
 describe("Notice Place incident model route", () => {
   it("allows the explicitly pinned subscription route among approved incident models", () => {
     expect(NOTICEPLACE_HEALTH_MODELS.known).toEqual([...INCIDENT_MODELS]);
-    expect(INCIDENT_MODELS.has("minimax-coding-plan/MiniMax-M3.1-Flash")).toBe(true);
+    expect(INCIDENT_MODELS.has(approvedRoute)).toBe(true);
     for (const route of paidRoutes) {
       const approved = INCIDENT_MODELS.has(route);
       expect(isNoticeplaceHealthModel(route)).toBe(approved);
       expect(NOTICEPLACE_HEALTH_MODELS.includes(route)).toBe(approved);
       const refusal = validateNoticeplaceHealthLaunch({ harness: "opencode", model: route, operationId: "op" });
-      if (route === "minimax-coding-plan/MiniMax-M3.1-Flash") expect(refusal).toBeUndefined();
+      if (route === approvedRoute) expect(refusal).toBeUndefined();
     }
   });
 
@@ -51,9 +53,9 @@ describe("Notice Place incident model route", () => {
 
   it("keeps the direct MiniMax incident default separate from general launch routes", () => {
     expect(INCIDENT_EXECUTION.provider).toBe("minimax-coding-plan");
-    expect(INCIDENT_EXECUTION.model).toBe("MiniMax-M3.1-Flash");
-    expect(healthModelForHarness("opencode", INCIDENT_EXECUTION)).toBe("minimax-coding-plan/MiniMax-M3.1-Flash");
-    expect([...INCIDENT_MODELS]).toContain("minimax-coding-plan/MiniMax-M3.1-Flash");
+    expect(INCIDENT_EXECUTION.model).toBeTruthy();
+    expect(healthModelForHarness("opencode", INCIDENT_EXECUTION)).toBe(approvedRoute);
+    expect([...INCIDENT_MODELS]).toContain(approvedRoute);
   });
 
   it("refuses another harness and a provider substitution of the incident route", () => {

@@ -8,11 +8,17 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    collections::HashMap,
+    ffi::OsStr,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
+
+const CLOUD_SESSION_NOT_FOUND: &str = "cloud_session_not_found";
+static SESSION_PROFILE_CACHE: OnceLock<Mutex<HashMap<(String, String), PathBuf>>> = OnceLock::new();
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -21,26 +27,75 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn config_dirs_from_env(value: Option<&OsStr>, fallback: &Path) -> Vec<PathBuf> {
+    let configured = value
+        .map(|raw| {
+            raw.to_string_lossy()
+                .split(':')
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from)
+                .collect::<Vec<_>>()
+        })
+        .filter(|dirs| !dirs.is_empty());
+    configured.unwrap_or_else(|| vec![fallback.to_path_buf()])
+}
+
+fn session_not_found_error(session: &str, output: &[u8]) -> Option<ParentSinkError> {
+    let receipt: Value = serde_json::from_slice(output).ok()?;
+    (receipt["ok"] == false
+        && receipt["session_id"] == session
+        && receipt["error"].as_str() == Some("Request not allowed"))
+    .then(|| ParentSinkError {
+        code: CLOUD_SESSION_NOT_FOUND,
+        retry_at: None,
+        message: "Request not allowed".into(),
+    })
+}
+
 pub fn parse_usage_reset(message: &str) -> Option<u64> {
     let lower = message.to_ascii_lowercase();
-    if !["usage limit", "rate limit", "ratelimit", "quota"].iter().any(|marker| lower.contains(marker)) {
+    if !["usage limit", "rate limit", "ratelimit", "quota"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
         return None;
     }
-    if let Some(seconds) = lower.split("retry-after:").nth(1)
+    if let Some(seconds) = lower
+        .split("retry-after:")
+        .nth(1)
         .and_then(|value| value.split_whitespace().next())
-        .and_then(|value| value.parse::<u64>().ok()) {
-        return Some(now_ms().saturating_add(seconds.saturating_mul(1_000)).saturating_add(3_000));
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Some(
+            now_ms()
+                .saturating_add(seconds.saturating_mul(1_000))
+                .saturating_add(3_000),
+        );
     }
-    for marker in ["anthropic-ratelimit-requests-reset:", "anthropic-ratelimit-tokens-reset:"] {
-        if let Some(value) = lower.split(marker).nth(1)
+    for marker in [
+        "anthropic-ratelimit-requests-reset:",
+        "anthropic-ratelimit-tokens-reset:",
+    ] {
+        if let Some(value) = lower
+            .split(marker)
+            .nth(1)
             .and_then(|value| value.split_whitespace().next())
-            .and_then(|value| value.parse::<u64>().ok()) {
-            return Some(if value < 10_000_000_000 { value.saturating_mul(1_000) } else { value }.saturating_add(3_000));
+            .and_then(|value| value.parse::<u64>().ok())
+        {
+            return Some(
+                if value < 10_000_000_000 {
+                    value.saturating_mul(1_000)
+                } else {
+                    value
+                }
+                .saturating_add(3_000),
+            );
         }
     }
     let after = lower.split("resets at").nth(1)?;
     let candidate = after.split(" UTC").next().unwrap_or(after).trim();
-    chrono::DateTime::parse_from_rfc3339(candidate).ok()
+    chrono::DateTime::parse_from_rfc3339(candidate)
+        .ok()
         .map(|value| value.timestamp_millis().max(0) as u64 + 3_000)
 }
 
@@ -59,7 +114,9 @@ pub fn is_claude_web(peer: &DeliveryPeer) -> bool {
 }
 
 pub fn cloud_wait_session(reference: &str) -> Option<&str> {
-    reference.strip_prefix("claude-web:").filter(|session| valid_session(session))
+    reference
+        .strip_prefix("claude-web:")
+        .filter(|session| valid_session(session))
 }
 
 fn valid_session(session: &str) -> bool {
@@ -114,7 +171,8 @@ impl CloudSessionSender for ClaudeCliCloudSessionSender {
         message: &str,
         _input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        self.send_with_timeout(session, message, Duration::from_secs(45))
+        let profiles = self.profile_dirs();
+        self.send_message_with_profiles(session, message, &profiles, Duration::from_secs(45))
     }
 }
 
@@ -131,10 +189,73 @@ impl Default for ClaudeCliCloudSessionSender {
 }
 
 impl ClaudeCliCloudSessionSender {
+    fn profile_dirs(&self) -> Vec<PathBuf> {
+        config_dirs_from_env(
+            std::env::var_os("HERDER_CLAUDE_WEB_CONFIG_DIRS").as_deref(),
+            &self.config_dir,
+        )
+    }
+
+    fn send_message_with_profiles(
+        &self,
+        session: &str,
+        message: &str,
+        profiles: &[PathBuf],
+        timeout: Duration,
+    ) -> Result<Value, ParentSinkError> {
+        let cache_key = (self.executable.clone(), session.to_owned());
+        let cached = SESSION_PROFILE_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&cache_key)
+            .cloned()
+            .filter(|profile| profiles.iter().any(|candidate| candidate == profile));
+        let mut ordered = Vec::with_capacity(profiles.len());
+        if let Some(profile) = cached.as_ref() {
+            ordered.push(profile.clone());
+        }
+        for profile in profiles {
+            if !ordered.iter().any(|candidate| candidate == profile) {
+                ordered.push(profile.clone());
+            }
+        }
+
+        let mut missing = None;
+        for profile in ordered {
+            match self.send_with_timeout_in_config(session, message, profile.as_path(), timeout) {
+                Ok(receipt) => {
+                    if receipt["ok"] == true && receipt["session_id"] == session {
+                        SESSION_PROFILE_CACHE
+                            .get_or_init(|| Mutex::new(HashMap::new()))
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .insert(cache_key.clone(), profile);
+                    }
+                    return Ok(receipt);
+                }
+                Err(error) if error.code == CLOUD_SESSION_NOT_FOUND => missing = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(missing.unwrap_or_else(|| ParentSinkError::unknown("cloud_sender_unreachable")))
+    }
+
+    #[cfg(test)]
     fn send_with_timeout(
         &self,
         session: &str,
         message: &str,
+        timeout: Duration,
+    ) -> Result<Value, ParentSinkError> {
+        self.send_with_timeout_in_config(session, message, &self.config_dir, timeout)
+    }
+
+    fn send_with_timeout_in_config(
+        &self,
+        session: &str,
+        message: &str,
+        config_dir: &Path,
         timeout: Duration,
     ) -> Result<Value, ParentSinkError> {
         let mut command = Command::new(&self.executable);
@@ -144,7 +265,7 @@ impl ClaudeCliCloudSessionSender {
             .env_remove("ANTHROPIC_BASE_URL")
             .env_remove("ANTHROPIC_AUTH_TOKEN")
             .env_remove("ANTHROPIC_API_KEY")
-            .env("CLAUDE_CONFIG_DIR", &self.config_dir)
+            .env("CLAUDE_CONFIG_DIR", config_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -168,14 +289,30 @@ impl ClaudeCliCloudSessionSender {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match child.try_wait() {
                 Ok(Some(status)) if !status.success() => {
-                    let message = child.stderr.take().and_then(|mut stderr| {
-                        let mut value = String::new();
-                        stderr.read_to_string(&mut value).ok().map(|_| value)
-                    }).unwrap_or_default();
-                    return Err(ParentSinkError { code: "cloud_send_failed", retry_at: parse_usage_reset(&message), message });
+                    if let Ok(Ok(output)) = receive.recv_timeout(remaining)
+                        && let Some(error) = session_not_found_error(session, &output)
+                    {
+                        return Err(error);
+                    }
+                    let message = child
+                        .stderr
+                        .take()
+                        .and_then(|mut stderr| {
+                            let mut value = String::new();
+                            stderr.read_to_string(&mut value).ok().map(|_| value)
+                        })
+                        .unwrap_or_default();
+                    return Err(ParentSinkError {
+                        code: "cloud_send_failed",
+                        retry_at: parse_usage_reset(&message),
+                        message,
+                    });
                 }
                 Ok(Some(_)) => match receive.recv_timeout(remaining) {
                     Ok(Ok(output)) => {
+                        if let Some(error) = session_not_found_error(session, &output) {
+                            return Err(error);
+                        }
                         return serde_json::from_slice(&output)
                             .map_err(|_| ParentSinkError::unknown("cloud_send_invalid_receipt"));
                     }
@@ -218,7 +355,9 @@ impl<S: CloudSessionSender> ClaudeWebParent<'_, S> {
         if !valid_session(self.session_id) {
             return Err(ParentSinkError::unknown("invalid_cloud_session"));
         }
-        let receipt = self.sender.send_message(self.session_id, message, request_key)?;
+        let receipt = self
+            .sender
+            .send_message(self.session_id, message, request_key)?;
         if receipt["ok"] == true && receipt["session_id"] == self.session_id {
             Ok(receipt)
         } else {
@@ -345,7 +484,14 @@ mod tests {
             sink.send(&attempt.item).unwrap_err().code,
             "cloud_send_timeout"
         );
-        assert!(core.release(&event, attempt, &ParentSinkError::unknown("cloud_sender_unreachable")).unwrap());
+        assert!(
+            core.release(
+                &event,
+                attempt,
+                &ParentSinkError::unknown("cloud_sender_unreachable")
+            )
+            .unwrap()
+        );
         drop(core);
         let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || clock.get());
         assert!(core.acquire_lease(&event, 120_000).is_err());
@@ -403,5 +549,107 @@ mod tests {
         .unwrap();
         assert_eq!(receipt["session_id"], "session_test");
         std::fs::remove_file(script).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_sender_falls_back_only_for_a_missing_session_and_caches_the_profile() {
+        use std::os::unix::fs::PermissionsExt;
+        let suffix = format!("{}-fallback", std::process::id());
+        let script = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}"));
+        let log = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}.log"));
+        let first = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-one"));
+        let second = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-two"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nif [ \"$CLAUDE_CONFIG_DIR\" = '{}' ]; then\n  printf '%s' '{{\"ok\":false,\"session_id\":\"session_fallback\",\"error\":\"Request not allowed\"}}'\n  exit 1\nfi\nprintf '%s' '{{\"ok\":true,\"session_id\":\"session_fallback\"}}'\n",
+                log.display(),
+                first.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sender = ClaudeCliCloudSessionSender {
+            executable: script.to_string_lossy().into_owned(),
+            config_dir: first.clone(),
+        };
+
+        let receipt = sender
+            .send_message_with_profiles(
+                "session_fallback",
+                "done",
+                &[first.clone(), second.clone()],
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        assert_eq!(receipt["ok"], true);
+        sender
+            .send_message_with_profiles(
+                "session_fallback",
+                "done again",
+                &[first.clone(), second.clone()],
+                Duration::from_millis(500),
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "{}\n{}\n{}\n",
+                first.display(),
+                second.display(),
+                second.display()
+            )
+        );
+        std::fs::remove_file(script).unwrap();
+        std::fs::remove_file(log).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_sender_does_not_fall_back_after_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        let suffix = format!("{}-timeout", std::process::id());
+        let script = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}"));
+        let log = std::env::temp_dir().join(format!("herder-claude-sender-{suffix}.log"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$CLAUDE_CONFIG_DIR\" >> '{}'\nsleep 10\n",
+                log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let first = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-one"));
+        let second = std::env::temp_dir().join(format!("herder-claude-profile-{suffix}-two"));
+        let sender = ClaudeCliCloudSessionSender {
+            executable: script.to_string_lossy().into_owned(),
+            config_dir: first.clone(),
+        };
+
+        let result = sender.send_message_with_profiles(
+            "session_timeout",
+            "done",
+            &[first, second],
+            Duration::from_millis(100),
+        );
+        assert_eq!(result.unwrap_err().code, "cloud_send_timeout");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        std::fs::remove_file(script).unwrap();
+        std::fs::remove_file(log).unwrap();
+    }
+
+    #[test]
+    fn config_dirs_keep_the_legacy_profile_when_the_new_env_is_unset() {
+        let legacy = PathBuf::from("/tmp/legacy-claude-web");
+        assert_eq!(config_dirs_from_env(None, &legacy), vec![legacy]);
+        assert_eq!(
+            config_dirs_from_env(
+                Some(std::ffi::OsStr::new("/tmp/one:/tmp/two")),
+                PathBuf::new().as_path()
+            ),
+            vec![PathBuf::from("/tmp/one"), PathBuf::from("/tmp/two")]
+        );
     }
 }

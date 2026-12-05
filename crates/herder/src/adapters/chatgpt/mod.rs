@@ -259,15 +259,15 @@ impl ChatGptReader {
             return Err(ChatGptSendError::InvalidInput);
         }
         use crate::adapters::browser::BrowserSubmitError;
-        let (conversation_id, input_id) = self
-            .submit_message(None, text)
-            .await
-            .map_err(|error| match error {
-                BrowserSubmitError::BeforeSend => ChatGptSendError::Preflight,
-                BrowserSubmitError::Unknown => ChatGptSendError::ResponseNotObserved {
-                    conversation_id: None,
-                },
-            })?;
+        let (conversation_id, input_id) =
+            self.submit_message(None, text)
+                .await
+                .map_err(|error| match error {
+                    BrowserSubmitError::BeforeSend => ChatGptSendError::Preflight,
+                    BrowserSubmitError::Unknown => ChatGptSendError::ResponseNotObserved {
+                        conversation_id: None,
+                    },
+                })?;
         for _ in 0..30 {
             match self.read_conversation(&conversation_id).await {
                 Ok(messages) if response_seen(&messages, &input_id, expected_response_marker) => {
@@ -315,7 +315,10 @@ fn check_chatgpt_scope(
         return Err(ChatGptReadError::WrongOrigin);
     }
     let expected = expected_account_scope.to_ascii_lowercase();
-    if !["scope", "userioScope"].iter().any(|key| scope.get(key).and_then(Value::as_str) == Some(expected.as_str())) {
+    if !["scope", "userioScope"]
+        .iter()
+        .any(|key| scope.get(key).and_then(Value::as_str) == Some(expected.as_str()))
+    {
         return Err(ChatGptReadError::AccountMismatch);
     }
     Ok(())
@@ -324,7 +327,9 @@ fn check_chatgpt_scope(
 const CHATGPT_ACCOUNT_SCOPE_EXPRESSION: &str = concat!("(", include_str!("account.js"), ")()");
 
 fn response_seen(messages: &[NormalizedMessage], input_id: &str, marker: &str) -> bool {
-    let mut turn = messages.iter().skip_while(|m| m.id != input_id || m.role != Role::User);
+    let mut turn = messages
+        .iter()
+        .skip_while(|m| m.id != input_id || m.role != Role::User);
     turn.next();
     turn.take_while(|m| m.role != Role::User)
         .any(|m| m.role == Role::Assistant && m.text.contains(marker))
@@ -487,34 +492,59 @@ pub fn normalize_conversation(
     let newest: Vec<_> = if let Some(messages) = &conversation.messages {
         messages.iter().rev().take(1024).collect()
     } else {
-        let mapping = conversation.mapping.as_ref().ok_or(NormalizeError::MissingMapping)?;
+        let mapping = conversation
+            .mapping
+            .as_ref()
+            .ok_or(NormalizeError::MissingMapping)?;
         let mut cursor = conversation.current_node.as_deref();
         if cursor.is_none() && !mapping.is_empty() {
             // Older linear fixtures can omit current_node. A fork without
             // a selected tip has no unambiguous current conversation.
-            let parents: std::collections::HashSet<_> = mapping.values().filter_map(|n| n.parent.as_deref()).collect();
-            let mut leaves = mapping.keys().map(String::as_str).filter(|id| !parents.contains(id));
+            let parents: std::collections::HashSet<_> = mapping
+                .values()
+                .filter_map(|n| n.parent.as_deref())
+                .collect();
+            let mut leaves = mapping
+                .keys()
+                .map(String::as_str)
+                .filter(|id| !parents.contains(id));
             cursor = Some(leaves.next().ok_or(NormalizeError::MissingMapping)?);
-            if leaves.next().is_some() { return Err(NormalizeError::MissingMapping); }
+            if leaves.next().is_some() {
+                return Err(NormalizeError::MissingMapping);
+            }
         }
         let mut messages = Vec::new();
         let mut seen = std::collections::HashSet::new();
         while let Some(id) = cursor {
-            if seen.len() == 1024 { break; }
-            if !seen.insert(id) { return Err(NormalizeError::MissingMapping); }
+            if seen.len() == 1024 {
+                break;
+            }
+            if !seen.insert(id) {
+                return Err(NormalizeError::MissingMapping);
+            }
             let node = mapping.get(id).ok_or(NormalizeError::MissingMapping)?;
             messages.extend(node.message.as_ref());
             cursor = node.parent.as_deref();
         }
         messages
     };
-    let mut projected = newest.into_iter().filter_map(project_message).take(180).collect::<Vec<_>>();
+    let mut projected = newest
+        .into_iter()
+        .filter_map(project_message)
+        .take(180)
+        .collect::<Vec<_>>();
     let mut used = 2;
     let budget = 512 * 1024;
     let mut latest = [false; 2];
     let mut keep = vec![false; projected.len()];
-    let sizes: Vec<_> = projected.iter().map(|m| serde_json::to_vec(m).map(|v| v.len() + 1)
-        .map_err(|_| NormalizeError::MissingMapping)).collect::<Result<_, _>>()?;
+    let sizes: Vec<_> = projected
+        .iter()
+        .map(|m| {
+            serde_json::to_vec(m)
+                .map(|v| v.len() + 1)
+                .map_err(|_| NormalizeError::MissingMapping)
+        })
+        .collect::<Result<_, _>>()?;
     for (index, message) in projected.iter().enumerate() {
         let slot = usize::from(message.role == Role::Assistant);
         if !latest[slot] {
@@ -523,10 +553,16 @@ pub fn normalize_conversation(
             used += sizes[index];
         }
     }
-    if used > budget { return Err(NormalizeError::ContextTooLarge); }
+    if used > budget {
+        return Err(NormalizeError::ContextTooLarge);
+    }
     for (take, size) in keep.iter_mut().zip(sizes) {
-        if *take { continue; }
-        if used + size > budget { break; }
+        if *take {
+            continue;
+        }
+        if used + size > budget {
+            break;
+        }
         used += size;
         *take = true;
     }
@@ -889,7 +925,9 @@ mod tests {
                     && request
                         .pointer("/params/expression")
                         .and_then(Value::as_str)
-                        .is_some_and(|expression| expression.starts_with("/* herder.chatgpt.read */"))
+                        .is_some_and(|expression| {
+                            expression.starts_with("/* herder.chatgpt.read */")
+                        })
             })
             .count();
         assert_eq!(reads, 1);

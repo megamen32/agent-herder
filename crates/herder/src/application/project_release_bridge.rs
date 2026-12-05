@@ -284,7 +284,11 @@ impl Bridge {
         canonical_directory(&runtime.resources.root).map_err(|_| config_error())?;
         let ledger_path = canonical_path(&config.ledger).map_err(|_| config_error())?;
         let raw: Value = read_private(&ledger_path, true).map_err(|e| {
-            if e.kind()==io::ErrorKind::PermissionDenied {config_error()} else {unavailable(e)}
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                config_error()
+            } else {
+                unavailable(e)
+            }
         })?;
         if contains_lease(&raw) {
             return Err(config_error());
@@ -372,15 +376,16 @@ impl Bridge {
         if let Some(path) = std::env::var_os("AGENT_HERDER_RUNTIME_SETTINGS_PATH") {
             return Some(PathBuf::from(path));
         }
-        let state = std::env::var_os("AGENT_HERDER_AUTOPILOT_STATE_DIR")
-            .or_else(|| std::env::var_os("HOME").map(|home| {
+        let state = std::env::var_os("AGENT_HERDER_AUTOPILOT_STATE_DIR").or_else(|| {
+            std::env::var_os("HOME").map(|home| {
                 PathBuf::from(home)
                     .join(".local")
                     .join("state")
                     .join("agent-herder")
                     .join("autopilot-live")
                     .into_os_string()
-            }))?;
+            })
+        })?;
         Some(PathBuf::from(state).join("harness-runtime-settings.json"))
     }
     fn release_occupancy_enabled(&self) -> bool {
@@ -390,7 +395,11 @@ impl Bridge {
         read_private::<Value>(&path, false)
             .ok()
             .filter(|value| value.get("version").and_then(Value::as_u64) == Some(1))
-            .and_then(|value| value.get("releaseOccupancyEnabled").and_then(Value::as_bool))
+            .and_then(|value| {
+                value
+                    .get("releaseOccupancyEnabled")
+                    .and_then(Value::as_bool)
+            })
             .unwrap_or(false)
     }
     fn require_live_owner_process(&self, owner: &ReleaseOwner) -> Result<()> {
@@ -398,11 +407,8 @@ impl Bridge {
             .process
             .as_ref()
             .ok_or(BridgeError("owner_process_identity_required"))?;
-        let actual = crate::process::capture_process(
-            process.pid,
-            &self.authority.authority_node.0,
-        )
-        .map_err(|_| BridgeError("owner_process_identity_unavailable"))?;
+        let actual = crate::process::capture_process(process.pid, &self.authority.authority_node.0)
+            .map_err(|_| BridgeError("owner_process_identity_unavailable"))?;
         if actual.boot_id != process.boot_id || actual.start_ticks != process.start_ticks {
             return Err(BridgeError("owner_process_identity_mismatch"));
         }
@@ -479,10 +485,12 @@ impl Bridge {
                     status["deploymentTarget"] = json!(mapping.deployment_target);
                     status["releaseOccupancyEnabled"] = json!(enabled);
                 }
-                let files = self.queue_action(&mapping,super::lease_queue::Operation::Status)?;
-                if files["lease"] == "unavailable_proceeding" {return Ok(files);}
-                status["holder"]=files["holder"].clone();
-                status["queue"]=files["queue"].clone();
+                let files = self.queue_action(&mapping, super::lease_queue::Operation::Status)?;
+                if files["lease"] == "unavailable_proceeding" {
+                    return Ok(files);
+                }
+                status["holder"] = files["holder"].clone();
+                status["queue"] = files["queue"].clone();
                 Ok(status)
             }
             BridgeAction::Check => {
@@ -505,9 +513,14 @@ impl Bridge {
                     format!("unix-seconds:{until}"),
                 )
                 .map_err(claim_error)?;
-                let owner=request.owner.as_ref().ok_or_else(invalid)?;
-                let heartbeat=self.queue_action(&mapping,super::lease_queue::Operation::Heartbeat(owner.native_session_id.clone()))?;
-                if heartbeat["lease"]=="unavailable_proceeding" {return Ok(heartbeat);}
+                let owner = request.owner.as_ref().ok_or_else(invalid)?;
+                let heartbeat = self.queue_action(
+                    &mapping,
+                    super::lease_queue::Operation::Heartbeat(owner.native_session_id.clone()),
+                )?;
+                if heartbeat["lease"] == "unavailable_proceeding" {
+                    return Ok(heartbeat);
+                }
                 self.lease(&mapping, &current)
             }
             BridgeAction::Release => {
@@ -519,9 +532,14 @@ impl Bridge {
                     &current.claim_id,
                 )
                 .map_err(claim_error)?;
-                let owner=request.owner.as_ref().ok_or_else(invalid)?;
-                let release=self.queue_action(&mapping,super::lease_queue::Operation::Release(owner.native_session_id.clone()))?;
-                if release["lease"]=="unavailable_proceeding" {return Ok(release);}
+                let owner = request.owner.as_ref().ok_or_else(invalid)?;
+                let release = self.queue_action(
+                    &mapping,
+                    super::lease_queue::Operation::Release(owner.native_session_id.clone()),
+                )?;
+                if release["lease"] == "unavailable_proceeding" {
+                    return Ok(release);
+                }
                 Ok(json!({"released":true}))
             }
             BridgeAction::Guard => self.begin_guard(mapping, &request),
@@ -541,18 +559,24 @@ impl Bridge {
             }
             Err(_) => return Err(BridgeError("project_unmapped")),
         };
-        let mut routes = self.config.mappings.iter().filter(|m| m.project == identity);
+        let mut routes = self
+            .config
+            .mappings
+            .iter()
+            .filter(|m| m.project == identity);
         let mut probe = routes.clone();
         let first = probe.next().ok_or(BridgeError("project_unmapped"))?;
         if let Some(target) = &request.deployment_target {
             let actual = validate_target(target, false)?;
-            return routes.find(|m| m.deployment_target.as_ref() == Some(&actual))
+            return routes
+                .find(|m| m.deployment_target.as_ref() == Some(&actual))
                 .ok_or_else(proof_error);
         }
         if probe.next().is_none() {
             return Ok(first);
         }
-        routes.find(|m| m.default_for_project == Some(true))
+        routes
+            .find(|m| m.default_for_project == Some(true))
             .ok_or(BridgeError("deployment_target_required"))
     }
     fn validate_revision(&self, mapping: &ProjectMapping) -> Result<()> {
@@ -627,7 +651,9 @@ impl Bridge {
     }
     fn lease(&self, mapping: &ProjectMapping, current: &ResourceClaim) -> Result<Value> {
         let purpose = self.purpose(current)?;
-        if purpose.deployment_target != mapping.deployment_target || purpose.revision != mapping.revision {
+        if purpose.deployment_target != mapping.deployment_target
+            || purpose.revision != mapping.revision
+        {
             return Err(proof_error());
         }
         let acquired = claim::parse_expiry_seconds(&current.acquired_at).map_err(unavailable)?;
@@ -682,10 +708,16 @@ impl Bridge {
         Ok(counter)
     }
     fn occupancy(&self, mapping: &ProjectMapping) -> Result<bool> {
-        if crate::ownership::migration_hold::read(&self.authority, &mapping.resource_ref, AUTH).map_err(unavailable)?.is_some() {
+        if crate::ownership::migration_hold::read(&self.authority, &mapping.resource_ref, AUTH)
+            .map_err(unavailable)?
+            .is_some()
+        {
             return Ok(true);
         }
-        if let Some(binding) = claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH).map_err(unavailable)? {
+        if let Some(binding) =
+            claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH)
+                .map_err(unavailable)?
+        {
             if binding.resolved_receipt.is_none() && !self.stale_binding_recoverable(mapping)? {
                 return Ok(true);
             }
@@ -706,7 +738,9 @@ impl Bridge {
     }
 
     fn stale_binding_recoverable(&self, mapping: &ProjectMapping) -> Result<bool> {
-        let Some(current) = claim::read_current(&self.authority, &mapping.resource_ref, AUTH).map_err(unavailable)? else {
+        let Some(current) = claim::read_current(&self.authority, &mapping.resource_ref, AUTH)
+            .map_err(unavailable)?
+        else {
             return Ok(false);
         };
         if claim::ensure_live_at(&current, claim::now_seconds().map_err(unavailable)?).is_ok() {
@@ -716,7 +750,9 @@ impl Bridge {
     }
 
     fn quarantine_stale_binding(&self, mapping: &ProjectMapping) -> Result<bool> {
-        let Some(current) = claim::read_current(&self.authority, &mapping.resource_ref, AUTH).map_err(unavailable)? else {
+        let Some(current) = claim::read_current(&self.authority, &mapping.resource_ref, AUTH)
+            .map_err(unavailable)?
+        else {
             return Ok(false);
         };
         if claim::ensure_live_at(&current, claim::now_seconds().map_err(unavailable)?).is_ok() {
@@ -753,8 +789,11 @@ impl Bridge {
         let current = claim::read_current(&self.authority, &mapping.resource_ref, AUTH)
             .map_err(unavailable)?;
         let now = claim::now_seconds().map_err(unavailable)?;
-        let binding = claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH).map_err(unavailable)?;
-        let unresolved = binding.as_ref().is_some_and(|b| b.resolved_receipt.is_none());
+        let binding = claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH)
+            .map_err(unavailable)?;
+        let unresolved = binding
+            .as_ref()
+            .is_some_and(|b| b.resolved_receipt.is_none());
         let stale_unknown = unresolved && self.stale_binding_recoverable(mapping)?;
         let occupied = self.occupancy(mapping)?;
         let live = current
@@ -780,7 +819,9 @@ impl Bridge {
             })
             .unwrap_or(Value::Null);
         let canonical_busy = (effective.is_some() || occupied) && lease.is_null();
-        let migration = crate::ownership::migration_hold::read(&self.authority, &mapping.resource_ref, AUTH).map_err(unavailable)?;
+        let migration =
+            crate::ownership::migration_hold::read(&self.authority, &mapping.resource_ref, AUTH)
+                .map_err(unavailable)?;
         let current_claim = if canonical_busy {
             effective.map(public_claim).unwrap_or(Value::Null)
         } else {
@@ -799,12 +840,17 @@ impl Bridge {
         if self.config.version == 1 {
             return Ok(Vec::new());
         }
-        let projects: HashSet<_> = self.config.mappings.iter()
+        let projects: HashSet<_> = self
+            .config
+            .mappings
+            .iter()
             .filter(|m| m.resource_ref == mapping.resource_ref)
             .map(|m| &m.project)
             .collect();
         let mut seen = HashSet::new();
-        self.config.mappings.iter()
+        self.config
+            .mappings
+            .iter()
             .filter(|m| {
                 m.resource_ref != mapping.resource_ref
                     && projects.contains(&m.project)
@@ -912,8 +958,11 @@ impl Bridge {
         // Singleton projects retain their ordinary one-resource admission.
         let mut dirs: Vec<_> = std::iter::once(&dir).chain(&peers).collect();
         dirs.sort_unstable();
-        let _locks = dirs.into_iter().map(|d| compat_lock(d))
-            .collect::<io::Result<Vec<_>>>().map_err(unavailable)?;
+        let _locks = dirs
+            .into_iter()
+            .map(|d| compat_lock(d))
+            .collect::<io::Result<Vec<_>>>()
+            .map_err(unavailable)?;
         // Negative reservations keep a secondary nonce off its former siblings
         // after config rollback. They cannot grant ownership or consume a fence.
         if entry_exists(&dir.join("compat-excluded-nonces").join(&name))?
@@ -956,7 +1005,9 @@ impl Bridge {
                     let excluded = peer.join("compat-excluded-nonces");
                     create_private_directory(&excluded).map_err(unavailable)?;
                     atomic_json(&excluded.join(&name), &true).map_err(unavailable)?;
-                    File::open(peer).and_then(|dir| dir.sync_all()).map_err(unavailable)?;
+                    File::open(peer)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(unavailable)?;
                 }
                 create_private_directory(&intent_dir).map_err(unavailable)?;
                 counter.next_fence += 1;
@@ -1287,9 +1338,13 @@ fn random_bytes<const N: usize>() -> io::Result<[u8; N]> {
     for chunk in bytes.chunks_mut(256) {
         loop {
             let result = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
-            if result == 0 { break; }
+            if result == 0 {
+                break;
+            }
             let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
         }
     }
     Ok(bytes)

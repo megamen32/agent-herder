@@ -210,7 +210,9 @@ impl OpenCodeSessionReader {
             return true;
         }
         let path = format!("/api/session/{id}");
-        let Ok(request) = self.connection.request("herder-recovery-presence", Method::GET, &path)
+        let Ok(request) = self
+            .connection
+            .request("herder-recovery-presence", Method::GET, &path)
         else {
             return false;
         };
@@ -218,9 +220,12 @@ impl OpenCodeSessionReader {
             return false;
         };
         response.status() == StatusCode::NOT_FOUND
-            && response.json::<serde_json::Value>().await.is_ok_and(|error| {
-                error["_tag"] == "SessionNotFoundError" && error["sessionID"] == id
-            })
+            && response
+                .json::<serde_json::Value>()
+                .await
+                .is_ok_and(|error| {
+                    error["_tag"] == "SessionNotFoundError" && error["sessionID"] == id
+                })
     }
 
     /// Read the native first page (OpenCode defaults to newest 50 sessions).
@@ -328,7 +333,9 @@ impl OpenCodeSessionReader {
             | SessionResponseWire::Wrapped { data: session } => session,
         };
         if session.id != address.native_session_id {
-            return Err(ReadError("OpenCode session read returned another identity".into()));
+            return Err(ReadError(
+                "OpenCode session read returned another identity".into(),
+            ));
         }
         self.project_session(session)
     }
@@ -519,7 +526,9 @@ impl OpenCodeSessionReader {
                 message_id: Some(id),
                 reply_to_input_id: None,
             }),
-            MessageWire::Assistant { id, time, content, .. } => Some(SourceMessage {
+            MessageWire::Assistant {
+                id, time, content, ..
+            } => Some(SourceMessage {
                 text: content
                     .into_iter()
                     .filter_map(|part| match part {
@@ -592,7 +601,13 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             partial: None,
             phase: None,
         }),
-        MessageWire::Assistant { id, time, content, finish, error } => Some(OpenCodeMessage {
+        MessageWire::Assistant {
+            id,
+            time,
+            content,
+            finish,
+            error,
+        } => Some(OpenCodeMessage {
             id,
             role: "assistant".into(),
             text: content
@@ -608,8 +623,10 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             partial: time.completed.map(|_| false),
             phase: (finish.as_deref() == Some("stop")
                 && error.is_none()
-                && time.completed.is_some_and(|completed| completed >= time.created))
-                .then_some("stop"),
+                && time
+                    .completed
+                    .is_some_and(|completed| completed >= time.created))
+            .then_some("stop"),
         }),
         MessageWire::Other => None,
     }
@@ -632,10 +649,20 @@ fn latest_opencode_transition_determines_activity() {
     let busy = Some(1795883278363.0);
     let idle = Some(1795883281932.0);
     for (busy, idle, expected) in [
-        (busy, idle, Some(false)), (idle, busy, Some(true)), (idle, idle, Some(false)),
-        (busy, None, Some(true)), (None, idle, Some(false)), (None, None, None),
+        (busy, idle, Some(false)),
+        (idle, busy, Some(true)),
+        (idle, idle, Some(false)),
+        (busy, None, Some(true)),
+        (None, idle, Some(false)),
+        (None, None, None),
     ] {
-        let time = OpenCodeSessionTime { created: 0.0, updated: 0.0, busy, idle, archived: None };
+        let time = OpenCodeSessionTime {
+            created: 0.0,
+            updated: 0.0,
+            busy,
+            idle,
+            archived: None,
+        };
         assert_eq!(time.is_busy(), expected);
     }
 }

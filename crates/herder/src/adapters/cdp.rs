@@ -240,7 +240,9 @@ impl CdpConnection {
         if !self.browser_endpoint {
             return Err(CdpError::InvalidIdentity);
         }
-        let value = self.command_scoped("Target.getTargets", json!({}), false).await?;
+        let value = self
+            .command_scoped("Target.getTargets", json!({}), false)
+            .await?;
         serde_json::from_value(value.get("targetInfos").cloned().unwrap_or(Value::Null))
             .map_err(|_| CdpError::Protocol)
     }
@@ -405,7 +407,10 @@ impl CdpConnection {
         if response.get("error").is_some() {
             return Err(CdpError::Protocol);
         }
-        Ok(response.get_mut("result").map(Value::take).unwrap_or(Value::Null))
+        Ok(response
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null))
     }
 
     /// Evaluate a promise in the identity-checked page and return only its

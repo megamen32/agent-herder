@@ -16,6 +16,7 @@ mod operator;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod panel;
 use herder_http::fleet_api;
+use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -31,18 +32,20 @@ fn main() -> Result<(), &'static str> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
-    let mut args = std::env::args().skip(1);
-    let (mut profile, mut config, mut web, mut insecure) = (None, None, None, false);
+    let raw_args: Vec<String> = std::env::args().collect();
+    let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let mut args = raw_args.iter().skip(1);
+    let (mut config, mut web, mut insecure) = (None, None, false);
     let mut public_origin = None;
     while let Some(flag) = args.next() {
         if flag == "--insecure-no-auth" {
             insecure = true;
             continue;
         }
-        let value = args.next().ok_or("missing argument")?;
+        let value = args.next().ok_or("missing argument")?.clone();
         match flag.as_str() {
             "--listen" => addr = value.parse()?,
-            "--trusted-owner-profile" => profile = Some(PathBuf::from(value)),
+            "--trusted-owner-profile" => {}
             "--auth-config" => config = Some(value),
             "--web-root" => web = Some(PathBuf::from(value)),
             "--public-origin" => public_origin = Some(value),
@@ -54,9 +57,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "invalid auth configuration")?,
         None => access::Config::None,
     };
-    let protect = access::prepare(cfg, addr, insecure)?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let address = listener.local_addr()?;
+    if matches!(&cfg, access::Config::None) && !address.ip().is_loopback() && !insecure {
+        return Err("non-loopback mode none requires --insecure-no-auth".into());
+    }
+    let profile_paths = herder_http::profile_paths(&arg_refs)?;
     let origin = match public_origin {
         Some(value) => oidc::endpoint(&value).map_err(|_| "invalid public origin")?,
         None => format!("http://{address}").parse()?,
@@ -65,30 +71,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("public origin must have an empty path".into());
     }
     let origin = origin.origin().ascii_serialization();
+    let mut profiles = profile_paths
+        .iter()
+        .map(|path| local_owner::scoped_profile::open_http_owner(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let owner = profiles
+        .first()
+        .ok_or("--trusted-owner-profile required")?
+        .owner
+        .clone();
+    if profiles.len() == 1 {
+        let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
+        let (server, _callback_bindings) = local_owner::server(profile).await?;
+        let server = Arc::new(server);
+        return serve_http(
+            listener,
+            address,
+            origin,
+            web,
+            cfg,
+            insecure,
+            owner,
+            server.clone(),
+            server,
+        )
+        .await;
+    }
+
+    let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
+    serve_http(
+        listener, address, origin, web, cfg, insecure, owner, handler, server,
+    )
+    .await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn serve_http<H: ServerHandler + 'static>(
+    listener: tokio::net::TcpListener,
+    address: SocketAddr,
+    origin: String,
+    web: Option<PathBuf>,
+    cfg: access::Config,
+    insecure: bool,
+    owner: herder::local_owner::scoped_profile::OwnerProfile,
+    backend: Arc<H>,
+    server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let protect = access::prepare(cfg, address, insecure)?;
     let host = origin
         .split_once("://")
         .ok_or("invalid origin")?
         .1
         .to_owned();
-    let profile = local_owner::scoped_profile::open_http_owner(
-        &profile.ok_or("--trusted-owner-profile required")?,
-    )?;
-    let harness = profile.owner.kind.clone();
-    let node = profile.owner.node.clone();
-    let sender = profile.owner.caller_session.clone();
-    let principal = profile.owner.principal.clone();
-    let instance = profile.owner.instance.clone();
-    let peer_profiles = profile.owner.fleet_peers.clone();
-    let (server, _callback_bindings) = local_owner::server(profile).await?;
-    let server = Arc::new(server);
-    let backend = server.clone();
+    let middleware_host = host.clone();
+    let middleware_origin = origin.clone();
+    let harness = owner.kind.clone();
+    let node = owner.node.clone();
+    let sender = owner.caller_session.clone();
+    let principal = owner.principal.clone();
+    let instance = owner.instance.clone();
+    let peer_profiles = owner.fleet_peers.clone();
     let service = StreamableHttpService::new(
         move || Ok(backend.clone()),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_legacy_session_mode(false)
             .with_json_response(true)
-            .with_allowed_hosts([host.clone()])
+            .with_allowed_hosts([host])
             .with_allowed_origins([origin.clone()]),
     );
     let home = std::env::home_dir().ok_or("owner home directory unavailable")?;
@@ -141,28 +190,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         routes = routes.fallback_service(ServeDir::new(root));
     }
-    let protected = protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
-        let allowed = request
-            .headers()
-            .get(header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.eq_ignore_ascii_case(&host))
-            && request
+    let protected =
+        protect(routes).layer(middleware::from_fn(move |request: Request, next: Next| {
+            let allowed = request
                 .headers()
-                .get_all(header::ORIGIN)
-                .iter()
-                .all(|s| s == origin.as_str());
-        async move {
-            if allowed {
-                next.run(request).await
-            } else {
-                StatusCode::FORBIDDEN.into_response()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&middleware_host))
+                && request
+                    .headers()
+                    .get_all(header::ORIGIN)
+                    .iter()
+                    .all(|s| s == middleware_origin.as_str());
+            async move {
+                if allowed {
+                    next.run(request).await
+                } else {
+                    StatusCode::FORBIDDEN.into_response()
+                }
             }
-        }
-    }));
+        }));
     let app = protected.merge(hooks::router(hooks::HookState {
         server,
-        github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE").map(PathBuf::from),
+        github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
+            .map(PathBuf::from),
     }));
     eprintln!("herder-http: listening on {address}");
     axum::serve(

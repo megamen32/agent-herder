@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::process::{Child, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,12 +58,8 @@ pub fn admit(
             "request hash must be 64 hexadecimal characters",
         ));
     }
-    let current_claim: ResourceClaim = lock.verify_current_claim(
-        authority,
-        authorization,
-        claim_id,
-        expected_revision,
-    )?;
+    let current_claim: ResourceClaim =
+        lock.verify_current_claim(authority, authorization, claim_id, expected_revision)?;
     let receipt = ReleaseReceipt {
         schema: authority.schema.clone(),
         storage_id: authority.storage_id.0.clone(),
@@ -93,7 +89,10 @@ pub fn admit(
         let bytes = fs::read(entry.path())?;
         let previous: ReleaseReceipt = serde_json::from_slice(&bytes).map_err(invalid_data)?;
         if previous.resource_ref == receipt.resource_ref
-            && matches!(previous.status, ReceiptStatus::Admitted | ReceiptStatus::Unknown)
+            && matches!(
+                previous.status,
+                ReceiptStatus::Admitted | ReceiptStatus::Unknown
+            )
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -120,8 +119,8 @@ pub fn admit(
             })
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing: ReleaseReceipt = serde_json::from_slice(&fs::read(path)?)
-                .map_err(invalid_data)?;
+            let existing: ReleaseReceipt =
+                serde_json::from_slice(&fs::read(path)?).map_err(invalid_data)?;
             if existing.schema == receipt.schema
                 && existing.storage_id == receipt.storage_id
                 && existing.resource_ref == receipt.resource_ref
@@ -325,9 +324,10 @@ fn validate_uuid(value: &str) -> io::Result<()> {
     let bytes = value.as_bytes();
     if bytes.len() == 36
         && [8, 13, 18, 23].iter().all(|&i| bytes[i] == b'-')
-        && bytes.iter().enumerate().all(|(i, byte)| {
-            [8, 13, 18, 23].contains(&i) || byte.is_ascii_hexdigit()
-        })
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, byte)| [8, 13, 18, 23].contains(&i) || byte.is_ascii_hexdigit())
     {
         Ok(())
     } else {
@@ -347,9 +347,7 @@ mod tests {
     use super::*;
     use crate::domain::resource::{ResourceDescriptor, ResourceKind, ResourceScope};
     use crate::ownership::claim;
-    use crate::ownership::manifest::{
-        AuthorityRoute, ResourceMarker, StorageId, StorageMarker,
-    };
+    use crate::ownership::manifest::{AuthorityRoute, ResourceMarker, StorageId, StorageMarker};
     use std::process::Stdio;
 
     #[test]
@@ -441,12 +439,9 @@ mod tests {
             },
         )
         .unwrap();
-        let lock = TargetExecutionLock::acquire(
-            &authority,
-            &resource_ref,
-            Authorization::Authorized,
-        )
-        .unwrap();
+        let lock =
+            TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized)
+                .unwrap();
         let first = admit(
             &authority,
             &lock,
@@ -485,10 +480,9 @@ mod tests {
             .kind(),
             io::ErrorKind::InvalidInput
         );
-        let bytes = fs::read(
-            root.join("release-receipts/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.json"),
-        )
-        .unwrap();
+        let bytes =
+            fs::read(root.join("release-receipts/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.json"))
+                .unwrap();
         assert_eq!(
             serde_json::from_slice::<ReleaseReceipt>(&bytes).unwrap(),
             first.receipt
@@ -516,12 +510,9 @@ mod tests {
         assert!(child.wait().unwrap().success());
         contender.try_lock().unwrap();
         contender.unlock().unwrap();
-        let recovered_lock = TargetExecutionLock::acquire(
-            &authority,
-            &resource_ref,
-            Authorization::Authorized,
-        )
-        .unwrap();
+        let recovered_lock =
+            TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized)
+                .unwrap();
         let recovered = resolve_after_lock(
             &authority,
             &recovered_lock,

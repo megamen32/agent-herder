@@ -329,7 +329,10 @@ impl ExecutionStore {
     pub fn prepare_attach(&self, request: AttachRequest) -> io::Result<ExecutionRecord> {
         self.prepare(ExecutionRequest::Attach(request))
     }
-    pub fn prepare_remote_start(&self, request: super::remote::RemoteStartRequest) -> io::Result<ExecutionRecord> {
+    pub fn prepare_remote_start(
+        &self,
+        request: super::remote::RemoteStartRequest,
+    ) -> io::Result<ExecutionRecord> {
         self.prepare(ExecutionRequest::RemoteStart(request))
     }
     fn prepare(&self, request: ExecutionRequest) -> io::Result<ExecutionRecord> {
@@ -425,7 +428,9 @@ impl ExecutionStore {
         if record.receipt.is_none() {
             match read_json::<CompletionReceipt>(&dir.join("receipt.json")) {
                 Ok(receipt) => {
-                    if receipt.execution_ref != execution_ref || receipt.node_ref != record.executor_node_ref() {
+                    if receipt.execution_ref != execution_ref
+                        || receipt.node_ref != record.executor_node_ref()
+                    {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "completion receipt identity mismatch",
@@ -492,7 +497,9 @@ impl ExecutionStore {
         {
             return self.reconcile(execution_ref);
         }
-        if remote && lock_is_held(&dir.join("worker.lock"))? { return self.status(execution_ref); }
+        if remote && lock_is_held(&dir.join("worker.lock"))? {
+            return self.status(execution_ref);
+        }
         if !worker_binary.is_absolute() {
             return Err(invalid(
                 "worker executable must be an absolute configured path",
@@ -564,7 +571,7 @@ impl ExecutionStore {
                     "--property=StandardError=append:{}",
                     dir.join("supervisor.log").display()
                 ));
-            if let Some(remaining)=super::remote_deadline::runtime_limit(self,&record)?{
+            if let Some(remaining) = super::remote_deadline::runtime_limit(self, &record)? {
                 c.arg(format!("--property=RuntimeMaxSec={remaining}ms"))
                     .arg("--property=SendSIGKILL=yes")
                     .arg("--property=TimeoutStopSec=1s");
@@ -735,14 +742,16 @@ impl ExecutionStore {
             .is_some_and(|v| platform::observe_process(v) == ProcessObservation::Alive);
         let members_alive = if matches!(record.request, ExecutionRequest::RemoteStart(_)) {
             super::remote_controller::confirmed_live(self, &record)?
-        } else { record
-            .process
-            .as_ref()
-            .is_some_and(|v| platform::observe_process(v) == ProcessObservation::Alive)
-            || record
-                .observed_members
-                .iter()
-                .any(|v| platform::observe_process(v) == ProcessObservation::Alive) };
+        } else {
+            record
+                .process
+                .as_ref()
+                .is_some_and(|v| platform::observe_process(v) == ProcessObservation::Alive)
+                || record
+                    .observed_members
+                    .iter()
+                    .any(|v| platform::observe_process(v) == ProcessObservation::Alive)
+        };
         let confirmed_live = record.state == ExecutionState::Running
             && record.receipt.is_none()
             && worker_lock_held
@@ -905,9 +914,14 @@ impl ExecutionStore {
         receipt: CompletionReceipt,
         _gate: &FileLock,
     ) -> io::Result<()> {
-        if receipt.execution_ref != record.execution_ref || receipt.node_ref != record.executor_node_ref()
-            || receipt.tree_complete == receipt.process_may_be_running {
-            return Err(io::Error::new(io::ErrorKind::InvalidData,"completion receipt identity mismatch"));
+        if receipt.execution_ref != record.execution_ref
+            || receipt.node_ref != record.executor_node_ref()
+            || receipt.tree_complete == receipt.process_may_be_running
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "completion receipt identity mismatch",
+            ));
         }
         let dir = self.execution_directory(&record.execution_ref)?;
         let receipt_path = dir.join("receipt.json");
@@ -919,7 +933,9 @@ impl ExecutionStore {
             }
             Err(e) => return Err(e),
         };
-        if durable.execution_ref != record.execution_ref || durable.node_ref != record.executor_node_ref() {
+        if durable.execution_ref != record.execution_ref
+            || durable.node_ref != record.executor_node_ref()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "completion receipt identity mismatch",

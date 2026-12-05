@@ -280,7 +280,10 @@ async fn message_status(
 }
 pub fn routes(panel: Panel) -> Router {
     Router::new()
-        .route("/api/rag/settings", get(|| async { Json(herder::rag::settings_view()) }))
+        .route(
+            "/api/rag/settings",
+            get(|| async { Json(herder::rag::settings_view()) }),
+        )
         .route("/api/rag/search", post(rag::search))
         .route("/api/rag/search/stream", post(rag::subscribe))
         .route("/api/fleet/chats", get(chats::list))

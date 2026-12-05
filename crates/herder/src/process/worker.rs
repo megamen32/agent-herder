@@ -24,7 +24,10 @@ pub trait ExecutionHooks {
     /// Remaining permission for one remote spawn, based on the exact canonical
     /// claims. Generic observer hooks never grant a protected remote effect.
     fn launch_valid_for_ms(&mut self, _record: &ExecutionRecord) -> io::Result<u64> {
-        Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote_launch_grant_unavailable"))
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "remote_launch_grant_unavailable",
+        ))
     }
     /// The immutable completion receipt is already durable when this is called.
     /// This hook must be idempotent; failed finalization is persisted and retried.
@@ -114,7 +117,9 @@ pub fn run_worker_with_hooks(
     match record.request.clone() {
         ExecutionRequest::Start(request) => supervise_command(store, record, request, hooks),
         ExecutionRequest::Attach(request) => watch_existing(store, record, request, hooks),
-        ExecutionRequest::RemoteStart(_) => Err(io::Error::other("remote controller routing mismatch")),
+        ExecutionRequest::RemoteStart(_) => {
+            Err(io::Error::other("remote controller routing mismatch"))
+        }
     }
 }
 
@@ -214,8 +219,15 @@ fn supervise_command(
         return Ok(WorkerOutcome::Completed);
     }
     if let Err(error) = super::remote_deadline::admit(store, &record) {
-        finish(store, &mut record, hooks, CompletionReason::LaunchFailed, true, false,
-            Some(bounded_detail(error)))?;
+        finish(
+            store,
+            &mut record,
+            hooks,
+            CompletionReason::LaunchFailed,
+            true,
+            false,
+            Some(bounded_detail(error)),
+        )?;
         return Ok(WorkerOutcome::Completed);
     }
     let remote_permit = super::remote_deadline::spawn_cutoff(store, &record)?;
@@ -235,7 +247,10 @@ fn supervise_command(
             command.pre_exec(move || {
                 if let Some(cutoff) = remote_permit {
                     if super::remote_deadline::boot_millis()? >= cutoff {
-                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "remote_start_permit_expired"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "remote_start_permit_expired",
+                        ));
                     }
                 }
                 if libc::setsid() == -1 {

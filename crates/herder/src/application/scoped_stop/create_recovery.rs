@@ -47,8 +47,14 @@ impl ScopedAuthority {
         request_key: &str,
         specification: impl Into<SendPayload<'a>>,
     ) -> Result<RecoveredCreate, GateError> {
-        self.recover_create_with_options(identity, grants, instance, request_key, specification,
-            &super::CodexCreateOptions::default())
+        self.recover_create_with_options(
+            identity,
+            grants,
+            instance,
+            request_key,
+            specification,
+            &super::CodexCreateOptions::default(),
+        )
     }
 
     pub(super) fn recover_create_with_options<'a>(

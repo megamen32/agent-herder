@@ -1,0 +1,26 @@
+[Unit]
+Description=Agent Herder Rust HTTP control plane
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/agents-projects/agent-herder
+EnvironmentFile=-%h/.config/agent-herder/herder.env
+ExecStart=%h/agents-projects/agent-herder/crates/herder-http/target/release/herder-http \
+  --listen 127.0.0.1:19089 \
+  --trusted-owner-profile %h/herder-artifacts/installed-v1/herder-owner-home/authority/profile-process-leases-native-3b1169868914-d16539f44e0e9f35af4f.json \
+  --trusted-owner-profile %h/herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/zcode-install13/herder-owner-home/authority/profile-process-leases-dbfdf4cdac41-eecbbdaaca3f87bf34c8.json \
+  --trusted-owner-profile %h/herder-artifacts/ci-runs/resume-browser-20261110-01a1c551/browser-profile-stage/herder-owner-home/authority/profile-browser-diagnostic-a7fbc548-chatgpt.json \
+  --web-root %h/agents-projects/agent-herder/dist/web-static \
+  --public-origin http://127.0.0.1:19089
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

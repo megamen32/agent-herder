@@ -304,7 +304,7 @@ impl ScopedTaskServer {
     pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
         self.inner
             .call_application_entry(catalog::Dispatched {
-                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event }),
+                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event, instance_ref: None }),
                 access: catalog::Access::Mutate,
             })
             .await
@@ -350,19 +350,14 @@ impl ServerHandler for ScopedTaskServer {
         self.inner.supported_protocol_versions()
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        super::codex_cloud::tool(name).or_else(|| self.inner.get_tool(name))
+        self.inner.get_tool(name)
     }
     async fn list_tools(
         &self,
         request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let mut result = self.inner.list_tools(request, ctx).await?;
-        result.tools.extend(
-            [super::codex_cloud::TOOL, super::codex_cloud::LIST]
-                .into_iter()
-                .filter_map(super::codex_cloud::tool),
-        );
+        let result = self.inner.list_tools(request, ctx).await?;
         Ok(result)
     }
     async fn call_tool(
@@ -373,24 +368,19 @@ impl ServerHandler for ScopedTaskServer {
         // A one-shot continuation uses the same durable admission and HumanStop
         // gate as a human message. Replaying the key cannot enqueue it twice.
         let mut request = request;
-        if request.name.as_ref() == super::codex_cloud::LIST {
-            if request
-                .arguments
-                .as_ref()
-                .is_some_and(|args| !args.is_empty())
-            {
-                return Err(ErrorData::invalid_params(
-                    "list_codex_cloud_accounts takes no arguments",
-                    None,
-                ));
+        if request.name.as_ref() == "accounts" {
+            let args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if !matches!(crate::mcp::catalog::dispatch("accounts", args), Ok(crate::mcp::catalog::Dispatched { request: crate::mcp::catalog::Request::Accounts(_), .. })) {
+                return Err(ErrorData::invalid_params("invalid accounts arguments", None));
             }
             return Ok(super::codex_cloud::list().await.into());
         }
-        if request.name.as_ref() == super::codex_cloud::TOOL {
-            let args = Value::Object(request.arguments.take().unwrap_or_default());
-            return Ok(super::codex_cloud::launch(&self.authority, args)
-                .await
-                .into());
+        if request.name.as_ref() == "create" {
+            let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if let Ok(crate::mcp::catalog::Dispatched { request: crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud { .. }), .. }) = crate::mcp::catalog::dispatch("create", args.clone()) {
+                args.as_object_mut().expect("object arguments").remove("action");
+                return Ok(super::codex_cloud::launch(&self.authority, args).await.into());
+            }
         }
         if request.name.as_ref() == "resume" {
             use crate::mcp::catalog::{self, Request, Resume};

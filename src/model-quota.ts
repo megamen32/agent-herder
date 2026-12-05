@@ -73,7 +73,7 @@ const records = (value: unknown): Record<string, unknown>[] => Array.isArray(val
   ? value.filter((row): row is Record<string, unknown> => !!row && typeof row === "object" && !Array.isArray(row)) : [];
 
 const miniMaxTextRows = (data: Record<string, unknown>) => records(data.model_remains).filter((row) => row.model_name === "general"
-  || row.model === "MiniMax-M3.1-Flash" || row.model_name === "MiniMax-M3.1-Flash");
+  || row.model === "minimax-m4" || row.model_name === "minimax-m4");
 
 function miniMaxDeadline(data: Record<string, unknown>): number | undefined {
   // These provider fields are milliseconds. Null/missing is unknown, never epoch zero.

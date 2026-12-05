@@ -1,4 +1,4 @@
-//! One-shot timer and exact-session completion waits in the canonical authority.
+//! One-shot universal waits in the canonical authority.
 pub use super::wait_sources::{
     DependencyRegistry, DependencySource, NativeOwner, NativeTurn, NativeTurnReader,
     NativeTurnStatus, native_turn,
@@ -11,7 +11,9 @@ use super::{
     wait_sources::{self, SessionProof},
 };
 use crate::{
-    application::claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, cloud_wait_session},
+    application::claude_web_parent::{
+        ClaudeCliCloudSessionSender, ClaudeWebParent, cloud_wait_session,
+    },
     auth::identity::{ConnectionIdentity, Grant},
     domain::address::{InstanceRef, SessionAddress, SessionRef},
     mcp::{
@@ -20,7 +22,7 @@ use crate::{
     },
     store::{Writer, intents::SettingAdmission},
 };
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Timelike, Utc};
 use rmcp::model::CallToolResult;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,10 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
+use urlobservation::UrlObservation;
+
+#[path = "wait_url_observation.rs"]
+mod urlobservation;
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +58,8 @@ struct WaitRule {
     rule: catalog::AutomationRule,
     created_at: String,
     due_unix_ms: Option<u64>,
+    /// Baseline observation captured once at admission for external sources.
+    baseline: Option<Value>,
     target: SessionProof,
     dependencies: Vec<SessionProof>,
 }
@@ -60,13 +68,23 @@ impl WaitRule {
         match self.rule {
             catalog::AutomationRule::Timer { .. } => "timer",
             catalog::AutomationRule::SessionCompletion { .. } => "session_completion",
+            catalog::AutomationRule::FileObservation { .. } => "file",
+            catalog::AutomationRule::UrlObservation { .. } => "url",
+            catalog::AutomationRule::WorkflowRunCompletion { .. } => "workflow_run",
+            catalog::AutomationRule::CronSchedule { .. } => "cron",
+            catalog::AutomationRule::WebhookEvent { .. } => "webhook",
             _ => "invalid",
         }
     }
     fn message(&self) -> &str {
         match &self.rule {
             catalog::AutomationRule::Timer { wake_message, .. }
-            | catalog::AutomationRule::SessionCompletion { wake_message, .. } => wake_message,
+            | catalog::AutomationRule::SessionCompletion { wake_message, .. }
+            | catalog::AutomationRule::FileObservation { wake_message, .. }
+            | catalog::AutomationRule::UrlObservation { wake_message, .. }
+            | catalog::AutomationRule::WorkflowRunCompletion { wake_message, .. }
+            | catalog::AutomationRule::CronSchedule { wake_message, .. }
+            | catalog::AutomationRule::WebhookEvent { wake_message, .. } => wake_message,
             _ => "",
         }
     }
@@ -86,6 +104,7 @@ struct WaitState {
     wake_message: Option<String>,
     completed_dependencies: BTreeMap<String, NativeTurn>,
     completed_at: Option<String>,
+    webhook_token: Option<String>,
 }
 impl WaitState {
     fn new(rule: &WaitRule) -> Self {
@@ -97,6 +116,7 @@ impl WaitState {
             cancel_generation: 0,
             wake_message: None,
             completed_at: None,
+            webhook_token: None,
             completed_dependencies: rule
                 .dependencies
                 .iter()
@@ -193,6 +213,8 @@ pub struct WaitAutomationApplication {
     policy: Arc<dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync>,
     automatic_continuation: bool,
     recovery_handoff: Option<(LegacyRecoveryHandoff, Arc<dyn RecoveryListing>)>,
+    workflow_jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
+    external_runtime_available: bool,
 }
 impl WaitAutomationApplication {
     pub fn new(
@@ -213,6 +235,8 @@ impl WaitAutomationApplication {
             policy,
             automatic_continuation: true,
             recovery_handoff: None,
+            workflow_jobs: None,
+            external_runtime_available: false,
         }
     }
     pub fn with_automatic_continuation(mut self, allowed: bool) -> Self {
@@ -226,6 +250,32 @@ impl WaitAutomationApplication {
     ) -> Self {
         self.recovery_handoff = handoff.map(|h| (h, probe));
         self
+    }
+    pub fn with_workflow_jobs(
+        mut self,
+        jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
+    ) -> Self {
+        self.workflow_jobs = jobs.clone();
+        if jobs.is_some() {
+            self.external_runtime_available = true;
+        }
+        self
+    }
+    pub fn with_external_runtime(mut self, available: bool) -> Self {
+        self.external_runtime_available = available;
+        self
+    }
+    fn job_registry(
+        &self,
+        identity: &ConnectionIdentity,
+    ) -> Result<Arc<crate::application::automation_jobs::JobRegistry>> {
+        self.principal(identity)?;
+        if !self.external_runtime_available {
+            return Err("workflow_runtime_unavailable");
+        }
+        self.workflow_jobs
+            .clone()
+            .ok_or("workflow_runtime_unavailable")
     }
     fn principal<'a>(&self, identity: &'a ConnectionIdentity) -> Result<&'a str> {
         self.source.principal(identity)
@@ -273,7 +323,11 @@ impl WaitAutomationApplication {
         let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
         Self::rules_locked(&writer, principal, &self.source.instance)
     }
-    fn rules_locked(writer: &Writer, principal: &str, instance: &InstanceRef) -> Result<Vec<WaitRule>> {
+    fn rules_locked(
+        writer: &Writer,
+        principal: &str,
+        instance: &InstanceRef,
+    ) -> Result<Vec<WaitRule>> {
         let rules: Vec<_> = writer
             .list_settings(&Self::scope(principal), "rule:")
             .map_err(|_| "store_unavailable")?
@@ -349,6 +403,13 @@ impl WaitAutomationApplication {
             .as_ref()
             .is_some_and(|task| task != &Self::task_id(rule))
         {
+            return Err("invalid_wait_state");
+        }
+        let webhook_token = match &rule.rule {
+            catalog::AutomationRule::WebhookEvent { token, .. } => Some(token.clone()),
+            _ => None,
+        };
+        if state.webhook_token.as_ref() != webhook_token.as_ref() {
             return Err("invalid_wait_state");
         }
         Ok((revision, state))
@@ -458,6 +519,8 @@ impl WaitAutomationApplication {
             "request_key":rule.request_key,"rule":rule.rule,"created_at":rule.created_at,
             "due_at":rule.due_unix_ms.map(utc_millis).transpose()?,"due_unix_ms":rule.due_unix_ms,
             "dependencies":dependencies,"revision":revision,"status":state.phase,"wait":state,
+            "webhook_armed":state.webhook_token.is_some(),
+            "baseline":rule.baseline,
             "delivery_status":self.intent_state(rule)?,"instruction":"End the current turn; Herder owns this durable wait."}),
         )
     }
@@ -483,12 +546,216 @@ impl WaitAutomationApplication {
                 }
                 wake_message
             }
+            catalog::AutomationRule::FileObservation { wake_message, .. }
+            | catalog::AutomationRule::UrlObservation { wake_message, .. }
+            | catalog::AutomationRule::WorkflowRunCompletion { wake_message, .. }
+            | catalog::AutomationRule::CronSchedule { wake_message, .. }
+            | catalog::AutomationRule::WebhookEvent { wake_message, .. } => wake_message,
             _ => return Err("unsupported"),
         };
         if message.trim().is_empty() || message.len() > 16384 {
             return Err("invalid_request");
         }
         Ok(())
+    }
+    fn validate_external(rule: &catalog::AutomationRule) -> Result<()> {
+        let source = match rule {
+            catalog::AutomationRule::Timer { .. }
+            | catalog::AutomationRule::SessionCompletion { .. } => return Ok(()),
+            catalog::AutomationRule::FileObservation { path, .. } => {
+                if path.is_empty() || path.len() > 4096 {
+                    return Err("invalid_request");
+                }
+                0
+            }
+            catalog::AutomationRule::UrlObservation { url, .. } => {
+                reqwest::Url::parse(url).map_err(|_| "invalid_request")?;
+                1
+            }
+            catalog::AutomationRule::WorkflowRunCompletion { run_id, .. } => {
+                if !wait_sources::valid_id(run_id) {
+                    return Err("invalid_request");
+                }
+                2
+            }
+            catalog::AutomationRule::CronSchedule {
+                expression,
+                timezone,
+                ..
+            } => {
+                if timezone != "UTC" {
+                    return Err("invalid_timezone");
+                }
+                if parse_cron(expression).is_err() {
+                    return Err("invalid_cron");
+                }
+                3
+            }
+            catalog::AutomationRule::WebhookEvent { source, token, .. } => {
+                if !wait_sources::valid_id(source) || !wait_sources::valid_id(token) {
+                    return Err("invalid_request");
+                }
+                4
+            }
+            _ => return Err("unsupported"),
+        };
+        let _ = source;
+        Ok(())
+    }
+
+    async fn initial_observation(
+        &self,
+        original: &catalog::AutomationRule,
+    ) -> Result<Option<Value>> {
+        match original {
+            catalog::AutomationRule::FileObservation { path, .. } => {
+                let metadata = fs::metadata(path);
+                let revision = match metadata {
+                    Ok(metadata) => {
+                        let mode = std::os::unix::fs::MetadataExt::mode(&metadata);
+                        let size = metadata.len();
+                        let modified = metadata
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64);
+                        serde_json::json!({
+                            "size": size,
+                            "mode": mode,
+                            "modified_unix_ms": modified,
+                        })
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        serde_json::json!({"missing": true})
+                    }
+                    Err(_) => return Err("file_source_unavailable"),
+                };
+                Ok(Some(revision))
+            }
+            catalog::AutomationRule::UrlObservation { url, .. } => {
+                let observation = UrlObservation::observe(url).await?;
+                match &observation {
+                    UrlObservation::Response { .. } => Ok(Some(json!({"response": true}))),
+                    UrlObservation::Error { reason, .. } => {
+                        if reason == "invalid_url" || reason == "request_unavailable" {
+                            return Err("url_source_unavailable");
+                        }
+                        Ok(None)
+                    }
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    async fn external_condition(
+        &self,
+        identity: &ConnectionIdentity,
+        rule: &WaitRule,
+    ) -> Result<Option<Value>> {
+        if self.intent_state(rule)?.is_some() {
+            return Ok(None);
+        }
+        match &rule.rule {
+            catalog::AutomationRule::FileObservation { path, .. } => {
+                let metadata = fs::metadata(path);
+                let revision = match metadata {
+                    Ok(metadata) => {
+                        let mode = std::os::unix::fs::MetadataExt::mode(&metadata);
+                        let size = metadata.len();
+                        let modified = metadata
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64);
+                        serde_json::json!({
+                            "size": size,
+                            "mode": mode,
+                            "modified_unix_ms": modified,
+                        })
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        serde_json::json!({"missing": true})
+                    }
+                    Err(_) => return Err("file_source_unavailable"),
+                };
+                let captured = rule.baseline.clone().ok_or("invalid_file_observation")?;
+                if captured != revision {
+                    return Ok(Some(
+                        serde_json::json!({"kind":"file","path":path,"before":captured,"after":revision}),
+                    ));
+                }
+                Ok(None)
+            }
+            catalog::AutomationRule::UrlObservation { url, .. } => {
+                let observation = UrlObservation::observe(url).await?;
+                let _ = &observation;
+                match &observation {
+                    UrlObservation::Response { .. } => {
+                        return Ok(Some(
+                            serde_json::json!({"kind":"url","url":url,"observation":observation.evidence()}),
+                        ));
+                    }
+                    UrlObservation::Error { reason, .. } => {
+                        if reason == "invalid_url" || reason == "request_unavailable" {
+                            return Err("url_source_unavailable");
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            catalog::AutomationRule::WorkflowRunCompletion { run_id, .. } => {
+                let job = self
+                    .job_registry(identity)?
+                    .get(run_id)
+                    .map_err(|_| "workflow_store_unavailable")?
+                    .ok_or("workflow_run_not_found")?;
+                if job.state.terminal() {
+                    return Ok(Some(serde_json::json!({"kind":"workflow_run","run":job})));
+                }
+                Ok(None)
+            }
+            catalog::AutomationRule::WebhookEvent { .. } => Ok(None),
+            _ => Ok(None),
+        }
+    }
+
+    pub async fn webhook_evidence(
+        &self,
+        identity: &ConnectionIdentity,
+        rule_ref: &str,
+        token: &str,
+        event: &Value,
+    ) -> Result<Option<Value>> {
+        let principal = self.principal(identity)?.to_owned();
+        let rule = self
+            .read_rule(&principal, rule_ref)?
+            .ok_or("rule_not_found")?;
+        let catalog::AutomationRule::WebhookEvent {
+            source,
+            event: expected_event,
+            token: expected_token,
+            ..
+        } = &rule.rule
+        else {
+            return Err("unsupported");
+        };
+        if token != expected_token {
+            return Err("unauthorized");
+        }
+        let actual_source = event.get("source").and_then(Value::as_str).unwrap_or("");
+        let actual_event = event.get("event").and_then(Value::as_str);
+        if source != actual_source || expected_event.as_deref() != actual_event {
+            return Err("webhook_not_applicable");
+        }
+        let (revision, mut state) = self.read_state(&rule)?;
+        state.webhook_token = Some(token.to_owned());
+        if !self.state_cas(&rule, revision, &state)? {
+            return Ok(None);
+        }
+        Ok(Some(
+            serde_json::json!({"kind":"webhook","event":event,"rule_ref":rule_ref}),
+        ))
     }
     pub async fn create(
         &self,
@@ -498,6 +765,7 @@ impl WaitAutomationApplication {
         key: String,
     ) -> Result<Value> {
         Self::validate_request(&original, &key)?;
+        Self::validate_external(&original)?;
         let principal = self.principal(identity)?.to_owned();
         let rule_ref = Self::rule_ref(&principal, &session_ref, &key);
         if let Some(existing) = self.read_rule(&principal, &rule_ref)? {
@@ -578,10 +846,15 @@ impl WaitAutomationApplication {
             }
             saved
         } else {
-            let migration = self.authority.migration_for_address(parent.writer.connection(), &target.owner.address(), &key)
+            let migration = self
+                .authority
+                .migration_for_address(parent.writer.connection(), &target.owner.address(), &key)
                 .map_err(|_| "legacy_migration_unavailable")?;
-            if migration.blocked { return Err("legacy_migration_quarantined"); }
+            if migration.blocked {
+                return Err("legacy_migration_quarantined");
+            }
             let now = now_ms()?;
+            let mut baseline = None;
             let due = match &original {
                 catalog::AutomationRule::Timer {
                     trigger: catalog::TimerTrigger::Delay { delay_ms },
@@ -592,6 +865,20 @@ impl WaitAutomationApplication {
                     ..
                 } => Some(parse_at(at)?),
                 _ => None,
+            };
+            if let Some(observation) = self.initial_observation(&original).await? {
+                baseline = Some(observation);
+            }
+            let due = match due {
+                Some(due) => Some(due),
+                None => match &original {
+                    catalog::AutomationRule::CronSchedule {
+                        expression,
+                        timezone,
+                        ..
+                    } => Some(next_cron_fire(now, expression, timezone)?),
+                    _ => None,
+                },
             };
             if let Some(due) = due {
                 utc_millis(due)?;
@@ -605,6 +892,7 @@ impl WaitAutomationApplication {
                 rule: original,
                 created_at: utc_millis(now)?,
                 due_unix_ms: due,
+                baseline,
                 target,
                 dependencies,
             };
@@ -704,8 +992,13 @@ impl WaitAutomationApplication {
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
-        let migration = self.authority.migration_decision(&rule.target.owner.address().instance,
-            Some(&rule.target.owner.native_session_id), Some(&rule.request_key))
+        let migration = self
+            .authority
+            .migration_decision(
+                &rule.target.owner.address().instance,
+                Some(&rule.target.owner.native_session_id),
+                Some(&rule.request_key),
+            )
             .map_err(|_| "legacy_migration_unavailable")?;
         if migration.blocked {
             state.detail = Some(migration.reason.into());
@@ -736,11 +1029,12 @@ impl WaitAutomationApplication {
             }
             Err(code) => return Err(code),
         }
+        let external_evidence = self.external_condition(identity, rule).await?;
         if let Some(due) = rule.due_unix_ms {
             if now_ms()? < due {
                 return self.snapshot(rule);
             }
-        } else {
+        } else if rule.kind() == "session_completion" {
             let mut detail = None;
             for proof in &rule.dependencies {
                 if state
@@ -777,6 +1071,66 @@ impl WaitAutomationApplication {
             if state.settled() || state.completed_dependencies.len() != rule.dependencies.len() {
                 return self.snapshot(rule);
             }
+        }
+        if let Some(evidence) = external_evidence {
+            state.phase = "dispatching".into();
+            state.detail = None;
+            if !self.state_cas(rule, revision, &state)? {
+                return self.snapshot(rule);
+            }
+            let (_revision, state) = self.read_state(rule)?;
+            let mut evidence = evidence;
+            evidence["rule_ref"] = json!(rule.rule_ref);
+            evidence["dependencies"] = json!(state.completed_dependencies);
+            let message = format!(
+                "{}\n\nHerder completion evidence:\n{}",
+                state.wake_message.as_deref().unwrap_or(rule.message()),
+                serde_json::to_string(&evidence).map_err(|_| "store_unavailable")?
+            );
+            let result = self
+                .deliver
+                .call(
+                    identity,
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        settings: None,
+                        attachments: None,
+                        session_ref: rule.session_ref.clone(),
+                        message,
+                        mode: self.delivery_mode.clone(),
+                        request_key: Self::task_key(rule),
+                        sender: None,
+                    }),
+                )
+                .await;
+            let (revision, mut state) = self.read_state(rule)?;
+            if let Some(intent) = self.intent_state(rule)? {
+                state.delivery_task = Some(Self::task_id(rule));
+                if !state.wake_cancelled {
+                    state.phase = delivery_phase(&intent)?.into();
+                }
+            } else if !state.wake_cancelled {
+                let none = result
+                    .as_ref()
+                    .and_then(|r| r.structured_content.as_ref())
+                    .and_then(|v| v.get("effect"))
+                    == Some(&json!("none"));
+                state.phase = if none { "armed" } else { "delivery_unknown" }.into();
+                state.detail = Some(
+                    if none {
+                        "wake deferred; no canonical admission"
+                    } else {
+                        "wake outcome unknown; automatic resend is forbidden"
+                    }
+                    .into(),
+                );
+            }
+            if matches!(state.phase.as_str(), "confirmed" | "rejected")
+                && state.completed_at.is_none()
+            {
+                state.completed_at = Some(utc_millis(now_ms()?)?);
+            }
+            let _ = self.state_cas(rule, revision, &state)?;
+            return self.snapshot(rule);
         }
         // Every acquisition uses the nonblocking pinned gate primitive. A
         // competing multi-source admission therefore defers, never waits while
@@ -832,8 +1186,13 @@ impl WaitAutomationApplication {
                 ClaudeWebParent {
                     session_id: &session,
                     sender: &ClaudeCliCloudSessionSender::default(),
-                }.send_message(&format!("[herder callback] outcome=completed: {message}"), &key)
-            }).await;
+                }
+                .send_message(
+                    &format!("[herder callback] outcome=completed: {message}"),
+                    &key,
+                )
+            })
+            .await;
             drop(dependency_guards);
             let (revision, mut state) = self.read_state(rule)?;
             match result {
@@ -1018,9 +1377,13 @@ impl WaitAutomationApplication {
         identity: &ConnectionIdentity,
         target: &SessionAddress,
     ) -> bool {
-        self.wait_status_current(identity, &target.native_session_id, Some(&target.instance.node.0))
-            .ok()
-            .is_some_and(|proof| proof["reason"] == "human_stop_active")
+        self.wait_status_current(
+            identity,
+            &target.native_session_id,
+            Some(&target.instance.node.0),
+        )
+        .ok()
+        .is_some_and(|proof| proof["reason"] == "human_stop_active")
     }
 
     pub(super) fn recovery_binding(
@@ -1057,8 +1420,12 @@ impl WaitAutomationApplication {
     }
 
     fn wait_status(
-        &self, identity: &ConnectionIdentity, native: &str, node: Option<&str>,
+        &self,
+        identity: &ConnectionIdentity,
+        native: &str,
+        node: Option<&str>,
     ) -> Result<Value> {
+        let _ = (identity, native, node);
         let mut value = self.wait_status_current(identity, native, node)?;
         let Some((handoff, probe)) = &self.recovery_handoff else {
             return Ok(value);
@@ -1111,17 +1478,26 @@ impl WaitAutomationApplication {
     }
 
     fn wait_status_current(
-        &self, identity: &ConnectionIdentity, native: &str, node: Option<&str>,
+        &self,
+        identity: &ConnectionIdentity,
+        native: &str,
+        node: Option<&str>,
     ) -> Result<Value> {
         self.principal(identity)?;
-        if node.is_some_and(|n| n != self.source.instance.node.0) { return Err("owner_node_mismatch"); }
-        let decision = self.authority.migration_decision(&self.source.instance, Some(native), None)
+        if node.is_some_and(|n| n != self.source.instance.node.0) {
+            return Err("owner_node_mismatch");
+        }
+        let decision = self
+            .authority
+            .migration_decision(&self.source.instance, Some(native), None)
             .map_err(|_| "legacy_migration_unavailable")?;
         let mut value = if decision.blocked {
             json!({"version":1,"configured":true,"complete":true,"blocked":true,
                 "reason":decision.reason,"mapped":false,"sessionRefs":[],"ruleRefs":[],
                 "migrationRecordRefs":decision.record_refs,"observedAt":utc_millis(now_ms()?)?})
-        } else { self.wait_status_unquarantined(identity, native, node)? };
+        } else {
+            self.wait_status_unquarantined(identity, native, node)?
+        };
         value["migration"] = decision.proof;
         Ok(value)
     }
@@ -1175,7 +1551,8 @@ impl WaitAutomationApplication {
             );
         }
         let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
-        let blocked = Self::blocking_rules_locked(&writer, principal, session, &self.source.instance)?;
+        let blocked =
+            Self::blocking_rules_locked(&writer, principal, session, &self.source.instance)?;
         Ok(
             json!({"version":1,"configured":true,"complete":true,"blocked":!blocked.is_empty(),
             "reason":if blocked.is_empty(){"no_canonical_wait"}else{"canonical_wait_active"},"mapped":true,
@@ -1184,7 +1561,10 @@ impl WaitAutomationApplication {
     }
 
     pub(super) fn blocking_rules_locked(
-        writer: &Writer, principal: &str, session: &str, instance: &InstanceRef,
+        writer: &Writer,
+        principal: &str,
+        session: &str,
+        instance: &InstanceRef,
     ) -> Result<Vec<String>> {
         let mut blocked = Vec::new();
         for rule in Self::rules_locked(writer, principal, instance)? {
@@ -1254,6 +1634,11 @@ impl ApplicationPort for WaitAutomationApplication {
                     rule,
                     catalog::AutomationRule::Timer { .. }
                         | catalog::AutomationRule::SessionCompletion { .. }
+                        | catalog::AutomationRule::FileObservation { .. }
+                        | catalog::AutomationRule::UrlObservation { .. }
+                        | catalog::AutomationRule::WorkflowRunCompletion { .. }
+                        | catalog::AutomationRule::CronSchedule { .. }
+                        | catalog::AutomationRule::WebhookEvent { .. }
                 ) =>
                 {
                     self.create(identity, session_ref, rule, request_key).await
@@ -1411,6 +1796,146 @@ fn parse_at(at: &str) -> Result<u64> {
 pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+/// Parse a five-field cron expression in UTC minute resolution.
+pub fn parse_cron(expression: &str) -> std::result::Result<CronSchedule, &'static str> {
+    CronSchedule::parse(expression)
+}
+
+pub struct CronSchedule {
+    fields: [CronField; 5],
+}
+
+impl CronSchedule {
+    fn parse(expression: &str) -> std::result::Result<Self, &'static str> {
+        let parts: Vec<&str> = expression.split_whitespace().collect();
+        if parts.len() != 5 {
+            return Err("invalid_cron");
+        }
+        let minute = CronField::parse(parts[0], 0, 59)?;
+        let hour = CronField::parse(parts[1], 0, 23)?;
+        let day = CronField::parse(parts[2], 1, 31)?;
+        let month = CronField::parse(parts[3], 1, 12)?;
+        let weekday = CronField::parse(parts[4], 0, 6)?;
+        Ok(Self {
+            fields: [minute, hour, day, month, weekday],
+        })
+    }
+
+    pub fn next_fire(
+        &self,
+        after_unix_ms: u64,
+        timezone: &str,
+    ) -> std::result::Result<u64, &'static str> {
+        if timezone != "UTC" {
+            return Err("invalid_timezone");
+        }
+        let start = DateTime::<Utc>::from_timestamp_millis(
+            i64::try_from(after_unix_ms).map_err(|_| "invalid_timer")?,
+        )
+        .ok_or("invalid_timer")?;
+        let mut candidate = start
+            .with_minute(0)
+            .and_then(|t| t.with_second(0))
+            .and_then(|t| t.with_nanosecond(0))
+            .ok_or("invalid_timer")?;
+        if candidate <= start {
+            candidate += chrono::Duration::minutes(1);
+        }
+        for _ in 0..(366 * 24 * 60) {
+            if self.fields[1].contains(candidate.hour())
+                && self.fields[0].contains(candidate.minute())
+                && self.fields[3].contains(candidate.month())
+                && (self.fields[2].contains(candidate.day())
+                    || self.dom_dow_union_matches(candidate))
+            {
+                return u64::try_from(candidate.timestamp_millis()).map_err(|_| "invalid_timer");
+            }
+            candidate += chrono::Duration::minutes(1);
+        }
+        Err("invalid_cron")
+    }
+
+    fn dom_dow_union_matches(&self, t: DateTime<Utc>) -> bool {
+        let day_restricted = self.fields[2] != CronField::wildcard(1, 31);
+        let dow_restricted = self.fields[4] != CronField::wildcard(0, 6);
+        day_restricted
+            && dow_restricted
+            && (self.fields[2].contains(t.day())
+                || self.fields[4].contains(t.weekday().num_days_from_sunday()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CronField {
+    bits: u128,
+    wildcard: bool,
+}
+
+impl CronField {
+    fn parse(raw: &str, min: u32, max: u32) -> std::result::Result<Self, &'static str> {
+        let mut bits = 0u128;
+        let mut any = false;
+        for part in raw.split(',') {
+            let (range, step) = match part.split_once('/') {
+                Some((range, step)) => {
+                    let step: u32 = step.parse().map_err(|_| "invalid_cron")?;
+                    if step == 0 {
+                        return Err("invalid_cron");
+                    }
+                    (range, step)
+                }
+                None => (part, 1),
+            };
+            let (start, end) = if range == "*" {
+                (min, max)
+            } else if let Some((start, end)) = range.split_once('-') {
+                let start: u32 = start.parse().map_err(|_| "invalid_cron")?;
+                let end: u32 = end.parse().map_err(|_| "invalid_cron")?;
+                (start, end)
+            } else {
+                let value: u32 = range.parse().map_err(|_| "invalid_cron")?;
+                (value, value)
+            };
+            if start < min || end > max || start > end {
+                return Err("invalid_cron");
+            }
+            let mut value = start;
+            while value <= end {
+                bits |= 1u128 << value;
+                any = true;
+                value = value.saturating_add(step);
+            }
+        }
+        if !any {
+            return Err("invalid_cron");
+        }
+        Ok(Self {
+            bits,
+            wildcard: raw == "*",
+        })
+    }
+
+    fn contains(&self, value: u32) -> bool {
+        self.bits & (1u128 << value) != 0
+    }
+
+    fn wildcard(min: u32, max: u32) -> Self {
+        let mut bits = 0u128;
+        for value in min..=max {
+            bits |= 1u128 << value;
+        }
+        Self {
+            bits,
+            wildcard: true,
+        }
+    }
+}
+
+fn next_cron_fire(now: u64, expression: &str, timezone: &str) -> Result<u64> {
+    parse_cron(expression)?.next_fire(now, timezone)
+}
+
 fn error(code: &str) -> CallToolResult {
     CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
 }
@@ -1470,14 +1995,31 @@ pub(super) fn cancel_for_stop(
     Ok(())
 }
 /// Resolve the original key under the same gate as the actual handoff.
-pub(super) fn migration_origin_key(c:&rusqlite::Connection,principal:&str,target:&str,key:&str,address:&crate::domain::address::SessionAddress)
-    ->std::result::Result<Option<String>,super::GateError>{
-    let Some(reference)=key.strip_prefix("wait-wake:") else{return Ok(None)};
-    let raw:String=c.query_row("SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
-        rusqlite::params![WaitAutomationApplication::scope(principal),WaitAutomationApplication::rule_key(reference)],|r|r.get(0))
-        .map_err(|_|super::GateError::Store)?;
-    let rule=WaitAutomationApplication::decode_rule(&raw,principal,Some(reference)).map_err(|_|super::GateError::Store)?;
-    if rule.session_ref!=target || rule.target.owner.address()!=*address{return Err(super::GateError::Invalid)}
+pub(super) fn migration_origin_key(
+    c: &rusqlite::Connection,
+    principal: &str,
+    target: &str,
+    key: &str,
+    address: &crate::domain::address::SessionAddress,
+) -> std::result::Result<Option<String>, super::GateError> {
+    let Some(reference) = key.strip_prefix("wait-wake:") else {
+        return Ok(None);
+    };
+    let raw: String = c
+        .query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params![
+                WaitAutomationApplication::scope(principal),
+                WaitAutomationApplication::rule_key(reference)
+            ],
+            |r| r.get(0),
+        )
+        .map_err(|_| super::GateError::Store)?;
+    let rule = WaitAutomationApplication::decode_rule(&raw, principal, Some(reference))
+        .map_err(|_| super::GateError::Store)?;
+    if rule.session_ref != target || rule.target.owner.address() != *address {
+        return Err(super::GateError::Invalid);
+    }
     Ok(Some(rule.request_key))
 }
 

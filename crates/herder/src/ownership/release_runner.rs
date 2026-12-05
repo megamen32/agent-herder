@@ -62,7 +62,10 @@ impl TargetExecutionLock {
             file.lock()?;
         } else {
             file.try_lock().map_err(|error| match error {
-                std::fs::TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "resource execution is still active"),
+                std::fs::TryLockError::WouldBlock => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "resource execution is still active",
+                ),
                 std::fs::TryLockError::Error(error) => error,
             })?;
         }
@@ -115,7 +118,11 @@ impl TargetExecutionLock {
         claim_id: &str,
         expected_revision: u64,
     ) -> io::Result<ResourceClaim> {
-        crate::ownership::migration_hold::ensure_clear(authority, &self.resource_ref, authorization)?;
+        crate::ownership::migration_hold::ensure_clear(
+            authority,
+            &self.resource_ref,
+            authorization,
+        )?;
         let descriptor = resource::get(authority, &self.resource_ref, authorization)?;
         if descriptor.revision != expected_revision {
             return Err(io::Error::new(
@@ -142,9 +149,13 @@ impl TargetExecutionLock {
         principal_ref: &str,
         expected_revision: u64,
     ) -> io::Result<ResourceClaim> {
-        let claim = self.verify_current_claim(authority, authorization, claim_id, expected_revision)?;
+        let claim =
+            self.verify_current_claim(authority, authorization, claim_id, expected_revision)?;
         if claim.principal_ref != principal_ref {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "claim belongs to another principal"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "claim belongs to another principal",
+            ));
         }
         Ok(claim)
     }
@@ -155,9 +166,7 @@ mod tests {
     use super::*;
     use crate::domain::address::NodeRef;
     use crate::domain::resource::{ResourceDescriptor, ResourceKind, ResourceScope};
-    use crate::ownership::manifest::{
-        AuthorityRoute, ResourceMarker, StorageId, StorageMarker,
-    };
+    use crate::ownership::manifest::{AuthorityRoute, ResourceMarker, StorageId, StorageMarker};
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -246,12 +255,9 @@ mod tests {
         )
         .unwrap();
 
-        let lock = TargetExecutionLock::acquire(
-            &authority,
-            &resource_ref,
-            Authorization::Authorized,
-        )
-        .unwrap();
+        let lock =
+            TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized)
+                .unwrap();
         assert_eq!(lock.resource_ref(), &resource_ref);
         assert_eq!(
             lock.verify_current_claim(
@@ -317,12 +323,9 @@ mod tests {
             replacement,
         )
         .unwrap();
-        let stale_lock = TargetExecutionLock::acquire(
-            &authority,
-            &resource_ref,
-            Authorization::Authorized,
-        )
-        .unwrap();
+        let stale_lock =
+            TargetExecutionLock::acquire(&authority, &resource_ref, Authorization::Authorized)
+                .unwrap();
         assert_eq!(
             stale_lock
                 .verify_current_claim(
@@ -340,13 +343,9 @@ mod tests {
             route_ref: "remote-authority".into(),
         };
         assert_eq!(
-            TargetExecutionLock::acquire(
-                &ssh_authority,
-                &resource_ref,
-                Authorization::Authorized,
-            )
-            .unwrap_err()
-            .kind(),
+            TargetExecutionLock::acquire(&ssh_authority, &resource_ref, Authorization::Authorized,)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::Unsupported
         );
         fs::remove_dir_all(root).unwrap();

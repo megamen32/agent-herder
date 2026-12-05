@@ -74,14 +74,21 @@ impl ScopedAuthority {
         let marks_scope = json!(["watch-reports", principal.id.0, list]).to_string();
         let merge_children = |mut pins: Vec<Pin>| -> Result<Vec<Pin>, &'static str> {
             for target in implicit {
-                if pins.iter().any(|p| &p.target == target) { continue; }
+                if pins.iter().any(|p| &p.target == target) {
+                    continue;
+                }
                 let key = serde_json::to_string(target).map_err(|_| "invalid_target")?;
                 let marked = db.query_row(
                     "SELECT CAST(value_json AS INTEGER) FROM settings WHERE scope=?1 AND setting_key=?2",
                     params![marks_scope,key], |r| r.get(0),
                 ).optional().map_err(|_| "watch_store_unavailable")?;
-                pins.push(Pin { target: target.clone(), goal: String::new(), note: String::new(),
-                    pinned_at: 0, last_reported_at: marked });
+                pins.push(Pin {
+                    target: target.clone(),
+                    goal: String::new(),
+                    note: String::new(),
+                    pinned_at: 0,
+                    last_reported_at: marked,
+                });
             }
             Ok(pins)
         };
@@ -115,13 +122,16 @@ impl ScopedAuthority {
             }
             Watch::Unpin { target, .. } => pins.retain(|p| &p.target != target),
             Watch::MarkReported { targets, .. } => {
-                if targets
-                    .as_ref()
-                    .is_some_and(|ts| ts.iter().any(|t| !implicit.contains(t) && !pins.iter().any(|p| &p.target == t)))
-                {
+                if targets.as_ref().is_some_and(|ts| {
+                    ts.iter()
+                        .any(|t| !implicit.contains(t) && !pins.iter().any(|p| &p.target == t))
+                }) {
                     return Err("unknown_pin");
                 }
-                for target in implicit.iter().filter(|t| targets.as_ref().is_none_or(|ts| ts.contains(t))) {
+                for target in implicit
+                    .iter()
+                    .filter(|t| targets.as_ref().is_none_or(|ts| ts.contains(t)))
+                {
                     let key = serde_json::to_string(target).map_err(|_| "invalid_target")?;
                     db.execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
                         VALUES(?1,?2,?3,1,?3) ON CONFLICT(scope,setting_key) DO UPDATE SET
@@ -340,9 +350,17 @@ fn bound_report(report: &mut Value) {
         }
     }
 }
-pub fn implicit_targets(scope: Scope, caller: Option<&DeliveryPeer>, owned: &[OwnedAttribution]) -> Vec<DeliveryPeer> {
+pub fn implicit_targets(
+    scope: Scope,
+    caller: Option<&DeliveryPeer>,
+    owned: &[OwnedAttribution],
+) -> Vec<DeliveryPeer> {
     let visible = selected(scope, caller, owned);
-    owned.iter().filter(|row| visible.contains(&row.session_ref)).map(|row| row.target.clone()).collect()
+    owned
+        .iter()
+        .filter(|row| visible.contains(&row.session_ref))
+        .map(|row| row.target.clone())
+        .collect()
 }
 
 pub fn with_plan_summary(mut report: Value, plans: &Value) -> Value {

@@ -155,11 +155,25 @@ pub fn membership_source(
 }
 
 pub fn extra_harness_kind(kind: &str) -> bool {
-    matches!(kind, "qoder" | "acp" | "hermes" | "fast-agent" | "minimax" | "minimax-code" | "external" | "external-ahap")
+    matches!(
+        kind,
+        "qoder"
+            | "acp"
+            | "hermes"
+            | "fast-agent"
+            | "minimax"
+            | "minimax-code"
+            | "external"
+            | "external-ahap"
+    )
 }
 
 fn registration_harness(kind: &str) -> bool {
-    extra_harness_kind(kind) || matches!(kind, "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "zai")
+    extra_harness_kind(kind)
+        || matches!(
+            kind,
+            "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "zai"
+        )
 }
 
 pub fn membership_source_for_harness(
@@ -214,14 +228,25 @@ fn receipt_pointer_present(
     let mut statement = db.prepare(
         "SELECT native_receipt FROM intents WHERE principal=?1 AND target=?2 AND native_receipt IS NOT NULL AND ((?3=1 AND payload_hash LIKE 'owner-enroll-v1:%') OR (?3=0 AND (payload_hash LIKE 'create-v1:%' OR payload_hash LIKE 'register-v1:%')))",
     )?;
-    let rows = statement.query_map(params![principal, target, enrollment],
-        |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map(params![principal, target, enrollment], |row| {
+        row.get::<_, String>(0)
+    })?;
     for row in rows {
         let raw = row?;
-        if raw.len() > 65536 { return Err(rusqlite::Error::InvalidQuery); }
-        if serde_json::from_str::<serde_json::Value>(&raw).ok()
-            .and_then(|value| value.get("session_ref").and_then(serde_json::Value::as_str).map(str::to_owned))
-            .as_deref() == Some(session.0.as_str()) {
+        if raw.len() > 65536 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("session_ref")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .as_deref()
+            == Some(session.0.as_str())
+        {
             return Ok(true);
         }
     }
@@ -323,9 +348,10 @@ fn membership_source_inner(
     match source {
         Some((source, observed_harness))
             if expected_harness.is_none_or(|expected| {
-                observed_harness
-                    .as_deref()
-                    .map_or_else(|| !extra_harness_kind(expected), |observed| observed == expected)
+                observed_harness.as_deref().map_or_else(
+                    || !extra_harness_kind(expected),
+                    |observed| observed == expected,
+                )
             }) =>
         {
             Ok(Some(source))
@@ -395,8 +421,7 @@ pub fn nested_workspace_path_matches(left: &str, right: &str) -> bool {
     fn contains(parent: &str, child: &str) -> bool {
         parent == child
             || parent == "/"
-            || (child.starts_with(parent)
-                && child.as_bytes().get(parent.len()) == Some(&b'/'))
+            || (child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/'))
     }
     contains(&left, &right) || contains(&right, &left)
 }
@@ -421,7 +446,12 @@ pub fn nested_project_matches(
     }
     let candidates = workspace
         .into_iter()
-        .flat_map(|workspace| [Some(workspace.path.as_str()), workspace.project_ref.as_deref()])
+        .flat_map(|workspace| {
+            [
+                Some(workspace.path.as_str()),
+                workspace.project_ref.as_deref(),
+            ]
+        })
         .chain(std::iter::once(observed_path));
     candidates
         .flatten()
@@ -1525,12 +1555,34 @@ mod tests {
             project_ref: Some("/workspace/A/B".into()),
             purpose: None,
         };
-        assert!(nested_project_matches("/workspace/A", Some(&root), Some("/workspace/A")));
-        assert!(nested_project_matches("/workspace/A", Some(&nested), Some("/workspace/A/B")));
-        assert!(nested_project_matches("/workspace/A/B", Some(&root), Some("/workspace/A")));
-        assert!(!nested_project_matches("/workspace/AB", Some(&root), Some("/workspace/A")));
-        assert!(!nested_workspace_path_matches("/workspace/A", "/workspace/AB"));
-        assert!(!nested_workspace_path_matches("/workspace/A/../secret", "/workspace/A"));
+        assert!(nested_project_matches(
+            "/workspace/A",
+            Some(&root),
+            Some("/workspace/A")
+        ));
+        assert!(nested_project_matches(
+            "/workspace/A",
+            Some(&nested),
+            Some("/workspace/A/B")
+        ));
+        assert!(nested_project_matches(
+            "/workspace/A/B",
+            Some(&root),
+            Some("/workspace/A")
+        ));
+        assert!(!nested_project_matches(
+            "/workspace/AB",
+            Some(&root),
+            Some("/workspace/A")
+        ));
+        assert!(!nested_workspace_path_matches(
+            "/workspace/A",
+            "/workspace/AB"
+        ));
+        assert!(!nested_workspace_path_matches(
+            "/workspace/A/../secret",
+            "/workspace/A"
+        ));
     }
 
     #[test]
@@ -1553,7 +1605,13 @@ mod tests {
             canonical_nested_workspace_path("/workspace//A/B/./"),
             Some("/workspace/A/B".into())
         );
-        assert!(nested_workspace_path_matches("/workspace/A", "/workspace/A/B"));
-        assert!(!nested_workspace_path_matches("/workspace/A", "/workspace/AB"));
+        assert!(nested_workspace_path_matches(
+            "/workspace/A",
+            "/workspace/A/B"
+        ));
+        assert!(!nested_workspace_path_matches(
+            "/workspace/A",
+            "/workspace/AB"
+        ));
     }
 }

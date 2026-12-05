@@ -246,7 +246,7 @@ async fn isolated_empty_offline_and_missing_have_distinct_truthful_coverage() {
             instance_ref: Some(reference.into()),
             cursor: None,
             scope: None,
-        archived: None,
+            archived: None,
         });
         let result = app
             .call(&alice, request)

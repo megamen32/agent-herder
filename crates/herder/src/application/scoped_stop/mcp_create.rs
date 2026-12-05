@@ -2,7 +2,8 @@
 use crate::{
     application::{
         scoped_stop::{
-            BoundedFreshRootCreate, BoundedNativeHandoff, GateError, ScopeGenerationIssuer, ScopedAuthority,
+            BoundedFreshRootCreate, BoundedNativeHandoff, GateError, ScopeGenerationIssuer,
+            ScopedAuthority,
             create_prompt::{FreshSessionGrantPolicy, create_with_options, delivery_identifiers},
         },
         target::{CreateRequest, SessionRefIssuer},
@@ -114,23 +115,47 @@ where
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             if let catalog::Request::Create(catalog::Create::Named {
-                instance_ref, name, cwd, model, reasoning_effort, service_tier,
-            }) = &request {
+                instance_ref,
+                name,
+                cwd,
+                model,
+                reasoning_effort,
+                service_tier,
+            }) = &request
+            {
                 let invalid_target = instance_ref != &self.instance_ref
-                    || self.named_cwd.as_deref().is_some_and(|path| path != std::path::Path::new(cwd))
-                    || name.is_empty() || !std::path::Path::new(cwd).is_absolute();
+                    || self
+                        .named_cwd
+                        .as_deref()
+                        .is_some_and(|path| path != std::path::Path::new(cwd))
+                    || name.is_empty()
+                    || !std::path::Path::new(cwd).is_absolute();
                 if invalid_target {
-                    return Some(CallToolResult::structured_error(json!({"code":"invalid_named_target","effect":"none"})));
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"invalid_named_target","effect":"none"}),
+                    ));
                 }
                 let Caller::Principal(principal) = identity.caller() else {
-                    return Some(CallToolResult::structured_error(json!({"code":"unauthorized","effect":"none"})));
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"unauthorized","effect":"none"}),
+                    ));
                 };
-                let key = format!("named:{}", crate::application::fleet::browser_scope(name, cwd));
+                let key = format!(
+                    "named:{}",
+                    crate::application::fleet::browser_scope(name, cwd)
+                );
                 let target = json!([self.creator.instance(), key]).to_string();
                 let suffix = crate::application::fleet::browser_scope(&principal.id.0, &target);
+                // The durable intent of this named create. A repeat with the
+                // same name and cwd recovers it instead of creating a second
+                // session.
+                let receipt_ref = format!("named-intent:{suffix}");
                 let options = super::CodexCreateOptions {
-                    name: Some(name.clone()), cwd: Some(cwd.clone()), model: model.clone(),
-                    reasoning_effort: reasoning_effort.clone(), service_tier: service_tier.clone(),
+                    name: Some(name.clone()),
+                    cwd: Some(cwd.clone()),
+                    model: model.clone(),
+                    reasoning_effort: reasoning_effort.clone(),
+                    service_tier: service_tier.clone(),
                 };
                 let authority = self.authority.clone();
                 let creator = self.creator.clone();
@@ -143,35 +168,66 @@ where
                 let result = tokio::task::spawn_blocking(move || {
                     let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
                     let request = CreateRequest {
-                        intent_id: &format!("named-intent:{suffix}"), task_id: &format!("named-task:{suffix}"),
-                        request_key: &key, specification: name.as_str(), now: &now, retain_until: &retain,
+                        intent_id: &format!("named-intent:{suffix}"),
+                        task_id: &format!("named-task:{suffix}"),
+                        request_key: &key,
+                        specification: name.as_str(),
+                        now: &now,
+                        retain_until: &retain,
                     };
                     authority.create_bound_root(
-                        &identity, &grants, creator.as_ref(), issuer.as_ref(), generations.as_ref(),
-                        &request.into_payload_request(), &options,
+                        &identity,
+                        &grants,
+                        creator.as_ref(),
+                        issuer.as_ref(),
+                        generations.as_ref(),
+                        &request.into_payload_request(),
+                        &options,
                     )?;
                     authority.recover_create_with_options(
-                        &identity, &grants, creator.instance(), &key, name.as_str(), &options,
+                        &identity,
+                        &grants,
+                        creator.instance(),
+                        &key,
+                        name.as_str(),
+                        &options,
                     )
-                }).await;
+                })
+                .await;
                 use super::create_recovery::RecoveredCreate;
                 return Some(match result {
-                    Ok(Ok(RecoveredCreate::Created { session, address, .. })) => CallToolResult::structured(
+                    Ok(Ok(RecoveredCreate::Created {
+                        session, address, ..
+                    })) => CallToolResult::structured(
                         json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
                     ),
-                    Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => CallToolResult::structured_error(
-                        json!({"code":"create_not_sent","effect":"none"}),
-                    ),
+                    Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
+                        CallToolResult::structured_error(
+                            json!({"code":"create_not_sent","effect":"none"}),
+                        )
+                    }
                     Ok(Err(GateError::IdempotencyConflict)) => CallToolResult::structured_error(
                         json!({"code":"idempotency_conflict","effect":"none"}),
                     ),
-                    _ => CallToolResult::structured_error(json!({"code":"creation_unconfirmed","effect":"unknown"})),
+                    // The canonical gate was held by another operation. Nothing
+                    // was created, so the same request stays safe to repeat.
+                    Ok(Err(GateError::Busy)) => {
+                        CallToolResult::structured_error(json!(Diagnostic::scope_busy()))
+                    }
+                    _ => CallToolResult::structured_error(json!(Diagnostic::create_unknown(Some(
+                        receipt_ref
+                    )))),
                 });
             }
             let catalog::Request::Create(catalog::Create::Create {
-                on_complete, sender, settings,
+                on_complete,
+                sender,
+                settings,
                 instance_ref,
-                project_ref, model, reasoning_effort, service_tier,
+                project_ref,
+                model,
+                reasoning_effort,
+                service_tier,
                 prompt,
                 attachments,
                 request_key,
@@ -224,29 +280,83 @@ where
                     "Omit project_ref and retry, or select an application that supports project-scoped creation.",
                 ));
             }
-            if project_ref.as_ref().is_some_and(|p| !std::path::Path::new(p).is_absolute()
-                || p.len() > 4096 || p.chars().any(char::is_control) || p.split('/').any(|s| s == "..")) {
-                return Some(input_error("invalid_cwd", "project_ref", "invalid working directory",
-                    "absolute target directory", "Use an absolute existing path without traversal."));
+            if project_ref.as_ref().is_some_and(|p| {
+                !std::path::Path::new(p).is_absolute()
+                    || p.len() > 4096
+                    || p.chars().any(char::is_control)
+                    || p.split('/').any(|s| s == "..")
+            }) {
+                return Some(input_error(
+                    "invalid_cwd",
+                    "project_ref",
+                    "invalid working directory",
+                    "absolute target directory",
+                    "Use an absolute existing path without traversal.",
+                ));
             }
-            let flat = crate::domain::turn_settings::TurnSettings { model, reasoning_effort, service_tier };
+            let flat = crate::domain::turn_settings::TurnSettings {
+                model,
+                reasoning_effort,
+                service_tier,
+            };
             let settings = settings.unwrap_or_default().overlay(&flat);
-            let crate::domain::turn_settings::TurnSettings { model, reasoning_effort, service_tier } = settings.clone();
+            let crate::domain::turn_settings::TurnSettings {
+                model,
+                reasoning_effort,
+                service_tier,
+            } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            if model.as_deref().is_some_and(|s| owner.is_none() || s.is_empty() || s.len() > 128
-                || !s.as_bytes()[0].is_ascii_alphanumeric() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
-                return Some(input_error("invalid_model", "model", "invalid Codex model", "protected route model",
-                    "Select the model supported by the owner binding."));
+            if model.as_deref().is_some_and(|s| {
+                owner.is_none()
+                    || s.is_empty()
+                    || s.len() > 128
+                    || !s.as_bytes()[0].is_ascii_alphanumeric()
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }) {
+                return Some(input_error(
+                    "invalid_model",
+                    "model",
+                    "invalid Codex model",
+                    "protected route model",
+                    "Select the model supported by the owner binding.",
+                ));
             }
-            if reasoning_effort.as_deref().is_some_and(|s| owner.is_none() || !matches!(s, "none"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra")) {
-                return Some(input_error("invalid_reasoning_effort", "reasoningEffort", "unsupported reasoning effort",
-                    "Codex reasoning effort", "Choose a supported effort for the Codex owner."));
+            if reasoning_effort.as_deref().is_some_and(|s| {
+                owner.is_none()
+                    || !matches!(
+                        s,
+                        "none" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+                    )
+            }) {
+                return Some(input_error(
+                    "invalid_reasoning_effort",
+                    "reasoningEffort",
+                    "unsupported reasoning effort",
+                    "Codex reasoning effort",
+                    "Choose a supported effort for the Codex owner.",
+                ));
             }
-            if service_tier.as_deref().is_some_and(|s| owner.is_none() || !matches!(s, "normal"|"fast")) {
-                return Some(input_error("invalid_service_tier", "serviceTier", "unsupported service tier",
-                    "normal or fast", "Choose a supported tier for the Codex owner."));
+            if service_tier
+                .as_deref()
+                .is_some_and(|s| owner.is_none() || !matches!(s, "normal" | "fast"))
+            {
+                return Some(input_error(
+                    "invalid_service_tier",
+                    "serviceTier",
+                    "unsupported service tier",
+                    "normal or fast",
+                    "Choose a supported tier for the Codex owner.",
+                ));
             }
-            let options = super::CodexCreateOptions { name:None, cwd: project_ref, model, reasoning_effort, service_tier };
+            let options = super::CodexCreateOptions {
+                name: None,
+                cwd: project_ref,
+                model,
+                reasoning_effort,
+                service_tier,
+            };
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
@@ -288,6 +398,7 @@ where
                 .collect::<String>();
             let intent = format!("mcp-create-intent:{suffix}");
             let task = format!("mcp-create-lineage:{suffix}");
+            let receipt_ref = intent.clone();
             let child = match delivery_identifiers(&principal.id, &instance, &request_key) {
                 Ok((_, _, v)) => v,
                 Err(_) => {
@@ -314,16 +425,16 @@ where
             let policy = self.policy.clone();
             let retain = self.retain_until.clone();
             let identity = identity.clone();
-            let run = tokio::task::spawn_blocking(move || {
-                let payload = SendPayload::new(&prompt, &attachments)
-                    .map_err(GateError::InvalidAttachments)?
-                    .with_settings(settings.as_ref());
-                let runtime = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|_| GateError::Unavailable)?;
-                let outcome = runtime
-                    .block_on(create_with_options(
+            let run =
+                tokio::task::spawn_blocking(move || {
+                    let payload = SendPayload::new(&prompt, &attachments)
+                        .map_err(GateError::InvalidAttachments)?
+                        .with_settings(settings.as_ref());
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| GateError::Unavailable)?;
+                    let outcome = runtime.block_on(create_with_options(
                         &authority,
                         &identity,
                         &grants,
@@ -340,36 +451,41 @@ where
                             specification: payload,
                             now: &now,
                             retain_until: &retain,
-                        }, &options, on_complete == Some(catalog::OnComplete::None),
+                        },
+                        &options,
+                        on_complete == Some(catalog::OnComplete::None),
                     ))?;
-                if on_complete != Some(catalog::OnComplete::None)
-                    && let Some(sender) = sender.filter(crate::application::claude_web_parent::is_claude_web)
-                    && let super::create_prompt::CreatePromptOutcome::Admitted { session, receipt } = &outcome
-                {
-                    let callback = crate::application::claude_web_parent::CloudCompletion {
-                        sender, turn_id: receipt.native_id.clone(), name: None,
-                    };
-                    let _ = authority.callback_store(|mut writer| callback.enroll(&mut writer, session, &now));
-                }
-                authority
-                    .record_create_task(
-                        &identity,
-                        &grants,
-                        &instance,
-                        &child,
-                        &intent,
-                        payload, &options,
-                        outcome,
+                    if on_complete != Some(catalog::OnComplete::None)
+                        && let Some(sender) =
+                            sender.filter(crate::application::claude_web_parent::is_claude_web)
+                        && let super::create_prompt::CreatePromptOutcome::Admitted {
+                            session,
+                            receipt,
+                        } = &outcome
+                    {
+                        let callback = crate::application::claude_web_parent::CloudCompletion {
+                            sender,
+                            turn_id: receipt.native_id.clone(),
+                            name: None,
+                        };
+                        let _ = authority.callback_store(|mut writer| {
+                            callback.enroll(&mut writer, session, &now)
+                        });
+                    }
+                    authority.record_create_task(
+                        &identity, &grants, &instance, &child, &intent, payload, &options, outcome,
                     )
-            })
-            .await;
+                })
+                .await;
             match run {
                 Ok(Ok(id)) => Some(CallToolResult::structured(
                     json!({"_herder_create_task":id}),
                 )),
-                Ok(Err(GateError::InvalidAttachments(reason))) => Some(
-                    CallToolResult::structured_error(json!(Diagnostic::invalid_attachments(reason))),
-                ),
+                Ok(Err(GateError::InvalidAttachments(reason))) => {
+                    Some(CallToolResult::structured_error(json!(
+                        Diagnostic::invalid_attachments(reason)
+                    )))
+                }
                 Ok(Err(GateError::SettingsUnsupported)) => Some(CallToolResult::structured_error(
                     json!({"code":"turn_settings_unsupported","effect":"none"}),
                 )),
@@ -377,7 +493,10 @@ where
                     CallToolResult::structured_error(json!(Diagnostic::attachments_unsupported())),
                 ),
                 _ => Some(CallToolResult::structured_error(
-                    serde_json::to_value(crate::error::Diagnostic::outcome_unknown(None)).unwrap(),
+                    serde_json::to_value(crate::error::Diagnostic::create_unknown(Some(
+                        receipt_ref,
+                    )))
+                    .unwrap(),
                 )),
             }
         })

@@ -611,7 +611,9 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
         other.call("watch", json!({"action":"list"}), false)["pins"],
         json!([])
     );
-    other.call("watch", json!({"action":"pin","target":target,"goal":"foreign"}),
+    other.call(
+        "watch",
+        json!({"action":"pin","target":target,"goal":"foreign"}),
         true,
     );
     other.call("watch", json!({"action":"unpin","target":target}), false);

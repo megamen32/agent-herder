@@ -138,11 +138,19 @@ pub enum SendMode {
 }
 
 impl SendMode {
-    fn capability_name(self) -> &'static str {
+    pub fn capability_name(self) -> &'static str {
         match self {
             Self::Current => "deliver.current",
             Self::Queue => "deliver.queue",
             Self::Start => "deliver.start",
+        }
+    }
+    /// The wire name of this mode, as reported in an operation receipt.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Queue => "queue",
+            Self::Start => "start",
         }
     }
 }
@@ -153,7 +161,9 @@ pub enum SessionActivity {
     /// Exact persisted empty/terminal proof permits controlled Queue preparation.
     /// This is not an observation of a resident idle runtime.
     ColdPreparable,
-    Busy { turn_id: String },
+    Busy {
+        turn_id: String,
+    },
     Unknown,
 }
 
@@ -223,8 +233,12 @@ pub fn decide_send(
     let expected_turn = match (&snapshot.activity, command.mode) {
         (SessionActivity::Unknown, _) => return Err(DecisionError::ActivityUnknown),
         (SessionActivity::ColdPreparable, SendMode::Queue) => None,
-        (SessionActivity::ColdPreparable, SendMode::Start) => return Err(DecisionError::ModeRequiresIdle),
-        (SessionActivity::ColdPreparable, SendMode::Current) => return Err(DecisionError::ModeRequiresBusy),
+        (SessionActivity::ColdPreparable, SendMode::Start) => {
+            return Err(DecisionError::ModeRequiresIdle);
+        }
+        (SessionActivity::ColdPreparable, SendMode::Current) => {
+            return Err(DecisionError::ModeRequiresBusy);
+        }
         (SessionActivity::Idle, SendMode::Current) => return Err(DecisionError::ModeRequiresBusy),
         (SessionActivity::Busy { .. }, SendMode::Start) => {
             return Err(DecisionError::ModeRequiresIdle);
@@ -269,20 +283,44 @@ pub struct BrowserSendDiagnostic {
 impl BrowserSendDiagnostic {
     pub(crate) fn from_pair(stage: &str, reason: &str) -> Option<Self> {
         let (stage, reasons): (&'static str, &[&'static str]) = match stage {
-            "userio_preclick" => ("userio_preclick", &[
-                "storage_preflight", "scope_list", "tab_create", "route",
-                "route_mismatch", "route_timeout", "admission_record",
-            ]),
+            "userio_preclick" => (
+                "userio_preclick",
+                &[
+                    "storage_preflight",
+                    "scope_list",
+                    "tab_create",
+                    "route",
+                    "route_mismatch",
+                    "route_timeout",
+                    "admission_record",
+                ],
+            ),
             "before_click" => ("before_click", &["script_outcome_unknown"]),
-            "wait_route" => ("wait_route", &[
-                "route_not_ready", "transient_route", "invalid_url", "wrong_origin",
-                "wrong_native", "exception",
-            ]),
-            "read_snapshot" => ("read_snapshot", &[
-                "multiple_matches", "message_not_found", "snapshot_unverified",
-                "message_not_fresh", "exception",
-            ]),
-            "recheck_route" => ("recheck_route", &["invalid_url", "wrong_native", "exception"]),
+            "wait_route" => (
+                "wait_route",
+                &[
+                    "route_not_ready",
+                    "transient_route",
+                    "invalid_url",
+                    "wrong_origin",
+                    "wrong_native",
+                    "exception",
+                ],
+            ),
+            "read_snapshot" => (
+                "read_snapshot",
+                &[
+                    "multiple_matches",
+                    "message_not_found",
+                    "snapshot_unverified",
+                    "message_not_fresh",
+                    "exception",
+                ],
+            ),
+            "recheck_route" => (
+                "recheck_route",
+                &["invalid_url", "wrong_native", "exception"],
+            ),
             _ => return None,
         };
         let reason = *reasons.iter().find(|&&known| known == reason)?;
@@ -402,8 +440,16 @@ mod tests {
             (SessionActivity::Idle, SendMode::Start, Ok(None)),
             (SessionActivity::Idle, SendMode::Queue, Ok(None)),
             (SessionActivity::ColdPreparable, SendMode::Queue, Ok(None)),
-            (SessionActivity::ColdPreparable, SendMode::Start, Err(DecisionError::ModeRequiresIdle)),
-            (SessionActivity::ColdPreparable, SendMode::Current, Err(DecisionError::ModeRequiresBusy)),
+            (
+                SessionActivity::ColdPreparable,
+                SendMode::Start,
+                Err(DecisionError::ModeRequiresIdle),
+            ),
+            (
+                SessionActivity::ColdPreparable,
+                SendMode::Current,
+                Err(DecisionError::ModeRequiresBusy),
+            ),
             (
                 SessionActivity::Busy {
                     turn_id: "t1".into(),

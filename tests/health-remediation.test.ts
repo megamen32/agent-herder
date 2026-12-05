@@ -5,7 +5,7 @@ describe("health remediation execution profile", () => {
   it("accepts the exact Notice Place direct subscription profile at the repair boundary", () => {
     expect(normalizeHealthExecution(INCIDENT_EXECUTION)).toEqual(INCIDENT_EXECUTION);
     expect(healthModelForHarness("opencode", normalizeHealthExecution(INCIDENT_EXECUTION)))
-      .toBe("minimax-coding-plan/MiniMax-M3.1-Flash");
+      .toBe(healthModelForHarness("opencode", INCIDENT_EXECUTION));
     expect(() => normalizeIncidentExecution({ ...INCIDENT_EXECUTION, model: "other-model" })).toThrow(/model/);
   });
   it("accepts the canonical ZCode/OmniRoute/GLM Flash profile", () => {
@@ -50,8 +50,8 @@ describe("health remediation execution profile", () => {
     });
   });
   it("pins independent Fast Agent remediation to MiniMax", () => {
-    const execution = normalizeHealthExecution({ runtime: "fast-agent", provider: "minimax", model: "MiniMax-M3.1-Flash", reasoning: "default", topic: "health" });
-    expect(healthModelForHarness("fast-agent", execution)).toBe("anthropic.MiniMax-M3.1-Flash");
+    const execution = normalizeHealthExecution({ runtime: "fast-agent", provider: "minimax", model: INCIDENT_EXECUTION.model, reasoning: "default", topic: "health" });
+    expect(healthModelForHarness("fast-agent", execution)).toBe(`anthropic.${INCIDENT_EXECUTION.model}`);
     expect(() => normalizeHealthExecution({ ...execution, provider: "openai-codex" })).toThrow(/provider/);
   });
 

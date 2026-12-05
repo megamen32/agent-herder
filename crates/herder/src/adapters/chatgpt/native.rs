@@ -135,10 +135,7 @@ impl ChatGptReader {
 
     /// Return an exact, positively failed assistant node and its native user
     /// parent on the current conversation branch. Absence is not inferred.
-    pub async fn recovery_boundary(
-        &mut self,
-        id: &str,
-    ) -> Result<Option<Value>, ChatGptReadError> {
+    pub async fn recovery_boundary(&mut self, id: &str) -> Result<Option<Value>, ChatGptReadError> {
         check_id(id)?;
         let value = self.native("recovery", json!({"id": id})).await?;
         if value.is_null() {
@@ -328,7 +325,8 @@ impl ChatGptReader {
         // Independent readers can share a Chrome target. Bind all stages to
         // this invocation, including two submissions with identical content.
         let ticket = RandomState::new().hash_one(()).to_string();
-        let args = json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
+        let args =
+            json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
         let value = self
             .native("baseline", args.clone())
             .await

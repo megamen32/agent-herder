@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+root=$(dirname "$(dirname "$(realpath "$0")")")
+if [ "${1:-}" = settings ]; then
+    exec node "$root/dist/index.js" "$@"
+fi
+if [ -x "$root/crates/herder/target/release/herder_native_stdio" ]; then
+    exec "$root/crates/herder/target/release/herder_native_stdio" "$@"
+fi
+exec herder_native_stdio "$@"

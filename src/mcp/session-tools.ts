@@ -20,6 +20,7 @@ import type { HerderEventBus } from "../herder-events.js";
 import type { HerderJobRegistry } from "../herder-jobs.js";
 import { userMessageJobId, UserMessageDelivery } from "../user-message-delivery.js";
 import { deliverChatMcpIntroForSession } from "../chat-mcp-intro-delivery.js";
+import { laxInt } from "./lax-int.js";
 import type { SessionSupervisor } from "../session-supervisor.js";
 import { captureDeliveryResponseBaseline, nativeDeliveryResponseComplete, nativeDeliveryResponseCompleteByInput, waitForDeliveryResponse, type DeliveryResponseBaseline, type DeliveryResponseResult, type DeliveryResponseTarget } from "../session-delivery-response.js";
 import { callerSessionFromMcpContext } from "./caller-session.js";
@@ -506,7 +507,7 @@ export function registerSessionTools(server: McpServer, deps: {
   server.registerTool("list_agents", { description: "Historical/session browsing. For a current global active inventory with actual code work hosts, multiple paths and freshness use list_active_sessions. List coding agent sessions, including ZCode. Filter by harness, status, age (maxAge seconds), folder (CWD prefix like ~/apps) or machine (hostId). Omitted hostId lists sessions of every machine. Can show last message preview.", inputSchema: z.object({
     harness: z.enum(["all", "opencode", "claude", "codex", "qoder", "hermes", "zcode", "fast-agent", "chatgpt", "zai", "minimax-code", "browser-chat"]).optional().default("all"),
     status: z.enum(["all", "running", "idle", "needs_input", "stopped", "error"]).optional().default("all"),
-    limit: z.number().int().min(1).max(100).optional().default(20), maxAge: z.number().int().min(0).optional(), folder: z.string().optional(),
+    limit: laxInt({ min: 1, max: 100 }).optional().default(20), maxAge: laxInt({ min: 0 }).optional(), folder: z.string().optional(),
     hostId: z.string().trim().min(1).max(512).optional().describe("Filter by machine. Omitted lists sessions of every machine."),
     includeLastMessage: z.boolean().optional().default(false),
   }), outputSchema: z.object({
@@ -540,7 +541,7 @@ export function registerSessionTools(server: McpServer, deps: {
     const result = await readModelQuotas();
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
   });
-  server.registerTool("agent_info", { description: "Read a session with its full latest user and assistant messages by default. Use view=preview for short latest-message previews, view=digest for a paged short history, view=transcript for complete native exports with nextCursor, or view=compact for metadata only. For the available full transcript call export_transcript; its result is a file, not the transcript text.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional(), view: z.enum(["recent", "preview", "compact", "messages","digest","transcript"]).optional().default("recent"), beforeMessageId:z.string().min(1).optional(), cursor:z.string().min(1).max(4096).optional(), fullText:z.boolean().optional(), limit: z.number().int().min(1).max(200).optional().default(20) }), outputSchema: z.object({ session: sessionSchema.nullable(), conversation: z.unknown().optional() }) }, async (args) => {
+  server.registerTool("agent_info", { description: "Read a session with its full latest user and assistant messages by default. Use view=preview for short latest-message previews, view=digest for a paged short history, view=transcript for complete native exports with nextCursor, or view=compact for metadata only. For the available full transcript call export_transcript; its result is a file, not the transcript text.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional(), view: z.enum(["recent", "preview", "compact", "messages","digest","transcript"]).optional().default("recent"), beforeMessageId:z.string().min(1).optional(), cursor:z.string().min(1).max(4096).optional(), fullText:z.boolean().optional(), limit: laxInt({ min: 1, max: 200 }).optional().default(20) }), outputSchema: z.object({ session: sessionSchema.nullable(), conversation: z.unknown().optional() }) }, async (args) => {
     // Models occasionally combine the harness and exact native ID in one field.
     // Only split a known harness followed by a single ID; never guess a target.
     const prefixed = args.sessionId.trim().match(/^(\S+)\s+(\S+)$/);
@@ -946,7 +947,7 @@ export function registerSessionTools(server: McpServer, deps: {
       return {isError:true, structuredContent:failure, content:[{type:"text" as const, text:JSON.stringify(failure)}]};
     }
   });
-  server.registerTool("new_or_resume", { description: "Reuse the exact named session for harness+CWD or create it, then deliver one message. Codex serviceTier applies only when this call creates a new session; existing named sessions are never changed. OpenCode GLM 5.3 Flash uses MiniMax M3.1 Flash as its default fallback after a pre-admission HTTP 429 or provider quota rejection; fallbackModels overrides that route. Unknown/accepted delivery and manual stops never trigger fallback. Call model_quotas to inspect current provider allowances.", inputSchema: NewOrResumeSchema }, async (args) => {
+  server.registerTool("new_or_resume", { description: "Reuse the exact named session for harness+CWD or create it, then deliver one message. Codex serviceTier applies only when this call creates a new session; existing named sessions are never changed. OpenCode GLM 5.3 Flash uses MiniMax M4 as its default fallback after a pre-admission HTTP 429 or provider quota rejection; fallbackModels overrides that route. Unknown/accepted delivery and manual stops never trigger fallback. Call model_quotas to inspect current provider allowances.", inputSchema: NewOrResumeSchema }, async (args) => {
     const requestedHost = normalizeHostId(args.hostId, hostname());
     if (requestedHost.toLowerCase() !== hostname().toLowerCase()) {
       if (!selectedRemotePeer(requestedHost)) throw new Error(`host_target_unavailable:${requestedHost}`);

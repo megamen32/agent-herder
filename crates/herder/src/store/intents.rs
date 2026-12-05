@@ -74,22 +74,32 @@ impl Writer {
         Ok(result)
     }
 
-
     /// Versioned state in the existing fenced settings store. This does not
     /// create a second automation authority or alter the database schema.
-    pub fn get_setting_versioned(&self, scope: &str, key: &str)
-        -> Result<Option<(u64, String)>> {
-        self.connection.query_row(
-            "SELECT revision,value_json FROM settings WHERE scope=?1 AND setting_key=?2",
-            params![scope,key], |row| Ok((row.get(0)?,row.get(1)?))
-        ).optional()
+    pub fn get_setting_versioned(&self, scope: &str, key: &str) -> Result<Option<(u64, String)>> {
+        self.connection
+            .query_row(
+                "SELECT revision,value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                params![scope, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
     }
 
     /// Compare-and-set is required for cancellation versus wake dispatch.
-    pub fn compare_and_set_setting(&mut self, scope: &str, key: &str,
-        expected_revision: u64, value: &str, now: &str) -> Result<bool> {
-        if expected_revision == 0 || [scope,key,value,now].iter()
-            .any(|v| v.is_empty() || v.len() > 65536) {
+    pub fn compare_and_set_setting(
+        &mut self,
+        scope: &str,
+        key: &str,
+        expected_revision: u64,
+        value: &str,
+        now: &str,
+    ) -> Result<bool> {
+        if expected_revision == 0
+            || [scope, key, value, now]
+                .iter()
+                .any(|v| v.is_empty() || v.len() > 65536)
+        {
             return Ok(false);
         }
         Ok(self.connection.execute(
@@ -211,17 +221,33 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "herder-event-admission-{}-{}.sqlite",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let _cleanup = Cleanup(path.clone());
         let mut writer = Writer::create_file(&path).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        assert_eq!(writer.admit_event_once("completion:p", "event-1", "hash-a", "t1")?, EventAdmission::Admitted);
+        assert_eq!(
+            writer.admit_event_once("completion:p", "event-1", "hash-a", "t1")?,
+            EventAdmission::Admitted
+        );
         drop(writer);
         let mut restarted = Writer::open_file(&path)?;
-        assert_eq!(restarted.admit_event_once("completion:p", "event-1", "hash-a", "t2")?, EventAdmission::AlreadyAdmitted);
-        assert_eq!(restarted.admit_event_once("completion:p", "event-1", "hash-b", "t3")?, EventAdmission::Conflict);
+        assert_eq!(
+            restarted.admit_event_once("completion:p", "event-1", "hash-a", "t2")?,
+            EventAdmission::AlreadyAdmitted
+        );
+        assert_eq!(
+            restarted.admit_event_once("completion:p", "event-1", "hash-b", "t3")?,
+            EventAdmission::Conflict
+        );
         Ok(())
     }
 
@@ -230,17 +256,48 @@ mod tests {
         let path = std::env::temp_dir().join(format!(
             "herder-automation-rule-{}-{}.sqlite",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); } }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         let _cleanup = Cleanup(path.clone());
         let mut writer = Writer::create_file(&path).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        assert_eq!(writer.put_setting_once("automation:owner", "rule:request-hash", "parent-a-child-a-message-a", "t1")?, SettingAdmission::Stored);
+        assert_eq!(
+            writer.put_setting_once(
+                "automation:owner",
+                "rule:request-hash",
+                "parent-a-child-a-message-a",
+                "t1"
+            )?,
+            SettingAdmission::Stored
+        );
         drop(writer);
         let mut restarted = Writer::open_file(&path)?;
-        assert_eq!(restarted.put_setting_once("automation:owner", "rule:request-hash", "parent-a-child-a-message-a", "t2")?, SettingAdmission::Existing);
-        assert_eq!(restarted.put_setting_once("automation:owner", "rule:request-hash", "parent-b-child-b-message-b", "t3")?, SettingAdmission::Conflict);
+        assert_eq!(
+            restarted.put_setting_once(
+                "automation:owner",
+                "rule:request-hash",
+                "parent-a-child-a-message-a",
+                "t2"
+            )?,
+            SettingAdmission::Existing
+        );
+        assert_eq!(
+            restarted.put_setting_once(
+                "automation:owner",
+                "rule:request-hash",
+                "parent-b-child-b-message-b",
+                "t3"
+            )?,
+            SettingAdmission::Conflict
+        );
         Ok(())
     }
 

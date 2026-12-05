@@ -1,6 +1,6 @@
 import { readMiniMaxQuota } from "../model-quota.js";
 
-export const MINIMAX_SUBSCRIPTION_MODEL = "minimax-coding-plan/MiniMax-M3.1-Flash";
+export const MINIMAX_SUBSCRIPTION_MODEL = "minimax-coding-plan/minimax-m4";
 export type MiniMaxQuotaAvailability = "available" | "quota_exhausted" | "unknown";
 export type MiniMaxQuotaPreflight = (model: string) => Promise<MiniMaxQuotaAvailability>;
 

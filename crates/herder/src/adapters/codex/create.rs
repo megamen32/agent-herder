@@ -54,7 +54,11 @@ impl CodexCreateControl {
         self.create_with_options(request_key, &Default::default())
     }
 
-    fn create_with_options(&self, request_key: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+    fn create_with_options(
+        &self,
+        request_key: &str,
+        options: &crate::application::scoped_stop::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
         if request_key.is_empty() || request_key.len() > 4096 {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "invalid create request key".into(),
@@ -63,7 +67,9 @@ impl CodexCreateControl {
         if let Some(path) = &options.cwd {
             let path = std::path::Path::new(path);
             if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
-                return Err(SubmitError::DefinitelyNotSent { reason: "canonical target directory required".into() });
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "canonical target directory required".into(),
+                });
             }
         }
         let Some(cwd) = options.cwd.as_deref().or_else(|| self.cwd.to_str()) else {
@@ -114,7 +120,12 @@ impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateCont
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
     }
-    fn create_root_with_options(&self, key: &str, _: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+    fn create_root_with_options(
+        &self,
+        key: &str,
+        _: &str,
+        options: &crate::application::scoped_stop::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
         self.create_with_options(key, options)
     }
     fn create_root_bounded(

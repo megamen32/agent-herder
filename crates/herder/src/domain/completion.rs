@@ -59,7 +59,11 @@ pub fn transition_completion(
     if !event.confirmed || event.event_id.is_empty() {
         return unchanged(CompletionDecision::IgnoredUnconfirmed);
     }
-    if state.processed_events.iter().any(|key| key == &event.event_id) {
+    if state
+        .processed_events
+        .iter()
+        .any(|key| key == &event.event_id)
+    {
         return unchanged(CompletionDecision::Duplicate);
     }
     let mut next_state = state.clone();
@@ -106,38 +110,70 @@ mod tests {
 
     #[test]
     fn confirmed_child_completion_emits_one_stable_parent_wake() {
-        let transition = transition_completion(&CompletionState { processed_events: vec![] }, &event());
-        assert_eq!(transition.effects, vec![CompletionEffect::WakeParent {
-            parent: SessionRef("parent-2".into()),
-            request_key: "child-completion:completed:child-7:v1".into(),
-            source_child: SessionRef("child-7".into()),
-        }]);
-        assert_eq!(transition.state.processed_events, vec!["completed:child-7:v1"]);
+        let transition = transition_completion(
+            &CompletionState {
+                processed_events: vec![],
+            },
+            &event(),
+        );
+        assert_eq!(
+            transition.effects,
+            vec![CompletionEffect::WakeParent {
+                parent: SessionRef("parent-2".into()),
+                request_key: "child-completion:completed:child-7:v1".into(),
+                source_child: SessionRef("child-7".into()),
+            }]
+        );
+        assert_eq!(
+            transition.state.processed_events,
+            vec!["completed:child-7:v1"]
+        );
         assert_eq!(transition.decision, None);
     }
 
     #[test]
     fn unknown_duplicate_and_human_stop_never_emit_wake() {
-        let state = CompletionState { processed_events: vec![] };
+        let state = CompletionState {
+            processed_events: vec![],
+        };
         let mut unknown = event();
         unknown.confirmed = false;
-        assert_eq!(transition_completion(&state, &unknown).decision, Some(CompletionDecision::IgnoredUnconfirmed));
-        let duplicate = CompletionState { processed_events: vec!["completed:child-7:v1".into()] };
-        assert_eq!(transition_completion(&duplicate, &event()).decision, Some(CompletionDecision::Duplicate));
+        assert_eq!(
+            transition_completion(&state, &unknown).decision,
+            Some(CompletionDecision::IgnoredUnconfirmed)
+        );
+        let duplicate = CompletionState {
+            processed_events: vec!["completed:child-7:v1".into()],
+        };
+        assert_eq!(
+            transition_completion(&duplicate, &event()).decision,
+            Some(CompletionDecision::Duplicate)
+        );
         let mut stopped = event();
         stopped.parent_stopped = true;
-        assert_eq!(transition_completion(&state, &stopped).decision, Some(CompletionDecision::SuppressedByHumanStop));
+        assert_eq!(
+            transition_completion(&state, &stopped).decision,
+            Some(CompletionDecision::SuppressedByHumanStop)
+        );
         assert!(transition_completion(&state, &stopped).effects.is_empty());
     }
 
     #[test]
     fn root_completion_and_empty_event_do_not_create_effects() {
-        let state = CompletionState { processed_events: vec![] };
+        let state = CompletionState {
+            processed_events: vec![],
+        };
         let mut root = event();
         root.parent = None;
-        assert_eq!(transition_completion(&state, &root).decision, Some(CompletionDecision::IgnoredNoParent));
+        assert_eq!(
+            transition_completion(&state, &root).decision,
+            Some(CompletionDecision::IgnoredNoParent)
+        );
         let mut invalid = event();
         invalid.event_id.clear();
-        assert_eq!(transition_completion(&state, &invalid).decision, Some(CompletionDecision::IgnoredUnconfirmed));
+        assert_eq!(
+            transition_completion(&state, &invalid).decision,
+            Some(CompletionDecision::IgnoredUnconfirmed)
+        );
     }
 }

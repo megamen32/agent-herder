@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: ru-RU
+tone_instructions: "Пиши кратко и предметно. Сначала указывай реальный риск и доказательство, затем исправление. Не придирайся к стилю, если это не влияет на корректность, безопасность или сопровождение."
+reviews:
+  profile: chill
+  auto_approvals:
+    enabled: true
+    min_blocking_severity: major
+    max_merge_risk: low
+    allow_author_approval: false
+    approve_on_skipped_review: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  review_status: true
+  review_info: true
+  review_progress: true
+  commit_status: true
+  fail_commit_status: false
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Ты дополнительный ревьюер кода, который часто генерируется ИИ.
+        Проверяй прежде всего реальные дефекты и регрессии:
+        - корректность бизнес-логики и обратную совместимость;
+        - ошибки обработки исключений, таймаутов, повторов и конкурентного доступа;
+        - безопасность, авторизацию, изоляцию данных и утечки секретов;
+        - миграции, идемпотентность, частично выполненные операции и восстановление;
+        - отсутствие нужных тестов для изменённого поведения.
+        Учитывай AGENTS.md и существующие контракты проекта. Не предлагай
+        косметические переписывания и не дублируй замечания линтера. Для каждого
+        замечания указывай конкретный сценарий отказа и минимальное исправление.

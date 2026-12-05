@@ -1,5 +1,8 @@
 use herder::{
-    adapters::{ahap::AhapConfig, ahap_opencode::{AhapOpenCode, AhapPortPolicy}},
+    adapters::{
+        ahap::AhapConfig,
+        ahap_opencode::{AhapOpenCode, AhapPortPolicy},
+    },
     domain::{
         adapter::{NativeSessionReader, RequestKey, SendMode},
         address::{InstanceRef, NodeRef, SessionAddress},
@@ -77,7 +80,10 @@ for line in sys.stdin:
         env: vec![
             ("SESSION_ID".into(), "session-exact".into()),
             ("SESSION_FIELD".into(), session_field.into()),
-            ("TRACE".into(), dir.join("trace").to_string_lossy().into_owned()),
+            (
+                "TRACE".into(),
+                dir.join("trace").to_string_lossy().into_owned(),
+            ),
         ],
         timeout: Duration::from_secs(2),
     };
@@ -107,15 +113,27 @@ async fn opencode_recovery_requires_native_session_identity_and_never_replays() 
             .recover_admission(&address, &RequestKey("request-key".into()))
             .await
             .unwrap();
-        assert!(recovered.is_none(), "unbound native row must remain UNKNOWN");
+        assert!(
+            recovered.is_none(),
+            "unbound native row must remain UNKNOWN"
+        );
 
         let recovered_again = adapter
             .recover_admission(&address, &RequestKey("request-key".into()))
             .await
             .unwrap();
-        assert!(recovered_again.is_none(), "UNKNOWN recovery must not authorize replay");
+        assert!(
+            recovered_again.is_none(),
+            "UNKNOWN recovery must not authorize replay"
+        );
         let trace = fs::read_to_string(fixture.0.join("trace")).unwrap();
-        assert_eq!(trace.lines().filter(|method| *method == "getSessionMessages").count(), 2);
+        assert_eq!(
+            trace
+                .lines()
+                .filter(|method| *method == "getSessionMessages")
+                .count(),
+            2
+        );
         assert!(!trace.lines().any(|method| method == "sendMessage"));
     }
 }

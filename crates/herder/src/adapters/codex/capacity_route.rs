@@ -30,16 +30,19 @@ pub(super) fn observe(turn: &Value, provider: &str, config: impl FnOnce() -> Opt
     drop(seen);
 
     let provider = provider.to_owned();
-    let endpoint = config().as_ref()
+    let endpoint = config()
+        .as_ref()
         .and_then(|c| c["base_url"].as_str())
         .unwrap_or_default()
         .to_owned();
     let proxy_env_set = proxy_env_set();
     let turn_id = turn_id.to_owned();
-    let _ = std::thread::Builder::new().name("capacity-route".into()).spawn(move || {
-        let record = diagnostic(&turn_id, &provider, &endpoint, proxy_env_set);
-        eprintln!("codex capacity route {record}");
-    });
+    let _ = std::thread::Builder::new()
+        .name("capacity-route".into())
+        .spawn(move || {
+            let record = diagnostic(&turn_id, &provider, &endpoint, proxy_env_set);
+            eprintln!("codex capacity route {record}");
+        });
 }
 
 fn proxy_env_set() -> bool {

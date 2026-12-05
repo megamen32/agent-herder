@@ -218,7 +218,11 @@ impl CodexControl {
         self.start_thread_with_options(cwd, &Default::default())
     }
 
-    pub(super) fn start_thread_with_options(&self, cwd: &str, options: &crate::application::scoped_stop::CodexCreateOptions) -> Result<SessionAddress, SubmitError> {
+    pub(super) fn start_thread_with_options(
+        &self,
+        cwd: &str,
+        options: &crate::application::scoped_stop::CodexCreateOptions,
+    ) -> Result<SessionAddress, SubmitError> {
         if cwd.trim().is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
                 reason: "Codex thread cwd is empty".into(),
@@ -231,14 +235,22 @@ impl CodexControl {
                 reason: "Codex control connection is busy or unavailable".into(),
             })?;
         let mut params = json!({"cwd": cwd});
-        if let Some(model) = &options.model { params["model"] = json!(model); }
+        if let Some(model) = &options.model {
+            params["model"] = json!(model);
+        }
         if let Some(effort) = &options.reasoning_effort {
             params["config"] = json!({"model_reasoning_effort":effort});
         }
         if let Some(tier) = &options.service_tier {
-            params["serviceTier"] = json!(if tier == "normal" { "default" } else { tier.as_str() });
+            params["serviceTier"] = json!(if tier == "normal" {
+                "default"
+            } else {
+                tier.as_str()
+            });
         }
-        let result = state.connection.request("thread/start", params, self.timeout);
+        let result = state
+            .connection
+            .request("thread/start", params, self.timeout);
         let result = match result {
             Ok(result) => result,
             Err(error) => return Err(map_rpc_error(error)),
@@ -255,15 +267,29 @@ impl CodexControl {
             });
         };
         let thread_id = thread_id.to_owned();
-        if let Some(name)=&options.name{
-            state.connection.request("thread/name/set",json!({"threadId":thread_id,"name":name}),self.timeout)
-                .map_err(|_|SubmitError::OutcomeUnknown{receipt:None,reason:"thread name not confirmed".into()})?;
+        if let Some(name) = &options.name {
+            state
+                .connection
+                .request(
+                    "thread/name/set",
+                    json!({"threadId":thread_id,"name":name}),
+                    self.timeout,
+                )
+                .map_err(|_| SubmitError::OutcomeUnknown {
+                    receipt: None,
+                    reason: "thread name not confirmed".into(),
+                })?;
         }
         // Before the first turn Codex may not have persisted a rollout to resume.
         // Its thread/start response already contains the effective initial settings.
         let initial = crate::domain::turn_settings::TurnSettings {
-            model: result["model"].as_str().map(str::to_owned).or_else(|| options.model.clone()),
-            reasoning_effort: result["reasoningEffort"].as_str().map(str::to_owned)
+            model: result["model"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| options.model.clone()),
+            reasoning_effort: result["reasoningEffort"]
+                .as_str()
+                .map(str::to_owned)
                 .or_else(|| options.reasoning_effort.clone()),
             service_tier: match result.get("serviceTier") {
                 Some(v) if v.is_null() || v == "default" || v == "normal" => Some("normal".into()),
@@ -281,7 +307,17 @@ impl CodexControl {
 
     pub fn set_thread_archived(&self, native_id: &str, archived: bool) -> Result<Value, ()> {
         let mut state = self.state.lock().map_err(|_| ())?;
-        state.connection.request(if archived { "thread/archive" } else { "thread/unarchive" }, json!({"threadId":native_id}), self.timeout)
+        state
+            .connection
+            .request(
+                if archived {
+                    "thread/archive"
+                } else {
+                    "thread/unarchive"
+                },
+                json!({"threadId":native_id}),
+                self.timeout,
+            )
             .map_err(|_| ())?;
         Ok(json!({"ok":true,"sessionId":native_id}))
     }
@@ -343,7 +379,9 @@ impl CodexControl {
             .and_then(Value::as_str)
             .unwrap_or("");
         if applied != name {
-            return Err(format!("Codex kept the title {applied:?} instead of {name:?}"));
+            return Err(format!(
+                "Codex kept the title {applied:?} instead of {name:?}"
+            ));
         }
         Ok(json!({"ok":true,"sessionId":native_id,"previousTitle":previous,"title":applied}))
     }
@@ -1069,7 +1107,11 @@ mod tests {
             native_session_id: "thread-existing".into(),
         };
         let result = control.submit_with_settings(
-            DispatchPlan { target, mode: SendMode::Start, expected_turn: None },
+            DispatchPlan {
+                target,
+                mode: SendMode::Start,
+                expected_turn: None,
+            },
             json!([{"type":"text","text":"wake"}]),
             &RequestKey("wake-key".into()),
             None,
