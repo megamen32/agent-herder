@@ -1,5 +1,7 @@
 # Короткий dev-release контур
 
+Для первого изолированного запуска из исходников см. [документ про dev-инстанс](dev-instance.md).
+
 Короткие команды поверх существующего guarded rollout:
 
     cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml
