@@ -198,12 +198,13 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
 
 
 class RustMcpProbeTests(unittest.TestCase):
-    def test_probe_requires_jsonrpc_initialize_at_canonical_origin(self):
+    def test_probe_requires_native_tools_list_at_canonical_origin(self):
         observed = []
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 observed.append((self.path, self.headers["Host"], self.headers["Origin"],
-                                 json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                                 json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+                                 self.headers["Mcp-Method"], self.headers["MCP-Protocol-Version"]))
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(self.server.body)
@@ -211,14 +212,18 @@ class RustMcpProbeTests(unittest.TestCase):
                 pass
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            server.body = b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{}}}'
+            server.body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"discover"},{"name":"sessions"}]}}'
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
                 origin = "https://herder.example.test"
                 self.assertTrue(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
                 self.assertEqual(observed[0][:3], ("/mcp", "herder.example.test", origin))
-                self.assertEqual(observed[0][3]["method"], "initialize")
+                self.assertEqual(observed[0][3]["method"], "tools/list")
+                self.assertEqual(observed[0][4:], ("tools/list", "2026-07-28"))
+                self.assertEqual(observed[0][3]["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
+                server.body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+                self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
                 server.body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32603}}'
                 self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
             finally:
