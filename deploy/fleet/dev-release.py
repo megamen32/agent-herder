@@ -89,6 +89,7 @@ def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[s
     return [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
             "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
             "--previous-sha", previous, "--port", str(args.port),
+            "--public-origin", args.public_origin,
             "--restart-cmd", args.restart_cmd,
             *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
             "--apply"]
@@ -159,6 +160,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--state-dir", type=Path, default=DEFAULT_STATE)
     root.add_argument("--unit", default="agent-herder.service")
     root.add_argument("--port", type=int, default=18787)
+    root.add_argument("--public-origin", default="https://agent.bezrabotnyi.com")
     root.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     root.add_argument("--release-proof", type=Path)
     root.add_argument("--codex-bin", default="")

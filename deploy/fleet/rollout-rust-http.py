@@ -70,6 +70,23 @@ def process_binary(pid: str) -> str:
     return str(Path(f"/proc/{pid}/exe").resolve())
 
 
+def render_service_command(
+    binary: Path,
+    port: int,
+    profiles: list[Path],
+    web_root: Path,
+    public_origin: str,
+) -> bytes:
+    return (
+        "[Service]\n"
+        "ExecStartPre=\n"
+        "ExecStart=\n"
+        f"ExecStart={binary} --listen 127.0.0.1:{port} "
+        + " ".join(f"--trusted-owner-profile {profile}" for profile in profiles)
+        + f" --web-root {web_root} --public-origin {public_origin}\n"
+    ).encode()
+
+
 def apply(args: argparse.Namespace) -> dict[str, object]:
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     current = json.loads((catalog / "node-config.json").read_text()).get("sourceSha")
@@ -89,15 +106,9 @@ def apply(args: argparse.Namespace) -> dict[str, object]:
     if old_link is not None:
         (backup / "current-target").write_text(old_link + "\n")
     profiles = args.owner_profiles or DEFAULT_OWNER_PROFILES
-    command = (
-        "[Service]\n"
-        "ExecStartPre=\n"
-        "ExecStart=\n"
-        f"ExecStart={release / 'herder-http'} --listen 127.0.0.1:{args.port} "
-        + " ".join(f"--trusted-owner-profile {profile}" for profile in profiles)
-        + f" --web-root {args.web_root} "
-        f"--public-origin http://127.0.0.1:{args.port}\n"
-    ).encode()
+    command = render_service_command(
+        release / "herder-http", args.port, profiles, args.web_root, args.public_origin
+    )
     new_config = {
         "sourceSha": args.sha,
         "runtime": "rust-http",
@@ -148,6 +159,7 @@ def main() -> int:
     parser.add_argument("--sha", required=True)
     parser.add_argument("--previous-sha", required=True)
     parser.add_argument("--port", type=int, default=18787)
+    parser.add_argument("--public-origin", default="https://agent.bezrabotnyi.com")
     parser.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
     parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")

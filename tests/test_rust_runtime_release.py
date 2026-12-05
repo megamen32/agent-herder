@@ -84,6 +84,17 @@ class RustRuntimeReleaseTests(unittest.TestCase):
             self.assertEqual(manifest["binary_sha256"], BUILD_MODULE.digest(binary))
             self.assertTrue((catalog / "releases" / ("a" * 40) / "herder-http").is_file())
 
+    def test_rust_rollout_pins_canonical_public_origin(self):
+        rendered = ROLLOUT_MODULE.render_service_command(
+            Path("/release/herder-http"),
+            18787,
+            [],
+            Path("/web"),
+            "https://agent.bezrabotnyi.com",
+        ).decode()
+        self.assertIn("--public-origin https://agent.bezrabotnyi.com", rendered)
+        self.assertNotIn("--public-origin http://127.0.0.1:18787", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
