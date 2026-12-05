@@ -1027,3 +1027,77 @@ fn canonical_failed_reconcile_preserves_exact_owner_and_execution_lock_boundarie
         drop(held);
     }
 }
+
+#[test]
+fn interrupted_before_switch_requires_empty_backup_and_reuses_failed_receipt() {
+    let mut f = Recovery::new();
+    let root = f.state_path.parent().unwrap().to_owned();
+    let backup = root.join("backup");
+    fs::create_dir(&backup).unwrap();
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o700)).unwrap();
+    let challenge = "a".repeat(64);
+    let scheduler = f.paired["successor_scheduler_identity"].clone();
+    let baseline = json!({"core":birth(std::process::id()),"compat":birth(std::process::id())});
+    let native = root.join("baseline-consumer.json");
+    let http = root.join("baseline-preflight.json");
+    let now = instant_ms();
+    write_private(
+        &native,
+        &json!({"job_id":f.state["job_id"],"method":"mcp_tools",
+        "ref":"AgentHerder","challenge":challenge,"observed_at_unix_ms":now,
+        "provider_operation_id":"test-consumer"}),
+    );
+    let mut response = scheduler.clone();
+    response["challenge"] = json!(challenge);
+    write_private(
+        &http,
+        &json!({"stage":"preflight","request":{"challenge":challenge},
+        "response":response,"observed_at_unix_ms":now,"provider_operation_id":"test-scheduler"}),
+    );
+    f.state["challenge"] = json!(challenge);
+    f.state["backup"] = json!(backup);
+    f.state["error_type"] = json!("FileExistsError");
+    f.state["baseline_runtime"] = baseline.clone();
+    f.state["scheduler_identity"] = scheduler.clone();
+    f.state["recovery_evidence"] = json!({"outcome":"baseline","runtime":baseline,
+        "scheduler":{"identity":scheduler},"consumer_receipt_sha256":digest(&native),
+        "scheduler_proof_sha256":digest(&http)});
+    f.paired["validated_at_unix_ms"] = json!(now);
+    f.evidence["validated_at_unix_ms"] = json!(now);
+    for key in ["selector", "launcher"] {
+        f.state[format!("{key}_before_sha256")] = f.state[format!("{key}_after_sha256")].clone();
+        f.state[format!("{key}_after_sha256")] = json!("b".repeat(64));
+    }
+    f.paired["kind"] = json!("herder-paired-rollout-failed-reconciliation-v1");
+    f.paired["failure_stage"] = json!("before_native_switch");
+    f.paired["native_consumer"] = pin(&native);
+    f.paired["scheduler_preflight"] = pin(&http);
+    f.paired["outcome"] = json!("failed");
+    f.evidence["outcome"] = json!("failed");
+    f.request["action"] = json!("reconcile_failed");
+    f.save_state();
+    let artifact = backup.join("selector.before.json");
+    write_private(&artifact, &json!({}));
+    assert_eq!(f.call()["error"], "backup_has_install_artifacts");
+    f.assert_unresolved();
+    fs::remove_file(artifact).unwrap();
+    let refreshed = instant_ms();
+    for (path, hash_field) in [
+        (&native, "consumer_receipt_sha256"),
+        (&http, "scheduler_proof_sha256"),
+    ] {
+        let mut receipt: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        receipt["observed_at_unix_ms"] = json!(refreshed);
+        write_private(path, &receipt);
+        f.state["recovery_evidence"][hash_field] = json!(digest(path));
+    }
+    f.paired["native_consumer"] = pin(&native);
+    f.paired["scheduler_preflight"] = pin(&http);
+    f.paired["validated_at_unix_ms"] = json!(refreshed);
+    f.evidence["validated_at_unix_ms"] = json!(refreshed);
+    f.save_state();
+    let result = f.call();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["result"]["operationalReadiness"], false);
+    assert_eq!(f.call(), result);
+}

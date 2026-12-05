@@ -63,6 +63,16 @@ class Contracts(unittest.TestCase):
             consumer_receipt=self.root/'unused-consumer',scheduler_proof=self.root/'unused-scheduler')
         self.native_calls, self.native_effects = 0, 0
 
+    def test_interrupted_install_rejects_occupancy_from_another_directory(self):
+        self.state.update(error_type='FileExistsError',
+                          recovery_evidence={'outcome': 'baseline', 'runtime': self.state['baseline_runtime']})
+        pointer = dict(self.pointer, job_dir=str(self.root / 'other-job'))
+        with patch.object(r.rollout, 'read_state', return_value=self.state), \
+             patch.object(r.rollout, 'read_occupancy', return_value=pointer), \
+             patch.object(r.rollout, 'identity_state', return_value='dead'):
+            with self.assertRaisesRegex(ValueError, 'occupancy'):
+                r.inspect_interrupted_install(argparse.Namespace(job_dir=self.job))
+
     def native(self, plan, evidence_pin):
         self.native_calls += 1
         path = self.output / ('guard.reconciliation.json')
