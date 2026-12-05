@@ -1,5 +1,11 @@
 # Обнаруженные дефекты
 
+## 2026-12-06 — десять lib-тестов красные на исходном main вне изменений контура «чтение»
+
+- **Симптом.** `cargo test --locked --manifest-path crates/herder/Cargo.toml --lib -- application::` на `a3f0efc1` падает в `lease_queue::tests::concurrent_writers_observe_a_single_holder` (`lease_queue.rs:486`) и во всех 9 тестах `project_release_bridge::reconcile::repair::tests` (`tests.rs:172`, `left: Null, right: 122`).
+- **Воспроизведение.** Чистый `git archive a3f0efc1` в отдельный каталог, обе команды выше: 0 passed / 1 failed и 0 passed / 9 failed без единой правки.
+- **Контекст.** Найдено при прогоне соседних тестов квот. К файлам `lease_queue.rs` и `project_release_bridge/` контур не прикасался. Похоже на зависимость от локальной среды (repair-тесты ждут запись 122 в journal). Чинить отдельно.
+
 ## 2026-12-05 — create не сохраняет отправителя: у сессий нет родителя
 
 - **Симптом.** В боевом `state.db` у всех 451 привязки `lineage.sender_ref` и `lineage.parent_ref` пусты; в `settings` 27 записей `created_by`, и ни в одной не заполнены `created_by_session`/`parent_session`. `sessions list` и `watch scope=mine` поэтому не могут показать родителя созданной хердером сессии.
