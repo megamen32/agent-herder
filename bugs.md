@@ -1,5 +1,33 @@
 # Обнаруженные дефекты
 
+## 2026-12-05 — сканер колбэков монополизирует общий читатель Codex (причина «No current model catalog available»)
+
+- **Симптом.** `discover models(instance_ref=codex-local)` и `sessions inventory` (секция `runtime`) в бою отвечают «No current model catalog available» / `complete:false` за 13–27 мс, хотя `model/list` с нового соединения отдаёт 511 моделей за 6 страниц (~120 мс).
+- **Воспроизведение.** Пять свежих наблюдений `discover models` с 22:37 по 23:30 МСК 05.12.2026 — все отрицательные; `sessions inventory` 0/9 захватов мьютекса.
+- **Причина.** `owner_models.rs:46` и `owner_codex_inventory.rs:66` берут общий `Arc<Mutex<CodexReader>>` через `try_lock`, а его почти непрерывно держит `owner_callbacks.rs:629-668` → `owner_callback_turns.rs:49-55` → `read.rs:275-301` (`thread/read` с `includeTurns=true` по 144 отслеживаемым детям с 1.9 ГБ rollout каждые 2 с). Отрицательный результат кэшируется на 60 с (`application/models.rs:460-470`).
+
+## 2026-12-05 — авто-продолжение пишет по строке `rejected` каждые 30 с на каждый стоящий поток
+
+- **Симптом.** В боевой `state.db` сотни строк `intents` с одним и тем же `intent_id` (`codex-recovery-intent:…`, state `rejected`) на одну сессию за ~6 часов.
+- **Воспроизведение.** `select state,count(*) from intents where request_key like 'codex-recovery:%' group by state` по `/home/roomhacker/herder-artifacts/installed-v1/herder-owner-home/authority/state.db` (только чтение).
+- **Контекст.** Обнаружено при диагностике контура «допуск»; лечится удержанием (Hold) вместо попытки, когда слот модели занят.
+
+## 2026-12-05 — create, у которого умер первый ход, не подтверждается и не авто-продолжается
+
+- **Симптом.** Если первый ход созданной сессии падает (429/401), `mcp-create-intent` остаётся `admitted`, задача `create-operation` — `working`, сессия не получает гранты восстановления. В бою `create-v1`: 36 `admitted`, 0 `confirmed`.
+- **Воспроизведение.** Dev-инстанс: `create` → ход падает → `codex-recovery-intent` не появляется; задача становится `completed` только после `tasks/get` от клиента с расширением `io.modelcontextprotocol/tasks`.
+- **Контекст.** Контур A (квитанции create). `registration.rs:280` требует `state='confirmed'` для членства.
+
+## 2026-12-05 — `current_settings` повторно цепляет control-соединение к простаивающим потокам
+
+- **Симптом.** Чтение `session status`/`export` через `settings.rs:37-75` делает `thread/resume` ради service tier: хердер снова подписывается на поток, и daemon держит writer-lock до перезапуска хердера.
+- **Контекст.** Обнаружено при диагностике writer-lock (контур «допуск», шаг 2 меняет на чтение без подписки).
+
+## 2026-12-05 — SessionRecovery::tick глотает причину отказа
+
+- **Симптом.** `session_recovery.rs:885` возвращает `unwrap_or(false)`: когда восстановление не доходит до запуска, в журнале ничего нет; причину (гранты, граница, маршрут, история попыток) можно найти только отладчиком.
+- **Контекст.** На dev-инстансе авто-продолжение не сработало за отведённое время; причина не локализована.
+
 ## 2026-11-28: scoped tools/list на follower GPTAdmin не видит локальный child
 
 - **Симптом.** Автозапуск Agent Herder на server100 проходил initialize, но tools/list возвращал `child schema owner unavailable` с `peer destination does not own the requested local executor`. Установленный GPTAdmin: build1180, commit61ce0778, режим owner_local; server100 follower, writer44.
