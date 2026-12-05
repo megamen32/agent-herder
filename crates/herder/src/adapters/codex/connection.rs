@@ -470,6 +470,45 @@ impl CodexConnection {
         std::mem::take(&mut self.notifications)
     }
 
+    /// Page `model/list` until `model` is listed and not hidden. `Ok(None)`
+    /// means the whole catalog was read and does not list it.
+    pub(super) fn listed_model(
+        &mut self,
+        model: &str,
+        mut remaining: impl FnMut() -> Duration,
+    ) -> Result<Option<Value>, RpcError> {
+        let mut cursor = Value::Null;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = self.request(
+                "model/list",
+                json!({"cursor":cursor,"limit":100}),
+                remaining(),
+            )?;
+            let invalid = || RpcError::MalformedResponse {
+                request_id: 0,
+                reason: "model/list page is invalid".into(),
+            };
+            let rows = page["data"].as_array().ok_or_else(invalid)?;
+            if let Some(row) = rows.iter().find(|row| {
+                row["hidden"] != true
+                    && [row["model"].as_str(), row["id"].as_str()].contains(&Some(model))
+            }) {
+                return Ok(Some(row.clone()));
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                return Ok(None);
+            }
+            let Some(next) = cursor.as_str().filter(|next| !next.is_empty()) else {
+                return Err(invalid());
+            };
+            if seen.len() >= 128 || !seen.insert(next.to_owned()) {
+                return Err(invalid());
+            }
+        }
+    }
+
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
     }

@@ -422,28 +422,43 @@ impl ObservedModel {
 
 pub const MODEL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 
+/// A read catalog is reused for a minute. A missed one for two seconds only:
+/// a busy or slow reader must not be served as "no catalog" for a minute.
+const CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const MISSED_CATALOG_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Owned by one bound profile. Replacing the binding drops its observations.
 #[derive(Default)]
-pub struct CatalogCache(tokio::sync::Mutex<Option<(std::time::Instant, serde_json::Value)>>);
+pub struct CatalogCache(
+    tokio::sync::Mutex<Option<(std::time::Instant, std::time::Duration, serde_json::Value)>>,
+);
 
 impl CatalogCache {
     pub async fn observe(
         &self,
         harness: &str,
         source: &str,
-        read: impl std::future::Future<Output = Option<Vec<ObservedModel>>>,
+        read: impl std::future::Future<Output = Result<Vec<ObservedModel>, String>>,
     ) -> serde_json::Value {
         use serde_json::json;
-        use std::time::{Duration, Instant, SystemTime};
+        use std::time::{Instant, SystemTime};
         let mut slot = self.0.lock().await;
-        if let Some((time, value)) = &*slot
-            && time.elapsed() < Duration::from_secs(60)
+        if let Some((time, ttl, value)) = &*slot
+            && time.elapsed() < *ttl
         {
             return value.clone();
         }
-        let read = tokio::time::timeout(MODEL_TIMEOUT, read).await;
-        let timeout = read.is_err();
-        let mut rows = read.ok().flatten().unwrap_or_default();
+        let (mut rows, error) = match tokio::time::timeout(MODEL_TIMEOUT, read).await {
+            Ok(Ok(rows)) if !rows.is_empty() => (rows, None),
+            outcome => (
+                Vec::new(),
+                Some(match outcome {
+                    Err(_) => "Model catalog timed out".to_owned(),
+                    Ok(Err(reason)) if !reason.is_empty() => reason,
+                    _ => "No current model catalog available".to_owned(),
+                }),
+            ),
+        };
         rows.sort_by_key(|row| !row.is_default);
         let mut seen = HashSet::new();
         rows.retain(|row| !row.id.is_empty() && seen.insert(row.id.clone()));
@@ -457,17 +472,19 @@ impl CatalogCache {
             "observedAt":stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
             "models":rows.iter().map(|m| &m.id).collect::<Vec<_>>(),
             "modelDetails":rows, "source":source});
-        if rows.is_empty() {
+        let missed = error.is_some();
+        if let Some(error) = error {
             value["source"] = json!("unavailable");
-            value["error"] = json!(if timeout {
-                "Model catalog timed out"
-            } else {
-                "No current model catalog available"
-            });
+            value["error"] = json!(error);
         } else if let Some(row) = rows.iter().find(|m| m.is_default) {
             value["defaultModel"] = json!(row.id);
         }
-        *slot = Some((Instant::now(), value.clone()));
+        let ttl = if missed {
+            MISSED_CATALOG_TTL
+        } else {
+            CATALOG_TTL
+        };
+        *slot = Some((Instant::now(), ttl, value.clone()));
         value
     }
 }
@@ -519,7 +536,7 @@ mod discovery_tests {
         let read = || async {
             reads.fetch_add(1, Ordering::Relaxed);
             tokio::task::yield_now().await;
-            Some(fast_agent_config(
+            Ok(fast_agent_config(
                 &json!({"default_model":"provider.one","model_references":{
                 "project":{"duplicate":"provider.one","choice":"provider/alias$high"},
                 "system":{"last_used":"history"}}}),
@@ -543,7 +560,9 @@ mod discovery_tests {
         assert!(a["modelDetails"][0].get("outputTokens").is_none());
         assert_eq!(reads.load(Ordering::Relaxed), 1);
         cache.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(61);
-        let expired = cache.observe("fast-agent", "config", async { None }).await;
+        let expired = cache
+            .observe("fast-agent", "config", async { Err(String::new()) })
+            .await;
         assert_eq!(expired["models"], json!([]));
         assert_eq!(expired["source"], "unavailable");
         let replacement = CatalogCache::default()
@@ -559,12 +578,14 @@ mod discovery_tests {
         let offline = CatalogCache::default();
         let healthy = CatalogCache::default();
         let (s, ()) = tokio::join!(slow.observe("opencode", "live", pending()), async {
-            let q = offline.observe("qoder", "live", async { None }).await;
+            let q = offline
+                .observe("qoder", "live", async { Err(String::new()) })
+                .await;
             assert_eq!(q["source"], "unavailable");
             assert_eq!(q["models"], json!([]));
             let z = healthy
                 .observe("zcode", "config", async {
-                    Some(zcode::configured(
+                    Ok(zcode::configured(
                         &json!({"model":{"main":"wire/a$high"},
                     "provider":{"key":{"name":"exact","models":{"wire.b":{}}}}}),
                         None,
@@ -575,5 +596,27 @@ mod discovery_tests {
             assert_eq!(z["source"], "config");
         });
         assert_eq!(s["error"], "Model catalog timed out");
+    }
+
+    #[tokio::test]
+    async fn a_missed_catalog_carries_its_reason_and_is_not_served_for_a_minute() {
+        let cache = CatalogCache::default();
+        let missed = cache
+            .observe("codex", "live", async {
+                Err("model/list failed: busy".to_owned())
+            })
+            .await;
+        assert_eq!(missed["source"], "unavailable");
+        assert_eq!(missed["error"], "model/list failed: busy");
+        // Within two seconds the miss is still served; after it the reader is asked again.
+        cache.0.lock().await.as_mut().unwrap().0 -= Duration::from_secs(3);
+        let recovered = cache
+            .observe("codex", "live", async {
+                Ok(vec![ObservedModel::new("gpt-6.1-terra")])
+            })
+            .await;
+        assert_eq!(recovered["source"], "live");
+        assert_eq!(recovered["models"], json!(["gpt-6.1-terra"]));
+        assert!(recovered.get("error").is_none());
     }
 }
