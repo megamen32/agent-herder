@@ -85,6 +85,9 @@ pub(super) fn rollout(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>>
 }
 
 /// Read a bounded tail for listing, after verifying the first record's native identity.
+/// The window grows in bounded steps until it reaches the turn's last boundary
+/// event: a fixed 128 KiB tail cannot tell an open turn from a finished one when
+/// the turn itself is longer than the window.
 pub(super) fn rollout_tail(home: &Path, path: &Path, id: &str) -> io::Result<Vec<u8>> {
     let mut file = rollout_file(home, path)?;
     let mut first = Vec::new();
@@ -94,11 +97,23 @@ pub(super) fn rollout_tail(home: &Path, path: &Path, id: &str) -> io::Result<Vec
         return Err(io::Error::other("rollout identity mismatch"));
     }
     let end = file.metadata()?.len();
-    let start = end.saturating_sub(128 * 1024);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes = Vec::new();
-    file.take(end - start).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    for window in [128usize, 512, 2048, 8192] {
+        let window = window * 1024;
+        let start = end.saturating_sub(window as u64);
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = Vec::new();
+        (&file).take(end - start).read_to_end(&mut bytes)?;
+        // A window that starts mid-line keeps that partial line out of parsing.
+        if start > 0 {
+            let offset = bytes.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+            bytes.drain(..offset);
+        }
+        let records = super::transcript_digest::parse(&bytes);
+        if start == 0 || records.boundary_seen() {
+            return Ok(bytes);
+        }
+    }
+    Err(io::Error::other("rollout tail has no turn boundary"))
 }
 fn rollout_file(home: &Path, path: &Path) -> io::Result<File> {
     let rel = path.strip_prefix(home).map_err(io::Error::other)?;
@@ -281,5 +296,62 @@ mod tests {
         for (size, allowed) in [(0, true), (8192, true), (8193, false)] {
             assert_eq!(inline_allowed(size), allowed);
         }
+    }
+
+    /// A rollout whose open turn started more than 128 KiB before the end.
+    /// Mirrors the real shape: session_meta, task_started, then a long run of
+    /// response_item records with no turn boundary inside a fixed tail.
+    fn long_open_turn(id: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let home =
+            std::env::temp_dir().join(format!("hx-rollout-tail-{}-{}", std::process::id(), id));
+        let dir = home.join("sessions/2026/12/05");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rollout-2026-12-05T22-00-00-{id}.jsonl"));
+        let line = |row: Value| serde_json::to_string(&row).unwrap() + "\n";
+        let mut text = String::new();
+        text.push_str(&line(json!({"timestamp":"2026-12-05T22:00:00.000Z","type":"session_meta","payload":{"id":id}})));
+        text.push_str(&line(json!({"timestamp":"2026-12-05T22:00:01.000Z","type":"event_msg","payload":{"type":"task_started"}})));
+        // ~300 KiB of turn activity: the boundary sits well before a 128 KiB tail.
+        let filler = "x".repeat(2048);
+        for index in 0..150 {
+            text.push_str(&line(json!({"timestamp":format!("2026-12-05T22:00:{:02}.000Z", 2 + index % 50),"type":"response_item","payload":{"type":"function_call","name":"shell","arguments":filler}})));
+        }
+        std::fs::write(&path, text).unwrap();
+        (home, path)
+    }
+
+    #[test]
+    fn tail_grows_until_the_turn_boundary_is_visible() {
+        let id = "0199aaaa-0000-4000-8000-000000000001";
+        let (home, path) = long_open_turn(id);
+        let tail = rollout_tail(&home, &path, id).unwrap();
+        let raw = json!({"source":{"format":"jsonl"}});
+        let observed = super::super::transcript_digest::observation(&tail, &raw, "unknown");
+        std::fs::remove_dir_all(&home).unwrap();
+        // The fixed 128 KiB tail held no boundary and reported "unknown".
+        assert!(
+            tail.len() > 128 * 1024,
+            "window must grow past the fixed tail"
+        );
+        assert_eq!(observed["event"], "running");
+        assert_eq!(observed["status"], "running");
+        assert!(observed["finishedAt"].is_null());
+    }
+
+    #[test]
+    fn finished_turn_keeps_the_last_boundary() {
+        let id = "0199aaaa-0000-4000-8000-000000000002";
+        let (home, path) = long_open_turn(id);
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&format!("{}\n", json!({"timestamp":"2026-12-05T22:30:00.000Z","type":"event_msg","payload":{"type":"task_complete"}})));
+        std::fs::write(&path, text).unwrap();
+        let tail = rollout_tail(&home, &path, id).unwrap();
+        let raw = json!({"source":{"format":"jsonl"}});
+        let observed = super::super::transcript_digest::observation(&tail, &raw, "idle");
+        std::fs::remove_dir_all(&home).unwrap();
+        assert_eq!(observed["event"], "completed");
+        assert_eq!(observed["status"], "completed");
+        // The closing event is at EOF, so the smallest window already answers.
+        assert!(tail.len() <= 128 * 1024);
     }
 }

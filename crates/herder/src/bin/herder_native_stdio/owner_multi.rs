@@ -166,9 +166,9 @@ impl ServerHandler for MultiOwner {
             return self.primary().server.call_tool(request, ctx).await;
         }
         let queue = request.name.as_ref() == "session"
-            && args
-                .and_then(|a| a.get("action"))
-                .is_some_and(|action| matches!(action.as_str(), Some("queue_get" | "queue_resume")));
+            && args.and_then(|a| a.get("action")).is_some_and(|action| {
+                matches!(action.as_str(), Some("queue_get" | "queue_resume"))
+            });
         if queue || request.name.as_ref() == "export" {
             let Some(id) = args
                 .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
@@ -518,6 +518,30 @@ impl ServerHandler for MultiOwner {
                     || args.is_some_and(|a| {
                         a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
                     }));
+        // Instance-scoped listings without instance_ref go to the bindings that
+        // serve the tool. One candidate answers; several stay an explicit error.
+        if is_instance_scoped_listing(request.name.as_ref()) {
+            let candidates: Vec<_> = self
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    binding.adapter_available
+                        && serves_listing(request.name.as_ref(), &binding.harness)
+                })
+                .collect();
+            return match candidates.as_slice() {
+                [one] => one.server.call_tool(request, ctx).await,
+                [] => Ok(denied("instance_or_session_required")),
+                _ => Ok(CallToolResult::structured_error(json!({
+                    "code":"instance_or_session_required","effect":"none",
+                    "message":"Several instances serve this listing; pass instance_ref.",
+                    "candidates":candidates.iter().map(|binding| json!({
+                        "instance_ref":binding.instance.instance_id,"harness":binding.harness
+                    })).collect::<Vec<_>>()
+                }))
+                .into()),
+            };
+        }
         let field = match (request.name.as_ref(), action) {
             _ if indexed => "results",
             ("discover", "nodes") => "nodes",
@@ -801,4 +825,56 @@ pub(super) async fn serve_bindings(
         .waiting()
         .await?;
     Ok(())
+}
+
+/// Which owner bindings answer an instance-scoped listing when the caller
+/// omits instance_ref. Workflows run only in the native Codex owner; workflow
+/// jobs also exist in the zcode owner's job registry.
+fn serves_listing(tool: &str, harness: &str) -> bool {
+    match tool {
+        "workflow" | "workflow_block" => harness == "codex",
+        "job_list" => matches!(harness, "codex" | "zcode"),
+        _ => false,
+    }
+}
+/// Listings whose answer belongs to exactly one owner instance.
+fn is_instance_scoped_listing(tool: &str) -> bool {
+    matches!(tool, "workflow" | "workflow_block" | "job_list")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_instance_scoped_listing, serves_listing};
+
+    #[test]
+    fn instance_scoped_listings_name_their_serving_harnesses() {
+        // The three listings are instance-scoped; nothing else is routed by it.
+        for tool in ["workflow", "workflow_block", "job_list"] {
+            assert!(
+                is_instance_scoped_listing(tool),
+                "{tool} is instance-scoped"
+            );
+        }
+        for tool in ["sessions", "discover", "create", "deliver", "session"] {
+            assert!(
+                !is_instance_scoped_listing(tool),
+                "{tool} keeps its own routing"
+            );
+        }
+        // Workflows live in the native Codex owner only.
+        assert!(serves_listing("workflow", "codex"));
+        assert!(serves_listing("workflow_block", "codex"));
+        assert!(!serves_listing("workflow", "zcode"));
+        assert!(!serves_listing("workflow_block", "zcode"));
+        // Jobs also exist in the zcode owner's registry.
+        assert!(serves_listing("job_list", "codex"));
+        assert!(serves_listing("job_list", "zcode"));
+        // A browser, unknown or unlabelled owner never answers these listings.
+        for harness in [
+            "chatgpt", "zai", "opencode", "hermes", "claude", "qoder", "",
+        ] {
+            assert!(!serves_listing("job_list", harness), "job_list/{harness}");
+            assert!(!serves_listing("workflow", harness), "workflow/{harness}");
+        }
+    }
 }
