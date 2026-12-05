@@ -42,6 +42,10 @@ pub struct ScopedDeliverApplication<R, C> {
     delivery_keys: Option<Arc<DeliveryKeyRegistry>>,
     policy: Option<Arc<dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync>>,
 }
+
+fn is_composed_delivery_mode(mode: SendMode) -> bool {
+    matches!(mode, SendMode::Start | SendMode::Queue | SendMode::Current)
+}
 impl<R, C> ScopedDeliverApplication<R, C> {
     pub fn new(
         authority: Arc<ScopedAuthority>,
@@ -68,10 +72,10 @@ impl<R, C> ScopedDeliverApplication<R, C> {
         })
     }
     /// Restrict this application to the mode selected by trusted composition.
-    /// Queue is limited to an observed idle snapshot so the durable replay
-    /// binding never has to infer an active turn identity.
+    /// Current is admitted here so a busy session can be steered through the
+    /// native adapter using its observed turn identity.
     pub fn with_delivery_mode(mut self, mode: SendMode) -> Result<Self, ()> {
-        if !matches!(mode, SendMode::Start | SendMode::Queue) {
+        if !is_composed_delivery_mode(mode) {
             return Err(());
         }
         self.delivery_mode = mode;
@@ -641,5 +645,16 @@ where
                 )),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_composed_delivery_mode;
+    use crate::domain::adapter::SendMode;
+
+    #[test]
+    fn busy_current_delivery_is_admitted_to_native_steering() {
+        assert!(is_composed_delivery_mode(SendMode::Current));
     }
 }
