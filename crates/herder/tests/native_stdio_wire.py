@@ -35,13 +35,15 @@ with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, s
     p.stdin.close()
     assert p.wait(timeout=10) == 0
 with subprocess.Popen([binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as p:
+    # Since the owner's word of 2026-12-05 the native entrance answers `initialize`
+    # as an ordinary version agreement (COMPATIBILITY.md, acceptance 5).
     legacy = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": "2025-06-18", "capabilities": {},
         "clientInfo": {"name": "old-client", "version": "1"}}}
     p.stdin.write(json.dumps(legacy) + "\n")
     p.stdin.flush()
     assert select.select([p.stdout], [], [], 10)[0], "legacy initialize timed out"
-    assert json.loads(p.stdout.readline())["error"]["code"] == -32022
+    assert json.loads(p.stdout.readline())["result"]["protocolVersion"] == "2025-06-18"
     p.stdin.close()
     p.wait(timeout=10)
-print("native stdio wire: discover, coordination tools, metadata/version, strict input, unsupported, EOF OK")
+print("native stdio wire: discover, coordination tools, metadata/version, strict input, unsupported, EOF, initialize handshake OK")

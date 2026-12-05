@@ -53,6 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err("unknown option".into()),
         }
     }
+    let auth_config_supplied = config.is_some();
     let mut cfg = match config {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|_| "invalid auth configuration")?,
@@ -83,7 +84,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("{origin}"),
         format!("{origin}/mcp"),
     ));
-    if matches!(cfg, access::Config::None) && origin.starts_with("https://") {
+    if matches!(cfg, access::Config::None)
+        && !auth_config_supplied
+        && origin.starts_with("https://")
+    {
         cfg = access::Config::OAuth {
             issuer: origin.clone(),
             resource: format!("{origin}/mcp"),

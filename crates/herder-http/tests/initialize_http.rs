@@ -1,0 +1,261 @@
+//! Standard `initialize` clients enter the same Streamable HTTP door as
+//! 2026-07-28 discover clients. This mirrors the `/mcp` composition of
+//! `crates/herder-http/src/main.rs`: sessionless, JSON responses.
+use herder::{
+    auth::identity::{Caller, ConnectionIdentity},
+    mcp::{
+        catalog,
+        transport::{ApplicationFuture, ApplicationPort, NativeServer},
+    },
+};
+use rmcp::{
+    model::CallToolResult,
+    transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    },
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+struct FakeApp(AtomicUsize);
+impl ApplicationPort for FakeApp {
+    fn call<'a>(
+        &'a self,
+        _: &'a ConnectionIdentity,
+        request: catalog::Request,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            assert!(matches!(
+                request,
+                catalog::Request::Discover(catalog::Discover::Instances { .. })
+            ));
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(CallToolResult::structured(json!({"fake": "read"})))
+        })
+    }
+}
+
+struct Door {
+    url: String,
+    app: Arc<FakeApp>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Door {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn door() -> Door {
+    let app = Arc::new(FakeApp(AtomicUsize::new(0)));
+    let server = Arc::new(NativeServer::with_application(Caller::Unknown, app.clone()));
+    let service = StreamableHttpService::new(
+        move || Ok(server.clone()),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        axum::serve(listener, axum::Router::new().nest_service("/mcp", service))
+            .await
+            .unwrap();
+    });
+    Door { url, app, task }
+}
+
+async fn post(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+) -> (reqwest::StatusCode, Value) {
+    let mut request = client
+        .post(url)
+        .header("accept", "application/json, text/event-stream");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request.json(&body).send().await.unwrap();
+    let status = response.status();
+    let text = response.text().await.unwrap();
+    let reply = if text.trim_start().starts_with('{') {
+        serde_json::from_str(&text).unwrap()
+    } else {
+        Value::Null
+    };
+    (status, reply)
+}
+
+fn rpc(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+}
+
+fn initialize(version: &str) -> Value {
+    rpc(
+        "initialize",
+        json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"standard-client","version":"1"}}),
+    )
+}
+
+fn meta(version: &str) -> Value {
+    json!({"io.modelcontextprotocol/protocolVersion":version,"io.modelcontextprotocol/clientCapabilities":{}})
+}
+
+fn tool_names(listing: &Value) -> Vec<&str> {
+    listing["result"]["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn standard_initialize_clients_enter_the_sessionless_door() {
+    let door = door().await;
+    let client = reqwest::Client::new();
+    // A standard client's handshake: no Mcp-Method, no version header.
+    for version in ["2025-06-18", "2025-11-25", "2025-03-26", "2024-11-05"] {
+        let (status, reply) = post(&client, &door.url, &[], initialize(version)).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{version}: {reply}");
+        assert_eq!(reply["result"]["protocolVersion"], version, "{reply}");
+        assert!(
+            reply["result"]["capabilities"]["tools"].is_object(),
+            "{reply}"
+        );
+    }
+    // A revision without a handshake is answered with the newest one that has it.
+    let (status, reply) = post(&client, &door.url, &[], initialize("2026-07-28")).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["protocolVersion"], "2025-11-25", "{reply}");
+    // The version header may accompany the handshake and then names the body version.
+    let (status, reply) = post(
+        &client,
+        &door.url,
+        &[("mcp-protocol-version", "2025-06-18")],
+        initialize("2025-06-18"),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["protocolVersion"], "2025-06-18", "{reply}");
+    let (status, _) = post(
+        &client,
+        &door.url,
+        &[("mcp-protocol-version", "2025-11-25")],
+        initialize("2025-06-18"),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST);
+    // Requests on the negotiated revision name it in the header and carry no inline _meta.
+    let legacy = [("mcp-protocol-version", "2025-06-18")];
+    let (status, _) = post(
+        &client,
+        &door.url,
+        &legacy,
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
+    let (status, listing) = post(&client, &door.url, &legacy, rpc("tools/list", json!({}))).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{listing}");
+    let names = tool_names(&listing);
+    assert_eq!(names.len(), catalog::discovery().len(), "{listing}");
+    assert!(
+        ["discover", "sessions", "create", "deliver"]
+            .iter()
+            .all(|name| names.contains(name)),
+        "{listing}"
+    );
+    let call = rpc(
+        "tools/call",
+        json!({"name":"discover","arguments":{"action":"instances"}}),
+    );
+    let (status, reply) = post(&client, &door.url, &legacy, call).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["fake"], "read",
+        "{reply}"
+    );
+    assert_eq!(door.app.0.load(Ordering::SeqCst), 1);
+    // The inline contract exists for 2026-07-28 only.
+    let (_, reply) = post(
+        &client,
+        &door.url,
+        &legacy,
+        rpc("tools/list", json!({"_meta": meta("2025-06-18")})),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert!(reply.get("result").is_none(), "{reply}");
+}
+
+#[tokio::test]
+async fn discover_2026_07_28_wire_is_unchanged() {
+    let door = door().await;
+    let client = reqwest::Client::new();
+    let (status, reply) = post(
+        &client,
+        &door.url,
+        &[
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "server/discover"),
+        ],
+        rpc("server/discover", json!({"_meta": meta("2026-07-28")})),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+    let versions: Vec<&str> = reply["result"]["supportedVersions"]
+        .as_array()
+        .map(|versions| versions.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        versions,
+        [
+            "2024-11-05",
+            "2025-03-26",
+            "2025-06-18",
+            "2025-11-25",
+            "2026-07-28"
+        ],
+        "{reply}"
+    );
+    let listing = [
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/list"),
+    ];
+    let (status, reply) = post(
+        &client,
+        &door.url,
+        &listing,
+        rpc("tools/list", json!({"_meta": meta("2026-07-28")})),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{reply}");
+    assert_eq!(
+        tool_names(&reply).len(),
+        catalog::discovery().len(),
+        "{reply}"
+    );
+    // A 2026-07-28 request still needs Mcp-Method and the inline metadata.
+    let (status, reply) = post(
+        &client,
+        &door.url,
+        &[("mcp-protocol-version", "2026-07-28")],
+        rpc("tools/list", json!({"_meta": meta("2026-07-28")})),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(reply["error"]["code"], -32020, "{reply}");
+    let (status, reply) = post(&client, &door.url, &listing, rpc("tools/list", json!({}))).await;
+    assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+}
