@@ -1,8 +1,12 @@
+from argparse import Namespace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 import os
 import tempfile
+from threading import Thread
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 
@@ -94,6 +98,132 @@ class RustRuntimeReleaseTests(unittest.TestCase):
         ).decode()
         self.assertIn("--public-origin https://herder.example.test", rendered)
         self.assertNotIn("--public-origin http://127.0.0.1:18787", rendered)
+
+
+class RustRolloutAcceptanceTests(unittest.TestCase):
+    BLUE = "b" * 40
+    GREEN = "a" * 40
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.catalog = self.root / "fleet"
+        self.blue = self.make_release(self.BLUE)
+        self.green = self.make_release(self.GREEN)
+        self.config = self.catalog / "node-config.json"
+        self.current = self.catalog / "current"
+        self.dropin = self.root / "service.d/zzzz-rust-runtime.conf"
+        self.dropin.parent.mkdir()
+        self.args = Namespace(fleet_dir=self.catalog, unit="agent-herder.service",
+                              previous_sha=self.BLUE, sha=self.GREEN, rollback=False,
+                              port=18787, owner_profiles=[Path("/new/owner.json")],
+                              public_origin=None, web_root=Path("/new/web"),
+                              restart_cmd="test-restart")
+        self.config.write_bytes(self.config_bytes(self.BLUE, self.blue, 19999))
+        self.dropin.write_bytes(ROLLOUT_MODULE.render_service_command(
+            self.blue, 19999, [Path("/old/owner.json")], Path("/old/web"),
+            "https://old.example.test",
+        ))
+        self.current.symlink_to(self.blue.parent)
+        self.gate = Mock()
+        self.addCleanup(patch.stopall)
+        patch.object(ROLLOUT_MODULE, "paths", return_value={
+            "config": self.config, "current": self.current, "dropin": self.dropin,
+        }).start()
+        self.run = patch.object(ROLLOUT_MODULE.subprocess, "run").start()
+        self.generation = patch.object(ROLLOUT_MODULE, "active_generation", return_value=(15, "new")).start()
+        self.probe = patch.object(ROLLOUT_MODULE, "mcp_ready", return_value=True).start()
+
+    def make_release(self, sha):
+        staged = self.catalog / "releases" / sha / "herder-http"
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(sha.encode())
+        (staged.parent / "rust-runtime.json").write_text(json.dumps({
+            "runtime": "rust-http", "source_sha": sha,
+            "binary_sha256": ROLLOUT_MODULE.digest(staged),
+        }))
+        return staged
+
+    def config_bytes(self, sha, binary, port):
+        return json.dumps({"sourceSha": sha, "runtime": "rust-http", "unit": self.args.unit,
+                           "binary": str(binary), "binarySha256": ROLLOUT_MODULE.digest(binary),
+                           "port": port, "unrelated": "preserved on rollback"}).encode()
+
+    def test_promote_checks_lineage_authority_and_mcp_before_receipt(self):
+        self.gate.check.side_effect = lambda: self.assertFalse(
+            (self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json").exists())
+        result = ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.gate.candidate_descends_from.assert_called_once_with(self.BLUE, self.GREEN)
+        self.gate.check.assert_called_once()
+        self.assertEqual(self.gate.compare_revision.call_args_list[-1].args, (self.config, self.GREEN))
+        self.assertEqual(self.probe.call_args.args[:2], (18787, "https://old.example.test"))
+        self.assertTrue(result["mcpReady"])
+
+    def test_lineage_failure_cannot_restart_or_modify_current(self):
+        self.gate.candidate_descends_from.side_effect = RuntimeError("lineage_unverified")
+        with self.assertRaisesRegex(RuntimeError, "lineage_unverified"):
+            ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.run.assert_not_called()
+        self.assertEqual(self.current.resolve(), self.blue.parent)
+
+    def test_systemd_active_without_mcp_restores_old_launch(self):
+        old = [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()]
+        self.probe.return_value = False
+        with patch.object(ROLLOUT_MODULE.time, "monotonic", side_effect=[0, 1, 2, 31]), \
+             patch.object(ROLLOUT_MODULE.time, "sleep"):
+            with self.assertRaisesRegex(ValueError, "rust_runtime_readback_timeout"):
+                ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.assertEqual(old, [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()])
+        self.assertFalse((self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json").exists())
+
+    def test_changed_generation_after_authority_check_cannot_be_accepted(self):
+        self.generation.side_effect = [(15, "first"), (15, "first"), (15, "second")]
+        with self.assertRaisesRegex(ValueError, "rust_runtime_generation_changed"):
+            ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.assertFalse((self.catalog / "ci-receipts" / f"{self.GREEN}.rust.json").exists())
+
+    def test_manual_rollback_restores_saved_origin_profiles_port_and_config(self):
+        old = [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()]
+        self.args.public_origin = "https://new.example.test"
+        ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.gate.reset_mock()
+        self.args.previous_sha, self.args.sha = self.GREEN, self.BLUE
+        self.args.rollback = True
+        result = ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.gate.candidate_descends_from.assert_not_called()
+        self.assertEqual(old, [self.config.read_bytes(), self.dropin.read_bytes(), self.current.readlink()])
+        self.assertEqual(self.probe.call_args.args[:2], (19999, "https://old.example.test"))
+        self.assertEqual(result["sha"], self.BLUE)
+
+
+class RustMcpProbeTests(unittest.TestCase):
+    def test_probe_requires_jsonrpc_initialize_at_canonical_origin(self):
+        observed = []
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                observed.append((self.path, self.headers["Host"], self.headers["Origin"],
+                                 json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(self.server.body)
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.body = b'{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{}}}'
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                origin = "https://herder.example.test"
+                self.assertTrue(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+                self.assertEqual(observed[0][:3], ("/mcp", "herder.example.test", origin))
+                self.assertEqual(observed[0][3]["method"], "initialize")
+                server.body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32603}}'
+                self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+            finally:
+                server.shutdown()
+                worker.join()
 
 
 if __name__ == "__main__":

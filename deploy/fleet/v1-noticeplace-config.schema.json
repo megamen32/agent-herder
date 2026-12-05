@@ -23,7 +23,7 @@
       "properties": {
         "instanceRef": { "const": "opencode-noticeplace-local" },
         "harness": { "const": "opencode" },
-        "model": { "const": "minimax-coding-plan/MiniMax-M3.1-Flash" },
+        "model": { "const": "minimax-coding-plan/minimax-m4" },
         "deliveryMode": { "enum": ["start", "queue"] }
         ,"baseUrl": { "const": "http://127.0.0.1:4095" }
         ,"passwordEnv": { "const": "OPENCODE_SERVER_PASSWORD" }

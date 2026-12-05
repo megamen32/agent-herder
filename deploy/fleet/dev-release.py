@@ -121,7 +121,7 @@ def rollback_plan(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def apply_rollback(args: argparse.Namespace, plan: dict[str, Any]) -> int:
-    command = promote_command(args, plan["rollbackTo"], plan["blue"])
+    command = [*promote_command(args, plan["rollbackTo"], plan["blue"]), "--rollback"]
     return run_command(command, "rollback", args.state_dir, True)
 
 

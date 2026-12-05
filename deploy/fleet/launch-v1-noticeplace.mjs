@@ -20,7 +20,7 @@ if (!config || config.schemaVersion !== 1
   || !validRef(config.noticeplaceBearerEnv) || !validRef(config.gptadmin?.target) || !validRef(config.gptadmin?.profileFile)
   || !validRef(config.policyPath) || !validRef(config.stateDirectory) || !validRef(config.cwd)
   || !validRef(config.instance?.instanceRef) || config.instance?.harness !== 'opencode'
-  || config.instance?.model !== 'minimax-coding-plan/MiniMax-M3.1-Flash'
+  || config.instance?.model !== 'minimax-coding-plan/minimax-m4'
   || !['start','queue'].includes(config.instance?.deliveryMode)
   || config.instance?.instanceRef !== 'opencode-noticeplace-local'
   || !validRef(config.instance?.baseUrl)
