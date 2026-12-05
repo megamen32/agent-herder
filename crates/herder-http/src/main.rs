@@ -10,6 +10,7 @@ use axum::{
 use herder::local_owner;
 mod access;
 mod hooks;
+mod oauth;
 mod oidc;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod operator;
@@ -52,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => return Err("unknown option".into()),
         }
     }
-    let cfg = match config {
+    let mut cfg = match config {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)
             .map_err(|_| "invalid auth configuration")?,
         None => access::Config::None,
@@ -71,6 +72,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("public origin must have an empty path".into());
     }
     let origin = origin.origin().ascii_serialization();
+    let oauth = Arc::new(oauth::OAuthService::new(
+        std::env::var_os("AGENT_HERDER_OAUTH_STATE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::home_dir()
+                    .unwrap()
+                    .join(".agent-herder/oauth.json")
+            }),
+        format!("{origin}"),
+        format!("{origin}/mcp"),
+    ));
+    if matches!(cfg, access::Config::None) && origin.starts_with("https://") {
+        cfg = access::Config::OAuth {
+            issuer: origin.clone(),
+            resource: format!("{origin}/mcp"),
+        };
+    }
     let mut profiles = profile_paths
         .iter()
         .map(|path| local_owner::scoped_profile::open_http_owner(path))
@@ -94,13 +112,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             owner,
             server.clone(),
             server,
+            oauth.clone(),
         )
         .await;
     }
 
     let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
     serve_http(
-        listener, address, origin, web, cfg, insecure, owner, handler, server,
+        listener, address, origin, web, cfg, insecure, owner, handler, server, oauth,
     )
     .await
 }
@@ -116,8 +135,9 @@ async fn serve_http<H: ServerHandler + 'static>(
     owner: herder::local_owner::scoped_profile::OwnerProfile,
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
+    oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let protect = access::prepare(cfg, address, insecure)?;
+    let protect = access::prepare(cfg, address, insecure, oauth.clone())?;
     let host = origin
         .split_once("://")
         .ok_or("invalid origin")?
@@ -210,11 +230,13 @@ async fn serve_http<H: ServerHandler + 'static>(
                 }
             }
         }));
-    let app = protected.merge(hooks::router(hooks::HookState {
-        server,
-        github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
-            .map(PathBuf::from),
-    }));
+    let app = protected
+        .merge(oauth.routes())
+        .merge(hooks::router(hooks::HookState {
+            server,
+            github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
+                .map(PathBuf::from),
+        }));
     eprintln!("herder-http: listening on {address}");
     axum::serve(
         listener,
