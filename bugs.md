@@ -93,3 +93,17 @@
 - **Расположение.** `crates/herder-http/src/main.rs:213-217`, `crates/herder-http/src/hooks.rs:32-36`.
 - **Воспроизведение.** На dev-инстансе a3f0efc1 без `--auth-config`: `POST http://127.0.0.1:<порт>/hooks/test` с JSON-телом и без заголовков даёт `202 accepted` и запускает workflow с триггером `webhook.source = "test"`. На бою не проверялось (только чтение).
 - **Контекст.** Снаружи путь закрыт cookie-auth nginx (`/etc/nginx/sites-available/agent.bezrabotnyi.com`, `location /`); на loopback доступен любому локальному процессу. Найдено при карте движка workflow.
+
+## 2026-12-05 — workflow: нет лимита времени на компиляцию и выполнение скрипта
+
+- **Симптом.** Компиляция запускает `node` без таймаута, а выполнение скрипта не ограничено по времени и памяти: бесконечный цикл в `main` навсегда вешает запуск и занимает поток исполнителя.
+- **Расположение.** `crates/herder/src/workflows.rs:450-457` (`Command::output()` без таймаута), `crates/herder/src/workflows.rs:1482-1537` (только стек 256 КиБ, лимита памяти и прерывания нет).
+- **Воспроизведение.** Сохранить workflow с бесконечным циклом в `main` и запустить: запуск не приходит ни в одно из состояний, которые берёт тик, и остаётся висеть.
+- **Контекст.** Найдено при карте движка workflow; не исправлялось, справочник API предупреждает об отсутствии лимита.
+
+## 2026-12-05 — cargo test крейта herder не собирается и мешает соседям на общем хосте
+
+- **Симптом.** `cargo test --manifest-path crates/herder/Cargo.toml` падает на сборке тест-таргета `zcode_app_server_protocol`: `unresolved import herder::adapters::zcode::app_server`. Кроме того, тесты `project_release_bridge::reconcile::repair` берут настоящую аренду `repair-deployment` в `~/.herder/leases` от имени `fixture-session`: параллельные прогоны разных исполнителей мешают друг другу, а фиктивная аренда на 5 минут остаётся в рабочем каталоге.
+- **Расположение.** `crates/herder/tests/zcode_app_server_protocol.rs:1`; `crates/herder/src/application/project_release_bridge/reconcile/repair/tests.rs:101` (каталог аренд берётся из `HERDER_LEASE_DIR`, `application/lease_queue.rs:192`, тестами не переопределяется).
+- **Воспроизведение.** На a3f0efc1 без изменений: указанный `cargo test` даёт `error[E0432]`; `cargo test --lib` даёт 10 падений `project_release_bridge::reconcile::repair::tests::*` (9) и `lease_queue::tests::concurrent_writers_observe_a_single_holder` (1) — те же десять падают в чистом экспорте коммита с изолированным `HERDER_LEASE_DIR`; `adapters::ahap::tests::timeout_never_replays_a_possibly_sent_mutation` падает только под полной параллельной нагрузкой и проходит отдельно.
+- **Контекст.** Найдено при гейте стадии 1 workflow; причины десяти падений не разбирались. Для прогона остального: `HERDER_LEASE_DIR=<своя папка>` и исключение несобирающегося таргета.
