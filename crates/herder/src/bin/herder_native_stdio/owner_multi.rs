@@ -742,6 +742,10 @@ async fn build_bindings(
     }
     let registry =
         Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
+    // Read before the profiles move into their owners.
+    let message_prefix = profiles
+        .iter()
+        .find_map(|profile| profile.owner.callback_message_prefix.clone());
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
@@ -777,6 +781,7 @@ async fn build_bindings(
         bindings.push(binding);
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
+    crate::local_owner::configure_callback_delivery(&bindings, message_prefix);
     herder::application::scoped_stop::automation_driver::start(
         bindings.iter().map(BoundOwner::driver_owner).collect(),
     )?;

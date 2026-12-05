@@ -54,6 +54,10 @@ pub struct OwnerProfile {
     /// This is attribution evidence only and never an authorization grant.
     #[serde(default)]
     pub caller_session: Option<herder::mcp::catalog::DeliveryPeer>,
+    /// Text the owner wants in front of every parent notification; a stand
+    /// marks its test callbacks with it. Empty in production.
+    #[serde(default)]
+    pub callback_message_prefix: Option<String>,
     pub principal: String,
     pub node: String,
     pub instance: String,
@@ -629,6 +633,17 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
             native_session_id: id,
         });
     }
+    if owner
+        .callback_message_prefix
+        .as_ref()
+        .is_some_and(|prefix| prefix.chars().count() > 64 || prefix.chars().any(char::is_control))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "callback_message_prefix accepts at most 64 characters without control characters",
+        )
+        .into());
+    }
     if [&owner.principal, &owner.node, &owner.instance]
         .iter()
         .any(|s| s.is_empty() || s.len() > 4096 || s.chars().any(char::is_control))
@@ -952,6 +967,7 @@ mod enrollment_tests {
             fresh_remote_codex_authority: false,
             restrict_cwd: false,
             caller_session: None,
+            callback_message_prefix: None,
             principal: "owner".into(),
             node: "node".into(),
             instance: "profile".into(),

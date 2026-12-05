@@ -233,6 +233,11 @@ impl CodexControl {
         &self.instance
     }
 
+    /// The Codex data home this control was opened for.
+    pub fn code_home(&self) -> &std::path::Path {
+        &self.process.code_home
+    }
+
     /// Whether the instance catalog lists `model`; `Err` when it cannot be read.
     pub fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
         let mut state = self

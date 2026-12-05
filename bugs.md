@@ -134,6 +134,19 @@
 
 При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
 
+## 2026-12-05 — второй инстанс хердера с тем же instance_ref забирает чужой спул завершений
+
+- **Симптом.** Изолированный dev-инстанс `herder-http` с `instance=codex-local` и общим с боевым HOME каждые 2 секунды читает `~/.local/state/agent-herder/cloud-completion-spool`; при совпадении `instance_ref` он регистрирует запись в своей базе и удаляет файл — рабочий хердер эту запись уже не увидит.
+- **Расположение.** `crates/herder/src/bin/herder_native_stdio/owner_callbacks.rs:507-511` (каталог спула берётся только из `$HOME`, переключателя нет), `:586-594` (владелец выбирается только по `instance_ref`), `:613-614` (удаление файла после регистрации).
+- **Воспроизведение.** Положить валидную запись в спул, поднять второй инстанс с тем же HOME и `instance=codex-local`: запись исчезнет из спула и появится в `settings` области `cloud-completion` его базы.
+- **Контекст.** Найдено при сборке dev-инстанса для диагностики колбэков «родитель» (05.12.2026). В бою не наблюдалось: спул пуст на 22:47. Обход для стендов — запуск с чужим HOME (`env -i HOME=<свой каталог>`); рецепт передан лиду. Не исправлялось: вне задания.
+
+## 2026-12-05 — поток, чей app-server умер, навсегда остаётся «running» (stdio-режим codex-привязки)
+
+- **Симптом.** В изолированном dev-инстансе (свой CODEX_HOME, без `AHAP_CODEX_SOCKET`) ход ребёнка начался (`task_started`), инстанс остановили через секунду — `codex app-server --stdio` умер вместе с ним. Дальше `session status` всегда `running`, `deliver` отклоняет с `delivery_refused`, `stop` отвечает `{"hold":"active","native_interrupt":"not_sent"}` и ничего не обрывает.
+- **Расположение.** `crates/herder/src/adapters/codex/connection.rs:255-262` (stdio-ребёнок без отдельного процесса-хозяина хода), `crates/herder/src/bin/herder_native_stdio/native_reader.rs:96-131` (активный ход без признака жизни процесса считается `Busy`).
+- **Воспроизведение.** Поднять изолированный инстанс по рецепту `/tmp/opencode/herder-parent/RECIPE.md`, сделать `create`, сразу `kill -INT` инстанса, поднять снова: поток `01a247de-8753-70e3-be44-2876b22ef870` в `/tmp/opencode/herder-parent/codex-home/sessions` показывает картину выше.
+- **Контекст.** Найдено при проверке изолированного рецепта для контура A «родитель» (05.12.2026, 23:21–23:35). Боевой хердер работает через daemon-сокет, там хозяин хода живёт отдельно. Не исправлялось: вне задания; для стендов правило — не останавливать инстанс, пока идёт ход.
 ## 2026-12-05 — публичный вход MCP `agent.bezrabotnyi.com/mcp` отвечает без проверки подлинности
 
 - **Симптом.** После перехода порта 18787 на Rust-хердер (первый ответ Rust в журнале nginx — 05.12.2026 15:06:14 МСК) запрос к публичному MCP-входу доходит до обработчиков без токена. `GET https://agent.bezrabotnyi.com/mcp` без `Authorization` отвечает `405 Method Not Allowed` (18 байт) от транспортного слоя MCP, а не `401` с `WWW-Authenticate`. На изолированном dev-инстансе a3f0efc1 `POST /mcp` `tools/list` без токена и без метаданных попадает в обработчик и получает `-32602 request metadata requires protocolVersion and clientCapabilities`, то есть шлюза нет. OpenCode 2.4.3 подключается с 38 инструментами, не посылая ни `Authorization`, ни Cookie.

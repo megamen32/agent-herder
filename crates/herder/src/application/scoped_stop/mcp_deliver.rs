@@ -182,6 +182,25 @@ impl<R, C> ScopedDeliverApplication<R, C> {
         if !current {
             return Err("session_binding_changed");
         }
+        // The key create returned for a parent notification reads here like
+        // any delivery key: same tool, same child authorization.
+        if request_key.starts_with("parent-callback:") {
+            return Ok(
+                match crate::application::completion::outbox_status(
+                    writer.connection(),
+                    &request_key,
+                ) {
+                    Some(callback) => {
+                        json!({"version":1,"complete":true,"found":true,"kind":"parent_callback",
+                        "session_ref":session.0,"request_key":request_key,"callback":callback})
+                    }
+                    None => {
+                        json!({"version":1,"complete":true,"found":false,"kind":"parent_callback",
+                        "session_ref":session.0,"request_key":request_key})
+                    }
+                },
+            );
+        }
         let mode = match self.delivery_mode {
             SendMode::Queue => "queue",
             SendMode::Start => "start",
@@ -256,11 +275,6 @@ impl<R, C> ScopedDeliverApplication<R, C> {
         )
     }
 }
-pub(super) struct IdleQueueReader<'a, R> {
-    pub(super) inner: &'a R,
-    pub(super) mode: SendMode,
-}
-
 struct KeyBoundHandoff<'a, C> {
     inner: &'a C,
     registry: Option<&'a DeliveryKeyRegistry>,
@@ -321,30 +335,6 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
             }
         }
         self.inner.submit_bounded_payload(plan, payload, key)
-    }
-}
-impl<R: NativeSessionReader> NativeSessionReader for IdleQueueReader<'_, R> {
-    async fn snapshot(
-        &self,
-        target: &crate::domain::address::SessionAddress,
-    ) -> Result<crate::domain::adapter::SessionSnapshot, crate::domain::adapter::ReadError> {
-        let mut snapshot = self.inner.snapshot(target).await?;
-        if self.mode == SendMode::Queue
-            && !matches!(
-                snapshot.activity,
-                crate::domain::adapter::SessionActivity::Idle
-                    | crate::domain::adapter::SessionActivity::ColdPreparable
-            )
-        {
-            snapshot.activity = crate::domain::adapter::SessionActivity::Unknown;
-        }
-        Ok(snapshot)
-    }
-    async fn reconcile(
-        &self,
-        receipt: &crate::domain::adapter::NativeReceipt,
-    ) -> Result<crate::domain::adapter::Observation, crate::domain::adapter::ReadError> {
-        self.inner.reconcile(receipt).await
     }
 }
 pub(super) fn utc_now() -> Result<String, ()> {
@@ -558,7 +548,6 @@ where
                 };
                 if migration.blocked { return Ok("migration_quarantined"); }
                 let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|GateError::Unavailable)?;
-                let restricted = IdleQueueReader { inner: reader.as_ref(), mode };
                 let fenced = KeyBoundHandoff {
                     inner: control.as_ref(), registry: delivery_keys.as_deref(), principal: &principal_id,
                     session: &session.0, request_key: &request_key, sender: sender.as_ref(),
@@ -569,7 +558,7 @@ where
                     now: &now, retain_until: &retain,
                 };
                 let result = runtime.block_on(deliver_scoped(
-                    &authority, &instance, &identity, &grants, &restricted, &fenced, request,
+                    &authority, &instance, &identity, &grants, reader.as_ref(), &fenced, request,
                 ));
                 if let Ok(crate::application::reconcile::DurableDispatch::Admitted(receipt)) = &result {
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());

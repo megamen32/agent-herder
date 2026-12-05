@@ -5,7 +5,7 @@ use herder::{
     domain::address::{SessionAddress, SessionRef},
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct ObservedTurn {
     pub turn_id: String,
@@ -18,6 +18,27 @@ pub(super) struct ObservedTurn {
 }
 
 impl BoundOwner {
+    /// Whether the process that owns the child's turn still runs it. Another
+    /// app-server process reads a running turn from its rollout as interrupted,
+    /// so only the owner can say that nothing terminal happened yet.
+    pub(super) fn callback_running(&self, target: &SessionAddress) -> bool {
+        self.callback_control
+            .as_ref()
+            .and_then(|control| control.control.read_snapshot_thread(target).ok())
+            .is_some_and(|thread| thread["status"]["type"].as_str() == Some("active"))
+    }
+
+    /// One index query for the whole group: the last write time of each child.
+    pub(super) fn callback_stamps(&self, children: &[String]) -> HashMap<String, i64> {
+        let Some(control) = &self.callback_control else {
+            return HashMap::new();
+        };
+        herder::adapters::codex::inventory::revision_stamps(control.control.code_home(), children)
+            .unwrap_or_default()
+    }
+
+    /// Terminal turns of the child. A native thread can end a turn without
+    /// changing its own `updatedAt`, so the caller decides by the index stamp.
     pub(super) fn callback_turns(
         &self,
         target: &SessionAddress,

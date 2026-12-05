@@ -6,17 +6,28 @@ use super::{
 use herder::{
     application::{
         claude_web_parent::{
-            ClaudeCliCloudSessionSender, ClaudeWebParent, CloudCompletion, is_claude_web,
+            ClaudeCliCloudSessionSender, ClaudeWebParent, CloudCompletion, cloud_wait_session,
+            is_claude_web,
         },
-        completion::{Admission, CompletionCore, OutboxItem, ParentSink, ParentSinkError},
+        completion::{
+            self, CompletionCore, OutboxItem, ParentSink, ParentSinkError, harness_serves,
+        },
         completion_message::render,
         scoped_stop::ScopedAuthority,
     },
-    domain::{address::SessionAddress, completion::ChildCompletion},
+    domain::{
+        address::{SessionAddress, SessionRef},
+        completion::ChildCompletion,
+    },
+    mcp::catalog::DeliveryPeer,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{sync::Weak, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Weak,
+    time::Duration,
+};
 
 fn now() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
@@ -145,7 +156,9 @@ fn callback_parent_route(
     parent: &herder::mcp::catalog::DeliveryPeer,
     runtime: &tokio::runtime::Handle,
 ) -> Result<(herder::domain::address::SessionRef, SessionAddress), &'static str> {
-    if parent.host_id != binding.instance.node.0 || parent.harness != binding.harness {
+    if parent.host_id != binding.instance.node.0
+        || !harness_serves(&binding.harness, &parent.harness)
+    {
         return Err("parent_profile_mismatch");
     }
     if let Ok((reference, address, _)) = authorize_reference(
@@ -262,19 +275,34 @@ mod callback_tests {
     }
 }
 
-fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
+/// Full thread reads are the expensive part of a tick. A start or a restart
+/// spreads its first pass over several ticks instead of holding one tick for
+/// every child.
+const FULL_READ_BUDGET: usize = 8;
+
+/// A thread is read in full only when its index stamp moved since the last read.
+fn unchanged(seen: &HashMap<SessionRef, i64>, child: &SessionRef, stamp: Option<&i64>) -> bool {
+    stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
+}
+
+/// Terminal turns become outbox rows here. Only children with a parent are
+/// tracked and nothing in a tick waits for a parent: the delivery worker
+/// sends what this scan accepted.
+fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize, usize) {
     let groups: Vec<_> = bindings
         .iter()
         .filter(|b| b.adapter_available)
         .filter_map(|b| tracked_children(b).ok().map(|children| (b, children)))
         .collect();
+    let tracked: usize = groups.iter().map(|(_, children)| children.len()).sum();
     let mut edges = std::collections::HashMap::<_, std::collections::HashMap<_, _>>::new();
     for (binding, children) in &groups {
-        let parents = edges.entry(&binding.policy.principal.0).or_default();
+        let parents = edges.entry(binding.policy.principal.0.clone()).or_default();
         for child in children {
             parents.insert(child.target.clone(), child.parent.clone());
         }
     }
+    let mut full_reads = 0usize;
     for (child_owner, children) in groups {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
@@ -284,8 +312,8 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
         ) else {
             continue;
         };
-        let cloud_sender = ClaudeCliCloudSessionSender::default();
-        let explicit: std::collections::HashSet<_> = children
+        let prefix = completion::callback_message_prefix();
+        let explicit: HashSet<_> = children
             .iter()
             .filter_map(|child| {
                 child
@@ -294,6 +322,12 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                     .map(|callback| (child.reference.clone(), callback.turn_id.clone()))
             })
             .collect();
+        let stamps = child_owner.callback_stamps(
+            &children
+                .iter()
+                .map(|child| child.target.native_session_id.clone())
+                .collect::<Vec<_>>(),
+        );
         for TrackedChild {
             reference,
             parent,
@@ -312,47 +346,36 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
             ) else {
                 continue;
             };
-            let (parent_ref, sink): (_, Box<dyn ParentSink + '_>) = if is_claude_web(&parent) {
-                (
-                    herder::domain::address::SessionRef(format!(
-                        "claude-web:{}",
-                        parent.native_session_id
-                    )),
-                    Box::new(ClaudeWebParent {
-                        session_id: &parent.native_session_id,
-                        sender: &cloud_sender,
-                    }),
-                )
-            } else {
-                let mut routes = bindings
-                    .iter()
-                    .filter(|b| {
-                        b.policy.principal == policy.principal
-                            && b.harness == parent.harness
-                            && b.instance.node.0 == parent.host_id
-                    })
-                    .filter_map(|b| {
-                        callback_parent_route(b, &parent, runtime)
-                            .ok()
-                            .map(|(reference, address)| (b, reference, address))
-                    });
-                let Some((binding, reference, parent_address)) = routes.next() else {
-                    continue;
-                };
-                if routes.next().is_some() || parent_address == address {
+            if child_owner.callback_control.is_some() {
+                let stamp = stamps.get(&address.native_session_id);
+                if unchanged(seen, &child, stamp) {
                     continue;
                 }
-                (
-                    reference,
-                    Box::new(AppServerParent {
-                        binding,
-                        address: parent_address,
-                        runtime,
-                    }),
-                )
-            };
+                // A running turn changed the index too; its owner process knows.
+                if child_owner.callback_running(&address) {
+                    continue;
+                }
+                if full_reads >= FULL_READ_BUDGET {
+                    continue;
+                }
+                full_reads += 1;
+                if let Some(stamp) = stamp {
+                    // Taken before the full read: a change during it counts again.
+                    seen.insert(child.clone(), *stamp);
+                }
+            }
             let Ok(turns) = child_owner.callback_turns(&address, &child) else {
                 continue;
+            };
+            // A claude.ai parent is addressed by its own sender. Every other
+            // parent is addressed by the binding that will deliver to it.
+            let parent_ref = if is_claude_web(&parent) {
+                SessionRef(format!("claude-web:{}", parent.native_session_id))
+            } else {
+                SessionRef(format!(
+                    "callback-parent:{}:{}:{}",
+                    parent.harness, parent.host_id, parent.native_session_id
+                ))
             };
             for turn in turns {
                 if completion.as_ref().is_some_and(|callback| {
@@ -362,14 +385,7 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                 {
                     continue;
                 }
-                let event = ChildCompletion {
-                    event_id: turn.turn_id.clone(),
-                    child: child.clone(),
-                    parent: Some(parent_ref.clone()),
-                    confirmed: true,
-                    parent_stopped: false,
-                };
-                let message = if is_claude_web(&parent) {
+                let body = if is_claude_web(&parent) {
                     let name = completion
                         .as_ref()
                         .and_then(|item| item.name.as_deref())
@@ -379,11 +395,12 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                 } else if turn.failure.is_some() || turn.status == "retrying" {
                     format!(
                         "[Herder] Child {} {}",
-                        address.native_session_id,
+                        child.0,
                         cloud_message("session", &address.native_session_id, &turn)
                     )
                 } else {
                     render(
+                        &child.0,
                         &address.native_session_id,
                         turn.title.as_deref(),
                         &turn.status,
@@ -391,40 +408,104 @@ fn scan(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) {
                         turn.cause.as_deref(),
                     )
                 };
-                let lease = authority.callback_store(|writer| {
+                let event = ChildCompletion {
+                    event_id: turn.turn_id.clone(),
+                    child: child.clone(),
+                    parent: Some(parent_ref.clone()),
+                    confirmed: true,
+                    parent_stopped: false,
+                };
+                // The row exists before any send. A rediscovered turn finds it
+                // and changes nothing.
+                let _ = authority.callback_store(|writer| {
                     let mut core = CompletionCore::new(writer, now);
-                    match core.accept_payload(&event, json!({"message":message})) {
-                        Ok(Admission::Accepted | Admission::Duplicate) => core
-                            .acquire_lease(
-                                &event,
-                                if is_claude_web(&parent) {
-                                    600_000
-                                } else {
-                                    120_000
-                                },
-                            )
-                            .ok(),
-                        _ => None,
-                    }
+                    core.accept_payload(
+                        &event,
+                        json!({
+                            "message": format!("{prefix}{body}"),
+                            "parent_peer": parent,
+                            "title": turn.title,
+                        }),
+                    )
                 });
-                let Ok(Some(lease)) = lease else { continue };
-                let sent = sink.send(&lease.item);
-                let settled = authority.settle_callback(|writer| {
-                    let mut core = CompletionCore::new(writer, now);
-                    match sent {
-                        Ok(receipt) => core.complete(&event, lease, receipt),
-                        Err(error) => {
-                            eprintln!("parent completion callback unconfirmed: {}", error.code);
-                            core.release(&event, lease, &error)
-                        }
-                    }
-                });
-                if !matches!(settled, Ok(Ok(true))) {
-                    eprintln!("parent completion callback outcome remains unsettled");
-                }
             }
         }
     }
+    (tracked, full_reads)
+}
+
+/// One attempt for one leased row.
+fn send_callback(
+    bindings: &[BoundOwner],
+    item: &OutboxItem,
+    runtime: &tokio::runtime::Handle,
+) -> Result<Option<Value>, ParentSinkError> {
+    if let Some(session) = cloud_wait_session(&item.parent.0) {
+        let sender = ClaudeCliCloudSessionSender::default();
+        return ClaudeWebParent {
+            session_id: session,
+            sender: &sender,
+        }
+        .send(item);
+    }
+    let peer: DeliveryPeer = serde_json::from_value(item.payload["parent_peer"].clone())
+        .map_err(|_| ParentSinkError::unknown("callback_parent_unknown"))?;
+    let mut routes = bindings
+        .iter()
+        .filter(|b| {
+            b.adapter_available
+                && b.instance.node.0 == peer.host_id
+                && harness_serves(&b.harness, &peer.harness)
+        })
+        .filter_map(|b| {
+            callback_parent_route(b, &peer, runtime)
+                .ok()
+                .map(|(reference, address)| (b, reference, address))
+        });
+    let Some((binding, reference, parent_address)) = routes.next() else {
+        return Err(ParentSinkError::unknown("no_callback_route"));
+    };
+    if routes.next().is_some() {
+        return Err(ParentSinkError::unknown("ambiguous_callback_route"));
+    }
+    let routed = OutboxItem {
+        parent: reference,
+        ..item.clone()
+    };
+    AppServerParent {
+        binding,
+        address: parent_address,
+        runtime,
+    }
+    .send(&routed)
+}
+
+/// Leased rows are sent here, apart from the scan. The delivery key is stable,
+/// so a retry after a lost answer meets the stored intent of that key instead
+/// of a second submit.
+fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) -> usize {
+    let mut authorities = HashSet::new();
+    let mut sent = 0usize;
+    for owner in bindings
+        .iter()
+        .filter(|b| b.adapter_available)
+        .filter(|b| authorities.insert(&b.policy.db))
+    {
+        let Ok(authority) = ScopedAuthority::new(
+            owner.policy.db.clone(),
+            owner.policy.gate.clone(),
+            owner.policy.generation.clone(),
+        ) else {
+            continue;
+        };
+        sent += completion::deliver_due(
+            &authority,
+            now,
+            |item| send_callback(bindings, item, runtime),
+            |line| eprintln!("{line}"),
+        );
+    }
+    sent
 }
 
 // A grant is recorded before delivery. An unknown ACK leaves it eligible
@@ -656,16 +737,62 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             let _ = tokio::task::spawn_blocking(move || scan_leases(&owners, &runtime)).await;
         }
     });
+    // Claude Web enrollments the local daemon spooled on this host.
+    let spool_bindings = bindings.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(owners) = spool_bindings.upgrade() else {
+                break;
+            };
+            ingest_spool(&owners).await;
+        }
+    });
+    let scan_bindings = bindings.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let mut tick = 0u32;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(owners) = scan_bindings.upgrade() else {
+                break;
+            };
+            let seen = seen.clone();
+            tick += 1;
+            let Ok((tracked, full_reads, elapsed)) = tokio::task::spawn_blocking(move || {
+                let started = std::time::Instant::now();
+                let Ok(mut seen) = seen.lock() else {
+                    return (0usize, 0usize, Duration::ZERO);
+                };
+                let (tracked, full_reads) = scan(&owners, &mut seen);
+                (tracked, full_reads, started.elapsed())
+            })
+            .await
+            else {
+                continue;
+            };
+            // Half a minute per line, plus every tick that read a thread or
+            // ran long: a slow scan starves the owner's other reads.
+            if tracked > 0
+                && (elapsed >= Duration::from_millis(500) || full_reads > 0 || tick.is_multiple_of(15))
+            {
+                eprintln!(
+                    "parent callback scan: children={tracked} thread_reads={full_reads} elapsed_ms={}",
+                    elapsed.as_millis()
+                );
+            }
+        }
+    });
+    let delivery_bindings = bindings;
     let runtime = tokio::runtime::Handle::current();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let Some(owners) = bindings.upgrade() else {
+            let Some(owners) = delivery_bindings.upgrade() else {
                 break;
             };
-            ingest_spool(&owners).await;
             let runtime = runtime.clone();
-            let _ = tokio::task::spawn_blocking(move || scan(&owners, &runtime)).await;
+            let _ = tokio::task::spawn_blocking(move || deliver_pending(&owners, &runtime)).await;
         }
     });
 }
@@ -673,6 +800,23 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_thread_without_a_stamp_is_always_read_and_a_known_stamp_is_read_once() {
+        let child = SessionRef("session:child".into());
+        let mut seen = HashMap::new();
+        // No index row: the only safe choice is the full read.
+        assert!(!unchanged(&seen, &child, None));
+        assert!(!unchanged(&seen, &child, Some(&7)));
+        seen.insert(child.clone(), 7);
+        assert!(unchanged(&seen, &child, Some(&7)));
+        assert!(!unchanged(&seen, &child, Some(&8)));
+        assert!(!unchanged(
+            &seen,
+            &SessionRef("session:other".into()),
+            Some(&7)
+        ));
+    }
+
     #[test]
     fn adopted_parents_cannot_wake_each_other_in_a_cycle() {
         let parents = std::collections::HashMap::from([("a", "b"), ("b", "a"), ("leaf", "root")]);
