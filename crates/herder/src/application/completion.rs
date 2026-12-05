@@ -289,7 +289,7 @@ pub fn deliver_due<S: OutboxStore>(
             parent_stopped: false,
         };
         let lease = store.read(|writer| {
-            CompletionCore::new(writer, || now())
+            CompletionCore::new(writer, &now)
                 .acquire_lease(&event, lease_ms)
                 .ok()
         });
@@ -311,7 +311,7 @@ pub fn deliver_due<S: OutboxStore>(
             )),
         }
         let settled = store.settle(|writer| {
-            let mut core = CompletionCore::new(writer, || now());
+            let mut core = CompletionCore::new(writer, &now);
             match &attempted {
                 Ok(receipt) => core.complete(&event, lease, receipt.clone()),
                 Err(error) if FINAL_CALLBACK_ERRORS.contains(&error.code) => core.complete(
@@ -702,7 +702,7 @@ mod tests {
             1
         );
         let status = |turn: &str| {
-            let mut core = open();
+            let core = open();
             let (key, record) = core.load(&outbox_key("child", turn)).unwrap().unwrap();
             (key, record.finished, record.receipt.clone())
         };

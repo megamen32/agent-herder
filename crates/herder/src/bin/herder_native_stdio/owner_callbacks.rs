@@ -774,7 +774,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             // Half a minute per line, plus every tick that read a thread or
             // ran long: a slow scan starves the owner's other reads.
             if tracked > 0
-                && (elapsed >= Duration::from_millis(500) || full_reads > 0 || tick % 15 == 0)
+                && (elapsed >= Duration::from_millis(500) || full_reads > 0 || tick.is_multiple_of(15))
             {
                 eprintln!(
                     "parent callback scan: children={tracked} thread_reads={full_reads} elapsed_ms={}",
