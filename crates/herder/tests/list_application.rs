@@ -113,6 +113,7 @@ fn req(cursor: Option<String>) -> Request {
         cursor,
         scope: None,
         archived: None,
+        parent: None,
     })
 }
 
@@ -217,6 +218,7 @@ async fn missing_one_exact_grant_denies_without_partial_leaks() {
         cursor: None,
         scope: None,
         archived: None,
+        parent: None,
     });
     let result = app
         .call(&ConnectionIdentity::new(principal("alice"), None), filtered)

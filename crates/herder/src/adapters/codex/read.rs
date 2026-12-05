@@ -199,8 +199,13 @@ impl CodexReader {
         })
     }
 
-    fn reopen(&mut self) -> Result<(), CodexReadError> {
+    pub fn reopen(&mut self) -> Result<(), CodexReadError> {
         self.reopen_with_deadline(None)
+    }
+
+    /// True when a shared-server proxy is gone; the next read must reopen.
+    pub fn connection_unavailable(&mut self) -> bool {
+        self.shared_connection_closed()
     }
 
     fn shared_connection_closed(&mut self) -> bool {
