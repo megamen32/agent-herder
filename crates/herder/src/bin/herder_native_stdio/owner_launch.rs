@@ -379,6 +379,9 @@ impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
+    fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
+        self.create.native_control().model_in_catalog(model)
+    }
     fn create_root_with_options(
         &self,
         k: &str,
@@ -1206,6 +1209,7 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
+    let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
             process,
@@ -1388,7 +1392,7 @@ fn build_owner(
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
-            super::owner_policy::models::Source::Codex(messages.clone()),
+            super::owner_policy::models::Source::codex(catalog_process, timeout),
         ),
         quota_config,
         workspace,
