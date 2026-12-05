@@ -5348,3 +5348,108 @@ fn zcode_queue_resume_recovers_only_its_own_intent_and_obeys_human_stop() {
     };
     assert!(!stopped.allow_send);
 }
+
+#[tokio::test]
+async fn create_with_a_model_outside_the_instance_catalog_is_refused_before_any_native_create() {
+    use herder::application::scoped_stop::{
+        create_prompt::FreshSessionGrantPolicy, mcp_create::ScopedCreateApplication,
+    };
+    struct Create {
+        instance: InstanceRef,
+        listed: Result<bool, &'static str>,
+        calls: AtomicUsize,
+    }
+    impl BoundedFreshRootCreate for Create {
+        fn instance(&self) -> &InstanceRef {
+            &self.instance
+        }
+        fn model_in_catalog(&self, _: &str) -> Result<bool, String> {
+            self.listed.map_err(str::to_owned)
+        }
+        fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(address())
+        }
+    }
+    struct Unused;
+    impl BoundedNativeHandoff for Unused {
+        fn submit_bounded(
+            &self,
+            _: DispatchPlan,
+            _: &str,
+            _: &RequestKey,
+        ) -> Result<Admission, SubmitError> {
+            panic!("a refused create never reaches delivery")
+        }
+    }
+    impl FreshSessionGrantPolicy for Unused {
+        fn session_write_grant(
+            &self,
+            _: &PrincipalId,
+            _: &InstanceRef,
+            _: &SessionRef,
+        ) -> Result<Option<Grant>, ()> {
+            Ok(None)
+        }
+    }
+    let f = Fixture::new();
+    let only_instance: Vec<_> = grants()
+        .into_iter()
+        .filter(
+            |g| matches!(&g.resource,PrivateResource::Resource(r) if r.starts_with("instance:")),
+        )
+        .collect();
+    let intents = || -> i64 {
+        Connection::open(&f.db)
+            .unwrap()
+            .query_row("SELECT count(*) FROM intents", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(intents(), 0);
+    for (listed, code) in [
+        (Ok(false), "unsupported_model"),
+        (Err("catalog offline"), "model_catalog_unavailable"),
+    ] {
+        let creator = Arc::new(Create {
+            instance: address().instance,
+            listed,
+            calls: AtomicUsize::new(0),
+        });
+        let app = ScopedCreateApplication::new(
+            Arc::new(f.authority()),
+            "isolated".into(),
+            only_instance.clone(),
+            creator.clone(),
+            Arc::new(Issuer),
+            Arc::new(Generation),
+            Arc::new(FixtureReader {
+                target: address(),
+                reads: AtomicUsize::new(0),
+                db: f.db.clone(),
+            }),
+            Arc::new(Unused),
+            Arc::new(Unused),
+            "9999-12-31T23:59:59Z".into(),
+        )
+        .unwrap()
+        .with_codex_owner("alice".into(), false);
+        let dispatched = catalog::dispatch(
+            "create",
+            serde_json::json!({
+                "action":"create","instance_ref":"isolated","prompt":"prompt",
+                "request_key":"outside-catalog","settings":{"model":"gpt-9-nope"}
+            }),
+        )
+        .unwrap();
+        let result = ApplicationPort::call(&app, &identity(), dispatched.request)
+            .await
+            .unwrap();
+        let value = result.structured_content.unwrap();
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(value["code"], code, "{value}");
+        assert_eq!(value["model"], "gpt-9-nope");
+        assert_eq!(value["effect"], "none");
+        assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(intents(), 0, "a refused model leaves no durable intent");
+    }
+}

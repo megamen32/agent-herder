@@ -116,36 +116,16 @@ impl CodexControl {
             .as_deref()
             .or_else(|| read["thread"]["model"].as_str())
             .ok_or_else(|| refusal("current_model_unavailable"))?;
-        let mut cursor = Value::Null;
-        let mut seen = HashSet::new();
-        let info = loop {
-            let page = connection
-                .request(
-                    "model/list",
-                    json!({"cursor":cursor,"limit":100}),
-                    remaining(),
-                )
-                .map_err(|_| refusal("model_catalog_unavailable"))?;
-            let rows = page["data"]
-                .as_array()
-                .ok_or_else(|| refusal("invalid_model_catalog"))?;
-            if let Some(row) = rows
-                .iter()
-                .find(|row| row["model"] == model && row["hidden"] != true)
-            {
-                break row.clone();
-            }
-            cursor = page["nextCursor"].clone();
-            if cursor.is_null() {
-                return Err(refusal("unsupported_model"));
-            }
-            let next = cursor
-                .as_str()
-                .ok_or_else(|| refusal("invalid_model_catalog"))?;
-            if seen.len() >= 128 || !seen.insert(next.to_owned()) {
-                return Err(refusal("invalid_model_catalog"));
-            }
-        };
+        let info = connection
+            .listed_model(model, remaining)
+            .map_err(|error| {
+                refusal(if matches!(error, RpcError::MalformedResponse { .. }) {
+                    "invalid_model_catalog"
+                } else {
+                    "model_catalog_unavailable"
+                })
+            })?
+            .ok_or_else(|| refusal("unsupported_model"))?;
         let mut params = json!({"threadId":thread});
         if let Some(model) = &settings.model {
             params["model"] = json!(model);

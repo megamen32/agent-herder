@@ -67,6 +67,17 @@ class RustRuntimeReleaseTests(unittest.TestCase):
             "/profiles/chatgpt.json",
         ])
 
+    def test_rust_promote_carries_the_auth_config(self):
+        args = MODULE.parser().parse_args([
+            "--runtime", "rust-http", "--catalog", "/tmp/herder-fleet",
+            "--release-proof", "/tmp/proof.json",
+            "--public-origin", "https://herder.example.test",
+            "--auth-config", "/protected/http-auth.json",
+            "promote", "--sha", "a" * 40,
+        ])
+        command = MODULE.promote_command(args, "a" * 40, "b" * 40)
+        self.assertEqual(command[command.index("--auth-config") + 1], "/protected/http-auth.json")
+
     def test_rust_build_uses_immutable_binary_stager(self):
         args = MODULE.parser().parse_args([
             "--runtime", "rust-http", "--rust-binary", "/opt/herder-http",
@@ -118,7 +129,7 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         self.args = Namespace(fleet_dir=self.catalog, unit="agent-herder.service",
                               previous_sha=self.BLUE, sha=self.GREEN, rollback=False,
                               port=18787, owner_profiles=[Path("/new/owner.json")],
-                              public_origin=None, web_root=Path("/new/web"),
+                              public_origin=None, auth_config=None, web_root=Path("/new/web"),
                               restart_cmd="test-restart")
         self.config.write_bytes(self.config_bytes(self.BLUE, self.blue, 19999))
         self.dropin.write_bytes(ROLLOUT_MODULE.render_service_command(
@@ -196,6 +207,35 @@ class RustRolloutAcceptanceTests(unittest.TestCase):
         self.assertEqual(self.probe.call_args.args[:2], (19999, "https://old.example.test"))
         self.assertEqual(result["sha"], self.BLUE)
 
+    def test_first_rust_rollout_pins_the_public_https_origin(self):
+        # No earlier Rust launch to inherit from: the public HTTPS origin keeps
+        # the built-in OAuth door on instead of an unlocked loopback origin.
+        current = json.loads(self.config.read_bytes())
+        current["runtime"] = "node"
+        self.config.write_bytes(json.dumps(current).encode())
+        self.dropin.unlink()
+        ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.assertIn(f"--public-origin {ROLLOUT_MODULE.DEFAULT_PUBLIC_ORIGIN}\n",
+                      self.dropin.read_text())
+        self.assertEqual(self.probe.call_args.args[:2],
+                         (18787, ROLLOUT_MODULE.DEFAULT_PUBLIC_ORIGIN))
+
+    def test_explicit_auth_config_is_rendered_into_the_launch(self):
+        # An explicit auth file is the way a rollout keeps the built-in OAuth door off.
+        self.args.auth_config = Path("/protected/http-auth.json")
+        ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.assertIn(
+            " --auth-config /protected/http-auth.json --web-root /new/web"
+            " --public-origin https://old.example.test\n",
+            self.dropin.read_text(),
+        )
+
+    def test_relative_auth_config_cannot_be_rendered(self):
+        self.args.auth_config = Path("http-auth.json")
+        with self.assertRaisesRegex(ValueError, "rust_auth_config_invalid"):
+            ROLLOUT_MODULE.apply(self.args, self.gate)
+        self.run.assert_not_called()
+
 
 class RustMcpProbeTests(unittest.TestCase):
     def test_probe_requires_native_tools_list_at_canonical_origin(self):
@@ -225,6 +265,37 @@ class RustMcpProbeTests(unittest.TestCase):
                 server.body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
                 self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
                 server.body = b'{"jsonrpc":"2.0","id":1,"error":{"code":-32603}}'
+                self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_probe_accepts_the_oauth_challenge_of_a_locked_door(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(401)
+                if self.server.challenge:
+                    self.send_header("WWW-Authenticate", self.server.challenge)
+                self.end_headers()
+                self.wfile.write(b'{"code":"unauthorized","effect":"none"}')
+            def log_message(self, *args):
+                pass
+
+        origin = "https://herder.example.test"
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                server.challenge = (
+                    f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource/mcp"'
+                )
+                self.assertTrue(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+                server.challenge = (
+                    'Bearer resource_metadata="https://other.example.test/.well-known/oauth-protected-resource/mcp"'
+                )
+                self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
+                server.challenge = None
                 self.assertFalse(ROLLOUT_MODULE.mcp_ready(server.server_port, origin, 2.0))
             finally:
                 server.shutdown()

@@ -22,6 +22,7 @@ pub mod adapters {
     pub mod chatgpt;
     pub mod zai;
     pub mod zcode {
+        pub mod app_server;
         pub mod connection;
         pub mod create;
         pub mod read;

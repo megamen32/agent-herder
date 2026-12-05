@@ -1,5 +1,5 @@
 //! Native MCP stdio boundary. The default server has no application attached.
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::{
     auth::identity::{
@@ -317,21 +317,37 @@ impl NativeServer {
 }
 
 fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
-    if !ctx
-        .meta
-        .missing_required_keys(&ProtocolVersion::V_2026_07_28)
-        .is_empty()
-    {
-        return Err(ErrorData::invalid_params(
-            "request metadata requires protocolVersion and clientCapabilities",
-            None,
-        ));
-    }
-    if ctx.meta.protocol_version() != Some(ProtocolVersion::V_2026_07_28) {
-        return Err(ErrorData::invalid_params(
-            "unsupported protocol version",
-            None,
-        ));
+    match ctx.meta.protocol_version() {
+        // The inline contract exists for 2026-07-28 only.
+        Some(version) if version == ProtocolVersion::V_2026_07_28 => {
+            if !ctx
+                .meta
+                .missing_required_keys(&ProtocolVersion::V_2026_07_28)
+                .is_empty()
+            {
+                return Err(ErrorData::invalid_params(
+                    "request metadata requires protocolVersion and clientCapabilities",
+                    None,
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(ErrorData::invalid_params(
+                "unsupported protocol version",
+                None,
+            ));
+        }
+        // An older revision is negotiated by initialize or named by
+        // MCP-Protocol-Version; it carries no inline metadata.
+        None if ctx
+            .protocol_version()
+            .is_some_and(|version| version.has_initialize()) => {}
+        None => {
+            return Err(ErrorData::invalid_params(
+                "request metadata requires protocolVersion and clientCapabilities",
+                None,
+            ));
+        }
     }
     Ok(())
 }
@@ -345,13 +361,18 @@ fn tools() -> Vec<Tool> {
                 match definition.name {
                     "create" | "deliver" => format!("Herder {}. For Codex use settings with model, reasoningEffort or serviceTier on create or deliver.session. Explicit values win per field; otherwise keep current native settings. Task policy supplies missing fields. Read settingsDecision in the terminal delivery result. Create automatically attributes children to a known caller session. on_complete=none opts out of parent notifications.",definition.name),
                     "configure" => "Change an existing Codex session with action=set_session, session_ref and settings containing model, reasoningEffort or serviceTier. Validates against the session model catalog, returns observed settings, and applies from the next turn without sending or interrupting a turn.".to_owned(),
-                    "discover" => "Discover nodes, instances, models and projects. model_quotas reads official GLM, MiniMax and Codex account plan windows. Unknown allowance is display-only.".into(),
+                    "discover" => "Discover nodes, instances, models and projects. model_quotas reads official GLM, MiniMax and Codex account plan windows, plus OpenCodex account-pool facts. Usage is per account, never per model: astra/sol/terra have no model windows. Unknown allowance is display-only.".into(),
                     "session" => "Read or manage an owner-scoped session. Use status with session_ref for its last provider failure and model-interface quota breakdown.".into(),
                     "watch" => "Report sessions created by the caller and optional owner-private pins. Use scope mine, tree or all on list/status. Use mark_reported to acknowledge results.".into(),
                     "export" => "Export by sessionId. The owner archives the full native transcript. Read digest and handle, pass query for BM25-ranked excerpts, or maxTokens (512–8192, default 1500). Use hostId to disambiguate. Explicit inline=true supports up to 8192 source bytes.".to_owned(),
                     "automation" => "Herder automation. For long commands use create with rule.kind=process_completion and existing resource claim bindings. After durable armed admission, end the agent turn; Herder renews leases and resumes the same session after completion. Inspect or reconcile the returned rule on an uncertain ACK. Do not poll with model turns, replay the command, or use HumanStop as sleep.".to_owned(),
                     "wait" => "register the wait, then end your turn; do not poll — herder will wake you".to_owned(),
                     "resource" => "FIFO rollout leases: acquire(resource_ref, holder=session ID, ttl=seconds), heartbeat, lease_release, cancel(queue_id), status. Each result identifies JSONL files ~/.herder/leases/<resource>.lease and .queue (HERDER_LEASE_DIR override). A queued session receives a grant callback. Canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
+                    "sessions" => "List registered sessions of one owner instance. Each row carries the same status and activity time as session status, title, model, cwd and the native parent thread. Optional parent filters by the sender's nativeSessionId. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them.".to_owned(),
+                    "workflow" => "Durable TypeScript workflow sandbox. save type-checks the source before accepting; actions: save, list, get, run, status, cancel, trigger. The sandbox API (agent, sleep, wait, mcp, git, herder, deliver, now, log, phase) is documented by the built-in reference: get with name example.api. Built-in examples: example.lead-branch-debt, example.lead-sessions-stalled. run returns {run_id, status}; read the outcome with status(run_id): run.result, run.error, run.metadata.events. The same name and args return the existing run instead of starting another.".to_owned(),
+                    "workflow_block" => "Reusable typed blocks composed into every workflow: save {name, signature, source}, list, get. Built-in: github.waitCI.".to_owned(),
+                    "job_list" => "List workflow jobs of one owner instance. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them. Durable background jobs support job_list (optional limit), job_get(jobId), and job_cancel(jobId). Workflow runs are read with workflow status(run_id).".to_owned(),
+                    "job_get" | "job_cancel" => "Durable background jobs of an owner instance: job_list (optional limit), job_get(jobId), job_cancel(jobId). Workflow runs are read with workflow status(run_id), not here.".to_owned(),
                     _ => format!("Herder {} operation", definition.name),
                 },
                 definition
@@ -386,9 +407,6 @@ impl ServerHandler for NativeServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             Implementation::new("agent-herder", env!("CARGO_PKG_VERSION")),
         )
-    }
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
         tools().into_iter().find(|tool| tool.name == name)
@@ -752,6 +770,80 @@ mod wire_tests {
             }
         }
         assert_eq!(app.0.load(Ordering::SeqCst), 1);
+        drop(write);
+        drop(lines);
+        task.await.unwrap();
+    }
+
+    async fn wire_exchange(
+        write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        message: &Value,
+    ) -> Value {
+        write
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_initialize_handshake_negotiates_a_revision_and_serves_without_inline_metadata()
+    {
+        let app = Arc::new(FakeApp(AtomicUsize::new(0)));
+        let server = NativeServer::with_application(Caller::Unknown, app.clone());
+        let (client, io) = tokio::io::duplex(65536);
+        let task =
+            tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"legacy-client","version":"1"}}});
+        let response = wire_exchange(&mut write, &mut lines, &initialize).await;
+        assert_eq!(
+            response["result"]["protocolVersion"], "2025-06-18",
+            "{response}"
+        );
+        assert!(
+            response["result"]["capabilities"]["tools"].is_object(),
+            "{response}"
+        );
+        write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        let listing = wire_exchange(
+            &mut write,
+            &mut lines,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        )
+        .await;
+        let names: Vec<&str> = listing["result"]["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            ["discover", "sessions", "create", "deliver"]
+                .iter()
+                .all(|name| names.contains(name)),
+            "{listing}"
+        );
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover","arguments":{"action":"nodes"}}});
+        let response = wire_exchange(&mut write, &mut lines, &call).await;
+        assert_eq!(
+            response["result"]["structuredContent"]["fake"], "read",
+            "{response}"
+        );
+        assert_eq!(app.0.load(Ordering::SeqCst), 1);
+        // The inline contract exists for 2026-07-28 only: an older revision
+        // declared in _meta is not a lifecycle this server answers.
+        let inline = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-06-18","io.modelcontextprotocol/clientCapabilities":{}}}});
+        let response = wire_exchange(&mut write, &mut lines, &inline).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
         drop(write);
         drop(lines);
         task.await.unwrap();

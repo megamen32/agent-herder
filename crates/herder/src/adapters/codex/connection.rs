@@ -470,6 +470,45 @@ impl CodexConnection {
         std::mem::take(&mut self.notifications)
     }
 
+    /// Page `model/list` until `model` is listed and not hidden. `Ok(None)`
+    /// means the whole catalog was read and does not list it.
+    pub(super) fn listed_model(
+        &mut self,
+        model: &str,
+        mut remaining: impl FnMut() -> Duration,
+    ) -> Result<Option<Value>, RpcError> {
+        let mut cursor = Value::Null;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = self.request(
+                "model/list",
+                json!({"cursor":cursor,"limit":100}),
+                remaining(),
+            )?;
+            let invalid = || RpcError::MalformedResponse {
+                request_id: 0,
+                reason: "model/list page is invalid".into(),
+            };
+            let rows = page["data"].as_array().ok_or_else(invalid)?;
+            if let Some(row) = rows.iter().find(|row| {
+                row["hidden"] != true
+                    && [row["model"].as_str(), row["id"].as_str()].contains(&Some(model))
+            }) {
+                return Ok(Some(row.clone()));
+            }
+            cursor = page["nextCursor"].clone();
+            if cursor.is_null() {
+                return Ok(None);
+            }
+            let Some(next) = cursor.as_str().filter(|next| !next.is_empty()) else {
+                return Err(invalid());
+            };
+            if seen.len() >= 128 || !seen.insert(next.to_owned()) {
+                return Err(invalid());
+            }
+        }
+    }
+
     pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
         self.child.try_wait()
     }
@@ -902,6 +941,79 @@ with socket.socket(socket.AF_UNIX) as peer:
         assert!(
             elapsed < Duration::from_millis(1500),
             "reconnect exceeded the receipt deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn registered_thread_metadata_reads_the_live_runtime_status() {
+        let TestDirectory(root) = &TestDirectory::new();
+        let socket = root.join("socket");
+        let listener = UnixListener::bind(&socket).unwrap();
+        write_test_proxy(root);
+        let home = root.clone();
+        let server = thread::spawn(move || {
+            let mut websocket = accept_proxy(&listener);
+            let id = rpc(&mut websocket, "initialize");
+            reply(&mut websocket, id, json!({"codexHome": home}));
+            rpc(&mut websocket, "initialized");
+            // The controller reports `status` as an object, never a bare string.
+            for (thread, status, flags) in [
+                ("running", "active", json!([])),
+                ("waiting", "active", json!(["waitingOnApproval"])),
+                ("done", "idle", json!([])),
+                ("broken", "systemError", json!([])),
+                ("unloaded", "notLoaded", Value::Null),
+            ] {
+                let id = rpc(&mut websocket, "thread/read");
+                reply(
+                    &mut websocket,
+                    id,
+                    json!({"thread":{"id":thread,"status":{"type":status,"activeFlags":flags},
+                        "cwd":"/work","updatedAt":7,"name":"title","model":"m"}}),
+                );
+            }
+        });
+        let mut reader = CodexReader::open(
+            CodexInstance {
+                instance_id: "fixture".into(),
+                executable: PathBuf::from("/usr/bin/python3"),
+                code_home: root.clone(),
+                cwd: root.clone(),
+                socket_path: Some(socket),
+            },
+            Duration::from_millis(1500),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = |reader: &mut CodexReader, id: &str| {
+            reader
+                .registered_thread_metadata(id, deadline)
+                .map(|(row, _)| (row["status"].clone(), row["runtime_status"].clone()))
+        };
+        let expected: [(&str, Value, Value); 5] = [
+            ("running", json!("running"), json!("running")),
+            ("waiting", json!("needs_input"), json!("needs_input")),
+            ("done", json!("idle"), json!("idle")),
+            ("broken", json!("failed"), json!("failed")),
+            // notLoaded has no live state: both fields stay null, rollout decides.
+            ("unloaded", Value::Null, Value::Null),
+        ];
+        let observed: Vec<_> = expected
+            .iter()
+            .map(|(id, _, _)| status(&mut reader, id))
+            .collect();
+        server.join().unwrap();
+        for ((id, expected_status, live), observed) in expected.iter().zip(&observed) {
+            let (row, runtime) = observed
+                .as_ref()
+                .unwrap_or_else(|| panic!("no row for {id}"));
+            assert_eq!(row, expected_status, "status of {id}");
+            assert_eq!(runtime, live, "runtime status of {id}");
+        }
+        assert_eq!(
+            status(&mut reader, "missing"),
+            None,
+            "an unknown thread yields no row"
         );
     }
 

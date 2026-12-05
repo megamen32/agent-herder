@@ -8,6 +8,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// One provider read must not stall the whole lens. Measured from this host:
+/// the TLS handshake to chatgpt.com alone takes 0.4-1.8 s and the usage
+/// response arrives in 1.5-3.4 s, so a shorter budget drops healthy reads.
+const READ_BUDGET: Duration = Duration::from_millis(4000);
+
 fn unknown(provider: &str) -> Value {
     json!({"provider":provider,"state":"unknown","error_class":"quota_fields_missing","used_percent":null,"reset_at":null,"limit_reached":null,"allowed":null,"windows":[]})
 }
@@ -261,16 +266,29 @@ async fn fetch(
     }
     serde_json::from_slice(&bytes)
         .map(|body| normalize(provider, status, &body, now))
-        .unwrap_or_else(|_| unknown(provider))
+        .unwrap_or_else(|_| unparsed(provider, status))
+}
+/// A body that is not JSON (an edge block answers 403 with an HTML page):
+/// the HTTP status is still a fact and must not degrade into "fields missing".
+fn unparsed(provider: &str, status: u16) -> Value {
+    if status == 401 || status == 403 {
+        unavailable(provider, "auth")
+    } else if !(200..300).contains(&status) {
+        unavailable(provider, "provider_http_error")
+    } else {
+        unknown(provider)
+    }
 }
 pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Value {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
+    // Measured: the TLS handshake alone costs 0.4-1.8 s and the usage response
+    // arrives within 3.4 s, so 900 ms cut off a healthy provider read.
     let Ok(client) = Client::builder()
         .redirect(Policy::none())
-        .timeout(Duration::from_millis(900))
+        .timeout(Duration::from_millis(3500))
         .user_agent("agent-herder-quota-lens/1.0")
         .build()
     else {
@@ -303,19 +321,53 @@ pub async fn read_provider(provider: &str, home: Option<&std::path::Path>) -> Va
     };
     fetch(&client, provider, endpoint, credentials, now).await
 }
+/// One lens reading is reused for ten seconds, like an interface snapshot, so
+/// a slow provider is not paid for by every `discover` and `watch status`.
 pub async fn read() -> Value {
-    use super::interface_quota::bounded;
+    use std::sync::{Arc, LazyLock, Mutex};
+    type Slot = (std::time::Instant, Arc<tokio::sync::OnceCell<Value>>);
+    static RECENT: LazyLock<Mutex<Option<Slot>>> = LazyLock::new(|| Mutex::new(None));
+    let slot = {
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = recent
+            .as_ref()
+            .is_some_and(|(created, _)| created.elapsed() < Duration::from_secs(10));
+        if !fresh {
+            *recent = Some((std::time::Instant::now(), Arc::default()));
+        }
+        recent.as_ref().map(|(_, slot)| slot.clone()).unwrap()
+    };
+    slot.get_or_init(read_uncached).await.clone()
+}
+async fn read_uncached() -> Value {
+    use super::interface_quota::bounded_with;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64;
+    // Every reader runs in parallel under its own bounded budget, so a slow or
+    // unreachable provider answers with a named reason instead of stalling.
     let one = |provider: &'static str| async move {
-        bounded(move || async move { Ok(read_provider(provider, None).await) })
-            .await
-            .unwrap_or_else(|reason| unavailable(provider, reason))
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(read_provider(provider, None).await)
+        })
+        .await
+        .unwrap_or_else(|reason| unavailable(provider, reason))
     };
-    let (glm, minimax, codex) = tokio::join!(one("glm"), one("minimax"), one("codex"));
-    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex]})
+    let ocx = || async move {
+        bounded_with(READ_BUDGET, move || async move {
+            Ok(super::router_quota::ocx_capacity().await)
+        })
+        .await
+        .unwrap_or_else(|reason| {
+            json!({"provider":"opencodex","state":"unknown","error_class":reason,"model_windows":"unavailable","windows":[]})
+        })
+    };
+    let (glm, minimax, codex, opencodex) =
+        tokio::join!(one("glm"), one("minimax"), one("codex"), ocx());
+    // `providers` keeps its published three-plan contract; the account-pool
+    // facts are a sibling field.
+    json!({"checkedAt":chrono::DateTime::from_timestamp_millis(now).map(|t|t.to_rfc3339()),"providers":[glm,minimax,codex],"opencodex":opencodex})
 }
 #[cfg(test)]
 mod tests {
@@ -363,6 +415,27 @@ mod tests {
             ("codex", 200, json!({"rate_limit":{"allowed":true}})),
         ] {
             let result = normalize(provider, status, &body, 1000);
+            assert_eq!(result["state"], "unknown");
+            assert!(result["used_percent"].is_null());
+        }
+    }
+    #[test]
+    fn non_json_body_keeps_the_http_status_as_the_reason() {
+        // An edge block answers 403 with an HTML page, not with quota fields.
+        assert_eq!(unparsed("codex", 403)["error_class"], "auth");
+        assert_eq!(unparsed("codex", 401)["error_class"], "auth");
+        assert_eq!(unparsed("glm", 503)["error_class"], "provider_http_error");
+        assert_eq!(
+            unparsed("minimax", 429)["error_class"],
+            "provider_http_error"
+        );
+        // A 2xx whose body is not JSON really is missing quota fields.
+        assert_eq!(
+            unparsed("codex", 200)["error_class"],
+            "quota_fields_missing"
+        );
+        for status in [403, 503, 200] {
+            let result = unparsed("codex", status);
             assert_eq!(result["state"], "unknown");
             assert!(result["used_percent"].is_null());
         }

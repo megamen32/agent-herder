@@ -3,31 +3,43 @@ use crate::application::models::{MODEL_TIMEOUT, ObservedModel};
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Instant};
 
+const CATALOG_DEADLINE: &str = "model catalog deadline elapsed";
+
 impl CodexReader {
-    pub fn observed_models(&mut self) -> Option<Vec<ObservedModel>> {
+    /// The instance catalog, or the reason it could not be read.
+    pub fn observed_models(&mut self) -> Result<Vec<ObservedModel>, String> {
         let deadline = Instant::now() + MODEL_TIMEOUT;
         if self.connection.unavailable() {
-            self.reopen_with_deadline(Some(deadline)).ok()?;
+            self.reopen_with_deadline(Some(deadline))
+                .map_err(|error| format!("Codex catalog reader could not be reopened: {error}"))?;
         }
         pages(|cursor| {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| CATALOG_DEADLINE.to_owned())?;
             self.connection
                 .request(
                     "model/list",
                     json!({"limit":100,"includeHidden":false,"cursor":cursor}),
-                    deadline.checked_duration_since(Instant::now())?,
+                    remaining,
                 )
-                .ok()
+                .map_err(|error| format!("model/list failed: {error}"))
         })
     }
 }
 
-fn pages(mut request: impl FnMut(Option<&str>) -> Option<Value>) -> Option<Vec<ObservedModel>> {
+fn pages(
+    mut request: impl FnMut(Option<&str>) -> Result<Value, String>,
+) -> Result<Vec<ObservedModel>, String> {
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
     let mut cursor = None;
     loop {
         let page = request(cursor.as_deref())?;
-        for row in page["data"].as_array()? {
+        for row in page["data"]
+            .as_array()
+            .ok_or_else(|| "model/list page has no data array".to_owned())?
+        {
             if row["hidden"] == true {
                 continue;
             }
@@ -44,10 +56,10 @@ fn pages(mut request: impl FnMut(Option<&str>) -> Option<Value>) -> Option<Vec<O
             }
         }
         match &page["nextCursor"] {
-            Value::Null => return Some(rows),
-            Value::String(next) if next.is_empty() => return Some(rows),
+            Value::Null => return Ok(rows),
+            Value::String(next) if next.is_empty() => return Ok(rows),
             Value::String(next) if seen.insert(next.clone()) => cursor = Some(next.clone()),
-            _ => return None,
+            _ => return Err("model/list returned a repeated or invalid page cursor".to_owned()),
         }
     }
 }
@@ -57,7 +69,7 @@ mod tests {
     use super::*;
     #[test]
     fn model_pages_preserve_native_ids_and_reject_cycles() {
-        let result = pages(|cursor| Some(match cursor {
+        let result = pages(|cursor| Ok(match cursor {
             None => json!({"data":[{"model":"preferred","isDefault":true},{"model":"off","hidden":true}],"nextCursor":"page2"}),
             Some("page2") => json!({"data":[{"id":"second","contextWindow":123}],"nextCursor":null}),
             _ => panic!("unexpected cursor"),
@@ -66,6 +78,11 @@ mod tests {
         assert_eq!(result[0].id, "preferred");
         assert!(result[0].is_default);
         assert_eq!(result[1].context_tokens, Some(123));
-        assert!(pages(|_| Some(json!({"data":[],"nextCursor":"loop"}))).is_none());
+        assert!(pages(|_| Ok(json!({"data":[],"nextCursor":"loop"}))).is_err());
+        assert!(pages(|_| Ok(json!({"nextCursor":"loop"}))).is_err());
+        assert_eq!(
+            pages(|_| Err("model/list failed: offline".into())).unwrap_err(),
+            "model/list failed: offline"
+        );
     }
 }

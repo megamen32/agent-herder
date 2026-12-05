@@ -1,0 +1,139 @@
+//! `discover models` must not depend on the shared message reader.
+use super::*;
+use crate::{
+    adapters::codex::{connection::CodexInstance, read::CodexReader},
+    auth::identity::{PrincipalId, VerifiedPrincipal},
+    domain::address::{InstanceRef, NodeRef},
+};
+use std::{sync::Mutex, time::Instant};
+
+const FAKE: &str = r#"
+import json, os, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    if method == "initialize":
+        result = {"codexHome": os.path.realpath(os.environ["CODEX_HOME"])}
+    elif method == "model/list":
+        # Same wire shape as the live daemon: a page plus a cursor as a string.
+        cursor = int(request["params"].get("cursor") or 0)
+        rows = [{"model": "gpt-6.2-astra", "isDefault": cursor == 0},
+                {"model": "gpt-6.2-sol"}, {"model": "gpt-6.1-terra"}]
+        result = {"data": rows, "nextCursor": "100" if cursor == 0 else None}
+    else:
+        result = {}
+    print(json.dumps({"id": request["id"], "result": result}), flush=True)
+"#;
+
+fn fixture() -> (CodexInstance, OwnerPolicy, PathBuf) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.tmp")
+        .join(format!(
+            "herder-model-catalog-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // The reader starts `<executable> app-server --stdio` in `cwd`; the script lives there.
+    std::fs::write(
+        root.join("app-server"),
+        format!("#!/usr/bin/python3\n{FAKE}"),
+    )
+    .unwrap();
+    let instance = InstanceRef {
+        node: NodeRef("catalog-node".into()),
+        instance_id: "codex-local".into(),
+    };
+    let process = CodexInstance {
+        instance_id: instance.instance_id.clone(),
+        executable: PathBuf::from("/usr/bin/python3"),
+        code_home: home,
+        cwd: root.clone(),
+        socket_path: None,
+    };
+    let policy = OwnerPolicy {
+        existing_sessions: Vec::new(),
+        principal: PrincipalId("local-owner".into()),
+        harness: "codex".into(),
+        instance,
+        generation: "generation".into(),
+        db: root.join("state.db"),
+        gate: root.join("gate"),
+    };
+    (process, policy, root)
+}
+
+async fn discover(models: &Reader, policy: &OwnerPolicy) -> Value {
+    let identity = ConnectionIdentity::new(
+        Caller::Principal(VerifiedPrincipal {
+            id: policy.principal.clone(),
+        }),
+        None,
+    );
+    let request = Request::Discover(Discover::Models {
+        instance_ref: policy.instance.instance_id.clone(),
+    });
+    models
+        .call(&identity, &request, policy)
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap()
+}
+
+#[tokio::test]
+async fn discover_models_does_not_wait_for_the_shared_message_reader() {
+    let (instance, policy, root) = fixture();
+    // The message reader, held by a long read the way the callback scanner keeps it.
+    let messages = Mutex::new(CodexReader::open(instance.clone(), Duration::from_secs(5)).unwrap());
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _busy = messages.lock().unwrap();
+        let _ = held.recv();
+    });
+    let models = Reader::new(Source::codex(instance, Duration::from_secs(5)));
+
+    let began = Instant::now();
+    let value = tokio::time::timeout(Duration::from_secs(10), discover(&models, &policy))
+        .await
+        .expect("the catalog read must not wait for the message reader");
+    let elapsed = began.elapsed();
+    drop(release);
+    holder.join().unwrap();
+    let retry = discover(&models, &policy).await;
+    let _ = std::fs::remove_dir_all(&root);
+    eprintln!("while the message reader was busy ({elapsed:?}): {value}\nafter release: {retry}");
+    assert_eq!(
+        value["source"], "live",
+        "catalog hidden behind a busy message reader: {value}"
+    );
+    assert_eq!(
+        value["models"],
+        json!(["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"])
+    );
+    assert_eq!(value["defaultModel"], "gpt-6.2-astra");
+    assert_eq!(
+        retry, value,
+        "a read catalog is served unchanged on the next call"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_catalog_is_reported_with_its_reason() {
+    let (mut instance, policy, root) = fixture();
+    instance.code_home = root.join("missing");
+    let models = Reader::new(Source::codex(instance, Duration::from_secs(5)));
+    let value = discover(&models, &policy).await;
+    let _ = std::fs::remove_dir_all(&root);
+    eprintln!("unreadable: {value}");
+    assert_eq!(value["source"], "unavailable");
+    assert_eq!(value["models"], json!([]));
+    assert_ne!(
+        value["error"], "No current model catalog available",
+        "{value}"
+    );
+}
