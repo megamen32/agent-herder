@@ -73,3 +73,23 @@
 ## 2026-12-01 — сбой теста повторного create_with_prompt
 
 При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
+
+## 2026-12-05 — workflow: тик может запустить второй advance того же запуска
+
+- **Симптом.** После `sleep`, timer-`wait` или ответа агента тик каждую секунду порождает новый `advance`, пока предыдущий не записал состояние: немедленные эффекты (`mcp`, `deliver`, `callback`) выполняются повторно.
+- **Расположение.** `crates/herder/src/workflows.rs:700-837` (тик берёт задания в `waiting`, не переводя их в `running`), `crates/herder/src/workflows.rs:839-977` (`advance` не меняет состояние до завершения).
+- **Воспроизведение.** Установлено по исходникам, на a3f0efc1 не воспроизводилось: нужен немедленный эффект длительнее секунды (`await sleep(1500); await mcp(...)`, где вызов `mcp` идёт дольше секунды) — тот же инструмент вызывается повторно каждый тик.
+- **Контекст.** `deliver` защищён ключом `workflow:<key>`, `mcp` — нет. Найдено при карте движка workflow.
+
+## 2026-12-05 — workflow mcp(): цель и инструмент берутся из source без ограничения
+
+- **Симптом.** Комментарий `crates/herder/src/application/fleet/relay.rs:156` говорит, что target взят из защищённого биндинга, но `crates/herder/src/workflows.rs:984-999` передаёт в relay любые `target` и `tool` из source пользователя; исполнение идёт под биндингом gptadmin владельца.
+- **Воспроизведение.** `workflow save` с `mcp("shell:<host>", "shell_exec", {...})` (так написан `lead-branch-debt` в state боевого `codex-local`), затем `workflow run`.
+- **Контекст.** Права не шире прав самого владельца в gptadmin, но «только чтение» не гарантировано ничем. Найдено при карте движка workflow.
+
+## 2026-12-05 — herder-http: /hooks/{source} смонтирован вне защиты
+
+- **Симптом.** Webhook для любого источника, кроме github, принимается без подписи, вне `protect()` и вне проверки Host/Origin.
+- **Расположение.** `crates/herder-http/src/main.rs:213-217`, `crates/herder-http/src/hooks.rs:32-36`.
+- **Воспроизведение.** На dev-инстансе a3f0efc1 без `--auth-config`: `POST http://127.0.0.1:<порт>/hooks/test` с JSON-телом и без заголовков даёт `202 accepted` и запускает workflow с триггером `webhook.source = "test"`. На бою не проверялось (только чтение).
+- **Контекст.** Снаружи путь закрыт cookie-auth nginx (`/etc/nginx/sites-available/agent.bezrabotnyi.com`, `location /`); на loopback доступен любому локальному процессу. Найдено при карте движка workflow.
