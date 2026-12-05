@@ -24,7 +24,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -137,7 +137,10 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // Reading outside the sandbox:
 // - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
 //   reads, the host assembles every git argument, and one call is limited to 20 s.
-// Built-in examples, source included in `workflow get`: example.lead-branch-debt.
+// - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
+//   example herder("sessions", { action: "list" }). Only operations that read are accepted; 20 s.
+// Built-in examples, source included in `workflow get`: example.lead-branch-debt and
+//   example.lead-sessions-stalled.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
 
 fn builtin_workflows() -> Vec<WorkflowDefinition> {
@@ -153,6 +156,12 @@ fn builtin_workflows() -> Vec<WorkflowDefinition> {
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-branch-debt"),
             source: include_str!("../workflows/lead-branch-debt.ts").into(),
+            triggers: None,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
+            source: include_str!("../workflows/lead-sessions-stalled.ts").into(),
             triggers: None,
             builtin: true,
         },
@@ -469,6 +478,8 @@ interface GitBranch {
   /** Directory of the worktree holding the local branch, when there is one. */
   worktree_path: string | null;
 }
+/** Read herder's own data in the host process under the caller's rights. `tool` names a herder tool and `args` its arguments, for example "sessions" with { action: "list" }. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
+declare function herder(tool: string, args: { action: string; [key: string]: unknown }): Promise<any>;
 "#;
 
 const TYPESCRIPT_DRIVER: &str = r#"
@@ -707,9 +718,18 @@ pub struct WorkflowHost {
     pub reader: Arc<dyn WorkflowCompletionReader>,
     pub instance_ref: String,
     pub cwd: String,
+    /// The owner application the sandbox reads herder through; set by `attach_reads`.
+    pub reads: OnceLock<Arc<dyn ApplicationPort>>,
 }
 
 impl WorkflowApplication {
+    /// Let `herder()` reads run through the owner's own application under the host identity.
+    pub fn attach_reads(&self, reads: Arc<dyn ApplicationPort>) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.reads.set(reads).is_ok())
+    }
+
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
@@ -1121,7 +1141,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "mcp" | "deliver" | "callback" | "git" => {
+                            "mcp" | "deliver" | "callback" | "git" | "herder" => {
                                 if self.is_cancelling(&id) {
                                     self.cancel(&id);
                                     return;
@@ -1221,6 +1241,47 @@ impl WorkflowApplication {
                     Some(other) => Err(format!("git operation '{other}' is not supported")),
                     None => Err("git op is required".to_owned()),
                 }
+            }
+            "herder" => {
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "herder tool is required".to_owned())?;
+                let Some(arguments) = call.args["args"].as_object() else {
+                    return Err("herder args must be an object".to_owned());
+                };
+                let dispatched = match catalog::dispatch(tool, Value::Object(arguments.clone())) {
+                    Ok(dispatched) => dispatched,
+                    Err(catalog::DispatchError::InvalidInput(error)) => {
+                        return Err(format!("herder {tool} read is not valid: {error}"));
+                    }
+                    Err(_) => return Err(format!("herder {tool} is not a known read")),
+                };
+                if dispatched.access != catalog::Access::Read {
+                    return Err(format!(
+                        "herder() only reads: {tool} is not a read operation"
+                    ));
+                }
+                let reads = host
+                    .reads
+                    .get()
+                    .ok_or_else(|| "herder reads are unavailable".to_owned())?;
+                let result = tokio::time::timeout(
+                    HERDER_READ_TIMEOUT,
+                    reads.call(&host.identity, dispatched.request),
+                )
+                .await
+                .map_err(|_| format!("herder {tool} read exceeded 20 s"))?
+                .ok_or_else(|| format!("herder {tool} read is not connected"))?;
+                if result.is_error == Some(true) {
+                    let code = result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|value| value.get("code"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("refused");
+                    return Err(format!("herder {tool} was refused: {code}"));
+                }
+                Ok(result.structured_content.unwrap_or(Value::Null))
             }
             _ => Err("unsupported immediate workflow call".into()),
         }
@@ -1504,6 +1565,8 @@ fn digest(value: &[u8]) -> String {
 
 /// One sandbox `git()` call is bounded in time; every git argument is assembled by the host.
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// One sandbox `herder()` read is bounded in time like an MCP read of the same tool.
+const HERDER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
 // Ref and worktree listings grow with the repository; the herder checkout needs tens of KiB.
 const GIT_LISTING_LIMIT: usize = 1024 * 1024;
@@ -1998,6 +2061,7 @@ const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
 const git = operation => __c("git", operation);
+const herder = (tool, args) => __c("herder", { tool, args });
 const deliver = value => __c("deliver", value);
 const callback = (sessionId, text) => __c("callback", { sessionId, text });
 const now = () => __c("now", {});
@@ -2566,6 +2630,7 @@ mod tests {
                     reader: Arc::new(NoCompletion),
                     instance_ref: "test-instance".into(),
                     cwd: directory.to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
                 }),
         )
     }
@@ -3227,5 +3292,220 @@ mod tests {
                 .unwrap();
         assert_eq!(report["main_commit"], json!(commit));
         assert_eq!(report["branches"].as_array().unwrap().len(), 3);
+    }
+
+    /// Answers shaped like the live `sessions list` and `session status` of herder.
+    struct FakeReads;
+
+    impl ApplicationPort for FakeReads {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                let now = unix_ms() as i64;
+                let hour = 3_600_000;
+                match request {
+                    catalog::Request::Sessions(catalog::Sessions::List { .. }) => {
+                        let row = |session_ref: &str, title: &str| json!({"session_ref": session_ref, "title": title, "model": "m", "lastActivity": null});
+                        Some(CallToolResult::structured(json!({
+                            "complete": true,
+                            "sessions": [
+                                row("session:stuck", "Stuck"),
+                                row("session:fresh", "Fresh"),
+                                row("session:failed", "Failed"),
+                                row("session:answered", "Answered"),
+                                row("session:silent", "Silent"),
+                                row("session:idle", "Never started"),
+                                row("session:closed", "Closed")
+                            ]
+                        })))
+                    }
+                    catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+                        let status = |status: &str,
+                                      ago: i64,
+                                      assistant: Option<&str>,
+                                      failure: Value| {
+                            Some(CallToolResult::structured(json!({
+                                "status": status,
+                                "event": status,
+                                "lastActivityAt": now - ago,
+                                "finishedAt": if status == "running" { Value::Null } else { json!(now) },
+                                "assistant": assistant,
+                                "failure": failure,
+                                "model": "m",
+                                "counts": {"errors": 0, "messages": 3, "toolCalls": 5}
+                            })))
+                        };
+                        match session_ref.as_str() {
+                            "session:stuck" => {
+                                status("running", 2 * hour, Some("working"), Value::Null)
+                            }
+                            "session:fresh" => {
+                                status("running", 60_000, Some("working"), Value::Null)
+                            }
+                            "session:failed" => status(
+                                "completed",
+                                hour,
+                                Some("partial"),
+                                json!({"code": "provider_error"}),
+                            ),
+                            "session:answered" => {
+                                status("completed", hour, Some("done"), Value::Null)
+                            }
+                            "session:silent" => status("completed", hour, None, Value::Null),
+                            // Created but never given a turn: not a session that ended.
+                            "session:idle" => status("notLoaded", 0, None, Value::Null),
+                            "session:closed" => Some(CallToolResult::structured_error(
+                                json!({"code": "unauthorized", "host": "node"}),
+                            )),
+                            other => panic!("unexpected status read {other}"),
+                        }
+                    }
+                    other => panic!("unexpected read {other:?}"),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_lead_sessions_stalled_classifies_like_session_status_says() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        assert!(application.attach_reads(Arc::new(FakeReads)));
+        let result = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Run {
+                    instance_ref: None,
+                    name: "example.lead-sessions-stalled".into(),
+                    args: json!({"stalled_minutes": 30}),
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = result.structured_content.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let done = terminal(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        let report = done.result.unwrap();
+        let stalled: Vec<(String, String)> = report["stalled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["session_ref"].as_str().unwrap().to_owned(),
+                    item["reason"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stalled,
+            vec![
+                ("session:stuck".into(), "running_without_activity".into()),
+                ("session:failed".into(), "ended_without_answer".into()),
+                ("session:silent".into(), "ended_without_answer".into()),
+            ],
+            "{report}"
+        );
+        // The script reads the clock a moment before the fake answers, so idle time is 119 or 120.
+        let idle = report["stalled"][0]["idle_minutes"].as_u64().unwrap();
+        assert!((119..=120).contains(&idle), "{report}");
+        assert_eq!(report["checked"], json!(7));
+        assert_eq!(
+            report["unreadable"][0]["session_ref"],
+            json!("session:closed")
+        );
+        assert!(
+            report["unreadable"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("was refused: unauthorized")
+        );
+        assert_eq!(report["summary"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn herder_reads_only_what_the_catalog_marks_as_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let read = |args: Value| {
+            let application = application.clone();
+            async move {
+                application
+                    .execute_immediate(&PendingCall {
+                        key: "0:herder".into(),
+                        kind: "herder".into(),
+                        args,
+                    })
+                    .await
+            }
+        };
+        let list = json!({"tool": "sessions", "args": {"action": "list"}});
+        assert!(
+            read(list.clone())
+                .await
+                .unwrap_err()
+                .contains("unavailable")
+        );
+        assert!(application.attach_reads(Arc::new(FakeReads)));
+        assert!(
+            !application.attach_reads(Arc::new(FakeReads)),
+            "reads are attached once"
+        );
+        for (args, expected) in [
+            (
+                json!({"tool": "workflow", "args": {"action": "run", "name": "x", "args": {}}}),
+                "only reads",
+            ),
+            (
+                json!({"tool": "deliver", "args": {"action": "session", "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}}),
+                "only reads",
+            ),
+            (
+                json!({"tool": "nope", "args": {"action": "list"}}),
+                "not a known read",
+            ),
+            (
+                json!({"tool": "sessions", "args": {"action": "list", "bogus": 1}}),
+                "is not valid: unknown field `bogus`",
+            ),
+            (
+                json!({"tool": "session", "args": {"action": "status", "session_ref": "session:closed"}}),
+                "was refused: unauthorized",
+            ),
+        ] {
+            let error = read(args).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(
+            read(list).await.unwrap()["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+
+        // A script cannot reach a mutation through herder() either.
+        let job = application
+            .start_run(
+                "mutation".into(),
+                "export default async function main() {\n  const t = await now();\n  return await herder(\"workflow\", { action: \"run\", name: \"x\", args: {} });\n}".into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed, "{done:?}");
+        assert!(done.error.unwrap().contains("only reads"));
     }
 }

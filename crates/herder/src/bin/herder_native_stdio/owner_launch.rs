@@ -1383,6 +1383,7 @@ fn build_owner(
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
+            reads: std::sync::OnceLock::new(),
         }),
     );
     workflows.start_tick();
@@ -1407,8 +1408,10 @@ fn build_owner(
         waits: waits.clone(),
         process: process.clone(),
         autopilot: autopilot.clone(),
-        workflows,
+        workflows: workflows.clone(),
     });
+    // The sandbox reads herder through this owner application under the owner identity.
+    let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())
