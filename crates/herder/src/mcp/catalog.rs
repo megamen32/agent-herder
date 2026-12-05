@@ -85,6 +85,15 @@ pub const COORDINATION_TOOLS: &[&str] = &[
     "project_integration",
 ];
 
+fn object_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
+    if let Some(object) = schema.as_object_mut() {
+        object
+            .entry("type")
+            .or_insert_with(|| serde_json::Value::String("object".into()));
+    }
+    schema
+}
+
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
@@ -121,11 +130,12 @@ macro_rules! catalog {
         pub fn discovery() -> Vec<ToolDefinition> {
             let mut tools = vec![$(ToolDefinition { name: $name, input_schema: {
                 let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
-                if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
+                let schema = if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema };
+                object_input_schema(schema)
             } }),*];
             // LLM clients send integers as strings; the server parses both.
             for tool in &mut tools { crate::mcp::lax_int::widen_integers(&mut tool.input_schema); }
-            tools.push(ToolDefinition { name: "agent_herder_search", input_schema: serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes") });
+            tools.push(ToolDefinition { name: "agent_herder_search", input_schema: object_input_schema(serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes")) });
             tools.extend(COORDINATION_TOOLS.iter().map(|&name| ToolDefinition {
                 name, input_schema: serde_json::json!({"type":"object"}),
             }));
@@ -1259,6 +1269,9 @@ mod tests {
             .filter(|tool| !COORDINATION_TOOLS.contains(&tool.name))
             .collect();
         assert_eq!(tools.len(), 23);
+        for tool in &tools {
+            assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
+        }
         for tool in tools.iter().filter(|t| t.name != "agent_herder_search") {
             if matches!(tool.name, "job_list" | "job_get" | "job_cancel") {
                 assert_eq!(tool.input_schema["additionalProperties"], false);

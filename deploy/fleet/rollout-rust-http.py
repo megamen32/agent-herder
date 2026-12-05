@@ -123,21 +123,35 @@ def mcp_ready(port: int, origin: str, timeout: float) -> bool:
     # This generated unit has no --auth-config; don't mint or forward a token.
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
+        protocol = "2026-07-28"
+        method = "tools/list"
         connection.request("POST", "/mcp", json.dumps({
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
-                       "clientInfo": {"name": "herder-rollout-readiness", "version": "1"}},
+            "jsonrpc": "2.0", "id": 1, "method": method,
+            "params": {"_meta": {
+                "io.modelcontextprotocol/protocolVersion": protocol,
+                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientInfo": {
+                    "name": "herder-rollout-readiness", "version": "1",
+                },
+            }},
         }), {"Host": urlsplit(origin).netloc, "Origin": origin,
+             "MCP-Protocol-Version": protocol, "Mcp-Method": method,
              "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
         response = connection.getresponse()
         if response.status != 200:
             return False
-        result = json.loads(response.read(65537))
+        body = response.read(262145)
+        if len(body) > 262144:
+            return False
+        result = json.loads(body)
         payload = result.get("result") if isinstance(result, dict) else None
-        return (isinstance(payload, dict) and result.get("id") == 1
+        tools = payload.get("tools") if isinstance(payload, dict) else None
+        return (isinstance(tools, list) and result.get("id") == 1
                 and result.get("jsonrpc") == "2.0" and "error" not in result
-                and isinstance(payload.get("protocolVersion"), str)
-                and isinstance(payload.get("serverInfo"), dict))
+                and {"discover", "sessions"} <= {
+                    tool["name"] for tool in tools
+                    if isinstance(tool, dict) and isinstance(tool.get("name"), str)
+                })
     except (OSError, ValueError, http.client.HTTPException):
         return False
     finally:
