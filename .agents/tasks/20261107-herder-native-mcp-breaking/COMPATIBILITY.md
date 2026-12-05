@@ -45,4 +45,6 @@ Translator — настоящий клиент upstream Tasks/Skills/subscriptio
 5. Native endpoint не принимает старый wire; удаление translator оставляет native build/read/create/deliver работоспособными.
 6. E001/E002 дают ранний real adapter сценарий через translator; T013/V097 и финальные consumer gates подтверждают целый installed путь.
 
+Изменение 05.12.2026 (слово хозяина): приёмка №5 отменена — нативный вход отвечает на `initialize` как на штатную договорённость о версии протокола (`crates/herder/src/mcp/transport.rs`, проверка `crates/herder/tests/native_stdio_wire.py`).
+
 V003 остаётся историческим отрицательным доказательством прямого Codex пути. Решение владельца снимает архитектурный тупик, но реализация compatibility должна пройти собственные T-листья. Fork Codex и поддержка собственного Codex release не входят в план.

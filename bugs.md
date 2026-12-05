@@ -1,5 +1,65 @@
 # Обнаруженные дефекты
 
+## 2026-12-06 — десять lib-тестов красные на исходном main вне изменений контура «чтение»
+
+- **Симптом.** `cargo test --locked --manifest-path crates/herder/Cargo.toml --lib -- application::` на `a3f0efc1` падает в `lease_queue::tests::concurrent_writers_observe_a_single_holder` (`lease_queue.rs:486`) и во всех 9 тестах `project_release_bridge::reconcile::repair::tests` (`tests.rs:172`, `left: Null, right: 122`).
+- **Воспроизведение.** Чистый `git archive a3f0efc1` в отдельный каталог, обе команды выше: 0 passed / 1 failed и 0 passed / 9 failed без единой правки.
+- **Контекст.** Найдено при прогоне соседних тестов квот. К файлам `lease_queue.rs` и `project_release_bridge/` контур не прикасался. Похоже на зависимость от локальной среды (repair-тесты ждут запись 122 в journal). Чинить отдельно.
+
+## 2026-12-05 — create не сохраняет отправителя: у сессий нет родителя
+
+- **Симптом.** В боевом `state.db` у всех 451 привязки `lineage.sender_ref` и `lineage.parent_ref` пусты; в `settings` 27 записей `created_by`, и ни в одной не заполнены `created_by_session`/`parent_session`. `sessions list` и `watch scope=mine` поэтому не могут показать родителя созданной хердером сессии.
+- **Воспроизведение.** Копия боевого `state.db` (только чтение): `select count(*) from settings where setting_key='created_by' and value_json like '%"created_by_session":{%'` → 0.
+- **Причина.** `crates/herder/src/application/scoped_stop/create_prompt.rs:267` берёт `authority.caller_session()`, а на ingress ведущих self-binding пуст (`owner_launch.rs:1222-1227`), поэтому `record_attribution(…, None, …)` пишет null. Явный `sender` из `create` в атрибуцию не попадает.
+- **Контекст.** Найдено в контуре «чтение» (список сессий). Это мутация на пути `create`, вне контура; исправление — одна строка в `create_prompt.rs` (брать `sender` из запроса, когда `caller_session` пуст).
+
+## 2026-12-05 — clippy -D warnings и cargo fmt красные на исходном main
+
+- **Симптом.** `cargo clippy --locked --manifest-path crates/herder/Cargo.toml --lib -- -D warnings` на `a3f0efc1` останавливается на 125 ошибках в 60+ файлах (`scoped_stop.rs`, `create_task.rs`, `ahap.rs`, `remote_controller.rs`…). `cargo fmt --check` переписывает 6 файлов без моих правок.
+- **Воспроизведение.** Обе команды на чистом `a3f0efc1`; в `.github/workflows/fleet-session.yml` шага clippy/fmt нет — гейт только `cargo build --locked`.
+- **Контекст.** Clippy 1.96 строже той версии, на которой писался код. Правки контура «чтение» не добавили ни одного замечания (проверено: 0 попаданий на добавленных строках). Чинить массово — отдельная задача, не смешивать с функциональными правками.
+
+## 2026-12-06 — `cargo test` крейта herder ничего не запускает: один тестовый файл не компилируется
+
+- **Симптом.** `cargo test --manifest-path crates/herder/Cargo.toml` на main (a3f0efc1) обрывается на компиляции: `error[E0432]: unresolved import herder::adapters::zcode::app_server` в `tests/zcode_app_server_protocol.rs`; `--no-fail-fast` не помогает.
+- **Воспроизведение.** Команда выше в чистом дереве a3f0efc1. Обход — перечислить цели: `cargo test --lib --test <имя>…` без этого файла.
+- **Контекст.** Найдено на гейте стадии 4.1 контура «допуск». На этой машине до правки (a3f0efc1) падают ещё 29 тестов herder, у herder-http `launcher`, `panel_chats`, `settings_owner` («untrusted scoped gate» в фикстуре); `herder-compat` не собирается («failed to get futures-util»); `cargo clippy --all-targets -- -D warnings` даёт 140 ошибок.
+
+## 2026-12-06 — `configure set_session` с корректной моделью отвечает `settings_update_unconfirmed`
+
+- **Симптом.** На codex 0.170.0 `configure{action:set_session, settings:{model:<модель из каталога>}}` ждёт 20 с и возвращает `settings_update_unconfirmed` / `effect:unknown`; модель вне каталога даёт `unsupported_model`.
+- **Воспроизведение.** Dev-инстанс с настоящим codex: боевой бинарарий 6d6386d5 и сборка стадии 4.1 ведут себя одинаково (подтверждение `thread/settings/updated` не приходит).
+- **Контекст.** Найдено при проверке того, что общий цикл `model/list` (`settings.rs`) не меняет поведение `configure`.
+
+## 2026-12-05 — сканер колбэков монополизирует общий читатель Codex (причина «No current model catalog available»)
+
+- **Симптом.** `discover models(instance_ref=codex-local)` и `sessions inventory` (секция `runtime`) в бою отвечают «No current model catalog available» / `complete:false` за 13–27 мс, хотя `model/list` с нового соединения отдаёт 511 моделей за 6 страниц (~120 мс).
+- **Воспроизведение.** Пять свежих наблюдений `discover models` с 22:37 по 23:30 МСК 05.12.2026 — все отрицательные; `sessions inventory` 0/9 захватов мьютекса.
+- **Причина.** `owner_models.rs:46` и `owner_codex_inventory.rs:66` берут общий `Arc<Mutex<CodexReader>>` через `try_lock`, а его почти непрерывно держит `owner_callbacks.rs:629-668` → `owner_callback_turns.rs:49-55` → `read.rs:275-301` (`thread/read` с `includeTurns=true` по 144 отслеживаемым детям с 1.9 ГБ rollout каждые 2 с). Отрицательный результат кэшируется на 60 с (`application/models.rs:460-470`).
+
+## 2026-12-05 — авто-продолжение пишет по строке `rejected` каждые 30 с на каждый стоящий поток
+
+- **Симптом.** В боевой `state.db` сотни строк `intents` с одним и тем же `intent_id` (`codex-recovery-intent:…`, state `rejected`) на одну сессию за ~6 часов.
+- **Воспроизведение.** `select state,count(*) from intents where request_key like 'codex-recovery:%' group by state` по `/home/roomhacker/herder-artifacts/installed-v1/herder-owner-home/authority/state.db` (только чтение).
+- **Контекст.** Обнаружено при диагностике контура «допуск»; лечится удержанием (Hold) вместо попытки, когда слот модели занят.
+
+## 2026-12-05 — create, у которого умер первый ход, не подтверждается и не авто-продолжается
+
+- **Симптом.** Если первый ход созданной сессии падает (429/401), `mcp-create-intent` остаётся `admitted`, задача `create-operation` — `working`, сессия не получает гранты восстановления. В бою `create-v1`: 36 `admitted`, 0 `confirmed`.
+- **Воспроизведение.** Dev-инстанс: `create` → ход падает → `codex-recovery-intent` не появляется; задача становится `completed` только после `tasks/get` от клиента с расширением `io.modelcontextprotocol/tasks`.
+- **Контекст.** Контур A (квитанции create). `registration.rs:280` требует `state='confirmed'` для членства.
+
+## 2026-12-05 — `current_settings` повторно цепляет control-соединение к простаивающим потокам
+
+- **Симптом.** Чтение `session status`/`export` через `settings.rs:37-75` делает `thread/resume` ради service tier: хердер снова подписывается на поток, и daemon держит writer-lock до перезапуска хердера.
+- **Контекст.** Обнаружено при диагностике writer-lock (контур «допуск», шаг 2 меняет на чтение без подписки).
+
+## 2026-12-05 — SessionRecovery::tick глотает причину отказа
+
+- **Симптом.** `session_recovery.rs:885` возвращает `unwrap_or(false)`: когда восстановление не доходит до запуска, в журнале ничего нет; причину (гранты, граница, маршрут, история попыток) можно найти только отладчиком.
+- **Контекст.** На dev-инстансе авто-продолжение не сработало за отведённое время; причина не локализована.
+
+
 ## 2026-11-28: scoped tools/list на follower GPTAdmin не видит локальный child
 
 - **Симптом.** Автозапуск Agent Herder на server100 проходил initialize, но tools/list возвращал `child schema owner unavailable` с `peer destination does not own the requested local executor`. Установленный GPTAdmin: build1180, commit61ce0778, режим owner_local; server100 follower, writer44.
@@ -73,3 +133,59 @@
 ## 2026-12-01 — сбой теста повторного create_with_prompt
 
 При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
+
+## 2026-12-05 — публичный вход MCP `agent.bezrabotnyi.com/mcp` отвечает без проверки подлинности
+
+- **Симптом.** После перехода порта 18787 на Rust-хердер (первый ответ Rust в журнале nginx — 05.12.2026 15:06:14 МСК) запрос к публичному MCP-входу доходит до обработчиков без токена. `GET https://agent.bezrabotnyi.com/mcp` без `Authorization` отвечает `405 Method Not Allowed` (18 байт) от транспортного слоя MCP, а не `401` с `WWW-Authenticate`. На изолированном dev-инстансе a3f0efc1 `POST /mcp` `tools/list` без токена и без метаданных попадает в обработчик и получает `-32602 request metadata requires protocolVersion and clientCapabilities`, то есть шлюза нет. OpenCode 2.4.3 подключается с 38 инструментами, не посылая ни `Authorization`, ни Cookie.
+- **Расположение.** `crates/herder-http/src/main.rs:55-59` (нет `--auth-config` → `access::Config::None`), `crates/herder-http/src/access.rs:45` (шлюз `None` для loopback), `deploy/fleet/rollout-rust-http.py:70-81,119-121` (генерирует юнит без `--auth-config`; комментарий «This generated unit has no --auth-config»). nginx `sites-available/agent.bezrabotnyi.com`, `location = /mcp`: `auth_request off`, `Authorization` пробрасывается, но Rust его не читает.
+- **Воспроизведение.** Только чтение: `curl -s -o /dev/null -w '%{http_code}\n' https://agent.bezrabotnyi.com/mcp` даёт `405`; шлюз давал бы `401`. На dev-инстансе — проверки R4 и R5 скрипта `/tmp/opencode/herder-door/scratch/door_probe.py`.
+- **Контекст.** Найдено при диагностике контура «входная дверь MCP». До перехода тот же путь давал `401` (сервер TypeScript: статический bearer, выданный клиентский токен или OAuth). Исправление `initialize` (−32022) само по себе открывает эту дверь любому стандартному клиенту, поэтому выкладывать его нужно вместе с замком. Не устранял.
+
+## 2026-12-06 — встроенный OAuth-замок `main` 27467ebf: найдено на изолированном dev-инстансе
+
+- **Challenge ведёт не туда.** `crates/herder-http/src/access.rs`, ветка `Config::OAuth`: `WWW-Authenticate` содержит `resource_metadata="https://agent.bezrabotnyi.com/mcp/.well-known/oauth-protected-resource/mcp"` — `/mcp` приклеен дважды, потому что суффикс `/.well-known/…` добавляется к `resource`, который уже кончается на `/mcp`. Клиент, следующий RFC 9728, получает вместо метаданных страницу входа SSO (через nginx) или 401 (напрямую). Воспроизведение: dev-инстанс с `--public-origin https://agent.bezrabotnyi.com`, `POST /mcp` `initialize` без токена. Из-за этого же проверка готовности выкладки, которая с этого шага ждёт точный URL, остаётся ложной.
+- **Замок закрывает веб-кабинет.** Шлюз `Gate::Opaque` вешается на все защищённые маршруты, а не только на `/mcp`: `GET /api/models`, `/api/events`, `/api/fleet/hosts` без OAuth-токена отвечают 401. Браузерного токена у кабинета нет.
+- **Регистрация только для ChatGPT.** `crates/herder-http/src/oauth.rs`, `register_client` принимает один redirect `https://chatgpt.com/connector_platform_oauth_redirect`; loopback-redirect Codex, OpenCode и Claude получают 400 `invalid_client_metadata`.
+- **Согласие принимает любого пользователя SSO.** `begin` и `approve` требуют только 204 от `http://127.0.0.1:18991/check`. TypeScript сверял `X-GPTAdmin-User` с именем владельца и Origin для POST (`src/web/fleet-wiring.ts:203-205,267-268`). При нескольких учётных записях SSO любая из них выдаст себе токен со scope владельца.
+- **Срок кода не проверяется, хранилище не чистится.** В `exchange` нет проверки `expires_at` у кода (заявленные 120 секунд не действуют); просроченные `transactions` и `codes` не удаляются, файл состояния растёт.
+- Не устранял: замок делает хозяин. Доказательства: `/tmp/opencode/herder-door/evidence/step2-oauth-locked-dev-probe.log`.
+## 2026-12-05 — workflow: тик может запустить второй advance того же запуска
+
+- **Симптом.** После `sleep`, timer-`wait` или ответа агента тик каждую секунду порождает новый `advance`, пока предыдущий не записал состояние: немедленные эффекты (`mcp`, `deliver`, `callback`) выполняются повторно.
+- **Расположение.** `crates/herder/src/workflows.rs:700-837` (тик берёт задания в `waiting`, не переводя их в `running`), `crates/herder/src/workflows.rs:839-977` (`advance` не меняет состояние до завершения).
+- **Воспроизведение.** Установлено по исходникам, на a3f0efc1 не воспроизводилось: нужен немедленный эффект длительнее секунды (`await sleep(1500); await mcp(...)`, где вызов `mcp` идёт дольше секунды) — тот же инструмент вызывается повторно каждый тик.
+- **Контекст.** `deliver` защищён ключом `workflow:<key>`, `mcp` — нет. Найдено при карте движка workflow.
+
+## 2026-12-05 — workflow mcp(): цель и инструмент берутся из source без ограничения
+
+- **Симптом.** Комментарий `crates/herder/src/application/fleet/relay.rs:156` говорит, что target взят из защищённого биндинга, но `crates/herder/src/workflows.rs:984-999` передаёт в relay любые `target` и `tool` из source пользователя; исполнение идёт под биндингом gptadmin владельца.
+- **Воспроизведение.** `workflow save` с `mcp("shell:<host>", "shell_exec", {...})` (так написан `lead-branch-debt` в state боевого `codex-local`), затем `workflow run`.
+- **Контекст.** Права не шире прав самого владельца в gptadmin, но «только чтение» не гарантировано ничем. Найдено при карте движка workflow.
+
+## 2026-12-05 — herder-http: /hooks/{source} смонтирован вне защиты
+
+- **Симптом.** Webhook для любого источника, кроме github, принимается без подписи, вне `protect()` и вне проверки Host/Origin.
+- **Расположение.** `crates/herder-http/src/main.rs:213-217`, `crates/herder-http/src/hooks.rs:32-36`.
+- **Воспроизведение.** На dev-инстансе a3f0efc1 без `--auth-config`: `POST http://127.0.0.1:<порт>/hooks/test` с JSON-телом и без заголовков даёт `202 accepted` и запускает workflow с триггером `webhook.source = "test"`. На бою не проверялось (только чтение).
+- **Контекст.** Снаружи путь закрыт cookie-auth nginx (`/etc/nginx/sites-available/agent.bezrabotnyi.com`, `location /`); на loopback доступен любому локальному процессу. Найдено при карте движка workflow.
+
+## 2026-12-05 — workflow: нет лимита времени на компиляцию и выполнение скрипта
+
+- **Симптом.** Компиляция запускает `node` без таймаута, а выполнение скрипта не ограничено по времени и памяти: бесконечный цикл в `main` навсегда вешает запуск и занимает поток исполнителя.
+- **Расположение.** `crates/herder/src/workflows.rs:450-457` (`Command::output()` без таймаута), `crates/herder/src/workflows.rs:1482-1537` (только стек 256 КиБ, лимита памяти и прерывания нет).
+- **Воспроизведение.** Сохранить workflow с бесконечным циклом в `main` и запустить: запуск не приходит ни в одно из состояний, которые берёт тик, и остаётся висеть.
+- **Контекст.** Найдено при карте движка workflow; не исправлялось, справочник API предупреждает об отсутствии лимита.
+
+## 2026-12-05 — cargo test крейта herder не собирается и мешает соседям на общем хосте
+
+- **Симптом.** `cargo test --manifest-path crates/herder/Cargo.toml` падает на сборке тест-таргета `zcode_app_server_protocol`: `unresolved import herder::adapters::zcode::app_server`. Кроме того, тесты `project_release_bridge::reconcile::repair` берут настоящую аренду `repair-deployment` в `~/.herder/leases` от имени `fixture-session`: параллельные прогоны разных исполнителей мешают друг другу, а фиктивная аренда на 5 минут остаётся в рабочем каталоге.
+- **Расположение.** `crates/herder/tests/zcode_app_server_protocol.rs:1`; `crates/herder/src/application/project_release_bridge/reconcile/repair/tests.rs:101` (каталог аренд берётся из `HERDER_LEASE_DIR`, `application/lease_queue.rs:192`, тестами не переопределяется).
+- **Воспроизведение.** На a3f0efc1 без изменений: указанный `cargo test` даёт `error[E0432]`; `cargo test --lib` даёт 10 падений `project_release_bridge::reconcile::repair::tests::*` (9) и `lease_queue::tests::concurrent_writers_observe_a_single_holder` (1) — те же десять падают в чистом экспорте коммита с изолированным `HERDER_LEASE_DIR`; `adapters::ahap::tests::timeout_never_replays_a_possibly_sent_mutation` падает только под полной параллельной нагрузкой и проходит отдельно.
+- **Контекст.** Найдено при гейте стадии 1 workflow; причины десяти падений не разбирались. Для прогона остального: `HERDER_LEASE_DIR=<своя папка>` и исключение несобирающегося таргета.
+
+## 2026-12-06 — `tests/list_application.rs` не компилируется после добавления поля `parent`; тест восстановления codex-потока флапирует
+
+- **Симптом.** `cargo test --manifest-path crates/herder/Cargo.toml --test list_application` падает на компиляции: `error[E0063]: missing field parent in initializer of herder::mcp::catalog::Sessions` (`tests/list_application.rs:245`). Кроме того, `launcher_scoped_profile::native_codex_owner_recovers_the_same_thread_once_after_restart` падает в 2 прогонах из 6 с разными сообщениями (`expected 4 durable admissions, saw 3` в `:1595`; расхождение ответа в `:1330`).
+- **Расположение.** `crates/herder/tests/list_application.rs:245` (второй и третий инициализаторы `Sessions::List` получили `parent`, этот — нет); `crates/herder/tests/launcher_scoped_profile.rs:1330,1595`.
+- **Воспроизведение.** На чистом экспорте `main` 0c983537: первая команда даёт указанную ошибку; второй тест на чистом `main` — pass 4 / fail 2 из 6 прогонов по одному (свежий `HERDER_LEASE_DIR` на каждый прогон), на ветке с правками движка workflow — те же 4 / 2.
+- **Контекст.** Найдено на гейте стадий 2–3 контура «workflow» после слияния `main`. Поле `parent` добавлено коммитом 32ca3167 (контур «чтение»). Не устранял: правка тестов других контуров вне задания.

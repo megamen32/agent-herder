@@ -1,19 +1,25 @@
 use super::{super::scoped_profile::OwnerProfile, OwnerPolicy};
 use herder::{
-    adapters::{codex::read::CodexReader, opencode::connection::OpenCodeConnection},
+    adapters::{
+        codex::{connection::CodexInstance, read::CodexReader},
+        opencode::connection::OpenCodeConnection,
+    },
     application::models::{self, CatalogCache, ObservedModel},
     auth::identity::{Caller, ConnectionIdentity},
     mcp::catalog::{Discover, Request},
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 pub enum Source {
-    Codex(Arc<Mutex<CodexReader>>),
+    /// A reader of its own, opened on first use. The message reader is shared
+    /// with completion callbacks and can stay busy for seconds.
+    Codex {
+        instance: CodexInstance,
+        timeout: Duration,
+        reader: Arc<tokio::sync::Mutex<Option<CodexReader>>>,
+    },
     OpenCode(OpenCodeConnection),
     Zcode(PathBuf, Option<String>),
     FastAgent(PathBuf),
@@ -21,6 +27,14 @@ pub enum Source {
 }
 
 impl Source {
+    pub fn codex(instance: CodexInstance, timeout: Duration) -> Self {
+        Self::Codex {
+            instance,
+            timeout,
+            reader: Arc::default(),
+        }
+    }
+
     pub fn profile(owner: &OwnerProfile) -> Self {
         match owner.kind.as_str() {
             "zcode" => Self::Zcode(
@@ -39,15 +53,28 @@ impl Source {
         }
     }
 
-    async fn read(&self) -> Option<Vec<ObservedModel>> {
+    async fn read(&self) -> Result<Vec<ObservedModel>, String> {
         match self {
-            Self::Codex(handle) => {
-                let handle = handle.clone();
-                tokio::task::spawn_blocking(move || handle.try_lock().ok()?.observed_models())
-                    .await
-                    .ok()?
+            Self::Codex {
+                instance,
+                timeout,
+                reader,
+            } => {
+                let mut slot = reader.clone().lock_owned().await;
+                let instance = instance.clone();
+                let timeout = *timeout;
+                tokio::task::spawn_blocking(move || {
+                    if slot.is_none() {
+                        *slot = CodexReader::open(instance, timeout).ok();
+                    }
+                    slot.as_mut().map(|reader| reader.observed_models())
+                })
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Err("Codex catalog reader is unavailable".to_owned()))
             }
-            Self::OpenCode(peer) => models::opencode::read(peer).await,
+            Self::OpenCode(peer) => models::opencode::read(peer).await.ok_or_else(String::new),
             Self::Zcode(path, pinned) => {
                 let path = path.clone();
                 let pinned = pinned.clone();
@@ -60,6 +87,7 @@ impl Source {
                 })
                 .await
                 .ok()
+                .ok_or_else(String::new)
             }
             Self::FastAgent(path) => {
                 let path = path.clone();
@@ -68,9 +96,11 @@ impl Source {
                     Some(models::fast_agent_config(&config))
                 })
                 .await
-                .ok()?
+                .ok()
+                .flatten()
+                .ok_or_else(String::new)
             }
-            Self::Unavailable => None,
+            Self::Unavailable => Err(String::new()),
         }
     }
 }
@@ -111,3 +141,7 @@ impl Reader {
         Some(CallToolResult::structured(value))
     }
 }
+
+#[cfg(test)]
+#[path = "owner_models_tests.rs"]
+mod tests;

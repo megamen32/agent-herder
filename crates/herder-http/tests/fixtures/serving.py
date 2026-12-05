@@ -335,7 +335,23 @@ def oauth_lock():
                 assert locked_status == unlocked_status and locked_status != 401, (path, locked_status, unlocked_status)
 
 
-{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock}[mode]()
+def https_origin():
+    # An HTTPS public origin turns the built-in OAuth door on only when no --auth-config is supplied.
+    host=["Host: herder.example.test"]
+    extra=["--public-origin","https://herder.example.test"]
+    standard={"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}
+    wire=[*host,"Accept: application/json, text/event-stream"]
+    with launcher(None, extra) as base:
+        curl(base,"/.well-known/oauth-protected-resource/mcp","https origin publishes oauth metadata",200,host)
+        curl(base,"/mcp","https origin challenges a tokenless client",401,wire,standard)
+    with launcher({"mode":"none"}, extra) as base:
+        curl(base,"/.well-known/oauth-protected-resource/mcp","explicit mode none publishes no oauth metadata",404,host)
+        assert curl(base,"/mcp","explicit mode none answers a standard initialize",200,wire,standard)["result"]["protocolVersion"]=="2025-06-18"
+        assert tool(base,"discover",{"action":"nodes"},headers=host)["nodes"][0]["node_ref"]=="http-node"
+
+
+{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin}[mode]()
+
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:
     (Path(artifact)/(mode+".txt")).write_text("\n".join(filter(None,transcript))+"\n")

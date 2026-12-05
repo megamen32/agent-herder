@@ -379,6 +379,9 @@ impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }
+    fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
+        self.create.native_control().model_in_catalog(model)
+    }
     fn create_root_with_options(
         &self,
         k: &str,
@@ -1206,6 +1209,7 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
+    let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
             process,
@@ -1383,12 +1387,13 @@ fn build_owner(
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
+            reads: std::sync::OnceLock::new(),
         }),
     );
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
-            super::owner_policy::models::Source::Codex(messages.clone()),
+            super::owner_policy::models::Source::codex(catalog_process, timeout),
         ),
         quota_config,
         workspace,
@@ -1407,8 +1412,10 @@ fn build_owner(
         waits: waits.clone(),
         process: process.clone(),
         autopilot: autopilot.clone(),
-        workflows,
+        workflows: workflows.clone(),
     });
+    // The sandbox reads herder through this owner application under the owner identity.
+    let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())
