@@ -543,6 +543,7 @@ name = "herder-http"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "herder",
@@ -557,6 +558,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower-http",
+ "uuid",
 ]
 
 [[package]]

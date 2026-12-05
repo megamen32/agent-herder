@@ -1,3 +1,4 @@
+use crate::oauth::OAuthService;
 use crate::oidc;
 use axum::{
     Json, Router,
@@ -23,6 +24,10 @@ pub enum Config {
         trusted_proxies: Vec<String>,
     },
     Oidc(oidc::Config),
+    OAuth {
+        issuer: String,
+        resource: String,
+    },
 }
 enum Gate {
     Forward {
@@ -34,11 +39,16 @@ enum Gate {
         verifier: Box<oidc::Verifier>,
         challenge: HeaderValue,
     },
+    Opaque {
+        oauth: Arc<OAuthService>,
+        challenge: HeaderValue,
+    },
 }
 pub fn prepare(
     cfg: Config,
     addr: SocketAddr,
     insecure: bool,
+    oauth: Arc<OAuthService>,
 ) -> Result<impl FnOnce(Router) -> Router, &'static str> {
     let mut public = None;
     let gate = match cfg {
@@ -90,6 +100,27 @@ pub fn prepare(
             };
             public = Some((metadata_path, metadata));
             Some(gate)
+        }
+        Config::OAuth { issuer, resource } => {
+            if issuer != oauth.issuer() || resource != oauth.resource() {
+                return Err("oauth configuration does not match public origin");
+            }
+            let challenge = format!(
+                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+                resource.trim_end_matches('/')
+            )
+            .parse()
+            .map_err(|_| "invalid challenge")?;
+            public = Some((
+                "/.well-known/oauth-protected-resource/mcp".into(),
+                json!({
+                    "resource": resource,
+                    "authorization_servers": [issuer],
+                    "scopes_supported": ["agent-herder:owner", "offline_access"],
+                    "bearer_methods_supported": ["header"],
+                }),
+            ));
+            Some(Gate::Opaque { oauth, challenge })
         }
     };
     Ok(move |mut app: Router| {
@@ -149,6 +180,19 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
                 None => Some(StatusCode::UNAUTHORIZED),
             }
         }
+        Gate::Opaque { oauth, .. } => {
+            let token = single(request.headers(), &header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split_once(' '))
+                .filter(|(scheme, token)| {
+                    scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()
+                })
+                .map(|(_, token)| token);
+            match token {
+                Some(token) if oauth.verify_access_token(token).await => None,
+                _ => Some(StatusCode::UNAUTHORIZED),
+            }
+        }
     };
     if let Some(status) = status {
         let code = if status == StatusCode::FORBIDDEN {
@@ -157,7 +201,7 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
             "unauthorized"
         };
         let mut response = (status, Json(json!({"code":code, "effect":"none"}))).into_response();
-        if let Gate::Bearer { challenge, .. } = gate.as_ref() {
+        if let Gate::Bearer { challenge, .. } | Gate::Opaque { challenge, .. } = gate.as_ref() {
             response
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, challenge.clone());
