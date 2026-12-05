@@ -17,6 +17,6 @@ describe('installed NoticePlace health route pin',()=>{
     const result=await dispatchProjectLaunch({[NOTICEPLACE_HEALTH_AUTHORIZED]:true,policy,project:'/srv/infra',cwd:'/srv/infra',message:'repair',operationId:'np-op-1',harness:'opencode',model:NOTICEPLACE_V1_MODEL,mode:'sync'},new ProjectLaunchAttemptLog(join(directory,'attempts.json')),runner);
     expect(result.outcome).toBe('accepted');
     expect(runner).toHaveBeenCalledOnce();
-    expect(runner.mock.calls[0]?.[0].model).toBe('minimax-coding-plan/MiniMax-M3.1-Flash');
+    expect(runner.mock.calls[0]?.[0].model).toBe('minimax-coding-plan/minimax-m4');
   });
 });

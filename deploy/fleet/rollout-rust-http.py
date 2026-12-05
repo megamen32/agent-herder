@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import os
 import shlex
-import shutil
+import re
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 import sys
@@ -44,19 +46,15 @@ def paths(catalog: Path, unit: str) -> dict[str, Path]:
 
 
 def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
+    if not re.fullmatch(r"[a-f0-9]{40}", sha):
+        raise ValueError("rust_candidate_revision_invalid")
     release = (catalog / "releases" / sha).resolve(strict=True)
     manifest = json.loads((release / "rust-runtime.json").read_text())
     binary = release / "herder-http"
-    if manifest.get("runtime") != "rust-http" or digest(binary) != manifest.get("binary_sha256"):
+    if (manifest.get("runtime") != "rust-http" or manifest.get("source_sha") != sha
+            or digest(binary) != manifest.get("binary_sha256")):
         raise ValueError("rust_candidate_invalid")
     return release, manifest
-
-
-def read_config(path: Path, expected: str) -> dict[str, object]:
-    value = json.loads(path.read_text())
-    if value.get("sourceSha") != expected:
-        raise ValueError("current_release_changed")
-    return value
 
 
 def write_atomic(path: Path, value: bytes, mode: int = 0o600) -> None:
@@ -87,57 +85,191 @@ def render_service_command(
     ).encode()
 
 
-def apply(args: argparse.Namespace) -> dict[str, object]:
+def launch_endpoint(command: bytes, binary: Path) -> tuple[int, str]:
+    # Only restore the exact drop-in shape emitted by this coordinator.
+    lines = command.decode().splitlines()
+    if len(lines) != 4 or lines[:3] != ["[Service]", "ExecStartPre=", "ExecStart="]:
+        raise ValueError("rust_launch_snapshot_invalid")
+    prefix = f"ExecStart={binary} --listen 127.0.0.1:"
+    match = re.fullmatch(
+        re.escape(prefix) + r"([0-9]+) (?:--trusted-owner-profile [^\s]+ )* *"
+        r"--web-root [^\s]+ --public-origin ([^\s]+)", lines[-1]
+    )
+    if not match:
+        raise ValueError("rust_launch_snapshot_invalid")
+    port = int(match[1])
+    if not 0 < port <= 65535:
+        raise ValueError("rust_launch_snapshot_invalid")
+    return port, canonical_origin(match[2])
+
+
+def canonical_origin(value: str) -> str:
+    origin = urlsplit(value)
+    if (origin.scheme not in ("http", "https") or not origin.hostname
+            or origin.username is not None or origin.password is not None
+            or origin.path not in ("", "/") or origin.query or origin.fragment
+            or any(c.isspace() for c in value)):
+        raise ValueError("rust_public_origin_invalid")
+    host = origin.hostname.encode("idna").decode("ascii")
+    if ":" in host:
+        host = f"[{host}]"
+    if origin.port is not None and origin.port != (443 if origin.scheme == "https" else 80):
+        host = f"{host}:{origin.port}"
+    return f"{origin.scheme}://{host}"
+
+
+def mcp_ready(port: int, origin: str, timeout: float) -> bool:
+    # Connect to this listener only, but exercise the canonical Host/Origin.
+    # This generated unit has no --auth-config; don't mint or forward a token.
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        connection.request("POST", "/mcp", json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "herder-rollout-readiness", "version": "1"}},
+        }), {"Host": urlsplit(origin).netloc, "Origin": origin,
+             "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+        response = connection.getresponse()
+        if response.status != 200:
+            return False
+        result = json.loads(response.read(65537))
+        payload = result.get("result") if isinstance(result, dict) else None
+        return (isinstance(payload, dict) and result.get("id") == 1
+                and result.get("jsonrpc") == "2.0" and "error" not in result
+                and isinstance(payload.get("protocolVersion"), str)
+                and isinstance(payload.get("serverInfo"), dict))
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def active_generation(unit: str, binary: Path) -> tuple[int, str] | None:
+    result = subprocess.run(
+        ["systemctl", "--user", "show", unit, "-p", "ActiveState", "-p", "MainPID",
+         "-p", "InvocationID"], capture_output=True, text=True, check=False, timeout=3,
+    )
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    pid, invocation = fields.get("MainPID", ""), fields.get("InvocationID", "")
+    if (result.returncode == 0 and fields.get("ActiveState") == "active"
+            and pid.isdecimal() and int(pid) > 0 and invocation
+            and process_binary(pid) == str(binary.resolve())):
+        return int(pid), invocation
+    return None
+
+
+def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
+                         binary: Path, binary_digest: str) -> tuple[bytes, bytes, int, str]:
+    receipt = json.loads((catalog / "ci-receipts" / f"{previous}.rust.json").read_text())
+    backup = catalog / "rollback" / f"{sha}-before-{previous[:8]}"
+    if (receipt.get("state") != "completed" or receipt.get("sha") != previous
+            or receipt.get("backup") != str(backup)):
+        raise ValueError("rollback_snapshot_invalid")
+    config = (backup / "node-config.json").read_bytes()
+    parsed = json.loads(config)
+    if (parsed.get("sourceSha") != sha or parsed.get("runtime") != "rust-http"
+            or parsed.get("unit") != unit or parsed.get("binary") != str(binary)
+            or parsed.get("binarySha256") != binary_digest
+            or (backup / "current-target").read_text().rstrip("\n") != str(binary.parent)):
+        raise ValueError("rollback_snapshot_invalid")
+    command = (backup / "zzzz-rust-runtime.conf").read_bytes()
+    port, origin = launch_endpoint(command, binary)
+    if port != parsed.get("port"):
+        raise ValueError("rollback_snapshot_invalid")
+    return config, command, port, origin
+
+
+def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
-    current = json.loads((catalog / "node-config.json").read_text()).get("sourceSha")
-    if current != args.previous_sha:
-        raise ValueError("current_release_changed")
-    release, manifest = candidate(catalog, args.sha)
     state = paths(catalog, args.unit)
-    state["dropin"].parent.mkdir(parents=True, exist_ok=True)
     old_config = state["config"].read_bytes()
+    current = json.loads(old_config)
+    if (not re.fullmatch(r"[a-f0-9]{40}", args.previous_sha)
+            or current.get("sourceSha") != args.previous_sha):
+        raise ValueError("current_release_changed")
+    if args.sha == args.previous_sha:
+        raise ValueError("rust_candidate_already_current")
+    release, manifest = candidate(catalog, args.sha)
+    binary = release / "herder-http"
     old_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
     old_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
+    if old_link is None and state["current"].exists():
+        raise ValueError("rust_current_link_invalid")
+    if args.rollback:
+        config, command, port, public_origin = restoration_snapshot(
+            catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
+        )
+    else:
+        gate.candidate_descends_from(args.previous_sha, args.sha)
+        public_origin = args.public_origin
+        if public_origin is None and current.get("runtime") == "rust-http":
+            if old_dropin is None or not isinstance(current.get("binary"), str):
+                raise ValueError("rust_launch_snapshot_invalid")
+            _, public_origin = launch_endpoint(old_dropin, Path(current["binary"]))
+        port = args.port
+        public_origin = canonical_origin(public_origin or f"http://127.0.0.1:{port}")
+        command = render_service_command(
+            binary, port, args.owner_profiles or DEFAULT_OWNER_PROFILES, args.web_root, public_origin,
+        )
+        launch_endpoint(command, binary)
+        config = (json.dumps({
+            "sourceSha": args.sha, "runtime": "rust-http", "binary": str(binary),
+            "binarySha256": manifest["binary_sha256"], "unit": args.unit, "port": port,
+        }, sort_keys=True) + "\n").encode()
+    state["dropin"].parent.mkdir(parents=True, exist_ok=True)
     backup = catalog / "rollback" / f"{args.previous_sha}-before-{args.sha[:8]}"
-    backup.mkdir(parents=True, exist_ok=True)
-    (backup / "node-config.json").write_bytes(old_config)
-    if old_dropin is not None:
-        (backup / "zzzz-rust-runtime.conf").write_bytes(old_dropin)
-    if old_link is not None:
-        (backup / "current-target").write_text(old_link + "\n")
-    profiles = args.owner_profiles or DEFAULT_OWNER_PROFILES
-    public_origin = args.public_origin or f"http://127.0.0.1:{args.port}"
-    command = render_service_command(
-        release / "herder-http", args.port, profiles, args.web_root, public_origin
-    )
-    new_config = {
-        "sourceSha": args.sha,
-        "runtime": "rust-http",
-        "binary": str(release / "herder-http"),
-        "binarySha256": manifest["binary_sha256"],
-        "unit": args.unit,
-        "port": args.port,
-    }
+    backup.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name, value in {
+        "node-config.json": old_config, "zzzz-rust-runtime.conf": old_dropin,
+        "current-target": (old_link + "\n").encode() if old_link is not None else None,
+    }.items():
+        path = backup / name
+        if path.exists():
+            if value is None or path.read_bytes() != value:
+                raise ValueError("rollback_backup_conflict")
+        elif value is not None:
+            write_atomic(path, value)
+    gate.compare_revision(state["config"], args.previous_sha)
+    if state["config"].read_bytes() != old_config:
+        raise ValueError("current_release_changed")
     try:
         write_atomic(state["dropin"], command, 0o600)
-        write_atomic(state["config"], (json.dumps(new_config, sort_keys=True) + "\n").encode())
+        write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
         temporary_link.symlink_to(release)
         os.replace(temporary_link, state["current"])
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        gate.check()
         subprocess.run(shlex.split(args.restart_cmd), check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            active = subprocess.run(["systemctl", "--user", "show", args.unit, "-p", "ActiveState", "--value"], capture_output=True, text=True, check=False)
-            pid = subprocess.run(["systemctl", "--user", "show", args.unit, "-p", "MainPID", "--value"], capture_output=True, text=True, check=False).stdout.strip()
-            if active.stdout.strip() == "active" and pid and process_binary(pid) == str((release / "herder-http").resolve()):
-                result = {"state": "completed", "runtime": "rust-http", "sha": args.sha, "pid": int(pid), "binary_sha256": manifest["binary_sha256"], "backup": str(backup)}
+            generation = active_generation(args.unit, binary)
+            if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())))
+                    and active_generation(args.unit, binary) == generation):
+                if state["config"].read_bytes() != config or state["current"].resolve() != release:
+                    raise ValueError("current_release_changed")
+                gate.compare_revision(state["config"], args.sha)
+                if (active_generation(args.unit, binary) != generation
+                        or state["config"].read_bytes() != config or state["current"].resolve() != release):
+                    raise ValueError("rust_runtime_generation_changed")
+                result = {"state": "completed", "runtime": "rust-http", "sha": args.sha,
+                          "pid": generation[0], "invocation": generation[1], "mcpReady": True,
+                          "binary_sha256": manifest["binary_sha256"], "backup": str(backup)}
                 (catalog / "ci-receipts").mkdir(exist_ok=True)
-                (catalog / "ci-receipts" / f"{args.sha}.rust.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+                write_atomic(catalog / "ci-receipts" / f"{args.sha}.rust.json",
+                             (json.dumps(result, indent=2, sort_keys=True) + "\n").encode())
                 return result
             time.sleep(.5)
         raise ValueError("rust_runtime_readback_timeout")
     except Exception:
+        gate.compare_cleanup_revision(state["config"], (args.previous_sha, args.sha))
+        observed_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
+        observed_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
+        if (state["config"].read_bytes() not in (old_config, config)
+                or observed_dropin not in (old_dropin, command)
+                or observed_link not in (old_link, str(release))
+                or (observed_link is None and state["current"].exists())):
+            raise RuntimeError("rust_rollback_state_changed")
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:
@@ -147,6 +279,8 @@ def apply(args: argparse.Namespace) -> dict[str, object]:
             temporary_link = catalog / f".current-rollback-{os.getpid()}"
             temporary_link.symlink_to(old_link)
             os.replace(temporary_link, state["current"])
+        else:
+            state["current"].unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
         subprocess.run(shlex.split(args.restart_cmd), check=False)
         raise
@@ -164,20 +298,21 @@ def main() -> int:
     parser.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
     parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")
+    parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if not args.apply:
         print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
         return 0
     target = {"fleetDir": str(args.fleet_dir.expanduser().resolve()), "unit": args.unit}
-    with ReleaseGate(str(args.release_proof), target=target):
-        print(json.dumps(apply(args), sort_keys=True))
+    with ReleaseGate(str(args.release_proof), target=target) as gate:
+        print(json.dumps(apply(args, gate), sort_keys=True))
     return 0
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(json.dumps({"state": "failed", "error": str(error)}))
         raise SystemExit(1)
