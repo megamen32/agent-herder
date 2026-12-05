@@ -1,5 +1,5 @@
 //! Native MCP stdio boundary. The default server has no application attached.
-use std::{borrow::Cow, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 use crate::{
     auth::identity::{
@@ -317,21 +317,37 @@ impl NativeServer {
 }
 
 fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
-    if !ctx
-        .meta
-        .missing_required_keys(&ProtocolVersion::V_2026_07_28)
-        .is_empty()
-    {
-        return Err(ErrorData::invalid_params(
-            "request metadata requires protocolVersion and clientCapabilities",
-            None,
-        ));
-    }
-    if ctx.meta.protocol_version() != Some(ProtocolVersion::V_2026_07_28) {
-        return Err(ErrorData::invalid_params(
-            "unsupported protocol version",
-            None,
-        ));
+    match ctx.meta.protocol_version() {
+        // The inline contract exists for 2026-07-28 only.
+        Some(version) if version == ProtocolVersion::V_2026_07_28 => {
+            if !ctx
+                .meta
+                .missing_required_keys(&ProtocolVersion::V_2026_07_28)
+                .is_empty()
+            {
+                return Err(ErrorData::invalid_params(
+                    "request metadata requires protocolVersion and clientCapabilities",
+                    None,
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(ErrorData::invalid_params(
+                "unsupported protocol version",
+                None,
+            ));
+        }
+        // An older revision is negotiated by initialize or named by
+        // MCP-Protocol-Version; it carries no inline metadata.
+        None if ctx
+            .protocol_version()
+            .is_some_and(|version| version.has_initialize()) => {}
+        None => {
+            return Err(ErrorData::invalid_params(
+                "request metadata requires protocolVersion and clientCapabilities",
+                None,
+            ));
+        }
     }
     Ok(())
 }
@@ -386,9 +402,6 @@ impl ServerHandler for NativeServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
             Implementation::new("agent-herder", env!("CARGO_PKG_VERSION")),
         )
-    }
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(&[ProtocolVersion::V_2026_07_28])
     }
     fn get_tool(&self, name: &str) -> Option<Tool> {
         tools().into_iter().find(|tool| tool.name == name)
@@ -752,6 +765,80 @@ mod wire_tests {
             }
         }
         assert_eq!(app.0.load(Ordering::SeqCst), 1);
+        drop(write);
+        drop(lines);
+        task.await.unwrap();
+    }
+
+    async fn wire_exchange(
+        write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+        message: &Value,
+    ) -> Value {
+        write
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_initialize_handshake_negotiates_a_revision_and_serves_without_inline_metadata()
+    {
+        let app = Arc::new(FakeApp(AtomicUsize::new(0)));
+        let server = NativeServer::with_application(Caller::Unknown, app.clone());
+        let (client, io) = tokio::io::duplex(65536);
+        let task =
+            tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"legacy-client","version":"1"}}});
+        let response = wire_exchange(&mut write, &mut lines, &initialize).await;
+        assert_eq!(
+            response["result"]["protocolVersion"], "2025-06-18",
+            "{response}"
+        );
+        assert!(
+            response["result"]["capabilities"]["tools"].is_object(),
+            "{response}"
+        );
+        write
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .unwrap();
+        let listing = wire_exchange(
+            &mut write,
+            &mut lines,
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+        )
+        .await;
+        let names: Vec<&str> = listing["result"]["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            ["discover", "sessions", "create", "deliver"]
+                .iter()
+                .all(|name| names.contains(name)),
+            "{listing}"
+        );
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover","arguments":{"action":"nodes"}}});
+        let response = wire_exchange(&mut write, &mut lines, &call).await;
+        assert_eq!(
+            response["result"]["structuredContent"]["fake"], "read",
+            "{response}"
+        );
+        assert_eq!(app.0.load(Ordering::SeqCst), 1);
+        // The inline contract exists for 2026-07-28 only: an older revision
+        // declared in _meta is not a lifecycle this server answers.
+        let inline = json!({"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-06-18","io.modelcontextprotocol/clientCapabilities":{}}}});
+        let response = wire_exchange(&mut write, &mut lines, &inline).await;
+        assert_eq!(response["error"]["code"], -32602, "{response}");
         drop(write);
         drop(lines);
         task.await.unwrap();
