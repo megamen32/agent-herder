@@ -34,6 +34,7 @@ pub mod application {
     pub mod claude_web_parent;
     pub mod codex_cloud;
     pub mod completion_message;
+    pub mod cadence;
     pub mod completion;
     pub mod delivery_keys;
     pub mod interface_quota;

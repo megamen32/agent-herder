@@ -1292,7 +1292,9 @@ async function main() {
       return verdict.settled === "timeout" ? "closed" : "already_answered";
     });
   const cadence = createCadenceRuntime(adapters, processSupervisor, join(autopilotStateDir, "cadence.json"));
-  const stopCadence = cadence.start(error => console.error("[agent-herder] cadence:", error));
+  const stopCadence = process.env.AGENT_HERDER_CADENCE_OWNER === "rust"
+    ? () => {}
+    : cadence.start(error => console.error("[agent-herder] cadence:", error));
   process.once("exit", stopCadence);
   const stopResumeAfter = await resumeAfterRuntime.start();
   await resumePendingProjectIntegrations(input => resumeAfterRuntime.service.register(input));
