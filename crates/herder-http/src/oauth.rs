@@ -26,7 +26,8 @@ const ACCESS_TTL: u64 = 15 * 60;
 const REFRESH_TTL: u64 = 30 * 24 * 60 * 60;
 const CODE_TTL: u64 = 120;
 const TRANSACTION_TTL: u64 = 600;
-const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
+const LOCAL_ACCESS_TTL: u64 = 365 * 24 * 60 * 60;
+const OWNER_SSO_CHECK: &str = "http://127.0.0.1:18991/check";
 
 #[derive(Clone)]
 pub struct OAuthService {
@@ -35,6 +36,7 @@ pub struct OAuthService {
     resource: String,
     state: Arc<Mutex<Option<Store>>>,
     operation: Arc<Mutex<()>>,
+    owner_subject: Arc<Mutex<String>>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -117,6 +119,9 @@ struct RegisterForm {
     redirect_uris: Vec<String>,
     client_name: Option<String>,
     token_endpoint_auth_method: Option<String>,
+    grant_types: Option<Vec<String>>,
+    response_types: Option<Vec<String>>,
+    application_type: Option<String>,
 }
 #[derive(Deserialize)]
 struct TokenForm {
@@ -143,6 +148,7 @@ impl OAuthService {
             resource,
             state: Arc::new(Mutex::new(None)),
             operation: Arc::new(Mutex::new(())),
+            owner_subject: Arc::new(Mutex::new("agent-herder-owner".into())),
         }
     }
     pub fn issuer(&self) -> &str {
@@ -150,6 +156,9 @@ impl OAuthService {
     }
     pub fn resource(&self) -> &str {
         &self.resource
+    }
+    pub async fn set_owner_subject(&self, subject: String) {
+        *self.owner_subject.lock().await = subject;
     }
     pub fn routes(self: Arc<Self>) -> Router {
         Router::new()
@@ -202,21 +211,32 @@ impl OAuthService {
     async fn register_client(&self, form: RegisterForm) -> Result<Value, String> {
         let _operation = self.operation.lock().await;
         if form.redirect_uris.len() != 1
-            || form.redirect_uris[0] != CHATGPT_REDIRECT
+            || !allowed_redirect_uri(&form.redirect_uris[0])
             || form
                 .token_endpoint_auth_method
                 .as_deref()
                 .is_some_and(|v| v != "none")
+            || form.grant_types.as_deref().is_some_and(|v| {
+                v.len() != 2
+                    || !v.iter().any(|item| item == "authorization_code")
+                    || !v.iter().any(|item| item == "refresh_token")
+            })
+            || form
+                .response_types
+                .as_deref()
+                .is_some_and(|v| v != ["code"])
+            || form.application_type.as_deref().is_some_and(|v| v != "web")
         {
             return Err("invalid_client_metadata".into());
         }
+        let redirect_uri = form.redirect_uris[0].clone();
         let mut state = self.load().await?;
         let client = Client {
             client_id: format!("ahc_{}", random_token()),
             client_name: form
                 .client_name
                 .unwrap_or_else(|| "ChatGPT custom MCP".into()),
-            redirect_uri: CHATGPT_REDIRECT.into(),
+            redirect_uri,
             created_at: now(),
         };
         state.clients.push(client.clone());
@@ -228,7 +248,7 @@ impl OAuthService {
     async fn begin(&self, q: AuthorizeQuery, headers: &HeaderMap) -> Result<String, String> {
         let _operation = self.operation.lock().await;
         if q.response_type != "code"
-            || q.redirect_uri != CHATGPT_REDIRECT
+            || !allowed_redirect_uri(&q.redirect_uri)
             || q.code_challenge_method != "S256"
             || q.code_challenge.len() != 43
             || q.resource != self.resource
@@ -237,25 +257,7 @@ impl OAuthService {
             return Err("invalid_request".into());
         }
         let scopes = scopes(q.scope.as_deref())?;
-        let owner = headers
-            .get(header::COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .filter(|v| !v.is_empty())
-            .ok_or("owner_sso_required")?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(3))
-            .build()
-            .map_err(|_| "owner_sso_unavailable")?;
-        let response = client
-            .get("http://127.0.0.1:18991/check")
-            .header(header::COOKIE, owner)
-            .send()
-            .await
-            .map_err(|_| "owner_sso_unavailable")?;
-        if response.status() != StatusCode::NO_CONTENT {
-            return Err("owner_sso_required".into());
-        }
+        self.check_owner(headers).await?;
         let mut state = self.load().await?;
         let client_row = state
             .clients
@@ -276,31 +278,42 @@ impl OAuthService {
         self.save(state).await?;
         Ok(transaction)
     }
-    async fn approve(
-        &self,
-        form: HashMap<String, String>,
-        headers: &HeaderMap,
-    ) -> Result<String, String> {
-        let _operation = self.operation.lock().await;
+    async fn check_owner(&self, headers: &HeaderMap) -> Result<(), String> {
         let owner = headers
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok())
             .filter(|v| !v.is_empty())
             .ok_or("owner_sso_required")?;
+        let endpoint =
+            std::env::var("AGENT_HERDER_SSO_CHECK_URL").unwrap_or_else(|_| OWNER_SSO_CHECK.into());
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(3))
             .build()
             .map_err(|_| "owner_sso_unavailable")?;
         let response = client
-            .get("http://127.0.0.1:18991/check")
+            .get(endpoint)
             .header(header::COOKIE, owner)
             .send()
             .await
             .map_err(|_| "owner_sso_unavailable")?;
-        if response.status() != StatusCode::NO_CONTENT {
+        let identity = response
+            .headers()
+            .get("X-GPTAdmin-User")
+            .and_then(|value| value.to_str().ok());
+        let expected = self.owner_subject.lock().await;
+        if response.status() != StatusCode::NO_CONTENT || identity != Some(expected.as_str()) {
             return Err("owner_sso_required".into());
         }
+        Ok(())
+    }
+    async fn approve(
+        &self,
+        form: HashMap<String, String>,
+        headers: &HeaderMap,
+    ) -> Result<(String, String), String> {
+        let _operation = self.operation.lock().await;
+        self.check_owner(headers).await?;
         let transaction = form
             .get("transaction")
             .ok_or("invalid_authorization_transaction")?;
@@ -326,6 +339,8 @@ impl OAuthService {
             })
             .ok_or("invalid_authorization_transaction")?;
         let tx = state.transactions.remove(row);
+        let redirect_uri = tx.redirect_uri.clone();
+        let subject = self.owner_subject.lock().await.clone();
         let code = random_token();
         state.codes.push(Code {
             hash: hash(&code),
@@ -334,11 +349,11 @@ impl OAuthService {
             challenge: tx.challenge,
             resource: tx.resource,
             scopes: tx.scopes,
-            subject: "agent-herder-owner".into(),
+            subject,
             expires_at: now() + CODE_TTL,
         });
         self.save(state).await?;
-        Ok(code)
+        Ok((code, redirect_uri))
     }
     async fn exchange(&self, form: TokenForm) -> Result<Value, String> {
         let _operation = self.operation.lock().await;
@@ -480,6 +495,30 @@ impl OAuthService {
             })
             .is_some()
     }
+
+    pub async fn issue_local_token(&self, subject: &str) -> Result<String, String> {
+        let _operation = self.operation.lock().await;
+        let mut state = self.load().await?;
+        let grant = Grant {
+            id: Uuid::new_v4().to_string(),
+            client_id: "local-token".into(),
+            subject: subject.into(),
+            issuer: self.issuer.clone(),
+            audience: self.resource.clone(),
+            scopes: vec![OWNER_SCOPE.into()],
+            revoked: false,
+        };
+        let access = random_token();
+        state.grants.push(grant.clone());
+        state.access.push(Token {
+            hash: hash(&access),
+            grant_id: grant.id,
+            expires_at: now() + LOCAL_ACCESS_TTL,
+            revoked: false,
+        });
+        self.save(state).await?;
+        Ok(access)
+    }
 }
 
 async fn as_metadata(State(service): State<Arc<OAuthService>>) -> Json<Value> {
@@ -503,7 +542,17 @@ async fn authorize(
 ) -> Response {
     let client_id = query.client_id.clone();
     let state_value = query.state.clone();
-    match service.begin(query, &headers).await { Ok(transaction) => Html(format!("<html><body><h1>Connect Agent Herder</h1><form method=\"post\" action=\"/oauth/consent\"><input type=\"hidden\" name=\"transaction\" value=\"{transaction}\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{CHATGPT_REDIRECT}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><button>Allow</button></form></body></html>", html_escape(&client_id), html_escape(&state_value))).into_response(), Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response() }
+    let redirect_uri = query.redirect_uri.clone();
+    match service.begin(query, &headers).await {
+        Ok(transaction) => Html(format!(
+            "<html><body><h1>Connect Agent Herder</h1><form method=\"post\" action=\"/oauth/consent\"><input type=\"hidden\" name=\"transaction\" value=\"{transaction}\"><input type=\"hidden\" name=\"client_id\" value=\"{}\"><input type=\"hidden\" name=\"redirect_uri\" value=\"{}\"><input type=\"hidden\" name=\"state\" value=\"{}\"><button>Allow</button></form></body></html>",
+            html_escape(&client_id),
+            html_escape(&redirect_uri),
+            html_escape(&state_value),
+        ))
+        .into_response(),
+        Err(error) => oauth_error(error),
+    }
 }
 async fn consent(
     State(service): State<Arc<OAuthService>>,
@@ -511,15 +560,21 @@ async fn consent(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     match service.approve(form.clone(), &headers).await {
-        Ok(code) => {
-            let location = format!(
-                "{}?code={code}&state={}",
-                CHATGPT_REDIRECT,
-                form.get("state").cloned().unwrap_or_default()
-            );
-            Redirect::temporary(&location).into_response()
+        Ok((code, redirect_uri)) => {
+            let Some(state) = form.get("state") else {
+                return oauth_error("invalid_authorization_transaction".into());
+            };
+            let Ok(mut location) = reqwest::Url::parse(&redirect_uri) else {
+                return oauth_error("invalid_authorization_transaction".into());
+            };
+            location
+                .query_pairs_mut()
+                .append_pair("code", &code)
+                .append_pair("state", state)
+                .append_pair("iss", service.issuer());
+            Redirect::temporary(location.as_str()).into_response()
         }
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
+        Err(error) => oauth_error(error),
     }
 }
 async fn token(State(service): State<Arc<OAuthService>>, Form(form): Form<TokenForm>) -> Response {
@@ -534,6 +589,15 @@ async fn token(State(service): State<Arc<OAuthService>>, Form(form): Form<TokenF
         Ok(value) => Json(value).into_response(),
         Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
     }
+}
+
+fn oauth_error(error: String) -> Response {
+    let status = match error.as_str() {
+        "owner_sso_required" => StatusCode::UNAUTHORIZED,
+        "owner_sso_unavailable" => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (status, Json(json!({"error":error}))).into_response()
 }
 async fn revoke(
     State(service): State<Arc<OAuthService>>,
@@ -587,6 +651,24 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+
+fn allowed_redirect_uri(value: &str) -> bool {
+    let Ok(uri) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    if uri.username() != "" || uri.password().is_some() || uri.fragment().is_some() {
+        return false;
+    }
+    match uri.scheme() {
+        "https" => uri.host_str().is_some(),
+        "http" => matches!(
+            uri.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        ),
+        _ => false,
+    }
+}
+
 fn random_token() -> String {
     let bytes = *Uuid::new_v4().as_bytes();
     URL_SAFE_NO_PAD.encode([bytes, *Uuid::new_v4().as_bytes()].concat())
@@ -641,6 +723,8 @@ fn html_escape(value: &str) -> String {
 mod tests {
     use super::*;
 
+    const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
+
     #[tokio::test]
     async fn pkce_exchange_persists_and_refresh_replay_revokes_grant() {
         let root = tempfile::tempdir().unwrap();
@@ -654,6 +738,9 @@ mod tests {
                 redirect_uris: vec![CHATGPT_REDIRECT.into()],
                 client_name: Some("test".into()),
                 token_endpoint_auth_method: Some("none".into()),
+                grant_types: None,
+                response_types: None,
+                application_type: None,
             })
             .await
             .unwrap();

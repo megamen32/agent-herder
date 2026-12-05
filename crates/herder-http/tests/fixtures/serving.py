@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.parse
 
 binary, mode, directory = sys.argv[1:]
 root = Path(directory)
@@ -33,7 +35,7 @@ def record(text):
 
 
 @contextlib.contextmanager
-def launcher(config, extra=()):
+def launcher(config, extra=(), sso=False):
     args = [binary, "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile), *extra]
     if config:
         path = root/"auth.json"
@@ -41,7 +43,28 @@ def launcher(config, extra=()):
         args += ["--auth-config", str(path)]
     if os.getenv("HX_HTTP_WEB_ROOT"):
         args += ["--web-root", os.environ["HX_HTTP_WEB_ROOT"]]
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as child:
+    sso_server = None
+    sso_thread = None
+    environment = os.environ.copy()
+    if sso:
+        class SsoHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != "/check":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(204)
+                self.send_header("X-GPTAdmin-User", "test-owner" if self.headers.get("Cookie") == "owner=1" else "foreign")
+                self.end_headers()
+
+        sso_server = ThreadingHTTPServer(("127.0.0.1", 0), SsoHandler)
+        sso_thread = threading.Thread(target=sso_server.serve_forever, daemon=True)
+        sso_thread.start()
+        environment["AGENT_HERDER_SSO_CHECK_URL"] = f"http://127.0.0.1:{sso_server.server_port}/check"
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment) as child:
         try:
             assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
             line = child.stderr.readline().strip()
@@ -51,6 +74,10 @@ def launcher(config, extra=()):
             child.terminate()
             out, err = child.communicate(timeout=10)
             record(out + err)
+    if sso_server is not None:
+        sso_server.shutdown()
+        sso_server.server_close()
+        sso_thread.join(timeout=5)
 
 
 def snapshot():
@@ -78,6 +105,18 @@ def curl(base, path, label, expected, headers=(), data=None, source=None):
         record("Store and adapter journal unchanged. SQL dump SHA256 "+before[0].hex())
         assert json.loads(body)["effect"] == "none"
     return json.loads(body) if body else None
+
+
+def http_call(base, method, path, headers=(), body=b""):
+    parsed = base.removeprefix("http://")
+    host, _, port = parsed.partition(":")
+    connection = http.client.HTTPConnection(host, int(port), timeout=25)
+    try:
+        connection.request(method, path, body=body, headers=dict(headers))
+        response = connection.getresponse()
+        return response.status, dict(response.getheaders()), response.read()
+    finally:
+        connection.close()
 
 
 def tool(base, name, args, label=None, expected=200, headers=(), source=None, tool_error=False):
@@ -226,7 +265,77 @@ def oidc():
         http.shutdown();http.server_close()
 
 
-{"none":serving,"forward-auth":forward,"oidc":oidc}[mode]()
+def oauth_lock():
+    origin = "https://agent.bezrabotnyi.com"
+    metadata_path = "/.well-known/oauth-protected-resource/mcp"
+    register_headers = [("Content-Type", "application/json"), ("Accept", "application/json")]
+
+    with launcher(None, ("--public-origin", origin), sso=True) as base:
+        def request(method, path, headers=(), body=b""):
+            return http_call(base, method, path, headers, body)
+
+        for path in ("/.well-known/oauth-protected-resource", metadata_path):
+            status, _, body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
+            assert status == 200 and json.loads(body)["resource"] == origin + "/mcp", (path, status, body)
+
+        mcp_headers = (("Host", "agent.bezrabotnyi.com"), ("Accept", "application/json, text/event-stream"),
+                       ("Content-Type", "application/json"), ("MCP-Protocol-Version", "2026-07-28"),
+                       ("Mcp-Method", "tools/list"))
+        status, response_headers, _ = request("POST", "/mcp", mcp_headers,
+                                              b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
+        assert status == 401, status
+        challenge = next((value for key, value in response_headers.items() if key.lower() == "www-authenticate"), None)
+        assert challenge == f'Bearer resource_metadata="{origin}{metadata_path}"', response_headers
+
+        def register(redirect):
+            payload = json.dumps({"client_name": "fixture", "redirect_uris": [redirect],
+                                  "token_endpoint_auth_method": "none",
+                                  "grant_types": ["authorization_code", "refresh_token"],
+                                  "response_types": ["code"], "application_type": "web"}).encode()
+            status, _, body = request("POST", "/oauth/register", register_headers, payload)
+            return status, json.loads(body) if body else {}
+
+        status, client = register("https://client.example/callback")
+        assert status == 201 and client["redirect_uris"] == ["https://client.example/callback"], client
+        status, loopback = register("http://127.0.0.1:43123/callback")
+        assert status == 201 and loopback["redirect_uris"] == ["http://127.0.0.1:43123/callback"], loopback
+        status, _ = register("javascript:alert(1)")
+        assert status == 400, status
+        status, _, _ = request("POST", "/oauth/register", (("Content-Type", "text/plain"),), b"{}")
+        assert status == 415, status
+
+        query = urllib.parse.urlencode({"client_id": client["client_id"],
+                                        "redirect_uri": client["redirect_uris"][0],
+                                        "response_type": "code", "code_challenge": "A" * 43,
+                                        "code_challenge_method": "S256", "resource": origin + "/mcp",
+                                        "state": "fixture-state", "scope": "agent-herder:owner"})
+        status, _, _ = request("GET", "/oauth/authorize?" + query, (("Host", "agent.bezrabotnyi.com"),))
+        assert status == 401, status
+        status, _, _ = request("GET", "/oauth/authorize?" + query,
+                               (("Host", "agent.bezrabotnyi.com"), ("Cookie", "foreign=1")))
+        assert status == 401, status
+        form = urllib.parse.urlencode({"transaction": "invalid", "client_id": client["client_id"],
+                                       "redirect_uri": client["redirect_uris"][0],
+                                       "state": "fixture-state"}).encode()
+        form_headers = (("Content-Type", "application/x-www-form-urlencoded"),)
+        status, _, _ = request("POST", "/oauth/consent", form_headers, form)
+        assert status == 401, status
+        status, _, _ = request("POST", "/oauth/consent", form_headers + (("Cookie", "foreign=1"),), form)
+        assert status == 401, status
+        token_form = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client["client_id"],
+                                             "code": "bogus", "redirect_uri": client["redirect_uris"][0],
+                                             "code_verifier": "bogus", "resource": origin + "/mcp"}).encode()
+        status, _, _ = request("POST", "/oauth/token", form_headers, token_form)
+        assert status == 400, status
+
+        with launcher(None) as unlocked:
+            for path in ("/api/models", "/api/events", "/api/fleet/hosts"):
+                unlocked_status, _, unlocked_body = http_call(unlocked, "GET", path)
+                locked_status, _, locked_body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
+                assert locked_status == unlocked_status and locked_status != 401, (path, locked_status, unlocked_status)
+
+
+{"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock}[mode]()
 record("Checked response bodies and launcher stdout/stderr for fixture tokens and secret marker.")
 if artifact:
     (Path(artifact)/(mode+".txt")).write_text("\n".join(filter(None,transcript))+"\n")

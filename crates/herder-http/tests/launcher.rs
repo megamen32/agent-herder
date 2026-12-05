@@ -77,3 +77,7 @@ fn forward_auth_trusted_peer_and_owner() {
 fn oidc_claims_rotation_discovery_and_metadata() {
     scenario("oidc")
 }
+#[test]
+fn oauth_lock_challenge_registration_identity_and_panel_scope() {
+    scenario("oauth-lock")
+}
