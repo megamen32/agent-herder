@@ -13,6 +13,7 @@ use crate::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
+use futures_util::stream::{self, StreamExt};
 use rmcp::model::CallToolResult;
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
@@ -130,17 +132,31 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
 //   times; compilation and the script itself have no time limit, so never loop forever.
+// Cancelling a run marks it cancelled and skips its remaining steps; it does not stop a child
+//   session that an agent() call already started.
+// Reading outside the sandbox:
+// - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
+//   reads, the host assembles every git argument, and one call is limited to 20 s.
+// Built-in examples, source included in `workflow get`: example.lead-branch-debt.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
 
 fn builtin_workflows() -> Vec<WorkflowDefinition> {
-    vec![WorkflowDefinition {
-        name: format!("{BUILTIN_PREFIX}api"),
-        source: format!(
-            "{API_NOTES}\n{FACADE_DTS}\nexport default async function main() {{\n  return \"Workflow sandbox API: read the declarations and notes in this source.\";\n}}"
-        ),
-        triggers: None,
-        builtin: true,
-    }]
+    vec![
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}api"),
+            source: format!(
+                "{API_NOTES}\n{FACADE_DTS}\nexport default async function main() {{\n  return \"Workflow sandbox API: read the declarations and notes in this source.\";\n}}"
+            ),
+            triggers: None,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}lead-branch-debt"),
+            source: include_str!("../workflows/lead-branch-debt.ts").into(),
+            triggers: None,
+            builtin: true,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -426,6 +442,33 @@ declare function phase(value: string): Promise<null>;
 declare function retry<T>(count: number, fn: (attempt: number) => Promise<T>): Promise<T>;
 /** Return the first result; rethrows the last error when every function fails. */
 declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
+/** Read-only git for one repository on this host; the host assembles every git argument. `branches` lists the local and remote-tracking branches whose tip is not an ancestor of `main` (default "main"). Rejects when the path is not a repository or the branch is missing. One call is limited to 20 s. */
+declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
+interface GitBranches {
+  repo: string;
+  main: string;
+  main_commit: string;
+  branches: GitBranch[];
+  summary: string;
+}
+interface GitBranch {
+  branch: string;
+  remote: boolean;
+  /** Calendar days between the last commit of the branch and today, local time. */
+  age_days: number;
+  /** Date of the last commit of the branch, local time. */
+  committed: string;
+  /** Last commit time of the branch in seconds since the Unix epoch. */
+  committed_at: number;
+  /** Commits reachable from the branch but not from main. */
+  outside_main: number;
+  /** Of those, commits other than merges whose patch does not exist on main; the rule of `git cherry`. */
+  unique: number;
+  /** Of those, commits whose patch already exists on main: what a squash merge leaves behind. */
+  equivalent: number;
+  /** Directory of the worktree holding the local branch, when there is one. */
+  worktree_path: string | null;
+}
 "#;
 
 const TYPESCRIPT_DRIVER: &str = r#"
@@ -1078,7 +1121,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "mcp" | "deliver" | "callback" => {
+                            "mcp" | "deliver" | "callback" | "git" => {
                                 if self.is_cancelling(&id) {
                                     self.cancel(&id);
                                     return;
@@ -1162,6 +1205,22 @@ impl WorkflowApplication {
                     .as_ref()
                     .ok_or_else(|| "cloud callback is unavailable".to_owned())?;
                 callback.send(session_ref, message, &call.key)
+            }
+            "git" => {
+                let path = call.args["path"]
+                    .as_str()
+                    .ok_or_else(|| "git path is required".to_owned())?;
+                let main = call.args["main"].as_str().unwrap_or("main");
+                match call.args["op"].as_str() {
+                    Some("branches") => {
+                        match tokio::time::timeout(GIT_TIMEOUT, git_branches(path, main)).await {
+                            Ok(report) => report,
+                            Err(_) => Err("git branches timed out after 20 s".to_owned()),
+                        }
+                    }
+                    Some(other) => Err(format!("git operation '{other}' is not supported")),
+                    None => Err("git op is required".to_owned()),
+                }
             }
             _ => Err("unsupported immediate workflow call".into()),
         }
@@ -1443,6 +1502,311 @@ fn digest(value: &[u8]) -> String {
         .collect()
 }
 
+/// One sandbox `git()` call is bounded in time; every git argument is assembled by the host.
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
+// Ref and worktree listings grow with the repository; the herder checkout needs tens of KiB.
+const GIT_LISTING_LIMIT: usize = 1024 * 1024;
+
+fn git_command(repo: &Path, args: &[&str]) -> tokio::process::Command {
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args([
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    // Dates are reported in local time: git and the host must agree on the zone.
+    if let Some(zone) = std::env::var_os("TZ") {
+        command.env("TZ", zone);
+    }
+    command
+}
+
+/// One read-only git command with bounded output. The caller bounds the whole call in time;
+/// dropping it kills the child.
+async fn git(repo: &Path, limit: usize, args: &[&str]) -> Result<String, String> {
+    let output = git_command(repo, args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("git could not start: {error}"))?;
+    if output.stdout.len() + output.stderr.len() > limit {
+        return Err(format!(
+            "git {} produced more than {} KiB",
+            args[0],
+            limit / 1024
+        ));
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned())
+}
+
+/// A branch or commit the sandbox may name: plain characters only, never an option or a range.
+fn valid_reference(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with(['.', '-', '/'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.ends_with('/')
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+}
+
+struct UnmergedBranch {
+    branch: String,
+    remote: bool,
+    committed_at: i64,
+    committed: String,
+    commit: String,
+}
+
+/// `outside_main`, `unique` and `equivalent` for one branch tip, each from a fixed git command.
+/// `git cherry` ignores merge commits, so `unique` and `equivalent` do not count them either.
+async fn branch_numbers(repo: &Path, main_commit: &str, commit: &str) -> Result<[u64; 3], String> {
+    let outside = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &["rev-list", "--count", &format!("{main_commit}..{commit}")],
+    )
+    .await?;
+    let plain = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &[
+            "rev-list",
+            "--count",
+            "--no-merges",
+            &format!("{main_commit}..{commit}"),
+        ],
+    )
+    .await?;
+    let fresh = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &[
+            "rev-list",
+            "--count",
+            "--no-merges",
+            "--cherry-pick",
+            "--right-only",
+            &format!("{main_commit}...{commit}"),
+        ],
+    )
+    .await?;
+    let count = |text: String| {
+        text.trim()
+            .parse::<u64>()
+            .map_err(|_| "git rev-list returned no count".to_owned())
+    };
+    let (outside, plain, fresh) = (count(outside)?, count(plain)?, count(fresh)?);
+    Ok([outside, fresh, plain.saturating_sub(fresh)])
+}
+
+/// Days since 1970-01-01 of a civil date.
+fn civil_day(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let day_of_year = (153 * month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+fn civil_day_of(date: &str) -> Option<i64> {
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    Some(civil_day(
+        year.parse().ok()?,
+        month.parse().ok()?,
+        day.parse().ok()?,
+    ))
+}
+
+/// Today's civil date in the process time zone, the zone git reports local dates in.
+fn today_local() -> Option<(i64, u32, u32)> {
+    // SAFETY: `localtime_r` writes only into the zeroed `tm` we own and reads the zone database.
+    unsafe {
+        let now = (unix_ms() / 1000) as libc::time_t;
+        let mut local: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut local).is_null() {
+            return None;
+        }
+        Some((
+            i64::from(local.tm_year + 1900),
+            (local.tm_mon + 1) as u32,
+            local.tm_mday as u32,
+        ))
+    }
+}
+
+/// Local and remote-tracking branches of one repository whose tip is not an ancestor of `main`.
+async fn git_branches(path: &str, main: &str) -> Result<Value, String> {
+    if !valid_reference(main) {
+        return Err(format!("main is not a valid branch name: {main}"));
+    }
+    let directory = Path::new(path);
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err(format!("path is not an existing directory: {path}"));
+    }
+    let repo = directory
+        .canonicalize()
+        .map_err(|error| format!("path is not readable: {path}: {error}"))?;
+    let resolved = git(
+        &repo,
+        GIT_OUTPUT_LIMIT,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{main}^{{commit}}"),
+        ],
+    )
+    .await;
+    let main_commit = match resolved {
+        Ok(commit) => commit,
+        Err(error) if error.contains("not a git repository") => {
+            return Err(format!("path is not a git repository: {}", repo.display()));
+        }
+        Err(_) => return Err(format!("branch {main} is not found in {}", repo.display())),
+    };
+    let listing = git(
+        &repo,
+        GIT_LISTING_LIMIT,
+        &[
+            "for-each-ref",
+            &format!("--no-merged={main_commit}"),
+            "--format=%(refname)%09%(committerdate:unix)%09%(committerdate:format-local:%Y-%m-%d)%09%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .await?;
+    let mut branches = Vec::new();
+    for line in listing.lines() {
+        let mut fields = line.split('\t');
+        let (Some(name), Some(committed_at), Some(committed), Some(commit)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // `origin/HEAD` only mirrors the default branch of the remote.
+        if name.ends_with("/HEAD") {
+            continue;
+        }
+        let (remote, branch) = match name.strip_prefix("refs/heads/") {
+            Some(branch) => (false, branch),
+            None => (true, name.strip_prefix("refs/remotes/").unwrap_or(name)),
+        };
+        branches.push(UnmergedBranch {
+            branch: branch.to_owned(),
+            remote,
+            committed_at: committed_at.parse().unwrap_or(0),
+            committed: committed.to_owned(),
+            commit: commit.to_owned(),
+        });
+    }
+    let (repo, main) = (repo.as_path(), main_commit.as_str());
+    // Eight branches at a time keep a large repository inside the call's time limit.
+    let counts: Vec<_> = branches
+        .iter()
+        .map(|branch| branch_numbers(repo, main, &branch.commit))
+        .collect();
+    let numbers: Vec<Result<[u64; 3], String>> = stream::iter(counts).buffered(8).collect().await;
+    let worktrees = git(
+        repo,
+        GIT_LISTING_LIMIT,
+        &["worktree", "list", "--porcelain"],
+    )
+    .await?;
+    let mut worktree_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut worktree = None;
+    for line in worktrees.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            worktree = Some(path.to_owned());
+        }
+        if let Some(branch) = line.strip_prefix("branch refs/heads/")
+            && let Some(path) = &worktree
+        {
+            worktree_of.insert(branch.to_owned(), path.clone());
+        }
+    }
+    let today = today_local().map(|(year, month, day)| civil_day(year, month, day));
+    let mut report = Vec::new();
+    let mut older_than_one_day = 0;
+    let mut squash_only = 0;
+    for (branch, numbers) in branches.into_iter().zip(numbers) {
+        let [outside_main, unique, equivalent] = numbers?;
+        let age_days = today
+            .zip(civil_day_of(&branch.committed))
+            .map_or(0, |(today, committed)| (today - committed).max(0));
+        older_than_one_day += u64::from(age_days > 1);
+        squash_only += u64::from(outside_main > 0 && unique == 0);
+        // A remote-tracking branch is checked out through its local name.
+        let local = if branch.remote {
+            branch
+                .branch
+                .split_once('/')
+                .map_or(branch.branch.as_str(), |(_, rest)| rest)
+        } else {
+            branch.branch.as_str()
+        };
+        report.push(json!({
+            "branch": branch.branch,
+            "remote": branch.remote,
+            "age_days": age_days,
+            "committed_at": branch.committed_at,
+            "committed": branch.committed,
+            "outside_main": outside_main,
+            "unique": unique,
+            "equivalent": equivalent,
+            "worktree_path": worktree_of.get(local),
+        }));
+    }
+    let summary = format!(
+        "{} unmerged={} older_than_1d={older_than_one_day} squash_only={squash_only}",
+        repo.display(),
+        report.len()
+    );
+    Ok(json!({
+        "repo": repo.display().to_string(),
+        "main": main,
+        "main_commit": main_commit,
+        "branches": report,
+        "summary": summary,
+    }))
+}
+
 fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<String>)> {
     let content = content.get("create").unwrap_or(content);
     let session_ref = content.get("session_ref")?.as_str()?.to_owned();
@@ -1633,6 +1997,7 @@ const agent = (harness, model) => ({ ask: prompt => __c("agent.ask", { harness, 
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
+const git = operation => __c("git", operation);
 const deliver = value => __c("deliver", value);
 const callback = (sessionId, text) => __c("callback", { sessionId, text });
 const now = () => __c("now", {});
@@ -2569,5 +2934,298 @@ mod tests {
         let workflow = got.structured_content.unwrap()["workflow"].clone();
         assert_eq!(workflow["source"], json!(user_copy));
         assert_eq!(workflow["builtin"], json!(false));
+    }
+
+    /// main holds A, B; `merged` stayed behind; `squashed` carries one commit whose patch was
+    /// cherry-picked onto main; `ahead` holds two fresh commits in a worktree; `remote-work`
+    /// exists only as a remote-tracking branch.
+    fn fixture_repository(repo: &Path) {
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let commit = |message: &str| {
+            std::fs::write(repo.join(format!("{message}.txt")), message).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", message]);
+        };
+        std::fs::create_dir_all(repo).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        commit("a");
+        commit("b");
+        git(&["branch", "merged"]);
+        git(&["switch", "-q", "-c", "squashed"]);
+        commit("c");
+        // main moves on first, so the cherry-pick becomes a separate commit with the same patch.
+        git(&["switch", "-q", "main"]);
+        commit("base-after");
+        git(&["cherry-pick", "squashed"]);
+        git(&["branch", "ahead"]);
+        git(&["worktree", "add", "-q", "../ahead", "ahead"]);
+        for name in ["d", "e"] {
+            std::fs::write(repo.join(format!("../ahead/{name}.txt")), name).unwrap();
+            git(&["-C", "../ahead", "add", "-A"]);
+            git(&["-C", "../ahead", "commit", "-q", "-m", name]);
+        }
+        git(&["switch", "-q", "-c", "remote-work"]);
+        commit("f");
+        git(&["switch", "-q", "main"]);
+        git(&[
+            "update-ref",
+            "refs/remotes/origin/remote-work",
+            "remote-work",
+        ]);
+        git(&["branch", "-q", "-D", "remote-work"]);
+    }
+
+    #[tokio::test]
+    async fn builtin_lead_branch_debt_reports_unmerged_branches() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let result = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Run {
+                    instance_ref: None,
+                    name: "example.lead-branch-debt".into(),
+                    args: json!({"repos": [{"path": repo.to_string_lossy(), "main": "main"}]}),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let run_id = result.structured_content.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let done = terminal(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        let report = done.result.unwrap();
+        let report_repository = &report["repositories"][0];
+        let branches: BTreeMap<String, Value> = report_repository["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| {
+                (
+                    branch["branch"].as_str().unwrap().to_owned(),
+                    branch.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(branches.len(), 3, "{branches:?}");
+        assert!(!branches.contains_key("merged"));
+        assert_eq!(
+            report_repository["repo"].as_str().unwrap(),
+            repo.canonicalize().unwrap().to_string_lossy()
+        );
+        for (name, outside, unique, equivalent, remote, worktree) in [
+            ("ahead", 2, 2, 0, false, true),
+            ("squashed", 1, 0, 1, false, false),
+            ("origin/remote-work", 1, 1, 0, true, false),
+        ] {
+            let branch = &branches[name];
+            assert_eq!(
+                (
+                    branch["outside_main"].as_u64(),
+                    branch["unique"].as_u64(),
+                    branch["equivalent"].as_u64(),
+                    branch["remote"].as_bool(),
+                    branch["age_days"].as_u64(),
+                ),
+                (
+                    Some(outside),
+                    Some(unique),
+                    Some(equivalent),
+                    Some(remote),
+                    Some(0)
+                ),
+                "{name}: {branch}"
+            );
+            assert_eq!(
+                branch["worktree_path"].is_string(),
+                worktree,
+                "{name}: {branch}"
+            );
+        }
+        assert_eq!(report["summary"][0], report_repository["summary"]);
+        assert!(
+            report_repository["summary"]
+                .as_str()
+                .unwrap()
+                .contains("unmerged=3 older_than_1d=0 squash_only=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_lead_sessions_stalled_is_listed_and_documented() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let get = |name: &str| {
+            let name = name.to_owned();
+            let application = application.clone_for_task();
+            async move {
+                application
+                    .call(
+                        &principal(),
+                        catalog::Request::Workflow(catalog::Workflow::Get {
+                            instance_ref: None,
+                            name,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let example = get("example.lead-sessions-stalled").await;
+        assert_ne!(example.is_error, Some(true), "{example:?}");
+        assert!(example.structured_content.unwrap()["workflow"]["builtin"] == json!(true));
+        let reference = get("example.api").await.structured_content.unwrap()["workflow"]["source"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for declaration in [
+            "declare function git(",
+            "declare function herder(",
+            "example.lead-branch-debt",
+            "example.lead-sessions-stalled",
+        ] {
+            assert!(
+                reference.contains(declaration),
+                "reference lacks {declaration}"
+            );
+        }
+        // The reference says plainly what cancellation does not do.
+        assert!(reference.contains("does not stop"), "{reference}");
+    }
+
+    #[test]
+    fn civil_day_counts_calendar_days() {
+        assert_eq!(civil_day(1970, 1, 1), 0);
+        assert_eq!(civil_day(2026, 12, 6) - civil_day(2026, 12, 3), 3);
+        assert_eq!(civil_day(2027, 1, 1) - civil_day(2026, 12, 31), 1);
+        assert_eq!(civil_day(2024, 3, 1) - civil_day(2024, 2, 28), 2);
+        assert_eq!(civil_day_of("2026-12-05"), Some(civil_day(2026, 12, 5)));
+        assert_eq!(civil_day_of("2026-12-05T10:00"), None);
+        // Today in local time differs from the UTC day by at most one.
+        let today = today_local().unwrap();
+        let day_from_epoch = (unix_ms() / 1000 / 86400) as i64;
+        assert!(
+            (civil_day(today.0, today.1, today.2) - day_from_epoch).abs() <= 1,
+            "{today:?} vs {day_from_epoch}"
+        );
+    }
+
+    #[test]
+    fn reference_names_reject_options_and_ranges() {
+        for valid in [
+            "main",
+            "feature/x",
+            "release-1.2",
+            "a3f0efc1",
+            "origin/main",
+        ] {
+            assert!(valid_reference(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "-x",
+            "--upload-pack=x",
+            "a..b",
+            "origin/",
+            ".hidden",
+            "x.lock",
+            "a b",
+            "x;rm",
+            "refs/heads//x",
+        ] {
+            assert!(!valid_reference(invalid), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_read_refuses_unknown_operations_paths_and_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let plain = directory.path().to_string_lossy().into_owned();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let read = |args: Value| {
+            let application = application.clone();
+            async move {
+                application
+                    .execute_immediate(&PendingCall {
+                        key: "0:git".into(),
+                        kind: "git".into(),
+                        args,
+                    })
+                    .await
+            }
+        };
+        for (args, expected) in [
+            (json!({"op": "push", "path": plain}), "not supported"),
+            (
+                json!({"op": "branches", "path": "/nonexistent", "main": "main"}),
+                "existing directory",
+            ),
+            (
+                json!({"op": "branches", "path": plain, "main": "--upload-pack=x"}),
+                "not a valid branch name",
+            ),
+            (
+                json!({"op": "branches", "path": plain, "main": "main"}),
+                "not a git repository",
+            ),
+            (
+                json!({
+                    "op": "branches",
+                    "path": repo.to_string_lossy(),
+                    "main": "nope",
+                }),
+                "branch nope is not found",
+            ),
+        ] {
+            let error = read(args).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        // The main branch may be pinned to a commit, which is what a reference comparison needs.
+        let commit = std::process::Command::new("git")
+            .args(["rev-parse", "main"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let commit = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
+        let report =
+            read(json!({"op": "branches", "path": repo.to_string_lossy(), "main": commit}))
+                .await
+                .unwrap();
+        assert_eq!(report["main_commit"], json!(commit));
+        assert_eq!(report["branches"].as_array().unwrap().len(), 3);
     }
 }
