@@ -135,6 +135,17 @@ impl JobRegistry {
         request_key: impl Into<String>,
         owner_session_id: Option<String>,
     ) -> io::Result<JobRecord> {
+        self.start_new(kind, request_key, owner_session_id)
+            .map(|(job, _)| job)
+    }
+
+    /// `false` means a job with the same identity was already admitted and is returned unchanged.
+    pub fn start_new(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+    ) -> io::Result<(JobRecord, bool)> {
         let kind = kind.into();
         let request_key = request_key.into();
         if kind.is_empty() || kind.len() > 128 || request_key.is_empty() || request_key.len() > 256
@@ -150,7 +161,7 @@ impl JobRegistry {
             .iter()
             .find(|job| job.kind == kind && job.request_key == request_key)
         {
-            return Ok(existing.clone());
+            return Ok((existing.clone(), false));
         }
         let now = now_ms();
         let job = JobRecord {
@@ -178,7 +189,7 @@ impl JobRegistry {
             .lock()
             .map_err(lock_error)?
             .insert(job.id.clone(), owner);
-        Ok(job)
+        Ok((job, true))
     }
 
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {

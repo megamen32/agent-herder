@@ -89,3 +89,36 @@
 - **Согласие принимает любого пользователя SSO.** `begin` и `approve` требуют только 204 от `http://127.0.0.1:18991/check`. TypeScript сверял `X-GPTAdmin-User` с именем владельца и Origin для POST (`src/web/fleet-wiring.ts:203-205,267-268`). При нескольких учётных записях SSO любая из них выдаст себе токен со scope владельца.
 - **Срок кода не проверяется, хранилище не чистится.** В `exchange` нет проверки `expires_at` у кода (заявленные 120 секунд не действуют); просроченные `transactions` и `codes` не удаляются, файл состояния растёт.
 - Не устранял: замок делает хозяин. Доказательства: `/tmp/opencode/herder-door/evidence/step2-oauth-locked-dev-probe.log`.
+## 2026-12-05 — workflow: тик может запустить второй advance того же запуска
+
+- **Симптом.** После `sleep`, timer-`wait` или ответа агента тик каждую секунду порождает новый `advance`, пока предыдущий не записал состояние: немедленные эффекты (`mcp`, `deliver`, `callback`) выполняются повторно.
+- **Расположение.** `crates/herder/src/workflows.rs:700-837` (тик берёт задания в `waiting`, не переводя их в `running`), `crates/herder/src/workflows.rs:839-977` (`advance` не меняет состояние до завершения).
+- **Воспроизведение.** Установлено по исходникам, на a3f0efc1 не воспроизводилось: нужен немедленный эффект длительнее секунды (`await sleep(1500); await mcp(...)`, где вызов `mcp` идёт дольше секунды) — тот же инструмент вызывается повторно каждый тик.
+- **Контекст.** `deliver` защищён ключом `workflow:<key>`, `mcp` — нет. Найдено при карте движка workflow.
+
+## 2026-12-05 — workflow mcp(): цель и инструмент берутся из source без ограничения
+
+- **Симптом.** Комментарий `crates/herder/src/application/fleet/relay.rs:156` говорит, что target взят из защищённого биндинга, но `crates/herder/src/workflows.rs:984-999` передаёт в relay любые `target` и `tool` из source пользователя; исполнение идёт под биндингом gptadmin владельца.
+- **Воспроизведение.** `workflow save` с `mcp("shell:<host>", "shell_exec", {...})` (так написан `lead-branch-debt` в state боевого `codex-local`), затем `workflow run`.
+- **Контекст.** Права не шире прав самого владельца в gptadmin, но «только чтение» не гарантировано ничем. Найдено при карте движка workflow.
+
+## 2026-12-05 — herder-http: /hooks/{source} смонтирован вне защиты
+
+- **Симптом.** Webhook для любого источника, кроме github, принимается без подписи, вне `protect()` и вне проверки Host/Origin.
+- **Расположение.** `crates/herder-http/src/main.rs:213-217`, `crates/herder-http/src/hooks.rs:32-36`.
+- **Воспроизведение.** На dev-инстансе a3f0efc1 без `--auth-config`: `POST http://127.0.0.1:<порт>/hooks/test` с JSON-телом и без заголовков даёт `202 accepted` и запускает workflow с триггером `webhook.source = "test"`. На бою не проверялось (только чтение).
+- **Контекст.** Снаружи путь закрыт cookie-auth nginx (`/etc/nginx/sites-available/agent.bezrabotnyi.com`, `location /`); на loopback доступен любому локальному процессу. Найдено при карте движка workflow.
+
+## 2026-12-05 — workflow: нет лимита времени на компиляцию и выполнение скрипта
+
+- **Симптом.** Компиляция запускает `node` без таймаута, а выполнение скрипта не ограничено по времени и памяти: бесконечный цикл в `main` навсегда вешает запуск и занимает поток исполнителя.
+- **Расположение.** `crates/herder/src/workflows.rs:450-457` (`Command::output()` без таймаута), `crates/herder/src/workflows.rs:1482-1537` (только стек 256 КиБ, лимита памяти и прерывания нет).
+- **Воспроизведение.** Сохранить workflow с бесконечным циклом в `main` и запустить: запуск не приходит ни в одно из состояний, которые берёт тик, и остаётся висеть.
+- **Контекст.** Найдено при карте движка workflow; не исправлялось, справочник API предупреждает об отсутствии лимита.
+
+## 2026-12-05 — cargo test крейта herder не собирается и мешает соседям на общем хосте
+
+- **Симптом.** `cargo test --manifest-path crates/herder/Cargo.toml` падает на сборке тест-таргета `zcode_app_server_protocol`: `unresolved import herder::adapters::zcode::app_server`. Кроме того, тесты `project_release_bridge::reconcile::repair` берут настоящую аренду `repair-deployment` в `~/.herder/leases` от имени `fixture-session`: параллельные прогоны разных исполнителей мешают друг другу, а фиктивная аренда на 5 минут остаётся в рабочем каталоге.
+- **Расположение.** `crates/herder/tests/zcode_app_server_protocol.rs:1`; `crates/herder/src/application/project_release_bridge/reconcile/repair/tests.rs:101` (каталог аренд берётся из `HERDER_LEASE_DIR`, `application/lease_queue.rs:192`, тестами не переопределяется).
+- **Воспроизведение.** На a3f0efc1 без изменений: указанный `cargo test` даёт `error[E0432]`; `cargo test --lib` даёт 10 падений `project_release_bridge::reconcile::repair::tests::*` (9) и `lease_queue::tests::concurrent_writers_observe_a_single_holder` (1) — те же десять падают в чистом экспорте коммита с изолированным `HERDER_LEASE_DIR`; `adapters::ahap::tests::timeout_never_replays_a_possibly_sent_mutation` падает только под полной параллельной нагрузкой и проходит отдельно.
+- **Контекст.** Найдено при гейте стадии 1 workflow; причины десяти падений не разбирались. Для прогона остального: `HERDER_LEASE_DIR=<своя папка>` и исключение несобирающегося таргета.
