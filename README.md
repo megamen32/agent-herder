@@ -24,7 +24,7 @@ control plane, a shared presence ledger, and a shared inbox.
 
 ## Build from source
 
-Use Node.js 22.12+ and Git. The package is not currently available from the
+Install Rust, Node.js 22.12+ and Git. The package is not currently available from the
 public npm registry; build the public source instead:
 
 ```bash
@@ -32,7 +32,7 @@ git clone https://github.com/megamen32/agent-herder.git
 cd agent-herder
 npm ci
 npm run build
-AGENT_HERDER_WEB_PORT=18787 npm start
+npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:18787 --web-root dist/web-static
 ```
 
 The command enables the loopback web server on port 18787. Open the web UI at
@@ -310,10 +310,11 @@ routes and reports a precise blocker when a route is unavailable.
 npm ci
 npm test
 npm run build
-npm run inspect
+cargo build --locked --release --manifest-path crates/herder/Cargo.toml --bin herder_native_stdio
+npm run inspect -- --trusted-owner-profile /protected/owner.json
 ```
 
-The managed singleton entrypoint is `dist/index.js`. Connect harnesses to its
+The managed service runs `herder-http`. Connect harnesses to its
 HTTP `/mcp` endpoint; do not launch it once per client. The legacy
 `dist/http-mcp-stdio.js` shim is optional and is not in the default plugin wiring.
 
@@ -323,8 +324,7 @@ HTTP `/mcp` endpoint; do not launch it once per client. The legacy
 The optional web UI runs on loopback:
 
 ```bash
-export AGENT_HERDER_WEB_PORT=8787
-npm start
+npm start -- --trusted-owner-profile /protected/owner.json --listen 127.0.0.1:8787 --web-root dist/web-static
 ```
 
 Open `http://127.0.0.1:8787/`. For a persistent ACP profile, set

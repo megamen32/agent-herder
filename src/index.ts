@@ -1,68 +1,106 @@
 #!/usr/bin/env node
 import { createCatalogCache } from "./model-catalog/cache.js";
-import { installedLocalRecovery } from "./host-local-recovery.js";
-import { createCanonicalRuntimeStatus } from "./canonical-runtime-status.js";
-import { createAutostartSourceVerifierTick } from "./autopilot/autostart-source-verifier.js";
 import { isMainEntrypoint } from "./main-entrypoint.js";
-import { resumePendingProjectIntegrations } from "./project-integration.js";
-import { harnessRuntimeCapabilities } from "./types/harness-runtime.js";
 import { registerProjectReleaseTools } from "./mcp/project-release-tools.js";
-import { BackgroundAutopilotStop } from "./autopilot/background-stop.js";
-import { BrowserTurnAutopilotObserver } from "./autopilot/browser-turn-observer.js";
-import { ChatCommandPipeline } from "./autopilot/chat-commands.js";
-import { NativeTurnAutopilotObserver } from "./autopilot/native-turn-observer.js";
-import { deliverAutopilotGoal } from "./autopilot/continuation-delivery.js";
 import { nativeAutopilotCommand } from "./autopilot/native-command.js";
-import { evaluateAutopilotStop, legacyAutopilotStatus, runAutopilotCommand } from "./autopilot-runner.js";
-import { selfJudgeEvaluate } from "./autopilot/self-judge.js";
-import { PendingQuestionGate } from "./autopilot/pending-question-gate.js";
-import { AutoCompactStore, AutoCompactService } from "./autocontinue/auto-compact.js";
-import { createHash,randomUUID } from "node:crypto";
-import { createFleetRecoveryAdmissionGate } from "./autopilot/recovery-admission.js";
-import { createMiniMaxQuotaPreflight } from "./automation/minimax-quota-preflight.js";
+import { runAutopilotCommand } from "./autopilot-runner.js";
+import { AutoCompactStore } from "./autocontinue/auto-compact.js";
+import { randomUUID } from "node:crypto";
 
-import { startSelectedStdio } from "./mcp/transport-selection.js";
 import { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { homedir, hostname } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir,hostname } from "node:os";
+import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 import { QaControlBackend } from "./qa-control.js";
 
-import { HarnessAdapter, type SendMessageResult, type AgentSession } from "./types/index.js";
-import { OpenCodeAdapter, ClaudeCodeAdapter, ClaudeSDKAdapter, CodexAdapter, CodexAppServerAdapter, AcpAdapter, HermesAdapter, ZcodeAdapter, FastAgentFileAdapter, MinimaxCodeAdapter, configuredBrowserProviderIds, loadBrowserChatProviderAdapter } from "./adapters/index.js";
-import { applyExternalAdapterOverrides, applyExternalAdapterOverridesToLiveAdapters } from "./adapters/external-registry.js";
+import { HarnessAdapter,type SendMessageResult,type AgentSession } from "./types/index.js";
+import { OpenCodeAdapter,ClaudeCodeAdapter,ClaudeSDKAdapter,CodexAdapter,CodexAppServerAdapter,AcpAdapter,HermesAdapter,ZcodeAdapter,FastAgentFileAdapter,MinimaxCodeAdapter,loadBrowserChatProviderAdapter } from "./adapters/index.js";
+import { applyExternalAdapterOverrides,applyExternalAdapterOverridesToLiveAdapters } from "./adapters/external-registry.js";
 import { HumanRequestRegistry } from "./human-request/index.js";
 import { ChoiceRegistry } from "./autopilot/choice-registry.js";
-import { AutopilotPolicyStore, resolveAutopilotPolicyStorePath } from "./autopilot/policy-store.js";
-import { adoptLegacyAutopilotState, resolveAutopilotStateDir, resolveHumanRequestStorePath } from "./autopilot/state-dir.js";
-import { AutopilotSessionStore, type AutopilotHarness } from "./autopilot/session-store.js";
+import { AutopilotPolicyStore,resolveAutopilotPolicyStorePath } from "./autopilot/policy-store.js";
+import { adoptLegacyAutopilotState,resolveAutopilotStateDir,resolveHumanRequestStorePath } from "./autopilot/state-dir.js";
+import { AutopilotSessionStore,type AutopilotHarness } from "./autopilot/session-store.js";
 import { AutomationLaunchPolicyStore } from "./automation-launch-policy.js";
-import { resolveProjectRecoveryModels } from "./automation/project-recovery-models.js";
-import { AutomationDisarmStore, automationDisarmDecisionWithWork, sessionWorkKey } from "./automation-disarm/index.js";
 import { IntegratorSessionBindingStore } from "./integrator-session-binding.js";
 import { IntegratorFleetRuntime } from "./integrator-fleet-runtime.js";
-import { dispatchProjectLaunch, namedSessionRunner, ProjectLaunchAttemptLog, type ProjectLaunchDispatcher } from "./automation/project-launch-dispatch.js";
-import {IncidentSessionRouter, incidentSourceKey} from './automation/incident-session-router.js';
-import {noticeplaceGroupContinuationPorts} from './automation/noticeplace-group-continuation.js';
-import { createAnthropicCompatibleSessionCompletionJudge, createOpenAICompatibleSessionCompletionJudge, SessionAutostartStore, UnfinishedSessionLauncher, UnfinishedSessionStore, type SessionCompletionJudge, type UnfinishedSessionNotice } from "./autopilot/unfinished-session-launcher.js";
-import { applyOutboundFamilyToProcess } from "./net/outbound-family.js";
-import { createIncidentUpdateSink, deliverIncidentQuestion, readIncidentBinding } from "./autopilot/notice-incident.js";
-import { createNoticePlacePayload, createNoticePlaceSink, drainPendingNotices, loadReceiptStore, persistReceiptStore, type PendingHumanQuestion } from "./autopilot/index.js";
+import { SessionAutostartStore,UnfinishedSessionStore,type SessionCompletionJudge,type UnfinishedSessionNotice } from "./autopilot/unfinished-session-launcher.js";
+import { createIncidentUpdateSink,deliverIncidentQuestion } from "./autopilot/notice-incident.js";
+import { createNoticePlacePayload,createNoticePlaceSink,drainPendingNotices,loadReceiptStore,persistReceiptStore,type PendingHumanQuestion } from "./autopilot/index.js";
 import { buildAskHumanRequest } from "./human-request/notice-question.js";
-import { describeAskHumanProducer, loadAskHumanProducer, type AskHumanProducer } from "./human-request/ask-human-producer.js";
+import { describeAskHumanProducer,loadAskHumanProducer,type AskHumanProducer } from "./human-request/ask-human-producer.js";
 import { acquireLock } from "./autopilot-hook.js";
 import { AgentHerderSessionConverter } from "./session-convert.js";
 import { SessionSupervisor } from "./session-supervisor.js";
 import { getHumanStopStore } from "./human-stop-store.js";
 import { LineageStore } from "./lineage-store.js";
-import { AnthropicMiniMaxSummarizer, CacheHandoffService, FastAgentMiniMaxSummarizer } from "./cache-handoff.js";
-import { acquireAgentHerderSingleton } from "./singleton.js";
-import { AdapterRegistry, type AdapterFactory } from "./adapter-registry.js";
-import { boundResumeReceiptQuery, createWebServer, resumeSelectedTarget } from "./web/server.js";
+import { AdapterRegistry,type AdapterFactory } from "./adapter-registry.js";
+import { boundResumeReceiptQuery } from "./web/server.js";
 import { SettingsStore } from "./web/settings-store.js";
 import { runSettingsCommand as runSettingsCommandShared } from "./settings-management.js";
+import { AgentResumeClient,type ResumeReceipt,type ResumeTransportRequest } from "./resume-transport.js";
+import { registerFleetNodeTools } from "./mesh/fleet-node.js";
+import {
+commonSettingsService,
+registerCommonSettingsTools
+} from "./common-settings/index.js";
+import { hooksLeverFromStore } from "./common-settings/index.js";
+import { HooksProhibitionsStore,isHookKind,type HookKind } from "./hooks/index.js";
+import { fleetPolicyRevisionLedgerPath } from "./mesh/fleet-policy-revision.js";
+import type { ProjectModelPolicyState } from "./project-model-delivery-gate.js";
+import { createConfiguredBrowserWakeService } from "./browser-wake.js";
+import { coordinationNotes } from "./coordination-notes.js";
+import { herderEvents,type HerderEventBus } from "./herder-events.js";
+import { herderJobs,type HerderJobRegistry } from "./herder-jobs.js";
+import { harnessEventHealth } from "./harness-event-health.js";
+import { registerHerderResources } from "./mcp/resources.js";
+import { registerDeliveryResponseResource,type DeliveryResponseResourceBinding } from "./mcp/delivery-response-resources.js";
+import { createDeliveryResponseOwnerReader } from "./mcp/delivery-response-owner-routing.js";
+import { registerControlPlaneTools } from "./mcp/control-plane-tools.js";
+import { registerResumeAfterTools } from "./mcp/resume-after-tools.js";
+import { registerWaitTool } from "./mcp/wait-tools.js";
+import { registerWorkflowTools } from "./mcp/workflow-tools.js";
+import { WorkflowService } from "./workflows/service.js";
+import { type CanonicalAutomationClient } from "./canonical-herder.js";
+import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
+import type { ResumeAfterBackend } from "./resume-after.js";
+import type { CadenceScheduler } from "./cadence-scheduler.js";
+import { registerCadenceTools } from "./mcp/cadence-tools.js";
+import { registerHumanRequestTools } from "./mcp/human-request-tools.js";
+import { createPermissionNoticeObserver } from "./permission-control/notice-bridge.js";
+import { createNativeUserInputNoticeObserver } from "./human-request/native-user-input-notice.js";
+import { createAsyncUserInputNoticeObserver } from "./human-request/async-user-input-notice.js";
+import { registerCdpTools } from "./mcp/cdp-tools.js";
+import { registerChatGptWakeTools } from "./mcp/chatgpt-wake-tools.js";
+import { createUserIoDotBinding,registerUserIoDotTools,type UserIoDotBinding } from "./mcp/userio-dot-tools.js";
+import { WakeBindingStore } from "./chatgpt-wake-binding.js";
+import { registerSessionTools } from "./mcp/session-tools.js";
+import { withCatalogProjection } from "./mcp/catalog-projection.js";
+import { withToolConsolidation } from "./mcp/tool-consolidation.js";
+import { UserMessageDelivery } from "./user-message-delivery.js";
+import { SessionQueueControlGateway } from "./session-queue-control-gateway.js";
+import { registerResourceOwnershipTools } from "./mcp/resource-ownership-tools.js";
+import { registerHarnessMeshTools } from "./mesh/register-tools.js";
+import { trustedMeshIngressFromMcpAuthInfo } from "./mesh/authenticated-ingress.js";
+import { localCodexHealth } from "./mesh/fleet-codex-health.js";
+import { FleetDirectTransport,fleetPeers } from "./mesh/fleet-direct-transport.js";
+import { registerWorkspaceTools } from "./mesh/workspace-tools.js";
+import { registerFleetFileTools } from "./mesh/fleet-file-tools.js";
+import { registerBackgroundTools } from "./mcp/background-tools.js";
+import { registerRagTools } from "./mcp/rag-tools.js";
+import { registerActiveSessionTools } from "./mcp/active-session-tools.js";
+import { registerSessionWorkspaceTools } from "./session-workspaces-tools.js";
+import { registerSessionSearchTools } from "./mcp/session-search-tools.js";
+import { registerHealthTool } from "./mcp/health-tool.js";
+import { captureDeliveryResponseBaseline,nativeDeliveryResponseComplete,nativeDeliveryResponseCompleteByInput,waitForDeliveryResponse,type DeliveryResponseTarget } from "./session-delivery-response.js";
+import type { CdpChatCapabilities,CdpChatDriver } from "./cdp-chat.js";
+import { ALL_CDP_CHAT_CAPABILITIES,CdpChatClient } from "./cdp-chat.js";
+import { ChatGptAccountArchive } from "./chatgpt-account-archive.js";
+import { ChatGptHistoryArchive } from "./chatgpt-history-archive.js";
+import { type TrustedOperatorProfile } from "./codex-trusted-transport.js";
+import { createCodexAppServerConfig } from "./codex-composition.js";
 
 /**
  * The store of the settings of this node.
@@ -72,77 +110,6 @@ import { runSettingsCommand as runSettingsCommandShared } from "./settings-manag
  * in the same audit journal.
  */
 const settingsStore = new SettingsStore();
-import { AgentResumeClient, type ResumeReceipt, type ResumeTransportRequest } from "./resume-transport.js";
-import { createConfiguredFleetApiHandler, createManagedFleetHttpGuard, isManagedFleetNode } from "./web/fleet-wiring.js";
-import { loadSecretEnvironment } from "./web/settings-store.js";
-import { registerFleetNodeTools } from "./mesh/fleet-node.js";
-import {
-  commonSettingsService,
-  registerCommonSettingsTools,
-  startCommonSettingsSyncLoop,
-} from "./common-settings/index.js";
-import { hooksLeverFromStore } from "./common-settings/index.js";
-import { HooksProhibitionsStore, isHookKind, type HookKind } from "./hooks/index.js";
-import { fleetPolicyRevisionLedgerPath } from "./mesh/fleet-policy-revision.js";
-import type { ProjectModelPolicyState } from "./project-model-delivery-gate.js";
-import { createConfiguredBrowserWakeService } from "./browser-wake.js";
-import { coordinationNotes } from "./coordination-notes.js";
-import { herderEvents, type HerderEventBus } from "./herder-events.js";
-import { herderJobs, type HerderJobRegistry } from "./herder-jobs.js";
-import { harnessEventHealth } from "./harness-event-health.js";
-import { registerHerderResources } from "./mcp/resources.js";
-import { registerDeliveryResponseResource, type DeliveryResponseResourceBinding } from "./mcp/delivery-response-resources.js";
-import { createDeliveryResponseOwnerReader } from "./mcp/delivery-response-owner-routing.js";
-import { registerControlPlaneTools } from "./mcp/control-plane-tools.js";
-import { registerResumeAfterTools } from "./mcp/resume-after-tools.js";
-import { registerWaitTool } from "./mcp/wait-tools.js";
-import { registerWorkflowTools } from "./mcp/workflow-tools.js";
-import { WorkflowService } from "./workflows/service.js";
-import { resumeAfterRuntimeForClient } from "./resume-after-runtime.js";
-import { createCanonicalAutomationClient, type CanonicalAutomationClient } from "./canonical-herder.js";
-import { CanonicalBrowserActions } from "./adapters/canonical-browser-actions.js";
-import { SessionImageStore } from "./session-images.js";
-import type { ResumeAfterBackend } from "./resume-after.js";
-import type { CadenceScheduler } from "./cadence-scheduler.js";
-import { createCadenceRuntime } from "./cadence-runtime.js";
-import { registerCadenceTools } from "./mcp/cadence-tools.js";
-import { registerHumanRequestTools } from "./mcp/human-request-tools.js";
-import { createPermissionNoticeObserver } from "./permission-control/notice-bridge.js";
-import { createNativeUserInputNoticeObserver } from "./human-request/native-user-input-notice.js";
-import { createAsyncUserInputNoticeObserver } from "./human-request/async-user-input-notice.js";
-import { registerCdpTools } from "./mcp/cdp-tools.js";
-import { registerChatGptWakeTools } from "./mcp/chatgpt-wake-tools.js";
-import { createUserIoDotBinding, registerUserIoDotTools, type UserIoDotBinding } from "./mcp/userio-dot-tools.js";
-import { WakeBindingStore } from "./chatgpt-wake-binding.js";
-import { registerSessionTools } from "./mcp/session-tools.js";
-import {withCatalogProjection} from "./mcp/catalog-projection.js";
-import { withToolConsolidation } from "./mcp/tool-consolidation.js";
-import { UserMessageDelivery } from "./user-message-delivery.js";
-import { DeferredDeliverySweeper } from "./deferred-delivery-sweeper.js";
-import {SessionQueueControl} from "./session-queue-control.js";
-import {SessionQueueControlGateway} from "./session-queue-control-gateway.js";
-import { registerResourceOwnershipTools } from "./mcp/resource-ownership-tools.js";
-import { registerHarnessMeshTools } from "./mesh/register-tools.js";
-import { trustedMeshIngressForOwnerStdio, trustedMeshIngressFromMcpAuthInfo } from "./mesh/authenticated-ingress.js";
-import { localCodexHealth } from "./mesh/fleet-codex-health.js";
-import { FleetDirectTransport, fleetPeers } from "./mesh/fleet-direct-transport.js";
-import { registerWorkspaceTools } from "./mesh/workspace-tools.js";
-import { registerFleetFileTools } from "./mesh/fleet-file-tools.js";
-import { registerBackgroundTools } from "./mcp/background-tools.js";
-import { registerRagTools } from "./mcp/rag-tools.js";
-import { registerActiveSessionTools } from "./mcp/active-session-tools.js";
-import { registerSessionWorkspaceTools } from "./session-workspaces-tools.js";
-import { registerSessionSearchTools } from "./mcp/session-search-tools.js";
-import { registerHealthTool } from "./mcp/health-tool.js";
-import { captureDeliveryResponseBaseline, nativeDeliveryResponseComplete, nativeDeliveryResponseCompleteByInput, waitForDeliveryResponse, type DeliveryResponseTarget } from "./session-delivery-response.js";
-import { loadCdpChatDriver } from "./cdp-chat-mcp.js";
-import type { CdpChatCapabilities, CdpChatDriver } from "./cdp-chat.js";
-import { ALL_CDP_CHAT_CAPABILITIES, CdpChatClient } from "./cdp-chat.js";
-import { ChatGptAccountArchive } from "./chatgpt-account-archive.js";
-import { ChatGptHistoryArchive } from "./chatgpt-history-archive.js";
-import { isQuotaLensEnabled, startQuotaLensSampler } from "./web/quota-lens.js";
-import { loadTrustedOperatorProfile, type TrustedOperatorProfile } from "./codex-trusted-transport.js";
-import { createCodexAppServerConfig } from "./codex-composition.js";
 
 // ===== Configuration from environment =====
 
@@ -1040,585 +1007,11 @@ async function runSettingsCommand(argv: string[]): Promise<void> {
   process.exitCode = await runSettingsCommandShared(argv, settingsStore);
 }
 
-async function main() {
-  // The command of the settings answers and leaves: the server is not started
-  // for it, and the store it uses is the same one the web and the MCP tool
-  // of the node use.
+if (isMainEntrypoint(import.meta.url)) {
   if (process.argv[2] === "settings") {
     await runSettingsCommand(process.argv.slice(3));
-    return;
+  } else {
+    console.error("Start the Agent Herder service or use herder_native_stdio with a trusted owner profile.");
+    process.exitCode = 1;
   }
-  const releaseSingleton = acquireAgentHerderSingleton();
-  process.once("exit", releaseSingleton);
-  if (isManagedFleetNode()) installedLocalRecovery?.start();
-
-  // The file of the product keeps the marker of every secret, so the raw value
-  // of a secret is taken from the store of the secrets and put into the
-  // environment of the process: the service uses the token of the center
-  // exactly as it did before, and the file that everybody can read holds
-  // nothing but the marker.
-  const secretEnvironment = await loadSecretEnvironment();
-  if (secretEnvironment.adopted.length > 0) {
-    console.error(`[agent-herder] the raw values of the secrets are kept in the store of the secrets: ${secretEnvironment.adopted.length} key(s)`);
-  }
-
-  // Must run before the first outbound request: on a host without IPv6 egress,
-  // Node's address racing turns every unreachable AAAA leg into a synthetic
-  // ~505 ms `connect ETIMEDOUT`, which the batch planner reads as an unusable
-  // judge route and turns into a deferred safe plan for the whole cohort.
-  const outboundFamily = await applyOutboundFamilyToProcess();
-  if (outboundFamily.disableAutoSelectFamily) {
-    console.error(`[agent-herder] ${outboundFamily.reason}`);
-  }
-
-  trustedOperatorProfile = await loadTrustedOperatorProfile();
-  const canonicalClient = await createCanonicalAutomationClient();
-  const sessionImageStore = new SessionImageStore();
-  const browserActions = canonicalClient && new CanonicalBrowserActions(canonicalClient, sessionImageStore);
-  configureAdapterRegistry(browserActions);
-  const adoptedState = await autopilotStateReady;
-  if (adoptedState.length > 0) {
-    console.error(`[agent-herder] adopted pre-seam autopilot state: ${adoptedState.length} file(s)`);
-  }
-  await adapterRegistry.load();
-  await initAdapters();
-  // Two independent site adapters sharing one base class and CDP owner.
-  // One unavailable tab must never hide the other adapter or coding agents.
-  if (process.env.AGENT_HERDER_BROWSER_CHAT_PROVIDERS) {
-    try {
-      for (const id of configuredBrowserProviderIds()) {
-        if (!adapterRegistry.shouldEnable(id, true)) continue;
-        let retryTimer: NodeJS.Timeout | undefined;
-        const activate = async (): Promise<boolean> => {
-          if (!adapterRegistry.shouldEnable(id, true)) {
-            if (retryTimer) clearInterval(retryTimer);
-            return false;
-          }
-          try {
-            const browser = await loadBrowserChatProviderAdapter(id, undefined, browserActions);
-            await browser.init();
-            adapterRegistry.registerActive(browser);
-            console.error(`[agent-herder] browser provider ${id} initialized`);
-            if (retryTimer) clearInterval(retryTimer);
-            return true;
-          } catch (error) {
-            console.error(`[agent-herder] browser provider ${id} unavailable: ${error instanceof Error ? error.message : String(error)}`);
-            return false;
-          }
-        };
-        if (!await activate()) {
-          retryTimer = setInterval(() => { void activate(); }, 30_000);
-          retryTimer.unref();
-          process.once("exit", () => { if (retryTimer) clearInterval(retryTimer); });
-        }
-      }
-    } catch (error) {
-      console.error(`[agent-herder] invalid browser provider configuration: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-  let cdpChatDriver: CdpChatDriver | undefined;
-  let cdpAccountArchive: ChatGptAccountArchive | undefined;
-  let cdpHistoryArchive = new ChatGptHistoryArchive(undefined, {
-    archiveRoot: process.env.CHATGPT_HISTORY_ARCHIVE_ROOT,
-  });
-  let cdpInitInFlight: Promise<boolean> | undefined;
-  let chatgptRetryTimer: NodeJS.Timeout | undefined;
-
-  const activateCdpChat = async (): Promise<boolean> => {
-    // Archive/CDP compatibility tools only. Browser conversations belong
-    // exclusively to the provider-neutral browser-chat adapter.
-    if (cdpChatDriver) return true;
-    if (cdpInitInFlight) return cdpInitInFlight;
-    cdpInitInFlight = (async () => {
-      try {
-        const driver = await loadCdpChatDriver();
-        cdpChatDriver = driver;
-        cdpAccountArchive = new ChatGptAccountArchive(driver.accountExportDriver, {
-          archiveRoot: process.env.CHATGPT_ACCOUNT_ARCHIVE_ROOT,
-        });
-        cdpHistoryArchive = new ChatGptHistoryArchive(driver.historyArchiveDriver, {
-          archiveRoot: process.env.CHATGPT_HISTORY_ARCHIVE_ROOT,
-        });
-        if (chatgptRetryTimer) {
-          clearInterval(chatgptRetryTimer);
-          chatgptRetryTimer = undefined;
-        }
-        return true;
-      } catch (error) {
-        console.error(`[agent-herder] CDP/ChatGPT adapter unavailable: ${error instanceof Error ? error.message : "unknown error"}`);
-        return false;
-      } finally {
-        cdpInitInFlight = undefined;
-      }
-    })();
-    return cdpInitInFlight;
-  };
-
-  if (process.env.CDP_CHAT_DRIVER_MODULE) {
-    const ready = await activateCdpChat();
-    if (!ready) {
-      const retryMs = Math.max(5_000, Number(process.env.AGENT_HERDER_CHATGPT_ADAPTER_RETRY_MS || 30_000));
-      chatgptRetryTimer = setInterval(() => { void activateCdpChat(); }, retryMs);
-      chatgptRetryTimer.unref();
-      process.once("exit", () => {
-        if (chatgptRetryTimer) clearInterval(chatgptRetryTimer);
-      });
-    }
-  }
-  const processSessionConverter = new AgentHerderSessionConverter();
-  const handoffSummarizer = process.env.MINIMAX_API_KEY
-    ? new AnthropicMiniMaxSummarizer(process.env.MINIMAX_API_KEY)
-    : new FastAgentMiniMaxSummarizer();
-  const cacheHandoff = process.env.AGENT_HERDER_CACHE_HANDOFF_ENABLED === "false"
-    ? undefined
-    : new CacheHandoffService(adapters, handoffSummarizer, lineageStore, process.env, humanStopStore);
-  const unfinishedJudgeProtocol = process.env.AGENT_HERDER_UNFINISHED_JUDGE_PROTOCOL?.trim().toLowerCase() === "openai"
-    ? "openai" as const
-    : "anthropic" as const;
-  const unfinishedJudgeToken = process.env.AGENT_HERDER_UNFINISHED_JUDGE_TOKEN
-    || await readCredentialFile(process.env.AGENT_HERDER_UNFINISHED_JUDGE_TOKEN_FILE)
-    || process.env.MINIMAX_API_KEY;
-  const unfinishedJudgeBaseUrl = process.env.AGENT_HERDER_UNFINISHED_JUDGE_BASE_URL
-    || (unfinishedJudgeProtocol === "openai"
-      ? "https://api.z.ai/api/paas/v4"
-      : process.env.AGENT_HERDER_UNFINISHED_JUDGE_ANTHROPIC_BASE_URL || "https://api.minimax.io/anthropic");
-  const unfinishedJudgeReasoningEffort = parseReasoningEffort(process.env.AGENT_HERDER_UNFINISHED_JUDGE_REASONING_EFFORT);
-  const unfinishedJudgeClients = new Map<string, SessionCompletionJudge>();
-  const getUnfinishedJudgeClient = async (model?: string) => {
-    model ??= (await sessionAutostartStore.getSettings()).autopilotJudgeModel;
-    const cacheKey = `${unfinishedJudgeProtocol}:${unfinishedJudgeBaseUrl}:${model}:${unfinishedJudgeReasoningEffort || "default"}`;
-    let client = unfinishedJudgeClients.get(cacheKey);
-    if (!client) {
-      client = unfinishedJudgeProtocol === "openai"
-        ? createOpenAICompatibleSessionCompletionJudge({ baseUrl: unfinishedJudgeBaseUrl, model, token: unfinishedJudgeToken, reasoningEffort: unfinishedJudgeReasoningEffort })
-        : createAnthropicCompatibleSessionCompletionJudge({ baseUrl: unfinishedJudgeBaseUrl, model, token: unfinishedJudgeToken! });
-      unfinishedJudgeClients.set(cacheKey, client);
-    }
-    return client;
-  };
-  const unfinishedJudge = process.env.AGENT_HERDER_UNFINISHED_JUDGE_ENABLED === "false" || !unfinishedJudgeToken
-    ? undefined
-    : createDynamicSessionCompletionJudge(getUnfinishedJudgeClient, async () => (await sessionAutostartStore.getSettings()).autopilotJudgeModel);
-  const recoveryAdmissionGate = createFleetRecoveryAdmissionGate(process.env.AGENT_HERDER_FLEET_MONITOR_STATE);
-  let backgroundAutopilotStop: BackgroundAutopilotStop | undefined;
-  const unfinishedSessionLauncher = new UnfinishedSessionLauncher({
-    semanticAdmissionHeld: session => backgroundAutopilotStop?.isPending(session.harness, session.id) ?? false,
-    generationId:herderGenerationId,
-    admissionGate: recoveryAdmissionGate,
-    // A pending question or choice is a durable fence: reconcile and Autopilot
-    // must not continue that session past the unanswered human decision.
-    humanRequests,
-    choiceRegistry,
-    humanStopStore,
-    adapters,
-    store: unfinishedSessionStore,
-    settingsStore: sessionAutostartStore,
-    fallbackModelsForHarness: async (harness, session) => {
-      const loaded = await automationLaunchPolicyStore.load();
-      return loaded.kind === "valid" && session?.cwd
-        ? resolveProjectRecoveryModels(loaded.policy, harness, session.cwd)
-        : [];
-    },
-    autopilotPolicyStore,
-    autopilotSessionStore,
-    notify: createUnfinishedSessionNotifier(),
-    sourceVerifierTick: createAutostartSourceVerifierTick({ autopilotStateDir }),
-    cacheHandoff,
-    judge: unfinishedJudge,
-  });
-  const autoCompactService = new AutoCompactService({
-    adapters, store: autoCompactStore, notify: createUnfinishedSessionNotifier(),
-    held: (harness, id) => humanStopStore.isHeld(harness, id),
-    worthResuming: async (session) => {
-      if (await humanStopStore.observe(session)) return false;
-      const recovery = (await sessionAutostartStore.getEffective(session.harness, session.id, session.cwd)).enabled;
-      const pilot = await autopilotPolicyStore.readEffective();
-      const override = await autopilotSessionStore.get(session.harness as "zcode", session.id);
-      const pilotEnabled = pilot.policy.enabled && (override?.enabled ?? pilot.policy.harnesses.includes(session.harness as "zcode"));
-      if (!recovery && !pilotEnabled) return false;
-      if (session.meta?.pinned === true) return true;
-      const record = (await unfinishedSessionStore.listInventory()).find((item) => item.harness === session.harness && item.sessionId === session.id && item.cwd === session.cwd);
-      return record?.verdict?.verdict === "unfinished" && record.lastActivity === session.lastActivity;
-    },
-  });
-  const processSupervisor = new SessionSupervisor(adapters, processSessionConverter, lineageStore, {
-    catalog: processCatalog,
-    humanStopStore,
-    events: herderEvents,
-    unfinishedSessions: unfinishedSessionLauncher,
-    autoCompact: autoCompactService,
-    admissionGate: recoveryAdmissionGate,
-    permissionNoticeObserver,
-  });
-  const workflowService = new WorkflowService({ adapters, supervisor: processSupervisor });
-  const stopWorkflowService = await workflowService.start();
-  process.once("exit", stopWorkflowService);
-  const userMessageDelivery = new UserMessageDelivery(adapters,processSupervisor,herderJobs);
-  // Deliver durably parked deferred messages once their target is idle; see
-  // src/deferred-delivery-sweeper.ts. AGENT_HERDER_DEFERRED_SWEEP_INTERVAL_MS=0 disables it.
-  const deferredDeliverySweeper = new DeferredDeliverySweeper(adapters);
-  deferredDeliverySweeper.start();
-  const localSessionQueueControl=new SessionQueueControl({jobs:herderJobs,humanStops:humanStopStore,
-    readTarget:async target=>{
-      if(target.hostId.toLowerCase()!==hostname().toLowerCase()||target.harness!=="zcode")return null;
-      const adapter=adapters.get("zcode");
-      if(!adapter?.getSession)return null;
-      let session;
-      try{session=await adapter.getSession(target.sessionId);}catch{return null;}
-      if(!session||session.id!==target.sessionId||session.harness!==target.harness||session.hostId!==target.hostId)return null;
-      let holds:readonly string[]|null=null;
-      if(typeof session.cwd==="string"&&session.cwd.startsWith("/")&&typeof session.title==="string"&&session.title.trim()){
-        try{
-          const decision=await automationDisarmDecisionWithWork(AutomationDisarmStore.forRuntime(),async()=>[sessionWorkKey(session!.harness,session!.title,session!.cwd)],"automation");
-          holds=decision.allowed?[]:[decision.reason??"Автоматическое продолжение запрещено политикой владельца."];
-        }catch{holds=null;}
-      }
-      const state=await processSupervisor.getQueueProcessingState("zcode",target.sessionId).catch(()=>null);
-      return {session:{id:session.id,harness:session.harness,hostId:session.hostId,status:session.status,needsPermission:session.needsPermission},state,holds};
-    },
-    resume:(target,options)=>processSupervisor.resumeQueueProcessing("zcode",target.sessionId,options),
-  });
-  const sessionQueueControl=new SessionQueueControlGateway({ownerHostId:hostname(),local:localSessionQueueControl,jobs:herderJobs,
-    transport:new FleetDirectTransport(fleetPeers()),peers:fleetPeers().map(peer=>({hostId:peer.hostId,target:`mcp:shell:${peer.hostId}:AgentHerder`}))});
-  const scopedSupervisorFactory = (sessionAdapters: Map<string, HarnessAdapter>) => new SessionSupervisor(sessionAdapters, processSessionConverter, lineageStore, {
-    humanStopStore, events: herderEvents, unfinishedSessions: unfinishedSessionLauncher,
-    autoCompact: autoCompactService, admissionGate: recoveryAdmissionGate,
-    permissionNoticeObserver,
-  });
-  const resumeAfterRuntime = resumeAfterRuntimeForClient(canonicalClient, adapters, processSupervisor, (harness,id) => humanStopStore.isHeld(harness,id),
-    undefined, undefined, async wait => {
-      if (!wait.humanRequestId) return "closed";
-      const verdict = await humanRequests.timeoutResumeWait(wait.humanRequestId, wait.id, "question expired");
-      return verdict.settled === "timeout" ? "closed" : "already_answered";
-    });
-  const cadence = createCadenceRuntime(adapters, processSupervisor, join(autopilotStateDir, "cadence.json"));
-  const stopCadence = cadence.start(error => console.error("[agent-herder] cadence:", error));
-  process.once("exit", stopCadence);
-  const stopResumeAfter = await resumeAfterRuntime.start();
-  await resumePendingProjectIntegrations(input => resumeAfterRuntime.service.register(input));
-  process.once("exit", stopResumeAfter);
-  const stopAutoCompact = autoCompactService.start();
-  process.once("exit", stopAutoCompact);
-  const stopProcessObservation = processSupervisor.startObservation(Number(process.env.AGENT_HERDER_SESSION_OBSERVATION_INTERVAL_MS || 5_000));
-  process.once("exit", stopProcessObservation);
-  const stopCompletionNoticeSweeper = startCompletionNoticeSweeper();
-  process.once("exit", stopCompletionNoticeSweeper);
-  const stopPendingQuestions = new PendingQuestionGate({ humanRequests, choices: choiceRegistry });
-  backgroundAutopilotStop = new BackgroundAutopilotStop({ jobs: herderJobs, adapters, evaluate: async (input) => { const e = await autopilotPolicyStore.readEffective(); return e.policy.judgeMode === "self" ? selfJudgeEvaluate(input) : evaluateAutopilotStop(input); },
-    held: (harness, id) => humanStopStore.isHeld(harness, id),
-    allowed: async input => {
-      stopPendingQuestions.invalidate();
-      const status = await legacyAutopilotStatus(input);
-      return status.enabled === true && !await stopPendingQuestions.blocks(input.harness, input.sessionId, input.cwd);
-    },
-    deliver: async (input, goal, inputId) => {
-      // Capability-driven delivery: the registry is the single source of
-      // truth for which transport each harness uses. Browser chats go
-      // through the supervisor send path the turn observer also uses; the
-      // OpenCode inbox branch keeps its inline adapter; everything else
-      // falls back to the durable agent-resume transport.
-      const runtimeCaps = harnessRuntimeCapabilities(input.harness);
-      if (runtimeCaps.browserChat) {
-        try {
-          const res = await processSupervisor.sendMessage(input.harness, input.sessionId, {
-            message: goal, inputId, origin: "automation", queue: true,
-          });
-          if (res && res.ok === false) {
-            return { status: "failed", transport: "browser-chat", inputId, goal,
-              sessionId: input.sessionId, harness: input.harness,
-              error: String(res.error ?? "browser-chat send refused") };
-          }
-          return { status: "delivered", transport: "browser-chat", inputId, goal,
-            sessionId: input.sessionId, harness: input.harness };
-        } catch (error) {
-          return { status: "failed", transport: "browser-chat", inputId, goal,
-            sessionId: input.sessionId, harness: input.harness,
-            error: error instanceof Error ? error.message : String(error) };
-        }
-      }
-      if (runtimeCaps.autopilotDispatch === "deliverInRunner") {
-        const native = await deliverAutopilotGoal(input, goal, inputId, {
-          adapter: adapters.get("opencode") as OpenCodeAdapter | undefined,
-        });
-        // deliverAutopilotGoal owns the durable Agent Resume fallback too.
-        // Falling through here after a failed/unknown receipt can admit the same
-        // continuation a second time through the process supervisor.
-        return native;
-      }
-      return resumeSelectedTarget({ target: { agent: input.harness as "codex", session_id: input.sessionId, cwd: input.cwd },
-        goal, prompt: goal, result_ref: `agent-herder://autopilot/stop/${inputId}`, idempotency_key: inputId }, processSupervisor, "automation", false, "autopilot");
-    },
-  });
-  // Harnesses whose Stop hook plugin cannot run on their current native version
-  // reach the same durable consumer through their own turn events instead.
-  // Hook-driven harnesses stay out of this list: two Stop identities per turn
-  // would run the judge twice.
-  const stopNativeTurnObservers = (process.env.AGENT_HERDER_NATIVE_AUTOPILOT_HARNESSES ?? "opencode")
-    .split(",").map((value) => value.trim()).filter(Boolean)
-    .flatMap((harness) => {
-      const adapter = adapters.get(harness);
-      if (!adapter) return [];
-      const observer = new NativeTurnAutopilotObserver({
-        harness,
-        adapter,
-        enabled: async (input) => (await legacyAutopilotStatus(input)).enabled === true,
-        submit: (input) => backgroundAutopilotStop!.submit(input),
-        resolveCwd: async (sessionId) => (await adapter.getSession(sessionId))?.cwd,
-        onError: (message) => console.error(`[agent-herder] ${message}`),
-      });
-      console.error(`[agent-herder] Autopilot native turn bridge active for ${harness}`);
-      return [observer.start()];
-    });
-  // Browser chats (Z.ai, ChatGPT) publish no native turn events: this bridge
-  // turns observed running→idle transitions into the same durable Stop
-  // submissions and nudges a turn that stopped making remote progress.
-  const browserStaleRefreshRaw = process.env.AGENT_HERDER_BROWSER_STALE_REFRESH_MS?.trim();
-  const browserStaleRefreshMs = browserStaleRefreshRaw !== undefined && Number.isFinite(Number(browserStaleRefreshRaw))
-    ? Math.max(0, Number(browserStaleRefreshRaw))
-    : 300_000;
-  const browserAutopilotHarnesses = (process.env.AGENT_HERDER_BROWSER_AUTOPILOT_HARNESSES ?? "zai,chatgpt")
-    .split(",").map((value) => value.trim()).filter(Boolean)
-    .filter((harness) => adapters.has(harness));
-  // Chat commands (/pilot): the owner toggles the autopilot of one session
-  // from the chat itself — on the site or in the herder composer — and the
-  // answer lands in the same chat.
-  const chatCommandNotifyEventUrl = process.env.NOTIFY_CENTER_EVENT_URL?.trim();
-  const chatCommandNotifyToken = process.env.NOTIFY_CENTER_TOKEN?.trim();
-  const chatCommandNotifySink = chatCommandNotifyEventUrl && chatCommandNotifyToken
-    ? createNoticePlaceSink({ eventUrl: chatCommandNotifyEventUrl, token: chatCommandNotifyToken })
-    : undefined;
-  const chatCommandPipeline = new ChatCommandPipeline({
-    run: (input) => autopilotSessionCommand(input, canonicalClient),
-    reply: (harness, sessionId, text, inputId) => processSupervisor.sendMessage(harness, sessionId, {
-      message: text,
-      origin: "automation",
-      queue: true,
-      ...(inputId ? { inputId } : {}),
-    }),
-    ledgerPath: join(autopilotStateDir, "chat-commands.json"),
-    onError: (message) => console.error(`[agent-herder] ${message}`),
-    notify: chatCommandNotifySink
-      ? ({ harness, sessionId, action, enabled, reply }) => {
-          // One push per real state change (on/off/toggle). The body carries
-          // the harness, the chat id and the same reply that landed in the
-          // chat, so the owner can confirm which chat toggled even when they
-          // work across many harnesses. Never fires for /pilot status.
-          const payload = createNoticePlacePayload({
-            title: `Автопилот ${enabled ? "включён" : "выключен"}: ${harness}`,
-            body: `${reply}
-Чат: ${sessionId}`,
-            severity: "low",
-            project: process.env.NOTIFY_CENTER_PROJECT || "agent-herder",
-            recipient: process.env.NOTIFY_CENTER_RECIPIENT || process.env.AGENT_HERDER_AUTOPILOT_NOTIFY_RECIPIENT || "me",
-            kind: "notification",
-            eventType: "autopilot.chat_command",
-            dedupKey: `chat-command-pilot-${harness}-${sessionId}-${action}-${Date.now()}`,
-            correlationId: `chat-command:${harness}:${sessionId}`,
-            signalType: "autopilot_toggle",
-          });
-          return chatCommandNotifySink.send(payload).catch((error) => {
-            console.error(`[agent-herder] chat command push notify failed: ${error instanceof Error ? error.message : String(error)}`);
-          });
-        }
-      : undefined,
-  });
-  const browserTurnObserver = browserAutopilotHarnesses.length
-    ? new BrowserTurnAutopilotObserver({
-        harnesses: browserAutopilotHarnesses,
-        adapters,
-        supervisor: processSupervisor,
-        handleTurnCommands: (harness, sessionId, cwd, messages) => chatCommandPipeline.handleTurnMessages(harness, sessionId, cwd, messages),
-        submit: (input) => backgroundAutopilotStop!.submit(input),
-        readJob: (id) => herderJobs.get(id),
-        enabled: async (input) => (await runAutopilotCommand({ ...input, command: "status" })).enabled === true,
-        held: (harness, id) => humanStopStore.isHeld(harness, id),
-        stallMs: Number(process.env.AGENT_HERDER_BROWSER_AUTOCONTINUE_STALL_MS || 1_200_000),
-        autoContinue: process.env.AGENT_HERDER_BROWSER_AUTOCONTINUE !== "0",
-        staleRefreshMs: browserStaleRefreshMs,
-        turnsFile: join(autopilotStateDir, "browser-turn-observer.json"),
-        onError: (message) => console.error(`[agent-herder] ${message}`),
-      })
-    : undefined;
-  const stopBrowserTurnObserver = browserTurnObserver?.start();
-  process.once("exit", () => stopBrowserTurnObserver?.());
-  if (browserTurnObserver) console.error(`[agent-herder] Autopilot browser turn bridge active for ${browserAutopilotHarnesses.join(", ")}`);
-  const stopUnfinishedSessionLauncher = unfinishedSessionLauncher.start();
-  process.once("exit", stopUnfinishedSessionLauncher);
-  // One human answer resumes its exact native session once, from every MCP surface.
-  const humanResume = (request: ResumeTransportRequest) => resumeSelectedTarget(request, processSupervisor, "human", true);
-  const projectLaunchAttempts = new ProjectLaunchAttemptLog(join(autopilotStateDir, "project-launch-attempts.json"));
-  const launchQuotaPreflight = createMiniMaxQuotaPreflight({ token: process.env.MINIMAX_API_KEY });
-  const incidentUnfinished = async (session: AgentSession): Promise<boolean> => {
-    if (await humanStopStore.isHeld(session.harness, session.id)) return true;
-    if (session.status === 'running' || session.status === 'needs_input') return true;
-    if (session.status === 'stopped' || session.meta?.archived === true) return false;
-    const override = await autopilotSessionStore.get(session.harness as AutopilotHarness, session.id);
-    if (!override) return true; // Native admission may precede the caller's arming request.
-    if (override.enabled !== true) return false;
-    const inventory = (await unfinishedSessionStore.listInventory()).find(item => item.harness === session.harness && item.sessionId === session.id);
-    if (inventory?.verdict?.verdict === 'completed' && inventory.verdict.confidence > 0
-      && Date.parse(inventory.verdict.judgedAt) >= Date.parse(session.lastActivity)) return false;
-    if (override.noticeIncident) {
-      try {await readIncidentBinding({ ...override.noticeIncident, incidentId: override.noticeAttempt?.incidentId ?? override.noticeIncident.incidentId });} catch (error) {
-        if (error instanceof Error && 'kind' in error && error.kind === 'rejected') return false;
-        throw error; // Unavailable evidence cannot authorize a second executor.
-      }
-    }
-    return true;
-  };
-  const incidentSessionRouter = new IncidentSessionRouter(join(autopilotStateDir, 'incident-source-sessions.json'), {
-    readSession: async (harness, id) => {
-      const adapter = adapters.get(harness);
-      if (!adapter) throw new Error('Incident harness is unavailable');
-      return adapter.getSession(id);
-    },
-    unfinished: incidentUnfinished,
-    held: session => humanStopStore.isHeld(session.harness, session.id),
-    ...noticeplaceGroupContinuationPorts(autopilotSessionStore),
-    findExisting: async (request, source) => {
-      const adapter = adapters.get(request.harness);
-      if (!adapter?.getFirstUserMessage) return;
-      const inventory = await unfinishedSessionStore.listInventory();
-      let heldMatch: AgentSession | undefined;
-      let idleMatch: AgentSession | undefined;
-      for (const item of inventory.filter(item => item.harness === request.harness && item.cwd === request.cwd)) {
-        const override = await autopilotSessionStore.get(item.harness as AutopilotHarness, item.sessionId);
-        if (!override?.noticeIncident || (!override.enabled && !await humanStopStore.isHeld(item.harness, item.sessionId))) continue;
-        const session = await adapter.getSession(item.sessionId);
-        if (!session || session.meta?.archived === true || !await incidentUnfinished(session)) continue;
-        const first = await adapter.getFirstUserMessage(session.id);
-        if (first && incidentSourceKey(first.text ?? first.parts.filter(part => part.type === 'text').map(part => part.text ?? '').join('\n')) === source) {
-          if (await humanStopStore.isHeld(session.harness, session.id)) heldMatch ??= session;
-          else if (session.status === 'running' || session.status === 'needs_input') return session;
-          else idleMatch ??= session;
-        }
-      }
-      return idleMatch ?? heldMatch; // Prefer live work; preserve a hold if no executor can continue.
-    },
-  });
-  // The one project launch consumer: an ordered route, a durable attempt log and
-  // the existing named-session seam as the only place that creates an executor.
-  const projectLaunchDispatch: ProjectLaunchDispatcher = async (request) => {
-    const loaded = await automationLaunchPolicyStore.load();
-    if (loaded.kind !== "valid") throw new Error(loaded.kind === "invalid" ? `Launch policy is invalid: ${loaded.error}` : "Launch policy is not configured");
-    // One stable named session per project operation: the same name reaches the
-    // dispatch and the named-session runner, so a retry resumes that session
-    // instead of reusing one constant name for every launch.
-    const name = request.name
-      ?? `project-launch-${createHash("sha256").update(`${request.project}\0${request.operationId ?? ""}`).digest("hex").slice(0, 16)}`;
-    return await dispatchProjectLaunch(
-      { policy: loaded.policy, ...request, name },
-      projectLaunchAttempts,
-      namedSessionRunner(adapters, name, launchQuotaPreflight, incidentSessionRouter),
-    );
-  };
-  const humanResumeQuery = (request: ResumeTransportRequest) => boundResumeReceiptQuery(request, adapters);
-  // Both seams are process-owned: the fleet inventory view and the single
-  // human-answer and project-launch consumer.
-  // The durable HumanRequest registry is the one authority for the
-  // resume_after question join. Without it on this factory the tool exists but
-  // every live join fails with "requires the durable registry". Both
-  // transports share one option set, so neither can lose the join alone.
-  const sharedMcpServerOptions = {
-    cdpAccountArchive, cdpHistoryArchive, events: herderEvents, humanResume, humanResumeQuery,
-    inventorySupervisor: processSupervisor, userMessageDelivery, resumeAfter: resumeAfterRuntime.service, canonicalClient: resumeAfterRuntime.canonicalClient, cadence,
-    sessionQueueControl, humanRequests, workflowService,
-  };
-  const createHttpMcpServer = (context?: { authInfo?: unknown }) => createAgentHerderMcpServer(cdpChatDriver, {
-    ...sharedMcpServerOptions,
-    trustedMeshIngress: trustedMeshIngressFromMcpAuthInfo(context?.authInfo),
-  });
-  const createStdioMcpServer = () => createAgentHerderMcpServer(cdpChatDriver, {
-    ...sharedMcpServerOptions,
-    notifyDomainEvents: true,
-    trustedMeshIngress: trustedMeshIngressForOwnerStdio(),
-  });
-  let shuttingDown = false;
-  const shutdown = () => {
-    if (shuttingDown) return; shuttingDown = true;
-    stopCadence();
-    stopUnfinishedSessionLauncher(); stopProcessObservation(); stopAutoCompact(); stopCompletionNoticeSweeper();
-    for (const stop of stopNativeTurnObservers) stop();
-    userMessageDelivery.close();
-    void (async () => {
-      await installedLocalRecovery?.close().catch(() => undefined);
-      const claude = adapters.get("claude");
-      if (claude instanceof ClaudeSDKAdapter) await claude.dispose().catch(() => undefined);
-      const zcode = adapters.get('zcode') as ZcodeAdapter | undefined;
-      try { await integratorFleetRuntime.dispose(); }
-      catch (error) { console.error('[agent-herder] scoped Codex shutdown failed:', String(error)); }
-      try { await zcode?.checkpointOwnedRuntimeShutdown(); await zcode?.dispose(); }
-      catch (error) { console.error('[agent-herder] owned ZCode shutdown checkpoint failed:', String(error)); }
-      finally { process.exit(0); }
-    })();
-  };
-  process.once('SIGTERM', shutdown); process.once('SIGINT', shutdown);
-  const webPort = process.env.AGENT_HERDER_WEB_PORT;
-  if (webPort) {
-    const host = process.env.AGENT_HERDER_WEB_HOST || "127.0.0.1";
-    const httpToken = process.env.AGENT_HERDER_HTTP_TOKEN?.trim();
-    if (!isLoopbackHost(host) && !httpToken && !isManagedFleetNode()) {
-      throw new Error("AGENT_HERDER_HTTP_TOKEN is required when AGENT_HERDER_WEB_HOST is non-local");
-    }
-    if (isQuotaLensEnabled()) startQuotaLensSampler();
-    const webServer = createWebServer({
-      adapters,
-      sessionImageStore,
-      canonicalClient,
-      canonicalRuntimeStatus: createCanonicalRuntimeStatus(resumeAfterRuntime.service),
-      hooksProhibitionsStore: hooksLeverStore,
-      converter: processSessionConverter,
-      humanRequests,
-      choiceRegistry,
-      humanResume: (request: ResumeTransportRequest) => resumeSelectedTarget(request, processSupervisor, "human", true),
-      projectLaunchDispatch,
-      choiceQuery: (request: ResumeTransportRequest) => boundResumeReceiptQuery(request, adapters),
-      humanRequestJoin: (requestId: string, reason: string) => resumeAfterRuntime.service.invalidateByHumanRequest(requestId, reason),
-      projectIntegrationWake: input => resumeAfterRuntime.service.register(input),
-      adapterRegistry,
-      mcpServerFactory: createHttpMcpServer,
-      herderEvents,
-      jobs: herderJobs,
-      userMessageDelivery,
-      sessionQueueControl,
-      supervisor: processSupervisor,
-      integratorRuntime: integratorFleetRuntime,
-      scopedSupervisorFactory,
-      sessionObservationManagedExternally: true,
-      mcpAuthToken: httpToken,
-      allowOwnerLoopbackMcp: !httpToken && isManagedFleetNode() && isLoopbackHost(host),
-      fleetApiHandler: createConfiguredFleetApiHandler({catalog:()=>processSupervisor.listSessionsFast()}),
-      fleetHttpGuard: createManagedFleetHttpGuard(httpToken),
-      backgroundAutopilotStop,
-      autopilotPolicyStore,
-      autopilotSessionStore,
-      chatCommands: chatCommandPipeline,
-      sessionAutostartStore,
-      autoCompactService,
-      autoCompactStore,
-      resumeAfter: resumeAfterRuntime.service,
-      cadence,
-      automationLaunchPolicyStore,
-      autopilotSweepIntervalMs: Number(process.env.AGENT_HERDER_AUTOPILOT_SWEEP_INTERVAL_MS || 30_000),
-    });
-    webServer.listen(Number(webPort), host, () => {
-      console.error(`[agent-herder] Web UI listening on http://${host}:${webPort}`);
-    });
-  }
-
-  if (startSelectedStdio(webPort, createStdioMcpServer, (error) => console.error(`[agent-herder] MCP stdio error: ${error.message}`))) {
-    console.error("[agent-herder] MCP v2 server running on stdio (2026-07-28 + legacy fallback)");
-  }
-
-  // The node takes the document of the common settings by itself. A node that
-  // was off catches up when it comes back: nobody does it by hand.
-  const commonSettingsNode = commonSettingsService({ hooks: hooksLeverFromStore(hooksLeverStore) });
-  if (commonSettingsNode) startCommonSettingsSyncLoop(commonSettingsNode);
-}
-
-if (isMainEntrypoint(import.meta.url)) {
-  main().catch((err) => {
-    console.error("[agent-herder] Fatal:", err);
-    process.exit(1);
-  });
 }

@@ -8,7 +8,7 @@
     "packages/*"
   ],
   "bin": {
-    "agent-herder": "dist/index.js",
+    "agent-herder": "scripts/agent-herder",
     "agent-herder-release-admin": "dist/project-release-admin.js",
     "agent-herder-autopilot-hook": "dist/autopilot-hook.js",
     "agent-herder-claude-autopilot-hook": "dist/claude-autopilot-hook.js",
@@ -20,15 +20,16 @@
     "build:codex-history": "rustup target add wasm32-wasip1 && cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/codex-rollout-page/Cargo.toml --target-dir crates/codex-rollout-page/target && mkdir -p dist/codex-history && cp crates/codex-rollout-page/target/wasm32-wasip1/release/codex-rollout-page.wasm scripts/codex-rollout-page.mjs dist/codex-history/",
     "build": "npm run build:core && npm run build:codex-history && tsc && vite build --config vite.config.ts && cp -R dist/web-static/. dist/web/",
     "test": "npm run build:core && npm run test:core && vitest run --root . --config vitest.config.ts",
-    "start": "node dist/index.js",
+    "start": "cargo run --locked --release --manifest-path crates/herder-http/Cargo.toml --",
     "dev": "tsc --watch",
-    "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
+    "inspect": "npx @modelcontextprotocol/inspector crates/herder/target/release/herder_native_stdio",
     "prepublishOnly": "npm run build",
     "build:core": "npm run build --workspace agent-resume-mcp",
     "test:core": "vitest run --root packages/agent-resume --config vitest.config.ts"
   },
   "files": [
     "dist",
+    "scripts/agent-herder",
     ".codex-plugin/plugin.json",
     ".codex-plugin/hooks.json",
     ".claude-plugin/plugin.json",
