@@ -235,14 +235,6 @@ impl JobRegistry {
     /// Reopen a job whose owner process exited before it completed. Callers
     /// must have their own idempotent recovery protocol before using this.
     pub fn resume_interrupted(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        self.resume_interrupted_with(id, |_| {})
-    }
-
-    pub(crate) fn resume_interrupted_with(
-        &self,
-        id: &str,
-        change: impl FnOnce(&mut JobRecord),
-    ) -> io::Result<Option<JobRecord>> {
         let (_guard, mut store) = self.load()?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
@@ -254,7 +246,6 @@ impl JobRegistry {
         owner.try_lock().map_err(io::Error::from)?;
         job.state = JobState::Waiting;
         job.status_message = Some("job resumed after owner restart".into());
-        change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
         let mut owned = self.owned.lock().map_err(lock_error)?;

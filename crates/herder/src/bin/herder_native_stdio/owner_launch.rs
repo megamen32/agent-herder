@@ -572,42 +572,88 @@ struct CodexWorkflowReader {
     messages: Arc<Mutex<CodexReader>>,
 }
 
+fn workflow_history<T>(
+    result: Result<T, herder::adapters::codex::read::CodexReadError>,
+) -> Result<Option<T>, String> {
+    use herder::adapters::codex::{connection::RpcError, read::CodexReadError};
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(CodexReadError::Rpc(RpcError::Timeout { .. })) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 impl WorkflowCompletionReader for CodexWorkflowReader {
     fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
         let target = SessionAddress {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
         };
-        let thread = self
+        let Some(thread) = self
             .control
             .create
             .native_control()
-            .read_snapshot_thread(&target)
-            .map_err(|error| error.0)?;
+            .read_workflow_snapshot(&target)
+            .map_err(|error| error.0)?
+        else {
+            return Ok(None);
+        };
         let status = thread["status"]["type"].as_str().unwrap_or_default();
         if matches!(status, "failed" | "error" | "systemError") {
             return Err("Codex turn reported an error".into());
         }
-        if !matches!(status, "idle" | "completed" | "finished") {
+        if !matches!(status, "idle" | "completed" | "finished" | "notLoaded") {
             return Ok(None);
         }
         let mut messages = self
             .messages
             .lock()
             .map_err(|_| "Codex reader unavailable".to_owned())?;
-        let page = messages
-            .list_messages(native_session_id, None, 200)
-            .map_err(|error| error.to_string())?;
-        Ok(page.data.into_iter().rev().find_map(|message| {
-            matches!(
+        let completed_turn = if status == "notLoaded" {
+            // A restarted owner can read an unloaded thread's persisted turns.
+            // Recover only a completed answer, never a partial reply from a lost child.
+            let Some(snapshot) =
+                workflow_history(messages.read_thread_with_turns(native_session_id))?
+            else {
+                return Ok(None);
+            };
+            if snapshot["status"]["type"] == "active" {
+                return Ok(None);
+            }
+            let turn = &snapshot["turns"][0];
+            if turn["status"] != "completed" {
+                return Err("Codex child is unloaded with no completed turn".into());
+            }
+            Some(
+                turn["id"]
+                    .as_str()
+                    .ok_or("completed Codex turn has no ID")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let Some(page) = workflow_history(messages.list_messages(native_session_id, None, 200))?
+        else {
+            return Ok(None);
+        };
+        let answer = page.data.into_iter().rev().find_map(|message| {
+            (matches!(
                 message.role,
                 herder::adapters::codex::read::NativeMessageRole::Assistant
-            )
+            ) && completed_turn
+                .as_ref()
+                .is_none_or(|id| id == &message.turn_id))
             .then_some(message.text)
             .flatten()
-        }))
+        });
+        if completed_turn.is_some() && answer.is_none() {
+            return Err("unloaded Codex child has no completed answer".into());
+        }
+        Ok(answer)
     }
 }
+
 #[cfg(test)]
 #[path = "owner_recovery_receipt_tests.rs"]
 mod receipt_tests;

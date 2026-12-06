@@ -434,6 +434,22 @@ impl CodexControl {
         &self,
         target: &SessionAddress,
     ) -> Result<Value, crate::domain::adapter::ReadError> {
+        self.read_snapshot(target, false)?
+            .ok_or_else(|| crate::domain::adapter::ReadError("Codex snapshot unavailable".into()))
+    }
+
+    pub(crate) fn read_workflow_snapshot(
+        &self,
+        target: &SessionAddress,
+    ) -> Result<Option<Value>, crate::domain::adapter::ReadError> {
+        self.read_snapshot(target, true)
+    }
+
+    fn read_snapshot(
+        &self,
+        target: &SessionAddress,
+        allow_read_timeout: bool,
+    ) -> Result<Option<Value>, crate::domain::adapter::ReadError> {
         use crate::domain::adapter::ReadError;
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
@@ -442,21 +458,22 @@ impl CodexControl {
             .state
             .lock()
             .map_err(|_| ReadError("Codex control lock poisoned".into()))?;
-        let response = state
-            .connection
-            .request(
-                "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": false}),
-                self.timeout,
-            )
-            .map_err(|e| ReadError(e.to_string()))?;
+        let response = match state.connection.request(
+            "thread/read",
+            json!({"threadId": target.native_session_id, "includeTurns": false}),
+            self.timeout,
+        ) {
+            Ok(response) => response,
+            Err(RpcError::Timeout { .. }) if allow_read_timeout => return Ok(None),
+            Err(error) => return Err(ReadError(error.to_string())),
+        };
         let thread = response
             .get("thread")
             .filter(|t| {
                 t.get("id").and_then(Value::as_str) == Some(target.native_session_id.as_str())
             })
             .ok_or_else(|| ReadError("thread identity mismatch".into()))?;
-        Ok(thread.clone())
+        Ok(Some(thread.clone()))
     }
 
     /// Hold a Herder-side queued delivery until Codex reports no running turn.

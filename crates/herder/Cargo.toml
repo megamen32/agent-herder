@@ -46,6 +46,7 @@ tokio = { version = "1", features = ["io-std", "macros", "net", "process", "rt",
 tempfile = "3.27"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 jsonschema = { version = "0.60.2", default-features = false }
 
 [lints.clippy]

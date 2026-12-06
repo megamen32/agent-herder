@@ -853,10 +853,35 @@ fn ask_deadline(call: &PendingCall, dispatch: &Value) -> Option<u64> {
     )
 }
 
-/// The error a bounded `ask` attempt fails with once its child stays silent too long.
-fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
-    (ask_deadline(call, dispatch)? <= unix_ms())
-        .then(|| format!("timeout: no answer within {} ms", call.args["timeout_ms"]))
+fn read_deadlines(
+    call: &PendingCall,
+    dispatch: &Value,
+) -> (tokio::time::Instant, Option<tokio::time::Instant>) {
+    let now = tokio::time::Instant::now();
+    let read = now + COMPLETION_READ_LIMIT;
+    let route = ask_deadline(call, dispatch)
+        .and_then(|at| now.checked_add(Duration::from_millis(at.saturating_sub(unix_ms()))));
+    (route.map_or(read, |route| read.min(route)), route)
+}
+
+fn route_expired(route: Option<tokio::time::Instant>, call: &PendingCall) -> Option<JournalValue> {
+    route
+        .filter(|deadline| *deadline <= tokio::time::Instant::now())
+        .map(|_| JournalValue::Err {
+            ok: false,
+            error: format!("timeout: no answer within {} ms", call.args["timeout_ms"]),
+        })
+}
+
+fn completion_value(outcome: Result<Option<String>, String>) -> Option<JournalValue> {
+    match outcome {
+        Ok(Some(answer)) => Some(JournalValue::Ok {
+            ok: true,
+            value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
+        }),
+        Err(error) => Some(JournalValue::Err { ok: false, error }),
+        Ok(None) => None,
+    }
 }
 
 pub struct WorkflowHost {
@@ -991,25 +1016,7 @@ impl WorkflowApplication {
                 continue;
             }
             if job.state == JobState::Interrupted {
-                match self.jobs.resume_interrupted_with(&job.id, |job| {
-                    let Some(dispatches) = job
-                        .result
-                        .as_mut()
-                        .and_then(|result| result["dispatch"].as_object_mut())
-                    else {
-                        return;
-                    };
-                    let deadline =
-                        unix_ms().saturating_add(COMPLETION_READ_LIMIT.as_millis() as u64);
-                    for dispatch in dispatches.values_mut() {
-                        if dispatch["dispatched"] == true
-                            && dispatch["remote"] != true
-                            && dispatch["owner_restart_deadline"].is_null()
-                        {
-                            dispatch["owner_restart_deadline"] = json!(deadline);
-                        }
-                    }
-                }) {
+                match self.jobs.resume_interrupted(&job.id) {
                     Ok(Some(resumed)) => job = resumed,
                     _ => {
                         eprintln!("[workflow {}] failed to resume interrupted job", job.id);
@@ -1025,28 +1032,18 @@ impl WorkflowApplication {
             };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
-            for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+            let mut local = Vec::new();
+            for call in pending.into_iter().filter(|call| call.kind == "agent.ask") {
                 let dispatch = &result["dispatch"][&call.key];
                 if dispatch["dispatched"] == true {
                     if dispatch["remote"] == true {
-                        self.poll_remote(&job.id, call, dispatch);
-                    } else {
-                        self.poll_local(&job.id, call, dispatch);
+                        self.poll_remote(&job.id, &call, dispatch);
+                    } else if self.host.is_some() {
+                        local.push((call, dispatch.clone()));
                     }
                 } else if let Some(host) = &self.host {
                     if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
-                        let error = dispatch["last_error"]
-                            .as_str()
-                            .unwrap_or("agent dispatch failed")
-                            .to_owned();
-                        self.resume_pending(&job.id, |pending, journal, _| {
-                            if !pending.iter().any(|entry| entry.key == call.key) {
-                                return false;
-                            }
-                            journal
-                                .insert(call.key.clone(), JournalValue::Err { ok: false, error });
-                            true
-                        });
+                        local.push((call, dispatch.clone()));
                         break;
                     }
                     let Some(claim) = self.claim(format!("dispatch:{}:{}", job.id, call.key))
@@ -1057,7 +1054,6 @@ impl WorkflowApplication {
                         continue;
                     }
                     let application = self.clone_for_task();
-                    let call = call.clone();
                     let host = Arc::clone(host);
                     let job_id = job.id.clone();
                     tokio::spawn(async move {
@@ -1082,31 +1078,38 @@ impl WorkflowApplication {
                     });
                 }
             }
-            if result["due_at"]
-                .as_u64()
-                .is_some_and(|due| due <= unix_ms())
-            {
-                self.resume_pending(&job.id, |pending, journal, due_at| {
-                    if due_at.is_none_or(|due| due > unix_ms()) {
-                        return false;
-                    }
-                    let mut due = false;
-                    for call in pending.iter().filter(|call| {
-                        call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
-                    }) {
-                        journal.insert(
-                            call.key.clone(),
-                            JournalValue::Ok {
-                                ok: true,
-                                value: Value::Null,
-                            },
-                        );
-                        due = true;
-                    }
-                    due
-                });
+            let due_at = result["due_at"].as_u64();
+            if local.is_empty() {
+                self.resume_due_timers(&job.id, due_at);
+            } else {
+                self.poll_local_and_timers(job.id, local, due_at);
             }
         }
+    }
+
+    fn resume_due_timers(&self, id: &str, due_at: Option<u64>) {
+        if due_at.is_none_or(|due| due > unix_ms()) {
+            return;
+        }
+        self.resume_pending(id, |pending, journal, due_at| {
+            if due_at.is_none_or(|due| due > unix_ms()) {
+                return false;
+            }
+            let mut due = false;
+            for call in pending.iter().filter(|call| {
+                call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
+            }) {
+                journal.insert(
+                    call.key.clone(),
+                    JournalValue::Ok {
+                        ok: true,
+                        value: Value::Null,
+                    },
+                );
+                due = true;
+            }
+            due
+        });
     }
 
     fn claim(&self, key: String) -> Option<WorkflowClaim> {
@@ -1131,7 +1134,8 @@ impl WorkflowApplication {
     ) -> bool {
         self.claim_advance(id.to_owned(), |job| {
             let result = job.result.as_ref()?;
-            let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).ok()?;
+            let pending: Vec<PendingCall> =
+                serde_json::from_value(result["pending"].clone()).ok()?;
             let source = result["source"].as_str()?.to_owned();
             let mut journal = serde_json::from_value(result["journal"].clone()).ok()?;
             change(&pending, &mut journal, result["due_at"].as_u64()).then_some((source, journal))
@@ -1183,77 +1187,81 @@ impl WorkflowApplication {
         true
     }
 
-    fn poll_local(&self, id: &str, call: &PendingCall, dispatch: &Value) {
-        let Some(host) = &self.host else {
-            return;
-        };
-        let Some(claim) = self.claim(format!("poll:{id}:{}", call.key)) else {
+    /// Keep a run's journal order without holding up the registry tick. A due
+    /// timer is eligible only after the earlier local reads had their chance.
+    fn poll_local_and_timers(
+        &self,
+        id: String,
+        local: Vec<(PendingCall, Value)>,
+        due_at: Option<u64>,
+    ) {
+        let Some(claim) = self.claim(format!("local:{id}")) else {
             return;
         };
         let application = self.clone_for_task();
-        let reader = Arc::clone(&host.reader);
-        let id = id.to_owned();
-        let call = call.clone();
-        let dispatch = dispatch.clone();
         tokio::spawn(async move {
             let _claim = claim;
-            let restart_deadline = dispatch["owner_restart_deadline"].as_u64();
-            let limit = ask_deadline(&call, &dispatch)
-                .into_iter()
-                .chain(restart_deadline)
-                .map(|deadline| Duration::from_millis(deadline.saturating_sub(unix_ms())))
-                .fold(COMPLETION_READ_LIMIT, Duration::min);
-            let outcome = if let Some(child) = dispatch["native_session_id"].as_str() {
-                let child = child.to_owned();
-                let mut read = tokio::task::spawn_blocking(move || reader.completion(&child));
-                match tokio::time::timeout(limit, &mut read).await {
-                    Ok(Ok(outcome)) => outcome,
-                    Ok(Err(_)) => Err("child completion reader stopped unexpectedly".to_owned()),
-                    Err(_) => {
-                        // This cancels queued reads. A started synchronous read may outlive
-                        // its deadline, but its result can no longer advance the workflow.
-                        read.abort();
-                        Err(format!(
-                            "child completion read timed out after {} ms",
-                            limit.as_millis()
-                        ))
-                    }
+            for (call, dispatch) in local {
+                let value = if dispatch["dispatched"] == true {
+                    application.read_local(&id, &call, &dispatch).await
+                } else {
+                    Some(JournalValue::Err {
+                        ok: false,
+                        error: dispatch["last_error"]
+                            .as_str()
+                            .unwrap_or("agent dispatch failed")
+                            .to_owned(),
+                    })
+                };
+                if let Some(value) = value {
+                    application.settle_ask(&id, &call.key, value).await;
+                    return;
                 }
-            } else {
-                Err("dispatched ask is missing its child session ID".to_owned())
-            };
-            let timeout = if restart_deadline.is_some_and(|deadline| deadline <= unix_ms()) {
-                Some("child did not complete after the workflow owner restarted".to_owned())
-            } else {
-                ask_timeout(&call, &dispatch)
-            };
-            application
-                .settle_ask(id, &call.key, outcome, timeout)
-                .await;
+            }
+            application.resume_due_timers(&id, due_at);
         });
     }
 
-    async fn settle_ask(
+    async fn read_local(
         &self,
-        id: String,
-        key: &str,
-        outcome: Result<Option<String>, String>,
-        timeout: Option<String>,
-    ) {
-        let value = match outcome {
-            Ok(Some(answer)) => JournalValue::Ok {
-                ok: true,
-                value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
-            },
-            Err(error) => JournalValue::Err { ok: false, error },
-            Ok(None) => {
-                let Some(error) = timeout else { return };
-                JournalValue::Err { ok: false, error }
-            }
+        id: &str,
+        call: &PendingCall,
+        dispatch: &Value,
+    ) -> Option<JournalValue> {
+        let (deadline, route) = read_deadlines(call, dispatch);
+        if let Some(expired) = route_expired(route, call) {
+            return Some(expired);
+        }
+        let Some(child) = dispatch["native_session_id"].as_str() else {
+            return completion_value(Err("dispatched ask is missing its child session ID".into()));
         };
+        let reader = Arc::clone(&self.host.as_ref()?.reader);
+        let claim = self.claim(format!("local-read:{id}:{}", call.key))?;
+        let child = child.to_owned();
+        let mut read = tokio::task::spawn_blocking(move || {
+            // Keep this claim until the synchronous worker actually exits.
+            let _claim = claim;
+            reader.completion(&child)
+        });
+        let result = tokio::time::timeout_at(deadline, &mut read).await;
+        if result.is_err() {
+            read.abort();
+        }
+        if let Some(expired) = route_expired(route, call) {
+            return Some(expired);
+        }
+        // A queue or mutex delay is no evidence about the native child.
+        // Never journal an expired read, even if its worker later returns an answer.
+        match result {
+            Ok(Ok(outcome)) if tokio::time::Instant::now() < deadline => completion_value(outcome),
+            _ => None,
+        }
+    }
+
+    async fn settle_ask(&self, id: &str, key: &str, value: JournalValue) {
         // A timer or sibling can advance while this read is out. Build on its
         // latest journal once it yields, and never settle a call it discarded.
-        while !self.resume_pending(&id, |pending, journal, _| {
+        while !self.resume_pending(id, |pending, journal, _| {
             if !pending.iter().any(|call| call.key == key) {
                 return false;
             }
@@ -1641,11 +1649,16 @@ impl WorkflowApplication {
         };
         let application = self.clone_for_task();
         let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
-        let (id, key) = (id.to_owned(), call.key.clone());
+        let id = id.to_owned();
         let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
-        let timeout = ask_timeout(call, dispatch);
+        let (deadline, route) = read_deadlines(call, dispatch);
+        let call = call.clone();
         tokio::spawn(async move {
             let _claim = claim;
+            if let Some(expired) = route_expired(route, &call) {
+                application.settle_ask(&id, &call.key, expired).await;
+                return;
+            }
             let read = |request| {
                 let fleet = Arc::clone(&fleet);
                 let identity = host.identity.clone();
@@ -1657,7 +1670,7 @@ impl WorkflowApplication {
                         .unwrap_or(Value::Null)
                 }
             };
-            let outcome = tokio::time::timeout(COMPLETION_READ_LIMIT, async {
+            let outcome = tokio::time::timeout_at(deadline, async {
                 let status = read(catalog::Request::Session(catalog::Session::Status {
                     session_ref: session_ref.clone(),
                 }))
@@ -1673,12 +1686,17 @@ impl WorkflowApplication {
                     remote_answer(&status, &messages, since)
                 }
             })
-            .await
-            .unwrap_or_else(|_| Err("remote child completion read timed out".into()));
-            if matches!(outcome, Ok(None)) && timeout.is_none() {
-                tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
+            .await;
+            let value = route_expired(route, &call).or_else(|| {
+                if tokio::time::Instant::now() >= deadline {
+                    return None;
+                }
+                completion_value(outcome.ok()?)
+            });
+            if let Some(value) = value {
+                application.settle_ask(&id, &call.key, value).await;
             } else {
-                application.settle_ask(id, &key, outcome, timeout).await;
+                tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
             }
         });
     }
@@ -1787,6 +1805,16 @@ impl WorkflowApplication {
             request_key,
             sender: None,
         });
+        // A create task can outlive cancellation of its workflow.
+        if !self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| matches!(job.state, JobState::Waiting | JobState::Running))
+        {
+            return;
+        }
         let Some(result) = deliver_port.call(&host.identity, deliver).await else {
             self.record_dispatch_failure(id, &call, "deliver unsupported");
             return;
@@ -3175,7 +3203,251 @@ mod tests {
         );
         let done = done.unwrap();
         assert_eq!(done.state, JobState::Failed);
-        assert!(done.error.unwrap().contains("completion read timed out"));
+        assert!(done.error.unwrap().contains("timeout: no answer within 200 ms"));
+    }
+
+    struct ReviewReader<F>(F);
+
+    impl<F> WorkflowCompletionReader for ReviewReader<F>
+    where
+        F: Fn() -> Option<String> + Send + Sync,
+    {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(self.0())
+        }
+    }
+
+    fn review_host(
+        directory: &Path,
+        reader: impl WorkflowCompletionReader + 'static,
+    ) -> WorkflowApplication {
+        let mut application = Arc::into_inner(hosted(directory, Arc::new(FakeAskPort))).unwrap();
+        Arc::get_mut(application.host.as_mut().unwrap())
+            .unwrap()
+            .reader = Arc::new(reader);
+        application
+    }
+
+    fn update_child(application: &WorkflowApplication, id: &str, change: impl FnOnce(&mut Value)) {
+        application
+            .jobs
+            .update(id, |job| {
+                let result = job.result.as_mut().unwrap();
+                let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+                change(&mut result["dispatch"][key]);
+            })
+            .unwrap();
+    }
+
+    const REVIEW_ASK: &str =
+        "async function main() { return await agent('codex', 'test').ask('hello'); }";
+
+    #[tokio::test]
+    async fn workflow_review_live_child_survives_old_restart_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let initial = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let run = suspend_ask(&initial, "restart", REVIEW_ASK).await;
+        mark_child_dispatched(&initial, &run);
+        update_child(&initial, &run.id, |dispatch| {
+            dispatch["owner_restart_deadline"] = json!(unix_ms().saturating_sub(1));
+        });
+        drop(initial);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let application = review_host(
+            directory.path(),
+            ReviewReader({
+                let reads = Arc::clone(&reads);
+                move || (reads.fetch_add(1, Ordering::SeqCst) != 0).then(|| "answered".to_owned())
+            }),
+        );
+        application.tick();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let saved = application.jobs.get(&run.id).unwrap().unwrap();
+        assert_eq!(
+            saved.state,
+            JobState::Waiting,
+            "a live child expired after restart"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        application.tick();
+        let done = terminal(&application, &run.id).await;
+        assert_eq!(done.result, Some(json!("answered")));
+    }
+
+    #[tokio::test]
+    async fn workflow_review_late_local_probe_never_enters_journal() {
+        let directory = tempfile::tempdir().unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let exited = Arc::new(tokio::sync::Notify::new());
+        let (unblock, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let application = review_host(
+            directory.path(),
+            ReviewReader({
+                let (entered, exited) = (entered.clone(), exited.clone());
+                move || {
+                    entered.notify_one();
+                    let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    exited.notify_one();
+                    Some("late".to_owned())
+                }
+            }),
+        );
+        let run = suspend_ask(&application, "lock", REVIEW_ASK).await;
+        mark_child_dispatched(&application, &run);
+        tokio::time::pause();
+        application.tick();
+        entered.notified().await;
+        tokio::time::advance(Duration::from_secs(46)).await;
+        tokio::time::advance(Duration::from_millis(20)).await;
+        drop(unblock);
+        exited.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let saved = application.jobs.get(&run.id).unwrap().unwrap();
+        assert_eq!(
+            saved.state,
+            JobState::Waiting,
+            "a read budget expired the ask"
+        );
+        assert_eq!(
+            saved.result.unwrap()["journal"],
+            json!({}),
+            "a late read changed the journal"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_review_cancel_during_create_prevents_prompt() {
+        struct SlowCreate {
+            entered: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        impl ApplicationPort for SlowCreate {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    FakeAskPort.call(&principal(), request).await
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let create = Arc::new(SlowCreate {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let mut application = Arc::into_inner(hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(deliveries.clone(), None)),
+        ))
+        .unwrap();
+        Arc::get_mut(application.host.as_mut().unwrap())
+            .unwrap()
+            .create = create.clone();
+        let run = suspend_ask(&application, "cancel", REVIEW_ASK).await;
+        application.tick();
+        create.entered.notified().await;
+        application.jobs.cancel(&run.id).unwrap();
+        application.tick();
+        create.release.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            deliveries.load(Ordering::SeqCst),
+            0,
+            "dispatch prompted a cancelled run"
+        );
+        assert_eq!(
+            application.jobs.get(&run.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_review_persisted_race_prefers_available_local_answer() {
+        let directory = tempfile::tempdir().unwrap();
+        let initial = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let run = suspend_ask(
+            &initial,
+            "race",
+            r#"
+async function main() {
+  return await Promise.race([agent('codex', 'test').ask('hello'), sleep(0).then(() => 'timer')]);
+}"#,
+        )
+        .await;
+        mark_child_dispatched(&initial, &run);
+        drop(initial);
+        let application = review_host(directory.path(), ReviewReader(|| Some("child".to_owned())));
+        application.tick();
+        let done = terminal(&application, &run.id).await;
+        assert_eq!(
+            done.result,
+            Some(json!("child")),
+            "the due timer overtook an available answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_review_remote_answer_cannot_cross_route_deadline() {
+        struct SlowRemote {
+            read_started: tokio::sync::Notify,
+        }
+
+        impl ApplicationPort for SlowRemote {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let result = match request {
+                        catalog::Request::Session(catalog::Session::Status { .. }) => {
+                            self.read_started.notify_one();
+                            tokio::time::sleep(Duration::from_millis(650)).await;
+                            json!({"status": "completed"})
+                        }
+                        catalog::Request::Session(catalog::Session::Messages { .. }) => {
+                            json!({"messages": [{"role": "assistant", "created": unix_ms(), "text": "late"}]})
+                        }
+                        _ => return None,
+                    };
+                    Some(CallToolResult::structured(result))
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let fleet = Arc::new(SlowRemote {
+            read_started: tokio::sync::Notify::new(),
+        });
+        assert!(attach_fleet(fleet.clone()));
+        let application = hosted(directory.path(), Arc::new(FakeAskPort));
+        let run = suspend_ask(
+            &application,
+            "remote",
+            "async function main() { return await ask('hello', {timeoutMs: 300}); }",
+        )
+        .await;
+        mark_child_dispatched(&application, &run);
+        update_child(&application, &run.id, |dispatch| {
+            dispatch["remote"] = json!(true);
+            dispatch["session_ref"] = json!("session:remote");
+        });
+        application.tick();
+        fleet.read_started.notified().await;
+        let done = terminal(&application, &run.id).await;
+        assert_eq!(
+            done.state,
+            JobState::Failed,
+            "accepted an answer after the route deadline"
+        );
+        assert!(done.error.unwrap().contains("timeout"));
     }
 
     fn principal() -> ConnectionIdentity {
