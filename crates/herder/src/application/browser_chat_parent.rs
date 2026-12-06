@@ -101,8 +101,31 @@ pub enum Keystroke {
 pub enum Composer {
     Missing,
     Empty,
-    /// Someone (usually the owner) has a draft there; typing would mix it in.
-    Busy,
+    /// The owner's unsent draft, kept verbatim so it can be put back.
+    Busy(String),
+}
+
+/// What a delivery does with the composer it found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    Send,
+    /// Leave this tab alone and work in a new background tab of the chat.
+    FreshTab,
+    /// Lift the owner's draft out, send, then type the draft back.
+    PreserveDraft(String),
+    Fail(&'static str),
+}
+
+/// The owner's tab is never edited: a draft or a missing composer there sends
+/// the delivery to a fresh tab. Only a draft that follows into the fresh tab
+/// (claude.ai keeps drafts per chat) is lifted out and put back.
+pub fn plan(found: Composer, fresh_tab: bool) -> Plan {
+    match (found, fresh_tab) {
+        (Composer::Empty, _) => Plan::Send,
+        (Composer::Busy(_) | Composer::Missing, false) => Plan::FreshTab,
+        (Composer::Busy(draft), true) => Plan::PreserveDraft(draft),
+        (Composer::Missing, true) => Plan::Fail("browser_chat_composer_missing"),
+    }
 }
 
 // ---------------------------------------------------------------- pure core
@@ -211,7 +234,8 @@ pub fn read_composer(evaluated: &Value) -> Composer {
     let value = &evaluated["result"]["value"];
     match (value["found"].as_bool(), value["text"].as_str()) {
         (Some(true), Some(text)) if text.trim().is_empty() => Composer::Empty,
-        (Some(true), _) => Composer::Busy,
+        (Some(true), Some(text)) => Composer::Busy(text.trim_end().to_owned()),
+        (Some(true), None) => Composer::Busy(String::new()),
         _ => Composer::Missing,
     }
 }
@@ -219,7 +243,15 @@ pub fn read_composer(evaluated: &Value) -> Composer {
 /// The keys that put `message` into the composer and send it. Line breaks
 /// become Shift+Enter, because a bare Enter would send a partial message.
 pub fn keystrokes(message: &str) -> Vec<Keystroke> {
-    let lines: Vec<&str> = message.trim_end().split('\n').collect();
+    typing(message)
+        .into_iter()
+        .chain(std::iter::once(Keystroke::Send))
+        .collect()
+}
+
+/// The keys that put `text` into the composer without sending it.
+pub fn typing(text: &str) -> Vec<Keystroke> {
+    let lines: Vec<&str> = text.trim_end().split('\n').collect();
     lines
         .iter()
         .enumerate()
@@ -229,8 +261,24 @@ pub fn keystrokes(message: &str) -> Vec<Keystroke> {
             let newline = (index + 1 < lines.len()).then_some(Keystroke::NewLine);
             text.into_iter().chain(newline)
         })
-        .chain(std::iter::once(Keystroke::Send))
         .collect()
+}
+
+/// The tab and lease that `browser_tabs` create returned:
+/// `{tab: {tabId|id}, lease: {leaseId}}`.
+pub fn created_lease(created: &Value, browser_id: &str) -> Option<Lease> {
+    let tab_id = created["tab"]["tabId"]
+        .as_u64()
+        .or_else(|| created["tab"]["id"].as_u64())
+        .or_else(|| created["lease"]["tabId"].as_u64())?;
+    let lease_id = created["lease"]["leaseId"]
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    Some(Lease {
+        browser_id: browser_id.into(),
+        tab_id,
+        lease_id: lease_id.into(),
+    })
 }
 
 /// The MCP call for one keystroke. Only the first `Type` names the selector:
@@ -323,8 +371,13 @@ pub trait BrowserMcp {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError>;
 }
 
-/// Types `message` into the routed chat and presses Enter. The lease is
-/// released on every path once it was taken.
+const NEEDS_FRESH_TAB: &str = "browser_chat_needs_fresh_tab";
+const FRESH_TAB_POLLS: usize = 40;
+const FRESH_TAB_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Types `message` into the routed chat and presses Enter: in the owner's open
+/// tab when its composer is empty, otherwise in a background tab that is
+/// closed afterwards. Every lease taken is released or closed.
 pub fn deliver(
     mcp: &impl BrowserMcp,
     route: &ChatRoute,
@@ -332,19 +385,38 @@ pub fn deliver(
     message: &str,
     pause: &impl Fn(Duration),
 ) -> Result<Value, ParentSinkError> {
+    let selector = composer_selector(route);
     let tabs = mcp.call(
         "browser_tabs",
         json!({"action": "list", "browserId": route.browser_id}),
     )?;
-    let tab_id = pick_tab(&tabs, route)?;
-    let claim = mcp.call(
-        "browser_tab_claim",
-        json!({"browserId": route.browser_id, "tabId": tab_id,
-               "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+    if let Ok(tab_id) = pick_tab(&tabs, route) {
+        let claim = mcp.call(
+            "browser_tab_claim",
+            json!({"browserId": route.browser_id, "tabId": tab_id,
+                   "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+        )?;
+        let lease = lease_from_claim(&claim, &route.browser_id, tab_id)?;
+        let outcome = attempt(mcp, &lease, &selector, message, false, pause);
+        let _ = mcp.call("browser_tab_release", lease_args(&lease));
+        match outcome {
+            Ok(()) => return Ok(receipt(session, &lease)),
+            Err(error) if error.code != NEEDS_FRESH_TAB => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let created = mcp.call(
+        "browser_tabs",
+        json!({"action": "create", "browserId": route.browser_id, "url": route.url_prefix,
+               "active": false, "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
     )?;
-    let lease = lease_from_claim(&claim, &route.browser_id, tab_id)?;
-    let outcome = type_and_send(mcp, &lease, &composer_selector(route), message, pause);
-    let _ = mcp.call("browser_tab_release", lease_args(&lease));
+    let lease = created_lease(&created, &route.browser_id)
+        .ok_or(ParentSinkError::unknown("browser_chat_tab_create_failed"))?;
+    let outcome = wait_for_composer(mcp, &lease, &selector, pause)
+        .and_then(|()| attempt(mcp, &lease, &selector, message, true, pause));
+    let mut close = lease_args(&lease);
+    close["action"] = json!("close");
+    let _ = mcp.call("browser_tabs", close);
     outcome.map(|()| receipt(session, &lease))
 }
 
@@ -359,21 +431,58 @@ fn probe(
         .map(|value| read_composer(&value))
 }
 
-fn type_and_send(
+fn wait_for_composer(
+    mcp: &impl BrowserMcp,
+    lease: &Lease,
+    selector: &str,
+    pause: &impl Fn(Duration),
+) -> Result<(), ParentSinkError> {
+    for _ in 0..FRESH_TAB_POLLS {
+        if probe(mcp, lease, selector)? != Composer::Missing {
+            return Ok(());
+        }
+        pause(FRESH_TAB_POLL_INTERVAL);
+    }
+    Err(ParentSinkError::unknown("browser_chat_composer_missing"))
+}
+
+fn attempt(
     mcp: &impl BrowserMcp,
     lease: &Lease,
     selector: &str,
     message: &str,
+    fresh_tab: bool,
     pause: &impl Fn(Duration),
 ) -> Result<(), ParentSinkError> {
-    match probe(mcp, lease, selector)? {
-        Composer::Empty => {}
-        Composer::Missing => return Err(ParentSinkError::unknown("browser_chat_composer_missing")),
-        Composer::Busy => return Err(ParentSinkError::unknown("browser_chat_composer_busy")),
+    match plan(probe(mcp, lease, selector)?, fresh_tab) {
+        Plan::Send => send(mcp, lease, selector, message, pause),
+        Plan::FreshTab => Err(ParentSinkError::unknown(NEEDS_FRESH_TAB)),
+        Plan::Fail(code) => Err(ParentSinkError::unknown(code)),
+        Plan::PreserveDraft(draft) => {
+            let mut clear = lease_args(lease);
+            clear["selector"] = json!(selector);
+            clear["text"] = json!("");
+            clear["clear"] = json!(true);
+            mcp.call("browser_type", clear)?;
+            if probe(mcp, lease, selector)? != Composer::Empty {
+                return Err(ParentSinkError::unknown("browser_chat_composer_busy"));
+            }
+            let sent = send(mcp, lease, selector, message, pause);
+            // The draft goes back even when the send is unconfirmed.
+            press(mcp, lease, selector, &typing(&draft))?;
+            sent
+        }
     }
-    let strokes = keystrokes(message);
+}
+
+fn press(
+    mcp: &impl BrowserMcp,
+    lease: &Lease,
+    selector: &str,
+    strokes: &[Keystroke],
+) -> Result<(), ParentSinkError> {
     let mut selector_used = false;
-    for stroke in &strokes {
+    for stroke in strokes {
         if *stroke == Keystroke::Send {
             let mut args = lease_args(lease);
             args["expression"] = json!(composer_focus(selector));
@@ -384,6 +493,17 @@ fn type_and_send(
         let (tool, args) = keystroke_call(lease, stroke, first_type.then_some(selector));
         mcp.call(tool, args)?;
     }
+    Ok(())
+}
+
+fn send(
+    mcp: &impl BrowserMcp,
+    lease: &Lease,
+    selector: &str,
+    message: &str,
+    pause: &impl Fn(Duration),
+) -> Result<(), ParentSinkError> {
+    press(mcp, lease, selector, &keystrokes(message))?;
     for _ in 0..SENT_POLLS {
         if probe(mcp, lease, selector)? == Composer::Empty {
             return Ok(());
@@ -712,7 +832,10 @@ mod tests {
     fn composer_state_reads_drafts_as_busy() {
         let state = |value: Value| read_composer(&json!({"result":{"value":value}}));
         assert_eq!(state(json!({"found":true,"text":"\n"})), Composer::Empty);
-        assert_eq!(state(json!({"found":true,"text":"draft"})), Composer::Busy);
+        assert_eq!(
+            state(json!({"found":true,"text":"draft\n"})),
+            Composer::Busy("draft".into())
+        );
         assert_eq!(state(json!({"found":false,"text":""})), Composer::Missing);
         assert_eq!(read_composer(&json!({})), Composer::Missing);
     }
@@ -769,18 +892,25 @@ mod tests {
         assert!(parse_tool_response("<html>").is_err());
     }
 
-    /// Scripted bezbrowser: answers by tool and records every call.
+    /// Scripted bezbrowser: answers by tool and records every call. Tab 4 is
+    /// the owner's open chat; `create` opens tab 9. Each tab replays its
+    /// composer texts and then repeats the last one.
     struct Fake {
         calls: RefCell<Vec<(String, Value)>>,
-        composer: RefCell<Vec<&'static str>>,
+        composer: RefCell<BTreeMap<u64, Vec<&'static str>>>,
+        open_tab: bool,
         fail: Option<&'static str>,
     }
 
     impl Fake {
-        fn new(composer: Vec<&'static str>) -> Self {
+        fn new(owner_tab: Vec<&'static str>) -> Self {
+            Self::with(owner_tab, vec![""])
+        }
+        fn with(owner_tab: Vec<&'static str>, fresh_tab: Vec<&'static str>) -> Self {
             Self {
                 calls: RefCell::default(),
-                composer: RefCell::new(composer),
+                composer: RefCell::new(BTreeMap::from([(4, owner_tab), (9, fresh_tab)])),
+                open_tab: true,
                 fail: None,
             }
         }
@@ -791,6 +921,14 @@ mod tests {
                 .map(|(tool, _)| tool.clone())
                 .collect()
         }
+        fn calls_on(&self, tab: u64, tool: &str) -> Vec<Value> {
+            self.calls
+                .borrow()
+                .iter()
+                .filter(|(name, args)| name == tool && args["tabId"] == tab)
+                .map(|(_, args)| args.clone())
+                .collect()
+        }
     }
 
     impl BrowserMcp for Fake {
@@ -799,15 +937,22 @@ mod tests {
             if self.fail == Some(tool) {
                 return Err(ParentSinkError::unknown("browser_chat_tool_error"));
             }
-            Ok(match tool {
-                "browser_tabs" => {
+            Ok(match (tool, args["action"].as_str()) {
+                ("browser_tabs", Some("list")) if self.open_tab => {
                     json!({"tabs":[{"tabId":4,"url":"https://claude.ai/code/project/chan_1"}]})
                 }
-                "browser_tab_claim" => json!({"leaseId":"lease"}),
-                "browser_evaluate"
+                ("browser_tabs", Some("list")) => json!({"tabs":[]}),
+                ("browser_tabs", Some("create")) => {
+                    json!({"browserId":"browser","tab":{"tabId":9,"url":"x"},
+                           "lease":{"tabId":9,"leaseId":"fresh","fence":1},"sessionId":"s"})
+                }
+                ("browser_tab_claim", _) => json!({"leaseId":"lease"}),
+                ("browser_evaluate", _)
                     if args["expression"].as_str().unwrap().contains("innerText") =>
                 {
-                    let mut states = self.composer.borrow_mut();
+                    let tab = args["tabId"].as_u64().unwrap();
+                    let mut composer = self.composer.borrow_mut();
+                    let states = composer.get_mut(&tab).unwrap();
                     let text = if states.len() > 1 {
                         states.remove(0)
                     } else {
@@ -820,12 +965,47 @@ mod tests {
         }
     }
 
+    fn typed(calls: &[Value]) -> Vec<String> {
+        calls
+            .iter()
+            .map(|args| args["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_created_tab_carries_its_lease() {
+        let created = json!({"tab":{"id":9},"lease":{"leaseId":"l","fence":1}});
+        assert_eq!(
+            created_lease(&created, "b"),
+            Some(Lease {
+                browser_id: "b".into(),
+                tab_id: 9,
+                lease_id: "l".into()
+            })
+        );
+        assert_eq!(created_lease(&json!({"tabId":9,"leaseId":"l"}), "b"), None);
+    }
+
+    #[test]
+    fn the_plan_never_edits_the_owners_tab() {
+        let draft = || Composer::Busy("mine".into());
+        assert_eq!(plan(Composer::Empty, false), Plan::Send);
+        assert_eq!(plan(draft(), false), Plan::FreshTab);
+        assert_eq!(plan(Composer::Missing, false), Plan::FreshTab);
+        assert_eq!(plan(draft(), true), Plan::PreserveDraft("mine".into()));
+        assert_eq!(
+            plan(Composer::Missing, true),
+            Plan::Fail("browser_chat_composer_missing")
+        );
+    }
+
     #[test]
     fn delivery_types_sends_verifies_and_releases() {
         let fake = Fake::new(vec!["", "hello\n\nworld", ""]);
         let receipt = deliver(&fake, &route(), "session_x", "hello\nworld", &|_| {}).unwrap();
         assert_eq!(receipt["ok"], true);
         assert_eq!(receipt["session_id"], "session_x");
+        assert_eq!(receipt["tab_id"], 4);
         assert_eq!(
             fake.tools(),
             vec![
@@ -849,19 +1029,55 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_draft_is_never_touched() {
+    fn an_owner_draft_sends_through_a_background_tab_that_is_closed() {
         let fake = Fake::new(vec!["my own draft"]);
-        let error = deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap_err();
-        assert_eq!(error.code, "browser_chat_composer_busy");
+        let receipt = deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap();
+        assert_eq!(receipt["tab_id"], 9);
+        assert!(fake.calls_on(4, "browser_type").is_empty());
+        assert!(fake.calls_on(4, "browser_key").is_empty());
+        assert_eq!(fake.calls_on(4, "browser_tab_release").len(), 1);
+        let created = &fake.calls.borrow()[4].1;
         assert_eq!(
-            fake.tools(),
-            vec![
-                "browser_tabs",
-                "browser_tab_claim",
-                "browser_evaluate",
-                "browser_tab_release"
-            ]
+            (created["action"].as_str(), created["active"].as_bool()),
+            (Some("create"), Some(false))
         );
+        assert_eq!(typed(&fake.calls_on(9, "browser_type")), vec!["done"]);
+        let closed = fake.calls_on(9, "browser_tabs");
+        assert_eq!(
+            (closed[0]["action"].as_str(), closed[0]["leaseId"].as_str()),
+            (Some("close"), Some("fresh"))
+        );
+    }
+
+    #[test]
+    fn a_draft_that_follows_into_the_fresh_tab_is_put_back() {
+        // fresh tab: the draft on load and at planning, then empty after
+        // clearing and once sent
+        let fake = Fake::with(
+            vec!["line one\nline two"],
+            vec!["line one\nline two", "line one\nline two", "", ""],
+        );
+        deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap();
+        let types = fake.calls_on(9, "browser_type");
+        assert_eq!(types[0]["clear"], true);
+        assert_eq!(typed(&types), vec!["", "done", "line one", "line two"]);
+        let keys = fake.calls_on(9, "browser_key");
+        assert_eq!(
+            keys.len(),
+            2,
+            "one send, one Shift+Enter in the restored draft"
+        );
+        assert_eq!(keys[1]["modifiers"], 8);
+        assert!(fake.calls_on(4, "browser_type").is_empty());
+    }
+
+    #[test]
+    fn a_missing_chat_tab_is_opened_in_the_background() {
+        let mut fake = Fake::new(vec![""]);
+        fake.open_tab = false;
+        let receipt = deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap();
+        assert_eq!(receipt["tab_id"], 9);
+        assert!(!fake.tools().contains(&"browser_tab_claim".to_owned()));
     }
 
     #[test]
