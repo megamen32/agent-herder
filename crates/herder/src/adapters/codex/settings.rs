@@ -108,6 +108,15 @@ impl CodexControl {
         thread: &str,
         settings: &TurnSettings,
     ) -> Result<TurnSettings, Value> {
+        self.update_defaults_with_gate(thread, settings, || Ok(()))
+    }
+
+    pub(crate) fn update_defaults_with_gate<G>(
+        &self,
+        thread: &str,
+        settings: &TurnSettings,
+        acquire_gate: impl FnOnce() -> Result<G, Value>,
+    ) -> Result<TurnSettings, Value> {
         if settings == &TurnSettings::default() {
             return Err(refusal("settings_required"));
         }
@@ -181,6 +190,8 @@ impl CodexControl {
         if remaining().is_zero() {
             return Err(refusal("settings_update_deadline_elapsed"));
         }
+        // Catalog I/O must not delay STOP from acquiring the authority gate.
+        let _gate = acquire_gate()?;
         let mut state = lock()?;
         let connection = &mut state.connection;
         // An implicit model can change while the control lock is released.

@@ -101,10 +101,11 @@ impl Reader {
                 let catalog = Arc::clone(catalog);
                 let harness = policy.harness.clone();
                 let deadline = tokio::time::Instant::now() + models::MODEL_TIMEOUT;
-                let read = tokio::task::spawn_blocking(move || {
+                let (started, mut running) = tokio::sync::oneshot::channel();
+                let mut read = tokio::task::spawn_blocking(move || {
+                    let _ = started.send(());
                     catalog.discover_until(&harness, deadline.into_std())
                 });
-                let cancel_queued_read = read.abort_handle();
                 let unavailable = |reason: &str| {
                     models::catalog_reply(
                         &policy.harness,
@@ -114,11 +115,15 @@ impl Reader {
                         Some(reason.into()),
                     )
                 };
-                match tokio::time::timeout_at(deadline, read).await {
+                match tokio::time::timeout_at(deadline, &mut read).await {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(_)) => unavailable("Codex catalog reader is unavailable"),
+                    // A running reader uses the same deadline and may have a cached reply.
+                    Err(_) if running.try_recv().is_ok() => read
+                        .await
+                        .unwrap_or_else(|_| unavailable("Codex catalog reader is unavailable")),
                     Err(_) => {
-                        cancel_queued_read.abort();
+                        read.abort();
                         unavailable("Model catalog timed out")
                     }
                 }

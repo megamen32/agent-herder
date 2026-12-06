@@ -36,7 +36,7 @@ struct Refresh {
 }
 
 impl Refresh {
-    fn wait(&self, deadline: Instant) -> Result<RefreshOutcome, CodexReadError> {
+    fn wait(&self, deadline: Instant) -> RefreshOutcome {
         let (outcome, _) = self
             .ready
             .wait_timeout_while(
@@ -49,7 +49,7 @@ impl Refresh {
             .as_ref()
             .filter(|_| Instant::now() < deadline)
             .cloned()
-            .ok_or(CodexReadError::ModelCatalog("deadline elapsed"))
+            .unwrap_or_else(|| Err(CodexReadError::ModelCatalog("deadline elapsed").into()))
     }
 }
 
@@ -82,9 +82,6 @@ impl CodexModelCatalog {
         accepts: impl Fn(&Snapshot) -> bool,
     ) -> Result<(Arc<Snapshot>, bool), Arc<CodexReadError>> {
         let mut state = self.state.lock().unwrap();
-        if Instant::now() >= deadline {
-            return Err(CodexReadError::ModelCatalog("deadline elapsed").into());
-        }
         let last_good = state.last_good.clone();
         let reusable_snapshot = |age| {
             last_good
@@ -92,6 +89,14 @@ impl CodexModelCatalog {
                 .filter(|snapshot| snapshot.read_at.elapsed() < age && accepts(snapshot))
                 .cloned()
         };
+        let fallback = |error| {
+            reusable_snapshot(SNAPSHOT_MAX_AGE)
+                .map(|snapshot| (snapshot, true))
+                .ok_or(error)
+        };
+        if Instant::now() >= deadline {
+            return fallback(CodexReadError::ModelCatalog("deadline elapsed").into());
+        }
         // A snapshot can only satisfy a positive lookup.
         if let Some(snapshot) = reusable_snapshot(SNAPSHOT_FRESH_AGE) {
             return Ok((snapshot, true));
@@ -120,11 +125,9 @@ impl CodexModelCatalog {
         drop(state);
 
         // Each caller can leave independently while the shared read continues.
-        match refresh.wait(deadline)? {
+        match refresh.wait(deadline) {
             Ok(snapshot) => Ok((snapshot, false)),
-            Err(error) => reusable_snapshot(SNAPSHOT_MAX_AGE)
-                .map(|snapshot| (snapshot, true))
-                .ok_or(error),
+            Err(error) => fallback(error),
         }
     }
 

@@ -32,10 +32,10 @@ impl ScopedAuthority {
         let (address, _) = self
             .resolve_session(identity, grants, session, instance)
             .map_err(|_| json!({"code":"session_grant_required","effect":"none"}))?;
-        let (_gate, _writer) = self
-            .lock()
-            .map_err(|_| json!({"code":"authority_unavailable","effect":"none"}))?;
-        let observed = native.update_defaults(&address.native_session_id, settings)?;
+        let observed = native.update_defaults_with_gate(&address.native_session_id, settings, || {
+            self.lock()
+                .map_err(|_| json!({"code":"authority_unavailable","effect":"none"}))
+        })?;
         Ok(json!({"message":"applies from the next turn","observed":observed}))
     }
 }

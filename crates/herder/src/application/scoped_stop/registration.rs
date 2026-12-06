@@ -1090,6 +1090,72 @@ mod tests {
     }
 
     #[test]
+    fn fifth_pass_global_stop_during_settings_catalog_read() {
+        use crate::{
+            adapters::codex::control::catalog_tests::control,
+            application::scoped_stop::StopDisposition,
+            domain::turn_settings::TurnSettings,
+        };
+        use std::time::{Duration, Instant};
+
+        let f = Fixture::new();
+        let (native, root) = control(Some("enabled-paused"));
+        let mut probe = Probe::new("catalog-gate");
+        probe.configured = native.instance().clone();
+        probe.returned = probe.configured.clone();
+        let session = f.register(&probe, "settings", None).unwrap().session_ref;
+        let mut grants = session_grants(&session);
+        grants.push(Grant {
+            principal: PrincipalId("owner".into()),
+            resource: PrivateResource::Resource("humanstop:global".into()),
+            action: Action::Write,
+        });
+        let session = SessionRef(session);
+        let owner = identity("owner");
+        let authority = f.authority();
+        let (elapsed, stop, settings) = std::thread::scope(|scope| {
+            let update = scope.spawn(|| {
+                authority.update_codex_defaults(
+                    &owner,
+                    &grants,
+                    &session,
+                    native.instance(),
+                    &native,
+                    &TurnSettings {
+                        model: Some("newly-enabled".into()),
+                        ..Default::default()
+                    },
+                )
+            });
+            let until = Instant::now() + Duration::from_secs(2);
+            while !root.join("home/refresh-started").exists() {
+                assert!(
+                    Instant::now() < until,
+                    "the settings catalog read never started"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let began = Instant::now();
+            let stop = authority.stop(&owner, &grants, "global", "fixture stop", "now");
+            let elapsed = began.elapsed();
+            fs::write(root.join("home/refresh-release"), "").unwrap();
+            (elapsed, stop, update.join().unwrap())
+        });
+        drop(native);
+        fs::remove_dir_all(&root).unwrap();
+
+        eprintln!("global STOP during settings catalog read -> {stop:?} in {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(1));
+        assert!(matches!(stop, Ok(StopDisposition::HeldBeforeHandoff)));
+        assert!(
+            authority
+                .human_stop_held(&owner, &grants, &session, &probe.configured)
+                .unwrap()
+        );
+        assert_eq!(settings.unwrap()["observed"]["model"], "newly-enabled");
+    }
+
+    #[test]
     fn registration_reopens_reuses_route_and_never_releases_stop() {
         for migrate_v4 in [false, true] {
             let f = Fixture::new();

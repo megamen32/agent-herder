@@ -36,7 +36,7 @@ mod recovery;
 pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
 #[cfg(test)]
 #[path = "control_catalog_tests.rs"]
-mod catalog_tests;
+pub(crate) mod catalog_tests;
 
 fn check_listed_model(catalog: &Arc<CodexModelCatalog>, model: &str) -> Result<(), SubmitError> {
     match catalog.listed_model(model, Instant::now() + MODEL_TIMEOUT) {

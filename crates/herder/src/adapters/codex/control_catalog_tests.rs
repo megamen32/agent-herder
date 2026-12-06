@@ -77,7 +77,7 @@ for line in sys.stdin:
     print(json.dumps({"id": request["id"], "result": result}), flush=True)
 "#;
 
-fn control(case: Option<&str>) -> (CodexControl, PathBuf) {
+pub(crate) fn control(case: Option<&str>) -> (CodexControl, PathBuf) {
     control_with_timeout(case, Duration::from_secs(5))
 }
 

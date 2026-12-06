@@ -23,6 +23,7 @@ for line in sys.stdin:
         case = os.path.join(os.environ["CODEX_HOME"], "case")
         if os.path.exists(case):
             if open(case).read() == "timeout":
+                open(os.path.join(os.environ["CODEX_HOME"], "refresh-started"), "w").close()
                 continue
             print(json.dumps({"id": request["id"], "error": {"code": -32000, "message": "catalog offline"}}), flush=True)
             continue
@@ -218,4 +219,32 @@ fn third_review_discovery_deadline_includes_blocking_queue_time() {
     let result = result.expect("discovery must answer on its own 2.5-second deadline");
     assert_eq!(result["source"], "unavailable");
     assert_eq!(result["error"], "Model catalog timed out");
+}
+
+#[tokio::test]
+async fn fifth_pass_discovery_deadline_returns_five_minute_old_snapshot() {
+    let (instance, policy, root) = fixture();
+    let catalog = Arc::new(CodexModelCatalog::new(instance, Duration::from_secs(20)));
+    let models = Reader::Codex(Arc::clone(&catalog));
+    let mut expected = discover(&models, &policy).await;
+    assert_eq!(expected["source"], "live");
+    expected["source"] = json!("cached");
+    catalog.age_snapshot(Duration::from_secs(300));
+    std::fs::write(root.join("home/case"), "timeout").unwrap();
+
+    let began = Instant::now();
+    let actual = tokio::time::timeout(Duration::from_millis(3500), discover(&models, &policy))
+        .await
+        .expect("discovery must answer at its own deadline");
+    let elapsed = began.elapsed();
+    let started = root.join("home/refresh-started").exists();
+    std::fs::remove_dir_all(&root).unwrap();
+
+    eprintln!(
+        "silent catalog at {elapsed:?} -> source={}, models={}",
+        actual["source"], actual["models"]
+    );
+    assert!(started, "discovery must attempt a refresh");
+    assert!(elapsed >= models::MODEL_TIMEOUT);
+    assert_eq!(actual, expected);
 }
