@@ -197,16 +197,6 @@ pub fn snapshot_from_thread(target: &SessionAddress, thread: &Value) -> SessionS
                 available: Availability::Available,
                 authorized: Authorization::Authorized,
             },
-            Capability {
-                name: "deliver.current".into(),
-                version: CapabilityVersion {
-                    adapter_version: "codex-native".into(),
-                    capability_version: "1".into(),
-                },
-                supported: Support::Supported,
-                available: Availability::Available,
-                authorized: Authorization::Authorized,
-            },
         ],
     }
 }
