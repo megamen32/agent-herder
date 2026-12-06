@@ -234,3 +234,16 @@
 
 - **Симптом.** Разовое чтение `automation get` вернуло `scope_unavailable` в момент, когда тик контура ожиданий писал состояние; повторное чтение списка правил — полное, без ошибки.
 - **Контекст.** Наблюдение из третьей живой проверки ожиданий запусков (дев-инстанс из `676dd54e`, 07:07–07:10), на результат не повлияло. Похоже на отказ читателя при занятом писателе — тот же класс, что был у каталога моделей. Не воспроизводилось специально.
+
+## 2026-12-06 — deliver в codex-сессию, созданную create, отказан во всех режимах: `activity_unknown`
+
+- **Симптом.** `deliver {action:"session"}` в codex-сессию отвечает `delivery_refused` (effect none) во всех трёх режимах: `start` после конца хода, `current` и `queue` в занятую цель; с `6e82182f` отказ называет причину — `activity_unknown`. Квитанция `complete: true, found: false`; строки доставки в `state.db` нет — отказ до durable-записи.
+- **Расположение.** `owner_launch.rs` `OwnerNativeReader::snapshot` → `native_reader.rs` `snapshot_from_metadata` ставит activity = Idle только для статуса потока `idle`, иначе Unknown → `target.rs` `deliver_scoped` → `decide_send` → `Decision(ActivityUnknown)`. Читатель рекламирует только `deliver.start`; `current` и `queue` согласовываются в `start` (`negotiate_delivery_mode`). Отдельный `codex app-server` на том же `CODEX_HOME` после упавшего хода показывает статус `idle`, а чтение самого хердера — нет.
+- **Воспроизведение.** Изолированный dev-инстанс: create → deliver в трёх режимах; таблица — `/tmp/opencode/herder-workflow/ab-dev-check/RESULT.md` (на server-100).
+- **Контекст.** Ветка `fix/herder-deliver-20261206` (425164bd, `with_delivery_mode`) этот путь не задевает — живая проверка 08:06–08:11 это показала; не влита. Нужны определение активности по живому состоянию потока и очередь доставки на стороне хердера для codex.
+
+## 2026-12-06 — очередь по лимиту модели: второй create не отвечает `state: queued`, лимит применяется только после рестарта
+
+- **Симптом.** Ветка `fix/herder-admission-20261205` (0b6c4ff9): при лимите terra `maxConcurrent=1` два create подряд — ходы не перекрываются (второй начинается через 24–38 мс после конца первого), но второй create блокируется на 13,7–19,4 с до слота и отвечает `outcome_unknown`, а не `state: queued, position 1`. Лимит, записанный через `PUT /api/settings` в работающий инстанс, не действует — только после рестарта.
+- **Расположение.** Ожидание — `admit_submission` в `adapters/codex/control.rs` до `turn/start`; входная проверка `check_admission` в `mcp_create.rs` пропускает второй create (причина не установлена: снимок входа видит 0 активных ходов в stdio-контуре либо провайдер из `config/read` отличается от `modelProvider` потока); чтение лимита — `ModelAdmission::from_home` один раз в `CodexControl::open`.
+- **Контекст.** Нарушен контракт «create, ждущий аренду модели, — job в состоянии queued». Ветка не влита.
