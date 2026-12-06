@@ -23,13 +23,14 @@ pub struct OpenCodeSessionTime {
 }
 
 impl OpenCodeSessionTime {
-    /// OpenCode keeps both transition timestamps after a turn completes.
+    /// OpenCode keeps both transition timestamps after a turn completes. A
+    /// session that never ran a turn has neither, and is idle: otherwise a
+    /// freshly created session could never receive its first prompt.
     pub fn is_busy(&self) -> Option<bool> {
         match (self.busy, self.idle) {
             (Some(busy), Some(idle)) => Some(busy > idle),
             (Some(_), None) => Some(true),
-            (None, Some(_)) => Some(false),
-            (None, None) => None,
+            (None, Some(_)) | (None, None) => Some(false),
         }
     }
 }
@@ -654,7 +655,7 @@ fn latest_opencode_transition_determines_activity() {
         (idle, idle, Some(false)),
         (busy, None, Some(true)),
         (None, idle, Some(false)),
-        (None, None, None),
+        (None, None, Some(false)),
     ] {
         let time = OpenCodeSessionTime {
             created: 0.0,

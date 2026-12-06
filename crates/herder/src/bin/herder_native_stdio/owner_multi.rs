@@ -93,6 +93,40 @@ pub(super) fn canonical_host_id(value: &str) -> &str {
     }
 }
 impl MultiOwner {
+    /// The canonical session_ref of a native session id, when exactly one
+    /// harness on one node has it registered.
+    async fn resolve_native(
+        &self,
+        native_session_id: &str,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Option<String> {
+        let mut seen = HashSet::new();
+        let mut found = HashSet::new();
+        for binding in self.bindings.iter() {
+            let node = canonical_host_id(&binding.instance.node.0).to_owned();
+            if !seen.insert((binding.harness.clone(), node.clone())) {
+                continue;
+            }
+            let mut arguments = serde_json::Map::new();
+            arguments.insert("action".into(), json!("resolve"));
+            arguments.insert("harness".into(), json!(binding.harness));
+            arguments.insert("native_session_id".into(), json!(native_session_id));
+            arguments.insert("node_ref".into(), json!(node));
+            let resolve = CallToolRequestParams::new("session").with_arguments(arguments);
+            if let Ok(CallToolResponse::Complete(result)) =
+                self.primary().server.call_tool(resolve, ctx.clone()).await
+                && result.is_error != Some(true)
+                && let Some(session_ref) = result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|value| value["session_ref"].as_str())
+            {
+                found.insert(session_ref.to_owned());
+            }
+        }
+        (found.len() == 1).then(|| found.into_iter().next()).flatten()
+    }
+
     fn primary(&self) -> &BoundOwner {
         self.bindings
             .iter()
@@ -382,7 +416,25 @@ impl MultiOwner {
             {
                 return self.bindings[0].server.call_tool(request, ctx).await;
             }
-            let Ok(binding) = self.by_session(session) else {
+            // Callers often hold the native id (`ses_…`, a thread uuid) from a
+            // harness or a list row. Resolve it to the canonical session_ref
+            // when exactly one registered session has that native id.
+            let session = session.to_owned();
+            let canonical = match self.by_session(&session) {
+                Ok(_) => None,
+                Err(_) if !session.starts_with("session:") => {
+                    self.resolve_native(&session, &ctx).await
+                }
+                Err(_) => None,
+            };
+            let mut request = request;
+            if let Some(canonical) = &canonical
+                && let Some(arguments) = request.arguments.as_mut()
+            {
+                arguments.insert("session_ref".into(), json!(canonical));
+            }
+            let session = canonical.unwrap_or(session);
+            let Ok(binding) = self.by_session(&session) else {
                 return Ok(denied("session_unavailable"));
             };
             return binding.server.call_tool(request, ctx).await;
