@@ -229,6 +229,14 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
     }
 }
 
+fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    let args = args?;
+    if tool != "wait" || args.get("action").and_then(Value::as_str) != Some("register") {
+        return None;
+    }
+    args.get("session_ref").and_then(Value::as_str).map(str::to_owned)
+}
+
 impl MultiOwner {
     async fn route_call(
         &self,
@@ -265,6 +273,12 @@ impl MultiOwner {
             return match binding {
                 Some(binding) => binding.server.call_tool(request, ctx).await,
                 None => Ok(denied("instance_or_session_required")),
+            };
+        }
+        if let Some(session) = register_route(request.name.as_ref(), args) {
+            return match self.by_session(&session) {
+                Ok(binding) => binding.server.call_tool(request, ctx).await,
+                Err(_) => Ok(denied("instance_or_session_required")),
             };
         }
         let cloud_create = request.name.as_ref() == "create"

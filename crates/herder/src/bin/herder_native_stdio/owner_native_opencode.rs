@@ -509,6 +509,20 @@ impl ApplicationPort for OwnerApp {
                 );
             }
             let request = request.into_owner_read();
+            let request = match request {
+                catalog::Request::Wait(catalog::Wait::Register {
+                    session_ref,
+                    request_key,
+                    kind,
+                    wake_message,
+                }) => super::owner_launch::wait_registration_automation(
+                    &session_ref,
+                    &request_key,
+                    &kind,
+                    &wake_message,
+                ),
+                request => request,
+            };
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
@@ -752,7 +766,7 @@ pub async fn build(
         .with_delivery_mode(SendMode::Queue)
         .map_err(|_| "invalid OpenCode delivery mode")?
         .with_policy(policy.clone())
-        .with_automatic_continuation(false),
+        .with_automatic_continuation(true),
     );
     let create = Arc::new(
         ScopedCreateApplication::new(
@@ -798,7 +812,7 @@ pub async fn build(
             policy.clone(),
         )
         .with_workflow_jobs(Some(workflow_jobs))
-        .with_automatic_continuation(false)
+        .with_automatic_continuation(true)
         .with_recovery_handoff(handoff, control.clone()),
     );
     let session_recovery = profile.map(|profile| {
