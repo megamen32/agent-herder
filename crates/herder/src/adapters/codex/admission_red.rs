@@ -126,6 +126,10 @@ for line in sys.stdin:
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn fake() -> (Arc<CodexControl>, PathBuf) {
+    fake_with_limit(4)
+}
+
+fn fake_with_limit(max_concurrent: usize) -> (Arc<CodexControl>, PathBuf) {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.tmp")
         .join(format!(
@@ -141,7 +145,9 @@ fn fake() -> (Arc<CodexControl>, PathBuf) {
     fs::create_dir_all(&settings).unwrap();
     fs::write(
         settings.join("model-admission.json"),
-        r#"[{"provider":"pinned","model":"gpt-6.2-astra","maxConcurrent":4,"ttlSeconds":180}]"#,
+        format!(
+            r#"[{{"provider":"pinned","model":"gpt-6.2-astra","maxConcurrent":{max_concurrent},"ttlSeconds":180}}]"#
+        ),
     )
     .unwrap();
     let executable = root.join("fake-codex");
@@ -340,6 +346,46 @@ fn queued_create_is_refused_before_native_thread_start() {
         crate::application::model_admission::Admission::Queued { position: 1 }
     );
     assert_eq!(after, before, "queued create must not call thread/start");
+}
+
+/// A promoted create keeps its reserved model slot until its first turn is
+/// admitted, so the next queued create cannot overtake it between thread/start
+/// and turn/start.
+#[test]
+fn promoted_create_reserves_the_slot_until_turn_start() {
+    let (control, root) = fake_with_limit(1);
+    let first = start(&control, &root);
+    control
+        .submit_bounded(plan(&first), "busy", &RequestKey("first".into()))
+        .unwrap();
+    assert_eq!(
+        control.admit_create(root.to_str().unwrap(), Some("gpt-6.2-astra"), "second"),
+        crate::application::model_admission::Admission::Queued { position: 1 }
+    );
+    fs::write(root.join("home/release"), "1\n").unwrap();
+    let promoted = (0..30).find_map(|_| {
+        let decision = control.admit_create(
+            root.to_str().unwrap(),
+            Some("gpt-6.2-astra"),
+            "second",
+        );
+        if decision == crate::application::model_admission::Admission::Proceed {
+            Some(decision)
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            None
+        }
+    });
+    assert_eq!(
+        promoted,
+        Some(crate::application::model_admission::Admission::Proceed)
+    );
+    start(&control, &root);
+    assert_eq!(
+        control.admit_create(root.to_str().unwrap(), Some("gpt-6.2-astra"), "third"),
+        crate::application::model_admission::Admission::Queued { position: 1 }
+    );
+    let _ = fs::remove_dir_all(&root);
 }
 
 /// create with a model id that is not in the instance catalog must be refused

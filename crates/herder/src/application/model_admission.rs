@@ -167,6 +167,38 @@ impl ModelAdmission {
             .unwrap_or(false)
     }
 
+    pub fn route_for_model(&self, model: &str) -> Option<(String, String)> {
+        self.limits.lock().ok()?.iter().find_map(|limit| {
+            (limit.model == model).then(|| (limit.provider.clone(), limit.model.clone()))
+        })
+    }
+
+    pub fn queue_without_snapshot(
+        &self,
+        provider: &str,
+        model: &str,
+        holder: &str,
+    ) -> Admission {
+        let Some(limit) = self.limit(provider, model) else {
+            return Admission::Proceed;
+        };
+        let Ok(mut queues) = self.queues.lock() else {
+            return Admission::Unavailable {
+                reason: "admission_unavailable: admission queue is unavailable".into(),
+            };
+        };
+        let queue = queues
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default();
+        queue.expire(now());
+        if let Some(position) = queue.position(holder) {
+            return Admission::Queued { position };
+        }
+        let position = queue.len() + 1;
+        queue.push_back(holder.to_owned(), now().saturating_add(limit.ttl_seconds));
+        Admission::Queued { position }
+    }
+
     pub fn admit(
         &self,
         provider: &str,

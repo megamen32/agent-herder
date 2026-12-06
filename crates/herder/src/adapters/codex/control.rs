@@ -245,6 +245,7 @@ pub struct CodexControl {
     admission_connection: Mutex<Option<CodexConnection>>,
     model_admission: ModelAdmission,
     model_admission_error: Option<String>,
+    admission_reservations: Mutex<HashMap<(String, String), usize>>,
     pub(super) queued_creates: Mutex<HashSet<String>>,
 }
 
@@ -292,6 +293,7 @@ impl CodexControl {
             admission_connection: Mutex::new(None),
             model_admission,
             model_admission_error,
+            admission_reservations: Mutex::default(),
             queued_creates: Mutex::default(),
         })
     }
@@ -384,14 +386,72 @@ impl CodexControl {
             Err(error) if error.contains("model provider") => {
                 return ModelAdmissionDecision::Proceed;
             }
+            Err(error) if error.contains("busy") => {
+                if let Some((provider, effective_model)) =
+                    self.model_admission.route_for_model(model)
+                {
+                    return self.model_admission.queue_without_snapshot(
+                        &provider,
+                        &effective_model,
+                        holder,
+                    );
+                }
+                return ModelAdmissionDecision::Unavailable {
+                    reason: "admission_unavailable: Codex provider or active-turn snapshot could not be read".into(),
+                };
+            }
             Err(_) => {
                 return ModelAdmissionDecision::Unavailable {
                     reason: "admission_unavailable: Codex provider or active-turn snapshot could not be read".into(),
                 };
             }
         };
-        self.model_admission
-            .admit(&provider, &effective_model, holder, Ok(active))
+        let reserved = self.admission_reservations(&provider, &effective_model);
+        let decision = self.model_admission.admit(
+            &provider,
+            &effective_model,
+            holder,
+            Ok(active.saturating_add(reserved)),
+        );
+        if decision == ModelAdmissionDecision::Proceed {
+            self.reserve_admission(&provider, &effective_model);
+        }
+        decision
+    }
+
+    fn admission_reservations(&self, provider: &str, model: &str) -> usize {
+        self.admission_reservations
+            .lock()
+            .ok()
+            .and_then(|reservations| {
+                reservations
+                    .get(&(provider.to_owned(), model.to_owned()))
+                    .copied()
+            })
+            .unwrap_or_default()
+    }
+
+    fn reserve_admission(&self, provider: &str, model: &str) {
+        if let Ok(mut reservations) = self.admission_reservations.lock() {
+            *reservations
+                .entry((provider.to_owned(), model.to_owned()))
+                .or_default() += 1;
+        }
+    }
+
+    fn take_admission_reservation(&self, provider: &str, model: &str) -> bool {
+        let Ok(mut reservations) = self.admission_reservations.lock() else {
+            return false;
+        };
+        let key = (provider.to_owned(), model.to_owned());
+        let Some(count) = reservations.get_mut(&key) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            reservations.remove(&key);
+        }
+        true
     }
 
     fn read_admission_snapshot(
@@ -528,6 +588,9 @@ impl CodexControl {
                 return Err(SubmitError::DefinitelyNotSent {
                     reason: format!("admission_unavailable: {error}"),
                 });
+            }
+            if self.take_admission_reservation(&provider, &model) {
+                return Ok(());
             }
             match self
                 .model_admission

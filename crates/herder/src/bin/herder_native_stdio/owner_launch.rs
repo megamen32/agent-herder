@@ -1334,6 +1334,15 @@ fn build_owner(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
+    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
+        &policy.db,
+    ))?);
+    let admission_jobs = Arc::new(JobRegistry::open(JobRegistry::owner_path(
+        &policy.db,
+        &policy.principal.0,
+        &instance.node.0,
+        &instance.instance_id,
+    ))?);
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
@@ -1366,6 +1375,7 @@ fn build_owner(
         )
         .map_err(|_| "invalid create policy")?
         .with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+        .with_jobs(admission_jobs)
         .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone())),
     );
     let reconciler = Arc::new(
@@ -1388,9 +1398,6 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
-        &policy.db,
-    ))?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),

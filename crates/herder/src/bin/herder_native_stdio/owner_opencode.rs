@@ -854,6 +854,15 @@ pub fn build_with_registry(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
+    let workflow_jobs = Arc::new(JobRegistry::open(
+        WorkflowApplication::workflow_jobs_path(&policy.db),
+    )?);
+    let admission_jobs = Arc::new(JobRegistry::open(JobRegistry::owner_path(
+        &policy.db,
+        &policy.principal.0,
+        &instance.node.0,
+        &instance.instance_id,
+    ))?);
     let create = ScopedCreateApplication::new(
         authority.clone(),
         instance.instance_id.clone(),
@@ -867,6 +876,7 @@ pub fn build_with_registry(
         "9999-12-31T23:59:59Z".into(),
     )
     .map_err(|_| "invalid create policy")?
+    .with_jobs(admission_jobs)
     .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
     let create = Arc::new(if harness == "codex" {
         create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
@@ -972,9 +982,6 @@ pub fn build_with_registry(
         policy.clone(),
         adapter.clone(),
     ));
-    let workflow_jobs = Arc::new(JobRegistry::open(
-        WorkflowApplication::workflow_jobs_path(&policy.db),
-    )?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),

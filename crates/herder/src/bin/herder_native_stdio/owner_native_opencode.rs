@@ -738,6 +738,15 @@ pub async fn build(
             .authority
             .with_caller_session(opened.owner.caller_session.clone()),
     );
+    let workflow_jobs = Arc::new(JobRegistry::open(
+        WorkflowApplication::workflow_jobs_path(&policy.db),
+    )?);
+    let admission_jobs = Arc::new(JobRegistry::open(JobRegistry::owner_path(
+        &policy.db,
+        &policy.principal.0,
+        &instance.node.0,
+        &instance.instance_id,
+    ))?);
     let reader_for_delivery = reader.clone();
     let deliver = Arc::new(
         ScopedDeliverApplication::new(
@@ -768,6 +777,7 @@ pub async fn build(
             "9999-12-31T23:59:59Z".into(),
         )
         .map_err(|_| "invalid OpenCode create policy")?
+        .with_jobs(admission_jobs)
         .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone())),
     );
     let reconciler = Arc::new(ScopedReceiptReconciler::new(
@@ -785,9 +795,6 @@ pub async fn build(
     ));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(
-        WorkflowApplication::workflow_jobs_path(&policy.db),
-    )?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),

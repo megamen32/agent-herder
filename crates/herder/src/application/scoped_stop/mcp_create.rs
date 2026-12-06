@@ -57,6 +57,7 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     reader: Arc<R>,
     delivery: Arc<D>,
     policy: Arc<P>,
+    jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
     retain_until: String,
 }
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
@@ -66,6 +67,14 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
         self.owner = Some((principal, restrict_cwd));
+        self
+    }
+
+    pub fn with_jobs(
+        mut self,
+        jobs: Arc<crate::application::automation_jobs::JobRegistry>,
+    ) -> Self {
+        self.jobs = Some(jobs);
         self
     }
     pub fn new(
@@ -95,6 +104,7 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
             reader,
             delivery,
             policy,
+            jobs: None,
             retain_until,
         })
     }
@@ -452,7 +462,9 @@ where
                     })));
                 }
             };
-            if let Some(result) = self.check_model(options.model.as_deref()) {
+            if queued_position.is_none()
+                && let Some(result) = self.check_model(options.model.as_deref())
+            {
                 return Some(result);
             }
             let attachments = attachments.unwrap_or_default();
@@ -523,6 +535,24 @@ where
             let policy = self.policy.clone();
             let retain = self.retain_until.clone();
             let identity = identity.clone();
+            let job = if queued_position.is_some() {
+                self.jobs.as_ref().and_then(|jobs| {
+                    jobs.start_new("model-admission-create", holder.clone(), None)
+                        .ok()
+                        .map(|(job, _)| job)
+                })
+            } else {
+                None
+            };
+            let job_id = job
+                .as_ref()
+                .map(|job| job.id.clone())
+                .unwrap_or_else(|| holder.clone());
+            let jobs = self.jobs.clone();
+            let job_for_run = job.clone();
+            let jobs_for_run = jobs.clone();
+            let job_for_monitor = job.clone();
+            let jobs_for_monitor = jobs.clone();
             let creator_for_run = creator.clone();
             let options_for_run = options.clone();
             let holder_for_run = holder.clone();
@@ -538,6 +568,14 @@ where
                                 std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                         }
+                    }
+                    if let Some(job) = &job_for_run {
+                        let _ = jobs_for_run.as_ref().and_then(|jobs| {
+                            jobs.update(&job.id, |record| {
+                                record.state = crate::application::automation_jobs::JobState::Running;
+                                record.status_message = Some("model slot admitted".into());
+                            }).ok()
+                        });
                     }
                     let payload = SendPayload::new(&prompt, &attachments)
                         .map_err(GateError::InvalidAttachments)?
@@ -591,16 +629,36 @@ where
                     }
                     authority.record_create_task(
                         &identity, &grants, &instance, &child, &intent, payload, &options, outcome,
-                    )
+                    ).map(|result| {
+                        if let Some(job) = &job_for_run {
+                            let _ = jobs_for_run.as_ref().and_then(|jobs| {
+                                jobs.update(&job.id, |record| {
+                                    record.state = crate::application::automation_jobs::JobState::Completed;
+                                    record.progress = 100;
+                                    record.result = Some(json!({"task_ref": result}));
+                                }).ok()
+                            });
+                        }
+                        result
+                    })
                 })
                 ;
             if let Some(position) = queued_position {
                 tokio::spawn(async move {
-                    let _ = run.await;
+                    if let Ok(Err(error)) = run.await
+                        && let Some(job) = job_for_monitor
+                    {
+                        let _ = jobs_for_monitor.and_then(|jobs| {
+                            jobs.update(&job.id, |record| {
+                                record.state = crate::application::automation_jobs::JobState::Failed;
+                                record.error = Some(format!("{error:?}"));
+                            }).ok()
+                        });
+                    }
                 });
                 return Some(CallToolResult::structured(json!({
                     "state":"queued",
-                    "jobId":holder,
+                    "jobId":job_id,
                     "position":position,
                     "effect":"pending"
                 })));
