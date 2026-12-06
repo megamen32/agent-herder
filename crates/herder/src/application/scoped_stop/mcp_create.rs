@@ -425,6 +425,19 @@ where
                 reasoning_effort,
                 service_tier,
             };
+            if let Some(peer) = sender
+                .as_ref()
+                .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer))
+                && !super::attribution::valid_parent(peer)
+            {
+                return Some(input_error(
+                    "invalid_sender",
+                    "sender",
+                    "sender is not a usable parent address",
+                    "host, harness and native session id of at most 128 characters each, 256 together, without control characters",
+                    "Pass the parent's exact hostId, harness and nativeSessionId, or omit sender.",
+                ));
+            }
             let holder = format!(
                 "mcp-create:{}",
                 crate::application::fleet::browser_scope(&principal.id.0, &request_key)
