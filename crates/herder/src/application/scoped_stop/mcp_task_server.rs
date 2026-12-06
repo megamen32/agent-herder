@@ -324,7 +324,20 @@ impl ScopedTaskServer {
         // result into the normal `tools/call` envelope. The reconciler only
         // reads native evidence and never submits a second mutation.
         self.reconcile_task(id).await;
-        let mut result = Self::ordinary_result(self.task_result(id, is_create).ok().flatten(), id);
+        let task = self.task_result(id, is_create).ok().flatten();
+        let still_working = task
+            .as_ref()
+            .is_some_and(|task| matches!(task.task.payload, TaskPayload::Working));
+        let mut result = if is_create && still_working {
+            working_create_result(
+                id,
+                self.authority
+                    .create_session_ref(&self.identity, &self.grants, id)
+                    .as_deref(),
+            )
+        } else {
+            Self::ordinary_result(task, id)
+        };
         // A create that still waits for its turn already knows what will
         // happen to the notification, or why nothing will be sent.
         if is_create
@@ -357,6 +370,28 @@ impl ScopedTaskServer {
         CallToolResult::structured_error(diagnostic)
     }
 }
+/// The answer to a create whose task is still working. Once the child session
+/// exists the create itself is done: the caller gets the session and reads the
+/// first turn through `session` status, `wait` or the parent callback. Before
+/// that, the same create with the same request_key returns this same task,
+/// because the intent is derived from the key.
+pub fn working_create_result(task_id: &str, session_ref: Option<&str>) -> CallToolResult {
+    match session_ref {
+        Some(session_ref) => CallToolResult::structured(json!({
+            "create": {"effect": "confirmed", "session_ref": session_ref},
+            "prompt": {"effect": "pending", "status": "working"},
+            "task_ref": task_id,
+        })),
+        None => CallToolResult::structured_error(json!({
+            "code": "create_pending",
+            "effect": "unknown",
+            "retry": "safe_same_key",
+            "task_ref": task_id,
+            "message": "the create is admitted and still starting; repeat the same create with the same request_key to read its result",
+        })),
+    }
+}
+
 impl ServerHandler for ScopedTaskServer {
     fn get_info(&self) -> ServerConfig {
         let mut info = self.inner.get_info();
@@ -502,5 +537,33 @@ impl ServerHandler for ScopedTaskServer {
                 .ok_or_else(|| ErrorData::invalid_params("task unavailable", None)),
             Err(_) => Err(ErrorData::invalid_params("task unavailable", None)),
         }
+    }
+}
+
+#[cfg(test)]
+mod working_create_tests {
+    use super::working_create_result;
+    use serde_json::json;
+
+    #[test]
+    fn a_created_child_is_reported_with_its_session_while_the_turn_runs() {
+        let result = working_create_result("create-operation:1", Some("session:abc"));
+        assert_ne!(result.is_error, Some(true));
+        let content = result.structured_content.unwrap();
+        assert_eq!(
+            content["create"],
+            json!({"effect":"confirmed","session_ref":"session:abc"})
+        );
+        assert_eq!(content["prompt"]["effect"], "pending");
+        assert_eq!(content["task_ref"], "create-operation:1");
+    }
+
+    #[test]
+    fn a_create_without_a_session_yet_can_be_read_again_with_the_same_key() {
+        let result = working_create_result("create-operation:1", None);
+        assert_eq!(result.is_error, Some(true));
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["code"], "create_pending");
+        assert_eq!(content["retry"], "safe_same_key");
     }
 }
