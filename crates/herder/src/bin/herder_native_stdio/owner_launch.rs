@@ -111,9 +111,11 @@ async fn handle_workflow_hook(
         return write_hook_response(&mut stream, 405, "method not allowed").await;
     }
     let path = request_parts.next().ok_or("missing request path")?;
-    let source = path.strip_prefix("/hooks/").filter(|value| {
-        !value.is_empty() && !value.contains('/') && !value.contains('?')
-    }).ok_or("invalid webhook path")?.to_owned();
+    let source = path
+        .strip_prefix("/hooks/")
+        .filter(|value| !value.is_empty() && !value.contains('/') && !value.contains('?'))
+        .ok_or("invalid webhook path")?
+        .to_owned();
     let mut content_length = None;
     let mut signature = None;
     let mut event_name = None;
@@ -161,7 +163,11 @@ async fn handle_workflow_hook(
         .workflow_trigger(event)
         .await
         .ok_or("workflow trigger unavailable")?;
-    let status = if result.is_error == Some(true) { 500 } else { 200 };
+    let status = if result.is_error == Some(true) {
+        500
+    } else {
+        200
+    };
     let body = serde_json::to_string(&result)?;
     write_hook_response(&mut stream, status, &body).await
 }
@@ -409,10 +415,15 @@ impl BoundedNativeHandoff for Control {
     }
     fn submit_bounded_payload(
         &self,
-        plan: DispatchPlan,
+        mut plan: DispatchPlan,
         payload: herder::domain::adapter::SendPayload<'_>,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
+        if plan.mode == herder::domain::adapter::SendMode::Queue {
+            self.create.native_control().wait_for_idle(&plan.target)?;
+            plan.mode = herder::domain::adapter::SendMode::Start;
+            plan.expected_turn = None;
+        }
         self.create.native_control().submit_with_settings(
             plan,
             serde_json::json!([{"type":"text","text":payload.text}]),
@@ -1303,7 +1314,9 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(&policy.db))?);
+    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
+        &policy.db,
+    ))?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
