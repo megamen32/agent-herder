@@ -261,3 +261,17 @@
 - **Расположение.** `crates/herder/src/application/scoped_stop/mcp_create.rs` (create: отказ промпта после подтверждения сессии); точное место отказа не локализовано.
 - **Воспроизведение.** create (codex-local, gpt-6.2-sol) с таким промптом: 06.12.2026 11:19–11:22, ключ `herder-admission-contract-20261206-8`, пустая сессия `session:9a13ca0040bc84f4f628d60742c26698`. Тот же смысл без фигурных скобок (ключ `-9`) прошёл: `session:94b146a14096fc7666e4be929196f7a5`.
 - **Контекст.** Отказ похож на защиту от подложных результатов инструментов, но исход «сессия подтверждена, промпт не отправлен, повтор запрещён» оставляет пустую сессию и не называет причину. Обход — переформулировать промпт и взять новый ключ.
+
+## 2026-12-06 — тест launches `oauth_lock`: ожидается 415, приходит 400 (красный и на main)
+
+- **Симптом.** В наборе тестов `crates/herder-http` тест `oauth_lock` (фикстура OAuth-замка) ждёт от запроса ответ 415, а получает 400; набор заканчивается `18 passed, 1 failed`.
+- **Расположение.** Тесты запуска `crates/herder-http` (фикстура `oauth_lock`); причина не локализована.
+- **Воспроизведение.** `cargo test --locked --manifest-path crates/herder-http/Cargo.toml` на `origin/main` (51b021a1): тот же тест падает с 400.
+- **Контекст.** Наблюдено исполнителем codex sol 06.12.2026 11:50–12:20 на ветке `feat/herder-autoparent-20261206` и на `origin/main` — одинаково, то есть ветка его не вызывает. Лид сам не воспроизводил. Не исправлено.
+
+## 2026-12-06 — интеграционный тест zcode_callback_registration красный на main: «ZCode parent was not registered»
+
+- **Симптом.** `cargo test --locked --manifest-path crates/herder/Cargo.toml --test zcode_callback_registration` на `origin/main` (69425d89): `0 passed; 1 failed`, паника в `tests/zcode_callback_registration.rs:228:5` — утверждение «ZCode parent was not registered».
+- **Расположение.** `crates/herder/tests/zcode_callback_registration.rs:173-228`; регистрация родителя колбэка create для stdio-владельца (точное место в коде не локализовано).
+- **Воспроизведение.** Команда выше по рецепту AGENTS.md (PATH с `~/.cargo/bin`, umask 077, приватный TMPDIR, модуль TypeScript): 06.12.2026 13:28 — падение на main; 13:27 — то же на ветке `feat/herder-autoparent-20261206` (b69fda6e).
+- **Контекст.** Тест лежит вне набора `--lib`, поэтому гейт его не видел. Ревью astra приняло его падение за регрессию ветки автородителя; лид проверил базу — на main падает так же. Если тест прав, колбэки create для stdio-владельцев на бою теряют родителя. Не исправлено.
