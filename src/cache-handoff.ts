@@ -25,7 +25,7 @@ export const HANDOFF_CONTINUATION_GUIDE = [
   "Продолжай только оставшуюся работу. Истечение кеша само по себе разбора не требует.",
 ].join(" ");
 
-const DEFAULT_MINIMAX_MODEL = "generic.minimax/minimax-m4";
+const DEFAULT_MINIMAX_MODEL = "generic.minimax/MiniMax-M3.1-Flash";
 
 export interface CacheWindow {
   ttlMs?: number;
@@ -81,7 +81,7 @@ export class AnthropicMiniMaxSummarizer implements SessionSummarizer {
   constructor(
     private readonly token: string,
     private readonly baseUrl = process.env.AGENT_HERDER_HANDOFF_ANTHROPIC_BASE_URL || "https://api.minimax.io/anthropic",
-    private readonly model = process.env.AGENT_HERDER_HANDOFF_MODEL?.replace(/^generic\.minimax\//, "") || "minimax-m4",
+    private readonly model = process.env.AGENT_HERDER_HANDOFF_MODEL?.replace(/^generic\.minimax\//, "") || "MiniMax-M3.1-Flash",
     private readonly fetchImpl: typeof fetch = fetch,
   ) {}
 
