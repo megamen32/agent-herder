@@ -9,7 +9,7 @@ use crate::{
         target::{CreateRequest, SessionRefIssuer},
     },
     auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource},
-    domain::adapter::{NativeSessionReader, SendPayload},
+    domain::adapter::{NativeReceipt, NativeSessionReader, Observation, SendPayload},
     error::Diagnostic,
     mcp::{
         catalog,
@@ -20,6 +20,34 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+async fn wait_for_admitted_turn<R: NativeSessionReader>(
+    reader: &R,
+    receipt: &NativeReceipt,
+) -> Option<String> {
+    loop {
+        match reader.reconcile(receipt).await {
+            Ok(Observation::Confirmed { .. }) => return None,
+            Ok(Observation::Rejected { .. }) => {
+                return Some(
+                    reader
+                        .rejected_reason(receipt)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "native turn failed".into()),
+                );
+            }
+            Ok(Observation::Pending { .. }) => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Ok(Observation::Unknown { .. }) => {
+                return Some("native turn outcome unknown".into());
+            }
+            Err(error) => return Some(format!("native turn observation failed: {error:?}")),
+        }
+    }
+}
 
 fn input_error(
     code: &'static str,
@@ -627,15 +655,30 @@ where
                             callback.enroll(&mut writer, session, &now)
                         });
                     }
+                    let job_failure = if job_for_run.is_some() {
+                        match &outcome {
+                            super::create_prompt::CreatePromptOutcome::Admitted { receipt, .. } => {
+                                runtime.block_on(wait_for_admitted_turn(reader.as_ref(), receipt))
+                            }
+                            _ => Some("native turn failed: outcome was not admitted".into()),
+                        }
+                    } else {
+                        None
+                    };
                     authority.record_create_task(
                         &identity, &grants, &instance, &child, &intent, payload, &options, outcome,
                     ).map(|result| {
                         if let Some(job) = &job_for_run {
                             let _ = jobs_for_run.as_ref().and_then(|jobs| {
                                 jobs.update(&job.id, |record| {
-                                    record.state = crate::application::automation_jobs::JobState::Completed;
                                     record.progress = 100;
                                     record.result = Some(json!({"task_ref": result}));
+                                    if let Some(error) = job_failure {
+                                        record.state = crate::application::automation_jobs::JobState::Failed;
+                                        record.error = Some(error);
+                                    } else {
+                                        record.state = crate::application::automation_jobs::JobState::Completed;
+                                    }
                                 }).ok()
                             });
                         }

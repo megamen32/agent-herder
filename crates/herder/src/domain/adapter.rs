@@ -366,6 +366,12 @@ pub struct ReadError(pub String);
 pub trait NativeSessionReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError>;
     async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError>;
+    async fn rejected_reason(
+        &self,
+        _receipt: &NativeReceipt,
+    ) -> Result<Option<String>, ReadError> {
+        Ok(None)
+    }
     /// An already persisted recovery admission may have additional native evidence.
     /// Lost ACKs and UNKNOWN intents use the ordinary reconciliation path.
     async fn reconcile_admitted_recovery(

@@ -164,7 +164,9 @@ fn observe(thread: &Value, receipt: &NativeReceipt) -> Observation {
                 receipt: receipt.clone(),
             }
         }
-        Some("failed" | "interrupted") => unknown(),
+        Some("failed" | "interrupted") => Observation::Rejected {
+            receipt: receipt.clone(),
+        },
         _ => unknown(),
     }
 }
@@ -208,6 +210,25 @@ impl NativeSessionReader for NativeReader {
     async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError> {
         let thread = self.read(&receipt.target)?;
         Ok(observe(&thread, receipt))
+    }
+
+    async fn rejected_reason(
+        &self,
+        receipt: &NativeReceipt,
+    ) -> Result<Option<String>, ReadError> {
+        let thread = self.read(&receipt.target)?;
+        Ok(thread
+            .get("turns")
+            .and_then(Value::as_array)
+            .and_then(|turns| {
+                turns
+                    .iter()
+                    .find(|turn| turn.get("id").and_then(Value::as_str) == Some(receipt.native_id.as_str()))
+            })
+            .and_then(|turn| turn.get("error"))
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned))
     }
 
     async fn reconcile_admitted_recovery(
