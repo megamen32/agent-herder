@@ -745,6 +745,7 @@ pub enum Wait {
     /// the caller; others should keep timeout_ms short.
     Await {
         target: AwaitKind,
+        #[serde(default, deserialize_with = "crate::mcp::lax_int::lax_int")]
         timeout_ms: Option<u64>,
     },
 }
