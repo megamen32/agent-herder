@@ -5,10 +5,7 @@ use super::{
 };
 use herder::{
     application::{
-        claude_web_parent::{
-            ClaudeCliCloudSessionSender, ClaudeWebParent, CloudCompletion, cloud_wait_session,
-            is_claude_web,
-        },
+        claude_web_parent::{ClaudeWebParent, CloudCompletion, cloud_wait_session, is_claude_web},
         completion::{
             self, CompletionCore, OutboxItem, ParentSink, ParentSinkError, harness_serves,
         },
@@ -441,7 +438,7 @@ fn send_callback(
     runtime: &tokio::runtime::Handle,
 ) -> Result<Option<Value>, ParentSinkError> {
     if let Some(session) = cloud_wait_session(&item.parent.0) {
-        let sender = ClaudeCliCloudSessionSender::default();
+        let sender = herder::application::browser_chat_parent::CloudCallbackSender::default();
         return ClaudeWebParent {
             session_id: session,
             sender: &sender,

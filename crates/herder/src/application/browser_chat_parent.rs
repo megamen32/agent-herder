@@ -1,0 +1,836 @@
+//! Parent callbacks typed into a claude.ai chat that is open in the owner's
+//! own browser, driven through a bezbrowser MCP server.
+//!
+//! The module is split the functional way: everything that decides *what* to
+//! do (route lookup, tab choice, composer state, the key sequence, response
+//! parsing) is a pure function over immutable values and is tested directly.
+//! The only effect is [`BrowserMcp::call`], one MCP `tools/call`; the HTTP
+//! implementation sits at the edge and reads its bearer token from a file at
+//! call time, so the token never enters configuration values or logs.
+//!
+//! Configuration is a JSON file named by `HERDER_BROWSER_CHAT_CONFIG`:
+//!
+//! ```json
+//! {
+//!   "endpoint": "https://bezbrowser.example/mcp",
+//!   "token_file": "/home/herder/.config/herder/bezbrowser.token",
+//!   "routes": {
+//!     "session_01Abc": {
+//!       "browser_id": "8aff552f-…",
+//!       "url_prefix": "https://claude.ai/code/project/chan_01…",
+//!       "composer_label": "Write your prompt to Claude"
+//!     }
+//!   }
+//! }
+//! ```
+//!
+//! A route key is the claude.ai cloud session that asked for the callback;
+//! `"*"` serves every cloud session that has no route of its own. Sessions
+//! without a route keep the Claude CLI sender.
+use super::claude_web_parent::{ClaudeCliCloudSessionSender, CloudSessionSender};
+use super::completion::ParentSinkError;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+pub const CONFIG_ENV: &str = "HERDER_BROWSER_CHAT_CONFIG";
+const WILDCARD: &str = "*";
+const CLAIM_TTL_MS: u64 = 120_000;
+const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const SENT_POLLS: usize = 10;
+const SENT_POLL_INTERVAL: Duration = Duration::from_millis(300);
+/// CDP modifier bit for Shift: Shift+Enter starts a new paragraph instead of
+/// sending.
+const SHIFT: u8 = 8;
+
+// ---------------------------------------------------------------- data
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatRoute {
+    pub browser_id: String,
+    pub url_prefix: String,
+    pub composer_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserChatConfig {
+    pub endpoint: String,
+    pub token_file: PathBuf,
+    #[serde(default = "default_client_id")]
+    pub client_id: String,
+    pub routes: BTreeMap<String, ChatRoute>,
+}
+
+fn default_client_id() -> String {
+    "herder-callback".into()
+}
+
+/// The browser tab a delivery works in, with the lease that fences it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub browser_id: String,
+    pub tab_id: u64,
+    pub lease_id: String,
+}
+
+/// One input action against the leased tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Keystroke {
+    Type(String),
+    NewLine,
+    Send,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Composer {
+    Missing,
+    Empty,
+    /// Someone (usually the owner) has a draft there; typing would mix it in.
+    Busy,
+}
+
+// ---------------------------------------------------------------- pure core
+
+pub fn parse_config(raw: &str) -> Result<BrowserChatConfig, String> {
+    let config: BrowserChatConfig = serde_json::from_str(raw)
+        .map_err(|error| format!("invalid browser chat config: {error}"))?;
+    if config.routes.is_empty() {
+        return Err("browser chat config has no routes".into());
+    }
+    if let Some((key, _)) = config.routes.iter().find(|(key, route)| {
+        key.is_empty()
+            || route.browser_id.is_empty()
+            || route.composer_label.is_empty()
+            || !route.url_prefix.starts_with("https://")
+    }) {
+        return Err(format!("browser chat route {key:?} is incomplete"));
+    }
+    Ok(config)
+}
+
+pub fn route_for<'a>(
+    routes: &'a BTreeMap<String, ChatRoute>,
+    session: &str,
+) -> Option<&'a ChatRoute> {
+    routes.get(session).or_else(|| routes.get(WILDCARD))
+}
+
+/// CSS selector of the composer the route names. claude.ai shows one composer
+/// per open pane, told apart by their aria-label.
+pub fn composer_selector(route: &ChatRoute) -> String {
+    let label = route
+        .composer_label
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    format!(r#"[data-testid="code-prompt-input"][aria-label="{label}"]"#)
+}
+
+/// The tab that shows the route's chat. Several matches resolve to the active
+/// one, then to the lowest id, so the choice is deterministic.
+pub fn pick_tab(tabs: &Value, route: &ChatRoute) -> Result<u64, ParentSinkError> {
+    let mut matches: Vec<(bool, u64)> = tabs["tabs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tab| {
+            tab["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with(&route.url_prefix))
+        })
+        .filter_map(|tab| {
+            let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())?;
+            Some((tab["active"].as_bool() == Some(true), id))
+        })
+        .collect();
+    matches.sort_by_key(|&(active, id)| (!active, id));
+    matches
+        .first()
+        .map(|&(_, id)| id)
+        .ok_or(ParentSinkError::unknown("browser_chat_tab_missing"))
+}
+
+pub fn lease_from_claim(
+    claim: &Value,
+    browser_id: &str,
+    tab_id: u64,
+) -> Result<Lease, ParentSinkError> {
+    claim["leaseId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(|lease_id| Lease {
+            browser_id: browser_id.into(),
+            tab_id,
+            lease_id: lease_id.into(),
+        })
+        .ok_or(ParentSinkError::unknown("browser_chat_claim_failed"))
+}
+
+/// Script that reports the composer without changing the page.
+pub fn composer_probe(selector: &str) -> String {
+    let selector = serde_json::to_string(selector).expect("string");
+    format!(
+        "(()=>{{const e=document.querySelector({selector});\
+         return e?{{found:true,text:e.innerText}}:{{found:false,text:''}}}})()"
+    )
+}
+
+/// Script that focuses the composer, so key events reach it.
+pub fn composer_focus(selector: &str) -> String {
+    let selector = serde_json::to_string(selector).expect("string");
+    format!(
+        "(()=>{{const e=document.querySelector({selector});\
+         if(!e)return false;e.focus();return document.activeElement===e}})()"
+    )
+}
+
+pub fn read_composer(evaluated: &Value) -> Composer {
+    let value = &evaluated["result"]["value"];
+    match (value["found"].as_bool(), value["text"].as_str()) {
+        (Some(true), Some(text)) if text.trim().is_empty() => Composer::Empty,
+        (Some(true), _) => Composer::Busy,
+        _ => Composer::Missing,
+    }
+}
+
+/// The keys that put `message` into the composer and send it. Line breaks
+/// become Shift+Enter, because a bare Enter would send a partial message.
+pub fn keystrokes(message: &str) -> Vec<Keystroke> {
+    let lines: Vec<&str> = message.trim_end().split('\n').collect();
+    lines
+        .iter()
+        .enumerate()
+        .flat_map(|(index, line)| {
+            let line = line.trim_end_matches('\r');
+            let text = (!line.is_empty()).then(|| Keystroke::Type(line.to_owned()));
+            let newline = (index + 1 < lines.len()).then_some(Keystroke::NewLine);
+            text.into_iter().chain(newline)
+        })
+        .chain(std::iter::once(Keystroke::Send))
+        .collect()
+}
+
+/// The MCP call for one keystroke. Only the first `Type` names the selector:
+/// it focuses the composer, and later input goes to the focused caret.
+pub fn keystroke_call(
+    lease: &Lease,
+    stroke: &Keystroke,
+    selector: Option<&str>,
+) -> (&'static str, Value) {
+    let mut args = lease_args(lease);
+    let tool = match stroke {
+        Keystroke::Type(text) => {
+            args["text"] = json!(text);
+            if let Some(selector) = selector {
+                args["selector"] = json!(selector);
+            }
+            "browser_type"
+        }
+        Keystroke::NewLine | Keystroke::Send => {
+            args["key"] = json!("Enter");
+            args["code"] = json!("Enter");
+            if *stroke == Keystroke::NewLine {
+                args["modifiers"] = json!(SHIFT);
+            }
+            "browser_key"
+        }
+    };
+    (tool, args)
+}
+
+pub fn lease_args(lease: &Lease) -> Value {
+    json!({"browserId": lease.browser_id, "tabId": lease.tab_id, "leaseId": lease.lease_id})
+}
+
+pub fn receipt(session: &str, lease: &Lease) -> Value {
+    json!({
+        "ok": true,
+        "session_id": session,
+        "transport": "bezbrowser",
+        "browser_id": lease.browser_id,
+        "tab_id": lease.tab_id,
+    })
+}
+
+/// The result of one JSON-RPC `tools/call`, from either a JSON body or a
+/// Streamable HTTP event stream.
+pub fn parse_tool_response(body: &str) -> Result<Value, ParentSinkError> {
+    let message: Value = serde_json::from_str(body.trim()).or_else(|_| {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+            .find(|message| message.get("result").is_some() || message.get("error").is_some())
+            .ok_or(ParentSinkError::unknown("browser_chat_invalid_response"))
+    })?;
+    if let Some(error) = message.get("error") {
+        return Err(ParentSinkError {
+            code: "browser_chat_rpc_error",
+            retry_at: None,
+            message: error["message"].as_str().unwrap_or("rpc error").into(),
+        });
+    }
+    let result = &message["result"];
+    let content = result
+        .get("structuredContent")
+        .cloned()
+        .or_else(|| {
+            result["content"][0]["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok())
+        })
+        .unwrap_or(Value::Null);
+    if result["isError"] == true || content.get("error").is_some() {
+        return Err(ParentSinkError {
+            code: "browser_chat_tool_error",
+            retry_at: None,
+            message: content["error"]["code"]
+                .as_str()
+                .or_else(|| content["error"]["message"].as_str())
+                .unwrap_or("tool error")
+                .into(),
+        });
+    }
+    Ok(content)
+}
+
+// ---------------------------------------------------------------- effects
+
+/// One MCP `tools/call` against bezbrowser.
+pub trait BrowserMcp {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError>;
+}
+
+/// Types `message` into the routed chat and presses Enter. The lease is
+/// released on every path once it was taken.
+pub fn deliver(
+    mcp: &impl BrowserMcp,
+    route: &ChatRoute,
+    session: &str,
+    message: &str,
+    pause: &impl Fn(Duration),
+) -> Result<Value, ParentSinkError> {
+    let tabs = mcp.call(
+        "browser_tabs",
+        json!({"action": "list", "browserId": route.browser_id}),
+    )?;
+    let tab_id = pick_tab(&tabs, route)?;
+    let claim = mcp.call(
+        "browser_tab_claim",
+        json!({"browserId": route.browser_id, "tabId": tab_id,
+               "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+    )?;
+    let lease = lease_from_claim(&claim, &route.browser_id, tab_id)?;
+    let outcome = type_and_send(mcp, &lease, &composer_selector(route), message, pause);
+    let _ = mcp.call("browser_tab_release", lease_args(&lease));
+    outcome.map(|()| receipt(session, &lease))
+}
+
+fn probe(
+    mcp: &impl BrowserMcp,
+    lease: &Lease,
+    selector: &str,
+) -> Result<Composer, ParentSinkError> {
+    let mut args = lease_args(lease);
+    args["expression"] = json!(composer_probe(selector));
+    mcp.call("browser_evaluate", args)
+        .map(|value| read_composer(&value))
+}
+
+fn type_and_send(
+    mcp: &impl BrowserMcp,
+    lease: &Lease,
+    selector: &str,
+    message: &str,
+    pause: &impl Fn(Duration),
+) -> Result<(), ParentSinkError> {
+    match probe(mcp, lease, selector)? {
+        Composer::Empty => {}
+        Composer::Missing => return Err(ParentSinkError::unknown("browser_chat_composer_missing")),
+        Composer::Busy => return Err(ParentSinkError::unknown("browser_chat_composer_busy")),
+    }
+    let strokes = keystrokes(message);
+    let mut selector_used = false;
+    for stroke in &strokes {
+        if *stroke == Keystroke::Send {
+            let mut args = lease_args(lease);
+            args["expression"] = json!(composer_focus(selector));
+            mcp.call("browser_evaluate", args)?;
+        }
+        let first_type = matches!(stroke, Keystroke::Type(_)) && !selector_used;
+        selector_used |= first_type;
+        let (tool, args) = keystroke_call(lease, stroke, first_type.then_some(selector));
+        mcp.call(tool, args)?;
+    }
+    for _ in 0..SENT_POLLS {
+        if probe(mcp, lease, selector)? == Composer::Empty {
+            return Ok(());
+        }
+        pause(SENT_POLL_INTERVAL);
+    }
+    Err(ParentSinkError::unknown("browser_chat_send_unconfirmed"))
+}
+
+/// Streamable HTTP client. Each call runs on its own thread and runtime, so
+/// it is safe from synchronous code and from inside a Tokio worker alike.
+pub struct HttpBrowserMcp {
+    pub endpoint: String,
+    pub token_file: PathBuf,
+    pub client_id: String,
+}
+
+fn read_token(path: &Path) -> Result<String, ParentSinkError> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+        .ok_or(ParentSinkError::unknown("browser_chat_token_unreadable"))
+}
+
+impl BrowserMcp for HttpBrowserMcp {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        let token = read_token(&self.token_file)?;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": tool, "arguments": args}});
+        let endpoint = self.endpoint.clone();
+        let client_id = self.client_id.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| ParentSinkError::unknown("browser_chat_runtime"))?;
+            runtime.block_on(async move {
+                let response = reqwest::Client::builder()
+                    .timeout(CALL_TIMEOUT)
+                    .build()
+                    .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?
+                    .post(&endpoint)
+                    .bearer_auth(token)
+                    .header("accept", "application/json, text/event-stream")
+                    .header("mcp-protocol-version", "2025-06-18")
+                    .header("x-bezbrowser-client-id", &client_id)
+                    .header("x-bezbrowser-session-id", &client_id)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+                let status = response.status();
+                let text = response
+                    .text()
+                    .await
+                    .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+                if !status.is_success() {
+                    return Err(ParentSinkError {
+                        code: "browser_chat_http_error",
+                        retry_at: None,
+                        message: format!("bezbrowser answered HTTP {}", status.as_u16()),
+                    });
+                }
+                parse_tool_response(&text)
+            })
+        })
+        .join()
+        .unwrap_or_else(|_| Err(ParentSinkError::unknown("browser_chat_panicked")))
+    }
+}
+
+pub struct BrowserChatSender<M> {
+    pub mcp: M,
+    pub routes: BTreeMap<String, ChatRoute>,
+}
+
+impl<M: BrowserMcp> BrowserChatSender<M> {
+    pub fn serves(&self, session: &str) -> bool {
+        route_for(&self.routes, session).is_some()
+    }
+}
+
+impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
+    fn send_message(
+        &self,
+        session: &str,
+        message: &str,
+        _input_id: &str,
+    ) -> Result<Value, ParentSinkError> {
+        let route = route_for(&self.routes, session)
+            .ok_or(ParentSinkError::unknown("browser_chat_no_route"))?;
+        deliver(&self.mcp, route, session, message, &std::thread::sleep)
+    }
+}
+
+/// The cloud callback sender every call site uses: the browser chat for routed
+/// sessions, the Claude CLI for the rest.
+pub struct CloudCallbackSender {
+    pub browser: Option<BrowserChatSender<HttpBrowserMcp>>,
+    pub cli: ClaudeCliCloudSessionSender,
+}
+
+impl Default for CloudCallbackSender {
+    fn default() -> Self {
+        let browser = std::env::var_os(CONFIG_ENV)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|raw| match parse_config(&raw) {
+                Ok(config) => Some(config),
+                Err(error) => {
+                    eprintln!("herder: {error}; browser chat callbacks are off");
+                    None
+                }
+            })
+            .map(|config| BrowserChatSender {
+                mcp: HttpBrowserMcp {
+                    endpoint: config.endpoint,
+                    token_file: config.token_file,
+                    client_id: config.client_id,
+                },
+                routes: config.routes,
+            });
+        Self {
+            browser,
+            cli: ClaudeCliCloudSessionSender::default(),
+        }
+    }
+}
+
+impl CloudSessionSender for CloudCallbackSender {
+    fn send_message(
+        &self,
+        session: &str,
+        message: &str,
+        input_id: &str,
+    ) -> Result<Value, ParentSinkError> {
+        match &self.browser {
+            Some(browser) if browser.serves(session) => {
+                browser.send_message(session, message, input_id)
+            }
+            _ => self.cli.send_message(session, message, input_id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn route() -> ChatRoute {
+        ChatRoute {
+            browser_id: "browser".into(),
+            url_prefix: "https://claude.ai/code/project/chan_1".into(),
+            composer_label: "Write your prompt to Claude".into(),
+        }
+    }
+
+    #[test]
+    fn config_requires_complete_https_routes() {
+        let ok = r#"{"endpoint":"https://b/mcp","token_file":"/t","routes":{"*":
+            {"browser_id":"b","url_prefix":"https://claude.ai/x","composer_label":"L"}}}"#;
+        let config = parse_config(ok).unwrap();
+        assert_eq!(config.client_id, "herder-callback");
+        assert!(parse_config(&ok.replace("https://claude", "http://claude")).is_err());
+        assert!(parse_config(r#"{"endpoint":"e","token_file":"/t","routes":{}}"#).is_err());
+        assert!(parse_config(&ok.replace("\"L\"", "\"L\",\"extra\":1")).is_err());
+    }
+
+    #[test]
+    fn a_session_route_wins_over_the_wildcard() {
+        let other = ChatRoute {
+            composer_label: "other".into(),
+            ..route()
+        };
+        let routes = BTreeMap::from([
+            ("*".to_owned(), route()),
+            ("session_a".to_owned(), other.clone()),
+        ]);
+        assert_eq!(route_for(&routes, "session_a"), Some(&other));
+        assert_eq!(route_for(&routes, "session_b"), Some(&route()));
+        assert_eq!(route_for(&BTreeMap::new(), "session_b"), None);
+    }
+
+    #[test]
+    fn selector_quotes_the_label() {
+        let tricky = ChatRoute {
+            composer_label: r#"a"b\c"#.into(),
+            ..route()
+        };
+        assert_eq!(
+            composer_selector(&tricky),
+            r#"[data-testid="code-prompt-input"][aria-label="a\"b\\c"]"#
+        );
+    }
+
+    #[test]
+    fn tab_choice_prefers_active_then_lowest_id() {
+        let tabs = json!({"tabs":[
+            {"tabId":9,"url":"https://github.com/"},
+            {"tabId":7,"url":"https://claude.ai/code/project/chan_1?thread=x"},
+            {"tabId":5,"url":"https://claude.ai/code/project/chan_1"},
+            {"tabId":8,"url":"https://claude.ai/code/project/chan_1","active":true}]});
+        assert_eq!(pick_tab(&tabs, &route()).unwrap(), 8);
+        let inactive = json!({"tabs":[{"tabId":7,"url":"https://claude.ai/code/project/chan_1?t"},
+                                      {"id":5,"url":"https://claude.ai/code/project/chan_1"}]});
+        assert_eq!(pick_tab(&inactive, &route()).unwrap(), 5);
+        assert_eq!(
+            pick_tab(&json!({"tabs":[]}), &route()).unwrap_err().code,
+            "browser_chat_tab_missing"
+        );
+    }
+
+    #[test]
+    fn composer_state_reads_drafts_as_busy() {
+        let state = |value: Value| read_composer(&json!({"result":{"value":value}}));
+        assert_eq!(state(json!({"found":true,"text":"\n"})), Composer::Empty);
+        assert_eq!(state(json!({"found":true,"text":"draft"})), Composer::Busy);
+        assert_eq!(state(json!({"found":false,"text":""})), Composer::Missing);
+        assert_eq!(read_composer(&json!({})), Composer::Missing);
+    }
+
+    #[test]
+    fn lines_become_shift_enter_and_the_message_ends_with_one_send() {
+        use Keystroke::*;
+        assert_eq!(
+            keystrokes("done\r\n\nevidence: {}\n"),
+            vec![
+                Type("done".into()),
+                NewLine,
+                NewLine,
+                Type("evidence: {}".into()),
+                Send
+            ]
+        );
+        assert_eq!(keystrokes("one"), vec![Type("one".into()), Send]);
+    }
+
+    #[test]
+    fn keystroke_calls_carry_the_lease_and_shift_only_for_new_lines() {
+        let lease = Lease {
+            browser_id: "b".into(),
+            tab_id: 3,
+            lease_id: "l".into(),
+        };
+        let (tool, args) = keystroke_call(&lease, &Keystroke::Type("hi".into()), Some("#c"));
+        assert_eq!(tool, "browser_type");
+        assert_eq!(
+            args,
+            json!({"browserId":"b","tabId":3,"leaseId":"l","text":"hi","selector":"#c"})
+        );
+        let (_, newline) = keystroke_call(&lease, &Keystroke::NewLine, None);
+        assert_eq!(newline["modifiers"], 8);
+        let (tool, send) = keystroke_call(&lease, &Keystroke::Send, None);
+        assert_eq!((tool, send.get("modifiers")), ("browser_key", None));
+    }
+
+    #[test]
+    fn responses_parse_from_json_and_event_streams() {
+        let json_body =
+            r#"{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"leaseId":"l"}}}"#;
+        assert_eq!(parse_tool_response(json_body).unwrap()["leaseId"], "l");
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"typed\\\":true}\"}]}}\n\n";
+        assert_eq!(parse_tool_response(sse).unwrap()["typed"], true);
+        let lost = r#"{"result":{"structuredContent":{"error":{"code":"LEASE_LOST"}}}}"#;
+        assert_eq!(parse_tool_response(lost).unwrap_err().message, "LEASE_LOST");
+        let rpc = r#"{"error":{"code":-32602,"message":"bad args"}}"#;
+        assert_eq!(
+            parse_tool_response(rpc).unwrap_err().code,
+            "browser_chat_rpc_error"
+        );
+        assert!(parse_tool_response("<html>").is_err());
+    }
+
+    /// Scripted bezbrowser: answers by tool and records every call.
+    struct Fake {
+        calls: RefCell<Vec<(String, Value)>>,
+        composer: RefCell<Vec<&'static str>>,
+        fail: Option<&'static str>,
+    }
+
+    impl Fake {
+        fn new(composer: Vec<&'static str>) -> Self {
+            Self {
+                calls: RefCell::default(),
+                composer: RefCell::new(composer),
+                fail: None,
+            }
+        }
+        fn tools(&self) -> Vec<String> {
+            self.calls
+                .borrow()
+                .iter()
+                .map(|(tool, _)| tool.clone())
+                .collect()
+        }
+    }
+
+    impl BrowserMcp for Fake {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.calls.borrow_mut().push((tool.into(), args.clone()));
+            if self.fail == Some(tool) {
+                return Err(ParentSinkError::unknown("browser_chat_tool_error"));
+            }
+            Ok(match tool {
+                "browser_tabs" => {
+                    json!({"tabs":[{"tabId":4,"url":"https://claude.ai/code/project/chan_1"}]})
+                }
+                "browser_tab_claim" => json!({"leaseId":"lease"}),
+                "browser_evaluate"
+                    if args["expression"].as_str().unwrap().contains("innerText") =>
+                {
+                    let mut states = self.composer.borrow_mut();
+                    let text = if states.len() > 1 {
+                        states.remove(0)
+                    } else {
+                        states[0]
+                    };
+                    json!({"result":{"value":{"found":true,"text":text}}})
+                }
+                _ => json!({"ok":true}),
+            })
+        }
+    }
+
+    #[test]
+    fn delivery_types_sends_verifies_and_releases() {
+        let fake = Fake::new(vec!["", "hello\n\nworld", ""]);
+        let receipt = deliver(&fake, &route(), "session_x", "hello\nworld", &|_| {}).unwrap();
+        assert_eq!(receipt["ok"], true);
+        assert_eq!(receipt["session_id"], "session_x");
+        assert_eq!(
+            fake.tools(),
+            vec![
+                "browser_tabs",
+                "browser_tab_claim",
+                "browser_evaluate",
+                "browser_type",
+                "browser_key",
+                "browser_type",
+                "browser_evaluate",
+                "browser_key",
+                "browser_evaluate",
+                "browser_evaluate",
+                "browser_tab_release"
+            ]
+        );
+        let calls = fake.calls.borrow();
+        assert!(calls[3].1.get("selector").is_some());
+        assert!(calls[5].1.get("selector").is_none());
+        assert_eq!(calls[10].1["leaseId"], "lease");
+    }
+
+    #[test]
+    fn an_owner_draft_is_never_touched() {
+        let fake = Fake::new(vec!["my own draft"]);
+        let error = deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap_err();
+        assert_eq!(error.code, "browser_chat_composer_busy");
+        assert_eq!(
+            fake.tools(),
+            vec![
+                "browser_tabs",
+                "browser_tab_claim",
+                "browser_evaluate",
+                "browser_tab_release"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_keystroke_still_releases_the_lease() {
+        let mut fake = Fake::new(vec![""]);
+        fake.fail = Some("browser_type");
+        assert!(deliver(&fake, &route(), "session_x", "done", &|_| {}).is_err());
+        assert_eq!(fake.tools().last().unwrap(), "browser_tab_release");
+    }
+
+    #[test]
+    fn a_message_left_in_the_composer_is_unconfirmed() {
+        let fake = Fake::new(vec!["", "done"]);
+        let polls = RefCell::new(0);
+        let error = deliver(&fake, &route(), "session_x", "done", &|_| {
+            *polls.borrow_mut() += 1
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "browser_chat_send_unconfirmed");
+        assert_eq!(*polls.borrow(), SENT_POLLS);
+    }
+
+    #[test]
+    fn unrouted_sessions_fall_through_to_the_cli() {
+        let sender = BrowserChatSender {
+            mcp: Fake::new(vec![""]),
+            routes: BTreeMap::from([("session_a".to_owned(), route())]),
+        };
+        assert!(sender.serves("session_a"));
+        assert!(!sender.serves("session_b"));
+        assert_eq!(
+            sender.send_message("session_b", "m", "k").unwrap_err().code,
+            "browser_chat_no_route"
+        );
+    }
+
+    #[test]
+    fn http_client_sends_bearer_from_file_and_parses_the_stream() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut headers = Vec::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+                headers.push(lower);
+            }
+            let mut body = vec![0; length];
+            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
+            let reply = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"structuredContent\":{\"pressed\":true}}}\n\n";
+            write!(
+                &stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            (headers, String::from_utf8(body).unwrap())
+        });
+        let token = std::env::temp_dir().join(format!("herder-bb-token-{}", std::process::id()));
+        std::fs::write(&token, "secret-token-value\n").unwrap();
+        let client = HttpBrowserMcp {
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            token_file: token.clone(),
+            client_id: "herder-test".into(),
+        };
+        let result = client.call("browser_key", json!({"key":"Enter"})).unwrap();
+        assert_eq!(result["pressed"], true);
+        let (headers, body) = server.join().unwrap();
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.trim() == "authorization: bearer secret-token-value")
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|h| h.trim() == "x-bezbrowser-client-id: herder-test")
+        );
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["params"],
+            json!({"name":"browser_key","arguments":{"key":"Enter"}})
+        );
+        std::fs::remove_file(token).unwrap();
+        assert_eq!(
+            client.call("x", json!({})).unwrap_err().code,
+            "browser_chat_token_unreadable"
+        );
+    }
+}
