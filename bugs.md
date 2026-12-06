@@ -275,3 +275,10 @@
 - **Расположение.** `crates/herder/tests/zcode_callback_registration.rs:173-228`; регистрация родителя колбэка create для stdio-владельца (точное место в коде не локализовано).
 - **Воспроизведение.** Команда выше по рецепту AGENTS.md (PATH с `~/.cargo/bin`, umask 077, приватный TMPDIR, модуль TypeScript): 06.12.2026 13:28 — падение на main; 13:27 — то же на ветке `feat/herder-autoparent-20261206` (b69fda6e).
 - **Контекст.** Тест лежит вне набора `--lib`, поэтому гейт его не видел. Ревью astra приняло его падение за регрессию ветки автородителя; лид проверил базу — на main падает так же. Если тест прав, колбэки create для stdio-владельцев на бою теряют родителя. Не исправлено.
+
+## 2026-12-06 — launcher_scoped_profile: четыре независимых сценария красны на ветке ожиданий
+
+- **Симптом.** `trusted_owner_launcher_wires_create_and_scoped_read_over_stdio` остаётся `working` вместо `completed`; `trusted_owner_opencode_ahap_create_start_task_and_read` и `trusted_owner_other_ahap_types_use_same_public_create_read_and_restart` получают `idempotency_conflict` с `effect: unknown`; `codex_cloud_mcp_callback_survives_restart` не получает ожидаемый cloud-инструмент при `tools/list`.
+- **Расположение.** `crates/herder/tests/launcher_scoped_profile.rs:646,2071,4068` и соответствующие owner/compat launcher paths.
+- **Воспроизведение.** Каждое имя запускалось отдельно командой `cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile <name> -- --exact` с приватным `TMPDIR`; все четыре повторились 06.12.2026 на `fix/herder-wait-register-20261206`.
+- **Контекст.** Не относится к изменённому wait register wiring; не исправлял в этой задаче. Соседние `native_opencode_owner_discovers_and_recovers_an_unregistered_session_once` и `native_codex_workspace_handoff_matches_legacy_wait_status_and_recovery` проходят отдельно.
