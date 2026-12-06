@@ -1303,6 +1303,7 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
+    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(&policy.db))?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1312,6 +1313,7 @@ fn build_owner(
             reconciler.clone(),
             policy.clone(),
         )
+        .with_workflow_jobs(Some(workflow_jobs))
         .with_recovery_handoff(handoff, control.clone()),
     );
     let autopilot = opened

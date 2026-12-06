@@ -451,6 +451,30 @@ declare function phase(value: string): Promise<null>;
 declare function retry<T>(count: number, fn: (attempt: number) => Promise<T>): Promise<T>;
 /** Return the first result; rethrows the last error when every function fails. */
 declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
+/** One step of an `ask` route: where to ask, which model, and how hard to try it. */
+interface AskStep {
+  /** A model id of the step's instance catalog. */
+  model?: string;
+  /** Recorded for the run log; `instance` picks where the step runs. */
+  harness?: string;
+  /** An instance_ref from `discover instances`, e.g. "opencode-noticeplace-local"; omit for this workflow's own instance. */
+  instance?: string;
+  /** Working directory of a step on another instance; defaults to this workflow's. */
+  cwd?: string;
+  /** Extra attempts after the first failure (default 0). */
+  retries?: number;
+  /** Pause before retry n is backoffMs * n (linear: 10000 gives 10 s, 20 s, ...). */
+  backoffMs?: number;
+  /** Fail the attempt when the child session has not answered within this many ms. */
+  timeoutMs?: number;
+}
+/**
+ * Ask a fresh child session with declarative retries and fallbacks, e.g.
+ * ask(prompt, { route: [{ model: "gpt-6.1-terra", retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: "gpt-6.2-sol" },
+ *   { instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4" }] }).
+ * Steps run in order; each failed attempt (error, quota, timeout) moves on. Rejects with every attempt's error when all fail.
+ */
+declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number }): Promise<T>;
 /** Read-only git for one repository on this host; the host assembles every git argument. `branches` lists the local and remote-tracking branches whose tip is not an ancestor of `main` (default "main"). Rejects when the path is not a repository or the branch is missing. One call is limited to 20 s. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
 interface GitBranches {
@@ -694,11 +718,9 @@ pub struct CloudWorkflowCallback;
 
 impl WorkflowCallback for CloudWorkflowCallback {
     fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
-        use crate::application::claude_web_parent::{
-            ClaudeCliCloudSessionSender, CloudSessionSender,
-        };
+        use crate::application::claude_web_parent::CloudSessionSender;
 
-        ClaudeCliCloudSessionSender::default()
+        crate::application::browser_chat_parent::CloudCallbackSender::default()
             .send_message(session_id, text, input_id)
             .map_err(|error| error.message)
     }
@@ -706,6 +728,60 @@ impl WorkflowCallback for CloudWorkflowCallback {
 
 pub trait WorkflowCreateResolver: Send + Sync {
     fn resolve_create<'a>(&'a self, task_id: &'a str) -> ApplicationFuture<'a>;
+}
+
+/// Reaches every owner instance of this process, so an `ask` route step can
+/// run on another harness (for example a Codex workflow falling back to
+/// OpenCode). Set once by the multi-owner server; a single-owner process has none.
+static FLEET: OnceLock<Arc<dyn ApplicationPort>> = OnceLock::new();
+
+pub fn attach_fleet(port: Arc<dyn ApplicationPort>) -> bool {
+    FLEET.set(port).is_ok()
+}
+
+/// How often a step on another instance is polled for its answer.
+const REMOTE_POLL_MS: u64 = 5_000;
+
+/// The answer of a child session on another instance, read from the generic
+/// `session status` and `session messages` results. `since_ms` is when the
+/// prompt was delivered: an older assistant message never counts as the answer.
+fn remote_answer(status: &Value, messages: &Value, since_ms: u64) -> Result<Option<String>, String> {
+    if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
+        return Err(failure
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| failure.to_string()));
+    }
+    let state = status["status"].as_str().unwrap_or_default();
+    if matches!(state, "failed" | "error" | "systemError") {
+        return Err(format!("child session reported {state}"));
+    }
+    if !matches!(state, "idle" | "completed" | "finished" | "stopped") {
+        return Ok(None);
+    }
+    let created = |message: &Value| message["created"].as_f64().unwrap_or(0.0);
+    let list = messages["page"]["messages"]
+        .as_array()
+        .or_else(|| messages["messages"].as_array());
+    Ok(list
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "assistant")
+        .filter(|message| created(message) + 5_000.0 >= since_ms as f64)
+        .filter_map(|message| {
+            let text = message["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| (created(message), text.to_owned()))
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, text)| text))
+}
+
+/// The error a bounded `ask` attempt fails with once its child stays silent too long.
+fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
+    let timeout = call.args["timeout_ms"].as_u64()?;
+    let started = dispatch["dispatched_at"].as_u64()?;
+    (unix_ms().saturating_sub(started) > timeout)
+        .then(|| format!("timeout: no answer within {timeout} ms"))
 }
 
 pub struct WorkflowHost {
@@ -730,11 +806,15 @@ impl WorkflowApplication {
             .is_some_and(|host| host.reads.set(reads).is_ok())
     }
 
+    pub fn workflow_jobs_path(database: &Path) -> std::path::PathBuf {
+        database.with_extension("workflow-jobs.json")
+    }
+
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
         let jobs = Arc::new(JobRegistry::open(
-            database.with_extension("workflow-jobs.json"),
+            Self::workflow_jobs_path(database),
         )?);
         Ok(Self {
             workflows,
@@ -856,7 +936,11 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
-                if result["dispatch"][&call.key]["dispatched"] == json!(true) {
+                if result["dispatch"][&call.key]["dispatched"] == json!(true)
+                    && result["dispatch"][&call.key]["remote"] == json!(true)
+                {
+                    self.poll_remote(&job.id, source, &journal, call, &result["dispatch"][&call.key]);
+                } else if result["dispatch"][&call.key]["dispatched"] == json!(true) {
                     let Some(native_session_id) =
                         result["dispatch"][&call.key]["native_session_id"].as_str()
                     else {
@@ -880,7 +964,20 @@ impl WorkflowApplication {
                                 );
                                 self.spawn_advance(job.id.clone(), source.to_owned(), failed);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // `ask` route steps may bound an attempt; a silent
+                                // child then fails it so the next step can run.
+                                if let Some(error) =
+                                    ask_timeout(call, &result["dispatch"][&call.key])
+                                {
+                                    let mut failed = journal.clone();
+                                    failed.insert(
+                                        call.key.clone(),
+                                        JournalValue::Err { ok: false, error },
+                                    );
+                                    self.spawn_advance(job.id.clone(), source.to_owned(), failed);
+                                }
+                            }
                         }
                     }
                 } else if let Some(host) = &self.host {
@@ -1054,9 +1151,15 @@ impl WorkflowApplication {
                 job.progress = 100;
                 job.error = None;
             }
+            let failed = state == JobState::Failed;
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
+            }
+            if failed {
+                let mut terminal_result = job.result.clone().unwrap_or_else(|| json!({}));
+                terminal_result["pending"] = json!([]);
+                job.result = Some(terminal_result);
             }
             if let Some(result) = result {
                 job.result = Some(result);
@@ -1317,6 +1420,90 @@ impl WorkflowApplication {
         Ok(result.structured_content.unwrap_or(Value::Null))
     }
 
+    /// Poll a child session on another instance through the fleet port. One
+    /// poll per call is in flight, and a silent child is asked again after
+    /// `REMOTE_POLL_MS`.
+    fn poll_remote(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+    ) {
+        let (Some(fleet), Some(host)) = (FLEET.get(), self.host.as_ref()) else {
+            return;
+        };
+        let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let inflight_key = format!("poll:{id}:{}", call.key);
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&inflight_key) {
+                return;
+            }
+            inflight.insert(inflight_key.clone(), id.to_owned());
+        }
+        let application = self.clone_for_task();
+        let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
+        let (id, source, journal, call) =
+            (id.to_owned(), source.to_owned(), journal.clone(), call.clone());
+        let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
+        let timeout = ask_timeout(&call, dispatch);
+        tokio::spawn(async move {
+            let read = |request| {
+                let fleet = Arc::clone(&fleet);
+                let identity = host.identity.clone();
+                async move {
+                    fleet
+                        .call(&identity, request)
+                        .await
+                        .and_then(|result| result.structured_content)
+                        .unwrap_or(Value::Null)
+                }
+            };
+            let status = read(catalog::Request::Session(catalog::Session::Status {
+                session_ref: session_ref.clone(),
+            }))
+            .await;
+            let outcome = if status.is_null() {
+                Ok(None)
+            } else {
+                let messages = read(catalog::Request::Session(catalog::Session::Messages {
+                    session_ref: session_ref.clone(),
+                    cursor: None,
+                }))
+                .await;
+                remote_answer(&status, &messages, since)
+            };
+            let settled = match outcome {
+                Ok(Some(answer)) => Some(JournalValue::Ok {
+                    ok: true,
+                    value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
+                }),
+                Err(error) => Some(JournalValue::Err { ok: false, error }),
+                Ok(None) => timeout.map(|error| JournalValue::Err { ok: false, error }),
+            };
+            match settled {
+                Some(value) => {
+                    let mut next = journal;
+                    next.insert(call.key.clone(), value);
+                    application.spawn_advance(id, source, next);
+                }
+                None => tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await,
+            }
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&inflight_key);
+        });
+    }
+
     async fn dispatch_agent(
         &self,
         id: String,
@@ -1334,6 +1521,23 @@ impl WorkflowApplication {
             .flatten()
             .and_then(|job| job.result)
             .unwrap_or_else(|| json!({}));
+        // A route step may name another instance; it is created and driven
+        // through the fleet port and polled by `poll_remote`.
+        let remote_instance = args["instance"]
+            .as_str()
+            .filter(|instance| !instance.is_empty() && *instance != host.instance_ref)
+            .map(str::to_owned);
+        let (create_port, deliver_port) = match (&remote_instance, FLEET.get()) {
+            (None, _) => (Arc::clone(&host.create), Arc::clone(&host.deliver)),
+            (Some(_), Some(fleet)) => (Arc::clone(fleet), Arc::clone(fleet)),
+            (Some(instance), None) => {
+                let error = format!(
+                    "instance {instance} is not reachable from this workflow: no multi-owner fleet in this process"
+                );
+                self.record_dispatch_failure(&id, &source, &journal, &pending, &call, &error);
+                return;
+            }
+        };
         let existing_session = dispatch["dispatch"][&call.key]["session_ref"]
             .as_str()
             .map(str::to_owned);
@@ -1342,14 +1546,20 @@ impl WorkflowApplication {
             None => {
                 let name = format!("wf_{}_{}", id, call.key.replace(':', "_"));
                 let request = catalog::Request::Create(catalog::Create::Named {
-                    instance_ref: host.instance_ref.clone(),
+                    instance_ref: remote_instance
+                        .clone()
+                        .unwrap_or_else(|| host.instance_ref.clone()),
                     name,
-                    cwd: host.cwd.clone(),
+                    cwd: args["cwd"]
+                        .as_str()
+                        .filter(|cwd| !cwd.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| host.cwd.clone()),
                     model: args["model"].as_str().map(str::to_owned),
                     reasoning_effort: None,
                     service_tier: None,
                 });
-                let Some(result) = host.create.call(&host.identity, request).await else {
+                let Some(result) = create_port.call(&host.identity, request).await else {
                     self.record_dispatch_failure(
                         &id,
                         &source,
@@ -1371,9 +1581,11 @@ impl WorkflowApplication {
                     );
                     return;
                 };
+                let refused = result.is_error == Some(true);
                 if session_ref_from_create_content(&content).is_none()
                     && let Some(task_id) =
                         content.get("_herder_create_task").and_then(Value::as_str)
+                    && remote_instance.is_none()
                     && let Some(resolver) = &host.create_resolver
                 {
                     let Some(resolved) = resolver.resolve_create(task_id).await else {
@@ -1414,14 +1626,19 @@ impl WorkflowApplication {
                 match session_ref_from_create_content(&content) {
                     Some((session_ref, native_session_id)) => (session_ref, native_session_id),
                     None => {
+                        let error = create_error_text(&content)
+                            .unwrap_or_else(|| "create session returned no session_ref".to_owned());
                         self.record_dispatch_failure(
                             &id,
                             &source,
                             &journal,
                             &pending,
                             &call,
-                            "create session returned no session_ref",
+                            &error,
                         );
+                        if refused || create_effect_is_none(&content) {
+                            self.mark_dispatch_terminal(&id, &call.key);
+                        }
                         return;
                     }
                 }
@@ -1437,7 +1654,7 @@ impl WorkflowApplication {
             request_key,
             sender: None,
         });
-        let Some(result) = host.deliver.call(&host.identity, deliver).await else {
+        let Some(result) = deliver_port.call(&host.identity, deliver).await else {
             self.record_dispatch_failure(
                 &id,
                 &source,
@@ -1472,6 +1689,9 @@ impl WorkflowApplication {
                 "native_session_id": native_session_id,
                 "attempts": attempts,
                 "dispatched": true,
+                "dispatched_at": unix_ms(),
+                "remote": remote_instance.is_some(),
+                "instance": remote_instance,
             });
             job.result = Some(result);
             job.state = JobState::Waiting;
@@ -1502,6 +1722,14 @@ impl WorkflowApplication {
             job.state = JobState::Waiting;
         });
         eprintln!("[workflow {id} {}] {error}", call.key);
+    }
+
+    fn mark_dispatch_terminal(&self, id: &str, key: &str) {
+        let _ = self.jobs.update(id, |job| {
+            let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            result["dispatch"][key]["attempts"] = json!(5);
+            job.result = Some(result);
+        });
     }
 
     fn record_dispatch_attempt(&self, id: &str, key: &str) -> bool {
@@ -1880,6 +2108,29 @@ fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<St
     Some((session_ref, native_session_id))
 }
 
+fn create_effect_is_none(content: &Value) -> bool {
+    content.get("effect").and_then(Value::as_str) == Some("none")
+}
+
+fn create_error_text(content: &Value) -> Option<String> {
+    let object = content.as_object()?;
+    let code = object.get("code").and_then(Value::as_str);
+    let message = object.get("message").and_then(Value::as_str);
+    let correction = object.get("correction").and_then(Value::as_str);
+    if code.is_none() && message.is_none() && correction.is_none() {
+        return None;
+    }
+    Some(
+        [code.map(|value| format!("code: {value}")),
+            message.map(|value| format!("message: {value}")),
+            correction.map(|value| format!("correction: {value}"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; "),
+    )
+}
+
 fn webhook_matches(trigger: &Value, event: &Value) -> bool {
     if trigger
         .get("source")
@@ -1956,7 +2207,16 @@ impl ApplicationPort for WorkflowApplication {
                     .workflows
                     .list()
                     .ok()
-                    .map(|workflows| CallToolResult::structured(json!({"workflows": workflows})))
+                    // Names only: sources are tens of KB and `get` returns one.
+                    .map(|workflows| {
+                        let rows: Vec<Value> = workflows
+                            .iter()
+                            .map(|w| {
+                                json!({"name": w.name, "triggers": w.triggers, "builtin": w.builtin, "source_bytes": w.source.len()})
+                            })
+                            .collect();
+                        CallToolResult::structured(json!({"workflows": rows, "hint": "workflow get {name} returns the source"}))
+                    })
                     .or(Some(Self::error("workflow_store_unavailable"))),
                 catalog::Request::Workflow(catalog::Workflow::Get { name, .. }) => self
                     .workflows
@@ -2080,6 +2340,26 @@ const fallback = async (...fns) => {
     try { return await fn(); } catch (error) { last = error; }
   }
   throw last;
+};
+const ask = async (prompt, options = {}) => {
+  const route = options.route && options.route.length ? options.route : [{ model: options.model }];
+  const errors = [];
+  for (const step of route) {
+    const tries = Math.max(1, (step.retries ?? options.retries ?? 0) + 1);
+    const backoffMs = step.backoffMs ?? options.backoffMs ?? 0;
+    const timeoutMs = step.timeoutMs ?? options.timeoutMs ?? null;
+    for (let attempt = 1; attempt <= tries; attempt++) {
+      try {
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
+        if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
+        return value;
+      } catch (error) {
+        errors.push(`${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}#${attempt}: ${error && error.message ? error.message : String(error)}`);
+        if (attempt < tries && backoffMs > 0) await sleep(backoffMs * attempt);
+      }
+    }
+  }
+  throw new Error(`ask failed on every route step: ${errors.join("; ")}`);
 };
 globalThis.Date = undefined;
 globalThis.fetch = undefined;
@@ -2350,6 +2630,15 @@ mod tests {
     }
 
     #[test]
+    fn workflow_registry_path_is_shared_with_workflow_engine() {
+        let database = Path::new("/var/lib/herder/owner.db");
+        assert_eq!(
+            WorkflowApplication::workflow_jobs_path(database),
+            database.with_extension("workflow-jobs.json")
+        );
+    }
+
+    #[test]
     fn opening_owner_exposes_builtin_block_without_persisting_or_compiling_it() {
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("owner.db");
@@ -2532,6 +2821,33 @@ mod tests {
             saved.result.unwrap()["dispatch"]["0:agent.ask"]["attempts"],
             5
         );
+    }
+
+    #[test]
+    fn failed_workflow_record_clears_suspended_pending_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "pending-test", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"pending": [{"kind": "agent.ask"}]}));
+            })
+            .unwrap();
+        application.record(
+            &job.id,
+            JobState::Failed,
+            Some("create session rejected".into()),
+            None,
+            json!({}),
+        );
+        let saved = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Failed);
+        assert_eq!(saved.error.as_deref(), Some("create session rejected"));
+        assert_eq!(saved.result.unwrap()["pending"], json!([]));
     }
 
     #[test]
@@ -2924,11 +3240,7 @@ mod tests {
             .find(|workflow| workflow["name"] == "example.api")
             .expect("builtin API reference is listed");
         assert_eq!(api["builtin"], json!(true));
-        let reference = api["source"].as_str().unwrap();
-        assert!(
-            reference.contains(FACADE_DTS),
-            "reference drifted from the facade"
-        );
+        assert!(api.get("source").is_none(), "list stays small");
         let got = application
             .call(
                 &principal(),
@@ -2940,6 +3252,12 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(got.is_error, Some(true));
+        let got = got.structured_content.unwrap();
+        let reference = got["workflow"]["source"].as_str().unwrap();
+        assert!(
+            reference.contains(FACADE_DTS),
+            "reference drifted from the facade"
+        );
         assert!(
             validate_source(reference).is_ok(),
             "reference must compile against the facade"
@@ -3507,5 +3825,75 @@ mod tests {
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Failed, "{done:?}");
         assert!(done.error.unwrap().contains("only reads"));
+    }
+
+    #[test]
+    fn ask_route_retries_with_linear_backoff_then_falls_back() {
+        let source = "async function main() { return await ask('hi', { route: [{ model: 'terra', retries: 1, backoffMs: 10000, timeoutMs: 60000 }, { model: 'sol' }] }); }";
+        let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("first attempt must suspend");
+        };
+        assert_eq!(first[0].kind, "agent.ask");
+        assert_eq!(first[0].args["model"], "terra");
+        assert_eq!(first[0].args["timeout_ms"], 60000);
+        let mut journal = Journal::new();
+        journal.insert(first[0].key.clone(), JournalValue::Err { ok: false, error: "429".into() });
+        let StepResult::Suspended(pause) = run_step(source, &journal, &Value::Null) else {
+            panic!("backoff must suspend");
+        };
+        assert_eq!(pause[0].kind, "sleep");
+        assert_eq!(pause[0].args["value"], 10000);
+        journal.insert(pause[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else {
+            panic!("retry must suspend");
+        };
+        assert_eq!(second[0].args["model"], "terra");
+        journal.insert(second[0].key.clone(), JournalValue::Err { ok: false, error: "timeout".into() });
+        let StepResult::Suspended(fallback) = run_step(source, &journal, &Value::Null) else {
+            panic!("fallback must suspend");
+        };
+        assert_eq!(fallback[0].args["model"], "sol");
+        journal.insert(fallback[0].key.clone(), JournalValue::Ok { ok: true, value: json!("answer") });
+        let StepResult::Suspended(logged) = run_step(source, &journal, &Value::Null) else {
+            panic!("recovery is logged first");
+        };
+        assert_eq!(logged[0].kind, "log");
+        journal.insert(logged[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        assert_eq!(run_step(source, &journal, &Value::Null), StepResult::Completed(json!("answer")));
+    }
+
+    #[test]
+    fn ask_route_type_checks() {
+        validate_source("export default async function main() {\n  return await ask<string>('x', { route: [{ model: 'gpt-6.1-terra', retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: 'gpt-6.2-sol' }, { instance: 'opencode-noticeplace-local', model: 'zai-coding-plan/glm-5.4', cwd: '/tmp' }] });\n}").unwrap();
+    }
+
+    #[test]
+    fn remote_answer_waits_for_a_finished_turn_and_ignores_older_replies() {
+        let messages = json!({"page": {"messages": [
+            {"role": "assistant", "created": 2_000.0, "text": "old"},
+            {"role": "user", "created": 10_000.0, "text": "prompt"},
+            {"role": "assistant", "created": 12_000.0, "text": "  "},
+            {"role": "assistant", "created": 11_000.0, "text": "new"},
+        ]}});
+        assert_eq!(remote_answer(&json!({"status": "running"}), &messages, 10_000), Ok(None));
+        assert_eq!(
+            remote_answer(&json!({"status": "idle", "failure": null}), &messages, 10_000),
+            Ok(Some("new".into()))
+        );
+        assert_eq!(remote_answer(&json!({"status": "idle"}), &messages, 20_000), Ok(None));
+        assert!(remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err());
+        assert!(remote_answer(&json!({"status": "failed"}), &messages, 0).is_err());
+    }
+
+    #[test]
+    fn ask_route_passes_the_step_instance_to_the_dispatch() {
+        let source = "async function main() { return await ask('p', { route: [{ instance: 'opencode-x', model: 'glm', cwd: '/w' }] }); }";
+        assert!(!PRELUDE.contains("instance_ref: step.instance_ref"));
+        let StepResult::Suspended(pending) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("ask suspends on its first dispatch");
+        };
+        assert_eq!(pending[0].args["instance"], "opencode-x");
+        assert!(pending[0].args.get("instance_ref").is_none());
+        assert_eq!(pending[0].args["cwd"], "/w");
     }
 }

@@ -3,6 +3,12 @@
 Перед работой прочитай [текущее состояние Agent Herder](docs/AGENT-HERDER-CURRENT-STATE.md). Сверяй установленную версию и сохранённые результаты перед повторной проверкой.
 Порядок первого изолированного запуска из исходников описан в [docs/dev-instance.md](docs/dev-instance.md).
 
+## Проверка Rust-крейта перед слиянием
+
+На server-100: `cargo test --locked --manifest-path crates/herder/Cargo.toml --lib` с `PATH=$HOME/.cargo/bin:$PATH`, `CARGO_BUILD_JOBS=4`, `umask 077`, своим `TMPDIR` (каталог 0700) и `AGENT_HERDER_TYPESCRIPT_MODULE=<checkout>/node_modules/typescript/lib/typescript.js` (нужен `npm ci`). Без модуля TypeScript три теста движка не компилируют скрипты, без приватного `TMPDIR` тесты с приватным каталогом падают на режиме папки. Три теста флапят под нагрузкой в полном прогоне и зелёные отдельно: `adapters::codex::create::tests::timeout_is_unknown_and_thread_start_is_not_repeated`, `application::lease_queue::tests::concurrent_writers_observe_a_single_holder`, `application::process_resources::tests::declarations_are_advisory_and_removal_checks_exact_principal`. Сравнивай множество падающих тестов с базой, а не жди абсолютной зелёности.
+
+Правки в сборке бинарника (`crates/herder/src/bin/…`) юнит-тесты не накрывают: принимай их `cargo check --bins` и одной живой проверкой на изолированном dev-инстансе.
+
 
 <!-- owner-rule:no-personal-phone-tests:2026-10-23:begin -->
 ## СТРОГОЕ ПРАВИЛО ВЛАДЕЛЬЦА: тестовые звонки только Matrix

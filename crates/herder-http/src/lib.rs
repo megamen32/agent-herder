@@ -15,7 +15,11 @@ pub fn profile_paths(args: &[&str]) -> Result<Vec<std::path::PathBuf>, &'static 
                 profiles.push((*path).into());
                 index += 2;
             }
-            "--listen" | "--auth-config" | "--web-root" | "--public-origin" => {
+            "--listen"
+            | "--auth-config"
+            | "--web-root"
+            | "--public-origin"
+            | "--issue-oauth-token" => {
                 index += 2;
             }
             "--insecure-no-auth" => index += 1,

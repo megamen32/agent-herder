@@ -32,6 +32,7 @@ pub mod application {
     pub mod automation_jobs;
     pub mod human_request;
     pub mod coordination;
+    pub mod browser_chat_parent;
     pub mod claude_web_parent;
     pub mod codex_cloud;
     pub mod completion_message;
@@ -102,6 +103,7 @@ pub mod ownership {
 }
 
 pub mod mcp {
+    pub mod await_turn;
     pub mod catalog;
     pub mod lax_int;
     pub mod transport;

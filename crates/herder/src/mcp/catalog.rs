@@ -258,7 +258,7 @@ catalog! {
     "automation" => Automation(Automation) { read: ["list", "get", "wait_status"], mutate: ["create", "update", "pause", "delete", "reconcile", "reconcile_process", "cancel_execution"] },
     "workflow" => Workflow(Workflow) { read: ["list", "get", "status"], mutate: ["save", "run", "cancel", "trigger"] },
     "workflow_block" => Block(Block) { read: ["list", "get"], mutate: ["save"] },
-    "wait" => Wait(Wait) { read: [], mutate: ["register"] },
+    "wait" => Wait(Wait) { read: ["await"], mutate: ["register"] },
     "resource" => Resource(Resource) { read: ["list", "get", "status"], mutate: ["register", "update", "claim", "renew", "release", "declare", "bind", "acquire", "heartbeat", "lease_release", "cancel"] },
     "configure" => Configure(Configure) { read: ["get"], mutate: ["set","set_session"] },
     "permission" => Permission(Permission) { read: ["get"], mutate: ["respond"] },
@@ -349,7 +349,13 @@ actions!(Sessions {
         node_ref: String, instance_ref: String, cwd: Option<String>, cursor: Option<String>,
         limit: Option<u32>, updated_since_ms: Option<i64>, archived: Option<bool>,
     },
-    List { project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String> },
+    List {
+        project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
+        /// Keep only the newest N rows (by last activity). Omit for all rows.
+        limit: Option<u32>,
+        /// Keep only rows with this status, e.g. running, idle, completed, failed.
+        status: Option<String>,
+    },
 });
 actions!(Accounts {
     List {
@@ -734,6 +740,25 @@ pub enum Wait {
         kind: WaitKind,
         wake_message: String,
     },
+    /// Hold this call until a session's turn or a workflow run ends and return
+    /// its outcome. Tasks-capable clients run it in the background and wake
+    /// the caller; others should keep timeout_ms short.
+    Await {
+        target: AwaitKind,
+        timeout_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AwaitKind {
+    Session {
+        session_ref: String,
+    },
+    WorkflowRun {
+        run_id: String,
+        instance_ref: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1007,6 +1032,7 @@ mod tests {
             ("workflow", json!({"action":"cancel","run_id":"r"}), Access::Mutate),
             ("workflow", json!({"action":"trigger","event":{}}), Access::Mutate),
             ("wait", json!({"action":"register","session_ref":"s","request_key":"k","kind":{"kind":"timer","delay_ms":1},"wake_message":"w"}), Access::Mutate),
+            ("wait", json!({"action":"await","target":{"kind":"session","session_ref":"s"},"timeout_ms":1000}), Access::Read),
             (
                 "session",
                 json!({"action":"status","session_ref":"s"}),
@@ -1632,5 +1658,20 @@ mod tests {
             ),
             Err(DispatchError::InvalidInput(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod await_dispatch_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn await_is_a_read_with_session_and_workflow_targets() {
+        let session = dispatch("wait", json!({"action":"await","target":{"kind":"session","session_ref":"session:a"},"timeout_ms":1000})).unwrap();
+        assert_eq!(session.access, Access::Read);
+        assert!(matches!(session.request, Request::Wait(Wait::Await { target: AwaitKind::Session { .. }, timeout_ms: Some(1000) })));
+        let run = dispatch("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}})).unwrap();
+        assert!(matches!(run.request, Request::Wait(Wait::Await { target: AwaitKind::WorkflowRun { .. }, timeout_ms: None })));
     }
 }
