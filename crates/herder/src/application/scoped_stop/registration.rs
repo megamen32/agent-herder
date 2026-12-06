@@ -1090,69 +1090,86 @@ mod tests {
     }
 
     #[test]
-    fn fifth_pass_global_stop_during_settings_catalog_read() {
+    fn effort_only_settings_validation_does_not_delay_global_stop() {
         use crate::{
-            adapters::codex::control::catalog_tests::control,
-            application::scoped_stop::StopDisposition,
-            domain::turn_settings::TurnSettings,
+            adapters::codex::control::catalog_tests::control_with_timeout,
+            application::scoped_stop::StopDisposition, domain::turn_settings::TurnSettings,
         };
         use std::time::{Duration, Instant};
 
-        let f = Fixture::new();
-        let (native, root) = control(Some("enabled-paused"));
-        let mut probe = Probe::new("catalog-gate");
-        probe.configured = native.instance().clone();
-        probe.returned = probe.configured.clone();
-        let session = f.register(&probe, "settings", None).unwrap().session_ref;
-        let mut grants = session_grants(&session);
-        grants.push(Grant {
-            principal: PrincipalId("owner".into()),
-            resource: PrivateResource::Resource("humanstop:global".into()),
-            action: Action::Write,
-        });
-        let session = SessionRef(session);
-        let owner = identity("owner");
-        let authority = f.authority();
-        let (elapsed, stop, settings) = std::thread::scope(|scope| {
-            let update = scope.spawn(|| {
-                authority.update_codex_defaults(
-                    &owner,
-                    &grants,
-                    &session,
-                    native.instance(),
-                    &native,
-                    &TurnSettings {
-                        model: Some("newly-enabled".into()),
-                        ..Default::default()
-                    },
-                )
-            });
-            let until = Instant::now() + Duration::from_secs(2);
-            while !root.join("home/refresh-started").exists() {
-                assert!(
-                    Instant::now() < until,
-                    "the settings catalog read never started"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            let began = Instant::now();
-            let stop = authority.stop(&owner, &grants, "global", "fixture stop", "now");
-            let elapsed = began.elapsed();
-            fs::write(root.join("home/refresh-release"), "").unwrap();
-            (elapsed, stop, update.join().unwrap())
-        });
-        drop(native);
-        fs::remove_dir_all(&root).unwrap();
+        for blocked_rpc in ["model/list", "thread/read"] {
+            let f = Fixture::new();
+            let (native, root) =
+                control_with_timeout(Some("effort-enabled"), Duration::from_millis(1600));
+            let home = root.join("home");
+            let catalog = native.share_model_catalog();
+            assert_eq!(catalog.discover("codex")["source"], "live");
+            let marker = if blocked_rpc == "model/list" {
+                catalog.age_snapshot(Duration::from_secs(60));
+                fs::write(home.join("case"), "timeout").unwrap();
+                home.join("refresh-started")
+            } else {
+                fs::write(home.join("hang-second-read"), "").unwrap();
+                home.join("second-read-started")
+            };
 
-        eprintln!("global STOP during settings catalog read -> {stop:?} in {elapsed:?}");
-        assert!(elapsed < Duration::from_secs(1));
-        assert!(matches!(stop, Ok(StopDisposition::HeldBeforeHandoff)));
-        assert!(
-            authority
-                .human_stop_held(&owner, &grants, &session, &probe.configured)
-                .unwrap()
-        );
-        assert_eq!(settings.unwrap()["observed"]["model"], "newly-enabled");
+            let mut probe = Probe::new("catalog-gate");
+            probe.configured = native.instance().clone();
+            probe.returned = probe.configured.clone();
+            let session = f.register(&probe, "settings", None).unwrap().session_ref;
+            let mut grants = session_grants(&session);
+            grants.push(Grant {
+                principal: PrincipalId("owner".into()),
+                resource: PrivateResource::Resource("humanstop:global".into()),
+                action: Action::Write,
+            });
+            let session = SessionRef(session);
+            let owner = identity("owner");
+            let authority = f.authority();
+            let (elapsed, stop, settings) = std::thread::scope(|scope| {
+                let update = scope.spawn(|| {
+                    authority.update_codex_defaults(
+                        &owner,
+                        &grants,
+                        &session,
+                        native.instance(),
+                        &native,
+                        &TurnSettings {
+                            reasoning_effort: Some("high".into()),
+                            ..Default::default()
+                        },
+                    )
+                });
+                let until = Instant::now() + Duration::from_secs(2);
+                while !marker.exists() {
+                    assert!(Instant::now() < until, "{blocked_rpc} did not start");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let began = Instant::now();
+                let stop = authority.stop(&owner, &grants, "global", "fixture stop", "now");
+                (began.elapsed(), stop, update.join().unwrap())
+            });
+            let journal = fs::read_to_string(home.join("journal")).unwrap();
+            drop(native);
+            fs::remove_dir_all(&root).unwrap();
+
+            eprintln!("{blocked_rpc}: STOP {stop:?} in {elapsed:?}; update {settings:?}");
+            assert!(elapsed < Duration::from_secs(1), "{blocked_rpc}");
+            assert!(matches!(stop, Ok(StopDisposition::HeldBeforeHandoff)));
+            assert!(
+                authority
+                    .human_stop_held(&owner, &grants, &session, &probe.configured)
+                    .unwrap()
+            );
+            let refusal = settings.unwrap_err();
+            assert_eq!(refusal["effect"], "none");
+            assert_eq!(refusal["code"], "settings_update_deadline_elapsed");
+            assert!(
+                !journal
+                    .lines()
+                    .any(|rpc| rpc == "rpc thread/settings/update")
+            );
+        }
     }
 
     #[test]

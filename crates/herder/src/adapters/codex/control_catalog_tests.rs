@@ -15,6 +15,7 @@ pages = {
     "p2": [{"model": "gpt-6.1-terra"}],
 }
 started = 0
+thread_reads = 0
 for line in sys.stdin:
     request = json.loads(line)
     if "id" not in request:
@@ -31,6 +32,7 @@ for line in sys.stdin:
             continue
         cursor = params.get("cursor")
         if case == "timeout":
+            (home / "refresh-started").touch()
             continue
         if case == "slow" and cursor is None:
             time.sleep(3)
@@ -60,6 +62,10 @@ for line in sys.stdin:
         else:
             result = {"data": pages.get(cursor, []), "nextCursor": "p2" if cursor is None else None}
     elif method == "thread/read":
+        thread_reads += 1
+        if thread_reads == 2 and (home / "hang-second-read").exists():
+            (home / "second-read-started").touch()
+            continue
         result = {"thread": {"id": params["threadId"], "model": "gpt-6.1-terra"}}
     elif method == "thread/settings/update":
         settings = {"model": "gpt-6.1-terra", **params}
@@ -81,7 +87,10 @@ pub(crate) fn control(case: Option<&str>) -> (CodexControl, PathBuf) {
     control_with_timeout(case, Duration::from_secs(5))
 }
 
-fn control_with_timeout(case: Option<&str>, timeout: Duration) -> (CodexControl, PathBuf) {
+pub(crate) fn control_with_timeout(
+    case: Option<&str>,
+    timeout: Duration,
+) -> (CodexControl, PathBuf) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.tmp")

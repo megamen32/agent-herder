@@ -7,7 +7,7 @@ use herder::{
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 pub enum Source {
     OpenCode(OpenCodeConnection),
@@ -98,13 +98,11 @@ impl Reader {
         }
         let mut value = match self {
             Self::Codex(catalog) => {
-                let catalog = Arc::clone(catalog);
+                let worker = Arc::clone(catalog);
                 let harness = policy.harness.clone();
                 let deadline = tokio::time::Instant::now() + models::MODEL_TIMEOUT;
-                let (started, mut running) = tokio::sync::oneshot::channel();
                 let mut read = tokio::task::spawn_blocking(move || {
-                    let _ = started.send(());
-                    catalog.discover_until(&harness, deadline.into_std())
+                    worker.discover_until(&harness, deadline.into_std())
                 });
                 let unavailable = |reason: &str| {
                     models::catalog_reply(
@@ -118,13 +116,10 @@ impl Reader {
                 match tokio::time::timeout_at(deadline, &mut read).await {
                     Ok(Ok(reply)) => reply,
                     Ok(Err(_)) => unavailable("Codex catalog reader is unavailable"),
-                    // A running reader uses the same deadline and may have a cached reply.
-                    Err(_) if running.try_recv().is_ok() => read
-                        .await
-                        .unwrap_or_else(|_| unavailable("Codex catalog reader is unavailable")),
                     Err(_) => {
                         read.abort();
-                        unavailable("Model catalog timed out")
+                        // An elapsed deadline limits this call to the published snapshot.
+                        catalog.discover_until(&policy.harness, Instant::now())
                     }
                 }
             }

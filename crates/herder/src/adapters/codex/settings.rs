@@ -130,7 +130,16 @@ impl CodexControl {
                     json!({"threadId":thread,"includeTurns":false}),
                     deadline,
                 )
-                .map_err(|_| refusal("thread_unavailable"))?;
+                .map_err(|error| {
+                    if matches!(
+                        error,
+                        RpcError::DeadlineBeforeSend | RpcError::Timeout { .. }
+                    ) {
+                        refusal("settings_update_deadline_elapsed")
+                    } else {
+                        refusal("thread_unavailable")
+                    }
+                })?;
             if read["thread"]["id"] != thread {
                 return Err(refusal("thread_mismatch"));
             }
@@ -165,7 +174,11 @@ impl CodexControl {
         };
         let info = self
             .catalog
-            .listed_model_matching(model, deadline, |info| validate_options(info).is_ok())
+            .listed_model_matching(model, deadline, |info| validate_options(info).is_ok());
+        if remaining().is_zero() {
+            return Err(refusal("settings_update_deadline_elapsed"));
+        }
+        let info = info
             .map_err(|error| {
                 refusal(match error.as_ref() {
                     CodexReadError::Rpc(RpcError::MalformedResponse { .. }) => {
@@ -187,11 +200,6 @@ impl CodexControl {
             params["serviceTier"] = json!(tier);
         }
         let unknown = || json!({"code":"settings_update_unconfirmed","effect":"unknown"});
-        if remaining().is_zero() {
-            return Err(refusal("settings_update_deadline_elapsed"));
-        }
-        // Catalog I/O must not delay STOP from acquiring the authority gate.
-        let _gate = acquire_gate()?;
         let mut state = lock()?;
         let connection = &mut state.connection;
         // An implicit model can change while the control lock is released.
@@ -200,6 +208,8 @@ impl CodexControl {
         {
             return Err(refusal("current_model_changed"));
         }
+        // Keep the control lock from revalidation through the update.
+        let _gate = acquire_gate()?;
         connection.discard_thread_settings_notifications(thread);
         connection
             .request_until("thread/settings/update", params, deadline)

@@ -181,7 +181,7 @@ async fn discover_returns_the_same_snapshot_after_failure_and_timeout() {
 }
 
 #[test]
-fn third_review_discovery_deadline_includes_blocking_queue_time() {
+fn queued_discovery_returns_snapshot_at_outer_deadline() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .max_blocking_threads(1)
@@ -217,12 +217,12 @@ fn third_review_discovery_deadline_includes_blocking_queue_time() {
 
     eprintln!("warm discovery with a saturated pool -> {result:?} after {elapsed:?}");
     let result = result.expect("discovery must answer on its own 2.5-second deadline");
-    assert_eq!(result["source"], "unavailable");
-    assert_eq!(result["error"], "Model catalog timed out");
+    assert_eq!(result["source"], "cached");
+    assert_eq!(result["defaultModel"], "gpt-6.2-astra");
 }
 
 #[tokio::test]
-async fn fifth_pass_discovery_deadline_returns_five_minute_old_snapshot() {
+async fn running_discovery_returns_snapshot_at_outer_deadline() {
     let (instance, policy, root) = fixture();
     let catalog = Arc::new(CodexModelCatalog::new(instance, Duration::from_secs(20)));
     let models = Reader::Codex(Arc::clone(&catalog));
@@ -232,19 +232,33 @@ async fn fifth_pass_discovery_deadline_returns_five_minute_old_snapshot() {
     catalog.age_snapshot(Duration::from_secs(300));
     std::fs::write(root.join("home/case"), "timeout").unwrap();
 
+    let reader = Arc::clone(&catalog);
+    let marker = root.join("home/refresh-started");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let stalled = std::thread::spawn(move || {
+        let until = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() {
+            assert!(Instant::now() < until, "the running reader must refresh");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        reader.with_refresh_outcome_locked(|| {
+            let _ = held.recv_timeout(Duration::from_secs(4));
+        });
+    });
+
     let began = Instant::now();
-    let actual = tokio::time::timeout(Duration::from_millis(3500), discover(&models, &policy))
-        .await
-        .expect("discovery must answer at its own deadline");
+    let actual =
+        tokio::time::timeout(Duration::from_millis(2900), discover(&models, &policy)).await;
     let elapsed = began.elapsed();
-    let started = root.join("home/refresh-started").exists();
+    drop(release);
+    stalled.join().unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 
+    let actual = actual.expect("discovery must answer while the worker is still stalled");
     eprintln!(
         "silent catalog at {elapsed:?} -> source={}, models={}",
         actual["source"], actual["models"]
     );
-    assert!(started, "discovery must attempt a refresh");
     assert!(elapsed >= models::MODEL_TIMEOUT);
     assert_eq!(actual, expected);
 }

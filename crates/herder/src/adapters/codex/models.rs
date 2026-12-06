@@ -47,7 +47,6 @@ impl Refresh {
             .unwrap();
         outcome
             .as_ref()
-            .filter(|_| Instant::now() < deadline)
             .cloned()
             .unwrap_or_else(|| Err(CodexReadError::ModelCatalog("deadline elapsed").into()))
     }
@@ -82,23 +81,22 @@ impl CodexModelCatalog {
         accepts: impl Fn(&Snapshot) -> bool,
     ) -> Result<(Arc<Snapshot>, bool), Arc<CodexReadError>> {
         let mut state = self.state.lock().unwrap();
-        let last_good = state.last_good.clone();
-        let reusable_snapshot = |age| {
-            last_good
-                .as_ref()
+        let reusable_snapshot = |snapshot: Option<&Arc<Snapshot>>, age| {
+            snapshot
                 .filter(|snapshot| snapshot.read_at.elapsed() < age && accepts(snapshot))
                 .cloned()
         };
-        let fallback = |error| {
-            reusable_snapshot(SNAPSHOT_MAX_AGE)
+        let fallback = |snapshot, error| {
+            reusable_snapshot(snapshot, SNAPSHOT_MAX_AGE)
                 .map(|snapshot| (snapshot, true))
                 .ok_or(error)
         };
+        let deadline_error = || CodexReadError::ModelCatalog("deadline elapsed").into();
         if Instant::now() >= deadline {
-            return fallback(CodexReadError::ModelCatalog("deadline elapsed").into());
+            return fallback(state.last_good.as_ref(), deadline_error());
         }
         // A snapshot can only satisfy a positive lookup.
-        if let Some(snapshot) = reusable_snapshot(SNAPSHOT_FRESH_AGE) {
+        if let Some(snapshot) = reusable_snapshot(state.last_good.as_ref(), SNAPSHOT_FRESH_AGE) {
             return Ok((snapshot, true));
         }
         let refresh = if let Some(refresh) = &state.refresh {
@@ -125,21 +123,36 @@ impl CodexModelCatalog {
         drop(state);
 
         // Each caller can leave independently while the shared read continues.
-        match refresh.wait(deadline) {
-            Ok(snapshot) => Ok((snapshot, false)),
-            Err(error) => fallback(error),
+        let outcome = refresh.wait(deadline);
+        let state = self.state.lock().unwrap();
+        let latest = state.last_good.as_ref();
+        if let Ok(snapshot) = &outcome
+            && snapshot.read_at <= deadline
+            && snapshot.read_at.elapsed() < SNAPSHOT_FRESH_AGE
+            && latest.is_some_and(|latest| Arc::ptr_eq(latest, snapshot))
+        {
+            return Ok((Arc::clone(snapshot), false));
         }
+        // A timed-out waiter must never fall back to a replaced snapshot.
+        fallback(latest, outcome.err().unwrap_or_else(deadline_error))
     }
 
     fn complete_refresh(&self, refresh: Arc<Refresh>, deadline: Instant) {
         let mut connection = self.state.lock().unwrap().connection.take();
-        let outcome = self.refresh(&mut connection, deadline).map_err(Arc::new);
+        let rows = self.refresh(&mut connection, deadline);
+        let mut published = refresh.outcome.lock().unwrap();
         let mut state = self.state.lock().unwrap();
         state.connection = connection;
-        if let Ok(snapshot) = &outcome {
-            state.last_good = Some(Arc::clone(snapshot));
-        }
-        *refresh.outcome.lock().unwrap() = Some(outcome);
+        let outcome = rows.map_err(Arc::new).map(|rows| {
+            let snapshot = Arc::new(Snapshot {
+                rows,
+                read_at: Instant::now(),
+                observed_at: SystemTime::now(),
+            });
+            state.last_good = Some(Arc::clone(&snapshot));
+            snapshot
+        });
+        *published = Some(outcome);
         state.refresh = None;
         refresh.ready.notify_all();
     }
@@ -148,7 +161,7 @@ impl CodexModelCatalog {
         &self,
         slot: &mut Option<CodexConnection>,
         deadline: Instant,
-    ) -> Result<Arc<Snapshot>, CodexReadError> {
+    ) -> Result<Vec<Value>, CodexReadError> {
         if slot.as_mut().is_none_or(CodexConnection::unavailable) {
             *slot = Some(open_connection(
                 &self.instance,
@@ -167,11 +180,7 @@ impl CodexModelCatalog {
         if rows.is_empty() {
             return Err(CodexReadError::ModelCatalog("contains no visible models"));
         }
-        Ok(Arc::new(Snapshot {
-            rows,
-            read_at: Instant::now(),
-            observed_at: SystemTime::now(),
-        }))
+        Ok(rows)
     }
 
     #[cfg(test)]
@@ -180,6 +189,13 @@ impl CodexModelCatalog {
         Arc::get_mut(state.last_good.as_mut().unwrap())
             .unwrap()
             .read_at -= age;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_refresh_outcome_locked(&self, hold: impl FnOnce()) {
+        let refresh = self.state.lock().unwrap().refresh.clone().unwrap();
+        let _outcome = refresh.outcome.lock().unwrap();
+        hold();
     }
 
     pub(crate) fn listed_model(
@@ -335,6 +351,60 @@ mod tests {
         assert!(pages(|_| Ok(json!({"data":[],"nextCursor":"loop"}))).is_err());
         assert!(pages(|_| Ok(json!({"nextCursor":"loop"}))).is_err());
         assert!(pages(|_| Ok(json!(123))).is_err());
+    }
+
+    #[test]
+    fn late_waiter_uses_catalog_published_before_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = Arc::new(CodexModelCatalog::new(
+            CodexInstance {
+                instance_id: "late-waiter".into(),
+                executable: "/unused".into(),
+                code_home: root.path().join("missing-profile"),
+                cwd: "/unused".into(),
+                socket_path: None,
+            },
+            MODEL_TIMEOUT,
+        ));
+        let snapshot = |model, read_at| {
+            Arc::new(Snapshot {
+                rows: vec![json!({"model": model})],
+                read_at,
+                observed_at: SystemTime::now(),
+            })
+        };
+        let refresh = Arc::new(Refresh::default());
+        {
+            let mut state = catalog.state.lock().unwrap();
+            state.last_good = Some(snapshot("removed", Instant::now() - SNAPSHOT_FRESH_AGE));
+            state.refresh = Some(Arc::clone(&refresh));
+        }
+        let mut outcome = refresh.outcome.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let result = std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| catalog.listed_model("removed", deadline));
+            while Arc::strong_count(&refresh) < 3 {
+                assert!(Instant::now() < deadline, "waiter did not join the refresh");
+                std::thread::yield_now();
+            }
+            {
+                let mut state = catalog.state.lock().unwrap();
+                let read_at = Instant::now();
+                assert!(read_at < deadline);
+                let current = snapshot("replacement", read_at);
+                state.last_good = Some(Arc::clone(&current));
+                state.refresh = None;
+                *outcome = Some(Ok(current));
+                refresh.ready.notify_all();
+            }
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
+            );
+            drop(outcome);
+            waiter.join().unwrap()
+        });
+        eprintln!("late waiter for removed model -> {result:?}");
+        assert_eq!(result.unwrap(), None);
     }
 
     #[test]
