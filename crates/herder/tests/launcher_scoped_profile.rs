@@ -634,6 +634,181 @@ fn workflow_terminal_native_status_fails_the_step() {
     }
 }
 
+fn review_workflow_owner(f: &Fixture, fixture_rpc: &str) -> FixtureChild {
+    let profile = codex_fixture_profile(f, "fake-thread");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let fake = f.root.join("fake-codex");
+    let script = fs::read_to_string(&fake).unwrap();
+    // Insert the test RPC cases ahead of the generic thread read.
+    assert!(script.contains(" elif m=='thread/read':"));
+    fs::write(
+        &fake,
+        script.replace(
+            " elif m=='thread/read':",
+            &format!("{fixture_rpc} elif m=='thread/read':"),
+        ),
+    )
+    .unwrap();
+    let leases = f.root.join("leases");
+    fs::create_dir(&leases).unwrap();
+    FixtureChild(
+        Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &f.root)
+            .env("TMPDIR", std::env::temp_dir())
+            .env("HERDER_LEASE_DIR", leases)
+            .arg("--trusted-owner-profile")
+            .arg(&f.profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    )
+}
+
+fn review_waiting_ask(
+    f: &Fixture,
+    child_id: &str,
+) -> (herder::application::automation_jobs::JobRegistry, String) {
+    use herder::{
+        application::automation_jobs::{JobRegistry, JobState},
+        workflows::WorkflowApplication,
+    };
+    use serde_json::json;
+
+    let jobs = JobRegistry::open(WorkflowApplication::workflow_jobs_path(&f.db)).unwrap();
+    let job = jobs.start("workflow", child_id, None).unwrap();
+    jobs.update(&job.id, |job| {
+        job.state = JobState::Waiting;
+        job.result = Some(json!({
+            "source": "async function main() { return await agent('codex','test').ask('hello'); }",
+            "journal": {},
+            "pending": [{"key":"0:agent.ask","kind":"agent.ask","args":{}}],
+            "dispatch": {"0:agent.ask":{"dispatched":true,"native_session_id":child_id,"attempts":1}}
+        }));
+    }).unwrap();
+    (jobs, job.id)
+}
+
+#[test]
+fn review_workflow_reads_not_loaded_child_history_on_owner_restart() {
+    use herder::application::automation_jobs::JobState;
+    use serde_json::json;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let f = Fixture::new();
+    let (jobs, id) = review_waiting_ask(&f, "cold-child");
+    let mut child = review_workflow_owner(
+        &f,
+        r#" elif p.get('threadId')=='cold-child' and m=='thread/read':
+  v={'thread':{'id':'cold-child','status':{'type':'notLoaded'}}}
+ elif p.get('threadId')=='cold-child' and m=='thread/goal/get':
+  v={'goal':None}
+ elif p.get('threadId')=='cold-child' and m=='thread/items/list':
+  v={'data':[{'turnId':'completed-turn','item':{'id':'answer','type':'agentMessage','text':'persisted answer'}}]}
+"#,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let saved = loop {
+        let saved = jobs.get(&id).unwrap().unwrap();
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "isolated owner exited"
+        );
+        if saved.state.terminal() || Instant::now() >= deadline {
+            break saved;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        saved.state,
+        JobState::Completed,
+        "notLoaded child left its workflow unresolved"
+    );
+    assert_eq!(saved.result, Some(json!("persisted answer")));
+}
+
+#[test]
+fn review_session_messages_finish_while_workflow_history_is_blocked() {
+    use serde_json::json;
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    let f = Fixture::new();
+    let mut child = review_workflow_owner(
+        &f,
+        r#" elif p.get('threadId')=='slow-child' and m=='thread/read':
+  v={'thread':{'id':'slow-child','status':{'type':'idle'}}}
+ elif p.get('threadId')=='slow-child' and m=='thread/items/list':
+  import time
+  open(os.path.join(home,'history-blocked'),'w').close()
+  deadline=time.monotonic()+10
+  while not os.path.exists(os.path.join(home,'release-history')) and time.monotonic()<deadline: time.sleep(0.01)
+  v={'data':[{'turnId':'completed-turn','item':{'id':'answer','type':'agentMessage','text':'slow answer'}}]}
+"#,
+    );
+    let mut meta = recovery_client_meta();
+    meta["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+    let created = opencode_fixture_rpc(
+        &mut child.0,
+        "tools/call",
+        json!({
+            "_meta":meta,"name":"create","arguments":{
+                "action":"create","instance_ref":"codex-test","prompt":"unique test prompt","request_key":"messages"
+            }
+        }),
+    );
+    assert_eq!(created["resultType"], "task", "{created}");
+    let db = Connection::open(&f.db).unwrap();
+    let session: String = db
+        .query_row("SELECT session_ref FROM session_bindings", [], |r| r.get(0))
+        .unwrap();
+
+    let (_jobs, _id) = review_waiting_ask(&f, "slow-child");
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while !f.root.join("history-blocked").exists() {
+        assert!(
+            child.0.try_wait().unwrap().is_none(),
+            "isolated owner exited"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "workflow never entered its history read"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let response = call_opencode_fixture(
+                &mut child.0,
+                "session",
+                json!({
+                    "action":"messages","session_ref":session,
+                }),
+            );
+            send.send(response).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(3));
+        fs::write(f.root.join("release-history"), "").unwrap();
+        let response = result.expect("session messages waited on the workflow history read");
+        assert_eq!(
+            response["page"]["messages"][0]["text"],
+            "unique test prompt"
+        );
+    });
+}
+
 #[test]
 fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     use std::io::{BufRead, BufReader, Write};
@@ -1122,7 +1297,11 @@ fn opencode_fixture_rpc(
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
-    params["_meta"] = recovery_client_meta();
+    params
+        .as_object_mut()
+        .unwrap()
+        .entry("_meta")
+        .or_insert_with(recovery_client_meta);
     if method == "tasks/get" {
         params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
             json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});

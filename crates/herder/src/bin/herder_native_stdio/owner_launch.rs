@@ -6,7 +6,7 @@ use herder::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
-        read::{CodexReader, QuotaConfigReader},
+        read::{CodexReader, ItemSortDirection, NativeMessageRole, QuotaConfigReader},
     },
     application::automation_jobs::JobRegistry,
     application::{
@@ -571,7 +571,8 @@ struct OwnerNativeReader {
 
 struct CodexWorkflowReader {
     control: Arc<Control>,
-    messages: Arc<Mutex<CodexReader>>,
+    process: CodexInstance,
+    timeout: Duration,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
@@ -593,35 +594,38 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             }
         };
         let status = thread["status"]["type"].as_str().unwrap_or_default();
-        // A cold thread can be reported as not loaded even when it is missing.
-        if status == "notLoaded" && control.confirms_missing_recovery_thread(native_session_id) {
-            return Err(WorkflowCompletionError::Terminal(format!(
-                "thread not found: {native_session_id}"
-            )));
-        }
         if matches!(status, "failed" | "error" | "systemError") {
             return Err(WorkflowCompletionError::Terminal(format!(
                 "Codex turn reported an error ({status})"
             )));
         }
-        if !matches!(status, "idle" | "completed" | "finished") {
+        if !matches!(status, "idle" | "completed" | "finished" | "notLoaded") {
             return Ok(None);
         }
-        let mut messages = self
-            .messages
-            .lock()
-            .map_err(|_| WorkflowCompletionError::Retryable("Codex reader unavailable".into()))?;
-        let page = messages
-            .list_messages(native_session_id, None, 200)
-            .map_err(|error| WorkflowCompletionError::Retryable(error.to_string()))?;
-        Ok(page.data.into_iter().rev().find_map(|message| {
-            matches!(
-                message.role,
-                herder::adapters::codex::read::NativeMessageRole::Assistant
-            )
-            .then_some(message.text)
-            .flatten()
-        }))
+
+        // History uses an independent connection so session_messages can keep reading.
+        let answer = CodexReader::open_for_messages(self.process.clone(), self.timeout)
+            .and_then(|mut reader| {
+                reader.list_messages_in_order(native_session_id, None, 200, ItemSortDirection::Desc)
+            })
+            .map(|page| {
+                page.data.into_iter().find_map(|message| {
+                    (message.role == NativeMessageRole::Assistant)
+                        .then_some(message.text)
+                        .flatten()
+                })
+            })
+            .map_err(|error| WorkflowCompletionError::Retryable(error.to_string()));
+        // An unloaded thread's persisted answer takes precedence over the live probe.
+        if status == "notLoaded"
+            && !matches!(&answer, Ok(Some(_)))
+            && control.confirms_missing_recovery_thread(native_session_id)
+        {
+            return Err(WorkflowCompletionError::Terminal(format!(
+                "thread not found: {native_session_id}"
+            )));
+        }
+        answer
     }
 }
 #[cfg(test)]
@@ -1295,6 +1299,7 @@ fn build_owner(
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
     let catalog_process = process.clone();
+    let workflow_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
             process,
@@ -1473,7 +1478,8 @@ fn build_owner(
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
                 control: control.clone(),
-                messages: messages.clone(),
+                process: workflow_process,
+                timeout,
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),

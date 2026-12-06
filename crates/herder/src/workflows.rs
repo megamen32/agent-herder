@@ -714,9 +714,14 @@ struct DispatchIdentity {
     dispatched_at: Option<u64>,
 }
 
+struct CompletionSample {
+    started_at_ms: u64,
+    outcome: CompletionResult,
+}
+
 struct CompletionRead {
     dispatch: DispatchIdentity,
-    result: oneshot::Receiver<CompletionResult>,
+    result: oneshot::Receiver<CompletionSample>,
 }
 
 pub struct WorkflowApplication {
@@ -810,10 +815,10 @@ fn delivery_may_have_landed(result: &CallToolResult) -> bool {
 }
 
 /// The error a bounded `ask` attempt fails with once its child stays silent too long.
-fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
+fn ask_timeout(call: &PendingCall, dispatch: &Value, observed_at_ms: u64) -> Option<String> {
     let timeout = call.args["timeout_ms"].as_u64()?;
     let started = dispatch["dispatched_at"].as_u64()?;
-    (unix_ms().saturating_sub(started) > timeout)
+    (observed_at_ms.saturating_sub(started) > timeout)
         .then(|| format!("timeout: no answer within {timeout} ms"))
 }
 
@@ -946,7 +951,7 @@ impl WorkflowApplication {
         job_id: &str,
         call_key: &str,
         dispatch: DispatchIdentity,
-    ) -> Option<CompletionResult> {
+    ) -> Option<CompletionSample> {
         let mut reads = self.completion_reads.lock().expect("workflow reads lock");
         let calls = reads.entry(job_id.to_owned()).or_default();
         if let Some(read) = calls.get_mut(call_key)
@@ -973,7 +978,12 @@ impl WorkflowApplication {
         );
         let reader = Arc::clone(&host.reader);
         tokio::task::spawn_blocking(move || {
-            let _ = send.send(reader.completion(&native_session_id));
+            let started_at_ms = unix_ms();
+            let outcome = reader.completion(&native_session_id);
+            let _ = send.send(CompletionSample {
+                started_at_ms,
+                outcome,
+            });
         });
         None
     }
@@ -1038,7 +1048,7 @@ impl WorkflowApplication {
                             },
                         )
                     {
-                        let value = match completion {
+                        let value = match completion.outcome {
                             Ok(Some(answer)) => Some(JournalValue::Ok {
                                 ok: true,
                                 value: serde_json::from_str(&answer)
@@ -1048,8 +1058,8 @@ impl WorkflowApplication {
                                 Some(JournalValue::Err { ok: false, error })
                             }
                             Ok(None) | Err(WorkflowCompletionError::Retryable(_)) => {
-                                // A silent child may exceed the existing route deadline.
-                                ask_timeout(call, dispatch)
+                                // A read begun before the deadline can miss an on-time answer.
+                                ask_timeout(call, dispatch, completion.started_at_ms)
                                     .map(|error| JournalValue::Err { ok: false, error })
                             }
                         };
@@ -1061,8 +1071,9 @@ impl WorkflowApplication {
                                 source.to_owned(),
                                 completed,
                                 |current| {
-                                    current.result.as_ref().is_some_and(|result| {
-                                        &result["dispatch"][&call.key] == dispatch
+                                    current.result.as_ref().is_some_and(|current| {
+                                        &current["dispatch"][&call.key] == dispatch
+                                            && current["journal"] == result["journal"]
                                     })
                                 },
                             );
@@ -1552,7 +1563,8 @@ impl WorkflowApplication {
         let (id, source, journal, call) =
             (id.to_owned(), source.to_owned(), journal.clone(), call.clone());
         let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
-        let timeout = ask_timeout(&call, dispatch);
+        let timeout = ask_timeout(&call, dispatch, unix_ms());
+        let expected_dispatch = dispatch.clone();
         tokio::spawn(async move {
             let read = |request| {
                 let fleet = Arc::clone(&fleet);
@@ -1589,9 +1601,15 @@ impl WorkflowApplication {
             };
             match settled {
                 Some(value) => {
+                    let expected_journal = json!(journal);
                     let mut next = journal;
                     next.insert(call.key.clone(), value);
-                    application.spawn_advance(id, source, next);
+                    application.spawn_advance_if(id, source, next, |current| {
+                        current.result.as_ref().is_some_and(|result| {
+                            result["journal"] == expected_journal
+                                && result["dispatch"][&call.key] == expected_dispatch
+                        })
+                    });
                 }
                 None => tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await,
             }
@@ -3245,6 +3263,174 @@ mod tests {
                 .contains("thread not found: lost-child"),
             "{failed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn review_remote_poll_preserves_parallel_local_answer() {
+        struct RemotePoll {
+            started: tokio::sync::Notify,
+            release: tokio::sync::Notify,
+        }
+        impl ApplicationPort for RemotePoll {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let result = match request {
+                        catalog::Request::Session(catalog::Session::Status { .. }) => {
+                            self.started.notify_one();
+                            self.release.notified().await;
+                            json!({"status":"completed"})
+                        }
+                        catalog::Request::Session(catalog::Session::Messages { .. }) => {
+                            json!({"messages":[{"role":"assistant","created":unix_ms(),"text":"remote answer"}]})
+                        }
+                        _ => return None,
+                    };
+                    Some(CallToolResult::structured(result))
+                })
+            }
+        }
+
+        let fleet = Arc::new(RemotePoll {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        assert!(attach_fleet(fleet.clone()));
+        let directory = tempfile::tempdir().unwrap();
+        let application = ask_host(directory.path(), NoCompletion);
+        let source = "async function main() { return await Promise.all([agent('codex','test').ask('local'), agent('codex','test').ask('remote')]); }";
+        let job = suspend_ask(&application, "parallel", source).await;
+        let result = job.result.unwrap();
+        let local = result["pending"][0]["key"].as_str().unwrap();
+        let remote = result["pending"][1]["key"].as_str().unwrap();
+        let dispatch = json!({"dispatched":true,"remote":true,"session_ref":"remote-child"});
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["dispatch"][remote] = dispatch.clone();
+            })
+            .unwrap();
+        let pending: PendingCall = serde_json::from_value(result["pending"][1].clone()).unwrap();
+        application.poll_remote(&job.id, source, &Journal::new(), &pending, &dispatch);
+        tokio::time::timeout(Duration::from_secs(3), fleet.started.notified())
+            .await
+            .unwrap();
+
+        let journal = Journal::from([(
+            local.to_owned(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!("local answer"),
+            },
+        )]);
+        application
+            .advance(job.id.clone(), source.into(), journal.clone())
+            .await;
+        let waiting = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(waiting.state, JobState::Waiting);
+        assert_eq!(waiting.result.unwrap()["journal"], json!(journal));
+        fleet.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !application.inflight.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let waiting = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(
+            waiting.state,
+            JobState::Waiting,
+            "a stale remote poll claimed the newer journal"
+        );
+        assert_eq!(waiting.result.unwrap()["journal"], json!(journal));
+
+        fleet.release.notify_one();
+        application.poll_remote(&job.id, source, &journal, &pending, &dispatch);
+        let done = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let saved = application.jobs.get(&job.id).unwrap().unwrap();
+                if saved.state.terminal() {
+                    break saved;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done.state, JobState::Completed);
+        assert_eq!(done.result, Some(json!(["local answer", "remote answer"])));
+    }
+
+    #[tokio::test]
+    async fn review_delayed_active_read_does_not_time_out_a_buffered_answer() {
+        struct Child(Arc<std::sync::atomic::AtomicBool>);
+        impl WorkflowCompletionReader for Child {
+            fn completion(&self, _: &str) -> CompletionResult {
+                Ok(self.0.load(Ordering::SeqCst).then(|| "on time".into()))
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let application = ask_host(directory.path(), Child(answered.clone()));
+        let job = suspend_ask(&application, "deadline", ASK_SOURCE).await;
+        mark_child_dispatched(&application, &job);
+        let result = job.result.unwrap();
+        let key = result["pending"][0]["key"].as_str().unwrap();
+        let started = unix_ms();
+        let timeout_ms = 500;
+        application
+            .jobs
+            .update(&job.id, |job| {
+                let result = job.result.as_mut().unwrap();
+                result["pending"][0]["args"]["timeout_ms"] = json!(timeout_ms);
+                result["dispatch"][key]["dispatched_at"] = json!(started);
+            })
+            .unwrap();
+        application.tick();
+        tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            while application
+                .completion_reads
+                .lock()
+                .unwrap()
+                .get(&job.id)
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .result
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        answered.store(true, Ordering::SeqCst);
+        assert!(
+            unix_ms() < started + timeout_ms,
+            "the child must answer before the deadline"
+        );
+        // The child has an answer before the deadline, but the next tick is delayed.
+        tokio::time::sleep(Duration::from_millis(timeout_ms + 1)).await;
+
+        let done = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                application.tick();
+                let saved = application.jobs.get(&job.id).unwrap().unwrap();
+                if saved.state.terminal() {
+                    break saved;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!("on time")));
     }
 
     fn principal() -> ConnectionIdentity {

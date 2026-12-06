@@ -189,12 +189,22 @@ impl QuotaConfigReader {
 }
 impl CodexReader {
     pub fn open(instance: CodexInstance, timeout: Duration) -> Result<Self, CodexReadError> {
+        let mut reader = Self::open_for_messages(instance, timeout)?;
+        reader.refresh_before_first_message_read = true;
+        Ok(reader)
+    }
+
+    /// Open a fresh connection for immediate history reads.
+    pub fn open_for_messages(
+        instance: CodexInstance,
+        timeout: Duration,
+    ) -> Result<Self, CodexReadError> {
         let connection = open_connection(&instance, timeout, None)?;
         Ok(Self {
             connection,
             instance,
             timeout,
-            refresh_before_first_message_read: true,
+            refresh_before_first_message_read: false,
             receipt_cursors: HashMap::new(),
         })
     }
