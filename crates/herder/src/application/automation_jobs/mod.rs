@@ -235,29 +235,31 @@ impl JobRegistry {
     /// Reopen a job whose owner process exited before it completed. Callers
     /// must have their own idempotent recovery protocol before using this.
     pub fn resume_interrupted(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        self.update_allow_interrupted(id, |job| {
-            if job.state == JobState::Interrupted {
-                job.state = JobState::Waiting;
-                job.status_message = Some("job resumed after owner restart".into());
-            }
-        })
+        self.resume_interrupted_with(id, |_| {})
     }
 
-    fn update_allow_interrupted<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
-    where
-        F: FnOnce(&mut JobRecord),
-    {
+    pub(crate) fn resume_interrupted_with(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut JobRecord),
+    ) -> io::Result<Option<JobRecord>> {
         let (_guard, mut store) = self.load()?;
         let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
             return Ok(None);
         };
-        if job.state.terminal() && job.state != JobState::Interrupted {
+        if job.state != JobState::Interrupted {
             return Ok(Some(job.clone()));
         }
+        let owner = self.owner_file(id)?;
+        owner.try_lock().map_err(io::Error::from)?;
+        job.state = JobState::Waiting;
+        job.status_message = Some("job resumed after owner restart".into());
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
+        let mut owned = self.owned.lock().map_err(lock_error)?;
         self.persist(&store)?;
+        owned.insert(id.to_owned(), owner);
         Ok(Some(result))
     }
 
@@ -394,6 +396,11 @@ mod tests {
         let registry = JobRegistry::open(&path).unwrap();
         assert_eq!(
             registry.resume_interrupted(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        let observer = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            observer.get(&job.id).unwrap().unwrap().state,
             JobState::Waiting
         );
         registry

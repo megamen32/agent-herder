@@ -13,15 +13,19 @@ use crate::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
-use futures_util::stream::{self, StreamExt};
+use futures_util::{
+    FutureExt,
+    stream::{self, StreamExt},
+};
 use rmcp::model::CallToolResult;
 use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io,
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
@@ -703,7 +707,58 @@ pub struct WorkflowApplication {
     blocks: BlockRepository,
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
-    inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    inflight: Arc<Mutex<BTreeSet<String>>>,
+}
+
+struct WorkflowClaim {
+    active: Arc<Mutex<BTreeSet<String>>>,
+    key: String,
+}
+
+impl Drop for WorkflowClaim {
+    fn drop(&mut self) {
+        self.active
+            .lock()
+            .expect("workflow claims are not poisoned")
+            .remove(&self.key);
+    }
+}
+
+struct AdvanceClaim {
+    jobs: Arc<JobRegistry>,
+    id: String,
+    _active: WorkflowClaim,
+    failure: &'static str,
+}
+
+impl Drop for AdvanceClaim {
+    fn drop(&mut self) {
+        if let Ok(Some(job)) = self.jobs.get(&self.id)
+            && !matches!(job.state, JobState::Running | JobState::Cancelling)
+        {
+            return;
+        }
+        let result = self.jobs.update(&self.id, |job| match job.state {
+            JobState::Running => fail_run(job, self.failure),
+            JobState::Cancelling => {
+                job.state = JobState::Cancelled;
+                job.status_message = Some("workflow cancelled".into());
+            }
+            _ => {}
+        });
+        if let Err(error) = result {
+            eprintln!("[workflow {}] could not release advance: {error}", self.id);
+        }
+    }
+}
+
+fn fail_run(job: &mut JobRecord, reason: &str) {
+    job.state = JobState::Failed;
+    job.status_message = Some("workflow failed".into());
+    job.error = Some(reason.to_owned());
+    if let Some(result) = &mut job.result {
+        result["pending"] = json!([]);
+    }
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
@@ -787,12 +842,21 @@ fn delivery_may_have_landed(result: &CallToolResult) -> bool {
     matches!(code, Some("outcome_unknown" | "idempotency_conflict"))
 }
 
+const COMPLETION_READ_LIMIT: Duration = Duration::from_secs(45);
+const WORKFLOW_TASK_LIMIT: Duration = Duration::from_secs(300);
+
+fn ask_deadline(call: &PendingCall, dispatch: &Value) -> Option<u64> {
+    Some(
+        dispatch["dispatched_at"]
+            .as_u64()?
+            .saturating_add(call.args["timeout_ms"].as_u64()?),
+    )
+}
+
 /// The error a bounded `ask` attempt fails with once its child stays silent too long.
 fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
-    let timeout = call.args["timeout_ms"].as_u64()?;
-    let started = dispatch["dispatched_at"].as_u64()?;
-    (unix_ms().saturating_sub(started) > timeout)
-        .then(|| format!("timeout: no answer within {timeout} ms"))
+    (ask_deadline(call, dispatch)? <= unix_ms())
+        .then(|| format!("timeout: no answer within {} ms", call.args["timeout_ms"]))
 }
 
 pub struct WorkflowHost {
@@ -832,7 +896,7 @@ impl WorkflowApplication {
             blocks,
             jobs,
             host: None,
-            inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            inflight: Arc::new(Mutex::new(BTreeSet::new())),
         })
     }
 
@@ -921,160 +985,283 @@ impl WorkflowApplication {
             Ok(jobs) => jobs,
             Err(_) => return,
         };
-        for job in jobs {
+        for mut job in jobs {
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
                 continue;
             }
-            if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
-                continue;
+            if job.state == JobState::Interrupted {
+                match self.jobs.resume_interrupted_with(&job.id, |job| {
+                    let Some(dispatches) = job
+                        .result
+                        .as_mut()
+                        .and_then(|result| result["dispatch"].as_object_mut())
+                    else {
+                        return;
+                    };
+                    let deadline =
+                        unix_ms().saturating_add(COMPLETION_READ_LIMIT.as_millis() as u64);
+                    for dispatch in dispatches.values_mut() {
+                        if dispatch["dispatched"] == true
+                            && dispatch["remote"] != true
+                            && dispatch["owner_restart_deadline"].is_null()
+                        {
+                            dispatch["owner_restart_deadline"] = json!(deadline);
+                        }
+                    }
+                }) {
+                    Ok(Some(resumed)) => job = resumed,
+                    _ => {
+                        eprintln!("[workflow {}] failed to resume interrupted job", job.id);
+                        continue;
+                    }
+                }
             }
-            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
-            {
-                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
+            if job.state != JobState::Waiting {
                 continue;
             }
             let Some(result) = job.result.as_ref() else {
                 continue;
             };
-            let Some(source) = result["source"].as_str() else {
-                continue;
-            };
-            let journal: Journal = match serde_json::from_value(result["journal"].clone()) {
-                Ok(journal) => journal,
-                Err(_) => continue,
-            };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
-                if result["dispatch"][&call.key]["dispatched"] == json!(true)
-                    && result["dispatch"][&call.key]["remote"] == json!(true)
-                {
-                    self.poll_remote(&job.id, source, &journal, call, &result["dispatch"][&call.key]);
-                } else if result["dispatch"][&call.key]["dispatched"] == json!(true) {
-                    let Some(native_session_id) =
-                        result["dispatch"][&call.key]["native_session_id"].as_str()
-                    else {
-                        continue;
-                    };
-                    if let Some(host) = &self.host {
-                        match host.reader.completion(native_session_id) {
-                            Ok(Some(answer)) => {
-                                let mut completed = journal.clone();
-                                let value =
-                                    serde_json::from_str(&answer).unwrap_or(Value::String(answer));
-                                completed
-                                    .insert(call.key.clone(), JournalValue::Ok { ok: true, value });
-                                self.spawn_advance(job.id.clone(), source.to_owned(), completed);
-                            }
-                            Err(error) => {
-                                let mut failed = journal.clone();
-                                failed.insert(
-                                    call.key.clone(),
-                                    JournalValue::Err { ok: false, error },
-                                );
-                                self.spawn_advance(job.id.clone(), source.to_owned(), failed);
-                            }
-                            Ok(None) => {
-                                // `ask` route steps may bound an attempt; a silent
-                                // child then fails it so the next step can run.
-                                if let Some(error) =
-                                    ask_timeout(call, &result["dispatch"][&call.key])
-                                {
-                                    let mut failed = journal.clone();
-                                    failed.insert(
-                                        call.key.clone(),
-                                        JournalValue::Err { ok: false, error },
-                                    );
-                                    self.spawn_advance(job.id.clone(), source.to_owned(), failed);
-                                }
-                            }
-                        }
+                let dispatch = &result["dispatch"][&call.key];
+                if dispatch["dispatched"] == true {
+                    if dispatch["remote"] == true {
+                        self.poll_remote(&job.id, call, dispatch);
+                    } else {
+                        self.poll_local(&job.id, call, dispatch);
                     }
                 } else if let Some(host) = &self.host {
-                    if result["dispatch"][&call.key]["attempts"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        >= 5
-                    {
-                        let mut failed = journal.clone();
-                        let error = result["dispatch"][&call.key]["last_error"]
+                    if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
+                        let error = dispatch["last_error"]
                             .as_str()
                             .unwrap_or("agent dispatch failed")
                             .to_owned();
-                        failed.insert(call.key.clone(), JournalValue::Err { ok: false, error });
-                        self.spawn_advance(job.id.clone(), source.to_owned(), failed);
+                        self.resume_pending(&job.id, |pending, journal, _| {
+                            if !pending.iter().any(|entry| entry.key == call.key) {
+                                return false;
+                            }
+                            journal
+                                .insert(call.key.clone(), JournalValue::Err { ok: false, error });
+                            true
+                        });
+                        break;
+                    }
+                    let Some(claim) = self.claim(format!("dispatch:{}:{}", job.id, call.key))
+                    else {
+                        continue;
+                    };
+                    if !self.record_dispatch_attempt(&job.id, &call.key) {
                         continue;
                     }
-                    let inflight_key = format!("{}:{}", job.id, call.key);
-                    let mut inflight = self
-                        .inflight
-                        .lock()
-                        .expect("workflow dispatch state is not poisoned");
-                    if !inflight.contains_key(&inflight_key) {
-                        if !self.record_dispatch_attempt(&job.id, &call.key) {
-                            continue;
-                        }
-                        inflight.insert(inflight_key.clone(), job.id.clone());
-                        let application = self.clone_for_task();
-                        let source = source.to_owned();
-                        let journal = journal.clone();
-                        let pending = pending.clone();
-                        let call = call.clone();
-                        let host = Arc::clone(host);
-                        let job_id = job.id.clone();
-                        tokio::spawn(async move {
-                            application
-                                .dispatch_agent(job_id, source, journal, pending, call, host)
-                                .await;
-                            application
-                                .inflight
-                                .lock()
-                                .expect("workflow dispatch state is not poisoned")
-                                .remove(&inflight_key);
+                    let application = self.clone_for_task();
+                    let call = call.clone();
+                    let host = Arc::clone(host);
+                    let job_id = job.id.clone();
+                    tokio::spawn(async move {
+                        let _claim = claim;
+                        let dispatch =
+                            AssertUnwindSafe(application.dispatch_agent(&job_id, call, host));
+                        let failure = match tokio::time::timeout(
+                            WORKFLOW_TASK_LIMIT,
+                            dispatch.catch_unwind(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => return,
+                            Ok(Err(_)) => "ask dispatch stopped with an unconfirmed outcome",
+                            Err(_) => "ask dispatch timed out with an unconfirmed outcome",
+                        };
+                        let _ = application.jobs.update(&job_id, |job| {
+                            if job.state != JobState::Cancelling {
+                                fail_run(job, failure);
+                            }
                         });
-                    }
+                    });
                 }
             }
-            let due_at = result["due_at"].as_u64();
-            if due_at.is_some_and(|due| due <= unix_ms()) {
-                let mut next = journal;
-                for call in pending.iter().filter(|call| {
-                    call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
-                }) {
-                    next.insert(
-                        call.key.clone(),
-                        JournalValue::Ok {
-                            ok: true,
-                            value: Value::Null,
-                        },
-                    );
-                }
-                self.spawn_advance(job.id.clone(), source.to_owned(), next);
+            if result["due_at"]
+                .as_u64()
+                .is_some_and(|due| due <= unix_ms())
+            {
+                self.resume_pending(&job.id, |pending, journal, due_at| {
+                    if due_at.is_none_or(|due| due > unix_ms()) {
+                        return false;
+                    }
+                    let mut due = false;
+                    for call in pending.iter().filter(|call| {
+                        call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
+                    }) {
+                        journal.insert(
+                            call.key.clone(),
+                            JournalValue::Ok {
+                                ok: true,
+                                value: Value::Null,
+                            },
+                        );
+                        due = true;
+                    }
+                    due
+                });
             }
         }
     }
 
-    /// Claim a suspended run for exactly one advancing task; later ticks leave it alone.
+    fn claim(&self, key: String) -> Option<WorkflowClaim> {
+        self.inflight
+            .lock()
+            .expect("workflow claims are not poisoned")
+            .insert(key.clone())
+            .then(|| WorkflowClaim {
+                active: Arc::clone(&self.inflight),
+                key,
+            })
+    }
+
     fn spawn_advance(&self, id: String, source: String, journal: Journal) {
-        let mut claimed = false;
+        self.claim_advance(id, |_| Some((source, journal)));
+    }
+
+    fn resume_pending(
+        &self,
+        id: &str,
+        change: impl FnOnce(&[PendingCall], &mut Journal, Option<u64>) -> bool,
+    ) -> bool {
+        self.claim_advance(id.to_owned(), |job| {
+            let result = job.result.as_ref()?;
+            let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).ok()?;
+            let source = result["source"].as_str()?.to_owned();
+            let mut journal = serde_json::from_value(result["journal"].clone()).ok()?;
+            change(&pending, &mut journal, result["due_at"].as_u64()).then_some((source, journal))
+        })
+    }
+
+    /// The persisted running state and its in-memory claim cover one advancing task.
+    /// Returns false only when another advance still owns the claim.
+    fn claim_advance(
+        &self,
+        id: String,
+        prepare: impl FnOnce(&JobRecord) -> Option<(String, Journal)>,
+    ) -> bool {
+        let Some(active) = self.claim(format!("advance:{id}")) else {
+            return false;
+        };
+        let mut work = None;
         let result = self.jobs.update(&id, |job| {
-            if matches!(
-                job.state,
-                JobState::Queued | JobState::Waiting | JobState::Interrupted
-            ) {
+            if matches!(job.state, JobState::Queued | JobState::Waiting)
+                && let Some(prepared) = prepare(job)
+            {
                 job.state = JobState::Running;
                 job.status_message = Some("workflow running".into());
-                claimed = true;
+                work = Some(prepared);
             }
         });
-        if result.is_err() || !claimed {
-            return;
-        }
+        let (Ok(_), Some((source, journal))) = (result, work) else {
+            return true;
+        };
+        let mut claim = AdvanceClaim {
+            jobs: Arc::clone(&self.jobs),
+            id: id.clone(),
+            _active: active,
+            failure: "workflow advance exited without recording an outcome",
+        };
         let application = self.clone_for_task();
         tokio::spawn(async move {
-            application.advance(id, source, journal).await;
+            if tokio::time::timeout(
+                WORKFLOW_TASK_LIMIT,
+                application.advance(id, source, journal),
+            )
+            .await
+            .is_err()
+            {
+                claim.failure = "workflow advance timed out with an unconfirmed outcome";
+            }
+            drop(claim);
         });
+        true
+    }
+
+    fn poll_local(&self, id: &str, call: &PendingCall, dispatch: &Value) {
+        let Some(host) = &self.host else {
+            return;
+        };
+        let Some(claim) = self.claim(format!("poll:{id}:{}", call.key)) else {
+            return;
+        };
+        let application = self.clone_for_task();
+        let reader = Arc::clone(&host.reader);
+        let id = id.to_owned();
+        let call = call.clone();
+        let dispatch = dispatch.clone();
+        tokio::spawn(async move {
+            let _claim = claim;
+            let restart_deadline = dispatch["owner_restart_deadline"].as_u64();
+            let limit = ask_deadline(&call, &dispatch)
+                .into_iter()
+                .chain(restart_deadline)
+                .map(|deadline| Duration::from_millis(deadline.saturating_sub(unix_ms())))
+                .fold(COMPLETION_READ_LIMIT, Duration::min);
+            let outcome = if let Some(child) = dispatch["native_session_id"].as_str() {
+                let child = child.to_owned();
+                let mut read = tokio::task::spawn_blocking(move || reader.completion(&child));
+                match tokio::time::timeout(limit, &mut read).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(_)) => Err("child completion reader stopped unexpectedly".to_owned()),
+                    Err(_) => {
+                        // This cancels queued reads. A started synchronous read may outlive
+                        // its deadline, but its result can no longer advance the workflow.
+                        read.abort();
+                        Err(format!(
+                            "child completion read timed out after {} ms",
+                            limit.as_millis()
+                        ))
+                    }
+                }
+            } else {
+                Err("dispatched ask is missing its child session ID".to_owned())
+            };
+            let timeout = if restart_deadline.is_some_and(|deadline| deadline <= unix_ms()) {
+                Some("child did not complete after the workflow owner restarted".to_owned())
+            } else {
+                ask_timeout(&call, &dispatch)
+            };
+            application
+                .settle_ask(id, &call.key, outcome, timeout)
+                .await;
+        });
+    }
+
+    async fn settle_ask(
+        &self,
+        id: String,
+        key: &str,
+        outcome: Result<Option<String>, String>,
+        timeout: Option<String>,
+    ) {
+        let value = match outcome {
+            Ok(Some(answer)) => JournalValue::Ok {
+                ok: true,
+                value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
+            },
+            Err(error) => JournalValue::Err { ok: false, error },
+            Ok(None) => {
+                let Some(error) = timeout else { return };
+                JournalValue::Err { ok: false, error }
+            }
+        };
+        // A timer or sibling can advance while this read is out. Build on its
+        // latest journal once it yields, and never settle a call it discarded.
+        while !self.resume_pending(&id, |pending, journal, _| {
+            if !pending.iter().any(|call| call.key == key) {
+                return false;
+            }
+            journal.insert(key.to_owned(), value.clone());
+            true
+        }) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     fn is_cancelling(&self, id: &str) -> bool {
@@ -1172,7 +1359,15 @@ impl WorkflowApplication {
                 terminal_result["pending"] = json!([]);
                 job.result = Some(terminal_result);
             }
-            if let Some(result) = result {
+            let mut metadata = metadata;
+            if let Some(mut result) = result {
+                if job.state == JobState::Waiting
+                    && let Some(dispatch) =
+                        job.result.as_ref().and_then(|saved| saved.get("dispatch"))
+                {
+                    result["dispatch"] = dispatch.clone();
+                    metadata["dispatch"] = dispatch.clone();
+                }
                 job.result = Some(result);
             }
             job.metadata = Some(metadata);
@@ -1434,38 +1629,23 @@ impl WorkflowApplication {
     /// Poll a child session on another instance through the fleet port. One
     /// poll per call is in flight, and a silent child is asked again after
     /// `REMOTE_POLL_MS`.
-    fn poll_remote(
-        &self,
-        id: &str,
-        source: &str,
-        journal: &Journal,
-        call: &PendingCall,
-        dispatch: &Value,
-    ) {
+    fn poll_remote(&self, id: &str, call: &PendingCall, dispatch: &Value) {
         let (Some(fleet), Some(host)) = (FLEET.get(), self.host.as_ref()) else {
             return;
         };
         let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
             return;
         };
-        let inflight_key = format!("poll:{id}:{}", call.key);
-        {
-            let mut inflight = self
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned");
-            if inflight.contains_key(&inflight_key) {
-                return;
-            }
-            inflight.insert(inflight_key.clone(), id.to_owned());
-        }
+        let Some(claim) = self.claim(format!("poll:{id}:{}", call.key)) else {
+            return;
+        };
         let application = self.clone_for_task();
         let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
-        let (id, source, journal, call) =
-            (id.to_owned(), source.to_owned(), journal.clone(), call.clone());
+        let (id, key) = (id.to_owned(), call.key.clone());
         let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
-        let timeout = ask_timeout(&call, dispatch);
+        let timeout = ask_timeout(call, dispatch);
         tokio::spawn(async move {
+            let _claim = claim;
             let read = |request| {
                 let fleet = Arc::clone(&fleet);
                 let identity = host.identity.clone();
@@ -1477,57 +1657,37 @@ impl WorkflowApplication {
                         .unwrap_or(Value::Null)
                 }
             };
-            let status = read(catalog::Request::Session(catalog::Session::Status {
-                session_ref: session_ref.clone(),
-            }))
-            .await;
-            let outcome = if status.is_null() {
-                Ok(None)
-            } else {
-                let messages = read(catalog::Request::Session(catalog::Session::Messages {
+            let outcome = tokio::time::timeout(COMPLETION_READ_LIMIT, async {
+                let status = read(catalog::Request::Session(catalog::Session::Status {
                     session_ref: session_ref.clone(),
-                    cursor: None,
                 }))
                 .await;
-                remote_answer(&status, &messages, since)
-            };
-            let settled = match outcome {
-                Ok(Some(answer)) => Some(JournalValue::Ok {
-                    ok: true,
-                    value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
-                }),
-                Err(error) => Some(JournalValue::Err { ok: false, error }),
-                Ok(None) => timeout.map(|error| JournalValue::Err { ok: false, error }),
-            };
-            match settled {
-                Some(value) => {
-                    let mut next = journal;
-                    next.insert(call.key.clone(), value);
-                    application.spawn_advance(id, source, next);
+                if status.is_null() {
+                    Ok(None)
+                } else {
+                    let messages = read(catalog::Request::Session(catalog::Session::Messages {
+                        session_ref: session_ref.clone(),
+                        cursor: None,
+                    }))
+                    .await;
+                    remote_answer(&status, &messages, since)
                 }
-                None => tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await,
+            })
+            .await
+            .unwrap_or_else(|_| Err("remote child completion read timed out".into()));
+            if matches!(outcome, Ok(None)) && timeout.is_none() {
+                tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
+            } else {
+                application.settle_ask(id, &key, outcome, timeout).await;
             }
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&inflight_key);
         });
     }
 
-    async fn dispatch_agent(
-        &self,
-        id: String,
-        source: String,
-        journal: Journal,
-        pending: Vec<PendingCall>,
-        call: PendingCall,
-        host: Arc<WorkflowHost>,
-    ) {
+    async fn dispatch_agent(&self, id: &str, call: PendingCall, host: Arc<WorkflowHost>) {
         let args = &call.args;
         let dispatch = self
             .jobs
-            .get(&id)
+            .get(id)
             .ok()
             .flatten()
             .and_then(|job| job.result)
@@ -1545,7 +1705,7 @@ impl WorkflowApplication {
                 let error = format!(
                     "instance {instance} is not reachable from this workflow: no multi-owner fleet in this process"
                 );
-                self.record_dispatch_failure(&id, &source, &journal, &pending, &call, &error);
+                self.record_dispatch_failure(id, &call, &error);
                 return;
             }
         };
@@ -1571,25 +1731,11 @@ impl WorkflowApplication {
                     service_tier: None,
                 });
                 let Some(result) = create_port.call(&host.identity, request).await else {
-                    self.record_dispatch_failure(
-                        &id,
-                        &source,
-                        &journal,
-                        &pending,
-                        &call,
-                        "create session unsupported",
-                    );
+                    self.record_dispatch_failure(id, &call, "create session unsupported");
                     return;
                 };
                 let Some(mut content) = result.structured_content else {
-                    self.record_dispatch_failure(
-                        &id,
-                        &source,
-                        &journal,
-                        &pending,
-                        &call,
-                        "create session failed",
-                    );
+                    self.record_dispatch_failure(id, &call, "create session failed");
                     return;
                 };
                 let refused = result.is_error == Some(true);
@@ -1600,33 +1746,16 @@ impl WorkflowApplication {
                     && let Some(resolver) = &host.create_resolver
                 {
                     let Some(resolved) = resolver.resolve_create(task_id).await else {
-                        self.record_dispatch_failure(
-                            &id,
-                            &source,
-                            &journal,
-                            &pending,
-                            &call,
-                            "create session task unavailable",
-                        );
+                        self.record_dispatch_failure(id, &call, "create session task unavailable");
                         return;
                     };
                     if resolved.is_error == Some(true) {
-                        self.record_dispatch_failure(
-                            &id,
-                            &source,
-                            &journal,
-                            &pending,
-                            &call,
-                            "create session task failed",
-                        );
+                        self.record_dispatch_failure(id, &call, "create session task failed");
                         return;
                     }
                     let Some(resolved_content) = resolved.structured_content else {
                         self.record_dispatch_failure(
-                            &id,
-                            &source,
-                            &journal,
-                            &pending,
+                            id,
                             &call,
                             "create session task returned no result",
                         );
@@ -1639,16 +1768,9 @@ impl WorkflowApplication {
                     None => {
                         let error = create_error_text(&content)
                             .unwrap_or_else(|| "create session returned no session_ref".to_owned());
-                        self.record_dispatch_failure(
-                            &id,
-                            &source,
-                            &journal,
-                            &pending,
-                            &call,
-                            &error,
-                        );
+                        self.record_dispatch_failure(id, &call, &error);
                         if refused || create_effect_is_none(&content) {
-                            self.mark_dispatch_terminal(&id, &call.key);
+                            self.mark_dispatch_terminal(id, &call.key);
                         }
                         return;
                     }
@@ -1666,14 +1788,7 @@ impl WorkflowApplication {
             sender: None,
         });
         let Some(result) = deliver_port.call(&host.identity, deliver).await else {
-            self.record_dispatch_failure(
-                &id,
-                &source,
-                &journal,
-                &pending,
-                &call,
-                "deliver unsupported",
-            );
+            self.record_dispatch_failure(id, &call, "deliver unsupported");
             return;
         };
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
@@ -1685,7 +1800,7 @@ impl WorkflowApplication {
                     .map(Value::to_string)
                     .unwrap_or_default()
             );
-            self.record_dispatch_failure(&id, &source, &journal, &pending, &call, &error);
+            self.record_dispatch_failure(id, &call, &error);
             return;
         }
         let native_session_id = created_native_session_id.unwrap_or_else(|| {
@@ -1698,7 +1813,7 @@ impl WorkflowApplication {
                 .unwrap_or(&session_ref)
                 .to_owned()
         });
-        let _ = self.jobs.update(&id, |job| {
+        let _ = self.jobs.update(id, |job| {
             let mut result = job.result.clone().unwrap_or_else(|| json!({}));
             let attempts = result["dispatch"][&call.key]["attempts"]
                 .as_u64()
@@ -1713,32 +1828,19 @@ impl WorkflowApplication {
                 "instance": remote_instance,
             });
             job.result = Some(result);
-            job.state = JobState::Waiting;
         });
     }
 
-    fn record_dispatch_failure(
-        &self,
-        id: &str,
-        source: &str,
-        journal: &Journal,
-        pending: &[PendingCall],
-        call: &PendingCall,
-        error: &str,
-    ) {
+    fn record_dispatch_failure(&self, id: &str, call: &PendingCall, error: &str) {
         let _ = self.jobs.update(id, |job| {
             let mut result = job.result.clone().unwrap_or_else(|| json!({}));
             let attempts = result["dispatch"][&call.key]["attempts"]
                 .as_u64()
                 .unwrap_or(0);
-            result["source"] = json!(source);
-            result["journal"] = json!(journal);
-            result["pending"] = json!(pending);
             result["dispatch"][&call.key]["attempts"] = json!(attempts);
             result["dispatch"][&call.key]["last_error"] = json!(error);
             job.result = Some(result);
             job.status_message = Some(error.to_owned());
-            job.state = JobState::Waiting;
         });
         eprintln!("[workflow {id} {}] {error}", call.key);
     }
@@ -1756,7 +1858,19 @@ impl WorkflowApplication {
         if self
             .jobs
             .update(id, |job| {
-                let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+                if job.state != JobState::Waiting {
+                    return;
+                }
+                let Some(result) = &mut job.result else {
+                    return;
+                };
+                if result["dispatch"][key]["dispatched"] == true
+                    || !result["pending"]
+                        .as_array()
+                        .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
+                {
+                    return;
+                }
                 let attempts = result["dispatch"][key]["attempts"]
                     .as_u64()
                     .unwrap_or(0)
@@ -1764,7 +1878,6 @@ impl WorkflowApplication {
                 if attempts <= 5 {
                     result["dispatch"][key]["attempts"] = json!(attempts);
                     result["dispatch"][key]["dispatched"] = json!(false);
-                    job.result = Some(result);
                     accepted = true;
                 }
             })
@@ -2827,7 +2940,10 @@ mod tests {
         application
             .jobs
             .update(&job.id, |job| {
-                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+                job.state = JobState::Waiting;
+                job.result = Some(json!({
+                    "pending": [{"key": "0:agent.ask"}], "dispatch": {"0:agent.ask": {}},
+                }));
             })
             .unwrap();
         for _ in 0..5 {
@@ -2939,6 +3055,127 @@ mod tests {
         fn completion(&self, _: &str) -> Result<Option<String>, String> {
             Ok(None)
         }
+    }
+
+    struct BlockingCompletion(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl WorkflowCompletionReader for BlockingCompletion {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            // The watchdog bounds a RED run where tick itself enters this read.
+            let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            Ok(None)
+        }
+    }
+
+    struct FakeAskPort;
+
+    impl ApplicationPort for FakeAskPort {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(_) => Some(CallToolResult::structured(json!({
+                        "session_ref": "session:new-child", "address": {"native_session_id": "new-child"},
+                    }))),
+                    catalog::Request::Deliver(_) => {
+                        Some(CallToolResult::structured(json!({"outcome": "confirmed"})))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    fn blocking_host(directory: &Path) -> (WorkflowApplication, std::sync::mpsc::Sender<()>) {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut application = Arc::into_inner(hosted(directory, Arc::new(FakeAskPort))).unwrap();
+        Arc::get_mut(application.host.as_mut().unwrap())
+            .unwrap()
+            .reader = Arc::new(BlockingCompletion(Mutex::new(blocked)));
+        (application, release)
+    }
+
+    async fn suspend_ask(application: &WorkflowApplication, key: &str, source: &str) -> JobRecord {
+        let job = application.jobs.start("workflow", key, None).unwrap();
+        application
+            .advance(job.id.clone(), source.into(), Journal::new())
+            .await;
+        application.jobs.get(&job.id).unwrap().unwrap()
+    }
+
+    fn mark_child_dispatched(application: &WorkflowApplication, job: &JobRecord) {
+        application.jobs.update(&job.id, |job| {
+            let result = job.result.as_mut().unwrap();
+            let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+            result["dispatch"][key] = json!({
+                "dispatched": true, "native_session_id": "lost-child", "dispatched_at": unix_ms(),
+            });
+        }).unwrap();
+    }
+
+    #[tokio::test]
+    async fn workflow_tick_blocked_completion_does_not_stop_new_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (application, release) = blocking_host(directory.path());
+        let source = "async function main() { return await agent('codex', 'test').ask('hello'); }";
+        let old = suspend_ask(&application, "old", source).await;
+        mark_child_dispatched(&application, &old);
+        let new = suspend_ask(&application, "new", source).await;
+        let key = new.result.unwrap()["pending"][0]["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let started = std::time::Instant::now();
+        application.tick();
+        let dispatched = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let saved = application.jobs.get(&new.id).unwrap().unwrap();
+                if saved.result.unwrap()["dispatch"][&key]["dispatched"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        drop(release);
+        assert!(
+            dispatched.is_ok() && started.elapsed() < Duration::from_secs(2),
+            "a blocked completion read prevented the second run from dispatching by its deadline"
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_tick_lost_child_fails_after_read_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let old = suspend_ask(
+            &application,
+            "old",
+            "async function main() { return await ask('hello', {timeoutMs: 200}); }",
+        )
+        .await;
+        mark_child_dispatched(&application, &old);
+        drop(application);
+        let (application, release) = blocking_host(directory.path());
+        assert_eq!(
+            application.jobs.get(&old.id).unwrap().unwrap().state,
+            JobState::Interrupted
+        );
+        let started = std::time::Instant::now();
+        application.tick();
+        let done =
+            tokio::time::timeout(Duration::from_secs(2), terminal(&application, &old.id)).await;
+        drop(release);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the lost child did not fail within the completion read deadline"
+        );
+        let done = done.unwrap();
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().contains("completion read timed out"));
     }
 
     fn principal() -> ConnectionIdentity {
