@@ -87,10 +87,11 @@ def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[s
     if not args.release_proof:
         raise RuntimeError("--release-proof is required for promote")
     public_origin_args = ["--public-origin", args.public_origin] if args.public_origin else []
+    auth_config_args = ["--auth-config", str(args.auth_config)] if args.auth_config else []
     command = [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
             "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
             "--previous-sha", previous, "--port", str(args.port),
-            *public_origin_args,
+            *public_origin_args, *auth_config_args,
             "--restart-cmd", args.restart_cmd,
             *sum((["--trusted-owner-profile", str(profile)] for profile in (args.owner_profiles or DEFAULT_OWNER_PROFILES)), []),
             "--apply"]
@@ -163,6 +164,7 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--unit", default="agent-herder.service")
     root.add_argument("--port", type=int, default=18787)
     root.add_argument("--public-origin")
+    root.add_argument("--auth-config", type=Path)
     root.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
     root.add_argument("--release-proof", type=Path)
     root.add_argument("--codex-bin", default="")

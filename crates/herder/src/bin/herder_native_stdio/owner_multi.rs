@@ -28,6 +28,54 @@ mod owner_fleet;
 struct MultiOwner {
     bindings: Arc<Vec<BoundOwner>>,
 }
+
+/// Lets a workflow `ask` route step create, prompt and read a child session
+/// on any owner instance of this process. Each call runs through that
+/// owner's own server, limits and receipts, as the operator panel does.
+struct FleetPort {
+    bindings: std::sync::Weak<Vec<BoundOwner>>,
+}
+
+impl FleetPort {
+    fn attach(bindings: &Arc<Vec<BoundOwner>>) {
+        if bindings.len() > 1 {
+            herder::workflows::attach_fleet(Arc::new(Self {
+                bindings: Arc::downgrade(bindings),
+            }));
+        }
+    }
+}
+
+impl herder::mcp::transport::ApplicationPort for FleetPort {
+    fn call<'a>(
+        &'a self,
+        _identity: &'a herder::auth::identity::ConnectionIdentity,
+        request: herder::mcp::catalog::Request,
+    ) -> herder::mcp::transport::ApplicationFuture<'a> {
+        use herder::mcp::catalog::{Access, Create, Deliver, Dispatched, Request, Session};
+        Box::pin(async move {
+            let owner = MultiOwner {
+                bindings: self.bindings.upgrade()?,
+            };
+            let (binding, access) = match &request {
+                Request::Create(Create::Named { instance_ref, .. }) => {
+                    (owner.by_instance(instance_ref).ok()?, Access::Mutate)
+                }
+                Request::Deliver(Deliver::Session { session_ref, .. }) => {
+                    (owner.by_session(session_ref).ok()?, Access::Mutate)
+                }
+                Request::Session(
+                    Session::Status { session_ref } | Session::Messages { session_ref, .. },
+                ) => (owner.by_session(session_ref).ok()?, Access::Read),
+                _ => return None,
+            };
+            binding
+                .server
+                .panel_call(Dispatched { request, access })
+                .await
+        })
+    }
+}
 fn unavailable() -> ErrorData {
     ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None)
 }
@@ -120,24 +168,35 @@ impl MultiOwner {
             .unwrap_or_else(|| denied("session_unavailable")))
     }
 }
-impl ServerHandler for MultiOwner {
-    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        self.primary().server.get_tool(name)
+#[derive(Debug, PartialEq)]
+enum AwaitRoute {
+    Instance(String),
+    Session(String),
+    Workflow,
+}
+
+/// Where `wait action=await` must run: the owner of the awaited session or
+/// workflow run. Pure over the call arguments.
+fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<AwaitRoute> {
+    let args = args?;
+    if tool != "wait" || args.get("action").and_then(Value::as_str) != Some("await") {
+        return None;
     }
-    fn get_info(&self) -> ServerConfig {
-        self.primary().server.get_info()
+    let normalized = herder::mcp::await_turn::normalize_arguments(tool, Value::Object(args.clone()));
+    let target = normalized.get("target")?;
+    let text = |key: &str| target.get(key).and_then(Value::as_str).map(str::to_owned);
+    if let Some(instance) = text("instance_ref") {
+        return Some(AwaitRoute::Instance(instance));
     }
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        self.primary().server.supported_protocol_versions()
+    match target.get("kind").and_then(Value::as_str)? {
+        "session" => text("session_ref").map(AwaitRoute::Session),
+        "workflow_run" => Some(AwaitRoute::Workflow),
+        _ => None,
     }
-    async fn list_tools(
-        &self,
-        request: Option<PaginatedRequestParams>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        self.primary().server.list_tools(request, ctx).await
-    }
-    async fn call_tool(
+}
+
+impl MultiOwner {
+    async fn route_call(
         &self,
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
@@ -160,15 +219,29 @@ impl ServerHandler for MultiOwner {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
         let args = request.arguments.as_ref();
+        // `wait action=await` names its owner inside `target`, not at top level.
+        if let Some(route) = await_route(request.name.as_ref(), args) {
+            let binding = match route {
+                AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
+                AwaitRoute::Session(session) => self.by_session(&session).ok(),
+                AwaitRoute::Workflow => self.bindings.iter().find(|binding| {
+                    binding.adapter_available && serves_listing("workflow", &binding.harness)
+                }),
+            };
+            return match binding {
+                Some(binding) => binding.server.call_tool(request, ctx).await,
+                None => Ok(denied("instance_or_session_required")),
+            };
+        }
         let cloud_create = request.name.as_ref() == "create"
             && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("cloud");
         if self.bindings.len() == 1 || request.name.as_ref() == "accounts" || cloud_create {
             return self.primary().server.call_tool(request, ctx).await;
         }
         let queue = request.name.as_ref() == "session"
-            && args
-                .and_then(|a| a.get("action"))
-                .is_some_and(|action| matches!(action.as_str(), Some("queue_get" | "queue_resume")));
+            && args.and_then(|a| a.get("action")).is_some_and(|action| {
+                matches!(action.as_str(), Some("queue_get" | "queue_resume"))
+            });
         if queue || request.name.as_ref() == "export" {
             let Some(id) = args
                 .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
@@ -518,6 +591,30 @@ impl ServerHandler for MultiOwner {
                     || args.is_some_and(|a| {
                         a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
                     }));
+        // Instance-scoped listings without instance_ref go to the bindings that
+        // serve the tool. One candidate answers; several stay an explicit error.
+        if is_instance_scoped_listing(request.name.as_ref()) {
+            let candidates: Vec<_> = self
+                .bindings
+                .iter()
+                .filter(|binding| {
+                    binding.adapter_available
+                        && serves_listing(request.name.as_ref(), &binding.harness)
+                })
+                .collect();
+            return match candidates.as_slice() {
+                [one] => one.server.call_tool(request, ctx).await,
+                [] => Ok(denied("instance_or_session_required")),
+                _ => Ok(CallToolResult::structured_error(json!({
+                    "code":"instance_or_session_required","effect":"none",
+                    "message":"Several instances serve this listing; pass instance_ref.",
+                    "candidates":candidates.iter().map(|binding| json!({
+                        "instance_ref":binding.instance.instance_id,"harness":binding.harness
+                    })).collect::<Vec<_>>()
+                }))
+                .into()),
+            };
+        }
         let field = match (request.name.as_ref(), action) {
             _ if indexed => "results",
             ("discover", "nodes") => "nodes",
@@ -576,6 +673,7 @@ impl ServerHandler for MultiOwner {
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
+            let item_count = items.len();
             for item in items {
                 if !rows.contains(item) {
                     rows.push(item.clone());
@@ -585,6 +683,13 @@ impl ServerHandler for MultiOwner {
                 binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
+            // The rows already sit in the merged `field` array; repeating them
+            // per source doubled every fan-out answer.
+            let mut data = data;
+            if let Some(object) = data.as_object_mut() {
+                object.remove(field);
+                object.insert(format!("{field}_count"), json!(item_count));
+            }
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
         // Every source failed: report the concrete reason instead of an empty
@@ -665,6 +770,48 @@ impl ServerHandler for MultiOwner {
         }
         Ok(CallToolResult::structured(value).into())
     }
+}
+
+impl ServerHandler for MultiOwner {
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.primary().server.get_tool(name)
+    }
+    fn get_info(&self) -> ServerConfig {
+        self.primary().server.get_info()
+    }
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        self.primary().server.supported_protocol_versions()
+    }
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.primary().server.list_tools(request, ctx).await
+    }
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        // Token budget: `sessions list` may carry a thousand rows. limit/status
+        // shape the final answer here, once, whatever instance produced it.
+        if request.name.as_ref() == "sessions"
+            && let Some(mut args) = request.arguments.clone()
+            && args.get("action") == Some(&json!("list"))
+            && (args.contains_key("limit") || args.contains_key("status"))
+        {
+            let shape = ListShape {
+                limit: args.remove("limit").and_then(|v| v.as_u64()).map(|v| v as usize),
+                status: args.remove("status").and_then(|v| v.as_str().map(str::to_owned)),
+            };
+            let mut inner = request;
+            inner.arguments = Some(args);
+            let response = self.route_call(inner, ctx).await?;
+            return Ok(shape.apply(response));
+        }
+        self.route_call(request, ctx).await
+    }
     async fn get_task(
         &self,
         request: GetTaskParams,
@@ -718,6 +865,10 @@ async fn build_bindings(
     }
     let registry =
         Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
+    // Read before the profiles move into their owners.
+    let message_prefix = profiles
+        .iter()
+        .find_map(|profile| profile.owner.callback_message_prefix.clone());
     // Independent owner handshakes share wall-clock startup time. Keep the
     // MCP runtime free to drive async native owners while AHAP waits on pipes.
     let runtime = tokio::runtime::Handle::current();
@@ -753,6 +904,7 @@ async fn build_bindings(
         bindings.push(binding);
     }
     registry.configure(bindings.iter().map(|b| b.source.clone()).collect())?;
+    crate::local_owner::configure_callback_delivery(&bindings, message_prefix);
     herder::application::scoped_stop::automation_driver::start(
         bindings.iter().map(BoundOwner::driver_owner).collect(),
     )?;
@@ -770,6 +922,7 @@ pub async fn build_http(
         .server
         .clone();
     super::owner_callbacks::start(Arc::downgrade(&bindings));
+    FleetPort::attach(&bindings);
     Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary)))
 }
 
@@ -782,6 +935,7 @@ pub(super) async fn serve_bindings(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bindings = Arc::new(bindings);
     super::owner_callbacks::start(Arc::downgrade(&bindings));
+    FleetPort::attach(&bindings);
     if let Some(address) = std::env::var_os("AGENT_HERDER_WORKFLOW_HOOK_ADDR") {
         let address = address.to_string_lossy().into_owned();
         let secret = std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
@@ -801,4 +955,147 @@ pub(super) async fn serve_bindings(
         .waiting()
         .await?;
     Ok(())
+}
+
+/// Which owner bindings answer an instance-scoped listing when the caller
+/// omits instance_ref. Workflows run only in the native Codex owner; workflow
+/// jobs also exist in the zcode owner's job registry.
+fn serves_listing(tool: &str, harness: &str) -> bool {
+    match tool {
+        "workflow" | "workflow_block" => harness == "codex",
+        "job_list" => matches!(harness, "codex" | "zcode"),
+        _ => false,
+    }
+}
+/// Listings whose answer belongs to exactly one owner instance.
+fn is_instance_scoped_listing(tool: &str) -> bool {
+    matches!(tool, "workflow" | "workflow_block" | "job_list")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AwaitRoute, await_route, is_instance_scoped_listing, serves_listing};
+    use serde_json::json;
+
+    #[test]
+    fn instance_scoped_listings_name_their_serving_harnesses() {
+        // The three listings are instance-scoped; nothing else is routed by it.
+        for tool in ["workflow", "workflow_block", "job_list"] {
+            assert!(
+                is_instance_scoped_listing(tool),
+                "{tool} is instance-scoped"
+            );
+        }
+        for tool in ["sessions", "discover", "create", "deliver", "session"] {
+            assert!(
+                !is_instance_scoped_listing(tool),
+                "{tool} keeps its own routing"
+            );
+        }
+        // Workflows live in the native Codex owner only.
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":{"kind":"session","session_ref":"s1"}}).as_object()),
+            Some(AwaitRoute::Session("s1".into()))
+        );
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r","instance_ref":"codex-local"}}).as_object()),
+            Some(AwaitRoute::Instance("codex-local".into()))
+        );
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()),
+            Some(AwaitRoute::Workflow)
+        );
+        assert_eq!(await_route("wait", json!({"action":"register","session_ref":"s"}).as_object()), None);
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"s2\"}"}).as_object()),
+            Some(AwaitRoute::Session("s2".into()))
+        );
+        assert!(serves_listing("workflow", "codex"));
+        assert!(serves_listing("workflow_block", "codex"));
+        assert!(!serves_listing("workflow", "zcode"));
+        assert!(!serves_listing("workflow_block", "zcode"));
+        // Jobs also exist in the zcode owner's registry.
+        assert!(serves_listing("job_list", "codex"));
+        assert!(serves_listing("job_list", "zcode"));
+        // A browser, unknown or unlabelled owner never answers these listings.
+        for harness in [
+            "chatgpt", "zai", "opencode", "hermes", "claude", "qoder", "",
+        ] {
+            assert!(!serves_listing("job_list", harness), "job_list/{harness}");
+            assert!(!serves_listing("workflow", harness), "workflow/{harness}");
+        }
+    }
+}
+
+/// Caller-requested trimming of a `sessions list` answer.
+struct ListShape {
+    limit: Option<usize>,
+    status: Option<String>,
+}
+
+impl ListShape {
+    fn apply(&self, response: CallToolResponse) -> CallToolResponse {
+        let CallToolResponse::Complete(result) = response else {
+            return response;
+        };
+        if result.is_error == Some(true) {
+            return result.into();
+        }
+        let Some(mut value) = result.structured_content.clone() else {
+            return result.into();
+        };
+        let Some(rows) = value.get_mut("sessions").and_then(Value::as_array_mut) else {
+            return result.into();
+        };
+        if let Some(status) = &self.status {
+            rows.retain(|row| row.get("status").and_then(Value::as_str) == Some(status));
+        }
+        let matched = rows.len();
+        rows.sort_by_key(|row| std::cmp::Reverse(activity_ms(row)));
+        if let Some(limit) = self.limit {
+            rows.truncate(limit);
+        }
+        let shown = rows.len();
+        value["matched"] = json!(matched);
+        if shown < matched {
+            value["omitted"] = json!(matched - shown);
+        }
+        CallToolResult::structured(value).into()
+    }
+}
+
+/// Last activity as epoch ms: adapters report a number or an RFC 3339 string.
+fn activity_ms(row: &Value) -> i64 {
+    match row.get("lastActivity") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|t| t.timestamp_millis())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod list_shape_tests {
+    use super::*;
+
+    #[test]
+    fn filters_sorts_newest_first_and_counts_omitted() {
+        let rows = json!({"complete":true,"sessions":[
+            {"id":"a","status":"idle","lastActivity":1000},
+            {"id":"b","status":"running","lastActivity":"2026-12-06T00:00:00.000Z"},
+            {"id":"c","status":"idle","lastActivity":3000},
+            {"id":"d","status":"idle"},
+        ]});
+        let shape = ListShape { limit: Some(2), status: Some("idle".into()) };
+        let CallToolResponse::Complete(out) = shape.apply(CallToolResult::structured(rows).into())
+        else {
+            panic!("complete expected");
+        };
+        let value = out.structured_content.unwrap();
+        let ids: Vec<_> = value["sessions"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+        assert_eq!(ids, vec![json!("c"), json!("a")]);
+        assert_eq!(value["matched"], 3);
+        assert_eq!(value["omitted"], 1);
+    }
 }

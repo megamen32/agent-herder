@@ -60,6 +60,7 @@ pub async fn server(
     opened: scoped_profile::OpenedOwner,
 ) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
+    let message_prefix = opened.owner.callback_message_prefix.clone();
     let binding = if opened.owner.is_extra_harness() {
         owner_unavailable::build(opened, registry.clone())?
     } else if owner_launch::has_native_opencode_binding(&opened.owner) {
@@ -72,6 +73,25 @@ pub async fn server(
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     let bindings = Arc::new(vec![binding]);
+    configure_callback_delivery(&bindings, message_prefix);
     owner_callbacks::start(Arc::downgrade(&bindings));
     Ok((bindings[0].server.clone(), bindings))
+}
+
+/// create answers from this whether a named parent can be notified.
+pub(super) fn configure_callback_delivery(
+    bindings: &[owner_opencode::BoundOwner],
+    message_prefix: Option<String>,
+) {
+    herder::application::completion::configure_callback_delivery(
+        bindings
+            .iter()
+            .filter(|binding| binding.adapter_available)
+            .map(|binding| herder::application::completion::CallbackRoute {
+                host: binding.instance.node.0.clone(),
+                harness: binding.harness.clone(),
+            })
+            .collect(),
+        message_prefix,
+    );
 }

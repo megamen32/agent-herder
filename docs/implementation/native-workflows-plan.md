@@ -53,6 +53,27 @@ The target is the Rust implementation in `crates/herder`. The older
 - The worktree contains unrelated foreign WIP. Workflow changes must be
   staged by exact path or hunk.
 
+## Sandbox API and built-in definitions
+
+The sandbox API is documented where clients read it: the `workflow` tool
+description points to the built-in reference `example.api` (`workflow get`
+with that name). Its declarations are generated from the same facade the
+type-checker uses, and a test compiles the reference, so the two stay in step.
+
+- `main(args)` receives the run arguments, or the trigger event of a webhook
+  run. A run is admitted once per name and arguments; a repeated `run`
+  returns that run instead of repeating its effects.
+- `git({ op: "branches", path, main })` lists the branches of a repository on
+  the host. The host assembles every git argument; the call only reads and is
+  limited to 20 s.
+- `herder(tool, args)` reads herder's own data through the owner application
+  under the caller's rights. Only operations the tool catalog marks as read
+  are accepted.
+- Built-in definitions live under the `example.` prefix, are listed with
+  `builtin: true` and cannot be overwritten by `save`. The sources of
+  `example.lead-branch-debt` and `example.lead-sessions-stalled` are in
+  `crates/herder/workflows/`.
+
 ## Ordered execution plan
 
 ### 1. Resolve native session creation

@@ -105,9 +105,12 @@ pub fn prepare(
             if issuer != oauth.issuer() || resource != oauth.resource() {
                 return Err("oauth configuration does not match public origin");
             }
+            let origin = oidc::endpoint(&resource)
+                .map_err(|_| "invalid public resource URL")?
+                .origin()
+                .ascii_serialization();
             let challenge = format!(
-                "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
-                resource.trim_end_matches('/')
+                "Bearer resource_metadata=\"{origin}/.well-known/oauth-protected-resource/mcp\""
             )
             .parse()
             .map_err(|_| "invalid challenge")?;
@@ -144,6 +147,9 @@ fn single<'a>(headers: &'a axum::http::HeaderMap, name: &HeaderName) -> Option<&
     values.next().is_none().then_some(first)
 }
 async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
+    if matches!(gate.as_ref(), Gate::Opaque { .. }) && request.uri().path() != "/mcp" {
+        return next.run(request).await;
+    }
     let status = match gate.as_ref() {
         Gate::Forward {
             header,

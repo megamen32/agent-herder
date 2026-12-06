@@ -389,6 +389,8 @@ pub(super) fn handle(
             cursor,
             scope,
             archived: _,
+            parent,
+            ..
         }) => registered_listing(
             identity,
             caller_session,
@@ -399,6 +401,8 @@ pub(super) fn handle(
             instance_ref.as_deref(),
             cursor.as_deref(),
             scope.as_deref(),
+            parent.as_deref(),
+            CORPUS_LIMIT,
             |corpus| observe(corpus, native),
         ),
         Request::Search(search) => {
@@ -824,10 +828,21 @@ pub(super) struct Corpus {
     pub(super) sessions: Vec<(SessionRef, SessionAddress)>,
     truncated: bool,
 }
+/// The native Codex list answers every registered row: a thread read costs a
+/// few milliseconds, so its bound is the registry, not a fixed page.
+const CODEX_CORPUS_LIMIT: usize = 2048;
 pub(super) fn registered_corpus(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
+) -> ReadResult<Corpus> {
+    registered_corpus_with_limit(identity, policy, instance, CORPUS_LIMIT)
+}
+fn registered_corpus_with_limit(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+    limit: usize,
 ) -> ReadResult<Corpus> {
     let db = read_store(policy)?;
     let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.session_ref LIMIT ?5")
@@ -839,16 +854,16 @@ pub(super) fn registered_corpus(
                 instance.node.0,
                 instance.instance_id,
                 policy.generation,
-                (CORPUS_LIMIT + 1) as i64
+                (limit + 1) as i64
             ],
             |r| Ok((SessionRef(r.get(0)?), r.get::<_, String>(1)?)),
         )
         .map_err(|_| "scope_unavailable")?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "scope_unavailable")?;
-    let truncated = candidates.len() > CORPUS_LIMIT;
+    let truncated = candidates.len() > limit;
     let mut sessions = Vec::new();
-    for (session, native) in candidates.into_iter().take(CORPUS_LIMIT) {
+    for (session, native) in candidates.into_iter().take(limit) {
         if !policy
             .is_member(&db, &session)
             .map_err(|_| "scope_unavailable")?
@@ -878,6 +893,8 @@ fn registered_listing(
     instance_ref: Option<&str>,
     cursor: Option<&str>,
     scope: Option<&str>,
+    parent: Option<&str>,
+    limit: usize,
     observation: impl FnOnce(&Corpus) -> ReadResult<BTreeMap<String, Value>>,
 ) -> ReadResult<Value> {
     if cursor.is_some() {
@@ -888,8 +905,37 @@ fn registered_listing(
     {
         return Err("invalid_instance");
     }
-    let corpus = registered_corpus(identity, policy, instance)?;
+    let corpus = registered_corpus_with_limit(identity, policy, instance, limit)?;
     let observed = observation(&corpus)?;
+    // `parent` is the sender's native session ID: the recorded attribution
+    // creator, or the native thread parent of a spawned worker.
+    let corpus = match parent {
+        Some(parent) => Corpus {
+            sessions: attribution_rows(policy, &corpus, &observed)?
+                .into_iter()
+                .filter(|row| {
+                    row.record
+                        .created_by_session
+                        .as_ref()
+                        .is_some_and(|p| p.native_session_id == parent)
+                        || row
+                            .record
+                            .parent_session
+                            .as_ref()
+                            .is_some_and(|p| p.native_session_id == parent)
+                })
+                .filter_map(|row| {
+                    corpus
+                        .sessions
+                        .iter()
+                        .find(|(reference, _)| reference.0 == row.session_ref)
+                        .cloned()
+                })
+                .collect(),
+            truncated: corpus.truncated,
+        },
+        None => corpus,
+    };
     let selected = scope_select(caller_session, scope, policy, &corpus, &observed)?;
     let corpus = Corpus {
         sessions: selected,
@@ -1016,10 +1062,14 @@ fn project_registered_listing(
         let snippet = native["assistant"]
             .as_str()
             .map(|text| herder::application::scoped_stop::watchlist::excerpt(text, 256));
+        // Activity time comes from the rollout itself; a thread's `updatedAt`
+        // only says when the controller last loaded the thread.
         let mut row = json!({"id":address.native_session_id,
             "title":native.get("name").or_else(||native.get("title")),
             "status":native["status"].as_str().unwrap_or("unknown"), "model":native["model"],
-            "lastActivity":native.get("updated_at_ms").or_else(||native.get("lastActivity")),
+            "lastActivity":native.get("lastActivityAt").or_else(||native.get("updated_at_ms")).or_else(||native.get("lastActivity")),
+            "cwd":native.get("cwd"),
+            "parent":native.get("parentThreadId"),
             "lastAssistant":snippet, "session_ref":reference.0});
         if !compact {
             row.as_object_mut().unwrap().extend(json!({"address":address,"native":metadata,
@@ -1054,6 +1104,8 @@ pub(super) async fn native_opencode_registered_list(
         cursor,
         scope,
         archived: _,
+        parent: _,
+        ..
     }) = request
     else {
         return None;
@@ -1126,6 +1178,8 @@ pub(super) fn codex_registered_list(
         cursor,
         scope,
         archived,
+        parent,
+        ..
     }) = request
     else {
         return None;
@@ -1149,35 +1203,71 @@ pub(super) fn codex_registered_list(
         instance_ref.as_deref(),
         cursor.as_deref(),
         scope.as_deref(),
+        parent.as_deref(),
+        CODEX_CORPUS_LIMIT,
         |corpus| {
             let mut rows = BTreeMap::new();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            if let Ok(mut reader) = reader.try_lock() {
-                for (_, addr) in &corpus.sessions {
-                    if let Some((mut row, path)) =
-                        reader.registered_thread_metadata(&addr.native_session_id, deadline)
-                    {
-                        if let Some(bytes) = path.and_then(|path| {
-                            super::transcript_archive::rollout_tail(
-                                reader.profile_home(),
-                                &path,
-                                &addr.native_session_id,
-                            )
-                            .ok()
-                        }) {
-                            let obs = super::transcript_digest::observation(
-                                &bytes,
-                                &row,
-                                row["status"].as_str().unwrap_or("unknown"),
-                            );
-                            for key in ["status", "model", "assistant"] {
-                                if !obs[key].is_null() {
-                                    row[key] = obs[key].clone();
-                                }
+            // One thread read costs a few milliseconds. The budget grows with
+            // the registry and stays bounded for a busy controller.
+            let budget = (corpus.sessions.len() as u64 * 10).clamp(2_000, 8_000);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(budget);
+            let lock_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(budget);
+            // A reader held by a concurrent message read must not silently
+            // downgrade every row to "unknown"; wait for it within the budget.
+            let mut reader = loop {
+                match reader.try_lock() {
+                    Ok(reader) => break reader,
+                    Err(_) if std::time::Instant::now() < lock_deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return Ok(rows),
+                }
+            };
+            if reader.connection_unavailable() {
+                // A proxy that died once must not stay dead for every later list.
+                let _ = reader.reopen();
+            }
+            for (_, addr) in &corpus.sessions {
+                if let Some((mut row, path)) =
+                    reader.registered_thread_metadata(&addr.native_session_id, deadline)
+                {
+                    if let Some(bytes) = path.and_then(|path| {
+                        super::transcript_archive::rollout_tail(
+                            reader.profile_home(),
+                            &path,
+                            &addr.native_session_id,
+                        )
+                        .ok()
+                    }) {
+                        let obs = super::transcript_digest::observation(
+                            &bytes,
+                            &row,
+                            row["runtime_status"].as_str().unwrap_or("unknown"),
+                        );
+                        // A 128 KiB tail cannot prove a turn is still open, so a
+                        // live runtime state (running/idle/failed) always wins.
+                        let live = row["runtime_status"].as_str().is_some_and(|s| {
+                            matches!(s, "running" | "idle" | "failed" | "needs_input")
+                        });
+                        for key in [
+                            "status",
+                            "model",
+                            "assistant",
+                            "event",
+                            "finishedAt",
+                            "lastActivityAt",
+                            "counts",
+                        ] {
+                            if key == "status" && live {
+                                continue;
+                            }
+                            if !obs[key].is_null() {
+                                row[key] = obs[key].clone();
                             }
                         }
-                        rows.insert(addr.native_session_id.clone(), row);
                     }
+                    rows.insert(addr.native_session_id.clone(), row);
                 }
             }
             Ok(rows)
@@ -1640,6 +1730,9 @@ mod tests {
             cursor: None,
             scope: None,
             archived: None,
+            parent: None,
+            limit: None,
+            status: None,
         })
     }
     fn raw() -> Value {
@@ -2413,6 +2506,9 @@ for line in sys.stdin:
                 cursor: None,
                 scope: None,
                 archived: None,
+                parent: None,
+                limit: None,
+                status: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -2428,6 +2524,74 @@ for line in sys.stdin:
             assert_eq!(sessions.len(), 2, "{result}");
             assert_eq!(result["complete"], true);
         }
+    }
+
+    #[test]
+    fn sessions_list_parent_filter_selects_the_senders_children_only() {
+        let f = Fixture::new();
+        f.own();
+        f.create("alice", "nested", &f.policy.instance, "native-nested");
+        // The same durable shape `record_attribution` writes: a child created by
+        // a sender identified by its native session ID.
+        let attribution = |session: &str, sender: Option<&str>| {
+            let scope = json!(["attribution", session]).to_string();
+            let record = AttributionRecord {
+                callback_disabled: false,
+                created_by_session: sender.map(|native| DeliveryPeer {
+                    host_id: "node".into(),
+                    harness: "opencode".into(),
+                    native_session_id: native.into(),
+                }),
+                parent_session: None,
+                first_delivered_by_session: None,
+                created_by_label: None,
+            };
+            let db = Connection::open(&f.policy.db).unwrap();
+            db.create_scalar_function(
+                "herder_writer_version",
+                0,
+                FunctionFlags::SQLITE_UTF8,
+                |_| Ok(3),
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,'created_by',?2,1,'now')",
+                params![scope, serde_json::to_string(&record).unwrap()],
+            )
+            .unwrap();
+        };
+        attribution("nested", Some("lead-native"));
+        let request = |parent: Option<&str>| {
+            catalog::Request::Sessions(catalog::Sessions::List {
+                project_ref: None,
+                node_ref: None,
+                instance_ref: None,
+                cursor: None,
+                scope: None,
+                archived: None,
+                parent: parent.map(str::to_owned),
+                limit: None,
+                status: None,
+            })
+        };
+        let native = |method: &str, _: Value| {
+            assert_eq!(method, "listSessions");
+            Ok(json!([
+                {"id":"native-owned","cwd":"/repo"},
+                {"id":"native-nested","cwd":"/repo/sub"}
+            ]))
+        };
+        let all = payload(f.invoke(request(None), native));
+        assert_eq!(all["sessions"].as_array().unwrap().len(), 2, "{all}");
+        let children = payload(f.invoke(request(Some("lead-native")), native));
+        let sessions = children["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 1, "{children}");
+        assert_eq!(sessions[0]["session_ref"], "nested");
+        assert_eq!(children["complete"], true);
+        let none = payload(f.invoke(request(Some("unknown-lead")), native));
+        assert_eq!(none["sessions"].as_array().unwrap().len(), 0, "{none}");
+        assert_eq!(none["complete"], true);
     }
     #[test]
     fn context_requires_verified_self_and_only_claims_proven_root_lineage() {

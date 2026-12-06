@@ -93,8 +93,9 @@ impl Snapshot {
             || self.epoch.len() > 128
             || self.authority_generation != generation
             || required_epoch.is_some_and(|e| e != self.epoch)
+            // Authority-wide snapshot: its keys stay reserved for every
+            // instance of the authority; holds match per instance below.
             || self.node_ref != instance.node.0
-            || self.instance_ref != instance.instance_id
             || !hash(&self.writer_drain_sha256)
             || !hash(&self.inventory_sha256)
             || self.sources.is_empty()
@@ -418,6 +419,44 @@ mod tests {
             .unwrap()
             .blocked
         );
+    }
+    #[test]
+    fn sibling_instance_keeps_key_reservations_but_no_foreign_holds() {
+        let (c, _i, s) = fixture();
+        install(&c, &s);
+        let sibling = InstanceRef {
+            node: NodeRef("node".into()),
+            instance_id: "opencode-binding".into(),
+        };
+        assert!(
+            check_locked(
+                &c,
+                "generation",
+                Some("epoch"),
+                &sibling,
+                Some("new-native"),
+                Some("old")
+            )
+            .unwrap()
+            .blocked
+        );
+        assert!(
+            !check_locked(
+                &c,
+                "generation",
+                Some("epoch"),
+                &sibling,
+                Some("old-native"),
+                Some("new")
+            )
+            .unwrap()
+            .blocked
+        );
+        let foreign_node = InstanceRef {
+            node: NodeRef("other-node".into()),
+            instance_id: "opencode-binding".into(),
+        };
+        assert!(check_locked(&c, "generation", Some("epoch"), &foreign_node, None, None).is_err());
     }
     #[test]
     fn missing_stale_and_corrupt_required_evidence_refuse() {

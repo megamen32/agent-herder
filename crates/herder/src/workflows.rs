@@ -13,17 +13,19 @@ use crate::{
         transport::{ApplicationFuture, ApplicationPort},
     },
 };
+use futures_util::stream::{self, StreamExt};
 use rmcp::model::CallToolResult;
-use rquickjs::{function::Func, Context, Runtime, Value as JsValue};
+use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
@@ -108,6 +110,62 @@ pub struct WorkflowDefinition {
     pub name: String,
     pub source: String,
     pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
+    /// True only for the definitions compiled into the binary.
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// Built-in definitions own this prefix; saved definitions never use it.
+const BUILTIN_PREFIX: &str = "example.";
+
+const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow get` with name example.api returns this text.
+//
+// A workflow is TypeScript and its default export is the entry point:
+//   export default async function main(args) { /* ... */ return result; }
+// - args is the `args` object of `workflow run`, or the webhook event of a triggered run.
+// - The return value is the run result, read with `workflow status`: run.result. A main without
+//   return completes with null; a thrown error fails the run and lands in run.error.
+// - Every call below is journaled by its position in the call order. After a restart the run replays
+//   the journal and only missing calls execute, so keep the call order stable and branch on journaled
+//   values rather than on anything external.
+// - log() and phase() entries are read from run.metadata.events.
+// - The same name and args return the existing run instead of starting another.
+// Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
+//   times; compilation and the script itself have no time limit, so never loop forever.
+// Cancelling a run marks it cancelled and skips its remaining steps; it does not stop a child
+//   session that an agent() call already started.
+// Reading outside the sandbox:
+// - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
+//   reads, the host assembles every git argument, and one call is limited to 20 s.
+// - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
+//   example herder("sessions", { action: "list" }). Only operations that read are accepted; 20 s.
+// Built-in examples, source included in `workflow get`: example.lead-branch-debt and
+//   example.lead-sessions-stalled.
+// Definitions named `example.*` are built into the binary and listed with builtin: true."#;
+
+fn builtin_workflows() -> Vec<WorkflowDefinition> {
+    vec![
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}api"),
+            source: format!(
+                "{API_NOTES}\n{FACADE_DTS}\nexport default async function main() {{\n  return \"Workflow sandbox API: read the declarations and notes in this source.\";\n}}"
+            ),
+            triggers: None,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}lead-branch-debt"),
+            source: include_str!("../workflows/lead-branch-debt.ts").into(),
+            triggers: None,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
+            source: include_str!("../workflows/lead-sessions-stalled.ts").into(),
+            triggers: None,
+            builtin: true,
+        },
+    ]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,8 +199,19 @@ impl WorkflowRepository {
         Ok(Self { path })
     }
 
+    /// Names under the built-in prefix belong to the binary, never to saved state.
+    pub fn is_builtin_name(name: &str) -> bool {
+        name.starts_with(BUILTIN_PREFIX)
+    }
+
     pub fn save(&self, definition: WorkflowDefinition) -> io::Result<WorkflowDefinition> {
         validate_definition(&definition)?;
+        if Self::is_builtin_name(&definition.name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow name is reserved for built-in definitions",
+            ));
+        }
         let mut file = self.read()?;
         if let Some(existing) = file
             .workflows
@@ -159,16 +228,20 @@ impl WorkflowRepository {
         Ok(definition)
     }
 
+    /// Saved definitions plus the built-in ones; a saved name is never shadowed.
     pub fn list(&self) -> io::Result<Vec<WorkflowDefinition>> {
-        Ok(self.read()?.workflows)
+        let mut workflows = self.read()?.workflows;
+        for builtin in builtin_workflows() {
+            if !workflows.iter().any(|item| item.name == builtin.name) {
+                workflows.push(builtin);
+            }
+        }
+        workflows.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(workflows)
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<WorkflowDefinition>> {
-        Ok(self
-            .read()?
-            .workflows
-            .into_iter()
-            .find(|item| item.name == name))
+        Ok(self.list()?.into_iter().find(|item| item.name == name))
     }
 
     fn read(&self) -> io::Result<WorkflowFile> {
@@ -340,35 +413,97 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
     let value: Value = serde_json::from_str(&normalized.replace(",}", "}")).ok()?;
     let object = value.as_object()?;
     let webhook = object.get("webhook").cloned();
-    let cron = object.get("cron").and_then(Value::as_str).map(str::to_owned);
-    (webhook.is_some() || cron.is_some()).then_some(vec![catalog::WorkflowTrigger {
-        webhook,
-        cron,
-    }])
+    let cron = object
+        .get("cron")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    (webhook.is_some() || cron.is_some())
+        .then_some(vec![catalog::WorkflowTrigger { webhook, cron }])
 }
 
+/// Static check only: the script is type-checked against the facade and never executed here.
 pub fn validate_source(source: &str) -> io::Result<()> {
-    let compiled = compile_workflow(source)?;
-    match run_step(&compiled, &Journal::new()) {
-        StepResult::Failed(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
-        StepResult::Completed(_) | StepResult::Suspended(_) => Ok(()),
-    }
+    compile_workflow(source).map(|_| ())
 }
 
 const FACADE_DTS: &str = r#"
 declare var globalThis: any;
 declare var workflowGlobal: any;
+/** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; `harness` is ignored. Resolves to the last assistant message: JSON when it parses, else text. */
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
+/** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
+/** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
 declare function wait(condition: unknown): Promise<unknown>;
+/** Call an MCP tool through the owner's GPTAdmin binding; `target` is the server reference, for example "shell:<host>". Not limited to reads and not idempotent. */
 declare function mcp(target: string, tool: string, args: unknown): Promise<any>;
-declare function deliver(value: unknown): Promise<null>;
+/** Send `message` to an existing session. The delivery key follows from the call position, so a replay reuses it. */
+declare function deliver(value: { session_ref: string; message: string } | { sessionRef: string; message: string }): Promise<null>;
+/** Send `text` to a Claude cloud session. */
 declare function callback(sessionId: string, text: string): Promise<null>;
+/** Current time in milliseconds since the Unix epoch; journaled, so a replay sees the same value. */
 declare function now(): Promise<number>;
+/** Append `value` to the run's event list. */
 declare function log(value: unknown): Promise<null>;
+/** Append a named step to the run's event list. */
 declare function phase(value: string): Promise<null>;
+/** Call `fn(attempt)` until it resolves or `count` attempts are used; rethrows the last error. */
 declare function retry<T>(count: number, fn: (attempt: number) => Promise<T>): Promise<T>;
+/** Return the first result; rethrows the last error when every function fails. */
 declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
+/** One step of an `ask` route: where to ask, which model, and how hard to try it. */
+interface AskStep {
+  /** A model id of the step's instance catalog. */
+  model?: string;
+  /** Recorded for the run log; `instance` picks where the step runs. */
+  harness?: string;
+  /** An instance_ref from `discover instances`, e.g. "opencode-noticeplace-local"; omit for this workflow's own instance. */
+  instance?: string;
+  /** Working directory of a step on another instance; defaults to this workflow's. */
+  cwd?: string;
+  /** Extra attempts after the first failure (default 0). */
+  retries?: number;
+  /** Pause before retry n is backoffMs * n (linear: 10000 gives 10 s, 20 s, ...). */
+  backoffMs?: number;
+  /** Fail the attempt when the child session has not answered within this many ms. */
+  timeoutMs?: number;
+}
+/**
+ * Ask a fresh child session with declarative retries and fallbacks, e.g.
+ * ask(prompt, { route: [{ model: "gpt-6.1-terra", retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: "gpt-6.2-sol" },
+ *   { instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4" }] }).
+ * Steps run in order; each failed attempt (error, quota, timeout) moves on. Rejects with every attempt's error when all fail.
+ */
+declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number }): Promise<T>;
+/** Read-only git for one repository on this host; the host assembles every git argument. `branches` lists the local and remote-tracking branches whose tip is not an ancestor of `main` (default "main"). Rejects when the path is not a repository or the branch is missing. One call is limited to 20 s. */
+declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
+interface GitBranches {
+  repo: string;
+  main: string;
+  main_commit: string;
+  branches: GitBranch[];
+  summary: string;
+}
+interface GitBranch {
+  branch: string;
+  remote: boolean;
+  /** Calendar days between the last commit of the branch and today, local time. */
+  age_days: number;
+  /** Date of the last commit of the branch, local time. */
+  committed: string;
+  /** Last commit time of the branch in seconds since the Unix epoch. */
+  committed_at: number;
+  /** Commits reachable from the branch but not from main. */
+  outside_main: number;
+  /** Of those, commits other than merges whose patch does not exist on main; the rule of `git cherry`. */
+  unique: number;
+  /** Of those, commits whose patch already exists on main: what a squash merge leaves behind. */
+  equivalent: number;
+  /** Directory of the worktree holding the local branch, when there is one. */
+  worktree_path: string | null;
+}
+/** Read herder's own data in the host process under the caller's rights. `tool` names a herder tool and `args` its arguments, for example "sessions" with { action: "list" }. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
+declare function herder(tool: string, args: { action: string; [key: string]: unknown }): Promise<any>;
 "#;
 
 const TYPESCRIPT_DRIVER: &str = r#"
@@ -391,8 +526,8 @@ const typecheckPath = sourcePath + '.typecheck.ts';
 const program = ts.createProgram([typecheckPath, facadePath], options);
 const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => !d.file || d.file.fileName === typecheckPath);
 if (diagnostics.length) {
-  const host = { getCanonicalFileName: f => f, getCurrentDirectory: () => process.cwd(), getNewLine: () => '\n' };
-  process.stderr.write(ts.formatDiagnosticsWithColorAndContext(diagnostics, host));
+  const host = { getCanonicalFileName: f => f, getCurrentDirectory: () => require('path').dirname(typecheckPath), getNewLine: () => '\n' };
+  process.stderr.write(ts.formatDiagnostics(diagnostics, host));
   process.exit(2);
 }
 const runnable = source
@@ -439,7 +574,7 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
     let module = typescript_module().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "TypeScript compiler is unavailable",
+            "TypeScript compiler is unavailable: start herder from a checkout with node_modules/typescript or set AGENT_HERDER_TYPESCRIPT_MODULE",
         )
     })?;
     let directory = tempfile::tempdir()?;
@@ -456,6 +591,7 @@ pub fn compile_workflow(source: &str) -> io::Result<String> {
         .stdin(Stdio::null())
         .output()?;
     if !output.status.success() {
+        // The driver reports positions relative to its temporary directory: the author sees workflow.ts lines.
         let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -582,9 +718,9 @@ pub struct CloudWorkflowCallback;
 
 impl WorkflowCallback for CloudWorkflowCallback {
     fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
-        use crate::application::claude_web_parent::{CloudSessionSender, ClaudeCliCloudSessionSender};
+        use crate::application::claude_web_parent::CloudSessionSender;
 
-        ClaudeCliCloudSessionSender::default()
+        crate::application::browser_chat_parent::CloudCallbackSender::default()
             .send_message(session_id, text, input_id)
             .map_err(|error| error.message)
     }
@@ -592,6 +728,60 @@ impl WorkflowCallback for CloudWorkflowCallback {
 
 pub trait WorkflowCreateResolver: Send + Sync {
     fn resolve_create<'a>(&'a self, task_id: &'a str) -> ApplicationFuture<'a>;
+}
+
+/// Reaches every owner instance of this process, so an `ask` route step can
+/// run on another harness (for example a Codex workflow falling back to
+/// OpenCode). Set once by the multi-owner server; a single-owner process has none.
+static FLEET: OnceLock<Arc<dyn ApplicationPort>> = OnceLock::new();
+
+pub fn attach_fleet(port: Arc<dyn ApplicationPort>) -> bool {
+    FLEET.set(port).is_ok()
+}
+
+/// How often a step on another instance is polled for its answer.
+const REMOTE_POLL_MS: u64 = 5_000;
+
+/// The answer of a child session on another instance, read from the generic
+/// `session status` and `session messages` results. `since_ms` is when the
+/// prompt was delivered: an older assistant message never counts as the answer.
+fn remote_answer(status: &Value, messages: &Value, since_ms: u64) -> Result<Option<String>, String> {
+    if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
+        return Err(failure
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| failure.to_string()));
+    }
+    let state = status["status"].as_str().unwrap_or_default();
+    if matches!(state, "failed" | "error" | "systemError") {
+        return Err(format!("child session reported {state}"));
+    }
+    if !matches!(state, "idle" | "completed" | "finished" | "stopped") {
+        return Ok(None);
+    }
+    let created = |message: &Value| message["created"].as_f64().unwrap_or(0.0);
+    let list = messages["page"]["messages"]
+        .as_array()
+        .or_else(|| messages["messages"].as_array());
+    Ok(list
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "assistant")
+        .filter(|message| created(message) + 5_000.0 >= since_ms as f64)
+        .filter_map(|message| {
+            let text = message["text"].as_str()?.trim();
+            (!text.is_empty()).then(|| (created(message), text.to_owned()))
+        })
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, text)| text))
+}
+
+/// The error a bounded `ask` attempt fails with once its child stays silent too long.
+fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
+    let timeout = call.args["timeout_ms"].as_u64()?;
+    let started = dispatch["dispatched_at"].as_u64()?;
+    (unix_ms().saturating_sub(started) > timeout)
+        .then(|| format!("timeout: no answer within {timeout} ms"))
 }
 
 pub struct WorkflowHost {
@@ -604,14 +794,27 @@ pub struct WorkflowHost {
     pub reader: Arc<dyn WorkflowCompletionReader>,
     pub instance_ref: String,
     pub cwd: String,
+    /// The owner application the sandbox reads herder through; set by `attach_reads`.
+    pub reads: OnceLock<Arc<dyn ApplicationPort>>,
 }
 
 impl WorkflowApplication {
+    /// Let `herder()` reads run through the owner's own application under the host identity.
+    pub fn attach_reads(&self, reads: Arc<dyn ApplicationPort>) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.reads.set(reads).is_ok())
+    }
+
+    pub fn workflow_jobs_path(database: &Path) -> std::path::PathBuf {
+        database.with_extension("workflow-jobs.json")
+    }
+
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
         let jobs = Arc::new(JobRegistry::open(
-            database.with_extension("workflow-jobs.json"),
+            Self::workflow_jobs_path(database),
         )?);
         Ok(Self {
             workflows,
@@ -653,26 +856,31 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
-        let request_key = format!(
-            "{}:{}",
-            name,
-            serde_json::to_string(&args).unwrap_or_default()
-        );
-        let job = self
-            .jobs
-            .start("workflow", request_key, None)
-            .map_err(|_| "workflow_store_unavailable")?;
         let blocks = self
             .blocks
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        let application = self.clone_for_task();
-        let job_id = job.id.clone();
-        tokio::spawn(async move {
-            application.advance(job_id, source, Journal::new()).await;
-        });
+        // The key identifies the run across retries; its digest keeps long arguments addressable.
+        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        let (job, created) = self
+            .jobs
+            .start_new("workflow", request_key, None)
+            .map_err(|_| "workflow_store_unavailable")?;
+        // A retry returns the admitted run as it is: replaying it would repeat its effects.
+        if !created {
+            return Ok(job);
+        }
+        let id = job.id.clone();
+        if self
+            .jobs
+            .update(&id, |job| job.metadata = Some(json!({"args": args})))
+            .is_err()
+        {
+            return Err("workflow_store_unavailable");
+        }
+        self.spawn_advance(id, source, Journal::new());
         Ok(job)
     }
 
@@ -703,6 +911,10 @@ impl WorkflowApplication {
             Err(_) => return,
         };
         for job in jobs {
+            if job.state == JobState::Cancelling {
+                self.cancel(&job.id);
+                continue;
+            }
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
                 continue;
             }
@@ -724,7 +936,11 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
-                if result["dispatch"][&call.key]["dispatched"] == json!(true) {
+                if result["dispatch"][&call.key]["dispatched"] == json!(true)
+                    && result["dispatch"][&call.key]["remote"] == json!(true)
+                {
+                    self.poll_remote(&job.id, source, &journal, call, &result["dispatch"][&call.key]);
+                } else if result["dispatch"][&call.key]["dispatched"] == json!(true) {
                     let Some(native_session_id) =
                         result["dispatch"][&call.key]["native_session_id"].as_str()
                     else {
@@ -738,12 +954,7 @@ impl WorkflowApplication {
                                     serde_json::from_str(&answer).unwrap_or(Value::String(answer));
                                 completed
                                     .insert(call.key.clone(), JournalValue::Ok { ok: true, value });
-                                let application = self.clone_for_task();
-                                let id = job.id.clone();
-                                let source = source.to_owned();
-                                tokio::spawn(async move {
-                                    application.advance(id, source, completed).await;
-                                });
+                                self.spawn_advance(job.id.clone(), source.to_owned(), completed);
                             }
                             Err(error) => {
                                 let mut failed = journal.clone();
@@ -751,14 +962,22 @@ impl WorkflowApplication {
                                     call.key.clone(),
                                     JournalValue::Err { ok: false, error },
                                 );
-                                let application = self.clone_for_task();
-                                let id = job.id.clone();
-                                let source = source.to_owned();
-                                tokio::spawn(async move {
-                                    application.advance(id, source, failed).await;
-                                });
+                                self.spawn_advance(job.id.clone(), source.to_owned(), failed);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // `ask` route steps may bound an attempt; a silent
+                                // child then fails it so the next step can run.
+                                if let Some(error) =
+                                    ask_timeout(call, &result["dispatch"][&call.key])
+                                {
+                                    let mut failed = journal.clone();
+                                    failed.insert(
+                                        call.key.clone(),
+                                        JournalValue::Err { ok: false, error },
+                                    );
+                                    self.spawn_advance(job.id.clone(), source.to_owned(), failed);
+                                }
+                            }
                         }
                     }
                 } else if let Some(host) = &self.host {
@@ -773,12 +992,7 @@ impl WorkflowApplication {
                             .unwrap_or("agent dispatch failed")
                             .to_owned();
                         failed.insert(call.key.clone(), JournalValue::Err { ok: false, error });
-                        let application = self.clone_for_task();
-                        let id = job.id.clone();
-                        let source = source.to_owned();
-                        tokio::spawn(async move {
-                            application.advance(id, source, failed).await;
-                        });
+                        self.spawn_advance(job.id.clone(), source.to_owned(), failed);
                         continue;
                     }
                     let inflight_key = format!("{}:{}", job.id, call.key);
@@ -815,8 +1029,7 @@ impl WorkflowApplication {
             if due_at.is_some_and(|due| due <= unix_ms()) {
                 let mut next = journal;
                 for call in pending.iter().filter(|call| {
-                    call.kind == "sleep"
-                        || (call.kind == "wait" && call.args["kind"] == "timer")
+                    call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
                 }) {
                     next.insert(
                         call.key.clone(),
@@ -826,70 +1039,182 @@ impl WorkflowApplication {
                         },
                     );
                 }
-                let application = self.clone_for_task();
-                let id = job.id.clone();
-                let source = source.to_owned();
-                tokio::spawn(async move {
-                    application.advance(id, source, next).await;
-                });
+                self.spawn_advance(job.id.clone(), source.to_owned(), next);
             }
         }
     }
 
-    async fn advance(&self, id: String, source: String, mut journal: Journal) {
-        let mut events = self
-            .jobs
-            .get(&id)
+    /// Claim a suspended run for exactly one advancing task; later ticks leave it alone.
+    fn spawn_advance(&self, id: String, source: String, journal: Journal) {
+        let mut claimed = false;
+        let result = self.jobs.update(&id, |job| {
+            if matches!(
+                job.state,
+                JobState::Queued | JobState::Waiting | JobState::Interrupted
+            ) {
+                job.state = JobState::Running;
+                job.status_message = Some("workflow running".into());
+                claimed = true;
+            }
+        });
+        if result.is_err() || !claimed {
+            return;
+        }
+        let application = self.clone_for_task();
+        tokio::spawn(async move {
+            application.advance(id, source, journal).await;
+        });
+    }
+
+    fn is_cancelling(&self, id: &str) -> bool {
+        self.jobs
+            .get(id)
             .ok()
             .flatten()
-            .and_then(|job| job.metadata)
-            .and_then(|metadata| metadata.get("events").cloned())
-            .and_then(|value| value.as_array().cloned())
+            .is_some_and(|job| job.state == JobState::Cancelling)
+    }
+
+    /// Finish a requested cancellation; a terminal run is left as it is.
+    fn cancel(&self, id: &str) {
+        let _ = self.jobs.update(id, |job| {
+            job.state = JobState::Cancelled;
+            job.status_message = Some("workflow cancelled".into());
+        });
+    }
+
+    /// What a resume needs (`result`) and what a reader needs (`metadata`) for a run.
+    fn snapshot(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        events: &[Value],
+        args: &Value,
+        suspended: Option<(&[PendingCall], Option<u64>)>,
+    ) -> (Value, Value) {
+        let dispatch = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.result)
+            .and_then(|result| result.get("dispatch").cloned())
+            .unwrap_or_else(|| json!({}));
+        let mut metadata = json!({
+            "source": source,
+            "journal": journal,
+            "dispatch": dispatch,
+            "events": events,
+            "args": args,
+        });
+        let result = match suspended {
+            Some((pending, due_at)) => {
+                metadata["pending"] = json!(pending);
+                metadata["due_at"] = json!(due_at);
+                json!({
+                    "source": source,
+                    "journal": journal,
+                    "pending": pending,
+                    "due_at": due_at,
+                    "dispatch": dispatch,
+                })
+            }
+            None => Value::Null,
+        };
+        (result, metadata)
+    }
+
+    /// Write the outcome of one advancing step; a pending cancellation wins over progress.
+    fn record(
+        &self,
+        id: &str,
+        state: JobState,
+        error: Option<String>,
+        result: Option<Value>,
+        metadata: Value,
+    ) {
+        let _ = self.jobs.update(id, |job| {
+            if job.state == JobState::Cancelling && state != JobState::Failed {
+                job.state = JobState::Cancelled;
+                job.status_message = Some("workflow cancelled".into());
+                return;
+            }
+            job.status_message = Some(
+                match state {
+                    JobState::Completed => "workflow completed",
+                    JobState::Failed => "workflow failed",
+                    _ => "workflow suspended",
+                }
+                .into(),
+            );
+            if state == JobState::Completed {
+                job.progress = 100;
+                job.error = None;
+            }
+            let failed = state == JobState::Failed;
+            job.state = state;
+            if let Some(error) = error {
+                job.error = Some(error);
+            }
+            if failed {
+                let mut terminal_result = job.result.clone().unwrap_or_else(|| json!({}));
+                terminal_result["pending"] = json!([]);
+                job.result = Some(terminal_result);
+            }
+            if let Some(result) = result {
+                job.result = Some(result);
+            }
+            job.metadata = Some(metadata);
+        });
+    }
+
+    async fn advance(&self, id: String, source: String, mut journal: Journal) {
+        let stored = self.jobs.get(&id).ok().flatten();
+        let mut events: Vec<Value> = stored
+            .as_ref()
+            .and_then(|job| job.metadata.as_ref())
+            .and_then(|metadata| metadata.get("events"))
+            .and_then(|value| value.as_array())
+            .cloned()
             .unwrap_or_default();
+        let args = stored
+            .as_ref()
+            .and_then(|job| job.metadata.as_ref())
+            .and_then(|metadata| metadata.get("args"))
+            .cloned()
+            .unwrap_or(Value::Null);
         loop {
-            match run_step(&source, &journal) {
+            match run_step(&source, &journal, &args) {
                 StepResult::Completed(value) => {
-                    let _ = self.jobs.update(&id, |job| {
-                        let dispatch = job
-                            .result
-                            .as_ref()
-                            .and_then(|result| result.get("dispatch"))
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        job.state = JobState::Completed;
-                        job.progress = 100;
-                        job.error = None;
-                        job.status_message = Some("workflow completed".into());
-                        job.result = Some(value.clone());
-                        job.metadata = Some(json!({
-                            "source": source.clone(),
-                            "journal": journal.clone(),
-                            "dispatch": dispatch,
-                            "events": events.clone(),
-                        }));
-                    });
+                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, None);
+                    self.record(&id, JobState::Completed, None, Some(value), metadata);
                     return;
                 }
                 StepResult::Failed(error) => {
-                    let _ = self.jobs.update(&id, |job| {
-                        let dispatch = job
-                            .result
-                            .as_ref()
-                            .and_then(|result| result.get("dispatch"))
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        job.state = JobState::Failed;
-                        job.error = Some(error.clone());
-                        job.metadata = Some(json!({
-                            "source": source.clone(),
-                            "journal": journal.clone(),
-                            "dispatch": dispatch,
-                            "events": events.clone(),
-                        }));
-                    });
+                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, None);
+                    self.record(&id, JobState::Failed, Some(error), None, metadata);
                     return;
                 }
                 StepResult::Suspended(pending) => {
+                    if let Some(kind) = pending
+                        .iter()
+                        .filter(|call| call.kind == "wait")
+                        .filter_map(|call| call.args["kind"].as_str())
+                        .find(|kind| *kind != "timer")
+                    {
+                        let (_, metadata) =
+                            self.snapshot(&id, &source, &journal, &events, &args, None);
+                        self.record(
+                            &id,
+                            JobState::Failed,
+                            Some(format!(
+                                "wait kind '{kind}' is not available in a workflow sandbox; only {{kind:'timer', delayMs}} is. To wait on sessions, processes, files, URLs or webhooks, use the wait tool from a session"
+                            )),
+                            None,
+                            metadata,
+                        );
+                        return;
+                    }
                     let mut due_at = None;
                     let mut changed = false;
                     for call in &pending {
@@ -919,7 +1244,11 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "mcp" | "deliver" | "callback" => {
+                            "mcp" | "deliver" | "callback" | "git" | "herder" => {
+                                if self.is_cancelling(&id) {
+                                    self.cancel(&id);
+                                    return;
+                                }
                                 let outcome = self.execute_immediate(call).await;
                                 let value = match outcome {
                                     Ok(value) => JournalValue::Ok { ok: true, value },
@@ -942,34 +1271,15 @@ impl WorkflowApplication {
                     if changed {
                         continue;
                     }
-                    let dispatch = self
-                        .jobs
-                        .get(&id)
-                        .ok()
-                        .flatten()
-                        .and_then(|job| job.result)
-                        .and_then(|result| result.get("dispatch").cloned())
-                        .unwrap_or_else(|| json!({}));
-                    let waiting = serde_json::json!({"source": source, "journal": journal, "pending": pending, "due_at": due_at, "dispatch": dispatch});
-                    let _ = self.jobs.update(&id, |job| {
-                        let dispatch = job
-                            .result
-                            .as_ref()
-                            .and_then(|result| result.get("dispatch"))
-                            .cloned()
-                            .unwrap_or_else(|| json!({}));
-                        job.state = JobState::Waiting;
-                        job.status_message = Some("workflow suspended".into());
-                        job.result = Some(waiting.clone());
-                        job.metadata = Some(json!({
-                            "source": source.clone(),
-                            "journal": journal.clone(),
-                            "pending": pending.clone(),
-                            "due_at": due_at,
-                            "dispatch": dispatch,
-                            "events": events.clone(),
-                        }));
-                    });
+                    let (result, metadata) = self.snapshot(
+                        &id,
+                        &source,
+                        &journal,
+                        &events,
+                        &args,
+                        Some((&pending, due_at)),
+                    );
+                    self.record(&id, JobState::Waiting, None, Some(result), metadata);
                     return;
                 }
             }
@@ -993,10 +1303,7 @@ impl WorkflowApplication {
                     .mcp
                     .as_ref()
                     .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
-                relay
-                    .call(target, tool, args)
-                    .await
-                    .map_err(str::to_owned)
+                relay.call(target, tool, args).await.map_err(str::to_owned)
             }
             "deliver" => {
                 let session_ref = call.args["session_ref"]
@@ -1021,6 +1328,63 @@ impl WorkflowApplication {
                     .as_ref()
                     .ok_or_else(|| "cloud callback is unavailable".to_owned())?;
                 callback.send(session_ref, message, &call.key)
+            }
+            "git" => {
+                let path = call.args["path"]
+                    .as_str()
+                    .ok_or_else(|| "git path is required".to_owned())?;
+                let main = call.args["main"].as_str().unwrap_or("main");
+                match call.args["op"].as_str() {
+                    Some("branches") => {
+                        match tokio::time::timeout(GIT_TIMEOUT, git_branches(path, main)).await {
+                            Ok(report) => report,
+                            Err(_) => Err("git branches timed out after 20 s".to_owned()),
+                        }
+                    }
+                    Some(other) => Err(format!("git operation '{other}' is not supported")),
+                    None => Err("git op is required".to_owned()),
+                }
+            }
+            "herder" => {
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "herder tool is required".to_owned())?;
+                let Some(arguments) = call.args["args"].as_object() else {
+                    return Err("herder args must be an object".to_owned());
+                };
+                let dispatched = match catalog::dispatch(tool, Value::Object(arguments.clone())) {
+                    Ok(dispatched) => dispatched,
+                    Err(catalog::DispatchError::InvalidInput(error)) => {
+                        return Err(format!("herder {tool} read is not valid: {error}"));
+                    }
+                    Err(_) => return Err(format!("herder {tool} is not a known read")),
+                };
+                if dispatched.access != catalog::Access::Read {
+                    return Err(format!(
+                        "herder() only reads: {tool} is not a read operation"
+                    ));
+                }
+                let reads = host
+                    .reads
+                    .get()
+                    .ok_or_else(|| "herder reads are unavailable".to_owned())?;
+                let result = tokio::time::timeout(
+                    HERDER_READ_TIMEOUT,
+                    reads.call(&host.identity, dispatched.request),
+                )
+                .await
+                .map_err(|_| format!("herder {tool} read exceeded 20 s"))?
+                .ok_or_else(|| format!("herder {tool} read is not connected"))?;
+                if result.is_error == Some(true) {
+                    let code = result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|value| value.get("code"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("refused");
+                    return Err(format!("herder {tool} was refused: {code}"));
+                }
+                Ok(result.structured_content.unwrap_or(Value::Null))
             }
             _ => Err("unsupported immediate workflow call".into()),
         }
@@ -1056,6 +1420,90 @@ impl WorkflowApplication {
         Ok(result.structured_content.unwrap_or(Value::Null))
     }
 
+    /// Poll a child session on another instance through the fleet port. One
+    /// poll per call is in flight, and a silent child is asked again after
+    /// `REMOTE_POLL_MS`.
+    fn poll_remote(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+    ) {
+        let (Some(fleet), Some(host)) = (FLEET.get(), self.host.as_ref()) else {
+            return;
+        };
+        let Some(session_ref) = dispatch["session_ref"].as_str().map(str::to_owned) else {
+            return;
+        };
+        let inflight_key = format!("poll:{id}:{}", call.key);
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&inflight_key) {
+                return;
+            }
+            inflight.insert(inflight_key.clone(), id.to_owned());
+        }
+        let application = self.clone_for_task();
+        let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
+        let (id, source, journal, call) =
+            (id.to_owned(), source.to_owned(), journal.clone(), call.clone());
+        let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
+        let timeout = ask_timeout(&call, dispatch);
+        tokio::spawn(async move {
+            let read = |request| {
+                let fleet = Arc::clone(&fleet);
+                let identity = host.identity.clone();
+                async move {
+                    fleet
+                        .call(&identity, request)
+                        .await
+                        .and_then(|result| result.structured_content)
+                        .unwrap_or(Value::Null)
+                }
+            };
+            let status = read(catalog::Request::Session(catalog::Session::Status {
+                session_ref: session_ref.clone(),
+            }))
+            .await;
+            let outcome = if status.is_null() {
+                Ok(None)
+            } else {
+                let messages = read(catalog::Request::Session(catalog::Session::Messages {
+                    session_ref: session_ref.clone(),
+                    cursor: None,
+                }))
+                .await;
+                remote_answer(&status, &messages, since)
+            };
+            let settled = match outcome {
+                Ok(Some(answer)) => Some(JournalValue::Ok {
+                    ok: true,
+                    value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
+                }),
+                Err(error) => Some(JournalValue::Err { ok: false, error }),
+                Ok(None) => timeout.map(|error| JournalValue::Err { ok: false, error }),
+            };
+            match settled {
+                Some(value) => {
+                    let mut next = journal;
+                    next.insert(call.key.clone(), value);
+                    application.spawn_advance(id, source, next);
+                }
+                None => tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await,
+            }
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&inflight_key);
+        });
+    }
+
     async fn dispatch_agent(
         &self,
         id: String,
@@ -1073,6 +1521,23 @@ impl WorkflowApplication {
             .flatten()
             .and_then(|job| job.result)
             .unwrap_or_else(|| json!({}));
+        // A route step may name another instance; it is created and driven
+        // through the fleet port and polled by `poll_remote`.
+        let remote_instance = args["instance"]
+            .as_str()
+            .filter(|instance| !instance.is_empty() && *instance != host.instance_ref)
+            .map(str::to_owned);
+        let (create_port, deliver_port) = match (&remote_instance, FLEET.get()) {
+            (None, _) => (Arc::clone(&host.create), Arc::clone(&host.deliver)),
+            (Some(_), Some(fleet)) => (Arc::clone(fleet), Arc::clone(fleet)),
+            (Some(instance), None) => {
+                let error = format!(
+                    "instance {instance} is not reachable from this workflow: no multi-owner fleet in this process"
+                );
+                self.record_dispatch_failure(&id, &source, &journal, &pending, &call, &error);
+                return;
+            }
+        };
         let existing_session = dispatch["dispatch"][&call.key]["session_ref"]
             .as_str()
             .map(str::to_owned);
@@ -1081,14 +1546,20 @@ impl WorkflowApplication {
             None => {
                 let name = format!("wf_{}_{}", id, call.key.replace(':', "_"));
                 let request = catalog::Request::Create(catalog::Create::Named {
-                    instance_ref: host.instance_ref.clone(),
+                    instance_ref: remote_instance
+                        .clone()
+                        .unwrap_or_else(|| host.instance_ref.clone()),
                     name,
-                    cwd: host.cwd.clone(),
+                    cwd: args["cwd"]
+                        .as_str()
+                        .filter(|cwd| !cwd.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| host.cwd.clone()),
                     model: args["model"].as_str().map(str::to_owned),
                     reasoning_effort: None,
                     service_tier: None,
                 });
-                let Some(result) = host.create.call(&host.identity, request).await else {
+                let Some(result) = create_port.call(&host.identity, request).await else {
                     self.record_dispatch_failure(
                         &id,
                         &source,
@@ -1110,8 +1581,11 @@ impl WorkflowApplication {
                     );
                     return;
                 };
+                let refused = result.is_error == Some(true);
                 if session_ref_from_create_content(&content).is_none()
-                    && let Some(task_id) = content.get("_herder_create_task").and_then(Value::as_str)
+                    && let Some(task_id) =
+                        content.get("_herder_create_task").and_then(Value::as_str)
+                    && remote_instance.is_none()
                     && let Some(resolver) = &host.create_resolver
                 {
                     let Some(resolved) = resolver.resolve_create(task_id).await else {
@@ -1152,14 +1626,19 @@ impl WorkflowApplication {
                 match session_ref_from_create_content(&content) {
                     Some((session_ref, native_session_id)) => (session_ref, native_session_id),
                     None => {
+                        let error = create_error_text(&content)
+                            .unwrap_or_else(|| "create session returned no session_ref".to_owned());
                         self.record_dispatch_failure(
                             &id,
                             &source,
                             &journal,
                             &pending,
                             &call,
-                            "create session returned no session_ref",
+                            &error,
                         );
+                        if refused || create_effect_is_none(&content) {
+                            self.mark_dispatch_terminal(&id, &call.key);
+                        }
                         return;
                     }
                 }
@@ -1175,7 +1654,7 @@ impl WorkflowApplication {
             request_key,
             sender: None,
         });
-        let Some(result) = host.deliver.call(&host.identity, deliver).await else {
+        let Some(result) = deliver_port.call(&host.identity, deliver).await else {
             self.record_dispatch_failure(
                 &id,
                 &source,
@@ -1210,6 +1689,9 @@ impl WorkflowApplication {
                 "native_session_id": native_session_id,
                 "attempts": attempts,
                 "dispatched": true,
+                "dispatched_at": unix_ms(),
+                "remote": remote_instance.is_some(),
+                "instance": remote_instance,
             });
             job.result = Some(result);
             job.state = JobState::Waiting;
@@ -1242,6 +1724,14 @@ impl WorkflowApplication {
         eprintln!("[workflow {id} {}] {error}", call.key);
     }
 
+    fn mark_dispatch_terminal(&self, id: &str, key: &str) {
+        let _ = self.jobs.update(id, |job| {
+            let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            result["dispatch"][key]["attempts"] = json!(5);
+            job.result = Some(result);
+        });
+    }
+
     fn record_dispatch_attempt(&self, id: &str, key: &str) -> bool {
         let mut accepted = false;
         if self
@@ -1269,6 +1759,20 @@ impl WorkflowApplication {
     fn error(code: &str) -> CallToolResult {
         CallToolResult::structured_error(json!({"code": code, "effect": "none"}))
     }
+
+    /// The same refusal with the reason a script author can act on, bounded to stay readable.
+    fn detailed_error(code: &str, message: &str) -> CallToolResult {
+        let message = message.trim();
+        let end = message
+            .char_indices()
+            .nth(2000)
+            .map_or(message.len(), |(index, _)| index);
+        CallToolResult::structured_error(json!({
+            "code": code,
+            "effect": "none",
+            "message": &message[..end],
+        }))
+    }
 }
 
 fn unix_ms() -> u64 {
@@ -1276,6 +1780,322 @@ fn unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn digest(value: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    Sha256::digest(value)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// One sandbox `git()` call is bounded in time; every git argument is assembled by the host.
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+/// One sandbox `herder()` read is bounded in time like an MCP read of the same tool.
+const HERDER_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
+// Ref and worktree listings grow with the repository; the herder checkout needs tens of KiB.
+const GIT_LISTING_LIMIT: usize = 1024 * 1024;
+
+fn git_command(repo: &Path, args: &[&str]) -> tokio::process::Command {
+    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let mut command = tokio::process::Command::new("git");
+    command
+        .args([
+            "--no-pager",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+        ])
+        .args(args)
+        .current_dir(repo)
+        .env_clear()
+        .env("PATH", path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C");
+    // Dates are reported in local time: git and the host must agree on the zone.
+    if let Some(zone) = std::env::var_os("TZ") {
+        command.env("TZ", zone);
+    }
+    command
+}
+
+/// One read-only git command with bounded output. The caller bounds the whole call in time;
+/// dropping it kills the child.
+async fn git(repo: &Path, limit: usize, args: &[&str]) -> Result<String, String> {
+    let output = git_command(repo, args)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|error| format!("git could not start: {error}"))?;
+    if output.stdout.len() + output.stderr.len() > limit {
+        return Err(format!(
+            "git {} produced more than {} KiB",
+            args[0],
+            limit / 1024
+        ));
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_owned())
+}
+
+/// A branch or commit the sandbox may name: plain characters only, never an option or a range.
+fn valid_reference(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with(['.', '-', '/'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.ends_with('/')
+        && !name.ends_with('.')
+        && !name.ends_with(".lock")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+}
+
+struct UnmergedBranch {
+    branch: String,
+    remote: bool,
+    committed_at: i64,
+    committed: String,
+    commit: String,
+}
+
+/// `outside_main`, `unique` and `equivalent` for one branch tip, each from a fixed git command.
+/// `git cherry` ignores merge commits, so `unique` and `equivalent` do not count them either.
+async fn branch_numbers(repo: &Path, main_commit: &str, commit: &str) -> Result<[u64; 3], String> {
+    let outside = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &["rev-list", "--count", &format!("{main_commit}..{commit}")],
+    )
+    .await?;
+    let plain = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &[
+            "rev-list",
+            "--count",
+            "--no-merges",
+            &format!("{main_commit}..{commit}"),
+        ],
+    )
+    .await?;
+    let fresh = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &[
+            "rev-list",
+            "--count",
+            "--no-merges",
+            "--cherry-pick",
+            "--right-only",
+            &format!("{main_commit}...{commit}"),
+        ],
+    )
+    .await?;
+    let count = |text: String| {
+        text.trim()
+            .parse::<u64>()
+            .map_err(|_| "git rev-list returned no count".to_owned())
+    };
+    let (outside, plain, fresh) = (count(outside)?, count(plain)?, count(fresh)?);
+    Ok([outside, fresh, plain.saturating_sub(fresh)])
+}
+
+/// Days since 1970-01-01 of a civil date.
+fn civil_day(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(if month > 2 { month - 3 } else { month + 9 });
+    let day_of_year = (153 * month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146097 + day_of_era - 719468
+}
+
+fn civil_day_of(date: &str) -> Option<i64> {
+    let (year, rest) = date.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    Some(civil_day(
+        year.parse().ok()?,
+        month.parse().ok()?,
+        day.parse().ok()?,
+    ))
+}
+
+/// Today's civil date in the process time zone, the zone git reports local dates in.
+fn today_local() -> Option<(i64, u32, u32)> {
+    // SAFETY: `localtime_r` writes only into the zeroed `tm` we own and reads the zone database.
+    unsafe {
+        let now = (unix_ms() / 1000) as libc::time_t;
+        let mut local: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut local).is_null() {
+            return None;
+        }
+        Some((
+            i64::from(local.tm_year + 1900),
+            (local.tm_mon + 1) as u32,
+            local.tm_mday as u32,
+        ))
+    }
+}
+
+/// Local and remote-tracking branches of one repository whose tip is not an ancestor of `main`.
+async fn git_branches(path: &str, main: &str) -> Result<Value, String> {
+    if !valid_reference(main) {
+        return Err(format!("main is not a valid branch name: {main}"));
+    }
+    let directory = Path::new(path);
+    if !directory.is_absolute() || !directory.is_dir() {
+        return Err(format!("path is not an existing directory: {path}"));
+    }
+    let repo = directory
+        .canonicalize()
+        .map_err(|error| format!("path is not readable: {path}: {error}"))?;
+    let resolved = git(
+        &repo,
+        GIT_OUTPUT_LIMIT,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{main}^{{commit}}"),
+        ],
+    )
+    .await;
+    let main_commit = match resolved {
+        Ok(commit) => commit,
+        Err(error) if error.contains("not a git repository") => {
+            return Err(format!("path is not a git repository: {}", repo.display()));
+        }
+        Err(_) => return Err(format!("branch {main} is not found in {}", repo.display())),
+    };
+    let listing = git(
+        &repo,
+        GIT_LISTING_LIMIT,
+        &[
+            "for-each-ref",
+            &format!("--no-merged={main_commit}"),
+            "--format=%(refname)%09%(committerdate:unix)%09%(committerdate:format-local:%Y-%m-%d)%09%(objectname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .await?;
+    let mut branches = Vec::new();
+    for line in listing.lines() {
+        let mut fields = line.split('\t');
+        let (Some(name), Some(committed_at), Some(committed), Some(commit)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // `origin/HEAD` only mirrors the default branch of the remote.
+        if name.ends_with("/HEAD") {
+            continue;
+        }
+        let (remote, branch) = match name.strip_prefix("refs/heads/") {
+            Some(branch) => (false, branch),
+            None => (true, name.strip_prefix("refs/remotes/").unwrap_or(name)),
+        };
+        branches.push(UnmergedBranch {
+            branch: branch.to_owned(),
+            remote,
+            committed_at: committed_at.parse().unwrap_or(0),
+            committed: committed.to_owned(),
+            commit: commit.to_owned(),
+        });
+    }
+    let (repo, main) = (repo.as_path(), main_commit.as_str());
+    // Eight branches at a time keep a large repository inside the call's time limit.
+    let counts: Vec<_> = branches
+        .iter()
+        .map(|branch| branch_numbers(repo, main, &branch.commit))
+        .collect();
+    let numbers: Vec<Result<[u64; 3], String>> = stream::iter(counts).buffered(8).collect().await;
+    let worktrees = git(
+        repo,
+        GIT_LISTING_LIMIT,
+        &["worktree", "list", "--porcelain"],
+    )
+    .await?;
+    let mut worktree_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut worktree = None;
+    for line in worktrees.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            worktree = Some(path.to_owned());
+        }
+        if let Some(branch) = line.strip_prefix("branch refs/heads/")
+            && let Some(path) = &worktree
+        {
+            worktree_of.insert(branch.to_owned(), path.clone());
+        }
+    }
+    let today = today_local().map(|(year, month, day)| civil_day(year, month, day));
+    let mut report = Vec::new();
+    let mut older_than_one_day = 0;
+    let mut squash_only = 0;
+    for (branch, numbers) in branches.into_iter().zip(numbers) {
+        let [outside_main, unique, equivalent] = numbers?;
+        let age_days = today
+            .zip(civil_day_of(&branch.committed))
+            .map_or(0, |(today, committed)| (today - committed).max(0));
+        older_than_one_day += u64::from(age_days > 1);
+        squash_only += u64::from(outside_main > 0 && unique == 0);
+        // A remote-tracking branch is checked out through its local name.
+        let local = if branch.remote {
+            branch
+                .branch
+                .split_once('/')
+                .map_or(branch.branch.as_str(), |(_, rest)| rest)
+        } else {
+            branch.branch.as_str()
+        };
+        report.push(json!({
+            "branch": branch.branch,
+            "remote": branch.remote,
+            "age_days": age_days,
+            "committed_at": branch.committed_at,
+            "committed": branch.committed,
+            "outside_main": outside_main,
+            "unique": unique,
+            "equivalent": equivalent,
+            "worktree_path": worktree_of.get(local),
+        }));
+    }
+    let summary = format!(
+        "{} unmerged={} older_than_1d={older_than_one_day} squash_only={squash_only}",
+        repo.display(),
+        report.len()
+    );
+    Ok(json!({
+        "repo": repo.display().to_string(),
+        "main": main,
+        "main_commit": main_commit,
+        "branches": report,
+        "summary": summary,
+    }))
 }
 
 fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<String>)> {
@@ -1286,6 +2106,29 @@ fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<St
         .or_else(|| content["address"]["nativeSessionId"].as_str())
         .map(str::to_owned);
     Some((session_ref, native_session_id))
+}
+
+fn create_effect_is_none(content: &Value) -> bool {
+    content.get("effect").and_then(Value::as_str) == Some("none")
+}
+
+fn create_error_text(content: &Value) -> Option<String> {
+    let object = content.as_object()?;
+    let code = object.get("code").and_then(Value::as_str);
+    let message = object.get("message").and_then(Value::as_str);
+    let correction = object.get("correction").and_then(Value::as_str);
+    if code.is_none() && message.is_none() && correction.is_none() {
+        return None;
+    }
+    Some(
+        [code.map(|value| format!("code: {value}")),
+            message.map(|value| format!("message: {value}")),
+            correction.map(|value| format!("correction: {value}"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; "),
+    )
 }
 
 fn webhook_matches(trigger: &Value, event: &Value) -> bool {
@@ -1333,14 +2176,26 @@ impl ApplicationPort for WorkflowApplication {
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
                     let composed = compose_source(&blocks, &source);
-                    if let Err(_) = validate_source(&composed) {
-                        return Some(Self::error("workflow_compile_failed"));
+                    if let Err(error) = validate_source(&composed) {
+                        return Some(Self::detailed_error(
+                            "workflow_compile_failed",
+                            &error.to_string(),
+                        ));
+                    }
+                    if WorkflowRepository::is_builtin_name(&name) {
+                        return Some(Self::detailed_error(
+                            "workflow_name_reserved",
+                            &format!(
+                                "names starting with `{BUILTIN_PREFIX}` belong to built-in definitions; save under another name"
+                            ),
+                        ));
                     }
                     let triggers = triggers.or_else(|| workflow_triggers_from_source(&source));
                     match self.workflows.save(WorkflowDefinition {
                         name,
                         source,
                         triggers,
+                        builtin: false,
                     }) {
                         Ok(definition) => {
                             Some(CallToolResult::structured(json!({"workflow": definition})))
@@ -1352,7 +2207,16 @@ impl ApplicationPort for WorkflowApplication {
                     .workflows
                     .list()
                     .ok()
-                    .map(|workflows| CallToolResult::structured(json!({"workflows": workflows})))
+                    // Names only: sources are tens of KB and `get` returns one.
+                    .map(|workflows| {
+                        let rows: Vec<Value> = workflows
+                            .iter()
+                            .map(|w| {
+                                json!({"name": w.name, "triggers": w.triggers, "builtin": w.builtin, "source_bytes": w.source.len()})
+                            })
+                            .collect();
+                        CallToolResult::structured(json!({"workflows": rows, "hint": "workflow get {name} returns the source"}))
+                    })
                     .or(Some(Self::error("workflow_store_unavailable"))),
                 catalog::Request::Workflow(catalog::Workflow::Get { name, .. }) => self
                     .workflows
@@ -1372,7 +2236,10 @@ impl ApplicationPort for WorkflowApplication {
                     signature,
                 }) {
                     Ok(block) => Some(CallToolResult::structured(json!({"block": block}))),
-                    Err(_) => Some(Self::error("block_compile_failed")),
+                    Err(error) => Some(Self::detailed_error(
+                        "block_compile_failed",
+                        &error.to_string(),
+                    )),
                 },
                 catalog::Request::Block(catalog::Block::List { .. }) => self
                     .blocks
@@ -1387,7 +2254,11 @@ impl ApplicationPort for WorkflowApplication {
                     .flatten()
                     .map(|block| CallToolResult::structured(json!({"block": block})))
                     .or(Some(Self::error("block_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Run { instance_ref: _, name, args }) => {
+                catalog::Request::Workflow(catalog::Workflow::Run {
+                    instance_ref: _,
+                    name,
+                    args,
+                }) => {
                     let workflow = match self.workflows.get(&name) {
                         Ok(Some(workflow)) => workflow,
                         Ok(None) => return Some(Self::error("workflow_not_found")),
@@ -1401,7 +2272,10 @@ impl ApplicationPort for WorkflowApplication {
                         json!({"run_id": job.id, "status": job.state}),
                     ))
                 }
-                catalog::Request::Workflow(catalog::Workflow::Status { instance_ref: _, run_id }) => self
+                catalog::Request::Workflow(catalog::Workflow::Status {
+                    instance_ref: _,
+                    run_id,
+                }) => self
                     .jobs
                     .get(&run_id)
                     .ok()
@@ -1446,6 +2320,8 @@ const agent = (harness, model) => ({ ask: prompt => __c("agent.ask", { harness, 
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
+const git = operation => __c("git", operation);
+const herder = (tool, args) => __c("herder", { tool, args });
 const deliver = value => __c("deliver", value);
 const callback = (sessionId, text) => __c("callback", { sessionId, text });
 const now = () => __c("now", {});
@@ -1465,6 +2341,26 @@ const fallback = async (...fns) => {
   }
   throw last;
 };
+const ask = async (prompt, options = {}) => {
+  const route = options.route && options.route.length ? options.route : [{ model: options.model }];
+  const errors = [];
+  for (const step of route) {
+    const tries = Math.max(1, (step.retries ?? options.retries ?? 0) + 1);
+    const backoffMs = step.backoffMs ?? options.backoffMs ?? 0;
+    const timeoutMs = step.timeoutMs ?? options.timeoutMs ?? null;
+    for (let attempt = 1; attempt <= tries; attempt++) {
+      try {
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
+        if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
+        return value;
+      } catch (error) {
+        errors.push(`${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}#${attempt}: ${error && error.message ? error.message : String(error)}`);
+        if (attempt < tries && backoffMs > 0) await sleep(backoffMs * attempt);
+      }
+    }
+  }
+  throw new Error(`ask failed on every route step: ${errors.join("; ")}`);
+};
 globalThis.Date = undefined;
 globalThis.fetch = undefined;
 globalThis.setTimeout = undefined;
@@ -1474,7 +2370,8 @@ globalThis.clearInterval = undefined;
 Math.random = undefined;
 "#;
 
-pub fn run_step(source: &str, journal: &Journal) -> StepResult {
+/// One replay step: `args` is what `main` receives; a missing journal entry suspends the step.
+pub fn run_step(source: &str, journal: &Journal, args: &Value) -> StepResult {
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
@@ -1517,15 +2414,24 @@ pub fn run_step(source: &str, journal: &Journal) -> StepResult {
         ctx.globals()
             .set("__call", host_call)
             .map_err(|error| error.to_string())?;
+        // The arguments travel as a JSON string literal, so no script text is ever interpolated.
+        let args_literal = if args.is_null() {
+            "undefined".to_owned()
+        } else {
+            format!(
+                "JSON.parse({})",
+                serde_json::to_string(&args.to_string()).expect("JSON text serializes")
+            )
+        };
         ctx.eval::<(), _>(format!(
-            "{}\n{}\n{}",
+            "{}\n{}\nglobalThis.__args = {args_literal};\n{}",
             PRELUDE,
             source,
             r#"
 globalThis.__result = undefined;
 globalThis.__error = undefined;
 (async () => {
-  try { globalThis.__result = await main(); }
+  try { globalThis.__result = await main(globalThis.__args); }
   catch (error) { globalThis.__error = String(error); }
 })();
 "#
@@ -1559,19 +2465,27 @@ globalThis.__error = undefined;
         Err(error) => StepResult::Failed(error),
         Ok((Some(error), _)) => StepResult::Failed(error),
         Ok((None, Some(value))) => StepResult::Completed(value),
-        Ok((None, None)) => StepResult::Suspended(
-            state
+        // No result and nothing pending means main returned undefined: the run is complete.
+        Ok((None, None)) => {
+            let pending = state
                 .lock()
                 .expect("workflow host state is not poisoned")
                 .pending
-                .clone(),
-        ),
+                .clone();
+            if pending.is_empty() {
+                StepResult::Completed(Value::Null)
+            } else {
+                StepResult::Suspended(pending)
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn add(journal: &mut Journal, key: &str, value: Value) {
         journal.insert(key.into(), JournalValue::Ok { ok: true, value });
@@ -1588,7 +2502,7 @@ mod tests {
         }"#;
         let mut journal = Journal::new();
         assert_eq!(
-            run_step(source, &journal),
+            run_step(source, &journal, &Value::Null),
             StepResult::Suspended(vec![PendingCall {
                 key: "0:now".into(),
                 kind: "now".into(),
@@ -1597,7 +2511,7 @@ mod tests {
         );
         add(&mut journal, "0:now", json!(1));
         assert_eq!(
-            run_step(source, &journal),
+            run_step(source, &journal, &Value::Null),
             StepResult::Suspended(vec![PendingCall {
                 key: "1:mcp".into(),
                 kind: "mcp".into(),
@@ -1606,7 +2520,7 @@ mod tests {
         );
         add(&mut journal, "1:mcp", json!(2));
         assert_eq!(
-            run_step(source, &journal),
+            run_step(source, &journal, &Value::Null),
             StepResult::Suspended(vec![PendingCall {
                 key: "2:sleep".into(),
                 kind: "sleep".into(),
@@ -1615,7 +2529,7 @@ mod tests {
         );
         add(&mut journal, "2:sleep", Value::Null);
         assert_eq!(
-            run_step(source, &journal),
+            run_step(source, &journal, &Value::Null),
             StepResult::Suspended(vec![
                 PendingCall {
                     key: "3:mcp".into(),
@@ -1632,7 +2546,7 @@ mod tests {
         add(&mut journal, "3:mcp", json!(4));
         add(&mut journal, "4:mcp", json!(5));
         assert_eq!(
-            run_step(source, &journal),
+            run_step(source, &journal, &Value::Null),
             StepResult::Completed(json!([1, 2, null, 4, 5]))
         );
     }
@@ -1664,9 +2578,10 @@ mod tests {
 
     #[test]
     fn wait_timer_is_a_durable_pending_call() {
-        let source = "async function main() { await wait({ kind: 'timer', delayMs: 10 }); return 1; }";
+        let source =
+            "async function main() { await wait({ kind: 'timer', delayMs: 10 }); return 1; }";
         assert_eq!(
-            run_step(source, &Journal::new()),
+            run_step(source, &Journal::new(), &Value::Null),
             StepResult::Suspended(vec![PendingCall {
                 key: "0:wait".into(),
                 kind: "wait".into(),
@@ -1683,11 +2598,18 @@ mod tests {
             name: "pong".into(),
             source: "async function main() { return await now(); }".into(),
             triggers: None,
+            builtin: false,
         };
         repository.save(definition.clone()).unwrap();
         assert_eq!(repository.get("pong").unwrap(), Some(definition.clone()));
         let reopened = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
-        assert_eq!(reopened.list().unwrap(), vec![definition]);
+        let saved: Vec<_> = reopened
+            .list()
+            .unwrap()
+            .into_iter()
+            .filter(|item| !item.builtin)
+            .collect();
+        assert_eq!(saved, vec![definition]);
     }
 
     #[test]
@@ -1698,9 +2620,22 @@ mod tests {
             name: "broken".into(),
             source: "async function main( {".into(),
             triggers: None,
+            builtin: false,
         });
         assert!(result.is_err());
-        assert!(repository.list().unwrap().is_empty());
+        assert!(
+            repository.list().unwrap().iter().all(|item| item.builtin),
+            "only built-in definitions are listed"
+        );
+    }
+
+    #[test]
+    fn workflow_registry_path_is_shared_with_workflow_engine() {
+        let database = Path::new("/var/lib/herder/owner.db");
+        assert_eq!(
+            WorkflowApplication::workflow_jobs_path(database),
+            database.with_extension("workflow-jobs.json")
+        );
     }
 
     #[test]
@@ -1708,7 +2643,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("owner.db");
         let app = WorkflowApplication::open(&db).unwrap();
-        assert_eq!(app.blocks.get("github.waitCI").unwrap(), Some(github_wait_ci()));
+        assert_eq!(
+            app.blocks.get("github.waitCI").unwrap(),
+            Some(github_wait_ci())
+        );
         assert!(!db.with_extension("blocks.json").exists());
     }
 
@@ -1886,6 +2824,33 @@ mod tests {
     }
 
     #[test]
+    fn failed_workflow_record_clears_suspended_pending_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "pending-test", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"pending": [{"kind": "agent.ask"}]}));
+            })
+            .unwrap();
+        application.record(
+            &job.id,
+            JobState::Failed,
+            Some("create session rejected".into()),
+            None,
+            json!({}),
+        );
+        let saved = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Failed);
+        assert_eq!(saved.error.as_deref(), Some("create session rejected"));
+        assert_eq!(saved.result.unwrap()["pending"], json!([]));
+    }
+
+    #[test]
     fn webhook_trigger_matches_source_event_and_payload_fields() {
         let trigger =
             json!({"source":"github","event":"check_suite","match":{"conclusion":"failure"}});
@@ -1930,5 +2895,1005 @@ mod tests {
             session_ref_from_create_content(&json!({"_herder_create_task": "task"})),
             None
         );
+    }
+
+    struct CountingDeliver(Arc<AtomicUsize>, Option<std::time::Duration>);
+
+    impl ApplicationPort for CountingDeliver {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            _: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                if let Some(delay) = self.1 {
+                    tokio::time::sleep(delay).await;
+                }
+                Some(CallToolResult::structured(json!({"outcome": "confirmed"})))
+            })
+        }
+    }
+
+    struct NoCompletion;
+
+    impl WorkflowCompletionReader for NoCompletion {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+    }
+
+    fn principal() -> ConnectionIdentity {
+        ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("owner".into()),
+            }),
+            None,
+        )
+    }
+
+    fn hosted(directory: &Path, deliver: Arc<dyn ApplicationPort>) -> Arc<WorkflowApplication> {
+        Arc::new(
+            WorkflowApplication::open(&directory.join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: deliver.clone(),
+                    create_resolver: None,
+                    deliver,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(NoCompletion),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        )
+    }
+
+    /// Wait until the run reaches a terminal state and return its record.
+    async fn terminal(application: &WorkflowApplication, id: &str) -> JobRecord {
+        for _ in 0..1000 {
+            if let Some(job) = application.jobs.get(id).unwrap()
+                && job.state.terminal()
+            {
+                return job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "run did not finish: {:?}",
+            application.jobs.get(id).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_args_and_trigger_events_reach_main() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run(
+                "echo-args".into(),
+                "export default async function main(args: { repos: string[] }) {\n  return { count: args.repos.length, first: args.repos[0] };\n}".into(),
+                json!({"repos": ["a", "b"]}),
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"count": 2, "first": "a"})));
+
+        let saved = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Save {
+                    instance_ref: None,
+                    name: "hooked".into(),
+                    source: "export const on = { webhook: { source: \"test\" } };\nexport default async function main(event: { payload: { id: number } }) {\n  const t = await now();\n  return { id: event.payload.id, t };\n}".into(),
+                    triggers: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(saved.is_error, Some(true), "{saved:?}");
+        let runs = application
+            .trigger_event(&json!({"source":"test","event":"push","payload":{"id":7}}))
+            .unwrap();
+        let done = terminal(&application, &runs[0].id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result.unwrap()["id"], json!(7));
+    }
+
+    #[tokio::test]
+    async fn main_without_return_completes_with_null() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run(
+                "quiet".into(),
+                "export default async function main() {\n  await log(\"done\");\n}".into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        // JSON null and an absent result read the same; the run is complete either way.
+        assert!(done.result.is_none());
+        assert_eq!(done.metadata.unwrap()["events"][0]["value"], json!("done"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_wait_kind_fails_with_an_explanation() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run(
+                "wait-session".into(),
+                "export default async function main() {\n  await wait({ kind: \"session\", session_ref: \"session:x\" });\n  return 1;\n}".into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed, "{done:?}");
+        let error = done.error.unwrap();
+        assert!(
+            error.contains('\'') && error.contains("session") && error.contains("timer"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_reaches_a_terminal_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "cancel-test", None)
+            .unwrap();
+        application
+            .advance(
+                job.id.clone(),
+                "async function main() { await sleep(60000); return \"slept\"; }".into(),
+                Journal::new(),
+            )
+            .await;
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        let cancelled = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Cancel {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(cancelled.is_error, Some(true));
+        application.tick();
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn long_args_still_produce_a_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let args = json!({"repos": (0..6)
+            .map(|index| json!({"path": format!("/home/roomhacker/agents-projects/repo-{index:02}"), "main": "origin/main"}))
+            .collect::<Vec<_>>()});
+        assert!(args.to_string().len() > 240);
+        let job = application
+            .start_run(
+                "long-args".into(),
+                "export default async function main(args: { repos: unknown[] }) {\n  const t = await now();\n  return { count: args.repos.length, t };\n}".into(),
+                args,
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result.unwrap()["count"], json!(6));
+    }
+
+    #[tokio::test]
+    async fn same_args_run_twice_execute_effects_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(deliveries.clone(), None)),
+        );
+        let source = "async function main() {\n  await deliver({ session_ref: \"session:x\", message: \"hello\" });\n  await sleep(60000);\n  return \"done\";\n}";
+        let first = application
+            .start_run("once".into(), source.into(), json!({"key": "same"}))
+            .unwrap();
+        for _ in 0..1000 {
+            if deliveries.load(Ordering::SeqCst) == 1
+                && application.jobs.get(&first.id).unwrap().unwrap().state == JobState::Waiting
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+        let second = application
+            .start_run("once".into(), source.into(), json!({"key": "same"}))
+            .unwrap();
+        assert_eq!(second.id, first.id);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            deliveries.load(Ordering::SeqCst),
+            1,
+            "a retry replayed the delivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn tick_does_not_run_a_second_advance_while_one_is_in_flight() {
+        let directory = tempfile::tempdir().unwrap();
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(
+                deliveries.clone(),
+                Some(std::time::Duration::from_millis(1500)),
+            )),
+        );
+        let job = application
+            .jobs
+            .start("workflow", "tick-twice", None)
+            .unwrap();
+        application
+            .advance(
+                job.id.clone(),
+                "async function main() {\n  await sleep(0);\n  await deliver({ session_ref: \"session:x\", message: \"hello\" });\n  return \"done\";\n}".into(),
+                Journal::new(),
+            )
+            .await;
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        application.tick();
+        // The first advance is still blocked inside the slow delivery.
+        application.tick();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(
+            deliveries.load(Ordering::SeqCst),
+            1,
+            "a second advance delivered again"
+        );
+    }
+
+    #[tokio::test]
+    async fn save_reports_compiler_diagnostics_and_accepts_eager_args() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let save = |name: &str, source: &str| {
+            let name = name.to_owned();
+            let source = source.to_owned();
+            let application = application.clone_for_task();
+            async move {
+                application
+                    .call(
+                        &principal(),
+                        catalog::Request::Workflow(catalog::Workflow::Save {
+                            instance_ref: None,
+                            name,
+                            source,
+                            triggers: None,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        // clone_for_task keeps the same stores, so the repository sees both saves.
+        let broken = save(
+            "broken",
+            "export default async function main() {\n  return missingVariable;\n}",
+        )
+        .await;
+        assert_eq!(broken.is_error, Some(true));
+        let error = broken.structured_content.unwrap();
+        assert_eq!(error["code"], json!("workflow_compile_failed"));
+        let message = error["message"].as_str().unwrap();
+        assert!(
+            message.contains("missingVariable") && message.contains("workflow.ts.typecheck.ts"),
+            "{error}"
+        );
+        assert!(
+            !message.contains('\u{1b}'),
+            "diagnostics must be plain text: {error}"
+        );
+        let eager = save(
+            "eager-args",
+            "export default async function main(args: { repos: unknown[] }) {\n  return { count: args.repos.length };\n}",
+        )
+        .await;
+        assert_ne!(eager.is_error, Some(true), "{eager:?}");
+        assert!(application.workflows.get("eager-args").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn builtin_definitions_are_prefixed_marked_and_reserved() {
+        let directory = tempfile::tempdir().unwrap();
+        let application =
+            Arc::new(WorkflowApplication::open(&directory.path().join("owner.db")).unwrap());
+        let list = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::List { instance_ref: None }),
+            )
+            .await
+            .unwrap();
+        let workflows = list.structured_content.unwrap()["workflows"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let api = workflows
+            .iter()
+            .find(|workflow| workflow["name"] == "example.api")
+            .expect("builtin API reference is listed");
+        assert_eq!(api["builtin"], json!(true));
+        assert!(api.get("source").is_none(), "list stays small");
+        let got = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Get {
+                    instance_ref: None,
+                    name: "example.api".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(got.is_error, Some(true));
+        let got = got.structured_content.unwrap();
+        let reference = got["workflow"]["source"].as_str().unwrap();
+        assert!(
+            reference.contains(FACADE_DTS),
+            "reference drifted from the facade"
+        );
+        assert!(
+            validate_source(reference).is_ok(),
+            "reference must compile against the facade"
+        );
+        let run = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Run {
+                    instance_ref: None,
+                    name: "example.api".into(),
+                    args: Value::Null,
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = run.structured_content.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let done = terminal(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+
+        let user_copy = "export default async function main() {\n  return \"user copy\";\n}";
+        for (name, expected) in [
+            ("example.mine", "workflow_name_reserved"),
+            ("lead-branch-debt", "saved"),
+        ] {
+            let result = application
+                .call(
+                    &principal(),
+                    catalog::Request::Workflow(catalog::Workflow::Save {
+                        instance_ref: None,
+                        name: name.into(),
+                        source: user_copy.into(),
+                        triggers: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            if expected == "saved" {
+                assert_ne!(result.is_error, Some(true), "{result:?}");
+            } else {
+                assert_eq!(result.structured_content.unwrap()["code"], json!(expected));
+            }
+        }
+        // A user's definition keeps its plain name and is still read from state.
+        let got = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Get {
+                    instance_ref: None,
+                    name: "lead-branch-debt".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        let workflow = got.structured_content.unwrap()["workflow"].clone();
+        assert_eq!(workflow["source"], json!(user_copy));
+        assert_eq!(workflow["builtin"], json!(false));
+    }
+
+    /// main holds A, B; `merged` stayed behind; `squashed` carries one commit whose patch was
+    /// cherry-picked onto main; `ahead` holds two fresh commits in a worktree; `remote-work`
+    /// exists only as a remote-tracking branch.
+    fn fixture_repository(repo: &Path) {
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        let commit = |message: &str| {
+            std::fs::write(repo.join(format!("{message}.txt")), message).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", message]);
+        };
+        std::fs::create_dir_all(repo).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        commit("a");
+        commit("b");
+        git(&["branch", "merged"]);
+        git(&["switch", "-q", "-c", "squashed"]);
+        commit("c");
+        // main moves on first, so the cherry-pick becomes a separate commit with the same patch.
+        git(&["switch", "-q", "main"]);
+        commit("base-after");
+        git(&["cherry-pick", "squashed"]);
+        git(&["branch", "ahead"]);
+        git(&["worktree", "add", "-q", "../ahead", "ahead"]);
+        for name in ["d", "e"] {
+            std::fs::write(repo.join(format!("../ahead/{name}.txt")), name).unwrap();
+            git(&["-C", "../ahead", "add", "-A"]);
+            git(&["-C", "../ahead", "commit", "-q", "-m", name]);
+        }
+        git(&["switch", "-q", "-c", "remote-work"]);
+        commit("f");
+        git(&["switch", "-q", "main"]);
+        git(&[
+            "update-ref",
+            "refs/remotes/origin/remote-work",
+            "remote-work",
+        ]);
+        git(&["branch", "-q", "-D", "remote-work"]);
+    }
+
+    #[tokio::test]
+    async fn builtin_lead_branch_debt_reports_unmerged_branches() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let result = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Run {
+                    instance_ref: None,
+                    name: "example.lead-branch-debt".into(),
+                    args: json!({"repos": [{"path": repo.to_string_lossy(), "main": "main"}]}),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        let run_id = result.structured_content.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let done = terminal(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        let report = done.result.unwrap();
+        let report_repository = &report["repositories"][0];
+        let branches: BTreeMap<String, Value> = report_repository["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|branch| {
+                (
+                    branch["branch"].as_str().unwrap().to_owned(),
+                    branch.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(branches.len(), 3, "{branches:?}");
+        assert!(!branches.contains_key("merged"));
+        assert_eq!(
+            report_repository["repo"].as_str().unwrap(),
+            repo.canonicalize().unwrap().to_string_lossy()
+        );
+        for (name, outside, unique, equivalent, remote, worktree) in [
+            ("ahead", 2, 2, 0, false, true),
+            ("squashed", 1, 0, 1, false, false),
+            ("origin/remote-work", 1, 1, 0, true, false),
+        ] {
+            let branch = &branches[name];
+            assert_eq!(
+                (
+                    branch["outside_main"].as_u64(),
+                    branch["unique"].as_u64(),
+                    branch["equivalent"].as_u64(),
+                    branch["remote"].as_bool(),
+                    branch["age_days"].as_u64(),
+                ),
+                (
+                    Some(outside),
+                    Some(unique),
+                    Some(equivalent),
+                    Some(remote),
+                    Some(0)
+                ),
+                "{name}: {branch}"
+            );
+            assert_eq!(
+                branch["worktree_path"].is_string(),
+                worktree,
+                "{name}: {branch}"
+            );
+        }
+        assert_eq!(report["summary"][0], report_repository["summary"]);
+        assert!(
+            report_repository["summary"]
+                .as_str()
+                .unwrap()
+                .contains("unmerged=3 older_than_1d=0 squash_only=1")
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_lead_sessions_stalled_is_listed_and_documented() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let get = |name: &str| {
+            let name = name.to_owned();
+            let application = application.clone_for_task();
+            async move {
+                application
+                    .call(
+                        &principal(),
+                        catalog::Request::Workflow(catalog::Workflow::Get {
+                            instance_ref: None,
+                            name,
+                        }),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let example = get("example.lead-sessions-stalled").await;
+        assert_ne!(example.is_error, Some(true), "{example:?}");
+        assert!(example.structured_content.unwrap()["workflow"]["builtin"] == json!(true));
+        let reference = get("example.api").await.structured_content.unwrap()["workflow"]["source"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for declaration in [
+            "declare function git(",
+            "declare function herder(",
+            "example.lead-branch-debt",
+            "example.lead-sessions-stalled",
+        ] {
+            assert!(
+                reference.contains(declaration),
+                "reference lacks {declaration}"
+            );
+        }
+        // The reference says plainly what cancellation does not do.
+        assert!(reference.contains("does not stop"), "{reference}");
+    }
+
+    #[test]
+    fn civil_day_counts_calendar_days() {
+        assert_eq!(civil_day(1970, 1, 1), 0);
+        assert_eq!(civil_day(2026, 12, 6) - civil_day(2026, 12, 3), 3);
+        assert_eq!(civil_day(2027, 1, 1) - civil_day(2026, 12, 31), 1);
+        assert_eq!(civil_day(2024, 3, 1) - civil_day(2024, 2, 28), 2);
+        assert_eq!(civil_day_of("2026-12-05"), Some(civil_day(2026, 12, 5)));
+        assert_eq!(civil_day_of("2026-12-05T10:00"), None);
+        // Today in local time differs from the UTC day by at most one.
+        let today = today_local().unwrap();
+        let day_from_epoch = (unix_ms() / 1000 / 86400) as i64;
+        assert!(
+            (civil_day(today.0, today.1, today.2) - day_from_epoch).abs() <= 1,
+            "{today:?} vs {day_from_epoch}"
+        );
+    }
+
+    #[test]
+    fn reference_names_reject_options_and_ranges() {
+        for valid in [
+            "main",
+            "feature/x",
+            "release-1.2",
+            "a3f0efc1",
+            "origin/main",
+        ] {
+            assert!(valid_reference(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            "-x",
+            "--upload-pack=x",
+            "a..b",
+            "origin/",
+            ".hidden",
+            "x.lock",
+            "a b",
+            "x;rm",
+            "refs/heads//x",
+        ] {
+            assert!(!valid_reference(invalid), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn git_read_refuses_unknown_operations_paths_and_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let plain = directory.path().to_string_lossy().into_owned();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let read = |args: Value| {
+            let application = application.clone();
+            async move {
+                application
+                    .execute_immediate(&PendingCall {
+                        key: "0:git".into(),
+                        kind: "git".into(),
+                        args,
+                    })
+                    .await
+            }
+        };
+        for (args, expected) in [
+            (json!({"op": "push", "path": plain}), "not supported"),
+            (
+                json!({"op": "branches", "path": "/nonexistent", "main": "main"}),
+                "existing directory",
+            ),
+            (
+                json!({"op": "branches", "path": plain, "main": "--upload-pack=x"}),
+                "not a valid branch name",
+            ),
+            (
+                json!({"op": "branches", "path": plain, "main": "main"}),
+                "not a git repository",
+            ),
+            (
+                json!({
+                    "op": "branches",
+                    "path": repo.to_string_lossy(),
+                    "main": "nope",
+                }),
+                "branch nope is not found",
+            ),
+        ] {
+            let error = read(args).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        // The main branch may be pinned to a commit, which is what a reference comparison needs.
+        let commit = std::process::Command::new("git")
+            .args(["rev-parse", "main"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let commit = String::from_utf8_lossy(&commit.stdout).trim().to_owned();
+        let report =
+            read(json!({"op": "branches", "path": repo.to_string_lossy(), "main": commit}))
+                .await
+                .unwrap();
+        assert_eq!(report["main_commit"], json!(commit));
+        assert_eq!(report["branches"].as_array().unwrap().len(), 3);
+    }
+
+    /// Answers shaped like the live `sessions list` and `session status` of herder.
+    struct FakeReads;
+
+    impl ApplicationPort for FakeReads {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                let now = unix_ms() as i64;
+                let hour = 3_600_000;
+                match request {
+                    catalog::Request::Sessions(catalog::Sessions::List { .. }) => {
+                        let row = |session_ref: &str, title: &str| json!({"session_ref": session_ref, "title": title, "model": "m", "lastActivity": null});
+                        Some(CallToolResult::structured(json!({
+                            "complete": true,
+                            "sessions": [
+                                row("session:stuck", "Stuck"),
+                                row("session:fresh", "Fresh"),
+                                row("session:failed", "Failed"),
+                                row("session:answered", "Answered"),
+                                row("session:silent", "Silent"),
+                                row("session:idle", "Never started"),
+                                row("session:closed", "Closed")
+                            ]
+                        })))
+                    }
+                    catalog::Request::Session(catalog::Session::Status { session_ref }) => {
+                        let status = |status: &str,
+                                      ago: i64,
+                                      assistant: Option<&str>,
+                                      failure: Value| {
+                            Some(CallToolResult::structured(json!({
+                                "status": status,
+                                "event": status,
+                                "lastActivityAt": now - ago,
+                                "finishedAt": if status == "running" { Value::Null } else { json!(now) },
+                                "assistant": assistant,
+                                "failure": failure,
+                                "model": "m",
+                                "counts": {"errors": 0, "messages": 3, "toolCalls": 5}
+                            })))
+                        };
+                        match session_ref.as_str() {
+                            "session:stuck" => {
+                                status("running", 2 * hour, Some("working"), Value::Null)
+                            }
+                            "session:fresh" => {
+                                status("running", 60_000, Some("working"), Value::Null)
+                            }
+                            "session:failed" => status(
+                                "completed",
+                                hour,
+                                Some("partial"),
+                                json!({"code": "provider_error"}),
+                            ),
+                            "session:answered" => {
+                                status("completed", hour, Some("done"), Value::Null)
+                            }
+                            "session:silent" => status("completed", hour, None, Value::Null),
+                            // Created but never given a turn: not a session that ended.
+                            "session:idle" => status("notLoaded", 0, None, Value::Null),
+                            "session:closed" => Some(CallToolResult::structured_error(
+                                json!({"code": "unauthorized", "host": "node"}),
+                            )),
+                            other => panic!("unexpected status read {other}"),
+                        }
+                    }
+                    other => panic!("unexpected read {other:?}"),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_lead_sessions_stalled_classifies_like_session_status_says() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        assert!(application.attach_reads(Arc::new(FakeReads)));
+        let result = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Run {
+                    instance_ref: None,
+                    name: "example.lead-sessions-stalled".into(),
+                    args: json!({"stalled_minutes": 30}),
+                }),
+            )
+            .await
+            .unwrap();
+        let run_id = result.structured_content.unwrap()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let done = terminal(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        let report = done.result.unwrap();
+        let stalled: Vec<(String, String)> = report["stalled"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                (
+                    item["session_ref"].as_str().unwrap().to_owned(),
+                    item["reason"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stalled,
+            vec![
+                ("session:stuck".into(), "running_without_activity".into()),
+                ("session:failed".into(), "ended_without_answer".into()),
+                ("session:silent".into(), "ended_without_answer".into()),
+            ],
+            "{report}"
+        );
+        // The script reads the clock a moment before the fake answers, so idle time is 119 or 120.
+        let idle = report["stalled"][0]["idle_minutes"].as_u64().unwrap();
+        assert!((119..=120).contains(&idle), "{report}");
+        assert_eq!(report["checked"], json!(7));
+        assert_eq!(
+            report["unreadable"][0]["session_ref"],
+            json!("session:closed")
+        );
+        assert!(
+            report["unreadable"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("was refused: unauthorized")
+        );
+        assert_eq!(report["summary"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn herder_reads_only_what_the_catalog_marks_as_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let read = |args: Value| {
+            let application = application.clone();
+            async move {
+                application
+                    .execute_immediate(&PendingCall {
+                        key: "0:herder".into(),
+                        kind: "herder".into(),
+                        args,
+                    })
+                    .await
+            }
+        };
+        let list = json!({"tool": "sessions", "args": {"action": "list"}});
+        assert!(
+            read(list.clone())
+                .await
+                .unwrap_err()
+                .contains("unavailable")
+        );
+        assert!(application.attach_reads(Arc::new(FakeReads)));
+        assert!(
+            !application.attach_reads(Arc::new(FakeReads)),
+            "reads are attached once"
+        );
+        for (args, expected) in [
+            (
+                json!({"tool": "workflow", "args": {"action": "run", "name": "x", "args": {}}}),
+                "only reads",
+            ),
+            (
+                json!({"tool": "deliver", "args": {"action": "session", "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}}),
+                "only reads",
+            ),
+            (
+                json!({"tool": "nope", "args": {"action": "list"}}),
+                "not a known read",
+            ),
+            (
+                json!({"tool": "sessions", "args": {"action": "list", "bogus": 1}}),
+                "is not valid: unknown field `bogus`",
+            ),
+            (
+                json!({"tool": "session", "args": {"action": "status", "session_ref": "session:closed"}}),
+                "was refused: unauthorized",
+            ),
+        ] {
+            let error = read(args).await.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(
+            read(list).await.unwrap()["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+
+        // A script cannot reach a mutation through herder() either.
+        let job = application
+            .start_run(
+                "mutation".into(),
+                "export default async function main() {\n  const t = await now();\n  return await herder(\"workflow\", { action: \"run\", name: \"x\", args: {} });\n}".into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed, "{done:?}");
+        assert!(done.error.unwrap().contains("only reads"));
+    }
+
+    #[test]
+    fn ask_route_retries_with_linear_backoff_then_falls_back() {
+        let source = "async function main() { return await ask('hi', { route: [{ model: 'terra', retries: 1, backoffMs: 10000, timeoutMs: 60000 }, { model: 'sol' }] }); }";
+        let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("first attempt must suspend");
+        };
+        assert_eq!(first[0].kind, "agent.ask");
+        assert_eq!(first[0].args["model"], "terra");
+        assert_eq!(first[0].args["timeout_ms"], 60000);
+        let mut journal = Journal::new();
+        journal.insert(first[0].key.clone(), JournalValue::Err { ok: false, error: "429".into() });
+        let StepResult::Suspended(pause) = run_step(source, &journal, &Value::Null) else {
+            panic!("backoff must suspend");
+        };
+        assert_eq!(pause[0].kind, "sleep");
+        assert_eq!(pause[0].args["value"], 10000);
+        journal.insert(pause[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else {
+            panic!("retry must suspend");
+        };
+        assert_eq!(second[0].args["model"], "terra");
+        journal.insert(second[0].key.clone(), JournalValue::Err { ok: false, error: "timeout".into() });
+        let StepResult::Suspended(fallback) = run_step(source, &journal, &Value::Null) else {
+            panic!("fallback must suspend");
+        };
+        assert_eq!(fallback[0].args["model"], "sol");
+        journal.insert(fallback[0].key.clone(), JournalValue::Ok { ok: true, value: json!("answer") });
+        let StepResult::Suspended(logged) = run_step(source, &journal, &Value::Null) else {
+            panic!("recovery is logged first");
+        };
+        assert_eq!(logged[0].kind, "log");
+        journal.insert(logged[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        assert_eq!(run_step(source, &journal, &Value::Null), StepResult::Completed(json!("answer")));
+    }
+
+    #[test]
+    fn ask_route_type_checks() {
+        validate_source("export default async function main() {\n  return await ask<string>('x', { route: [{ model: 'gpt-6.1-terra', retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: 'gpt-6.2-sol' }, { instance: 'opencode-noticeplace-local', model: 'zai-coding-plan/glm-5.4', cwd: '/tmp' }] });\n}").unwrap();
+    }
+
+    #[test]
+    fn remote_answer_waits_for_a_finished_turn_and_ignores_older_replies() {
+        let messages = json!({"page": {"messages": [
+            {"role": "assistant", "created": 2_000.0, "text": "old"},
+            {"role": "user", "created": 10_000.0, "text": "prompt"},
+            {"role": "assistant", "created": 12_000.0, "text": "  "},
+            {"role": "assistant", "created": 11_000.0, "text": "new"},
+        ]}});
+        assert_eq!(remote_answer(&json!({"status": "running"}), &messages, 10_000), Ok(None));
+        assert_eq!(
+            remote_answer(&json!({"status": "idle", "failure": null}), &messages, 10_000),
+            Ok(Some("new".into()))
+        );
+        assert_eq!(remote_answer(&json!({"status": "idle"}), &messages, 20_000), Ok(None));
+        assert!(remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err());
+        assert!(remote_answer(&json!({"status": "failed"}), &messages, 0).is_err());
+    }
+
+    #[test]
+    fn ask_route_passes_the_step_instance_to_the_dispatch() {
+        let source = "async function main() { return await ask('p', { route: [{ instance: 'opencode-x', model: 'glm', cwd: '/w' }] }); }";
+        assert!(!PRELUDE.contains("instance_ref: step.instance_ref"));
+        let StepResult::Suspended(pending) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("ask suspends on its first dispatch");
+        };
+        assert_eq!(pending[0].args["instance"], "opencode-x");
+        assert!(pending[0].args.get("instance_ref").is_none());
+        assert_eq!(pending[0].args["cwd"], "/w");
     }
 }

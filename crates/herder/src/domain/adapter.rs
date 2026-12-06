@@ -243,6 +243,10 @@ pub fn decide_send(
         (SessionActivity::Busy { .. }, SendMode::Start) => {
             return Err(DecisionError::ModeRequiresIdle);
         }
+        // The adapter's own queue hands the input over once the target is
+        // idle. It binds to no turn, so a later replay of the same key keeps
+        // the same hash.
+        (SessionActivity::Busy { .. }, SendMode::Queue) => None,
         (SessionActivity::Busy { turn_id }, _) if turn_id.is_empty() => {
             return Err(DecisionError::MissingTurnId);
         }
@@ -462,7 +466,7 @@ mod tests {
                     turn_id: "t1".into(),
                 },
                 SendMode::Queue,
-                Ok(Some("t1".into())),
+                Ok(None),
             ),
             (
                 SessionActivity::Busy {

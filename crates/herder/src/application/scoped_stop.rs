@@ -245,6 +245,11 @@ pub trait BoundedFreshRootCreate {
         request_key: &str,
         specification: &str,
     ) -> Result<crate::domain::address::SessionAddress, SubmitError>;
+    /// Whether the instance catalog lists `model`. A harness without a catalog
+    /// check accepts every id, as before.
+    fn model_in_catalog(&self, _model: &str) -> Result<bool, String> {
+        Ok(true)
+    }
 }
 /// Generation is issued by trusted server composition, not an MCP argument.
 pub trait ScopeGenerationIssuer {

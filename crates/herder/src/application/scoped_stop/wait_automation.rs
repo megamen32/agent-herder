@@ -11,8 +11,9 @@ use super::{
     wait_sources::{self, SessionProof},
 };
 use crate::{
-    application::claude_web_parent::{
-        ClaudeCliCloudSessionSender, ClaudeWebParent, cloud_wait_session,
+    application::{
+        browser_chat_parent::CloudCallbackSender,
+        claude_web_parent::{ClaudeWebParent, cloud_wait_session},
     },
     auth::identity::{ConnectionIdentity, Grant},
     domain::address::{InstanceRef, SessionAddress, SessionRef},
@@ -1185,7 +1186,7 @@ impl WaitAutomationApplication {
             let result = tokio::task::spawn_blocking(move || {
                 ClaudeWebParent {
                     session_id: &session,
-                    sender: &ClaudeCliCloudSessionSender::default(),
+                    sender: &CloudCallbackSender::default(),
                 }
                 .send_message(
                     &format!("[herder callback] outcome=completed: {message}"),
@@ -1268,7 +1269,12 @@ impl WaitAutomationApplication {
             return;
         };
         for rule in rules {
-            let _ = self.reconcile_rule(identity, &rule).await;
+            if let Err(reason) = self.reconcile_rule(identity, &rule).await {
+                eprintln!(
+                    "wait rule reconciliation failed: rule_ref={} reason={reason}",
+                    rule.rule_ref
+                );
+            }
         }
     }
     fn change(

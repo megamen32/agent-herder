@@ -89,7 +89,7 @@ impl Fixture {
         create_private_directory(&project).unwrap();
         create_private_directory(&fleet).unwrap();
         let executable = root.join("sealed-bridge");
-        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        private(&executable, &json!("#!/bin/sh\n"));
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         let authority = StorageAuthority {
             storage_id: StorageId("repair-storage".into()),
@@ -98,7 +98,14 @@ impl Fixture {
             schema: "v1".into(),
             route: AuthorityRoute::Local,
         };
-        let resource = ResourceRef("repair-deployment".into());
+        let resource = ResourceRef(format!(
+            "repair-deployment-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         let resource_dir = authority.root.join("resources").join(&resource.0);
         for dir in [
             &authority.root,

@@ -30,6 +30,27 @@ mod settings;
 #[path = "recovery.rs"]
 mod recovery;
 pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
+#[cfg(test)]
+#[path = "control_catalog_tests.rs"]
+mod catalog_tests;
+
+fn check_listed_model(
+    connection: &mut CodexConnection,
+    model: &str,
+    timeout: Duration,
+) -> Result<(), SubmitError> {
+    match connection.listed_model(model, || timeout) {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(SubmitError::DefinitelyNotSent {
+            reason: format!("unsupported_model: {model:?} is not in the instance catalog"),
+        }),
+        Err(error) => Err(SubmitError::DefinitelyNotSent {
+            reason: format!(
+                "model_catalog_unavailable: {model:?} was not checked against the instance catalog ({error})"
+            ),
+        }),
+    }
+}
 
 const LOOKUP_PAGE_LIMIT: u32 = 200;
 const LOOKUP_MAX_PAGES: usize = 128;
@@ -212,6 +233,24 @@ impl CodexControl {
         &self.instance
     }
 
+    /// The Codex data home this control was opened for.
+    pub fn code_home(&self) -> &std::path::Path {
+        &self.process.code_home
+    }
+
+    /// Whether the instance catalog lists `model`; `Err` when it cannot be read.
+    pub fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
+        let mut state = self
+            .state
+            .try_lock()
+            .map_err(|_| "Codex control connection is busy or unavailable".to_owned())?;
+        state
+            .connection
+            .listed_model(model, || self.timeout)
+            .map(|listed| listed.is_some())
+            .map_err(|error| error.to_string())
+    }
+
     /// Create one empty native thread. `thread/start` has no request-key field;
     /// any uncertain result must remain UNKNOWN and must not be replayed.
     pub fn start_thread(&self, cwd: &str) -> Result<SessionAddress, SubmitError> {
@@ -236,6 +275,9 @@ impl CodexControl {
             })?;
         let mut params = json!({"cwd": cwd});
         if let Some(model) = &options.model {
+            // An id outside the instance catalog must not reach codex: the
+            // native start would fall back or fail without a usable reason.
+            check_listed_model(&mut state.connection, model, self.timeout)?;
             params["model"] = json!(model);
         }
         if let Some(effort) = &options.reasoning_effort {

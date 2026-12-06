@@ -102,8 +102,17 @@ where
     Fut: Future<Output = Result<T, &'static str>> + Send,
     T: Send + 'static,
 {
+    bounded_with(Duration::from_millis(1200), probe).await
+}
+/// Same isolation with an explicit budget, for callers whose providers are slower.
+pub async fn bounded_with<F, Fut, T>(limit: Duration, probe: F) -> Result<T, &'static str>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<T, &'static str>> + Send,
+    T: Send + 'static,
+{
     let mut task = tokio::spawn(async move { probe().await });
-    match tokio::time::timeout(Duration::from_millis(1200), &mut task).await {
+    match tokio::time::timeout(limit, &mut task).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("adapter_error"),
         Err(_) => {
@@ -239,6 +248,11 @@ async fn read_snapshot(
     } else {
         json!(aggregate(pool.mode, pool.accounts))
     };
+    // The accounts behind the interface are shown even when the local store
+    // cannot say which of them serve this exact model.
+    if pool.inventory_error.is_none() {
+        out["model_membership"] = json!(pool.membership);
+    }
     out["interface"] = json!(kind);
     out
 }

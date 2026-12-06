@@ -182,6 +182,25 @@ impl<R, C> ScopedDeliverApplication<R, C> {
         if !current {
             return Err("session_binding_changed");
         }
+        // The key create returned for a parent notification reads here like
+        // any delivery key: same tool, same child authorization.
+        if request_key.starts_with("parent-callback:") {
+            return Ok(
+                match crate::application::completion::outbox_status(
+                    writer.connection(),
+                    &request_key,
+                ) {
+                    Some(callback) => {
+                        json!({"version":1,"complete":true,"found":true,"kind":"parent_callback",
+                        "session_ref":session.0,"request_key":request_key,"callback":callback})
+                    }
+                    None => {
+                        json!({"version":1,"complete":true,"found":false,"kind":"parent_callback",
+                        "session_ref":session.0,"request_key":request_key})
+                    }
+                },
+            );
+        }
         let mode = match self.delivery_mode {
             SendMode::Queue => "queue",
             SendMode::Start => "start",
@@ -256,11 +275,6 @@ impl<R, C> ScopedDeliverApplication<R, C> {
         )
     }
 }
-pub(super) struct IdleQueueReader<'a, R> {
-    pub(super) inner: &'a R,
-    pub(super) mode: SendMode,
-}
-
 struct KeyBoundHandoff<'a, C> {
     inner: &'a C,
     registry: Option<&'a DeliveryKeyRegistry>,
@@ -321,30 +335,6 @@ impl<C: BoundedNativeHandoff> BoundedNativeHandoff for KeyBoundHandoff<'_, C> {
             }
         }
         self.inner.submit_bounded_payload(plan, payload, key)
-    }
-}
-impl<R: NativeSessionReader> NativeSessionReader for IdleQueueReader<'_, R> {
-    async fn snapshot(
-        &self,
-        target: &crate::domain::address::SessionAddress,
-    ) -> Result<crate::domain::adapter::SessionSnapshot, crate::domain::adapter::ReadError> {
-        let mut snapshot = self.inner.snapshot(target).await?;
-        if self.mode == SendMode::Queue
-            && !matches!(
-                snapshot.activity,
-                crate::domain::adapter::SessionActivity::Idle
-                    | crate::domain::adapter::SessionActivity::ColdPreparable
-            )
-        {
-            snapshot.activity = crate::domain::adapter::SessionActivity::Unknown;
-        }
-        Ok(snapshot)
-    }
-    async fn reconcile(
-        &self,
-        receipt: &crate::domain::adapter::NativeReceipt,
-    ) -> Result<crate::domain::adapter::Observation, crate::domain::adapter::ReadError> {
-        self.inner.reconcile(receipt).await
     }
 }
 pub(super) fn utc_now() -> Result<String, ()> {
@@ -558,7 +548,6 @@ where
                 };
                 if migration.blocked { return Ok("migration_quarantined"); }
                 let runtime=tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_|GateError::Unavailable)?;
-                let restricted = IdleQueueReader { inner: reader.as_ref(), mode };
                 let fenced = KeyBoundHandoff {
                     inner: control.as_ref(), registry: delivery_keys.as_deref(), principal: &principal_id,
                     session: &session.0, request_key: &request_key, sender: sender.as_ref(),
@@ -569,7 +558,7 @@ where
                     now: &now, retain_until: &retain,
                 };
                 let result = runtime.block_on(deliver_scoped(
-                    &authority, &instance, &identity, &grants, &restricted, &fenced, request,
+                    &authority, &instance, &identity, &grants, reader.as_ref(), &fenced, request,
                 ));
                 if let Ok(crate::application::reconcile::DurableDispatch::Admitted(receipt)) = &result {
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());
@@ -597,8 +586,13 @@ where
                     None => Ok(match result {
                         Err(crate::application::target::TargetError::Busy) => "busy",
                         Err(crate::application::target::TargetError::Store) => "unknown",
-                        Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent)
-                        | Err(_) => "refused",
+                        Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent) => {
+                            "refused:not_sent"
+                        }
+                        Err(error) => {
+                            eprintln!("[deliver {}] refused: {error:?}", session.0);
+                            refusal_reason(&error)
+                        }
                         Ok(_) => "blocked",
                     }),
                 }
@@ -613,9 +607,13 @@ where
                 Ok(Ok("blocked")) => Some(CallToolResult::structured_error(
                     json!({"code":"delivery_blocked","effect":"none"}),
                 )),
-                Ok(Ok("refused")) => Some(CallToolResult::structured_error(
-                    json!({"code":"delivery_refused","effect":"none"}),
-                )),
+                Ok(Ok(refused)) if refused.starts_with("refused:") => {
+                    Some(CallToolResult::structured_error(json!({
+                        "code": "delivery_refused",
+                        "effect": "none",
+                        "reason": &refused["refused:".len()..],
+                    })))
+                }
                 Ok(Ok("migration_quarantined")) => Some(CallToolResult::structured_error(
                     json!({"code":"legacy_migration_quarantined","effect":"none"}),
                 )),
@@ -652,5 +650,43 @@ where
                 )),
             }
         })
+    }
+}
+
+/// A short, stable reason for a refused delivery, so a caller can tell an
+/// unknown session from a stale snapshot without reading server logs.
+fn refusal_reason(error: &crate::application::target::TargetError) -> &'static str {
+    use crate::application::target::TargetError as E;
+    match error {
+        E::Unauthorized => "refused:unauthorized",
+        E::RegistryUnavailable => "refused:registry_unavailable",
+        E::NotFound => "refused:session_not_found",
+        E::InvalidAddress => "refused:invalid_address",
+        E::WrongInstance => "refused:wrong_instance",
+        E::CreateReceiptMismatch => "refused:create_receipt_mismatch",
+        E::ReadUnavailable => "refused:native_read_unavailable",
+        E::SnapshotMismatch => "refused:native_snapshot_mismatch",
+        E::Decision(decision) => {
+            use crate::domain::adapter::DecisionError as D;
+            match decision {
+                D::Stopped => "refused:session_stopped",
+                D::UnsupportedMode(_) => "refused:mode_unsupported",
+                D::SupportUnknown(_) => "refused:mode_support_unknown",
+                D::Unavailable => "refused:session_unavailable",
+                D::AvailabilityUnknown => "refused:availability_unknown",
+                D::Denied => "refused:denied",
+                D::AuthorizationUnknown => "refused:authorization_unknown",
+                D::ActivityUnknown => "refused:activity_unknown",
+                D::ModeRequiresBusy => "refused:mode_requires_busy",
+                D::ModeRequiresIdle => "refused:mode_requires_idle",
+                #[allow(unreachable_patterns)]
+                _ => "refused:session_not_ready",
+            }
+        }
+        E::AttachmentsUnsupported => "refused:attachments_unsupported",
+        E::InvalidAttachments(_) => "refused:invalid_attachments",
+        E::Conflict => "refused:conflict",
+        E::Busy => "refused:busy",
+        E::Store => "refused:store",
     }
 }

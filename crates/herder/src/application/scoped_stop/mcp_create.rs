@@ -99,6 +99,32 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         })
     }
 }
+impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
+    /// The instance catalog is the only list of models a create may name.
+    fn check_model(&self, model: Option<&str>) -> Option<CallToolResult> {
+        let model = model?;
+        let (code, issue, expected, correction) = match self.creator.model_in_catalog(model) {
+            Ok(true) => return None,
+            Ok(false) => (
+                "unsupported_model",
+                "model is not in the instance catalog",
+                "a model id listed by discover models for this instance",
+                "Call discover models for this instance and retry with a listed id.",
+            ),
+            Err(_) => (
+                "model_catalog_unavailable",
+                "the instance model catalog could not be read",
+                "a reachable instance catalog",
+                "Retry, or omit model to use the instance default.",
+            ),
+        };
+        let mut result = input_error(code, "model", issue, expected, correction);
+        if let Some(value) = result.structured_content.as_mut() {
+            value["model"] = json!(model);
+        }
+        Some(result)
+    }
+}
 impl<C, I, G, R, D, P> ApplicationPort for ScopedCreateApplication<C, I, G, R, D, P>
 where
     C: BoundedFreshRootCreate + Send + Sync + 'static,
@@ -134,6 +160,9 @@ where
                     return Some(CallToolResult::structured_error(
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
+                }
+                if let Some(result) = self.check_model(model.as_deref()) {
+                    return Some(result);
                 }
                 let Caller::Principal(principal) = identity.caller() else {
                     return Some(CallToolResult::structured_error(
@@ -323,6 +352,9 @@ where
                     "Select the model supported by the owner binding.",
                 ));
             }
+            if let Some(result) = self.check_model(model.as_deref()) {
+                return Some(result);
+            }
             if reasoning_effort.as_deref().is_some_and(|s| {
                 owner.is_none()
                     || !matches!(
@@ -357,6 +389,19 @@ where
                 reasoning_effort,
                 service_tier,
             };
+            if let Some(peer) = sender
+                .as_ref()
+                .filter(|peer| !crate::application::claude_web_parent::is_claude_web(peer))
+                && !super::attribution::valid_parent(peer)
+            {
+                return Some(input_error(
+                    "invalid_sender",
+                    "sender",
+                    "sender is not a usable parent address",
+                    "host, harness and native session id of at most 128 characters each, 256 together, without control characters",
+                    "Pass the parent's exact hostId, harness and nativeSessionId, or omit sender.",
+                ));
+            }
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
@@ -454,6 +499,11 @@ where
                         },
                         &options,
                         on_complete == Some(catalog::OnComplete::None),
+                        // A claude.ai sender keeps its explicit enrollment; any
+                        // other sender is the parent the scan will notify.
+                        sender.as_ref().filter(|peer| {
+                            !crate::application::claude_web_parent::is_claude_web(peer)
+                        }),
                     ))?;
                     if on_complete != Some(catalog::OnComplete::None)
                         && let Some(sender) =
