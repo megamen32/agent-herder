@@ -282,3 +282,10 @@
 - **Расположение.** `crates/herder/tests/launcher_scoped_profile.rs:646,2071,4068` и соответствующие owner/compat launcher paths.
 - **Воспроизведение.** Каждое имя запускалось отдельно командой `cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile <name> -- --exact` с приватным `TMPDIR`; все четыре повторились 06.12.2026 на `fix/herder-wait-register-20261206`.
 - **Контекст.** Не относится к изменённому wait register wiring; не исправлял в этой задаче. Соседние `native_opencode_owner_discovers_and_recovers_an_unregistered_session_once` и `native_codex_workspace_handoff_matches_legacy_wait_status_and_recovery` проходят отдельно.
+
+## 2026-12-06 — OpenCode recovery listing fixture times out on the baseline and hotfix
+
+- Symptom. The native OpenCode owner fixture times out on its first startup with `restart=false, admitted=0`.
+- Location. `crates/herder/tests/launcher_scoped_profile.rs`, test `native_opencode_owner_discovers_and_recovers_an_unregistered_session_once`.
+- Reproduce with `cargo test --locked --manifest-path crates/herder/Cargo.toml --test launcher_scoped_profile native_opencode_owner_discovers_and_recovers_an_unregistered_session_once -- --nocapture` under the repository test environment.
+- Context. The same timeout occurred on isolated origin/main `003dca5e` and hotfix `5e891496`. The timer wait acceptance is a separate scenario. Logs are in `trash/logs/wake-recovery-baseline.log` and `trash/logs/wake-recovery-regression.log`.
