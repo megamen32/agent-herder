@@ -5,7 +5,7 @@ use crate::domain::{address::NodeRef, turn_settings::TurnSettings};
 use std::path::Path;
 
 const FAKE: &str = r#"
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 home = Path(os.environ["CODEX_HOME"])
@@ -32,7 +32,14 @@ for line in sys.stdin:
         cursor = params.get("cursor")
         if case == "timeout":
             continue
-        if case == "malformed" and cursor == "p2":
+        if case == "enabled-paused":
+            (home / "refresh-started").touch()
+            until = time.monotonic() + 2
+            while not (home / "refresh-release").exists() and time.monotonic() < until:
+                time.sleep(0.005)
+        if case in ("enabled", "enabled-paused"):
+            result = {"data": [{"model": "newly-enabled"}], "nextCursor": None}
+        elif case == "malformed" and cursor == "p2":
             result = {"data": [{"model": ""}], "nextCursor": None}
         elif case == "partial":
             result = {"data": pages[None], "nextCursor": ""}
@@ -209,7 +216,7 @@ fn create_uses_last_good_catalog_after_read_failure() {
     assert_eq!(listed.unwrap().native_session_id, "t1");
     assert!(matches!(
         missing,
-        Err(SubmitError::DefinitelyNotSent { reason }) if reason.contains("unsupported_model")
+        Err(SubmitError::DefinitelyNotSent { reason }) if reason.contains("model_catalog_unavailable")
     ));
     assert_eq!(
         log.iter()
@@ -292,4 +299,104 @@ fn catalog_review_invalid_pages_preserve_the_last_good_snapshot() {
         log.iter().filter(|line| *line == "rpc model/list").count(),
         6
     );
+}
+
+#[test]
+fn second_review_newly_enabled_model_starts_on_first_request() {
+    let (control, root) = control(None);
+    assert_eq!(control.catalog.discover("codex")["source"], "live");
+    fs::write(root.join("home/case"), "enabled").unwrap();
+    let result = create(&control, &root, Some("newly-enabled"));
+    let log = journal(&root);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    eprintln!("newly enabled -> {result:?}");
+    assert_eq!(result.unwrap().native_session_id, "t1");
+    assert_eq!(
+        log.iter().filter(|line| *line == "rpc model/list").count(),
+        3
+    );
+}
+
+#[test]
+fn second_review_missing_model_is_refused_after_a_live_read() {
+    let (control, root) = control(None);
+    assert_eq!(control.catalog.discover("codex")["source"], "live");
+    fs::write(root.join("home/case"), "enabled").unwrap();
+    let result = create(&control, &root, Some("still-absent"));
+    let log = journal(&root);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    let Err(SubmitError::DefinitelyNotSent { reason }) = result else {
+        panic!("missing model must be refused before start: {result:?}");
+    };
+    assert!(reason.contains("unsupported_model"), "{reason}");
+    let reads = log.iter().filter(|line| *line == "rpc model/list").count() - 2;
+    eprintln!("still absent -> unsupported_model, additional live reads={reads}");
+    assert_eq!(reads, 1);
+    assert!(!log.iter().any(|line| line.starts_with("thread/start")));
+}
+
+fn concurrent_discovery(expired: bool) {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let (control, root) = control(None);
+    if expired {
+        assert_eq!(control.catalog.discover("codex")["source"], "live");
+        control.catalog.age_snapshot(Duration::from_secs(3599));
+    }
+    fs::write(root.join("home/case"), "enabled-paused").unwrap();
+    let (first, second, early) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| control.catalog.discover("codex"));
+        let until = Instant::now() + Duration::from_secs(2);
+        while !root.join("home/refresh-started").exists() {
+            assert!(Instant::now() < until, "the fake refresh never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (result_tx, result_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let follower = &control;
+        scope.spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(follower.catalog.discover("codex")).unwrap();
+        });
+        started_rx.recv().unwrap();
+        let early = result_rx.recv_timeout(Duration::from_millis(150));
+        fs::write(root.join("home/refresh-release"), "").unwrap();
+        let (second, early) = match early {
+            Ok(result) => (result, true),
+            Err(RecvTimeoutError::Timeout) => (result_rx.recv().unwrap(), false),
+            Err(error) => panic!("follower disconnected: {error}"),
+        };
+        (first.join().unwrap(), second, early)
+    });
+    let log = journal(&root);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    let reads =
+        log.iter().filter(|line| *line == "rpc model/list").count() - if expired { 2 } else { 0 };
+    eprintln!(
+        "expired={expired} -> refresh reads={reads}, follower returned early={early}, follower source={}",
+        second["source"]
+    );
+    assert!(
+        !early,
+        "follower returned before refresh completed: {second}"
+    );
+    assert_eq!(first["source"], "live");
+    assert_eq!(second, first);
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn second_review_concurrent_cold_reads_share_one_refresh() {
+    concurrent_discovery(false);
+}
+
+#[test]
+fn second_review_expired_snapshot_waits_for_refresh() {
+    concurrent_discovery(true);
 }

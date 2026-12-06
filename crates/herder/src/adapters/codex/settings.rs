@@ -124,7 +124,7 @@ impl CodexControl {
             .catalog
             .listed_model(model, deadline.min(Instant::now() + MODEL_TIMEOUT))
             .map_err(|error| {
-                refusal(match error {
+                refusal(match error.as_ref() {
                     CodexReadError::Rpc(RpcError::MalformedResponse { .. }) => {
                         "invalid_model_catalog"
                     }
