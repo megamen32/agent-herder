@@ -1,0 +1,28 @@
+// Agent Herder workflow code-review-ci: acceptance of a branch before it merges.
+// Save on the herder: MCP tool workflow, action save, name code-review-ci, source = this file.
+// Run:  workflow run code-review-ci with args branch, worktree, check (the text of the live check, or skip).
+// Wake: wait register of kind workflow_run for the run id wakes the lead's session when the run ends.
+// Proven live 06.12.2026 11:45-12:08 on a comment-only branch: gate PASS, review APPROVE, verdict APPROVE.
+
+// code-review-ci: gate, code review and (unless check = skip) one live check on an isolated dev instance, all on codex workers.
+// args: { branch, worktree, check } — every ask() starts a fresh session; the run returns a verdict the lead acts on.
+export default async function main(args: any) {
+  const branch = String(args.branch);
+  const worktree = String(args.worktree);
+  const check = String(args.check || "skip");
+  const common = "Repository Agent Herder (Rust). Branch " + branch + " in the worktree " + worktree + "; base origin/main. Every git and cargo command runs inside that worktree (cd there first); the checkout /home/roomhacker/agents-projects/agent-herder itself is not touched. Merge origin/main into the branch first (a merge, not a rebase); if the merge conflicts, stop and report the conflict. Run cargo with PATH containing ~/.cargo/bin, CARGO_BUILD_JOBS=4 and ulimit -v 16000000. Answer in English.";
+  await phase("gate");
+  const gate = await ask(common + " Gate: cargo check --locked --manifest-path crates/herder/Cargo.toml --bins; cargo clippy --locked --manifest-path crates/herder/Cargo.toml --all-targets -- -D warnings (zero findings); cargo test --locked --manifest-path crates/herder/Cargo.toml --lib per the recipe in AGENTS.md of the repository (only the load-flaky tests named there may fail: rerun them alone). Push the merged branch. Answer in under 12 lines: first line VERDICT: PASS or FAIL; then the three result lines and anything that failed.", { route: [{ model: "gpt-6.1-terra", harness: "codex", retries: 2, backoffMs: 15000, timeoutMs: 2400000 }] });
+  await log(String(gate).slice(0, 1500));
+  if (String(gate).indexOf("VERDICT: PASS") < 0) return { branch: branch, verdict: "REJECT", step: "gate", gate: String(gate).slice(0, 2000) };
+  await phase("code review");
+  const review = await ask(common + " Code review of this branch against origin/main: read git diff origin/main...HEAD and the files around it; look for real defects: wrong logic, lost validations, data loss, security, behaviour changes the branch did not set out to make, missing tests for new logic. Do not change code. Answer in under 15 lines: first line VERDICT: APPROVE or REQUEST_CHANGES; then findings ordered by severity with file:line, or the word none.", { route: [{ model: "gpt-6.2-astra", harness: "codex", retries: 1, backoffMs: 15000, timeoutMs: 2400000 }] });
+  await log(String(review).slice(0, 1500));
+  if (String(review).indexOf("VERDICT: APPROVE") < 0) return { branch: branch, verdict: "REJECT", step: "review", gate: String(gate).slice(0, 1500), review: String(review).slice(0, 2500) };
+  await phase("live check");
+  if (check === "skip") return { branch: branch, verdict: "APPROVE", gate: String(gate).slice(0, 1500), review: String(review).slice(0, 1500), probe: "skipped" };
+  const probe = await ask(common + " Live check on an isolated dev instance built from this branch, per docs/dev-instance.md: own CODEX_HOME and codex socket, own HERDER_LEASE_DIR, a profile without codex_recovery and codex_autopilot, a port outside the ephemeral range and not 18787, the target directory outside the tree; stop the instance afterwards and leave no processes. The check: " + check + " Answer in under 12 lines: first line VERDICT: PASS or FAIL; then what was observed with codes and timings.", { route: [{ model: "gpt-6.1-terra", harness: "codex", retries: 1, timeoutMs: 3000000 }] });
+  await log(String(probe).slice(0, 1500));
+  if (String(probe).indexOf("VERDICT: PASS") < 0) return { branch: branch, verdict: "REJECT", step: "probe", gate: String(gate).slice(0, 1200), review: String(review).slice(0, 1200), probe: String(probe).slice(0, 2500) };
+  return { branch: branch, verdict: "APPROVE", gate: String(gate).slice(0, 1500), review: String(review).slice(0, 1500), probe: String(probe).slice(0, 1500) };
+}
