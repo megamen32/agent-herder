@@ -152,7 +152,7 @@ export const CreateSessionSchema = NamedSessionBaseSchema;
 export const NewOrResumeSchema = NamedSessionBaseSchema.extend({
   inputId: z.string().min(1).max(256).optional(),
   fallbackModels: z.array(z.string().trim().min(1).max(MAX_MODEL_LENGTH).regex(/^[^\u0000-\u001f\u007f]*$/)).max(8).optional()
-    .describe("Optional ordered same-harness fallback models. When omitted, OpenCode GLM 5.3 Flash defaults to MiniMax M4. Used only after a definite pre-admission HTTP 429 or provider quota rejection."),
+    .describe("Optional ordered same-harness fallback models. When omitted, OpenCode GLM 5.3 Flash defaults to MiniMax M3.1 Flash. Used only after a definite pre-admission HTTP 429 or provider quota rejection."),
   humanRequested: z.boolean().optional().describe("True only for an explicit human continuation request; never inferred by an automated planner."),
   message: z.string().min(1).refine((message) => message.trim().length > 0, "Message cannot be blank").describe("Message delivered to the created or reused session."),
   mode: z.enum(["queue", "sync"]).optional().default("sync").describe(
@@ -368,7 +368,7 @@ export const toolDefinitions: Tool[] = [
   },
   {
     name: "new_or_resume",
-    description: "Reuse the exact named session for harness+CWD or create it, then deliver one message. OpenCode GLM 5.3 Flash uses MiniMax M4 as its default fallback after a pre-admission HTTP 429 or provider quota rejection; fallbackModels overrides that route. Unknown/accepted delivery and manual stops never trigger fallback. Call model_quotas to inspect current provider allowances.",
+    description: "Reuse the exact named session for harness+CWD or create it, then deliver one message. OpenCode GLM 5.3 Flash uses MiniMax M3.1 Flash as its default fallback after a pre-admission HTTP 429 or provider quota rejection; fallbackModels overrides that route. Unknown/accepted delivery and manual stops never trigger fallback. Call model_quotas to inspect current provider allowances.",
     inputSchema: {
       type: "object" as const,
       properties: {
@@ -383,7 +383,7 @@ export const toolDefinitions: Tool[] = [
         effort: { type: "string", enum: ["low", "medium", "high", "xhigh", "max"], description: "Claude-only reasoning effort" },
         thinkingBudget: { type: "integer", minimum: 0, maximum: 128000, description: "Claude thinking budget in tokens" },
         permissionMode: { type: "string", enum: ["default", "plan", "acceptEdits", "dontAsk"], description: "Claude permission mode" },
-        fallbackModels: { type: "array", maxItems: 8, items: { type: "string", maxLength: MAX_MODEL_LENGTH }, description: "Optional ordered same-harness fallbacks; if omitted, OpenCode GLM 5.3 Flash defaults to MiniMax M4. Used only after a definite pre-admission HTTP 429 or provider quota rejection." },
+        fallbackModels: { type: "array", maxItems: 8, items: { type: "string", maxLength: MAX_MODEL_LENGTH }, description: "Optional ordered same-harness fallbacks; if omitted, OpenCode GLM 5.3 Flash defaults to MiniMax M3.1 Flash. Used only after a definite pre-admission HTTP 429 or provider quota rejection." },
       },
       required: ["harness", "name", "cwd", "message"],
     },
