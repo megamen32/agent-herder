@@ -768,6 +768,9 @@ impl WaitAutomationApplication {
         Self::validate_request(&original, &key)?;
         Self::validate_external(&original)?;
         let principal = self.principal(identity)?.to_owned();
+        if !self.automatic_continuation && cloud_wait_session(&session_ref).is_none() {
+            return Err("automatic_continuation_unsupported");
+        }
         let rule_ref = Self::rule_ref(&principal, &session_ref, &key);
         if let Some(existing) = self.read_rule(&principal, &rule_ref)? {
             if existing.session_ref != session_ref
@@ -779,9 +782,6 @@ impl WaitAutomationApplication {
             self.authorized_rule(identity, &rule_ref, false)?;
             self.ensure_state(&existing)?;
             return self.snapshot(&existing);
-        }
-        if !self.automatic_continuation && cloud_wait_session(&session_ref).is_none() {
-            return Err("automatic_continuation_unsupported");
         }
         let session = SessionRef(session_ref.clone());
         let target = match cloud_wait_session(&session_ref) {

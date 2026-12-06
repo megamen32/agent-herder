@@ -18,7 +18,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const PREFIX: &str = "compat-resume:v1:";
+pub(crate) const CANONICAL_RESUME_PREFIX: &str = "compat-resume:v1:";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -136,7 +136,7 @@ pub struct DeliveryKeyRegistry {
 }
 impl DeliveryKeyRegistry {
     pub fn applies(key: &str) -> bool {
-        key.starts_with(PREFIX)
+        key.starts_with(CANONICAL_RESUME_PREFIX)
     }
     pub fn new(authority: StorageAuthority) -> io::Result<Self> {
         if !matches!(authority.route, AuthorityRoute::Local)
@@ -224,7 +224,7 @@ impl DeliveryKeyRegistry {
     }
     fn path(&self, principal: &str, key: &str) -> io::Result<PathBuf> {
         let suffix = key
-            .strip_prefix(PREFIX)
+            .strip_prefix(CANONICAL_RESUME_PREFIX)
             .ok_or_else(|| invalid("not a compatibility delivery key"))?;
         if !exact(principal)
             || suffix.len() != 64

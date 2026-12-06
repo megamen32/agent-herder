@@ -17,6 +17,7 @@ use crate::domain::{
     address::SessionAddress,
     recovery::{RecoveryBoundary, RecoveryFailure, RecoveryPermit, RecoveryRoute},
 };
+use crate::application::delivery_keys::CANONICAL_RESUME_PREFIX;
 
 use super::{
     MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, WAIT_WAKE_PREFIX,
@@ -227,23 +228,23 @@ impl OpenCodeSessionControl {
         self.submit_synthetic(target, message, key, id, deadline).await
     }
 
-    /// Admit a scoped wait through the synthetic queue, bypassing user prompt hooks.
-    pub async fn submit_wait_wake(
+    /// Admit automatic continuation through the synthetic queue, bypassing user prompt hooks.
+    pub async fn submit_automatic_continuation(
         &self,
         plan: DispatchPlan,
         message: &str,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         if plan.mode != SendMode::Queue || !self.connection().api().has_synthetic_queue {
-            return Err(definitely_not_sent("OpenCode wait wake requires synthetic queue"));
+            return Err(definitely_not_sent("OpenCode automatic continuation requires synthetic queue"));
         }
         if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
-            return Err(definitely_not_sent("invalid OpenCode wait wake input"));
+            return Err(definitely_not_sent("invalid OpenCode continuation input"));
         }
         let target = &plan.target;
         self.check_recovery_target(target).map_err(read_refusal)?;
         let id = recovery_id(&target.native_session_id, &key.0)
-            .ok_or_else(|| definitely_not_sent("invalid OpenCode wait wake request key"))?;
+            .ok_or_else(|| definitely_not_sent("invalid OpenCode continuation request key"))?;
         self.submit_synthetic(target, message, key, id, self.recovery_deadline())
             .await
     }
@@ -782,7 +783,8 @@ fn valid_model_component(value: &str) -> bool {
 fn recovery_id(sid: &str, key: &str) -> Option<String> {
     let suffix = key
         .strip_prefix(KEY_PREFIX)
-        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))?;
+        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))
+        .or_else(|| key.strip_prefix(CANONICAL_RESUME_PREFIX))?;
     if key.len() > MAX_REQUEST_KEY_BYTES || suffix.trim().is_empty() {
         return None;
     }

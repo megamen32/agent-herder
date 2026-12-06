@@ -965,9 +965,19 @@ fn recovery_client_meta() -> serde_json::Value {
 }
 
 fn launch_recovery_owner(f: &Fixture) -> std::process::Child {
+    launch_recovery_owner_with_config(f, None)
+}
+
+fn launch_recovery_owner_with_config(
+    f: &Fixture,
+    config: Option<&std::path::Path>,
+) -> std::process::Child {
     use std::io::{BufRead, BufReader, Write};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-        .arg("--trusted-owner-profile")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"));
+    if let Some(config) = config {
+        command.env("HERDER_PROCESS_CONFIG", config);
+    }
+    let mut child = command.arg("--trusted-owner-profile")
         .arg(&f.profile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1027,8 +1037,12 @@ fn check_unmapped_recovery_fences(child: &mut std::process::Child, harness: &str
 }
 
 #[test]
-fn native_opencode_wait_register_wakes_one_turn() {
-    use serde_json::json;
+fn native_opencode_wait_and_resume_respect_synthetic_capability() {
+    use herder::{
+        domain::address::NodeRef,
+        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
+    };
+    use serde_json::{Value, json};
     use std::{
         io::{BufRead, BufReader, Write},
         process::Child,
@@ -1044,7 +1058,30 @@ fn native_opencode_wait_register_wakes_one_turn() {
         }
     }
 
-    let f = Fixture::new();
+    fn call(owner: &mut Child, name: &str, args: Value) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let input = owner.stdin.as_mut().unwrap();
+            writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"_meta":recovery_client_meta(),"name":name,"arguments":args}})).unwrap();
+            input.flush().unwrap();
+            let mut line = String::new();
+            BufReader::new(owner.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            let content = &response["result"]["structuredContent"];
+            assert!(content.is_object(), "{response}");
+            // The background sweep can briefly hold the scope gate.
+            if name != "wait" && args["action"] != "receipt"
+                || !matches!(content["code"].as_str(), Some("scope_unavailable" | "scope_busy"))
+                || Instant::now() >= deadline
+            {
+                return content.clone();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    let f = Fixture::new_in(&std::env::temp_dir());
     let mut server = Server(
         Command::new("/usr/bin/python3")
             .arg(concat!(
@@ -1067,36 +1104,94 @@ fn native_opencode_wait_register_wakes_one_turn() {
         "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":"ses_Interrupted"}
     }}).to_string()).unwrap();
 
-    let mut owner = Server(launch_recovery_owner(&f));
-    let mut output = BufReader::new(owner.0.stdout.take().unwrap());
-    let mut call = |id, name, args: serde_json::Value| {
-        let input = owner.0.stdin.as_mut().unwrap();
-        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
-            "params":{"_meta":recovery_client_meta(),"name":name,"arguments":args}})).unwrap();
-        input.flush().unwrap();
-        let mut line = String::new();
-        output.read_line(&mut line).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["result"]["isError"], false, "{response}");
-        response["result"]["structuredContent"].clone()
+    let resources = f.root.join("resources");
+    fs::create_dir(&resources).unwrap();
+    let authority = StorageAuthority {
+        storage_id: StorageId("opencode-wake-fixture".into()),
+        authority_node: NodeRef("local".into()),
+        root: resources.clone(),
+        schema: "v1".into(),
+        route: AuthorityRoute::Local,
     };
-    let session = call(1, "session", json!({"action":"register","instance_ref":"native-opencode",
+    fs::write(resources.join("storage.json"), serde_json::to_vec(&StorageMarker {
+        schema: authority.schema.clone(), storage_id: authority.storage_id.clone(),
+    }).unwrap()).unwrap();
+    fs::write(&f.config, json!({"version":1,"node_ref":"local","resources":authority,
+        "worker":env!("CARGO_BIN_EXE_herder_process_worker"),"execution_root":f.root.join("executions"),
+        "administrators":["owner"]}).to_string()).unwrap();
+
+    let mut owner = Server(launch_recovery_owner_with_config(&f, Some(&f.config)));
+    let session = call(&mut owner.0, "session", json!({"action":"register","instance_ref":"native-opencode",
         "native_session_id":"ses_Interrupted","request_key":"register-fixture"}));
-    let wait = call(2, "wait", json!({"action":"register","session_ref":session["session_ref"],
-        "request_key":"wait-fixture","kind":{"kind":"timer","delay_ms":100},"wake_message":"continue once"}));
+    assert!(session["session_ref"].is_string(), "{session}");
+    let wait = call(&mut owner.0, "wait", json!({"action":"register","session_ref":session["session_ref"],
+        "request_key":"wait-fixture","kind":{"kind":"timer","delay_ms":1500},"wake_message":"continue once"}));
     assert_eq!(wait["status"], "armed", "{wait}");
 
-    let path = f.root.join("wake-turns");
+    let path = f.root.join("wake-submissions");
     let deadline = Instant::now() + Duration::from_secs(8);
     while !path.exists() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(30));
     }
     // Let the driver sweep again to catch a repeated handoff.
     thread::sleep(Duration::from_millis(2100));
-    let turns = fs::read_to_string(path).unwrap_or_default();
-    println!("wait.register={} fixture_turns={} target=ses_Interrupted inputs={:?}",
-        wait["status"].as_str().unwrap(), turns.lines().count(), turns.lines().collect::<Vec<_>>());
-    assert_eq!(turns, "ses_Interrupted synthetic-queue\n");
+    let submissions = fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(submissions, "ses_Interrupted synthetic-queue\n");
+
+    let resume_key = format!("compat-resume:v1:{}", "a".repeat(64));
+    let receipt_args = json!({"action":"receipt","session_ref":session["session_ref"],"request_key":resume_key});
+    let send_args = json!({"action":"session","session_ref":session["session_ref"],"request_key":resume_key,
+        "mode":"queue","message":"resume after interruption"});
+    let projection = call(&mut owner.0, "deliver", receipt_args.clone());
+    let mut receipt = projection.clone();
+    if projection["automatic_continuation"] == true {
+        call(&mut owner.0, "deliver", send_args.clone());
+        receipt = call(&mut owner.0, "deliver", receipt_args.clone());
+        for _ in 0..3 {
+            if receipt["state"] == "confirmed" {
+                break;
+            }
+            call(&mut owner.0, "compat_task", json!({"action":"get","task_ref":receipt["task_ref"]}));
+            receipt = call(&mut owner.0, "deliver", receipt_args.clone());
+        }
+        call(&mut owner.0, "deliver", send_args);
+    }
+    let late_wait = json!({"action":"register","session_ref":session["session_ref"],
+        "request_key":"late-wait","kind":{"kind":"timer","delay_ms":60000},"wake_message":"later"});
+    let armed = call(&mut owner.0, "wait", late_wait.clone());
+    assert_eq!(armed["status"], "armed", "{armed}");
+    drop(owner.0.stdin.take());
+    assert!(owner.0.wait().unwrap().success());
+
+    fs::write(f.root.join("no-synthetic"), "").unwrap();
+    let mut owner = Server(launch_recovery_owner_with_config(&f, Some(&f.config)));
+    let repeated = call(&mut owner.0, "wait", late_wait.clone());
+    let mut fresh_wait = late_wait;
+    fresh_wait["request_key"] = json!("fresh-wait");
+    let fresh = call(&mut owner.0, "wait", fresh_wait);
+    let retained = call(&mut owner.0, "deliver", receipt_args.clone());
+    let mut new_receipt = receipt_args;
+    new_receipt["request_key"] = json!(format!("compat-resume:v1:{}", "b".repeat(64)));
+    let unsupported = call(&mut owner.0, "deliver", new_receipt);
+    let sends = fs::read_to_string(f.root.join("native-sends")).unwrap_or_default();
+    let resume_sends = sends.lines().filter(|key| *key == resume_key).count();
+    println!("P1 capable={}; resume={}; synthetic_submissions={resume_sends}; route_lost={}; retained={}",
+        projection["automatic_continuation"].as_bool().map_or_else(
+            || projection["code"].as_str().unwrap_or("missing").to_owned(), |v| v.to_string()),
+        receipt["state"].as_str().unwrap_or("none"),
+        unsupported["automatic_continuation"].as_bool().map_or_else(
+            || unsupported["code"].as_str().unwrap_or("missing").to_owned(), |v| v.to_string()),
+        retained["state"].as_str().unwrap_or("none"));
+    println!("P2 repeated={}; fresh={}", repeated["code"].as_str().or(repeated["status"].as_str()).unwrap(),
+        fresh["code"].as_str().unwrap());
+    assert_eq!(projection["automatic_continuation"], true, "{projection}");
+    assert_eq!(receipt["state"], "confirmed", "{receipt}");
+    assert_eq!(resume_sends, 1);
+    assert_eq!(retained["state"], "confirmed", "{retained}");
+    assert_eq!(unsupported["automatic_continuation"], false, "{unsupported}");
+    assert_eq!(repeated["code"], "automatic_continuation_unsupported", "{repeated}");
+    assert_eq!(repeated, fresh);
+    assert_eq!(fs::read_to_string(path).unwrap(), submissions);
     drop(owner.0.stdin.take());
     assert!(owner.0.wait().unwrap().success());
 }

@@ -33,9 +33,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path, query = urlsplit(self.path).path, parse_qs(urlsplit(self.path).query)
         if path == "/openapi.json":
-            return self.reply({"openapi": "3.1.0", "paths": {
-                "/api/session": {"get": {}, "post": {}}, "/api/event": {"get": {}},
-                "/api/session/{sessionID}/synthetic": {"post": {}}}})
+            paths = {"/api/session": {"get": {}, "post": {}}, "/api/event": {"get": {}}}
+            if not Path("no-synthetic").exists():
+                paths["/api/session/{sessionID}/synthetic"] = {"post": {}}
+            return self.reply({"openapi": "3.1.0", "paths": paths})
         if path == "/api/session":
             assert query["limit"] == ["32"]
             if "cursor" not in query:
@@ -61,6 +62,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"data": [{"type": "user", "id": "msg_Input",
                                          "text": "fixture work", "time": {"created": started + 10}}]})
         if path.startswith(base + "/message/"):
+            for row in inbox:
+                if path == base + "/message/" + row["id"] and row["payload"]["metadata"]["agentHerderInputId"].startswith("compat-resume:v1:"):
+                    return self.reply({"data": {**row, **row["payload"]}})
             return self.reply({"_tag": "MessageNotFoundError", "sessionID": session_id,
                                "messageID": path.split("/")[-1]}, 404)
         self.reply({}, 404)
@@ -68,13 +72,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == base + "/prompt":
-            # Model the observed Hindsight hook turn before the queued user turn.
-            with open("wake-turns", "a") as out:
-                print(session_id, "hindsight", file=out)
-                print(session_id, "queued-user", file=out)
+            with open("wake-submissions", "a") as out:
+                print(session_id, "prompt", file=out)
             return self.reply({"data": {"id": "msg_Queued", "sessionID": session_id,
                                         "delivery": body["delivery"]}})
         assert self.path == base + "/synthetic"
+        assert not Path("no-synthetic").exists()
         assert body["resume"] and body["delivery"] == "queue"
         row = {"id": body["id"], "sessionID": session_id, "time": {"created": started + 30},
                "type": "synthetic", "delivery": "queue",
@@ -83,7 +86,7 @@ class Handler(BaseHTTPRequestHandler):
         with open("native-sends", "a") as out:
             print(body["metadata"]["agentHerderInputId"], file=out)
         if body["metadata"]["agentHerderInputId"].startswith("wait-wake:"):
-            with open("wake-turns", "a") as out:
+            with open("wake-submissions", "a") as out:
                 print(session_id, "synthetic-queue", file=out)
         self.reply({"data": row})
 
