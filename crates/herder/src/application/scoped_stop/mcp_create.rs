@@ -461,9 +461,12 @@ where
                 }
             };
             let authority = std::sync::Arc::new(
-                (*self.authority)
-                    .clone()
-                    .with_caller_session(identity.caller_session().cloned()),
+                (*self.authority).clone().with_caller_session(
+                    identity
+                        .caller_session()
+                        .cloned()
+                        .or_else(|| self.authority.caller_session().cloned()),
+                ),
             );
             let grants = self.grants.clone();
             let creator = self.creator.clone();
