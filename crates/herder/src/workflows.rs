@@ -694,11 +694,9 @@ pub struct CloudWorkflowCallback;
 
 impl WorkflowCallback for CloudWorkflowCallback {
     fn send(&self, session_id: &str, text: &str, input_id: &str) -> Result<Value, String> {
-        use crate::application::claude_web_parent::{
-            ClaudeCliCloudSessionSender, CloudSessionSender,
-        };
+        use crate::application::claude_web_parent::CloudSessionSender;
 
-        ClaudeCliCloudSessionSender::default()
+        crate::application::browser_chat_parent::CloudCallbackSender::default()
             .send_message(session_id, text, input_id)
             .map_err(|error| error.message)
     }
