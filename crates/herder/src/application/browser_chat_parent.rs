@@ -74,6 +74,10 @@ pub struct BrowserChatConfig {
     pub stdio_command: Option<Vec<String>>,
     #[serde(default = "default_client_id")]
     pub client_id: String,
+    /// Where Herder remembers its own tab per route. Defaults to the config
+    /// path with `.tabs.json` appended.
+    #[serde(default)]
+    pub tab_state_file: Option<PathBuf>,
     pub routes: BTreeMap<String, ChatRoute>,
 }
 
@@ -105,26 +109,22 @@ pub enum Composer {
     Busy(String),
 }
 
-/// What a delivery does with the composer it found.
+/// What a delivery does with the composer it found in Herder's own tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Plan {
     Send,
-    /// Leave this tab alone and work in a new background tab of the chat.
-    FreshTab,
     /// Lift the owner's draft out, send, then type the draft back.
     PreserveDraft(String),
     Fail(&'static str),
 }
 
-/// The owner's tab is never edited: a draft or a missing composer there sends
-/// the delivery to a fresh tab. Only a draft that follows into the fresh tab
-/// (claude.ai keeps drafts per chat) is lifted out and put back.
-pub fn plan(found: Composer, fresh_tab: bool) -> Plan {
-    match (found, fresh_tab) {
-        (Composer::Empty, _) => Plan::Send,
-        (Composer::Busy(_) | Composer::Missing, false) => Plan::FreshTab,
-        (Composer::Busy(draft), true) => Plan::PreserveDraft(draft),
-        (Composer::Missing, true) => Plan::Fail("browser_chat_composer_missing"),
+/// Herder types only in its own tab. claude.ai keeps one draft per chat, so
+/// an owner's draft can show up there too: it is lifted out and put back.
+pub fn plan(found: Composer) -> Plan {
+    match found {
+        Composer::Empty => Plan::Send,
+        Composer::Busy(draft) => Plan::PreserveDraft(draft),
+        Composer::Missing => Plan::Fail("browser_chat_composer_missing"),
     }
 }
 
@@ -172,28 +172,28 @@ pub fn composer_selector(route: &ChatRoute) -> String {
     format!(r#"[data-testid="code-prompt-input"][aria-label="{label}"]"#)
 }
 
-/// The tab that shows the route's chat. Several matches resolve to the active
-/// one, then to the lowest id, so the choice is deterministic.
-pub fn pick_tab(tabs: &Value, route: &ChatRoute) -> Result<u64, ParentSinkError> {
-    let mut matches: Vec<(bool, u64)> = tabs["tabs"]
+/// Herder's own tab for the route: the remembered tab, while it still shows
+/// the route's chat. The owner's tabs are never chosen, even when they show
+/// the same chat, and a tab cannot be told apart by its URL: claude.ai
+/// rewrites every project URL to the last opened thread.
+pub fn dedicated_tab(tabs: &Value, route: &ChatRoute, remembered: Option<u64>) -> Option<u64> {
+    let remembered = remembered?;
+    tabs["tabs"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|tab| {
-            tab["url"]
-                .as_str()
-                .is_some_and(|url| url.starts_with(&route.url_prefix))
+        .any(|tab| {
+            tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(remembered)
+                && tab["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with(&route.url_prefix))
         })
-        .filter_map(|tab| {
-            let id = tab["tabId"].as_u64().or_else(|| tab["id"].as_u64())?;
-            Some((tab["active"].as_bool() == Some(true), id))
-        })
-        .collect();
-    matches.sort_by_key(|&(active, id)| (!active, id));
-    matches
-        .first()
-        .map(|&(_, id)| id)
-        .ok_or(ParentSinkError::unknown("browser_chat_tab_missing"))
+        .then_some(remembered)
+}
+
+/// Key of a route's dedicated tab in the tab memory.
+pub fn tab_key(route: &ChatRoute) -> String {
+    format!("{} {}", route.browser_id, route.url_prefix)
 }
 
 pub fn lease_from_claim(
@@ -371,53 +371,79 @@ pub trait BrowserMcp {
     fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError>;
 }
 
-const NEEDS_FRESH_TAB: &str = "browser_chat_needs_fresh_tab";
 const FRESH_TAB_POLLS: usize = 40;
 const FRESH_TAB_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Types `message` into the routed chat and presses Enter: in the owner's open
-/// tab when its composer is empty, otherwise in a background tab that is
-/// closed afterwards. Every lease taken is released or closed.
+/// Types `message` into the routed chat and presses Enter, always in
+/// Herder's own background tab: the remembered one, or a new inactive tab
+/// that stays open for the next delivery. The tab the owner works in is never
+/// claimed, typed into or activated. Returns the tab to remember with the
+/// outcome, so a failed send does not open another tab next time.
 pub fn deliver(
     mcp: &impl BrowserMcp,
     route: &ChatRoute,
     session: &str,
     message: &str,
+    remembered: Option<u64>,
     pause: &impl Fn(Duration),
-) -> Result<Value, ParentSinkError> {
+) -> (Option<u64>, Result<Value, ParentSinkError>) {
     let selector = composer_selector(route);
-    let tabs = mcp.call(
-        "browser_tabs",
-        json!({"action": "list", "browserId": route.browser_id}),
-    )?;
-    if let Ok(tab_id) = pick_tab(&tabs, route) {
-        let claim = mcp.call(
-            "browser_tab_claim",
-            json!({"browserId": route.browser_id, "tabId": tab_id,
-                   "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
-        )?;
-        let lease = lease_from_claim(&claim, &route.browser_id, tab_id)?;
-        let outcome = attempt(mcp, &lease, &selector, message, false, pause);
-        let _ = mcp.call("browser_tab_release", lease_args(&lease));
-        match outcome {
-            Ok(()) => return Ok(receipt(session, &lease)),
-            Err(error) if error.code != NEEDS_FRESH_TAB => return Err(error),
-            Err(_) => {}
+    let lease = match open_own_tab(mcp, route, remembered, &selector, pause) {
+        Ok(lease) => lease,
+        Err((tab, error)) => return (tab, Err(error)),
+    };
+    let outcome = attempt(mcp, &lease, &selector, message, pause);
+    let _ = mcp.call("browser_tab_release", lease_args(&lease));
+    (
+        Some(lease.tab_id),
+        outcome.map(|()| receipt(session, &lease)),
+    )
+}
+
+type OpenFailure = (Option<u64>, ParentSinkError);
+
+fn open_own_tab(
+    mcp: &impl BrowserMcp,
+    route: &ChatRoute,
+    remembered: Option<u64>,
+    selector: &str,
+    pause: &impl Fn(Duration),
+) -> Result<Lease, OpenFailure> {
+    let tabs = mcp
+        .call(
+            "browser_tabs",
+            json!({"action": "list", "browserId": route.browser_id}),
+        )
+        .map_err(|error| (remembered, error))?;
+    if let Some(tab_id) = dedicated_tab(&tabs, route, remembered) {
+        let claim = mcp
+            .call(
+                "browser_tab_claim",
+                json!({"browserId": route.browser_id, "tabId": tab_id,
+                       "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+            )
+            .map_err(|error| (Some(tab_id), error))?;
+        return lease_from_claim(&claim, &route.browser_id, tab_id)
+            .map_err(|error| (Some(tab_id), error));
+    }
+    let created = mcp
+        .call(
+            "browser_tabs",
+            json!({"action": "create", "browserId": route.browser_id, "url": route.url_prefix,
+                   "active": false, "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+        )
+        .map_err(|error| (None, error))?;
+    let lease = created_lease(&created, &route.browser_id).ok_or((
+        None,
+        ParentSinkError::unknown("browser_chat_tab_create_failed"),
+    ))?;
+    match wait_for_composer(mcp, &lease, selector, pause) {
+        Ok(()) => Ok(lease),
+        Err(error) => {
+            let _ = mcp.call("browser_tab_release", lease_args(&lease));
+            Err((Some(lease.tab_id), error))
         }
     }
-    let created = mcp.call(
-        "browser_tabs",
-        json!({"action": "create", "browserId": route.browser_id, "url": route.url_prefix,
-               "active": false, "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
-    )?;
-    let lease = created_lease(&created, &route.browser_id)
-        .ok_or(ParentSinkError::unknown("browser_chat_tab_create_failed"))?;
-    let outcome = wait_for_composer(mcp, &lease, &selector, pause)
-        .and_then(|()| attempt(mcp, &lease, &selector, message, true, pause));
-    let mut close = lease_args(&lease);
-    close["action"] = json!("close");
-    let _ = mcp.call("browser_tabs", close);
-    outcome.map(|()| receipt(session, &lease))
 }
 
 fn probe(
@@ -451,12 +477,10 @@ fn attempt(
     lease: &Lease,
     selector: &str,
     message: &str,
-    fresh_tab: bool,
     pause: &impl Fn(Duration),
 ) -> Result<(), ParentSinkError> {
-    match plan(probe(mcp, lease, selector)?, fresh_tab) {
+    match plan(probe(mcp, lease, selector)?) {
         Plan::Send => send(mcp, lease, selector, message, pause),
-        Plan::FreshTab => Err(ParentSinkError::unknown(NEEDS_FRESH_TAB)),
         Plan::Fail(code) => Err(ParentSinkError::unknown(code)),
         Plan::PreserveDraft(draft) => {
             let mut clear = lease_args(lease);
@@ -663,6 +687,7 @@ impl BrowserMcp for AnyBrowserMcp {
 }
 
 pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> {
+    let tab_file = config.tab_state_file.clone();
     let mcp = match (config.stdio_command, config.endpoint, config.token_file) {
         (Some(command), _, _) => AnyBrowserMcp::Stdio(StdioBrowserMcp {
             command,
@@ -677,12 +702,40 @@ pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> 
     BrowserChatSender {
         mcp,
         routes: config.routes,
+        tab_file,
     }
 }
 
 pub struct BrowserChatSender<M> {
     pub mcp: M,
     pub routes: BTreeMap<String, ChatRoute>,
+    /// The tab memory; without it every delivery opens a new tab.
+    pub tab_file: Option<PathBuf>,
+}
+
+/// The tab memory file: route key to tab id. Unreadable means empty.
+pub fn parse_tab_memory(raw: &str) -> BTreeMap<String, u64> {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+fn read_tab_memory(path: &Path) -> BTreeMap<String, u64> {
+    std::fs::read_to_string(path)
+        .map(|raw| parse_tab_memory(&raw))
+        .unwrap_or_default()
+}
+
+fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
+    let staged = path.with_extension("tmp");
+    let written = serde_json::to_vec(memory)
+        .ok()
+        .and_then(|bytes| std::fs::write(&staged, bytes).ok())
+        .and_then(|()| std::fs::rename(&staged, path).ok());
+    if written.is_none() {
+        eprintln!(
+            "herder: browser chat tab memory {} not saved",
+            path.display()
+        );
+    }
 }
 
 impl<M: BrowserMcp> BrowserChatSender<M> {
@@ -700,7 +753,29 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
     ) -> Result<Value, ParentSinkError> {
         let route = route_for(&self.routes, session)
             .ok_or(ParentSinkError::unknown("browser_chat_no_route"))?;
-        deliver(&self.mcp, route, session, message, &std::thread::sleep)
+        let key = tab_key(route);
+        let mut memory = self
+            .tab_file
+            .as_deref()
+            .map(read_tab_memory)
+            .unwrap_or_default();
+        let remembered = memory.get(&key).copied();
+        let (tab, outcome) = deliver(
+            &self.mcp,
+            route,
+            session,
+            message,
+            remembered,
+            &std::thread::sleep,
+        );
+        if let (Some(path), true) = (&self.tab_file, tab != remembered) {
+            match tab {
+                Some(tab) => memory.insert(key, tab),
+                None => memory.remove(&key),
+            };
+            write_tab_memory(path, &memory);
+        }
+        outcome
     }
 }
 
@@ -714,9 +789,17 @@ pub struct CloudCallbackSender {
 impl Default for CloudCallbackSender {
     fn default() -> Self {
         let browser = std::env::var_os(CONFIG_ENV)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .and_then(|raw| match parse_config(&raw) {
-                Ok(config) => Some(config),
+            .map(PathBuf::from)
+            .and_then(|path| std::fs::read_to_string(&path).ok().map(|raw| (path, raw)))
+            .and_then(|(path, raw)| match parse_config(&raw) {
+                Ok(config) => Some(BrowserChatConfig {
+                    tab_state_file: config.tab_state_file.clone().or_else(|| {
+                        let mut file = path.into_os_string();
+                        file.push(".tabs.json");
+                        Some(file.into())
+                    }),
+                    ..config
+                }),
                 Err(error) => {
                     eprintln!("herder: {error}; browser chat callbacks are off");
                     None
@@ -812,19 +895,35 @@ mod tests {
     }
 
     #[test]
-    fn tab_choice_prefers_active_then_lowest_id() {
+    fn only_the_remembered_tab_is_herders_own() {
         let tabs = json!({"tabs":[
             {"tabId":9,"url":"https://github.com/"},
-            {"tabId":7,"url":"https://claude.ai/code/project/chan_1?thread=x"},
-            {"tabId":5,"url":"https://claude.ai/code/project/chan_1"},
-            {"tabId":8,"url":"https://claude.ai/code/project/chan_1","active":true}]});
-        assert_eq!(pick_tab(&tabs, &route()).unwrap(), 8);
-        let inactive = json!({"tabs":[{"tabId":7,"url":"https://claude.ai/code/project/chan_1?t"},
-                                      {"id":5,"url":"https://claude.ai/code/project/chan_1"}]});
-        assert_eq!(pick_tab(&inactive, &route()).unwrap(), 5);
+            {"tabId":8,"url":"https://claude.ai/code/project/chan_1","active":true},
+            {"id":5,"url":"https://claude.ai/code/project/chan_1?thread=x"}]});
+        assert_eq!(dedicated_tab(&tabs, &route(), Some(5)), Some(5));
         assert_eq!(
-            pick_tab(&json!({"tabs":[]}), &route()).unwrap_err().code,
-            "browser_chat_tab_missing"
+            dedicated_tab(&tabs, &route(), None),
+            None,
+            "the owner's tab 8 is never picked"
+        );
+        assert_eq!(
+            dedicated_tab(&tabs, &route(), Some(9)),
+            None,
+            "navigated away"
+        );
+        assert_eq!(dedicated_tab(&tabs, &route(), Some(3)), None, "closed");
+    }
+
+    #[test]
+    fn tab_memory_parses_and_tolerates_garbage() {
+        assert_eq!(
+            parse_tab_memory(r#"{"b u":7}"#),
+            BTreeMap::from([("b u".to_owned(), 7)])
+        );
+        assert!(parse_tab_memory("not json").is_empty());
+        assert_eq!(
+            tab_key(&route()),
+            "browser https://claude.ai/code/project/chan_1"
         );
     }
 
@@ -893,25 +992,33 @@ mod tests {
     }
 
     /// Scripted bezbrowser: answers by tool and records every call. Tab 4 is
-    /// the owner's open chat; `create` opens tab 9. Each tab replays its
+    /// the owner's open chat and is never touched; tab 6 is Herder's own tab
+    /// when `own_tab` is set; `create` opens tab 9. Each tab replays its
     /// composer texts and then repeats the last one.
     struct Fake {
         calls: RefCell<Vec<(String, Value)>>,
         composer: RefCell<BTreeMap<u64, Vec<&'static str>>>,
-        open_tab: bool,
+        own_tab: bool,
         fail: Option<&'static str>,
     }
 
     impl Fake {
-        fn new(owner_tab: Vec<&'static str>) -> Self {
-            Self::with(owner_tab, vec![""])
-        }
-        fn with(owner_tab: Vec<&'static str>, fresh_tab: Vec<&'static str>) -> Self {
+        fn new(own: Vec<&'static str>) -> Self {
             Self {
                 calls: RefCell::default(),
-                composer: RefCell::new(BTreeMap::from([(4, owner_tab), (9, fresh_tab)])),
-                open_tab: true,
+                composer: RefCell::new(BTreeMap::from([
+                    (4, vec!["owner draft"]),
+                    (6, own.clone()),
+                    (9, own),
+                ])),
+                own_tab: true,
                 fail: None,
+            }
+        }
+        fn fresh(own: Vec<&'static str>) -> Self {
+            Self {
+                own_tab: false,
+                ..Self::new(own)
             }
         }
         fn tools(&self) -> Vec<String> {
@@ -929,6 +1036,12 @@ mod tests {
                 .map(|(_, args)| args.clone())
                 .collect()
         }
+        fn touched(&self, tab: u64) -> bool {
+            self.calls
+                .borrow()
+                .iter()
+                .any(|(_, args)| args["tabId"] == tab)
+        }
     }
 
     impl BrowserMcp for Fake {
@@ -938,10 +1051,14 @@ mod tests {
                 return Err(ParentSinkError::unknown("browser_chat_tool_error"));
             }
             Ok(match (tool, args["action"].as_str()) {
-                ("browser_tabs", Some("list")) if self.open_tab => {
-                    json!({"tabs":[{"tabId":4,"url":"https://claude.ai/code/project/chan_1"}]})
+                ("browser_tabs", Some("list")) => {
+                    let mut tabs = vec![json!({"tabId":4,"active":true,
+                        "url":"https://claude.ai/code/project/chan_1?thread=t"})];
+                    if self.own_tab {
+                        tabs.push(json!({"tabId":6,"url":"https://claude.ai/code/project/chan_1?thread=t"}));
+                    }
+                    json!({"tabs": tabs})
                 }
-                ("browser_tabs", Some("list")) => json!({"tabs":[]}),
                 ("browser_tabs", Some("create")) => {
                     json!({"browserId":"browser","tab":{"tabId":9,"url":"x"},
                            "lease":{"tabId":9,"leaseId":"fresh","fence":1},"sessionId":"s"})
@@ -987,25 +1104,33 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_never_edits_the_owners_tab() {
-        let draft = || Composer::Busy("mine".into());
-        assert_eq!(plan(Composer::Empty, false), Plan::Send);
-        assert_eq!(plan(draft(), false), Plan::FreshTab);
-        assert_eq!(plan(Composer::Missing, false), Plan::FreshTab);
-        assert_eq!(plan(draft(), true), Plan::PreserveDraft("mine".into()));
+    fn the_plan_lifts_a_draft_out_of_herders_tab() {
+        assert_eq!(plan(Composer::Empty), Plan::Send);
         assert_eq!(
-            plan(Composer::Missing, true),
+            plan(Composer::Busy("mine".into())),
+            Plan::PreserveDraft("mine".into())
+        );
+        assert_eq!(
+            plan(Composer::Missing),
             Plan::Fail("browser_chat_composer_missing")
         );
     }
 
     #[test]
-    fn delivery_types_sends_verifies_and_releases() {
+    fn delivery_types_in_herders_own_tab_and_releases_it() {
         let fake = Fake::new(vec!["", "hello\n\nworld", ""]);
-        let receipt = deliver(&fake, &route(), "session_x", "hello\nworld", &|_| {}).unwrap();
-        assert_eq!(receipt["ok"], true);
+        let (tab, receipt) = deliver(
+            &fake,
+            &route(),
+            "session_x",
+            "hello\nworld",
+            Some(6),
+            &|_| {},
+        );
+        let receipt = receipt.unwrap();
+        assert_eq!(tab, Some(6));
         assert_eq!(receipt["session_id"], "session_x");
-        assert_eq!(receipt["tab_id"], 4);
+        assert_eq!(receipt["tab_id"], 6);
         assert_eq!(
             fake.tools(),
             vec![
@@ -1026,65 +1151,64 @@ mod tests {
         assert!(calls[3].1.get("selector").is_some());
         assert!(calls[5].1.get("selector").is_none());
         assert_eq!(calls[10].1["leaseId"], "lease");
-    }
-
-    #[test]
-    fn an_owner_draft_sends_through_a_background_tab_that_is_closed() {
-        let fake = Fake::new(vec!["my own draft"]);
-        let receipt = deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap();
-        assert_eq!(receipt["tab_id"], 9);
-        assert!(fake.calls_on(4, "browser_type").is_empty());
-        assert!(fake.calls_on(4, "browser_key").is_empty());
-        assert_eq!(fake.calls_on(4, "browser_tab_release").len(), 1);
-        let created = &fake.calls.borrow()[4].1;
-        assert_eq!(
-            (created["action"].as_str(), created["active"].as_bool()),
-            (Some("create"), Some(false))
-        );
-        assert_eq!(typed(&fake.calls_on(9, "browser_type")), vec!["done"]);
-        let closed = fake.calls_on(9, "browser_tabs");
-        assert_eq!(
-            (closed[0]["action"].as_str(), closed[0]["leaseId"].as_str()),
-            (Some("close"), Some("fresh"))
+        drop(calls);
+        assert!(
+            !fake.touched(4),
+            "the owner's tab is never claimed or typed in"
         );
     }
 
     #[test]
-    fn a_draft_that_follows_into_the_fresh_tab_is_put_back() {
-        // fresh tab: the draft on load and at planning, then empty after
-        // clearing and once sent
-        let fake = Fake::with(
-            vec!["line one\nline two"],
-            vec!["line one\nline two", "line one\nline two", "", ""],
-        );
-        deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap();
-        let types = fake.calls_on(9, "browser_type");
+    fn without_its_own_tab_herder_opens_one_in_the_background_and_keeps_it() {
+        for (fake, remembered) in [
+            (Fake::new(vec![""]), None),
+            (Fake::fresh(vec![""]), Some(6)),
+        ] {
+            let (tab, receipt) = deliver(&fake, &route(), "session_x", "done", remembered, &|_| {});
+            assert_eq!(receipt.unwrap()["tab_id"], 9);
+            assert_eq!(tab, Some(9));
+            let created = fake.calls.borrow()[1].1.clone();
+            assert_eq!(
+                (created["action"].as_str(), created["active"].as_bool()),
+                (Some("create"), Some(false))
+            );
+            assert_eq!(typed(&fake.calls_on(9, "browser_type")), vec!["done"]);
+            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 1);
+            assert!(
+                fake.calls_on(9, "browser_tabs").is_empty(),
+                "the tab stays open"
+            );
+            assert!(!fake.touched(4));
+            assert!(!fake.touched(6));
+        }
+    }
+
+    #[test]
+    fn a_draft_that_follows_into_herders_tab_is_put_back() {
+        // own tab: the draft at planning, then empty after clearing and once sent
+        let fake = Fake::new(vec!["line one\nline two", "", ""]);
+        let (_, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        outcome.unwrap();
+        let types = fake.calls_on(6, "browser_type");
         assert_eq!(types[0]["clear"], true);
         assert_eq!(typed(&types), vec!["", "done", "line one", "line two"]);
-        let keys = fake.calls_on(9, "browser_key");
+        let keys = fake.calls_on(6, "browser_key");
         assert_eq!(
             keys.len(),
             2,
             "one send, one Shift+Enter in the restored draft"
         );
         assert_eq!(keys[1]["modifiers"], 8);
-        assert!(fake.calls_on(4, "browser_type").is_empty());
+        assert!(!fake.touched(4));
     }
 
     #[test]
-    fn a_missing_chat_tab_is_opened_in_the_background() {
-        let mut fake = Fake::new(vec![""]);
-        fake.open_tab = false;
-        let receipt = deliver(&fake, &route(), "session_x", "done", &|_| {}).unwrap();
-        assert_eq!(receipt["tab_id"], 9);
-        assert!(!fake.tools().contains(&"browser_tab_claim".to_owned()));
-    }
-
-    #[test]
-    fn a_failed_keystroke_still_releases_the_lease() {
+    fn a_failed_keystroke_still_releases_the_lease_and_keeps_the_tab() {
         let mut fake = Fake::new(vec![""]);
         fake.fail = Some("browser_type");
-        assert!(deliver(&fake, &route(), "session_x", "done", &|_| {}).is_err());
+        let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        assert!(outcome.is_err());
+        assert_eq!(tab, Some(6));
         assert_eq!(fake.tools().last().unwrap(), "browser_tab_release");
     }
 
@@ -1092,12 +1216,30 @@ mod tests {
     fn a_message_left_in_the_composer_is_unconfirmed() {
         let fake = Fake::new(vec!["", "done"]);
         let polls = RefCell::new(0);
-        let error = deliver(&fake, &route(), "session_x", "done", &|_| {
+        let (_, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {
             *polls.borrow_mut() += 1
-        })
-        .unwrap_err();
-        assert_eq!(error.code, "browser_chat_send_unconfirmed");
+        });
+        assert_eq!(outcome.unwrap_err().code, "browser_chat_send_unconfirmed");
         assert_eq!(*polls.borrow(), SENT_POLLS);
+    }
+
+    #[test]
+    fn the_sender_remembers_its_tab_between_deliveries() {
+        let dir = std::env::temp_dir().join(format!("herder-tabs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tabs.json");
+        let _ = std::fs::remove_file(&file);
+        let sender = BrowserChatSender {
+            mcp: Fake::fresh(vec![""]),
+            routes: BTreeMap::from([("*".to_owned(), route())]),
+            tab_file: Some(file.clone()),
+        };
+        sender.send_message("session_a", "m", "k").unwrap();
+        assert_eq!(
+            read_tab_memory(&file),
+            BTreeMap::from([(tab_key(&route()), 9)])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1105,6 +1247,7 @@ mod tests {
         let sender = BrowserChatSender {
             mcp: Fake::new(vec![""]),
             routes: BTreeMap::from([("session_a".to_owned(), route())]),
+            tab_file: None,
         };
         assert!(sender.serves("session_a"));
         assert!(!sender.serves("session_b"));
