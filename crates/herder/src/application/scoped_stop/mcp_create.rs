@@ -136,6 +136,7 @@ impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, 
         match self.creator.admit_create(options, holder) {
             crate::application::model_admission::Admission::Proceed => None,
             crate::application::model_admission::Admission::Queued { position } => {
+                self.creator.queue_create(options, holder);
                 Some(CallToolResult::structured(json!({
                     "state":"queued",
                     "jobId":holder,

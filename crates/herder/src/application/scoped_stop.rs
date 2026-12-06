@@ -229,6 +229,9 @@ pub trait BoundedFreshRootCreate {
         crate::application::model_admission::Admission::Proceed
     }
 
+    /// Arrange for a queued create to retry itself when the model slot frees.
+    fn queue_create(&self, _options: &CodexCreateOptions, _holder: &str) {}
+
     /// Selected by the trusted adapter, never by an MCP request. Existing
     /// adapters retain Start; Queue must be explicitly supported by snapshot.
     fn initial_delivery_mode(&self) -> crate::domain::adapter::SendMode {

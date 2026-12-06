@@ -245,6 +245,7 @@ pub struct CodexControl {
     admission_connection: Mutex<Option<CodexConnection>>,
     model_admission: ModelAdmission,
     model_admission_error: Option<String>,
+    pub(super) queued_creates: Mutex<HashSet<String>>,
 }
 
 impl CodexControl {
@@ -291,6 +292,7 @@ impl CodexControl {
             admission_connection: Mutex::new(None),
             model_admission,
             model_admission_error,
+            queued_creates: Mutex::default(),
         })
     }
 

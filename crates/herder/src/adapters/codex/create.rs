@@ -136,6 +136,37 @@ impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateCont
         )
     }
 
+    fn queue_create(&self, options: &crate::application::scoped_stop::CodexCreateOptions, holder: &str) {
+        let Ok(mut queued) = self.control.queued_creates.lock() else { return };
+        if !queued.insert(holder.to_owned()) { return; }
+        let control = self.control.clone();
+        let default_cwd = self.cwd.to_string_lossy().into_owned();
+        let options = options.clone();
+        let holder = holder.to_owned();
+        std::thread::spawn(move || {
+            loop {
+                match control.admit_create(
+                    options.cwd.as_deref().unwrap_or(&default_cwd),
+                    options.model.as_deref(),
+                    &holder,
+                ) {
+                    crate::application::model_admission::Admission::Proceed => {
+                        let _ = control.start_thread_with_options(
+                            options.cwd.as_deref().unwrap_or(&default_cwd),
+                            &options,
+                        );
+                        break;
+                    }
+                    crate::application::model_admission::Admission::Unavailable { .. } => break,
+                    crate::application::model_admission::Admission::Queued { .. } => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                }
+            }
+            if let Ok(mut queued) = control.queued_creates.lock() { queued.remove(&holder); }
+        });
+    }
+
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
     }
