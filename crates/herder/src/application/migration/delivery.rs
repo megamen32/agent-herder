@@ -220,8 +220,7 @@ pub fn transfer(copy: &Path, profile: &Path, reverse: bool) -> Result<Value> {
                 if field(turn.unwrap_or(row), "harness")? != kind {
                     return Err("other_harness");
                 }
-                if turn.is_some() {
-                    let t = turn.unwrap();
+                if let Some(t) = turn {
                     field(t, "inputId")?;
                     field(t, "identity")?;
                     field(t, "state")?;

@@ -82,11 +82,10 @@ impl Drop for StateLease<'_> {
     fn drop(&mut self) {
         // Preserve the old mutex poisoning guarantee on an unexpected unwind:
         // the runner may already have observed an RPC whose outcome is unknown.
-        if thread::panicking() {
-            if let Some(state) = self.state.as_mut() {
+        if thread::panicking()
+            && let Some(state) = self.state.as_mut() {
                 state.poison();
             }
-        }
         if let Ok(mut slot) = self.client.state.lock() {
             *slot = self.state.take();
             self.client.available.notify_one();

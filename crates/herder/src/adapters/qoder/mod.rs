@@ -38,11 +38,9 @@ impl ScopedMessageReader for QoderReader {
                 let file = file.map_err(|_| ())?;
                 if file.file_name() == OsStr::new(&filename)
                     && file.file_type().map_err(|_| ())?.is_file()
-                {
-                    if source.replace(file.path()).is_some() {
+                    && source.replace(file.path()).is_some() {
                         return Err(());
                     }
-                }
             }
         }
         let file = fs::File::open(source.ok_or(())?).map_err(|_| ())?;

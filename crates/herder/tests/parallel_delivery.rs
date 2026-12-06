@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 #![cfg(target_os = "linux")]
 //! Parallel delivery behaviour of the scoped authority and the MCP deliver
 //! application: ten concurrent sessions, one hung adapter, idempotent request

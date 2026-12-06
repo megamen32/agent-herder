@@ -105,7 +105,7 @@ fn bounded_bridge_io(mut command: Command, input: &[u8], timeout: Duration) -> i
                         io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                     ) =>
                 {
-                    ()
+
                 }
                 Err(_) => return Err(invalid("remote_transport_unavailable")),
             }
@@ -414,8 +414,8 @@ fn tick(
             state,
             RemoteAction::Start { handle, permit },
         )?;
-    } else if observed.snapshot.confirmed_live {
-        if hooks.tick(record).is_err() {
+    } else if observed.snapshot.confirmed_live
+        && hooks.tick(record).is_err() {
             // Exact remote handle cancellation is safe to retry. The immutable
             // remote deadline independently limits a network partition.
             store.cancel(&record.execution_ref)?;
@@ -427,7 +427,6 @@ fn tick(
                 RemoteAction::Cancel { handle },
             )?;
         }
-    }
     if let Some(receipt) = observed.snapshot.record.receipt.clone() {
         store.finish(record, receipt)?;
         super::worker::finalize_hooks(store, record, hooks)?;

@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Isolated file-lock/barrier fixture only. Not a production authority, task
 //! store, native adapter, or proof that every stop/submit writer uses the gate.
 #[path = "../src/application/target_gate.rs"]

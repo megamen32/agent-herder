@@ -107,8 +107,8 @@ pub(crate) fn admit(store: &ExecutionStore, record: &ExecutionRecord) -> io::Res
     let digest = hash_json(&desired)?;
     let until = std::time::Instant::now() + Duration::from_secs(2);
     loop {
-        if let Ok(ready) = read_json::<Ready>(&dir.join("remote-deadline-ready.json")) {
-            if ready.state_digest == digest
+        if let Ok(ready) = read_json::<Ready>(&dir.join("remote-deadline-ready.json"))
+            && ready.state_digest == digest
                 && ready.watchdog.node_ref == store.node_ref()
                 && ready.watchdog.boot_id == desired.handle.boot_id
                 && observe_process(&ready.watchdog) == ProcessObservation::Alive
@@ -118,7 +118,6 @@ pub(crate) fn admit(store: &ExecutionStore, record: &ExecutionRecord) -> io::Res
                 permit.validate(&boot, boot_millis()?, desired.handle.deadline_boot_ms)?;
                 return Ok(());
             }
-        }
         if std::time::Instant::now() >= until {
             return Err(unsupported("remote_deadline_ack_unavailable"));
         }
@@ -320,15 +319,14 @@ pub fn run_deadline_watchdog(store: &ExecutionStore, execution_ref: &str) -> io:
             // Only the immutable, exact whole-tree receipt disarms a live scope.
             // A worker exit, cancellation request, lost lock or controller ACK is
             // insufficient. Empty cgroup/reboot is already kernel terminal proof.
-            if let Ok(receipt) = read_json::<CompletionReceipt>(&dir.join("receipt.json")) {
-                if receipt.execution_ref == execution_ref
+            if let Ok(receipt) = read_json::<CompletionReceipt>(&dir.join("receipt.json"))
+                && receipt.execution_ref == execution_ref
                     && receipt.node_ref == store.node_ref()
                     && receipt.tree_complete
                     && !receipt.process_may_be_running
                 {
                     return Ok(());
                 }
-            }
             if platform::scope_proven_empty(&scope) {
                 return Ok(());
             }

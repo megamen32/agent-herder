@@ -323,7 +323,7 @@ impl CodexControl {
                 expected: expected_profile.clone(),
                 observed: "initialize omitted codexHome".into(),
             })?;
-        if PathBuf::from(observed) != expected_profile {
+        if *observed != expected_profile {
             return Err(CodexControlOpenError::ProfileMismatch {
                 expected: expected_profile,
                 observed: observed.to_owned(),
@@ -1460,6 +1460,7 @@ mod tests {
             fake_control(&fixture_server(transient_error), Duration::from_secs(2));
         let target = control.start_thread("/tmp").unwrap();
         assert_eq!(target.native_session_id, "thread-1");
+        drop(_fixture);
 
         let admission = control
             .submit(
@@ -1514,6 +1515,7 @@ mod tests {
     async fn queue_is_rejected_before_native_submission() {
         let _fixture = fixture_lock();
         let (control, _root) = fake_control(&fixture_server(""), Duration::from_secs(2));
+        drop(_fixture);
         let error = control
             .submit(
                 DispatchPlan {
@@ -1550,6 +1552,7 @@ mod tests {
         let body = "import json, os, sys, time\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']\n if m == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n elif m == 'thread/start': print(json.dumps({'id':r['id'],'result':{'thread':{'id':'thread-1'}}}), flush=True)\n elif m == 'turn/start': time.sleep(1)\n";
         let (control, _root) = fake_control(body, Duration::from_millis(100));
         let target = control.start_thread("/tmp").unwrap();
+        drop(_fixture);
         let result = control
             .submit(
                 DispatchPlan {

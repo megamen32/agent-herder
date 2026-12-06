@@ -425,14 +425,14 @@ impl ProcessAutomationApplication {
         let scope = Self::scope(principal);
         let rows = {
             let mut stmt=writer.connection().prepare("SELECT setting_key,value_json FROM settings WHERE scope=?1 AND setting_key LIKE 'rule:%'").map_err(|_|"store_unavailable")?;
-            let rows = stmt
+
+            stmt
                 .query_map([&scope], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })
                 .map_err(|_| "store_unavailable")?
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| "store_unavailable")?;
-            rows
+                .map_err(|_| "store_unavailable")?
         };
         let mut blocked = Vec::new();
         for (key, raw) in rows {

@@ -596,7 +596,7 @@ mod tests {
                 )],
                 &mcp_fixture.authority,
                 &mcp_fixture.resource_ref,
-                "mcp-test-request".into(),
+                "mcp-test-request",
                 "MCP test claim".into(),
                 None,
             )
@@ -662,7 +662,7 @@ mod tests {
                 &alice_grants,
                 &fixture.authority,
                 &fixture.resource_ref,
-                "alice-request".into(),
+                "alice-request",
                 "owned by alice".into(),
                 None,
             )

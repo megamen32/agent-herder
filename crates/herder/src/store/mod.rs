@@ -202,7 +202,7 @@ impl Writer {
         let connection =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 1 | 2 | 3 | 4) {
+        if !matches!(version, 1..=4) {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                 Some(format!("unsupported store schema version {version}")),
@@ -222,7 +222,7 @@ impl Writer {
         let connection =
             Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let version: i32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if !matches!(version, 1 | 2 | 3 | 4) {
+        if !matches!(version, 1..=4) {
             return Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_SCHEMA),
                 Some(format!("unsupported store schema version {version}")),

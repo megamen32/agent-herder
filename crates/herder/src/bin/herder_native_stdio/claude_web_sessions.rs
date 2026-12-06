@@ -60,11 +60,10 @@ fn normalize(row: Value) -> Value {
         "updatedAt": row["updated_at"].as_str().or_else(|| row["updatedAt"].as_str()),
         "kind": if coordinator { "project_coordinator" } else if parent.is_some() { "project_thread" } else { "session" },
     });
-    if coordinator {
-        if let Some(name) = project_name(&row) {
+    if coordinator
+        && let Some(name) = project_name(&row) {
             result["title"] = json!(format!("Project coordinator (\"{}\")", name));
         }
-    }
     result
 }
 

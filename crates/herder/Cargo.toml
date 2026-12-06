@@ -47,3 +47,15 @@ tempfile = "3.27"
 
 [dev-dependencies]
 jsonschema = { version = "0.60.2", default-features = false }
+
+[lints.clippy]
+type_complexity = "allow"
+result_large_err = "allow"
+large_enum_variant = "allow"
+result_unit_err = "allow"
+too_many_arguments = "allow"
+field_reassign_with_default = "allow"
+doc_lazy_continuation = "allow"
+cloned_ref_to_slice_refs = "allow"
+match_like_matches_macro = "allow"
+ptr_arg = "allow"

@@ -330,7 +330,7 @@ fn invalid_store(error: impl std::fmt::Display) -> io::Error {
 }
 
 fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, "job registry unavailable")
+    io::Error::other("job registry unavailable")
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+#![allow(dead_code)]
 #[path = "../src/bin/herder_native_stdio/scoped_profile.rs"]
 mod scoped_profile;
 use herder::{application::target_gate::acquire_pinned, store::Writer};
@@ -3201,7 +3202,6 @@ for line in sys.stdin:
         } else {
             assert_eq!(messages["result"]["isError"], true, "{messages}");
         }
-        drop(call);
         drop(input);
         assert!(child.wait().unwrap().success());
     };

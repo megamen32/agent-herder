@@ -237,8 +237,8 @@ fn ensure_unique_external_identity(
         }
         let existing = read_marker(&path)?;
         validate_marker_identity(authority, &existing)?;
-        if let Some(existing) = existing.descriptor {
-            if existing.resource_ref() != descriptor.resource_ref()
+        if let Some(existing) = existing.descriptor
+            && existing.resource_ref() != descriptor.resource_ref()
                 && existing.external_ref == descriptor.external_ref
             {
                 return Err(io::Error::new(
@@ -246,7 +246,6 @@ fn ensure_unique_external_identity(
                     "external resource identity is already registered",
                 ));
             }
-        }
     }
     Ok(())
 }

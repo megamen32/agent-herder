@@ -436,14 +436,12 @@ impl ScopedAuthority {
             let exact = crate::domain::address::SessionRef(session_ref.clone());
             if let Ok(Some(grant)) =
                 policy.session_read_grant(&principal.id, &record.instance, &exact)
-            {
-                if grant.principal == principal.id
+                && grant.principal == principal.id
                     && grant.action == Action::Read
                     && grant.resource == PrivateResource::Session(exact)
                 {
                     child_grants.push(grant);
                 }
-            }
         }
         if status == "completed" {
             if child.is_some() || record.delivery_task.is_some() {
@@ -458,12 +456,11 @@ impl ScopedAuthority {
                     .map_err(|_| GateError::Invalid)?;
             }
             let mut visible = record.result.clone().ok_or(GateError::Store)?;
-            if prompt_unknown(&record) {
-                if let (Some(child), Some(session)) = (child.as_ref(), session.as_ref()) {
-                    if let Ok(Some(delivery)) =
+            if prompt_unknown(&record)
+                && let (Some(child), Some(session)) = (child.as_ref(), session.as_ref())
+                    && let Ok(Some(delivery)) =
                         self.get_delivery_task(identity, &child_grants, child)
-                    {
-                        if let TaskPayload::Completed {
+                        && let TaskPayload::Completed {
                             result: child_result,
                         } = delivery.task.payload
                         {
@@ -510,9 +507,6 @@ impl ScopedAuthority {
                                 )?;
                             }
                         }
-                    }
-                }
-            }
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
             }
@@ -525,9 +519,9 @@ impl ScopedAuthority {
         if status != "working" {
             return Err(GateError::Store);
         }
-        if let (Some(child), Some(session)) = (child, session) {
-            if let Ok(Some(d)) = self.get_delivery_task(identity, &child_grants, &child) {
-                if let TaskPayload::Completed {
+        if let (Some(child), Some(session)) = (child, session)
+            && let Ok(Some(d)) = self.get_delivery_task(identity, &child_grants, &child)
+                && let TaskPayload::Completed {
                     result: child_result,
                 } = d.task.payload
                 {
@@ -551,8 +545,6 @@ impl ScopedAuthority {
                     drop(_guard);
                     return self.get_create_task_with_policy(identity, grants, id, policy);
                 }
-            }
-        }
         Ok(Some(GetTaskResult::new(DetailedTask::new(
             Task::new(id, TaskStatus::Working, created, updated),
             TaskPayload::Working,
@@ -601,6 +593,44 @@ impl ScopedAuthority {
                 record.delivery_task.as_deref(),
             )
         })
+    }
+}
+
+impl ScopedAuthority {
+    /// The child session of the caller's own create, once it exists. Its
+    /// first turn may still be running.
+    pub fn create_session_ref(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        id: &str,
+    ) -> Option<String> {
+        let Caller::Principal(principal) = identity.caller() else {
+            return None;
+        };
+        let (_gate, writer) = self.lock().ok()?;
+        let raw: Option<String> = writer
+            .connection()
+            .query_row(
+                "SELECT result_json FROM tasks WHERE task_id=?1 AND principal=?2",
+                params![id, principal.id.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()?;
+        let record: Record = serde_json::from_str(&raw?).ok()?;
+        if record.kind != "fresh_create_prompt_v1" {
+            return None;
+        }
+        let target = serde_json::to_string(&record.instance).ok()?;
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Resource(format!("instance:{target}")),
+                Action::Write,
+            )
+            .ok()?;
+        record.session_ref
     }
 }
 

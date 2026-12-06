@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use herder::{
@@ -519,6 +520,7 @@ fn late_binding_is_joined_without_changing_the_original_rule_or_renewing_on_read
         .read(true)
         .write(true)
         .create(true)
+        .truncate(false)
         .mode(0o600)
         .open(f.dir().join("worker.lock"))
         .unwrap();

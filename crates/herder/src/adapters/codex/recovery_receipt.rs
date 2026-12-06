@@ -204,29 +204,6 @@ pub(super) fn staged_recovery_key(key: &str) -> bool {
     valid_digest && valid_stage && valid_attempt && parts.next().is_none()
 }
 
-#[cfg(test)]
-mod staged_key_tests {
-    use super::staged_recovery_key;
-    #[test]
-    fn only_exact_staged_keys_use_failed_receipt_reconciliation() {
-        let digest = "a".repeat(64);
-        assert!(staged_recovery_key(&format!(
-            "codex-recovery:{digest}:primary"
-        )));
-        assert!(staged_recovery_key(&format!(
-            "codex-recovery:{digest}:fallback:2"
-        )));
-        for key in [
-            format!("codex-recovery:{digest}"),
-            format!("codex-recovery:{digest}:primary:x"),
-            format!("codex-recovery:{digest}:primary:2:3"),
-            "key".into(),
-        ] {
-            assert!(!staged_recovery_key(&key));
-        }
-    }
-}
-
 fn superseding_429(old: &Value, latest: &Value) -> bool {
     old["id"] != latest["id"]
         && (latest["rootTurnId"].is_null() || latest["rootTurnId"] == latest["id"])
@@ -325,5 +302,28 @@ impl CodexConnection {
         } else {
             unknown
         })
+    }
+}
+
+#[cfg(test)]
+mod staged_key_tests {
+    use super::staged_recovery_key;
+    #[test]
+    fn only_exact_staged_keys_use_failed_receipt_reconciliation() {
+        let digest = "a".repeat(64);
+        assert!(staged_recovery_key(&format!(
+            "codex-recovery:{digest}:primary"
+        )));
+        assert!(staged_recovery_key(&format!(
+            "codex-recovery:{digest}:fallback:2"
+        )));
+        for key in [
+            format!("codex-recovery:{digest}"),
+            format!("codex-recovery:{digest}:primary:x"),
+            format!("codex-recovery:{digest}:primary:2:3"),
+            "key".into(),
+        ] {
+            assert!(!staged_recovery_key(&key));
+        }
     }
 }

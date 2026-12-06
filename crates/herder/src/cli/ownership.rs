@@ -204,7 +204,7 @@ fn authorize_local_storage(authority: &StorageAuthority) -> io::Result<String> {
         } else {
             "macos"
         };
-        return Ok(format!("{platform}-euid:{effective_uid}"));
+        Ok(format!("{platform}-euid:{effective_uid}"))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

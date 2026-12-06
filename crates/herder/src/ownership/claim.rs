@@ -397,14 +397,13 @@ fn renew_inner(
             "claim nonce was retired",
         ));
     }
-    if let Some(expiry) = &expires_at {
-        if parse_expiry_seconds(expiry)? <= now_seconds()? {
+    if let Some(expiry) = &expires_at
+        && parse_expiry_seconds(expiry)? <= now_seconds()? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "new expiry must be in the future",
             ));
         }
-    }
     // Lazily preserve the original request, including its expiry, before the
     // first renewal. Existing owner.json records need no migration or rewrite.
     if read_acquisition_intent(authority, resource_ref, &resource_dir, &owner)?.is_none() {

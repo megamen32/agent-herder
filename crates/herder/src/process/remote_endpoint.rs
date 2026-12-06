@@ -198,14 +198,10 @@ fn execute(
         | RemoteAction::Reconcile { handle }
         | RemoteAction::Cancel { handle } => {
             verify_handle(&store, config, handle)?;
-            if matches!(request.operation, RemoteAction::Cancel { .. }) {
-                match store.try_cancel_unlaunched(&handle.execution_ref)? {
-                    UnlaunchedCancellation::NotProven(_) => {
-                        store.cancel(&handle.execution_ref)?;
-                    }
-                    _ => (),
+            if matches!(request.operation, RemoteAction::Cancel { .. })
+                && let UnlaunchedCancellation::NotProven(_) = store.try_cancel_unlaunched(&handle.execution_ref)? {
+                    store.cancel(&handle.execution_ref)?;
                 }
-            }
             handle.clone()
         }
     };

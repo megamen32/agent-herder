@@ -274,7 +274,7 @@ impl ZaiReader {
             .map_err(ZaiReadError::Cdp)?;
         native::verify_response(&result, &self.account_scope, None)?;
         let chats = result.get("chats").ok_or(ZaiReadError::InvalidResponse)?;
-        if !chats.as_array().is_some_and(|rows| rows.len() <= limit) {
+        if chats.as_array().is_none_or(|rows| rows.len() > limit) {
             return Err(ZaiReadError::InvalidResponse);
         }
         normalize_chat_list(chats).map_err(ZaiReadError::Normalize)

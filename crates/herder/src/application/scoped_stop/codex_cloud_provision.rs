@@ -433,11 +433,10 @@ pub(super) async fn final_report(home: &std::path::Path, task: &str) -> Option<S
         .await
         .ok()?;
     let mut report = assistant_report(&result)?.to_owned();
-    if let Some(config) = hub_config() {
-        if let Some(token) = config.authorization.strip_prefix("Bearer ") {
+    if let Some(config) = hub_config()
+        && let Some(token) = config.authorization.strip_prefix("Bearer ") {
             report = report.replace(token, "[redacted]");
         }
-    }
     Some(report.chars().take(3500).collect())
 }
 

@@ -528,8 +528,8 @@ impl ServerHandler for NativeServer {
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
-        ) {
-            if let Err(error) = self.identity.require_self(None) {
+        )
+            && let Err(error) = self.identity.require_self(None) {
                 let (code, message) = match error {
                     IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
                     IdentityError::SelfBindingRequired => (
@@ -546,7 +546,6 @@ impl ServerHandler for NativeServer {
                 )
                 .into());
             }
-        }
         if let (Some(application), catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms })) =
             (&self.application, &parsed.request)
         {

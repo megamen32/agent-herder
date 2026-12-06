@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../src/application/target_gate.rs"]
 mod target_gate;

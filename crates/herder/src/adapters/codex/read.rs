@@ -352,7 +352,7 @@ fn open_connection(
         .get("codexHome")
         .and_then(Value::as_str)
         .ok_or_else(|| CodexReadError::InvalidThreadList("initialize omitted codexHome".into()))?;
-    if PathBuf::from(observed) != expected_profile {
+    if *observed != expected_profile {
         return Err(CodexReadError::ProfileMismatch {
             expected: expected_profile,
             observed: observed.to_owned(),

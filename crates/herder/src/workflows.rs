@@ -73,7 +73,7 @@ fn hmac_sha256(secret: &[u8], body: &[u8]) -> [u8; 32] {
 }
 
 fn hex_bytes(value: &str) -> Result<Vec<u8>, ()> {
-    if value.len() % 2 != 0 {
+    if !value.len().is_multiple_of(2) {
         return Err(());
     }
     (0..value.len())
@@ -2709,13 +2709,12 @@ mod tests {
             )
             .unwrap();
         for _ in 0..20 {
-            if let Some(record) = application.jobs.get(&job.id).unwrap() {
-                if record.state == JobState::Completed {
+            if let Some(record) = application.jobs.get(&job.id).unwrap()
+                && record.state == JobState::Completed {
                     assert_eq!(record.result, Some(json!(7)));
                     assert_eq!(record.metadata.as_ref().unwrap()["journal"], json!({}));
                     return;
                 }
-            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("workflow did not complete using the saved block");
