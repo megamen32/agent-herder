@@ -376,6 +376,21 @@ struct Control {
     reader: Arc<Mutex<CodexReader>>,
 }
 impl BoundedFreshRootCreate for Control {
+    fn admit_create(
+        &self,
+        options: &herder::application::scoped_stop::CodexCreateOptions,
+        holder: &str,
+    ) -> herder::application::model_admission::Admission {
+        self.create.native_control().admit_create(
+            options
+                .cwd
+                .as_deref()
+                .unwrap_or_else(|| self.create.cwd().to_str().unwrap_or("")),
+            options.model.as_deref(),
+            holder,
+        )
+    }
+
     fn instance(&self) -> &InstanceRef {
         self.create.native_control().instance()
     }

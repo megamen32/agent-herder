@@ -44,6 +44,10 @@ impl CodexCreateControl {
     pub fn share_native_control(&self) -> Arc<CodexControl> {
         self.control.clone()
     }
+
+    pub fn cwd(&self) -> &std::path::Path {
+        &self.cwd
+    }
 }
 
 impl CodexCreateControl {

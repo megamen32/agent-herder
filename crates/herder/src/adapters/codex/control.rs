@@ -375,12 +375,18 @@ impl CodexControl {
         if !self.model_admission.has_model_limit(model) {
             return ModelAdmissionDecision::Proceed;
         }
-        let Ok((provider, effective_model, active)) =
-            self.read_admission_snapshot(None, cwd, Some(model))
-        else {
-            return ModelAdmissionDecision::Unavailable {
-                reason: "admission_unavailable: Codex provider or active-turn snapshot could not be read".into(),
-            };
+        let (provider, effective_model, active) = match self
+            .read_admission_snapshot(None, cwd, Some(model))
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) if error.contains("model provider") => {
+                return ModelAdmissionDecision::Proceed;
+            }
+            Err(_) => {
+                return ModelAdmissionDecision::Unavailable {
+                    reason: "admission_unavailable: Codex provider or active-turn snapshot could not be read".into(),
+                };
+            }
         };
         self.model_admission
             .admit(&provider, &effective_model, holder, Ok(active))
