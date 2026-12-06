@@ -440,7 +440,6 @@ impl CatalogCache {
         source: &str,
         read: impl std::future::Future<Output = Result<Vec<ObservedModel>, String>>,
     ) -> serde_json::Value {
-        use serde_json::json;
         use std::time::{Instant, SystemTime};
         let mut slot = self.0.lock().await;
         if let Some((time, ttl, value)) = &*slot
@@ -448,7 +447,7 @@ impl CatalogCache {
         {
             return value.clone();
         }
-        let (mut rows, error) = match tokio::time::timeout(MODEL_TIMEOUT, read).await {
+        let (rows, error) = match tokio::time::timeout(MODEL_TIMEOUT, read).await {
             Ok(Ok(rows)) if !rows.is_empty() => (rows, None),
             outcome => (
                 Vec::new(),
@@ -459,26 +458,8 @@ impl CatalogCache {
                 }),
             ),
         };
-        rows.sort_by_key(|row| !row.is_default);
-        let mut seen = HashSet::new();
-        rows.retain(|row| !row.id.is_empty() && seen.insert(row.id.clone()));
-        let millis = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let stamp = chrono::DateTime::from_timestamp_millis(millis).unwrap_or_default();
-        let mut value = json!({"harness":harness,"name":harness,
-            "observedAtMs":stamp.timestamp_millis(),
-            "observedAt":stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
-            "models":rows.iter().map(|m| &m.id).collect::<Vec<_>>(),
-            "modelDetails":rows, "source":source});
         let missed = error.is_some();
-        if let Some(error) = error {
-            value["source"] = json!("unavailable");
-            value["error"] = json!(error);
-        } else if let Some(row) = rows.iter().find(|m| m.is_default) {
-            value["defaultModel"] = json!(row.id);
-        }
+        let value = catalog_reply(harness, source, rows, SystemTime::now(), error);
         let ttl = if missed {
             MISSED_CATALOG_TTL
         } else {
@@ -487,6 +468,37 @@ impl CatalogCache {
         *slot = Some((Instant::now(), ttl, value.clone()));
         value
     }
+}
+
+pub(crate) fn catalog_reply(
+    harness: &str,
+    source: &str,
+    mut rows: Vec<ObservedModel>,
+    observed_at: std::time::SystemTime,
+    error: Option<String>,
+) -> serde_json::Value {
+    use serde_json::json;
+    use std::time::SystemTime;
+    rows.sort_by_key(|row| !row.is_default);
+    let mut seen = HashSet::new();
+    rows.retain(|row| !row.id.is_empty() && seen.insert(row.id.clone()));
+    let millis = observed_at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    let stamp = chrono::DateTime::from_timestamp_millis(millis).unwrap_or_default();
+    let mut value = json!({"harness":harness,"name":harness,
+        "observedAtMs":stamp.timestamp_millis(),
+        "observedAt":stamp.to_rfc3339_opts(chrono::SecondsFormat::Millis,true),
+        "models":rows.iter().map(|m| &m.id).collect::<Vec<_>>(),
+        "modelDetails":rows, "source":source});
+    if let Some(error) = error {
+        value["source"] = json!("unavailable");
+        value["error"] = json!(error);
+    } else if let Some(row) = rows.iter().find(|m| m.is_default) {
+        value["defaultModel"] = json!(row.id);
+    }
+    value
 }
 
 #[path = "../adapters/opencode/models.rs"]

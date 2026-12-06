@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -22,7 +22,11 @@ use crate::domain::{
     address::{InstanceRef, SessionAddress},
 };
 
-use super::connection::{CodexConnection, CodexInstance, OpenError, RpcError};
+use super::{
+    connection::{CodexConnection, CodexInstance, OpenError, RpcError},
+    read::CodexModelCatalog,
+};
+use crate::application::models::MODEL_TIMEOUT;
 
 #[path = "settings.rs"]
 mod settings;
@@ -34,12 +38,8 @@ pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
 #[path = "control_catalog_tests.rs"]
 mod catalog_tests;
 
-fn check_listed_model(
-    connection: &mut CodexConnection,
-    model: &str,
-    timeout: Duration,
-) -> Result<(), SubmitError> {
-    match connection.listed_model(model, || timeout) {
+fn check_listed_model(catalog: &CodexModelCatalog, model: &str) -> Result<(), SubmitError> {
+    match catalog.listed_model(model, Instant::now() + MODEL_TIMEOUT) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(SubmitError::DefinitelyNotSent {
             reason: format!("unsupported_model: {model:?} is not in the instance catalog"),
@@ -164,6 +164,7 @@ pub struct CodexControl {
     process: CodexInstance,
     timeout: Duration,
     state: Mutex<ControlState>,
+    catalog: Arc<CodexModelCatalog>,
 }
 
 impl CodexControl {
@@ -180,6 +181,7 @@ impl CodexControl {
         }
         let connection = Self::connect(&process, timeout)?;
         Ok(Self {
+            catalog: Arc::new(CodexModelCatalog::new(process.clone())),
             instance,
             process,
             timeout,
@@ -238,15 +240,14 @@ impl CodexControl {
         &self.process.code_home
     }
 
+    pub fn share_model_catalog(&self) -> Arc<CodexModelCatalog> {
+        Arc::clone(&self.catalog)
+    }
+
     /// Whether the instance catalog lists `model`; `Err` when it cannot be read.
     pub fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
-        let mut state = self
-            .state
-            .try_lock()
-            .map_err(|_| "Codex control connection is busy or unavailable".to_owned())?;
-        state
-            .connection
-            .listed_model(model, || self.timeout)
+        self.catalog
+            .listed_model(model, Instant::now() + MODEL_TIMEOUT)
             .map(|listed| listed.is_some())
             .map_err(|error| error.to_string())
     }
@@ -267,17 +268,11 @@ impl CodexControl {
                 reason: "Codex thread cwd is empty".into(),
             });
         }
-        let mut state = self
-            .state
-            .try_lock()
-            .map_err(|_| SubmitError::DefinitelyNotSent {
-                reason: "Codex control connection is busy or unavailable".into(),
-            })?;
         let mut params = json!({"cwd": cwd});
         if let Some(model) = &options.model {
             // An id outside the instance catalog must not reach codex: the
             // native start would fall back or fail without a usable reason.
-            check_listed_model(&mut state.connection, model, self.timeout)?;
+            check_listed_model(&self.catalog, model)?;
             params["model"] = json!(model);
         }
         if let Some(effort) = &options.reasoning_effort {
@@ -290,6 +285,12 @@ impl CodexControl {
                 tier.as_str()
             });
         }
+        let mut state = self
+            .state
+            .try_lock()
+            .map_err(|_| SubmitError::DefinitelyNotSent {
+                reason: "Codex control connection is busy or unavailable".into(),
+            })?;
         let result = state
             .connection
             .request("thread/start", params, self.timeout);

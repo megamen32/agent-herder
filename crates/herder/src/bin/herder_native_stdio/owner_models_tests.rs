@@ -5,7 +5,10 @@ use crate::{
     auth::identity::{PrincipalId, VerifiedPrincipal},
     domain::address::{InstanceRef, NodeRef},
 };
-use std::{sync::Mutex, time::Instant};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const FAKE: &str = r#"
 import json, os, sys
@@ -17,6 +20,12 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"codexHome": os.path.realpath(os.environ["CODEX_HOME"])}
     elif method == "model/list":
+        case = os.path.join(os.environ["CODEX_HOME"], "case")
+        if os.path.exists(case):
+            if open(case).read() == "timeout":
+                continue
+            print(json.dumps({"id": request["id"], "error": {"code": -32000, "message": "catalog offline"}}), flush=True)
+            continue
         # Same wire shape as the live daemon: a page plus a cursor as a string.
         cursor = int(request["params"].get("cursor") or 0)
         rows = [{"model": "gpt-6.2-astra", "isDefault": cursor == 0},
@@ -95,7 +104,7 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
         let _busy = messages.lock().unwrap();
         let _ = held.recv();
     });
-    let models = Reader::new(Source::codex(instance, Duration::from_secs(5)));
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(instance)));
 
     let began = Instant::now();
     let value = tokio::time::timeout(Duration::from_secs(10), discover(&models, &policy))
@@ -117,8 +126,8 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
     );
     assert_eq!(value["defaultModel"], "gpt-6.2-astra");
     assert_eq!(
-        retry, value,
-        "a read catalog is served unchanged on the next call"
+        retry["models"], value["models"],
+        "a healthy reader returns the same model IDs on the next call"
     );
 }
 
@@ -126,7 +135,7 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
 async fn an_unreadable_catalog_is_reported_with_its_reason() {
     let (mut instance, policy, root) = fixture();
     instance.code_home = root.join("missing");
-    let models = Reader::new(Source::codex(instance, Duration::from_secs(5)));
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(instance)));
     let value = discover(&models, &policy).await;
     let _ = std::fs::remove_dir_all(&root);
     eprintln!("unreadable: {value}");
@@ -136,4 +145,27 @@ async fn an_unreadable_catalog_is_reported_with_its_reason() {
         value["error"], "No current model catalog available",
         "{value}"
     );
+}
+
+#[tokio::test]
+async fn discover_returns_the_same_snapshot_after_failure_and_timeout() {
+    let (instance, policy, root) = fixture();
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(instance)));
+    let live = discover(&models, &policy).await;
+    assert_eq!(live["source"], "live");
+    assert_eq!(live["defaultModel"], "gpt-6.2-astra");
+
+    for case in ["error", "timeout"] {
+        std::fs::write(root.join("home/case"), case).unwrap();
+        let cached = discover(&models, &policy).await;
+        eprintln!(
+            "{case} after catalog success -> source={}, models={}",
+            cached["source"], cached["models"]
+        );
+        let mut expected = live.clone();
+        expected["source"] = json!("cached");
+        assert_eq!(cached, expected);
+    }
+    drop(models);
+    std::fs::remove_dir_all(&root).unwrap();
 }

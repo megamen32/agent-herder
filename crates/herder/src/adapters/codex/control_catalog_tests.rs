@@ -9,7 +9,6 @@ import json, os, sys
 from pathlib import Path
 
 home = Path(os.environ["CODEX_HOME"])
-case = (home / "case").read_text() if (home / "case").exists() else "ok"
 pages = {
     None: [{"model": "gpt-6.2-astra", "isDefault": True}, {"model": "gpt-6.2-sol"},
            {"model": "gpt-5.6-luna", "hidden": True}],
@@ -26,6 +25,7 @@ for line in sys.stdin:
     if method == "initialize":
         result = {"codexHome": os.path.realpath(str(home))}
     elif method == "model/list":
+        case = (home / "case").read_text() if (home / "case").exists() else "ok"
         if case == "unreadable":
             print(json.dumps({"id": request["id"], "error": {"code": -32000, "message": "catalog offline"}}), flush=True)
             continue
@@ -174,4 +174,30 @@ fn model_in_catalog_reads_the_same_pages() {
     assert_eq!(control.model_in_catalog("gpt-9-nope"), Ok(false));
     drop(control);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn create_uses_last_good_catalog_after_read_failure() {
+    let (control, root) = control(None);
+    assert_eq!(control.model_in_catalog("gpt-6.1-terra"), Ok(true));
+    fs::write(root.join("home/case"), "unreadable").unwrap();
+    let listed = create(&control, &root, Some("gpt-6.1-terra"));
+    let missing = create(&control, &root, Some("gpt-9-nope"));
+    let log = journal(&root);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    eprintln!("known model after catalog failure -> {listed:?}");
+    eprintln!("missing model after catalog failure -> {missing:?}");
+    assert_eq!(listed.unwrap().native_session_id, "t1");
+    assert!(matches!(
+        missing,
+        Err(SubmitError::DefinitelyNotSent { reason }) if reason.contains("unsupported_model")
+    ));
+    assert_eq!(
+        log.iter()
+            .filter(|line| line.starts_with("thread/start"))
+            .collect::<Vec<_>>(),
+        ["thread/start gpt-6.1-terra"]
+    );
 }

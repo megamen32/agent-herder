@@ -1,25 +1,15 @@
 use super::{super::scoped_profile::OwnerProfile, OwnerPolicy};
 use herder::{
-    adapters::{
-        codex::{connection::CodexInstance, read::CodexReader},
-        opencode::connection::OpenCodeConnection,
-    },
+    adapters::{codex::read::CodexModelCatalog, opencode::connection::OpenCodeConnection},
     application::models::{self, CatalogCache, ObservedModel},
     auth::identity::{Caller, ConnectionIdentity},
     mcp::catalog::{Discover, Request},
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 pub enum Source {
-    /// A reader of its own, opened on first use. The message reader is shared
-    /// with completion callbacks and can stay busy for seconds.
-    Codex {
-        instance: CodexInstance,
-        timeout: Duration,
-        reader: Arc<tokio::sync::Mutex<Option<CodexReader>>>,
-    },
     OpenCode(OpenCodeConnection),
     Zcode(PathBuf, Option<String>),
     FastAgent(PathBuf),
@@ -27,14 +17,6 @@ pub enum Source {
 }
 
 impl Source {
-    pub fn codex(instance: CodexInstance, timeout: Duration) -> Self {
-        Self::Codex {
-            instance,
-            timeout,
-            reader: Arc::default(),
-        }
-    }
-
     pub fn profile(owner: &OwnerProfile) -> Self {
         match owner.kind.as_str() {
             "zcode" => Self::Zcode(
@@ -55,25 +37,6 @@ impl Source {
 
     async fn read(&self) -> Result<Vec<ObservedModel>, String> {
         match self {
-            Self::Codex {
-                instance,
-                timeout,
-                reader,
-            } => {
-                let mut slot = reader.clone().lock_owned().await;
-                let instance = instance.clone();
-                let timeout = *timeout;
-                tokio::task::spawn_blocking(move || {
-                    if slot.is_none() {
-                        *slot = CodexReader::open(instance, timeout).ok();
-                    }
-                    slot.as_mut().map(|reader| reader.observed_models())
-                })
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Err("Codex catalog reader is unavailable".to_owned()))
-            }
             Self::OpenCode(peer) => models::opencode::read(peer).await.ok_or_else(String::new),
             Self::Zcode(path, pinned) => {
                 let path = path.clone();
@@ -105,10 +68,13 @@ impl Source {
     }
 }
 
-pub struct Reader(Source, CatalogCache);
+pub enum Reader {
+    Codex(Arc<CodexModelCatalog>),
+    Other(Source, CatalogCache),
+}
 impl Reader {
     pub fn new(source: Source) -> Self {
-        Self(source, CatalogCache::default())
+        Self::Other(source, CatalogCache::default())
     }
 
     pub async fn call(
@@ -130,12 +96,31 @@ impl Reader {
                 json!({"code":"owner_profile_mismatch","effect":"none"}),
             ));
         }
-        let source = if matches!(self.0, Source::Zcode(..) | Source::FastAgent(..)) {
-            "config"
-        } else {
-            "live"
+        let mut value = match self {
+            Self::Codex(catalog) => {
+                let catalog = Arc::clone(catalog);
+                let harness = policy.harness.clone();
+                tokio::task::spawn_blocking(move || catalog.discover(&harness))
+                    .await
+                    .unwrap_or_else(|_| {
+                        models::catalog_reply(
+                            &policy.harness,
+                            "unavailable",
+                            Vec::new(),
+                            std::time::SystemTime::now(),
+                            Some("Codex catalog reader is unavailable".into()),
+                        )
+                    })
+            }
+            Self::Other(source, cache) => {
+                let label = if matches!(source, Source::Zcode(..) | Source::FastAgent(..)) {
+                    "config"
+                } else {
+                    "live"
+                };
+                cache.observe(&policy.harness, label, source.read()).await
+            }
         };
-        let mut value = self.1.observe(&policy.harness, source, self.0.read()).await;
         value["instance_ref"] = json!(instance_ref);
         value["node_ref"] = json!(policy.instance.node.0);
         Some(CallToolResult::structured(value))

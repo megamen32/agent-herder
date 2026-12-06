@@ -1278,7 +1278,6 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
-    let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
             process,
@@ -1466,8 +1465,8 @@ fn build_owner(
     );
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
-        models: super::owner_policy::models::Reader::new(
-            super::owner_policy::models::Source::codex(catalog_process, timeout),
+        models: super::owner_policy::models::Reader::Codex(
+            control.create.native_control().share_model_catalog(),
         ),
         quota_config,
         workspace,

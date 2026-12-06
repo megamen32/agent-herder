@@ -22,6 +22,7 @@ pub enum CodexReadError {
     InvalidThreadList(String),
     InvalidReceipt(&'static str),
     ReceiptDeadline,
+    ModelCatalog(&'static str),
 }
 
 impl std::fmt::Display for CodexReadError {
@@ -40,6 +41,7 @@ impl std::fmt::Display for CodexReadError {
             }
             Self::InvalidReceipt(message) => f.write_str(message),
             Self::ReceiptDeadline => f.write_str("Codex receipt deadline elapsed"),
+            Self::ModelCatalog(reason) => write!(f, "Codex model catalog {reason}"),
         }
     }
 }
@@ -121,6 +123,7 @@ mod inventory_runtime;
 
 #[path = "models.rs"]
 mod models;
+pub use models::CodexModelCatalog;
 
 pub struct CodexReader {
     connection: CodexConnection,

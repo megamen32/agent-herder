@@ -1,5 +1,6 @@
 //! Update subsequent-turn defaults and confirm them from native settings events.
 use super::*;
+use crate::adapters::codex::read::CodexReadError;
 use crate::domain::turn_settings::TurnSettings;
 
 fn refusal(code: &str) -> Value {
@@ -116,13 +117,15 @@ impl CodexControl {
             .as_deref()
             .or_else(|| read["thread"]["model"].as_str())
             .ok_or_else(|| refusal("current_model_unavailable"))?;
-        let info = connection
-            .listed_model(model, remaining)
+        let info = self
+            .catalog
+            .listed_model(model, deadline.min(Instant::now() + MODEL_TIMEOUT))
             .map_err(|error| {
-                refusal(if matches!(error, RpcError::MalformedResponse { .. }) {
-                    "invalid_model_catalog"
-                } else {
-                    "model_catalog_unavailable"
+                refusal(match error {
+                    CodexReadError::Rpc(RpcError::MalformedResponse { .. }) => {
+                        "invalid_model_catalog"
+                    }
+                    _ => "model_catalog_unavailable",
                 })
             })?
             .ok_or_else(|| refusal("unsupported_model"))?;

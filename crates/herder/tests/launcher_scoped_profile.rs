@@ -524,6 +524,8 @@ for line in sys.stdin:
   experimental=p.get('capabilities',{}).get('experimentalApi') is True
   v={'codexHome':os.path.realpath(home)}
  elif m=='model/list':
+  if os.path.exists(os.path.join(home,'catalog-offline')):
+   print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'catalog offline'}}),flush=True);continue
   v={'data':[{'model':'fixture','supportedReasoningEfforts':[{'reasoningEffort':e} for e in ['low','medium']]}],'nextCursor':None}
  elif m=='thread/settings/update':
   settings={'model':p.get('model','fixture'),'effort':p['effort'],'serviceTier':p['serviceTier']}
@@ -534,6 +536,8 @@ for line in sys.stdin:
   if 'model_reasoning_effort' in p.get('config',{}):update({'reasoningEffort':p['config']['model_reasoning_effort']})
   fresh=True
   v={'thread':{'id':'fake-thread'}}
+ elif m=='thread/name/set':
+  v={}
  elif m in ('thread/archive','thread/unarchive'):
   import sqlite3
   db=sqlite3.connect(os.path.join(home,'state_5.sqlite'))
@@ -561,6 +565,41 @@ for line in sys.stdin:
 "##.replace("fake-thread", thread_id)).unwrap();
     fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
     serde_json::json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{"principal":"local-owner","node":"local","instance":"codex-test","executable":fake,"ahap_script":fake,"ahap_env":{"AHAP_CODEX_BIN":fake,"CODEX_HOME":f.root,"AHAP_CODEX_CWD":f.root,"AGENT_HERDER_WORKLOAD_ISOLATION":"off"},"code_home":f.root,"cwd":f.root}})
+}
+
+#[test]
+fn codex_mcp_creation_and_discovery_use_last_good_catalog() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let mut child = FixtureChild(launch_recovery_owner(&f));
+    let mut call = |name, args| {
+        opencode_fixture_rpc(&mut child.0, "tools/call", json!({"name":name,"arguments":args}))
+            ["structuredContent"].clone()
+    };
+    let discover = json!({"action":"models","instance_ref":"codex-test"});
+    let live = call("discover", discover.clone());
+    assert_eq!(live["source"], "live", "{live}");
+    fs::write(f.root.join("catalog-offline"), "").unwrap();
+
+    let mut create = json!({"action":"named","instance_ref":"codex-test","name":"catalog fixture",
+        "cwd":f.root,"model":"fixture"});
+    let created = call("create", create.clone());
+    eprintln!("MCP named create with catalog offline -> {}", created["state"]);
+    assert_eq!(created["state"], "created", "{created}");
+
+    create["model"] = json!("missing");
+    let refused = call("create", create);
+    assert_eq!(refused["code"], "unsupported_model", "{refused}");
+
+    let cached = call("discover", discover);
+    eprintln!("MCP discover with catalog offline -> source={}, models={}", cached["source"], cached["models"]);
+    let mut expected = live;
+    expected["source"] = json!("cached");
+    assert_eq!(cached, expected);
+    let trace = fs::read_to_string(f.root.join("native-trace")).unwrap();
+    assert_eq!(trace.lines().filter(|method| *method == "thread/start").count(), 1);
 }
 
 #[test]
