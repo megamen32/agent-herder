@@ -10,15 +10,15 @@ export interface HealthExecutionProfile {
 export const MAX_HEALTH_MODEL_LENGTH = 256;
 
 /** The exact direct subscription route allowed for new incident analysis. */
-const INCIDENT_ROUTE = "minimax-coding-plan/minimax-m4";
+const INCIDENT_ROUTE = "minimax-coding-plan/MiniMax-M3.1-Flash";
 
 export function isApprovedHealthRoute(value: unknown): value is string {
   return value === INCIDENT_ROUTE;
 }
 
 const CANONICAL_PROFILES: Record<HealthExecutionProfile["runtime"], HealthExecutionProfile> = {
-  opencode: { runtime: "opencode", provider: "minimax-coding-plan", model: "minimax-m4", reasoning: "default", topic: "health" },
-  "fast-agent": { runtime: "fast-agent", provider: "minimax", model: "minimax-m4", reasoning: "default", topic: "health" },
+  opencode: { runtime: "opencode", provider: "minimax-coding-plan", model: "MiniMax-M3.1-Flash", reasoning: "default", topic: "health" },
+  "fast-agent": { runtime: "fast-agent", provider: "minimax", model: "MiniMax-M3.1-Flash", reasoning: "default", topic: "health" },
   zcode: {
     runtime: "zcode",
     provider: "account:zai-individual-coding-plan",
@@ -52,7 +52,7 @@ function incidentModelRoute(value: unknown): string {
   if (/[\u0000-\u001f\u007f]/u.test(model)) {
     throw new Error("health execution model must not contain control characters");
   }
-  if (model !== "minimax-m4" && !isApprovedHealthRoute(model)) {
+  if (model !== "MiniMax-M3.1-Flash" && !isApprovedHealthRoute(model)) {
     throw new Error("health execution model must be the direct MiniMax subscription model");
   }
   return model;
@@ -114,7 +114,7 @@ export function healthModelForHarness(harness: string, execution: HealthExecutio
 export const INCIDENT_EXECUTION: HealthExecutionProfile = {
   runtime: "opencode",
   provider: "minimax-coding-plan",
-  model: "minimax-m4",
+  model: "MiniMax-M3.1-Flash",
   reasoning: "default",
   topic: "health",
 };
