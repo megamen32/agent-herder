@@ -76,11 +76,22 @@ fn active_turns(
         let rows = page["data"]
             .as_array()
             .ok_or_else(|| "thread/loaded/list omitted data".to_owned())?;
-        for id in rows {
+        let fallback = if rows.is_empty() {
+            connection
+                .request("thread/list", json!({"limit":100}), timeout)
+                .map_err(|error| error.to_string())?["data"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| "thread/list omitted data".to_owned())?
+        } else {
+            rows.clone()
+        };
+        for id in &fallback {
             let id = id
                 .as_str()
+                .or_else(|| id["id"].as_str())
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| "thread/loaded/list returned an invalid thread id".to_owned())?;
+                .ok_or_else(|| "thread list returned an invalid thread id".to_owned())?;
             if !seen.insert(id.to_owned()) {
                 return Err("thread/loaded/list repeated a thread id".into());
             }
@@ -348,6 +359,11 @@ impl CodexControl {
         model: Option<&str>,
         holder: &str,
     ) -> ModelAdmissionDecision {
+        if let Err(error) = self.model_admission.refresh() {
+            return ModelAdmissionDecision::Unavailable {
+                reason: format!("admission_unavailable: {error}"),
+            };
+        }
         let Some(model) = model else {
             return ModelAdmissionDecision::Proceed;
         };
@@ -470,11 +486,21 @@ impl CodexControl {
     }
 
     fn admit_submission(&self, target: &SessionAddress, holder: &str) -> Result<(), SubmitError> {
-        if self.model_admission_error.is_none() && self.model_admission.limits().is_empty() {
+        if let Err(error) = self.model_admission.refresh() {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: format!("admission_unavailable: {error}"),
+            });
+        }
+        if self.model_admission_error.is_none() && self.model_admission.is_empty() {
             return Ok(());
         }
         let deadline = Instant::now() + self.timeout;
         loop {
+            if let Err(error) = self.model_admission.refresh() {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: format!("admission_unavailable: {error}"),
+                });
+            }
             let snapshot = self.read_admission_snapshot(Some(&target.native_session_id), "", None);
             let (provider, model, active) = match snapshot {
                 Ok(snapshot) => snapshot,

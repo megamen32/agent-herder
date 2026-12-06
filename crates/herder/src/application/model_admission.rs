@@ -107,30 +107,53 @@ fn now() -> u64 {
 
 #[derive(Default)]
 pub struct ModelAdmission {
-    limits: Vec<ModelLimit>,
+    limits: Mutex<Vec<ModelLimit>>,
+    settings_home: Option<PathBuf>,
     queues: Mutex<HashMap<(String, String), crate::application::lease_queue::AdmissionQueue>>,
 }
 
 impl ModelAdmission {
     pub fn new(limits: Vec<ModelLimit>) -> Self {
         Self {
-            limits,
+            limits: Mutex::new(limits),
+            settings_home: None,
             queues: Mutex::default(),
         }
     }
 
     pub fn from_home(home: &Path) -> Result<Self, String> {
-        Ok(Self::new(read_limits(home)?))
+        let mut admission = Self::new(read_limits(home)?);
+        admission.settings_home = Some(home.to_owned());
+        Ok(admission)
     }
 
-    pub fn limits(&self) -> &[ModelLimit] {
-        &self.limits
+    pub fn refresh(&self) -> Result<(), String> {
+        let Some(home) = &self.settings_home else {
+            return Ok(());
+        };
+        let limits = read_limits(home)?;
+        let mut current = self
+            .limits
+            .lock()
+            .map_err(|_| "admission limits are unavailable".to_owned())?;
+        *current = limits;
+        Ok(())
     }
 
-    fn limit(&self, provider: &str, model: &str) -> Option<&ModelLimit> {
+    pub fn is_empty(&self) -> bool {
         self.limits
+            .lock()
+            .map(|limits| limits.is_empty())
+            .unwrap_or(true)
+    }
+
+    fn limit(&self, provider: &str, model: &str) -> Option<ModelLimit> {
+        self.limits
+            .lock()
+            .ok()?
             .iter()
             .find(|limit| limit.provider == provider && limit.model == model)
+            .cloned()
     }
 
     pub fn has_limit(&self, provider: &str, model: &str) -> bool {
@@ -138,7 +161,10 @@ impl ModelAdmission {
     }
 
     pub fn has_model_limit(&self, model: &str) -> bool {
-        self.limits.iter().any(|limit| limit.model == model)
+        self.limits
+            .lock()
+            .map(|limits| limits.iter().any(|limit| limit.model == model))
+            .unwrap_or(false)
     }
 
     pub fn admit(
@@ -233,6 +259,30 @@ mod tests {
             admission(1).admit_at("pinned", "model", "h", Err("read failed".into()), 0),
             Admission::Unavailable { .. }
         ));
+    }
+
+    #[test]
+    fn refresh_reads_a_changed_limit_without_reopening() {
+        let root = std::env::temp_dir().join(format!("herder-admission-{}", std::process::id()));
+        let path = settings_path(&root);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            r#"[{"provider":"pinned","model":"model","maxConcurrent":1}]"#,
+        )
+        .unwrap();
+        let admission = ModelAdmission::from_home(&root).unwrap();
+        fs::write(
+            &path,
+            r#"[{"provider":"pinned","model":"model","maxConcurrent":2}]"#,
+        )
+        .unwrap();
+        admission.refresh().unwrap();
+        assert_eq!(
+            admission.admit_at("pinned", "model", "holder", Ok(1), 0),
+            Admission::Proceed
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
