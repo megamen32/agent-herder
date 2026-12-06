@@ -12,6 +12,7 @@ use super::{
 };
 use crate::{
     application::{
+        automation_jobs::JobState,
         browser_chat_parent::CloudCallbackSender,
         claude_web_parent::{ClaudeWebParent, cloud_wait_session},
     },
@@ -711,7 +712,10 @@ impl WaitAutomationApplication {
                     .get(run_id)
                     .map_err(|_| "workflow_store_unavailable")?
                     .ok_or("workflow_run_not_found")?;
-                if job.state.terminal() {
+                if matches!(
+                    job.state,
+                    JobState::Completed | JobState::Failed | JobState::Cancelled
+                ) {
                     return Ok(Some(serde_json::json!({"kind":"workflow_run","run":job})));
                 }
                 Ok(None)
@@ -1031,6 +1035,13 @@ impl WaitAutomationApplication {
             Err(code) => return Err(code),
         }
         let external_evidence = self.external_condition(identity, rule).await?;
+        if matches!(
+            rule.rule,
+            catalog::AutomationRule::WorkflowRunCompletion { .. }
+        ) && external_evidence.is_none()
+        {
+            return self.snapshot(rule);
+        }
         if let Some(due) = rule.due_unix_ms {
             if now_ms()? < due {
                 return self.snapshot(rule);

@@ -19,7 +19,7 @@ use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -27,6 +27,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+use tokio::sync::oneshot;
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
 /// The comparison is constant-time and accepts only the documented sha256
@@ -698,15 +699,19 @@ github.waitCI = async (owner: string, repo: string, runId: number) => {
     }
 }
 
+type CompletionRead = oneshot::Receiver<Result<Option<String>, String>>;
+
 pub struct WorkflowApplication {
     workflows: WorkflowRepository,
     blocks: BlockRepository,
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    completion_reads: Arc<Mutex<BTreeMap<String, BTreeMap<String, CompletionRead>>>>,
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
+    /// A confirmed missing session is reported as `thread not found: <native_session_id>`.
     fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
 }
 
@@ -833,6 +838,7 @@ impl WorkflowApplication {
             jobs,
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            completion_reads: Arc::default(),
         })
     }
 
@@ -858,6 +864,7 @@ impl WorkflowApplication {
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
+            completion_reads: Arc::clone(&self.completion_reads),
         })
     }
 
@@ -916,12 +923,52 @@ impl WorkflowApplication {
             })
     }
 
+    fn poll_local_completion(
+        &self,
+        host: &WorkflowHost,
+        job_id: &str,
+        call_key: &str,
+        native_session_id: &str,
+    ) -> Option<Result<Option<String>, String>> {
+        let mut reads = self.completion_reads.lock().expect("workflow reads lock");
+        let calls = reads.entry(job_id.to_owned()).or_default();
+        match calls.entry(call_key.to_owned()) {
+            Entry::Vacant(entry) => {
+                let (send, receive) = oneshot::channel();
+                entry.insert(receive);
+                let reader = Arc::clone(&host.reader);
+                let native_session_id = native_session_id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let _ = send.send(reader.completion(&native_session_id));
+                });
+                None
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut().try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                result => {
+                    entry.remove();
+                    result.ok()
+                }
+            },
+        }
+    }
+
     fn tick(&self) {
         let jobs = match self.jobs.list() {
             Ok(jobs) => jobs,
             Err(_) => return,
         };
         for job in jobs {
+            if matches!(
+                job.state,
+                JobState::Completed | JobState::Failed | JobState::Cancelled
+            ) {
+                self.completion_reads
+                    .lock()
+                    .expect("workflow reads lock")
+                    .remove(&job.id);
+                continue;
+            }
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
                 continue;
@@ -957,8 +1004,11 @@ impl WorkflowApplication {
                     else {
                         continue;
                     };
-                    if let Some(host) = &self.host {
-                        match host.reader.completion(native_session_id) {
+                    if let Some(host) = &self.host
+                        && let Some(completion) =
+                            self.poll_local_completion(host, &job.id, &call.key, native_session_id)
+                    {
+                        match completion {
                             Ok(Some(answer)) => {
                                 let mut completed = journal.clone();
                                 let value =
@@ -967,7 +1017,10 @@ impl WorkflowApplication {
                                     .insert(call.key.clone(), JournalValue::Ok { ok: true, value });
                                 self.spawn_advance(job.id.clone(), source.to_owned(), completed);
                             }
-                            Err(error) => {
+                            Err(error)
+                                if error.strip_prefix("thread not found: ")
+                                    == Some(native_session_id) =>
+                            {
                                 let mut failed = journal.clone();
                                 failed.insert(
                                     call.key.clone(),
@@ -975,7 +1028,7 @@ impl WorkflowApplication {
                                 );
                                 self.spawn_advance(job.id.clone(), source.to_owned(), failed);
                             }
-                            Ok(None) => {
+                            Ok(None) | Err(_) => {
                                 // `ask` route steps may bound an attempt; a silent
                                 // child then fails it so the next step can run.
                                 if let Some(error) =
@@ -2939,6 +2992,149 @@ mod tests {
         fn completion(&self, _: &str) -> Result<Option<String>, String> {
             Ok(None)
         }
+    }
+
+    struct FakeAskPort;
+
+    impl ApplicationPort for FakeAskPort {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(_) => Some(CallToolResult::structured(json!({
+                        "session_ref": "session:new-child", "address": {"native_session_id": "new-child"},
+                    }))),
+                    catalog::Request::Deliver(_) => {
+                        Some(CallToolResult::structured(json!({"outcome": "confirmed"})))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    async fn suspend_ask(application: &WorkflowApplication, key: &str, source: &str) -> JobRecord {
+        let job = application.jobs.start("workflow", key, None).unwrap();
+        application
+            .advance(job.id.clone(), source.into(), Journal::new())
+            .await;
+        application.jobs.get(&job.id).unwrap().unwrap()
+    }
+
+    fn mark_child_dispatched(application: &WorkflowApplication, job: &JobRecord) {
+        application.jobs.update(&job.id, |job| {
+            let result = job.result.as_mut().unwrap();
+            let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+            result["dispatch"][key] = json!({
+                "dispatched": true, "native_session_id": "lost-child", "dispatched_at": unix_ms(),
+            });
+        }).unwrap();
+    }
+
+    struct BlockingCompletion(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl WorkflowCompletionReader for BlockingCompletion {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(None)
+        }
+    }
+
+    fn ask_host(
+        directory: &Path,
+        reader: impl WorkflowCompletionReader + 'static,
+    ) -> Arc<WorkflowApplication> {
+        let mut application = hosted(directory, Arc::new(FakeAskPort));
+        Arc::get_mut(
+            Arc::get_mut(&mut application)
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap()
+        .reader = Arc::new(reader);
+        application
+    }
+
+    const ASK_SOURCE: &str =
+        "async function main() { return await agent('codex', 'test').ask('hello'); }";
+
+    #[tokio::test]
+    async fn workflow_tick_blocked_completion_does_not_stop_new_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let application = ask_host(directory.path(), BlockingCompletion(Mutex::new(blocked)));
+        let old = suspend_ask(&application, "old", ASK_SOURCE).await;
+        mark_child_dispatched(&application, &old);
+        let new = suspend_ask(&application, "new", ASK_SOURCE).await;
+        let result = new.result.unwrap();
+        let key = result["pending"][0]["key"].as_str().unwrap();
+        let tick = tokio::task::spawn_blocking({
+            let application = application.clone();
+            move || application.tick()
+        });
+        let dispatched = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let saved = application.jobs.get(&new.id).unwrap().unwrap();
+                if saved.result.unwrap()["dispatch"][key]["dispatched"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let old_state = application.jobs.get(&old.id).unwrap().unwrap().state;
+        drop(release);
+        tick.await.unwrap();
+        assert!(
+            dispatched.is_ok(),
+            "a blocked completion read prevented the second run from dispatching"
+        );
+        assert_eq!(old_state, JobState::Waiting);
+    }
+
+    #[tokio::test]
+    async fn workflow_tick_fails_only_on_confirmed_missing_session() {
+        struct MissingAfterTransient(AtomicUsize);
+        impl WorkflowCompletionReader for MissingAfterTransient {
+            fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("reader temporarily unavailable".into())
+                } else {
+                    Err(format!("thread not found: {native_session_id}"))
+                }
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let application = ask_host(directory.path(), MissingAfterTransient(AtomicUsize::new(0)));
+        let job = suspend_ask(&application, "missing", ASK_SOURCE).await;
+        mark_child_dispatched(&application, &job);
+        let failed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                application.tick();
+                let saved = application.jobs.get(&job.id).unwrap().unwrap();
+                if saved.state.terminal() {
+                    break saved;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(failed.state, JobState::Failed);
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("thread not found: lost-child"),
+            "{failed:?}"
+        );
     }
 
     fn principal() -> ConnectionIdentity {

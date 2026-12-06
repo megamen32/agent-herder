@@ -578,15 +578,20 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
         };
-        let thread = self
-            .control
-            .create
-            .native_control()
-            .read_snapshot_thread(&target)
-            .map_err(|error| error.0)?;
+        let control = self.control.create.native_control();
+        let thread = match control.read_snapshot_thread(&target) {
+            Ok(thread) => thread,
+            Err(error) => {
+                if control.confirms_missing_recovery_thread(native_session_id) {
+                    return Err(format!("thread not found: {native_session_id}"));
+                }
+                return Err(error.0);
+            }
+        };
         let status = thread["status"]["type"].as_str().unwrap_or_default();
-        if matches!(status, "failed" | "error" | "systemError") {
-            return Err("Codex turn reported an error".into());
+        // A cold thread can be reported as not loaded even when it is missing.
+        if status == "notLoaded" && control.confirms_missing_recovery_thread(native_session_id) {
+            return Err(format!("thread not found: {native_session_id}"));
         }
         if !matches!(status, "idle" | "completed" | "finished") {
             return Ok(None);

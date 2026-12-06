@@ -1,6 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::{
     application::{
+        automation_jobs::{JobRegistry, JobState},
         scoped_stop::{
             BoundedFreshRootCreate, BoundedNativeHandoff, ScopeGenerationIssuer, ScopedAuthority,
             automation_driver::{self, AutomationOwner, AutomationTick},
@@ -408,6 +409,14 @@ impl Owner {
         registry: Arc<DependencyRegistry>,
         allowed: bool,
     ) -> Arc<WaitAutomationApplication> {
+        Arc::new(self.wait_application(registry, allowed))
+    }
+
+    fn wait_application(
+        &self,
+        registry: Arc<DependencyRegistry>,
+        allowed: bool,
+    ) -> WaitAutomationApplication {
         let authority = self.store.authority();
         let deliver = Arc::new(
             ScopedDeliverApplication::new(
@@ -424,17 +433,15 @@ impl Owner {
             .with_policy(self.policy.clone()),
         );
         let reconciler = Arc::new(ScopedReceiptReconciler::new(authority, self.native.clone()));
-        Arc::new(
-            WaitAutomationApplication::new(
-                self.source.clone(),
-                registry,
-                deliver,
-                catalog::DeliveryMode::Start,
-                reconciler,
-                self.policy.clone(),
-            )
-            .with_automatic_continuation(allowed),
+        WaitAutomationApplication::new(
+            self.source.clone(),
+            registry,
+            deliver,
+            catalog::DeliveryMode::Start,
+            reconciler,
+            self.policy.clone(),
         )
+        .with_automatic_continuation(allowed)
     }
     fn stop_and_release(&self) {
         self.store
@@ -503,6 +510,63 @@ fn past() -> catalog::TimerTrigger {
     catalog::TimerTrigger::At {
         at: "2020-02-29T03:04:05.006+03:00".into(),
     }
+}
+
+#[tokio::test]
+async fn workflow_tick_wait_fires_only_after_workflow_completion() {
+    let owner = Owner::new("parent");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("workflows.json");
+    let jobs = JobRegistry::open(&path).unwrap();
+    let run = jobs.start("workflow", "test-run", None).unwrap();
+    jobs.update(&run.id, |job| {
+        job.state = JobState::Waiting;
+        job.status_message = Some("workflow suspended".into());
+    })
+    .unwrap();
+    let application = owner
+        .wait_application(registry(&[&owner]), true)
+        .with_workflow_jobs(Some(Arc::new(JobRegistry::open(&path).unwrap())));
+    let wait = call(
+        &application,
+        catalog::Automation::Create {
+            session_ref: owner.session.clone(),
+            request_key: "workflow-wait".into(),
+            rule: catalog::AutomationRule::WorkflowRunCompletion {
+                run_id: run.id.clone(),
+                wake_message: "workflow ended".into(),
+            },
+        },
+    )
+    .await;
+    assert_eq!(wait["status"], "armed", "{wait}");
+    application.tick(&identity()).await;
+    assert_eq!(
+        owner.native.submits.load(Ordering::SeqCst),
+        0,
+        "a suspended workflow fired the wait"
+    );
+    drop(jobs);
+    let jobs = JobRegistry::open(&path).unwrap();
+    assert_eq!(
+        jobs.get(&run.id).unwrap().unwrap().state,
+        JobState::Interrupted
+    );
+    application.tick(&identity()).await;
+    assert_eq!(
+        owner.native.submits.load(Ordering::SeqCst),
+        0,
+        "a restart-interrupted suspended workflow fired the wait"
+    );
+    jobs.resume_interrupted(&run.id).unwrap();
+    jobs.update(&run.id, |job| job.state = JobState::Completed)
+        .unwrap();
+    application.tick(&identity()).await;
+    assert_eq!(
+        owner.native.submits.load(Ordering::SeqCst),
+        1,
+        "a completed workflow did not fire the wait"
+    );
 }
 
 #[tokio::test]
