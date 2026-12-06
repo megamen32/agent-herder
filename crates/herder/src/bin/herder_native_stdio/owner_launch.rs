@@ -1,5 +1,6 @@
 //! Explicit single-principal local-owner composition. Never used by default.
 use super::{native_reader::NativeReader, owner_policy::OwnerPolicy, scoped_profile::OpenedOwner};
+use herder::store::Writer;
 use herder::{
     adapters::codex::{
         connection::CodexInstance,
@@ -380,6 +381,7 @@ impl ScopeGenerationIssuer for Ids {
 struct Control {
     create: Arc<CodexCreateControl>,
     reader: Arc<Mutex<CodexReader>>,
+    database: std::path::PathBuf,
 }
 impl BoundedFreshRootCreate for Control {
     fn instance(&self) -> &InstanceRef {
@@ -426,19 +428,48 @@ impl BoundedNativeHandoff for Control {
             let request_key = key.clone();
             let settings = payload.decided().cloned();
             let queued_plan = plan.clone();
+            let database = self.database.clone();
             std::thread::Builder::new()
                 .name("codex-queued-delivery".into())
                 .spawn(move || {
-                    if control.wait_for_idle(&target).is_ok() {
+                    let result = if control.wait_for_idle(&target).is_ok() {
                         let mut plan = queued_plan;
                         plan.mode = herder::domain::adapter::SendMode::Start;
                         plan.expected_turn = None;
-                        let _ = control.submit_with_settings(
+                        control.submit_with_settings(
                             plan,
                             serde_json::json!([{"type":"text","text":message}]),
                             &request_key,
                             settings.as_ref(),
-                        );
+                        )
+                    } else {
+                        Err(SubmitError::DefinitelyNotSent { reason: "Codex queued delivery did not become idle".into() })
+                    };
+                    if let Ok(writer) = Writer::open_file(&database) {
+                        let now = format!("{:?}", std::time::SystemTime::now());
+                        let _ = match result {
+                            Ok(admission) => {
+                                let receipt = serde_json::json!({"native_id": admission.receipt.native_id});
+                                Some(receipt).map(|receipt| {
+                                    let _ = writer.connection().execute(
+                                        "UPDATE intents SET state='admitted',native_receipt=json_set(native_receipt,'$.native_id',json_extract(?1,'$.native_id')),updated_at=?2 WHERE request_key=?3 AND native_receipt LIKE '%queued:%'",
+                                        rusqlite::params![receipt.to_string(), now, request_key.0],
+                                    );
+                                })
+                            }
+                            Err(SubmitError::DefinitelyNotSent { reason }) => {
+                                let _ = writer.connection().execute(
+                                    "UPDATE intents SET state='rejected',updated_at=?1 WHERE request_key=?2 AND native_receipt LIKE '%queued:%'",
+                                    rusqlite::params![now, request_key.0],
+                                );
+                                let _ = writer.connection().execute(
+                                    "UPDATE tasks SET result_json=?1,updated_at=?2 WHERE task_id=(SELECT task_id FROM intents WHERE request_key=?3 AND native_receipt LIKE '%queued:%' LIMIT 1)",
+                                    rusqlite::params![serde_json::json!({"outcome":"failed","reason":reason}).to_string(), now, request_key.0],
+                                );
+                                None
+                            }
+                            Err(_) => None,
+                        };
                     }
                 })
                 .map_err(|error| SubmitError::DefinitelyNotSent {
@@ -1255,6 +1286,7 @@ fn build_owner(
             timeout,
         )?),
         reader: messages.clone(),
+        database: opened.database.clone(),
     });
     let reader = Arc::new(OwnerNativeReader {
         control: control.clone(),

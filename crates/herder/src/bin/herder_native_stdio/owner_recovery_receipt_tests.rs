@@ -50,6 +50,7 @@ async fn admitted_receipt_reads_only_the_exact_turns_and_keeps_uncertainty() {
                 CodexReader::open(process.clone(), timeout).unwrap(),
             )),
             create: Arc::new(CodexCreateControl::open(process, instance.clone(), timeout).unwrap()),
+            database: std::path::PathBuf::from(":memory:"),
         }),
     };
     let receipt = NativeReceipt {
