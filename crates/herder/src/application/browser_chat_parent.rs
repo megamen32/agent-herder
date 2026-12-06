@@ -264,12 +264,21 @@ pub fn typing(text: &str) -> Vec<Keystroke> {
         .collect()
 }
 
-/// Tab id of a tab that `browser_tabs` create returned.
-pub fn created_tab_id(created: &Value) -> Option<u64> {
-    created["tabId"]
+/// The tab and lease that `browser_tabs` create returned:
+/// `{tab: {tabId|id}, lease: {leaseId}}`.
+pub fn created_lease(created: &Value, browser_id: &str) -> Option<Lease> {
+    let tab_id = created["tab"]["tabId"]
         .as_u64()
-        .or_else(|| created["tab"]["tabId"].as_u64())
         .or_else(|| created["tab"]["id"].as_u64())
+        .or_else(|| created["lease"]["tabId"].as_u64())?;
+    let lease_id = created["lease"]["leaseId"]
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    Some(Lease {
+        browser_id: browser_id.into(),
+        tab_id,
+        lease_id: lease_id.into(),
+    })
 }
 
 /// The MCP call for one keystroke. Only the first `Type` names the selector:
@@ -401,9 +410,8 @@ pub fn deliver(
         json!({"action": "create", "browserId": route.browser_id, "url": route.url_prefix,
                "active": false, "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
     )?;
-    let tab_id = created_tab_id(&created)
+    let lease = created_lease(&created, &route.browser_id)
         .ok_or(ParentSinkError::unknown("browser_chat_tab_create_failed"))?;
-    let lease = lease_from_claim(&created, &route.browser_id, tab_id)?;
     let outcome = wait_for_composer(mcp, &lease, &selector, pause)
         .and_then(|()| attempt(mcp, &lease, &selector, message, true, pause));
     let mut close = lease_args(&lease);
@@ -934,7 +942,10 @@ mod tests {
                     json!({"tabs":[{"tabId":4,"url":"https://claude.ai/code/project/chan_1"}]})
                 }
                 ("browser_tabs", Some("list")) => json!({"tabs":[]}),
-                ("browser_tabs", Some("create")) => json!({"tabId":9,"leaseId":"fresh"}),
+                ("browser_tabs", Some("create")) => {
+                    json!({"browserId":"browser","tab":{"tabId":9,"url":"x"},
+                           "lease":{"tabId":9,"leaseId":"fresh","fence":1},"sessionId":"s"})
+                }
                 ("browser_tab_claim", _) => json!({"leaseId":"lease"}),
                 ("browser_evaluate", _)
                     if args["expression"].as_str().unwrap().contains("innerText") =>
@@ -959,6 +970,20 @@ mod tests {
             .iter()
             .map(|args| args["text"].as_str().unwrap().to_owned())
             .collect()
+    }
+
+    #[test]
+    fn a_created_tab_carries_its_lease() {
+        let created = json!({"tab":{"id":9},"lease":{"leaseId":"l","fence":1}});
+        assert_eq!(
+            created_lease(&created, "b"),
+            Some(Lease {
+                browser_id: "b".into(),
+                tab_id: 9,
+                lease_id: "l".into()
+            })
+        );
+        assert_eq!(created_lease(&json!({"tabId":9,"leaseId":"l"}), "b"), None);
     }
 
     #[test]
