@@ -390,7 +390,7 @@ pub fn deliver(
     let selector = composer_selector(route);
     let lease = match open_own_tab(mcp, route, remembered, &selector, pause) {
         Ok(lease) => lease,
-        Err((tab, error)) => return (tab, Err(error)),
+        Err((tab, error)) => return (tab, Err(before_send(error))),
     };
     let outcome = attempt(mcp, &lease, &selector, message, pause);
     let _ = mcp.call("browser_tab_release", lease_args(&lease));
@@ -398,6 +398,17 @@ pub fn deliver(
         Some(lease.tab_id),
         outcome.map(|()| receipt(session, &lease)),
     )
+}
+
+/// A failure before any keystroke reached the composer: nothing can have been
+/// sent, so the outbox may retry it. A failure from the first keystroke on
+/// stays unknown, because the message may already be in the chat.
+pub fn before_send(error: ParentSinkError) -> ParentSinkError {
+    ParentSinkError {
+        code: "cloud_sender_unreachable",
+        retry_at: None,
+        message: format!("{} before send", error.code),
+    }
 }
 
 type OpenFailure = (Option<u64>, ParentSinkError);
@@ -423,8 +434,16 @@ fn open_own_tab(
                        "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
             )
             .map_err(|error| (Some(tab_id), error))?;
-        return lease_from_claim(&claim, &route.browser_id, tab_id)
-            .map_err(|error| (Some(tab_id), error));
+        let lease = lease_from_claim(&claim, &route.browser_id, tab_id)
+            .map_err(|error| (Some(tab_id), error))?;
+        // Chrome may have discarded or be reloading a background tab.
+        return match wait_for_composer(mcp, &lease, selector, pause) {
+            Ok(()) => Ok(lease),
+            Err(error) => {
+                let _ = mcp.call("browser_tab_release", lease_args(&lease));
+                Err((Some(tab_id), error))
+            }
+        };
     }
     let created = mcp
         .call(
@@ -479,17 +498,19 @@ fn attempt(
     message: &str,
     pause: &impl Fn(Duration),
 ) -> Result<(), ParentSinkError> {
-    match plan(probe(mcp, lease, selector)?) {
+    match plan(probe(mcp, lease, selector).map_err(before_send)?) {
         Plan::Send => send(mcp, lease, selector, message, pause),
-        Plan::Fail(code) => Err(ParentSinkError::unknown(code)),
+        Plan::Fail(code) => Err(before_send(ParentSinkError::unknown(code))),
         Plan::PreserveDraft(draft) => {
             let mut clear = lease_args(lease);
             clear["selector"] = json!(selector);
             clear["text"] = json!("");
             clear["clear"] = json!(true);
-            mcp.call("browser_type", clear)?;
-            if probe(mcp, lease, selector)? != Composer::Empty {
-                return Err(ParentSinkError::unknown("browser_chat_composer_busy"));
+            mcp.call("browser_type", clear).map_err(before_send)?;
+            if probe(mcp, lease, selector).map_err(before_send)? != Composer::Empty {
+                return Err(before_send(ParentSinkError::unknown(
+                    "browser_chat_composer_busy",
+                )));
             }
             let sent = send(mcp, lease, selector, message, pause);
             // The draft goes back even when the send is unconfirmed.
@@ -725,7 +746,11 @@ fn read_tab_memory(path: &Path) -> BTreeMap<String, u64> {
 }
 
 fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
-    let staged = path.with_extension("tmp");
+    let staged = path.with_extension(format!(
+        "{}.{:?}.tmp",
+        std::process::id(),
+        std::thread::current().id()
+    ));
     let written = serde_json::to_vec(memory)
         .ok()
         .and_then(|bytes| std::fs::write(&staged, bytes).ok())
@@ -1075,7 +1100,7 @@ mod tests {
                     } else {
                         states[0]
                     };
-                    json!({"result":{"value":{"found":true,"text":text}}})
+                    json!({"result":{"value":{"found": text != "<missing>","text":text}}})
                 }
                 _ => json!({"ok":true}),
             })
@@ -1118,7 +1143,7 @@ mod tests {
 
     #[test]
     fn delivery_types_in_herders_own_tab_and_releases_it() {
-        let fake = Fake::new(vec!["", "hello\n\nworld", ""]);
+        let fake = Fake::new(vec!["", "", "hello\n\nworld", ""]);
         let (tab, receipt) = deliver(
             &fake,
             &route(),
@@ -1137,6 +1162,7 @@ mod tests {
                 "browser_tabs",
                 "browser_tab_claim",
                 "browser_evaluate",
+                "browser_evaluate",
                 "browser_type",
                 "browser_key",
                 "browser_type",
@@ -1148,9 +1174,9 @@ mod tests {
             ]
         );
         let calls = fake.calls.borrow();
-        assert!(calls[3].1.get("selector").is_some());
-        assert!(calls[5].1.get("selector").is_none());
-        assert_eq!(calls[10].1["leaseId"], "lease");
+        assert!(calls[4].1.get("selector").is_some());
+        assert!(calls[6].1.get("selector").is_none());
+        assert_eq!(calls[11].1["leaseId"], "lease");
         drop(calls);
         assert!(
             !fake.touched(4),
@@ -1186,7 +1212,7 @@ mod tests {
     #[test]
     fn a_draft_that_follows_into_herders_tab_is_put_back() {
         // own tab: the draft at planning, then empty after clearing and once sent
-        let fake = Fake::new(vec!["line one\nline two", "", ""]);
+        let fake = Fake::new(vec!["line one\nline two", "line one\nline two", "", ""]);
         let (_, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
         outcome.unwrap();
         let types = fake.calls_on(6, "browser_type");
@@ -1213,8 +1239,29 @@ mod tests {
     }
 
     #[test]
+    fn failures_before_typing_may_retry_and_typing_failures_stay_unknown() {
+        let mut fake = Fake::new(vec![""]);
+        fake.fail = Some("browser_tab_claim");
+        let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        assert_eq!(tab, Some(6));
+        assert_eq!(outcome.unwrap_err().code, "cloud_sender_unreachable");
+        let mut fake = Fake::new(vec![""]);
+        fake.fail = Some("browser_type");
+        let (_, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        assert_eq!(outcome.unwrap_err().code, "browser_chat_tool_error");
+    }
+
+    #[test]
+    fn herders_tab_is_awaited_while_it_reloads() {
+        let fake = Fake::new(vec!["<missing>", "", ""]);
+        let (_, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
+        outcome.unwrap();
+        assert_eq!(typed(&fake.calls_on(6, "browser_type")), vec!["done"]);
+    }
+
+    #[test]
     fn a_message_left_in_the_composer_is_unconfirmed() {
-        let fake = Fake::new(vec!["", "done"]);
+        let fake = Fake::new(vec!["", "", "done"]);
         let polls = RefCell::new(0);
         let (_, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {
             *polls.borrow_mut() += 1
