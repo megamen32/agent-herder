@@ -218,6 +218,20 @@ impl CodexCreateOptions {
     }
 }
 
+/// Exact create options whose model preflight succeeded in this request.
+pub struct CatalogCheckedCreate<'a>(&'a CodexCreateOptions);
+
+enum RootCreateOptions<'a> {
+    Unchecked(&'a CodexCreateOptions),
+    Checked(CatalogCheckedCreate<'a>),
+}
+
+impl<'a> CatalogCheckedCreate<'a> {
+    pub fn options(self) -> &'a CodexCreateOptions {
+        self.0
+    }
+}
+
 /// Only a trusted native adapter that can prove an isolated root creation may
 /// implement this synchronous bounded seam. UNKNOWN must never be retried.
 pub trait BoundedFreshRootCreate {
@@ -245,6 +259,14 @@ pub trait BoundedFreshRootCreate {
         request_key: &str,
         specification: &str,
     ) -> Result<crate::domain::address::SessionAddress, SubmitError>;
+    fn create_root_with_checked_model(
+        &self,
+        key: &str,
+        specification: &str,
+        checked: CatalogCheckedCreate<'_>,
+    ) -> Result<crate::domain::address::SessionAddress, SubmitError> {
+        self.create_root_with_options(key, specification, checked.options())
+    }
     /// Whether the instance catalog lists `model`. A harness without a catalog
     /// check accepts every id, as before.
     fn model_in_catalog(&self, _model: &str) -> Result<bool, String> {
@@ -458,7 +480,7 @@ impl ScopedAuthority {
             issuer,
             generations,
             &request.into_payload_request(),
-            &CodexCreateOptions::default(),
+            RootCreateOptions::Unchecked(&CodexCreateOptions::default()),
         )
     }
 
@@ -476,7 +498,7 @@ impl ScopedAuthority {
         issuer: &I,
         generations: &G,
         request: &crate::application::target::CreateRequest<'_, SendPayload<'_>>,
-        options: &CodexCreateOptions,
+        options: RootCreateOptions<'_>,
     ) -> Result<crate::application::target::CreateResult, GateError> {
         use crate::{
             application::target::CreateResult,
@@ -503,7 +525,11 @@ impl ScopedAuthority {
         if held {
             return Err(GateError::Invalid);
         }
-        let payload = options.payload_hash(instance, specification);
+        let payload = match &options {
+            RootCreateOptions::Unchecked(options) => options,
+            RootCreateOptions::Checked(checked) => checked.0,
+        }
+        .payload_hash(instance, specification);
         // Recovery of an existing exact request is observational. Quarantine
         // must prevent a fresh intent and native creation, never replay one.
         let existing: Option<String> = writer.connection().query_row(
@@ -586,8 +612,16 @@ impl ScopedAuthority {
         // claimed intent and its request key.
         drop(writer);
         drop(gate);
-        let created =
-            control.create_root_with_options(request.request_key, specification.text, options);
+        let created = match options {
+            RootCreateOptions::Unchecked(options) => {
+                control.create_root_with_options(request.request_key, specification.text, options)
+            }
+            RootCreateOptions::Checked(checked) => control.create_root_with_checked_model(
+                request.request_key,
+                specification.text,
+                checked,
+            ),
+        };
         // Re-acquire the gate to commit the mapping of the created session.
         let (gate, mut writer) = self.lock_bounded(Self::CONTENTION_WAIT)?;
         let address = match created {

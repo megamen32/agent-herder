@@ -388,7 +388,7 @@ impl BoundedFreshRootCreate for Control {
         self.create.native_control().instance()
     }
     fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
-        self.create.native_control().model_in_catalog(model)
+        self.create.model_in_catalog(model)
     }
     fn create_root_with_options(
         &self,
@@ -397,6 +397,15 @@ impl BoundedFreshRootCreate for Control {
         options: &herder::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
         self.create.create_root_with_options(k, s, options)
+    }
+    fn create_root_with_checked_model(
+        &self,
+        key: &str,
+        specification: &str,
+        checked: herder::application::scoped_stop::CatalogCheckedCreate<'_>,
+    ) -> Result<SessionAddress, SubmitError> {
+        self.create
+            .create_root_with_checked_model(key, specification, checked)
     }
     fn create_root_bounded(&self, k: &str, s: &str) -> Result<SessionAddress, SubmitError> {
         self.create.create_root_bounded(k, s)
@@ -1114,14 +1123,27 @@ impl ApplicationPort for OwnerApp {
                 catalog::Request::Configure(catalog::Configure::SetSession {
                     settings, ..
                 }) => {
-                    let result = self.authority.update_codex_defaults(
-                        identity,
-                        &grants,
-                        &session,
-                        &self.instance,
-                        self.interrupt.create.native_control(),
-                        settings,
-                    );
+                    let authority = self.authority.clone();
+                    let native = self.interrupt.create.share_native_control();
+                    let identity = identity.clone();
+                    let instance = self.instance.clone();
+                    let settings = settings.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        authority.update_codex_defaults(
+                            &identity,
+                            &grants,
+                            &session,
+                            &instance,
+                            &native,
+                            &settings,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(serde_json::json!({
+                            "code":"settings_update_unconfirmed","effect":"unknown"
+                        }))
+                    });
                     Some(match result {
                         Ok(value) => rmcp::model::CallToolResult::structured(value),
                         Err(error) => rmcp::model::CallToolResult::structured_error(error),

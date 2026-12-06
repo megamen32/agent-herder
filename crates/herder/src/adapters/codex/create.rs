@@ -51,13 +51,14 @@ impl CodexCreateControl {
     /// field. The specification remains bound in the core intent; this port
     /// never guesses that it should become an initial user message.
     fn create_address(&self, request_key: &str) -> Result<SessionAddress, SubmitError> {
-        self.create_with_options(request_key, &Default::default())
+        self.create_with_options(request_key, &Default::default(), true)
     }
 
     fn create_with_options(
         &self,
         request_key: &str,
         options: &crate::application::scoped_stop::CodexCreateOptions,
+        check_model: bool,
     ) -> Result<SessionAddress, SubmitError> {
         if request_key.is_empty() || request_key.len() > 4096 {
             return Err(SubmitError::DefinitelyNotSent {
@@ -78,7 +79,7 @@ impl CodexCreateControl {
             });
         };
 
-        let address = self.control.start_thread_with_options(cwd, options)?;
+        let address = self.control.start_thread_with_options(cwd, options, check_model)?;
         if address.instance != *self.control.instance()
             || address.native_session_id.is_empty()
             || address.native_session_id.len() > 4096
@@ -120,13 +121,24 @@ impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateCont
     fn instance(&self) -> &InstanceRef {
         self.control.instance()
     }
+    fn model_in_catalog(&self, model: &str) -> Result<bool, String> {
+        self.control.model_in_catalog(model)
+    }
     fn create_root_with_options(
         &self,
         key: &str,
         _: &str,
         options: &crate::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
-        self.create_with_options(key, options)
+        self.create_with_options(key, options, true)
+    }
+    fn create_root_with_checked_model(
+        &self,
+        key: &str,
+        _: &str,
+        checked: crate::application::scoped_stop::CatalogCheckedCreate<'_>,
+    ) -> Result<SessionAddress, SubmitError> {
+        self.create_with_options(key, checked.options(), false)
     }
     fn create_root_bounded(
         &self,

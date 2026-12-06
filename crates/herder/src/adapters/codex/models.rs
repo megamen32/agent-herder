@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+const SNAPSHOT_FRESH_AGE: Duration = Duration::from_secs(60);
 const SNAPSHOT_MAX_AGE: Duration = Duration::from_secs(3600);
 
 struct Snapshot {
@@ -43,23 +44,31 @@ impl CodexModelCatalog {
 
     fn read(&self, deadline: Instant) -> Result<(Arc<Snapshot>, bool), CodexReadError> {
         match self.refresh(deadline) {
-            Ok(snapshot) => Ok((snapshot, false)),
-            Err(error) => {
-                let snapshot = self.last_good.lock().unwrap();
-                snapshot
-                    .as_ref()
-                    .filter(|snapshot| snapshot.read_at.elapsed() < SNAPSHOT_MAX_AGE)
-                    .map(|snapshot| (Arc::clone(snapshot), true))
-                    .ok_or(error)
-            }
+            Ok(snapshot) => Ok(snapshot),
+            Err(error) => self
+                .snapshot_younger_than(SNAPSHOT_MAX_AGE)
+                .map(|snapshot| (snapshot, true))
+                .ok_or(error),
         }
     }
 
-    fn refresh(&self, deadline: Instant) -> Result<Arc<Snapshot>, CodexReadError> {
+    fn snapshot_younger_than(&self, age: Duration) -> Option<Arc<Snapshot>> {
+        self.last_good
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|snapshot| snapshot.read_at.elapsed() < age)
+            .cloned()
+    }
+
+    fn refresh(&self, deadline: Instant) -> Result<(Arc<Snapshot>, bool), CodexReadError> {
         let mut slot = self
             .connection
             .try_lock()
             .map_err(|_| CodexReadError::ModelCatalog("reader is busy or unavailable"))?;
+        if let Some(snapshot) = self.snapshot_younger_than(SNAPSHOT_FRESH_AGE) {
+            return Ok((snapshot, true));
+        }
         if slot.as_mut().is_none_or(CodexConnection::unavailable) {
             *slot = Some(open_connection(
                 &self.instance,
@@ -85,7 +94,13 @@ impl CodexModelCatalog {
             observed_at: SystemTime::now(),
         });
         *self.last_good.lock().unwrap() = Some(Arc::clone(&snapshot));
-        Ok(snapshot)
+        Ok((snapshot, false))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_snapshot(&self, age: Duration) {
+        let mut last_good = self.last_good.lock().unwrap();
+        Arc::get_mut(last_good.as_mut().unwrap()).unwrap().read_at -= age;
     }
 
     pub(crate) fn listed_model(
@@ -139,11 +154,15 @@ fn pages(
             .get_mut("data")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| invalid("model/list page has no data array"))?;
+        if data.iter().any(|row| !valid_model_row(row)) {
+            return Err(invalid("model/list page has an invalid model row"));
+        }
         rows.extend(data.drain(..).filter(|row| row["hidden"] != true));
-        match &page["nextCursor"] {
-            Value::Null => return Ok(rows),
-            Value::String(next) if next.is_empty() => return Ok(rows),
-            Value::String(next) if seen.len() < 128 && seen.insert(next.clone()) => {
+        match page.get("nextCursor") {
+            Some(Value::Null) => return Ok(rows),
+            Some(Value::String(next))
+                if !next.trim().is_empty() && seen.len() < 128 && seen.insert(next.clone()) =>
+            {
                 cursor = Some(next.clone());
             }
             _ => {
@@ -153,6 +172,41 @@ fn pages(
             }
         }
     }
+}
+
+fn nonblank_string(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| !id.trim().is_empty())
+}
+
+fn valid_model_row(row: &Value) -> bool {
+    let optional = |key, valid: fn(&Value) -> bool| {
+        row.get(key)
+            .is_none_or(|value| value.is_null() || valid(value))
+    };
+    (nonblank_string(&row["model"]) || nonblank_string(&row["id"]))
+        && optional("model", nonblank_string)
+        && optional("id", nonblank_string)
+        && optional("hidden", Value::is_boolean)
+        && optional("isDefault", Value::is_boolean)
+        && optional("contextWindow", Value::is_u64)
+        && optional("maxOutputTokens", Value::is_u64)
+        && optional("supportedReasoningEfforts", |value| {
+            value.as_array().is_some_and(|efforts| {
+                efforts
+                    .iter()
+                    .all(|row| nonblank_string(&row["reasoningEffort"]))
+            })
+        })
+        && optional("serviceTiers", |value| {
+            value
+                .as_array()
+                .is_some_and(|tiers| tiers.iter().all(|row| nonblank_string(&row["id"])))
+        })
+        && optional("additionalSpeedTiers", |value| {
+            value
+                .as_array()
+                .is_some_and(|tiers| tiers.iter().all(nonblank_string))
+        })
 }
 
 fn observed_models(rows: &[Value]) -> Vec<ObservedModel> {

@@ -101,9 +101,8 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
 }
 impl<C: BoundedFreshRootCreate, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     /// The instance catalog is the only list of models a create may name.
-    fn check_model(&self, model: Option<&str>) -> Option<CallToolResult> {
-        let model = model?;
-        let (code, issue, expected, correction) = match self.creator.model_in_catalog(model) {
+    fn model_refusal(model: &str, listed: Result<bool, String>) -> Option<CallToolResult> {
+        let (code, issue, expected, correction) = match listed {
             Ok(true) => return None,
             Ok(false) => (
                 "unsupported_model",
@@ -161,9 +160,6 @@ where
                         json!({"code":"invalid_named_target","effect":"none"}),
                     ));
                 }
-                if let Some(result) = self.check_model(model.as_deref()) {
-                    return Some(result);
-                }
                 let Caller::Principal(principal) = identity.caller() else {
                     return Some(CallToolResult::structured_error(
                         json!({"code":"unauthorized","effect":"none"}),
@@ -194,59 +190,66 @@ where
                 let identity = identity.clone();
                 let retain = self.retain_until.clone();
                 let name = name.clone();
+                let cwd = cwd.clone();
+                let unknown = CallToolResult::structured_error(json!(Diagnostic::create_unknown(
+                    Some(receipt_ref),
+                )));
+                let worker_unknown = unknown.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
-                    let request = CreateRequest {
-                        intent_id: &format!("named-intent:{suffix}"),
-                        task_id: &format!("named-task:{suffix}"),
-                        request_key: &key,
-                        specification: name.as_str(),
-                        now: &now,
-                        retain_until: &retain,
-                    };
-                    authority.create_bound_root(
-                        &identity,
-                        &grants,
-                        creator.as_ref(),
-                        issuer.as_ref(),
-                        generations.as_ref(),
-                        &request.into_payload_request(),
-                        &options,
-                    )?;
-                    authority.recover_create_with_options(
-                        &identity,
-                        &grants,
-                        creator.instance(),
-                        &key,
-                        name.as_str(),
-                        &options,
-                    )
+                    if let Some(model) = options.model.as_deref()
+                        && let Some(result) = Self::model_refusal(model, creator.model_in_catalog(model))
+                    {
+                        return result;
+                    }
+                    let recovered = (|| {
+                        let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
+                        let request = CreateRequest {
+                            intent_id: &format!("named-intent:{suffix}"),
+                            task_id: &format!("named-task:{suffix}"),
+                            request_key: &key,
+                            specification: name.as_str(),
+                            now: &now,
+                            retain_until: &retain,
+                        };
+                        authority.create_bound_root(
+                            &identity,
+                            &grants,
+                            creator.as_ref(),
+                            issuer.as_ref(),
+                            generations.as_ref(),
+                            &request.into_payload_request(),
+                            super::RootCreateOptions::Checked(super::CatalogCheckedCreate(&options)),
+                        )?;
+                        authority.recover_create_with_options(
+                            &identity,
+                            &grants,
+                            creator.instance(),
+                            &key,
+                            name.as_str(),
+                            &options,
+                        )
+                    })();
+                    use super::create_recovery::RecoveredCreate;
+                    match recovered {
+                        Ok(RecoveredCreate::Created { session, address, .. }) =>
+                            CallToolResult::structured(
+                                json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
+                            ),
+                        Ok(RecoveredCreate::DefinitelyNotSent { .. }) =>
+                            CallToolResult::structured_error(
+                                json!({"code":"create_not_sent","effect":"none"}),
+                            ),
+                        Err(GateError::IdempotencyConflict) =>
+                            CallToolResult::structured_error(
+                                json!({"code":"idempotency_conflict","effect":"none"}),
+                            ),
+                        Err(GateError::Busy) =>
+                            CallToolResult::structured_error(json!(Diagnostic::scope_busy())),
+                        _ => worker_unknown,
+                    }
                 })
                 .await;
-                use super::create_recovery::RecoveredCreate;
-                return Some(match result {
-                    Ok(Ok(RecoveredCreate::Created {
-                        session, address, ..
-                    })) => CallToolResult::structured(
-                        json!({"state":"created","session_ref":session,"address":address,"launchCwd":cwd}),
-                    ),
-                    Ok(Ok(RecoveredCreate::DefinitelyNotSent { .. })) => {
-                        CallToolResult::structured_error(
-                            json!({"code":"create_not_sent","effect":"none"}),
-                        )
-                    }
-                    Ok(Err(GateError::IdempotencyConflict)) => CallToolResult::structured_error(
-                        json!({"code":"idempotency_conflict","effect":"none"}),
-                    ),
-                    // The canonical gate was held by another operation. Nothing
-                    // was created, so the same request stays safe to repeat.
-                    Ok(Err(GateError::Busy)) => {
-                        CallToolResult::structured_error(json!(Diagnostic::scope_busy()))
-                    }
-                    _ => CallToolResult::structured_error(json!(Diagnostic::create_unknown(Some(
-                        receipt_ref
-                    )))),
-                });
+                return Some(result.unwrap_or(unknown));
             }
             let catalog::Request::Create(catalog::Create::Create {
                 on_complete,
@@ -352,8 +355,16 @@ where
                     "Select the model supported by the owner binding.",
                 ));
             }
-            if let Some(result) = self.check_model(model.as_deref()) {
-                return Some(result);
+            if let Some(model) = model.as_deref() {
+                let creator = self.creator.clone();
+                let owned_model = model.to_owned();
+                let listed =
+                    tokio::task::spawn_blocking(move || creator.model_in_catalog(&owned_model))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                if let Some(result) = Self::model_refusal(model, listed) {
+                    return Some(result);
+                }
             }
             if reasoning_effort.as_deref().is_some_and(|s| {
                 owner.is_none()

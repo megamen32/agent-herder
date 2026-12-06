@@ -1,7 +1,7 @@
 //! The instance catalog gates native create: an id it does not list is refused
 //! before `thread/start`; a listed one starts the thread as before.
 use super::*;
-use crate::domain::address::NodeRef;
+use crate::domain::{address::NodeRef, turn_settings::TurnSettings};
 use std::path::Path;
 
 const FAKE: &str = r#"
@@ -30,7 +30,18 @@ for line in sys.stdin:
             print(json.dumps({"id": request["id"], "error": {"code": -32000, "message": "catalog offline"}}), flush=True)
             continue
         cursor = params.get("cursor")
-        result = {"data": pages.get(cursor, []), "nextCursor": "p2" if cursor is None else None}
+        if case == "timeout":
+            continue
+        if case == "malformed" and cursor == "p2":
+            result = {"data": [{"model": ""}], "nextCursor": None}
+        elif case == "partial":
+            result = {"data": pages[None], "nextCursor": ""}
+        elif case == "missing-cursor":
+            result = {"data": pages[None]}
+        else:
+            result = {"data": pages.get(cursor, []), "nextCursor": "p2" if cursor is None else None}
+    elif method == "thread/read":
+        result = {"thread": {"id": params["threadId"], "model": "gpt-6.1-terra"}}
     elif method == "thread/start":
         started += 1
         with (home / "journal").open("a") as journal:
@@ -43,6 +54,10 @@ for line in sys.stdin:
 "#;
 
 fn control(case: Option<&str>) -> (CodexControl, PathBuf) {
+    control_with_timeout(case, Duration::from_secs(5))
+}
+
+fn control_with_timeout(case: Option<&str>, timeout: Duration) -> (CodexControl, PathBuf) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../.tmp")
@@ -74,7 +89,7 @@ fn control(case: Option<&str>) -> (CodexControl, PathBuf) {
             socket_path: None,
         },
         instance,
-        Duration::from_secs(5),
+        timeout,
     )
     .unwrap();
     (control, root)
@@ -91,6 +106,7 @@ fn create(
             model: model.map(str::to_owned),
             ..Default::default()
         },
+        true,
     )
 }
 
@@ -145,8 +161,8 @@ fn hidden_model_is_refused_and_a_listed_one_on_a_later_page_starts() {
         log.iter()
             .filter(|line| line.as_str() == "rpc model/list")
             .count(),
-        4,
-        "two pages per explicit model (the listed one sits on page 2), none for the instance default: {log:?}"
+        2,
+        "explicit models share the two-page snapshot: {log:?}"
     );
 }
 
@@ -180,6 +196,7 @@ fn model_in_catalog_reads_the_same_pages() {
 fn create_uses_last_good_catalog_after_read_failure() {
     let (control, root) = control(None);
     assert_eq!(control.model_in_catalog("gpt-6.1-terra"), Ok(true));
+    control.catalog.age_snapshot(Duration::from_secs(60));
     fs::write(root.join("home/case"), "unreadable").unwrap();
     let listed = create(&control, &root, Some("gpt-6.1-terra"));
     let missing = create(&control, &root, Some("gpt-9-nope"));
@@ -199,5 +216,80 @@ fn create_uses_last_good_catalog_after_read_failure() {
             .filter(|line| line.starts_with("thread/start"))
             .collect::<Vec<_>>(),
         ["thread/start gpt-6.1-terra"]
+    );
+}
+
+#[test]
+fn catalog_review_settings_timeout_is_not_sent_and_control_survives() {
+    let (control, root) = control_with_timeout(None, Duration::from_millis(500));
+    assert_eq!(control.model_in_catalog("gpt-6.1-terra"), Ok(true));
+    control.catalog.age_snapshot(Duration::from_secs(60));
+    fs::write(root.join("home/case"), "timeout").unwrap();
+
+    let (effect, lock_free) = std::thread::scope(|scope| {
+        let update = scope.spawn(|| {
+            control.update_defaults(
+                "t1",
+                &TurnSettings {
+                    model: Some("gpt-6.1-terra".into()),
+                    ..Default::default()
+                },
+            )
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while journal(&root)
+            .iter()
+            .filter(|line| *line == "rpc model/list")
+            .count()
+            < 3
+        {
+            assert!(
+                Instant::now() < until,
+                "the refresh never reached the fake catalog"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lock_free = control.state.try_lock().is_ok();
+        (update.join().unwrap().unwrap_err(), lock_free)
+    });
+    let target = SessionAddress {
+        instance: control.instance().clone(),
+        native_session_id: "t1".into(),
+    };
+    let readback = control.current_settings(&target);
+    let log = journal(&root);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(effect["effect"], "none", "{effect}");
+    assert!(lock_free, "catalog refresh held the control lock");
+    assert_eq!(readback.unwrap().model.as_deref(), Some("gpt-6.1-terra"));
+    assert!(!log.iter().any(|line| line == "rpc thread/settings/update"));
+}
+
+#[test]
+fn catalog_review_invalid_pages_preserve_the_last_good_snapshot() {
+    let (control, root) = control(None);
+    let original = control.catalog.discover("codex");
+    control.catalog.age_snapshot(Duration::from_secs(60));
+    let results: Vec<_> = ["malformed", "partial", "missing-cursor"]
+        .into_iter()
+        .map(|case| {
+            fs::write(root.join("home/case"), case).unwrap();
+            (case, control.catalog.discover("codex"))
+        })
+        .collect();
+    let log = journal(&root);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    for (case, result) in results {
+        let mut expected = original.clone();
+        expected["source"] = json!("cached");
+        assert_eq!(result, expected, "{case}");
+    }
+    assert_eq!(
+        log.iter().filter(|line| *line == "rpc model/list").count(),
+        6
     );
 }

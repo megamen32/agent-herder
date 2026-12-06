@@ -255,13 +255,14 @@ impl CodexControl {
     /// Create one empty native thread. `thread/start` has no request-key field;
     /// any uncertain result must remain UNKNOWN and must not be replayed.
     pub fn start_thread(&self, cwd: &str) -> Result<SessionAddress, SubmitError> {
-        self.start_thread_with_options(cwd, &Default::default())
+        self.start_thread_with_options(cwd, &Default::default(), true)
     }
 
     pub(super) fn start_thread_with_options(
         &self,
         cwd: &str,
         options: &crate::application::scoped_stop::CodexCreateOptions,
+        check_model: bool,
     ) -> Result<SessionAddress, SubmitError> {
         if cwd.trim().is_empty() {
             return Err(SubmitError::DefinitelyNotSent {
@@ -272,7 +273,9 @@ impl CodexControl {
         if let Some(model) = &options.model {
             // An id outside the instance catalog must not reach codex: the
             // native start would fall back or fail without a usable reason.
-            check_listed_model(&self.catalog, model)?;
+            if check_model {
+                check_listed_model(&self.catalog, model)?;
+            }
             params["model"] = json!(model);
         }
         if let Some(effort) = &options.reasoning_effort {
@@ -730,6 +733,7 @@ fn definitely_not_sent(error: &RpcError) -> bool {
         error,
         RpcError::NotRunning
             | RpcError::RequestIdExhausted
+            | RpcError::DeadlineBeforeSend
             | RpcError::Process(_)
             | RpcError::Encode(_)
             | RpcError::Remote {
@@ -982,6 +986,7 @@ fn map_rpc_error(error: RpcError) -> SubmitError {
     match error {
         RpcError::NotRunning
         | RpcError::RequestIdExhausted
+        | RpcError::DeadlineBeforeSend
         | RpcError::Process(_)
         | RpcError::Encode(_) => SubmitError::DefinitelyNotSent {
             reason: error.to_string(),

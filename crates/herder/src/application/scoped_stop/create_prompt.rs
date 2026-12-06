@@ -261,7 +261,7 @@ where
                 issuer,
                 generations,
                 &request,
-                options,
+                super::RootCreateOptions::Unchecked(options),
             ) {
                 Err(GateError::IdempotencyConflict) => return Ok(CreatePromptOutcome::Conflict),
                 result => result?,

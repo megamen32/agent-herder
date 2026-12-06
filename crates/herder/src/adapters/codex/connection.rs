@@ -88,6 +88,7 @@ impl std::error::Error for OpenError {}
 pub enum RpcError {
     NotRunning,
     RequestIdExhausted,
+    DeadlineBeforeSend,
     Process(io::Error),
     Disconnected {
         request_id: u64,
@@ -127,6 +128,9 @@ impl std::fmt::Display for RpcError {
         match self {
             Self::NotRunning => write!(f, "Codex app-server is not running; request was not sent"),
             Self::RequestIdExhausted => write!(f, "Codex app-server request ID sequence exhausted"),
+            Self::DeadlineBeforeSend => {
+                write!(f, "Codex app-server deadline elapsed before sending request")
+            }
             Self::Process(error) => write!(f, "Codex app-server process check failed: {error}"),
             Self::Disconnected { request_id } => write!(
                 f,
@@ -368,6 +372,15 @@ impl CodexConnection {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(Instant::now);
+        self.request_until(method, params, deadline)
+    }
+
+    pub(super) fn request_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, RpcError> {
         if self.child.try_wait().map_err(RpcError::Process)?.is_some() {
             return Err(RpcError::NotRunning);
         }
@@ -486,6 +499,9 @@ impl CodexConnection {
         deadline: Option<Instant>,
         error: impl FnOnce(io::Error) -> RpcError,
     ) -> Result<(), RpcError> {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(RpcError::DeadlineBeforeSend);
+        }
         let outgoing = self.outgoing.as_mut().ok_or(RpcError::NotRunning)?;
         outgoing.send(text, deadline).map_err(|source| {
             // A partial write cannot safely share a stream with a later request.

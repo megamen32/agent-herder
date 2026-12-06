@@ -524,6 +524,7 @@ for line in sys.stdin:
   experimental=p.get('capabilities',{}).get('experimentalApi') is True
   v={'codexHome':os.path.realpath(home)}
  elif m=='model/list':
+  if os.path.exists(os.path.join(home,'catalog-hangs')):continue
   if os.path.exists(os.path.join(home,'catalog-offline')):
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'catalog offline'}}),flush=True);continue
   v={'data':[{'model':'fixture','supportedReasoningEfforts':[{'reasoningEffort':e} for e in ['low','medium']]}],'nextCursor':None}
@@ -600,6 +601,36 @@ fn codex_mcp_creation_and_discovery_use_last_good_catalog() {
     assert_eq!(cached, expected);
     let trace = fs::read_to_string(f.root.join("native-trace")).unwrap();
     assert_eq!(trace.lines().filter(|method| *method == "thread/start").count(), 1);
+}
+
+#[test]
+fn catalog_review_named_create_reuses_warm_catalog_without_a_live_read() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let mut child = FixtureChild(launch_recovery_owner(&f));
+    let mut call = |name, args| {
+        opencode_fixture_rpc(&mut child.0, "tools/call", json!({"name":name,"arguments":args}))
+            ["structuredContent"].clone()
+    };
+    let discover = json!({"action":"models","instance_ref":"codex-test"});
+    assert_eq!(call("discover", discover.clone())["source"], "live");
+    fs::write(f.root.join("catalog-hangs"), "").unwrap();
+
+    let began = std::time::Instant::now();
+    let created = call("create", json!({"action":"named","instance_ref":"codex-test",
+        "name":"warm catalog fixture","cwd":f.root,"model":"fixture"}));
+    let elapsed = began.elapsed();
+    assert_eq!(created["state"], "created", "{created}");
+    assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    assert_eq!(call("discover", discover)["source"], "cached");
+    let trace = fs::read_to_string(f.root.join("native-trace")).unwrap();
+    assert_eq!(
+        trace.lines().filter(|method| *method == "model/list").count(),
+        1,
+        "{trace}"
+    );
 }
 
 #[test]

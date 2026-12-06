@@ -98,20 +98,23 @@ impl CodexControl {
         if settings == &TurnSettings::default() {
             return Err(refusal("settings_required"));
         }
-        let mut state = self.state.try_lock().map_err(|_| refusal("control_busy"))?;
-        let connection = &mut state.connection;
         let deadline = Instant::now() + self.timeout;
         let remaining = || deadline.saturating_duration_since(Instant::now());
-        let read = connection
-            .request(
-                "thread/read",
-                json!({"threadId":thread,"includeTurns":false}),
-                remaining(),
-            )
-            .map_err(|_| refusal("thread_unavailable"))?;
-        if read["thread"]["id"] != thread {
-            return Err(refusal("thread_mismatch"));
-        }
+        let lock = || self.state.try_lock().map_err(|_| refusal("control_busy"));
+        let read_thread = |connection: &mut CodexConnection| {
+            let read = connection
+                .request_until(
+                    "thread/read",
+                    json!({"threadId":thread,"includeTurns":false}),
+                    deadline,
+                )
+                .map_err(|_| refusal("thread_unavailable"))?;
+            if read["thread"]["id"] != thread {
+                return Err(refusal("thread_mismatch"));
+            }
+            Ok(read)
+        };
+        let read = read_thread(&mut lock()?.connection)?;
         let model = settings
             .model
             .as_deref()
@@ -165,10 +168,29 @@ impl CodexControl {
             };
         }
         let unknown = || json!({"code":"settings_update_unconfirmed","effect":"unknown"});
+        if remaining().is_zero() {
+            return Err(refusal("settings_update_deadline_elapsed"));
+        }
+        let mut state = lock()?;
+        let connection = &mut state.connection;
+        // An implicit model can change while the control lock is released.
+        if settings.model.is_none()
+            && read_thread(connection)?["thread"]["model"].as_str() != Some(model)
+        {
+            return Err(refusal("current_model_changed"));
+        }
         connection.discard_thread_settings_notifications(thread);
         connection
-            .request("thread/settings/update", params, remaining())
-            .map_err(|_| unknown())?;
+            .request_until("thread/settings/update", params, deadline)
+            .map_err(|error| {
+                if matches!(error, RpcError::DeadlineBeforeSend) {
+                    refusal("settings_update_deadline_elapsed")
+                } else if definitely_not_sent(&error) {
+                    refusal("settings_update_not_sent")
+                } else {
+                    unknown()
+                }
+            })?;
         let event = connection
             .wait_thread_settings(thread, remaining())
             .ok_or_else(unknown)?;
