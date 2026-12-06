@@ -67,6 +67,37 @@ jobs:
           python3 -m unittest discover -s tests/native -p test_installed_smoke_provision.py
           node --test tests/native/ci-browser-fixture.test.mjs
 
+  rust-core:
+    # The deployed binary is herder-http; nothing else in this workflow built it,
+    # so a broken release build reached the server. This job must stay green.
+    name: Rust core builds and unit tests (herder-http, herder)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target-rust-core
+          key: rust-core-${{ runner.os }}-${{ hashFiles('crates/*/Cargo.lock', 'rust-toolchain.toml') }}
+      - name: TypeScript for the workflow compiler tests
+        run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
+      - name: Release build of the deployed binary
+        run: cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core
+      - name: herder-http unit tests
+        run: cargo test --locked --manifest-path crates/herder-http/Cargo.toml --target-dir target-rust-core --bin herder-http
+      - name: herder library tests
+        env:
+          AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
+        run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
+
   native-recovery:
     name: Native Codex and OpenCode recovery with a fake model
     runs-on: ubuntu-24.04

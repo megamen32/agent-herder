@@ -192,6 +192,7 @@ where
         request,
         &super::CodexCreateOptions::default(),
         false,
+        None,
     )
     .await
 }
@@ -209,6 +210,9 @@ pub(super) async fn create_with_options<'a, C, I, G, N, D, P>(
     request: CreateRequest<'a, impl Into<SendPayload<'a>>>,
     options: &super::CodexCreateOptions,
     callback_disabled: bool,
+    // The sender named by create. It is the parent when the caller itself is
+    // not a bound session; attribution only, never a grant.
+    explicit_parent: Option<&crate::mcp::catalog::DeliveryPeer>,
 ) -> Result<CreatePromptOutcome, GateError>
 where
     C: BoundedFreshRootCreate,
@@ -264,7 +268,9 @@ where
             };
             match create {
                 CreateResult::Created(session) => {
-                    let caller = authority.caller_session().cloned();
+                    let caller = explicit_parent
+                        .cloned()
+                        .or_else(|| authority.caller_session().cloned());
                     let _ = authority.record_attribution(
                         &session.0,
                         caller.as_ref(),
@@ -428,18 +434,12 @@ where
         Err(_) => return Ok(CreatePromptOutcome::DeliveryUnknownOrBlocked { session }),
         Ok(None) => (),
     }
-    // Queue replay binding carries no expected turn; never admit a busy
-    // snapshot that would require a turn-specific hash we cannot reconstruct.
-    let restricted = super::mcp_deliver::IdleQueueReader {
-        inner: reader,
-        mode: delivery_mode,
-    };
     let result = deliver_scoped(
         authority,
         instance,
         identity,
         &effective_grants,
-        &restricted,
+        reader,
         delivery,
         DeliverRequest {
             session: &session,

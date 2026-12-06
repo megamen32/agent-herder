@@ -420,6 +420,14 @@ impl ScopedAuthority {
         } else {
             record.delivery_task.clone()
         };
+        // Read while the ledger is open: what will happen to the notification.
+        let callback = record.session_ref.as_deref().and_then(|child| {
+            crate::application::completion::callback_descriptor(
+                writer.connection(),
+                child,
+                record.delivery_task.as_deref(),
+            )
+        });
         let session = record.session_ref.clone();
         drop(writer);
         drop(_gate);
@@ -505,6 +513,9 @@ impl ScopedAuthority {
                     }
                 }
             }
+            if let Some(callback) = callback {
+                visible["structuredContent"]["callback"] = callback;
+            }
             let object = visible.as_object().cloned().ok_or(GateError::Store)?;
             return Ok(Some(GetTaskResult::new(DetailedTask::new(
                 Task::new(id, TaskStatus::Completed, created, updated),
@@ -546,6 +557,50 @@ impl ScopedAuthority {
             Task::new(id, TaskStatus::Working, created, updated),
             TaskPayload::Working,
         ))))
+    }
+}
+
+impl ScopedAuthority {
+    /// The notification state of the caller's own create, for the answer a
+    /// client reads while the task itself is still working.
+    pub fn create_callback(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        id: &str,
+    ) -> Option<Value> {
+        let Caller::Principal(principal) = identity.caller() else {
+            return None;
+        };
+        let (_gate, writer) = self.lock().ok()?;
+        let raw: Option<String> = writer
+            .connection()
+            .query_row(
+                "SELECT result_json FROM tasks WHERE task_id=?1 AND principal=?2",
+                params![id, principal.id.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()?;
+        let record: Record = serde_json::from_str(&raw?).ok()?;
+        if record.kind != "fresh_create_prompt_v1" {
+            return None;
+        }
+        let target = serde_json::to_string(&record.instance).ok()?;
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Resource(format!("instance:{target}")),
+                Action::Write,
+            )
+            .ok()?;
+        record.session_ref.as_deref().and_then(|child| {
+            crate::application::completion::callback_descriptor(
+                writer.connection(),
+                child,
+                record.delivery_task.as_deref(),
+            )
+        })
     }
 }
 

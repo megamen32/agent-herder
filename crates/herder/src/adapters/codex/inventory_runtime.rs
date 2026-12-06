@@ -36,11 +36,30 @@ impl CodexReader {
         let status = t["status"]
             .as_str()
             .or_else(|| t["status"]["type"].as_str());
+        // Same wording as session status (owner_launch.rs): the live runtime
+        // state wins over anything a rollout tail can prove.
+        let status = match status {
+            Some("active")
+                if t["status"]["activeFlags"].as_array().is_some_and(|flags| {
+                    flags
+                        .iter()
+                        .any(|v| v == "waitingOnApproval" || v == "waitingOnUserInput")
+                }) =>
+            {
+                Some("needs_input")
+            }
+            Some("active") => Some("running"),
+            Some("idle") => Some("idle"),
+            Some("systemError") => Some("failed"),
+            // An unloaded thread has no live runtime state: the rollout decides.
+            Some("notLoaded") => None,
+            other => other,
+        };
         let flags = t["status"]["activeFlags"]
             .as_array()
             .map(|flags| flags.iter().filter_map(Value::as_str).collect::<Vec<_>>());
         Some((
-            json!({"id":id,"native_session_id":id,"status":status,"active_flags":flags,
+            json!({"id":id,"native_session_id":id,"status":status,"runtime_status":status,"active_flags":flags,
             "cwd":t["cwd"].as_str(),"updated_at_ms":t["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000)),
             "name":t["name"].as_str().or_else(||t["preview"].as_str()).map(|v|v.chars().take(160).collect::<String>()),
             "parentThreadId":t["parentThreadId"], "model":t["model"]}),

@@ -7,7 +7,7 @@ use rusqlite::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::Duration,
@@ -224,6 +224,28 @@ pub fn list_metadata(
 }
 
 /// Read an exact thread's archived state from the selected Codex profile.
+/// Last write time of each named thread in the native index. A scan reads a
+/// thread in full only when its stamp changed.
+pub fn revision_stamps(home: &Path, ids: &[String]) -> Result<HashMap<String, i64>, String> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let db = open_state(home)?;
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let mut statement = db
+        .prepare(&format!(
+            "SELECT id, COALESCE(updated_at_ms, updated_at * 1000, 0) FROM threads WHERE id IN ({placeholders})"
+        ))
+        .map_err(|_| "inventory_schema_unavailable")?;
+    statement
+        .query_map(params_from_iter(ids.iter()), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|_| "inventory_read_failed")?
+        .map(|row| row.map_err(|_| "inventory_read_failed".to_owned()))
+        .collect()
+}
+
 pub fn archived_state(home: &Path, id: &str) -> Result<Option<bool>, String> {
     open_state(home)?
         .query_row("SELECT archived FROM threads WHERE id=?", [id], |row| {
@@ -317,6 +339,30 @@ mod tests {
             unindexed_ids(&fixture.0, &["a".into(), "new".into()]).unwrap(),
             vec!["new"]
         );
+    }
+
+    #[test]
+    fn revision_stamps_follow_the_index_and_skip_unknown_threads() {
+        let fixture = Fixture::new();
+        let db = fixture.database("state_5.sqlite");
+        db.execute_batch(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY,archived INTEGER,cwd TEXT,source TEXT,updated_at INTEGER,updated_at_ms INTEGER)",
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO threads VALUES('a',0,'/a','vscode',5,5001),('b',1,'/a','cli',7,NULL)",
+        )
+        .unwrap();
+        let ids = vec!["a".to_owned(), "b".to_owned(), "missing".to_owned()];
+        assert_eq!(
+            revision_stamps(&fixture.0, &ids).unwrap(),
+            HashMap::from([("a".to_owned(), 5001), ("b".to_owned(), 7000)])
+        );
+        // The index moves when the thread is written: that is the only signal the scan needs.
+        db.execute("UPDATE threads SET updated_at_ms=6002 WHERE id='a'", [])
+            .unwrap();
+        assert_eq!(revision_stamps(&fixture.0, &ids).unwrap()["a"], 6002);
+        assert!(revision_stamps(&fixture.0, &[]).unwrap().is_empty());
     }
 
     #[test]

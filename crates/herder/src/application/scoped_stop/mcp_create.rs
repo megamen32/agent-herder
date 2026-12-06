@@ -528,6 +528,11 @@ where
                         },
                         &options,
                         on_complete == Some(catalog::OnComplete::None),
+                        // A claude.ai sender keeps its explicit enrollment; any
+                        // other sender is the parent the scan will notify.
+                        sender.as_ref().filter(|peer| {
+                            !crate::application::claude_web_parent::is_claude_web(peer)
+                        }),
                     ))?;
                     if on_complete != Some(catalog::OnComplete::None)
                         && let Some(sender) =

@@ -2,7 +2,7 @@
 use super::interface_quota::{BackendQuota, Mode};
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -15,7 +15,10 @@ use std::{
 pub struct Pool {
     pub mode: Mode,
     pub accounts: Vec<BackendQuota>,
+    /// The inventory itself could not be read (store missing, unreadable, too large).
     pub inventory_error: Option<&'static str>,
+    /// Whether the store says which accounts serve the requested model.
+    pub membership: &'static str,
 }
 impl Pool {
     pub fn known(mode: Mode, accounts: Vec<BackendQuota>) -> Self {
@@ -23,6 +26,7 @@ impl Pool {
             mode,
             accounts,
             inventory_error: None,
+            membership: "reported",
         }
     }
     pub fn unknown(reason: &'static str) -> Self {
@@ -30,6 +34,7 @@ impl Pool {
             mode: Mode::Sum,
             accounts: Vec::new(),
             inventory_error: Some(reason),
+            membership: "unknown",
         }
     }
 }
@@ -90,7 +95,16 @@ fn ocx(cache: &Path, now: i64) -> Result<Pool, &'static str> {
                 return row;
             };
             if !(0..=300_000).contains(&now.saturating_sub(updated)) {
-                row.error_class = Some("stale_snapshot".into());
+                // Name the real fact: the local cache stopped being refreshed.
+                // A snapshot older than a day says the collector is not running.
+                row.error_class = Some(
+                    if now.saturating_sub(updated) > 86_400_000 {
+                        "snapshot_collector_stale"
+                    } else {
+                        "stale_snapshot"
+                    }
+                    .into(),
+                );
                 return row;
             }
             // Report the highest observed usage window once per cached account.
@@ -122,10 +136,13 @@ fn ocx(cache: &Path, now: i64) -> Result<Pool, &'static str> {
             row
         })
         .collect();
+    // The cache was read; it just never says which accounts serve a model.
+    // That is a property of the data, not a failed inventory read.
     Ok(Pool {
         mode: Mode::Sum,
         accounts: rows,
-        inventory_error: Some("model_pool_membership_unreported"),
+        inventory_error: None,
+        membership: "unreported",
     })
 }
 fn omni(db: &Connection, model: &str, now: i64) -> Result<Pool, &'static str> {
@@ -240,23 +257,154 @@ pub async fn router_backends(router: &'static str, model: String) -> Pool {
     .await
     .unwrap_or_else(|_| Pool::unknown("adapter_error"))
 }
+/// Capacity facts for the OpenCodex account pool, for `discover model_quotas`.
+/// Reports only what the local store holds: per-account usage windows and
+/// their freshness. The store does not say which accounts serve a model, and
+/// the provider has no per-model windows at all.
+pub async fn ocx_capacity() -> Value {
+    tokio::task::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let cache = path("OPENCODEX_HOME", ".opencodex", "codex-quota-cache.json");
+        let sample = match cache.as_deref() {
+            Some(cache) => ocx(cache, now),
+            None => Err("router_cache_unavailable"),
+        };
+        capacity_facts(&sample.unwrap_or_else(Pool::unknown))
+    })
+    .await
+    .unwrap_or_else(|_| capacity_facts(&Pool::unknown("adapter_error")))
+}
+/// The public facts are a pure function of the read pool.
+fn capacity_facts(pool: &Pool) -> Value {
+    let accounts: Vec<Value> = pool
+        .accounts
+        .iter()
+        .map(|account| {
+            json!({"backend_id":account.backend_id,"state":account.state,
+                "used_percent":account.used_percent,"reset_at":account.reset_at,
+                "error_class":account.error_class})
+        })
+        .collect();
+    let mut result = json!({
+        "provider":"opencodex",
+        "state":"unknown",
+        "error_class":pool.inventory_error,
+        "model_windows":"unavailable",
+        "model_membership":pool.membership,
+        "accounts":accounts,
+        "used_percent":null,"reset_at":null,"limit_reached":null,"allowed":null,
+        "windows":[],
+        "note":"The OpenCodex store reports usage per ChatGPT account, never per model. Model routing for astra/sol/terra is not recorded here; its management API needs an admin token Herder does not hold."
+    });
+    if pool.inventory_error.is_some() {
+        return result;
+    }
+    // The headline is the highest fresh account usage, if any snapshot is fresh.
+    let freshest = pool
+        .accounts
+        .iter()
+        .filter(|a| a.state == "reported")
+        .max_by(|a, b| {
+            a.used_percent
+                .unwrap_or(0.0)
+                .partial_cmp(&b.used_percent.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    match freshest {
+        Some(account) => {
+            result["state"] = json!("reported");
+            result["used_percent"] = json!(account.used_percent);
+            result["reset_at"] = json!(account.reset_at);
+        }
+        None => result["error_class"] = json!("no_fresh_account_snapshot"),
+    }
+    result
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn ocx_cache_is_account_observation_not_model_inventory() {
         let p = std::env::temp_dir().join(format!("hx-ocx-read-{}.json", std::process::id()));
-        std::fs::write(&p,r#"{"quotas":{"fixture":{"updatedAt":10000,"shortPercent":3,"weeklyPercent":19},"old":{"updatedAt":1,"weeklyPercent":55}}}"#).unwrap();
-        let q = ocx(&p, 310000).unwrap();
+        std::fs::write(&p,r#"{"quotas":{"fixture":{"updatedAt":10000,"shortPercent":3,"weeklyPercent":19},"old":{"updatedAt":1,"weeklyPercent":55},"dead":{"updatedAt":1,"weeklyPercent":55}}}"#).unwrap();
+        let q = ocx(&p, 310_000).unwrap();
+        // fixture is ten minutes old, old is one day old, dead is two days old.
+        let stale = ocx(&p, 86_410_000).unwrap();
         std::fs::remove_file(&p).unwrap();
-        assert_eq!(q.accounts.len(), 2);
-        assert!(q.inventory_error.is_some());
+        assert_eq!(q.accounts.len(), 3);
+        // The cache was read: that is not a failed inventory. It only never
+        // says which accounts serve a model.
+        assert!(q.inventory_error.is_none());
+        assert_eq!(q.membership, "unreported");
         assert!(
             q.accounts
                 .iter()
                 .any(|a| a.used_percent == Some(19.) && a.remaining.is_none())
         );
         assert!(q.accounts.iter().any(|a| a.state == "unknown"));
+        // Freshness keeps two honest classes: minutes old vs a collector that
+        // stopped a day ago. BTreeMap keeps account order stable.
+        let classes: Vec<&str> = stale
+            .accounts
+            .iter()
+            .map(|a| a.error_class.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            classes,
+            [
+                "snapshot_collector_stale",
+                "stale_snapshot",
+                "snapshot_collector_stale"
+            ]
+        );
+        assert!(stale.accounts.iter().all(|a| a.reset_at.is_none()));
+    }
+    #[tokio::test]
+    async fn ocx_capacity_reports_facts_and_never_invents_model_windows() {
+        // Facts are a pure function of the read pool: no store, no window.
+        let missing = capacity_facts(&Pool::unknown("router_cache_unavailable"));
+        assert_eq!(missing["provider"], "opencodex");
+        assert_eq!(missing["state"], "unknown");
+        assert_eq!(missing["error_class"], "router_cache_unavailable");
+        assert_eq!(missing["model_windows"], "unavailable");
+        assert!(missing["windows"].as_array().unwrap().is_empty());
+        assert!(missing["used_percent"].is_null());
+        // A read store gives the highest fresh account usage as the headline,
+        // and membership stays explicitly unreported: there are no model windows.
+        let mut a = BackendQuota::unknown("ocx", "call_count_unreported");
+        a.state = "reported".into();
+        a.used_percent = Some(39.);
+        a.reset_at = Some(1_800_000_000);
+        let mut b = BackendQuota::unknown("ocx", "call_count_unreported");
+        b.state = "reported".into();
+        b.used_percent = Some(9.);
+        let stale = || BackendQuota::unknown("ocx", "snapshot_collector_stale");
+        let fresh = capacity_facts(&Pool {
+            mode: Mode::Sum,
+            accounts: vec![a, b, stale()],
+            inventory_error: None,
+            membership: "unreported",
+        });
+        assert_eq!(fresh["state"], "reported");
+        assert_eq!(fresh["used_percent"], 39.);
+        assert_eq!(fresh["reset_at"], 1_800_000_000);
+        assert_eq!(fresh["model_membership"], "unreported");
+        assert_eq!(fresh["model_windows"], "unavailable");
+        assert_eq!(fresh["accounts"].as_array().unwrap().len(), 3);
+        assert!(fresh["windows"].as_array().unwrap().is_empty());
+        // A store whose every snapshot is stale reports no usage at all.
+        let cold = capacity_facts(&Pool {
+            mode: Mode::Sum,
+            accounts: vec![stale()],
+            inventory_error: None,
+            membership: "unreported",
+        });
+        assert_eq!(cold["state"], "unknown");
+        assert_eq!(cold["error_class"], "no_fresh_account_snapshot");
+        assert!(cold["used_percent"].is_null());
     }
     #[test]
     fn omni_pinned_combo_preserves_members_without_snapshots() {

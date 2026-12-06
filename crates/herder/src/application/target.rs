@@ -453,18 +453,8 @@ pub async fn deliver_scoped<
         control.preferred_delivery_mode(),
     )
     .map_err(TargetError::Decision)?;
-    let mut snapshot = snapshot;
-    // Queue replay binding carries no expected turn; never admit a busy
-    // snapshot that would require a turn-specific hash we cannot reconstruct.
-    if mode == SendMode::Queue
-        && !matches!(
-            snapshot.activity,
-            crate::domain::adapter::SessionActivity::Idle
-                | crate::domain::adapter::SessionActivity::ColdPreparable
-        )
-    {
-        snapshot.activity = crate::domain::adapter::SessionActivity::Unknown;
-    }
+    // decide_send binds a queued input to no turn, so a busy target no longer
+    // needs the former idle-only restriction for Queue.
     let plan = decide_send(&snapshot, &SendCommand { mode }).map_err(TargetError::Decision)?;
     let initial = ReceiptBinding {
         intent_id: request.intent_id,

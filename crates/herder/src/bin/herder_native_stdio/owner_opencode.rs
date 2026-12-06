@@ -12,6 +12,7 @@ use herder::{
         ahap_opencode::{AhapOpenCode, AhapPortPolicy},
     },
     application::automation_jobs::JobRegistry,
+    workflows::WorkflowApplication,
     application::scoped_stop::{
         ScopedAuthority,
         zcode_queue::{QueueTarget, SessionQueue, ZcodeHarness},
@@ -915,6 +916,9 @@ pub fn build_with_registry(
         policy.clone(),
         adapter.clone(),
     ));
+    let workflow_jobs = Arc::new(JobRegistry::open(
+        WorkflowApplication::workflow_jobs_path(&policy.db),
+    )?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -927,6 +931,7 @@ pub fn build_with_registry(
             reconciler.clone(),
             policy.clone(),
         )
+        .with_workflow_jobs(Some(workflow_jobs))
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, adapter.clone()),
     );

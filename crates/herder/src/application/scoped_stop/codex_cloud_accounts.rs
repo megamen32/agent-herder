@@ -156,7 +156,7 @@ fn terminal() -> io::Result<(File, File)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &size,
+            &size as *const libc::winsize as *mut libc::winsize,
         )
     } < 0
     {
@@ -194,7 +194,7 @@ async fn discover_inner(home: &Path, repo: Option<&str>) -> Option<Inventory> {
     // crossterm requires a controlling terminal for its cursor query.
     unsafe {
         cmd.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())

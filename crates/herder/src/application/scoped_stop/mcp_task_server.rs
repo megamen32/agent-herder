@@ -58,7 +58,10 @@ impl ScopedCreateResolver {
 }
 
 impl WorkflowCreateResolver for ScopedCreateResolver {
-    fn resolve_create<'a>(&'a self, task_id: &'a str) -> crate::mcp::transport::ApplicationFuture<'a> {
+    fn resolve_create<'a>(
+        &'a self,
+        task_id: &'a str,
+    ) -> crate::mcp::transport::ApplicationFuture<'a> {
         Box::pin(async move {
             if let Some(reconciler) = &self.reconciler {
                 let reconciler = reconciler.clone();
@@ -202,6 +205,8 @@ impl ScopedTaskServer {
                 .and_then(|v| v.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("delivery_refused");
+            // The outbox keeps a short class; the owner's log keeps the exact code.
+            eprintln!("parent callback delivery refused: {code}");
             return Err(match code {
                 "idempotency_conflict" => "idempotency_conflict",
                 "delivery_blocked" => "delivery_blocked",
@@ -304,7 +309,10 @@ impl ScopedTaskServer {
     pub async fn workflow_trigger(&self, event: Value) -> Option<CallToolResult> {
         self.inner
             .call_application_entry(catalog::Dispatched {
-                request: catalog::Request::Workflow(catalog::Workflow::Trigger { event, instance_ref: None }),
+                request: catalog::Request::Workflow(catalog::Workflow::Trigger {
+                    event,
+                    instance_ref: None,
+                }),
                 access: catalog::Access::Mutate,
             })
             .await
@@ -316,7 +324,19 @@ impl ScopedTaskServer {
         // result into the normal `tools/call` envelope. The reconciler only
         // reads native evidence and never submits a second mutation.
         self.reconcile_task(id).await;
-        Self::ordinary_result(self.task_result(id, is_create).ok().flatten(), id)
+        let mut result = Self::ordinary_result(self.task_result(id, is_create).ok().flatten(), id);
+        // A create that still waits for its turn already knows what will
+        // happen to the notification, or why nothing will be sent.
+        if is_create
+            && let (Some(callback), Some(content)) = (
+                self.authority
+                    .create_callback(&self.identity, &self.grants, id),
+                result.structured_content.as_mut(),
+            )
+        {
+            content["callback"] = callback;
+        }
+        result
     }
 
     fn ordinary_result(task: Option<GetTaskResult>, task_id: &str) -> CallToolResult {
@@ -370,16 +390,34 @@ impl ServerHandler for ScopedTaskServer {
         let mut request = request;
         if request.name.as_ref() == "accounts" {
             let args = Value::Object(request.arguments.clone().unwrap_or_default());
-            if !matches!(crate::mcp::catalog::dispatch("accounts", args), Ok(crate::mcp::catalog::Dispatched { request: crate::mcp::catalog::Request::Accounts(_), .. })) {
-                return Err(ErrorData::invalid_params("invalid accounts arguments", None));
+            if !matches!(
+                crate::mcp::catalog::dispatch("accounts", args),
+                Ok(crate::mcp::catalog::Dispatched {
+                    request: crate::mcp::catalog::Request::Accounts(_),
+                    ..
+                })
+            ) {
+                return Err(ErrorData::invalid_params(
+                    "invalid accounts arguments",
+                    None,
+                ));
             }
             return Ok(super::codex_cloud::list().await.into());
         }
         if request.name.as_ref() == "create" {
             let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
-            if let Ok(crate::mcp::catalog::Dispatched { request: crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud { .. }), .. }) = crate::mcp::catalog::dispatch("create", args.clone()) {
-                args.as_object_mut().expect("object arguments").remove("action");
-                return Ok(super::codex_cloud::launch(&self.authority, args).await.into());
+            if let Ok(crate::mcp::catalog::Dispatched {
+                request:
+                    crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud { .. }),
+                ..
+            }) = crate::mcp::catalog::dispatch("create", args.clone())
+            {
+                args.as_object_mut()
+                    .expect("object arguments")
+                    .remove("action");
+                return Ok(super::codex_cloud::launch(&self.authority, args)
+                    .await
+                    .into());
             }
         }
         if request.name.as_ref() == "resume" {

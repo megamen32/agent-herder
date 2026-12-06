@@ -4,8 +4,9 @@ use crate::{
     domain::{address::SessionRef, completion::ChildCompletion},
     store::{Writer, intents::SettingAdmission},
 };
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub trait ParentSink {
@@ -86,7 +87,13 @@ fn cloud_callback(record: &Record) -> bool {
 }
 
 fn key(event: &ChildCompletion) -> String {
-    let address = serde_json::to_vec(&(&event.child.0, &event.event_id)).expect("string tuple");
+    outbox_key(&event.child.0, &event.event_id)
+}
+
+/// Stable identity of one child turn: the caller learns it from create and
+/// reads the receipt by it.
+pub fn outbox_key(child: &str, event_id: &str) -> String {
+    let address = serde_json::to_vec(&(child, event_id)).expect("string tuple");
     format!(
         "parent-callback:{}",
         Sha256::digest(address)
@@ -94,6 +101,263 @@ fn key(event: &ChildCompletion) -> String {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     )
+}
+
+/// A binding of this process that can deliver a parent callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallbackRoute {
+    pub host: String,
+    pub harness: String,
+}
+
+static CALLBACK_ROUTES: std::sync::RwLock<Vec<CallbackRoute>> = std::sync::RwLock::new(Vec::new());
+static CALLBACK_PREFIX: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// The composition registers its bindings and the owner's message prefix
+/// once, so create can say whether a named parent can be served.
+pub fn configure_callback_delivery(routes: Vec<CallbackRoute>, message_prefix: Option<String>) {
+    *CALLBACK_ROUTES.write().expect("callback routes lock") = routes;
+    *CALLBACK_PREFIX.write().expect("callback prefix lock") = message_prefix;
+}
+
+pub fn callback_message_prefix() -> String {
+    CALLBACK_PREFIX
+        .read()
+        .expect("callback prefix lock")
+        .clone()
+        .unwrap_or_default()
+}
+
+/// OpenChamber sessions are OpenCode sessions: the sender names the app, the
+/// binding names the adapter.
+pub fn harness_serves(binding_harness: &str, parent_harness: &str) -> bool {
+    binding_harness == parent_harness
+        || (parent_harness == "openchamber" && binding_harness == "opencode")
+}
+
+pub fn callback_route(
+    parent: &crate::mcp::catalog::DeliveryPeer,
+) -> Result<CallbackRoute, &'static str> {
+    CALLBACK_ROUTES
+        .read()
+        .expect("callback routes lock")
+        .iter()
+        .find(|route| {
+            route.host == parent.host_id && harness_serves(&route.harness, &parent.harness)
+        })
+        .cloned()
+        .ok_or("no_callback_route")
+}
+
+/// What happens to a child's completion notification, read from the ledger.
+pub fn callback_descriptor(
+    connection: &rusqlite::Connection,
+    child: &str,
+    delivery_task: Option<&str>,
+) -> Option<Value> {
+    use crate::application::scoped_stop::attribution::AttributionRecord;
+    use rusqlite::{OptionalExtension, params};
+    let setting = |scope: String, key: &str| -> Option<String> {
+        connection
+            .query_row(
+                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+                params![scope, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    };
+    let enrolled: Option<String> = connection
+        .query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 LIMIT 1",
+            params![json!(["cloud-completion", child]).to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if enrolled.is_some() {
+        return Some(json!({"state":"enrolled","transport":"claude_web"}));
+    }
+    let record: AttributionRecord =
+        setting(json!(["attribution", child]).to_string(), "created_by")
+            .and_then(|raw| serde_json::from_str(&raw).ok())?;
+    if record.callback_disabled {
+        return Some(json!({"state":"disabled"}));
+    }
+    // The explicit sender of create, or the caller session of a stdio owner.
+    let Some(parent) = record.created_by_session.or(record.parent_session) else {
+        return Some(json!({"state":"unsupported","reason":"no_parent"}));
+    };
+    let turn = delivery_task.and_then(|task| {
+        connection
+            .query_row(
+                "SELECT json_extract(native_receipt,'$.native_id') FROM intents WHERE task_id=?1 AND state IN ('admitted','confirmed')",
+                params![task],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .filter(|turn| !turn.is_empty())
+    });
+    // The key names the stored notification in either state, so the caller
+    // can read what happened to it.
+    let mut value = match callback_route(&parent) {
+        Ok(route) => {
+            json!({"state":"enrolled","transport":route.harness,"parent":parent})
+        }
+        Err(reason) => json!({"state":"unsupported","reason":reason,"parent":parent}),
+    };
+    if let Some(turn) = turn {
+        value["key"] = json!(outbox_key(child, &turn));
+    }
+    Some(value)
+}
+
+/// Unfinished rows whose back-off has elapsed, in storage order.
+pub fn pending(
+    connection: &rusqlite::Connection,
+    now: u64,
+) -> Result<Vec<OutboxItem>, OutboxError> {
+    let mut statement = connection
+        .prepare("SELECT value_json FROM settings WHERE scope=?1")
+        .map_err(|_| OutboxError::StoreUnavailable)?;
+    let rows = statement
+        .query_map([SCOPE], |row| row.get::<_, String>(0))
+        .map_err(|_| OutboxError::StoreUnavailable)?;
+    let mut pending = Vec::new();
+    for row in rows {
+        let record: Record = serde_json::from_str(&row.map_err(|_| OutboxError::StoreUnavailable)?)
+            .map_err(|_| OutboxError::StoreUnavailable)?;
+        if !record.finished && now >= record.ready_at {
+            pending.push(record.item);
+        }
+    }
+    Ok(pending)
+}
+
+/// Errors no retry can cure in this process: there is nothing to send with.
+const FINAL_CALLBACK_ERRORS: [&str; 3] = [
+    "no_callback_route",
+    "ambiguous_callback_route",
+    "callback_parent_unknown",
+];
+
+/// Two short gate sections per row: nothing holds the owner's gate while a
+/// parent is contacted.
+pub trait OutboxStore {
+    fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str>;
+    fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str>;
+}
+
+impl OutboxStore for crate::application::scoped_stop::ScopedAuthority {
+    fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.callback_store(f)
+    }
+    fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+        self.settle_callback(f)
+    }
+}
+
+/// Sends each due row once under its lease and records the answer, the
+/// back-off, or the final reason. A lost answer meets the stored intent of
+/// the same delivery key on the next attempt, never a second submit.
+pub fn deliver_due<S: OutboxStore>(
+    store: &S,
+    now: impl Fn() -> u64,
+    mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
+    mut note: impl FnMut(String),
+) -> usize {
+    let Ok(Ok(pending)) = store.read(|writer| pending(writer.connection(), now())) else {
+        return 0;
+    };
+    let mut sent = 0;
+    for item in pending {
+        let lease_ms = if item.parent.0.starts_with("claude-web:") {
+            600_000
+        } else {
+            120_000
+        };
+        let event = ChildCompletion {
+            event_id: item.event_id.clone(),
+            child: item.child.clone(),
+            parent: Some(item.parent.clone()),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let lease = store.read(|writer| {
+            CompletionCore::new(writer, &now)
+                .acquire_lease(&event, lease_ms)
+                .ok()
+        });
+        let Ok(Some(lease)) = lease else {
+            continue;
+        };
+        let attempted = send(&lease.item);
+        match &attempted {
+            Ok(_) => {}
+            Err(error) if FINAL_CALLBACK_ERRORS.contains(&error.code) => {
+                note(format!(
+                    "parent completion callback unsupported: {}",
+                    error.code
+                ));
+            }
+            Err(error) => note(format!(
+                "parent completion callback unconfirmed: {}: {}",
+                error.code, error.message
+            )),
+        }
+        let settled = store.settle(|writer| {
+            let mut core = CompletionCore::new(writer, &now);
+            match &attempted {
+                Ok(receipt) => core.complete(&event, lease, receipt.clone()),
+                Err(error) if FINAL_CALLBACK_ERRORS.contains(&error.code) => core.complete(
+                    &event,
+                    lease,
+                    Some(
+                        json!({"outcome":"unsupported","code":error.code,"message":error.message}),
+                    ),
+                ),
+                Err(error) => core.release(&event, lease, error),
+            }
+        });
+        if !matches!(settled, Ok(Ok(true))) {
+            note("parent completion callback outcome remains unsettled".into());
+        } else if attempted.is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+/// The stored state of one callback, for the delivery receipt tool.
+pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Value> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT value_json FROM settings WHERE scope=?1 AND setting_key=?2",
+            rusqlite::params![SCOPE, key],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()?;
+    let record: Record = serde_json::from_str(&raw?).ok()?;
+    let mut value = json!({
+        "child": record.item.child,
+        "parent": record.item.parent,
+        "event_id": record.item.event_id,
+        "attempts": record.attempts,
+        "finished": record.finished,
+    });
+    if let Some(receipt) = record.receipt {
+        value["receipt"] = receipt;
+    }
+    if let Some(last) = record.attempt_log.last() {
+        value["last_attempt"] = json!({"started_at": last.started_at, "finished_at": last.finished_at, "outcome": last.outcome, "error": last.error});
+    }
+    Some(value)
 }
 
 impl<F: Fn() -> u64> CompletionCore<F> {
@@ -369,6 +633,192 @@ mod tests {
         assert!(open().acquire_lease(&rejected, 600_000).is_err());
         now.set(1_410_000);
         assert!(open().acquire_lease(&rejected, 600_000).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    struct Store(std::path::PathBuf);
+    impl OutboxStore for Store {
+        fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+            let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
+            Ok(f(writer))
+        }
+        fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+            let writer = Writer::open_file(&self.0).map_err(|_| "unavailable")?;
+            Ok(f(writer))
+        }
+    }
+
+    #[test]
+    fn each_due_row_is_sent_once_and_a_retry_after_backoff_never_duplicates() {
+        let path = std::env::temp_dir().join(format!(
+            "herder-outbox-worker-{}-{}.sqlite",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        drop(Writer::create_file(&path).unwrap());
+        let now = Cell::new(100);
+        let open = || CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+        let event = |turn: &str| ChildCompletion {
+            event_id: turn.into(),
+            child: SessionRef("child".into()),
+            parent: Some(SessionRef("callback-parent:openchamber:h:ses_1".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let lost = event("lost");
+        let refused = event("refused");
+        let unroutable = event("unroutable");
+        let mut core = open();
+        core.accept_payload(&lost, json!({"message":"a"})).unwrap();
+        core.accept_payload(&refused, json!({"message":"b"}))
+            .unwrap();
+        core.accept_payload(&unroutable, json!({"message":"c"}))
+            .unwrap();
+        let store = Store(path.clone());
+        let sends = Cell::new(0);
+        let mut send = |item: &OutboxItem| match item.event_id.as_str() {
+            // The first answer is lost after the parent accepted the message.
+            "lost" if sends.get() == 0 => {
+                sends.set(sends.get() + 1);
+                Err(ParentSinkError::unknown("delivery_unconfirmed"))
+            }
+            "lost" => {
+                // A retry meets the stored intent of the same key: no second submit.
+                Ok(Some(
+                    json!({"outcome":"confirmed","native_receipt_id":"msg_1"}),
+                ))
+            }
+            "refused" => {
+                sends.set(sends.get() + 1);
+                Ok(Some(
+                    json!({"outcome":"confirmed","native_receipt_id":"msg_2"}),
+                ))
+            }
+            _ => Err(ParentSinkError::unknown("no_callback_route")),
+        };
+        let mut notes = Vec::new();
+        assert_eq!(
+            deliver_due(&store, || now.get(), &mut send, |line| notes.push(line)),
+            1
+        );
+        let status = |turn: &str| {
+            let core = open();
+            let (key, record) = core.load(&outbox_key("child", turn)).unwrap().unwrap();
+            (key, record.finished, record.receipt.clone())
+        };
+        // "lost": released with back-off, nothing finished; "refused": delivered once.
+        assert!(!status("lost").1);
+        assert_eq!(status("lost").2, None);
+        assert_eq!(status("refused").2.unwrap()["native_receipt_id"], "msg_2");
+        // A final error closes the row with its reason instead of retrying forever.
+        let unroutable = status("unroutable");
+        assert!(unroutable.1);
+        assert_eq!(unroutable.2.unwrap()["code"], "no_callback_route");
+        assert!(
+            notes
+                .iter()
+                .any(|line| line.contains("unconfirmed: delivery_unconfirmed"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|line| line.contains("unsupported: no_callback_route"))
+        );
+        // Before the back-off elapses nothing is sent.
+        assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+        assert_eq!(sends.get(), 2);
+        now.set(100_000);
+        assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 1);
+        assert!(status("lost").1);
+        // Every row is closed: a further pass touches nothing.
+        assert_eq!(deliver_due(&store, || now.get(), &mut send, |_| {}), 0);
+        assert_eq!(sends.get(), 2);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn openchamber_sender_is_served_by_the_opencode_binding_of_its_host() {
+        let peer = |harness: &str, host: &str| crate::mcp::catalog::DeliveryPeer {
+            host_id: host.into(),
+            harness: harness.into(),
+            native_session_id: "ses_1".into(),
+        };
+        configure_callback_delivery(
+            vec![
+                CallbackRoute {
+                    host: "h".into(),
+                    harness: "opencode".into(),
+                },
+                CallbackRoute {
+                    host: "h".into(),
+                    harness: "codex".into(),
+                },
+            ],
+            None,
+        );
+        assert_eq!(
+            callback_route(&peer("openchamber", "h")).unwrap().harness,
+            "opencode"
+        );
+        assert_eq!(
+            callback_route(&peer("opencode", "h")).unwrap().harness,
+            "opencode"
+        );
+        assert_eq!(
+            callback_route(&peer("codex", "h")).unwrap().harness,
+            "codex"
+        );
+        assert_eq!(
+            callback_route(&peer("claude", "h")),
+            Err("no_callback_route")
+        );
+        assert_eq!(
+            callback_route(&peer("openchamber", "other")),
+            Err("no_callback_route")
+        );
+        assert_eq!(callback_message_prefix(), "");
+    }
+
+    #[test]
+    fn descriptor_reports_the_callback_of_a_child_from_the_ledger() {
+        configure_callback_delivery(
+            vec![CallbackRoute {
+                host: "h".into(),
+                harness: "opencode".into(),
+            }],
+            None,
+        );
+        let path = std::env::temp_dir().join(format!(
+            "herder-callback-descriptor-{}-{}.sqlite",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let mut writer = Writer::create_file(&path).unwrap();
+        let parent = json!({"callback_disabled":false,"created_by_session":{"hostId":"h","harness":"openchamber","nativeSessionId":"ses_1"},"parent_session":null,"first_delivered_by_session":null,"created_by_label":null});
+        writer.connection_mut().execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,'created_by',?2,1,'1')", rusqlite::params![json!(["attribution","session:c"]).to_string(), parent.to_string()]).unwrap();
+        writer.connection_mut().execute("INSERT INTO tasks(task_id,principal,status,created_at,updated_at) VALUES ('create-prompt-task:t','owner','prepared','n','n')", []).unwrap();
+        writer.connection_mut().execute("INSERT INTO intents(intent_id,task_id,principal,target,request_key,payload_hash,state,native_receipt,created_at,updated_at,retain_until) VALUES ('create-prompt-intent:t','create-prompt-task:t','owner','session:c','create-prompt:t','sha','admitted',?1,'n','n','9999')", rusqlite::params![json!({"native_id":"turn-1"}).to_string()]).unwrap();
+        let none = json!({"callback_disabled":false,"created_by_session":null,"parent_session":null,"first_delivered_by_session":null,"created_by_label":null});
+        writer.connection_mut().execute("INSERT INTO settings(scope,setting_key,value_json,revision,updated_at) VALUES (?1,'created_by',?2,1,'1')", rusqlite::params![json!(["attribution","session:none"]).to_string(), none.to_string()]).unwrap();
+        let connection = writer.connection();
+        let callback =
+            callback_descriptor(connection, "session:c", Some("create-prompt-task:t")).unwrap();
+        assert_eq!(callback["state"], "enrolled");
+        assert_eq!(callback["key"], outbox_key("session:c", "turn-1"));
+        assert_eq!(callback["parent"]["harness"], "openchamber");
+        // The prompt is not admitted yet: no key, still enrolled.
+        assert!(
+            callback_descriptor(connection, "session:c", None)
+                .unwrap()
+                .get("key")
+                .is_none()
+        );
+        // No parent named: the caller learns it instead of waiting for a message.
+        assert_eq!(
+            callback_descriptor(connection, "session:none", None).unwrap()["reason"],
+            "no_parent"
+        );
+        drop(writer);
         std::fs::remove_file(path).unwrap();
     }
 

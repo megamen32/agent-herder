@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     application::{
-        claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, is_claude_web},
+        claude_web_parent::{ClaudeWebParent, is_claude_web},
         codex_cloud::{Status, transition},
         completion::{Admission, CompletionCore, ParentSink},
     },
@@ -481,7 +481,7 @@ fn deliver(authority: &ScopedAuthority, id: &str, job: &Job) -> bool {
     let Some(lease) = lease else {
         return true;
     };
-    let sender = ClaudeCliCloudSessionSender::default();
+    let sender = crate::application::browser_chat_parent::CloudCallbackSender::default();
     let sink = ClaudeWebParent {
         session_id: &job.sender.native_session_id,
         sender: &sender,

@@ -1303,6 +1303,7 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
+    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(&policy.db))?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1312,6 +1313,7 @@ fn build_owner(
             reconciler.clone(),
             policy.clone(),
         )
+        .with_workflow_jobs(Some(workflow_jobs))
         .with_recovery_handoff(handoff, control.clone()),
     );
     let autopilot = opened
@@ -1387,6 +1389,7 @@ fn build_owner(
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
+            reads: std::sync::OnceLock::new(),
         }),
     );
     workflows.start_tick();
@@ -1411,8 +1414,10 @@ fn build_owner(
         waits: waits.clone(),
         process: process.clone(),
         autopilot: autopilot.clone(),
-        workflows,
+        workflows: workflows.clone(),
     });
+    // The sandbox reads herder through this owner application under the owner identity.
+    let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())

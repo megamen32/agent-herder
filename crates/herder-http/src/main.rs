@@ -21,7 +21,15 @@ use rmcp::ServerHandler;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tower_http::services::ServeDir;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -38,6 +46,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = raw_args.iter().skip(1);
     let (mut config, mut web, mut insecure) = (None, None, false);
     let mut public_origin = None;
+    let mut issue_token = None;
     while let Some(flag) = args.next() {
         if flag == "--insecure-no-auth" {
             insecure = true;
@@ -50,8 +59,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--auth-config" => config = Some(value),
             "--web-root" => web = Some(PathBuf::from(value)),
             "--public-origin" => public_origin = Some(value),
+            "--issue-oauth-token" => issue_token = Some(PathBuf::from(value)),
             _ => return Err("unknown option".into()),
         }
+    }
+    let auth_config_supplied = config.is_some();
+    if issue_token.is_some() {
+        if auth_config_supplied {
+            return Err("--issue-oauth-token cannot be combined with --auth-config".into());
+        }
+        if public_origin
+            .as_deref()
+            .is_none_or(|value| !value.starts_with("https://"))
+        {
+            return Err("--issue-oauth-token requires an HTTPS --public-origin".into());
+        }
+        addr = "127.0.0.1:0".parse()?;
     }
     let mut cfg = match config {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)
@@ -83,7 +106,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("{origin}"),
         format!("{origin}/mcp"),
     ));
-    if matches!(cfg, access::Config::None) && origin.starts_with("https://") {
+    if matches!(cfg, access::Config::None)
+        && !auth_config_supplied
+        && origin.starts_with("https://")
+    {
         cfg = access::Config::OAuth {
             issuer: origin.clone(),
             resource: format!("{origin}/mcp"),
@@ -98,6 +124,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("--trusted-owner-profile required")?
         .owner
         .clone();
+    oauth.set_owner_subject(owner.principal.clone()).await;
+    if let Some(path) = issue_token {
+        let token = oauth.issue_local_token(&owner.principal).await?;
+        write_token_file(&path, &token)?;
+        println!("OAuth token written to {}", path.display());
+        return Ok(());
+    }
     if profiles.len() == 1 {
         let profile = profiles.pop().ok_or("--trusted-owner-profile required")?;
         let (server, _callback_bindings) = local_owner::server(profile).await?;
@@ -122,6 +155,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener, address, origin, web, cfg, insecure, owner, handler, server, oauth,
     )
     .await
+}
+
+#[cfg(unix)]
+fn write_token_file(path: &Path, token: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options.open(path)?;
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
