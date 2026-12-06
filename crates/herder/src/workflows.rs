@@ -455,8 +455,9 @@ declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
 interface AskStep {
   /** A model id of the step's instance catalog. */
   model?: string;
-  /** Recorded for the run log. */
+  /** Recorded for the run log; `instance` picks where the step runs. */
   harness?: string;
+  /** An instance_ref from `discover instances`, e.g. "opencode-noticeplace-local"; omit for this workflow's own instance. */
   instance?: string;
   /** Working directory of a step on another instance; defaults to this workflow's. */
   cwd?: string;
