@@ -409,10 +409,15 @@ impl BoundedNativeHandoff for Control {
     }
     fn submit_bounded_payload(
         &self,
-        plan: DispatchPlan,
+        mut plan: DispatchPlan,
         payload: herder::domain::adapter::SendPayload<'_>,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
+        if plan.mode == herder::domain::adapter::SendMode::Queue {
+            self.create.native_control().wait_for_idle(&plan.target)?;
+            plan.mode = herder::domain::adapter::SendMode::Start;
+            plan.expected_turn = None;
+        }
         self.create.native_control().submit_with_settings(
             plan,
             serde_json::json!([{"type":"text","text":payload.text}]),

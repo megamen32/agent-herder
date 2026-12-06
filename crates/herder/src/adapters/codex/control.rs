@@ -446,7 +446,7 @@ impl CodexControl {
             .connection
             .request(
                 "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": false}),
+                json!({"threadId": target.native_session_id, "includeTurns": true}),
                 self.timeout,
             )
             .map_err(|e| ReadError(e.to_string()))?;
@@ -457,6 +457,35 @@ impl CodexControl {
             })
             .ok_or_else(|| ReadError("thread identity mismatch".into()))?;
         Ok(thread.clone())
+    }
+
+    /// Hold a Herder-side queued delivery until Codex reports no running turn.
+    /// The durable intent is prepared before this method is called.
+    pub fn wait_for_idle(&self, target: &SessionAddress) -> Result<(), SubmitError> {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        loop {
+            let thread = self
+                .read_snapshot_thread(target)
+                .map_err(|error| SubmitError::DefinitelyNotSent { reason: error.0 })?;
+            let turns = thread
+                .get("turns")
+                .and_then(Value::as_array)
+                .ok_or_else(|| SubmitError::DefinitelyNotSent {
+                    reason: "Codex turn state unavailable".into(),
+                })?;
+            if !turns
+                .iter()
+                .any(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
+            {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "Codex turn remained busy while queued delivery waited".into(),
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Search only native `userMessage.clientId` values. A miss or ambiguity
