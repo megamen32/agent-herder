@@ -193,6 +193,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     let node = owner.node.clone();
     let sender = owner.caller_session.clone();
     let principal = owner.principal.clone();
+    let caller_principal = principal.clone();
     let instance = owner.instance.clone();
     let peer_profiles = owner.fleet_peers.clone();
     let caller_node = node.clone();
@@ -270,27 +271,24 @@ async fn serve_http<H: ServerHandler + 'static>(
                     .all(|s| s == middleware_origin.as_str());
             let caller_harness = caller_harness.clone();
             let caller_node = caller_node.clone();
+            let request_principal = caller_principal.clone();
             async move {
                 if allowed {
                     let mut request = request;
                     if caller_harness == "opencode"
-                        && let Some(session) = request
-                            .headers()
-                            .get("x-opencode-session")
-                            .and_then(|value| value.to_str().ok())
-                            .map(str::to_owned)
-                        && !session.is_empty()
-                        && session.len() <= 128
-                        && !session.chars().any(char::is_control)
-                    {
-                        request.extensions_mut().insert(
-                            herder::mcp::transport::OpenCodeCallerSession(
-                                herder::mcp::catalog::DeliveryPeer {
-                                    host_id: caller_node.clone(),
-                                    harness: "opencode".into(),
-                                    native_session_id: session,
+                        && let Some(session) = herder::mcp::transport::opencode_parent_from_headers(
+                            &herder::auth::identity::Caller::Principal(
+                                herder::auth::identity::VerifiedPrincipal {
+                                    id: herder::auth::identity::PrincipalId(request_principal),
                                 },
                             ),
+                            request.headers(),
+                            &caller_harness,
+                            &caller_node,
+                        )
+                    {
+                        request.extensions_mut().insert(
+                            herder::mcp::transport::OpenCodeCallerSession(session),
                         );
                     }
                     next.run(request).await

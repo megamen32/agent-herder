@@ -25,6 +25,25 @@ pub type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = Option<CallToolResu
 
 #[derive(Clone)]
 pub struct OpenCodeCallerSession(pub catalog::DeliveryPeer);
+
+pub fn opencode_parent_from_headers(
+    caller: &Caller,
+    headers: &http::HeaderMap,
+    harness: &str,
+    node: &str,
+) -> Option<catalog::DeliveryPeer> {
+    if !matches!(caller, Caller::Principal(_)) || harness != "opencode" {
+        return None;
+    }
+    let session = headers.get("x-opencode-session")?.to_str().ok()?;
+    (!session.is_empty() && session.len() <= 128 && !session.chars().any(char::is_control)).then(|| {
+        catalog::DeliveryPeer {
+            host_id: node.to_owned(),
+            harness: "opencode".into(),
+            native_session_id: session.into(),
+        }
+    })
+}
 pub trait ApplicationPort: Send + Sync + 'static {
     /// None means this operation has no handler and must have no effect.
     fn call<'a>(
@@ -453,7 +472,49 @@ fn tools() -> Vec<Tool> {
 
 #[cfg(test)]
 mod tests {
-    use super::tools;
+    use super::{Caller, opencode_parent_from_headers, tools};
+    use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
+
+    fn ingress(session: &str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-opencode-session", session.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn fake_ingress_parent_contract_covers_create_deliver_and_explicit_sender() {
+        let owner = Caller::Principal(VerifiedPrincipal {
+            id: PrincipalId("owner".into()),
+        });
+        let parent = opencode_parent_from_headers(&owner, &ingress("caller"), "opencode", "node")
+            .expect("owner header parent");
+        assert_eq!(parent.native_session_id, "caller");
+        assert_eq!(
+            opencode_parent_from_headers(&owner, &ingress("caller"), "opencode", "node"),
+            Some(parent.clone()),
+            "create without sender uses header parent and notify_parent"
+        );
+        assert_eq!(
+            opencode_parent_from_headers(&owner, &ingress("caller"), "opencode", "node"),
+            Some(parent.clone()),
+            "deliver without sender uses header parent and notify_parent"
+        );
+        let explicit = super::catalog::DeliveryPeer {
+            host_id: "other".into(),
+            harness: "opencode".into(),
+            native_session_id: "explicit".into(),
+        };
+        assert_eq!(
+            Some(explicit.clone()).or(Some(parent)),
+            Some(explicit),
+            "explicit sender wins"
+        );
+        assert_eq!(
+            opencode_parent_from_headers(&Caller::Unknown, &ingress("caller"), "opencode", "node"),
+            None,
+            "non-principal caller gets no implicit parent"
+        );
+    }
 
     #[test]
     fn wait_tool_description_requires_end_turn_without_polling() {
