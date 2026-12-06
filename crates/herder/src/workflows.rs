@@ -806,11 +806,15 @@ impl WorkflowApplication {
             .is_some_and(|host| host.reads.set(reads).is_ok())
     }
 
+    pub fn workflow_jobs_path(database: &Path) -> std::path::PathBuf {
+        database.with_extension("workflow-jobs.json")
+    }
+
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
         let jobs = Arc::new(JobRegistry::open(
-            database.with_extension("workflow-jobs.json"),
+            Self::workflow_jobs_path(database),
         )?);
         Ok(Self {
             workflows,
@@ -2622,6 +2626,15 @@ mod tests {
         assert!(
             repository.list().unwrap().iter().all(|item| item.builtin),
             "only built-in definitions are listed"
+        );
+    }
+
+    #[test]
+    fn workflow_registry_path_is_shared_with_workflow_engine() {
+        let database = Path::new("/var/lib/herder/owner.db");
+        assert_eq!(
+            WorkflowApplication::workflow_jobs_path(database),
+            database.with_extension("workflow-jobs.json")
         );
     }
 
