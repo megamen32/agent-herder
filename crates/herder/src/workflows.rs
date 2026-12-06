@@ -19,7 +19,7 @@ use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -704,6 +704,21 @@ pub struct WorkflowApplication {
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    completion_reads: Arc<Mutex<BTreeSet<(String, String)>>>,
+}
+
+struct InFlightCompletionRead {
+    keys: Arc<Mutex<BTreeSet<(String, String)>>>,
+    key: (String, String),
+}
+
+impl Drop for InFlightCompletionRead {
+    fn drop(&mut self) {
+        self.keys
+            .lock()
+            .expect("workflow completion read state is not poisoned")
+            .remove(&self.key);
+    }
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
@@ -833,6 +848,7 @@ impl WorkflowApplication {
             jobs,
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            completion_reads: Arc::default(),
         })
     }
 
@@ -845,7 +861,7 @@ impl WorkflowApplication {
         let application = Arc::clone(self);
         tokio::spawn(async move {
             loop {
-                application.tick();
+                application.tick().await;
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
@@ -858,6 +874,7 @@ impl WorkflowApplication {
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
+            completion_reads: Arc::clone(&self.completion_reads),
         })
     }
 
@@ -916,12 +933,12 @@ impl WorkflowApplication {
             })
     }
 
-    fn tick(&self) {
+    async fn tick(&self) {
         let jobs = match self.jobs.list() {
             Ok(jobs) => jobs,
             Err(_) => return,
         };
-        for job in jobs {
+        'jobs: for job in jobs {
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
                 continue;
@@ -958,7 +975,32 @@ impl WorkflowApplication {
                         continue;
                     };
                     if let Some(host) = &self.host {
-                        match host.reader.completion(native_session_id) {
+                        let key = (job.id.clone(), call.key.clone());
+                        if !self
+                            .completion_reads
+                            .lock()
+                            .expect("workflow completion read state is not poisoned")
+                            .insert(key.clone())
+                        {
+                            continue;
+                        }
+                        let read = InFlightCompletionRead {
+                            keys: Arc::clone(&self.completion_reads),
+                            key,
+                        };
+                        let reader = Arc::clone(&host.reader);
+                        let native_session_id = native_session_id.to_owned();
+                        // A timed-out read keeps its key until the blocking task exits.
+                        let task = tokio::task::spawn_blocking(move || {
+                            let _read = read;
+                            reader.completion(&native_session_id)
+                        });
+                        let Ok(Ok(completion)) =
+                            tokio::time::timeout(Duration::from_secs(5), task).await
+                        else {
+                            continue 'jobs;
+                        };
+                        match completion {
                             Ok(Some(answer)) => {
                                 let mut completed = journal.clone();
                                 let value =
@@ -2770,7 +2812,7 @@ mod tests {
             before.result.as_ref().unwrap()["pending"][0]["kind"],
             "agent.ask"
         );
-        application.tick();
+        application.tick().await;
         let after = application.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(after.updated_at_ms, before.updated_at_ms);
         assert_eq!(after.result, before.result);
@@ -2799,7 +2841,7 @@ mod tests {
         drop(first);
 
         let second = WorkflowApplication::open(&database).unwrap();
-        second.tick();
+        second.tick().await;
         for _ in 0..20 {
             if second.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
                 assert_eq!(
@@ -2969,6 +3011,167 @@ mod tests {
         )
     }
 
+    struct BlockingCompletion {
+        reads: AtomicUsize,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl WorkflowCompletionReader for BlockingCompletion {
+        fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+            if native_session_id == "blocked-child" {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                // Only teardown or the watchdog for the synchronous baseline releases this read.
+                let _ = self
+                    .release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(12));
+            }
+            Ok(None)
+        }
+    }
+
+    struct FakeAskPort;
+
+    impl ApplicationPort for FakeAskPort {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(_) => Some(CallToolResult::structured(json!({
+                        "session_ref": "session:new-child", "address": {"native_session_id": "new-child"},
+                    }))),
+                    catalog::Request::Deliver(_) => {
+                        Some(CallToolResult::structured(json!({"outcome": "confirmed"})))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    fn with_reader(
+        mut application: Arc<WorkflowApplication>,
+        reader: Arc<dyn WorkflowCompletionReader>,
+    ) -> Arc<WorkflowApplication> {
+        Arc::get_mut(
+            Arc::get_mut(&mut application)
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap()
+        .reader = reader;
+        application
+    }
+
+    async fn suspend_ask(application: &WorkflowApplication, name: &str, source: &str) -> JobRecord {
+        let job = application.jobs.start("workflow", name, None).unwrap();
+        application
+            .advance(job.id.clone(), source.into(), Journal::new())
+            .await;
+        application.jobs.get(&job.id).unwrap().unwrap()
+    }
+
+    fn mark_child_dispatched(application: &WorkflowApplication, job: &JobRecord) -> JobRecord {
+        application.jobs.update(&job.id, |job| {
+            job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"] = json!({
+                "dispatched": true, "native_session_id": "blocked-child", "dispatched_at": unix_ms(),
+            });
+        }).unwrap().unwrap()
+    }
+
+    const ASK_SOURCE: &str =
+        "async function main() { return await agent('codex', 'test').ask('hello'); }";
+
+    #[tokio::test]
+    async fn workflow_tick_blocked_completion_does_not_stop_new_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_release, blocked) = std::sync::mpsc::channel();
+        let reader = Arc::new(BlockingCompletion {
+            reads: AtomicUsize::new(0),
+            release: Mutex::new(blocked),
+        });
+        let application = with_reader(
+            hosted(directory.path(), Arc::new(FakeAskPort)),
+            reader.clone(),
+        );
+        let old = suspend_ask(&application, "old", ASK_SOURCE).await;
+        let old = mark_child_dispatched(&application, &old);
+        let new = suspend_ask(&application, "new", ASK_SOURCE).await;
+        let started = std::time::Instant::now();
+        application.start_tick();
+        let dispatched = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let saved = application.jobs.get(&new.id).unwrap().unwrap();
+                if saved.result.unwrap()["dispatch"]["0:agent.ask"]["dispatched"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            dispatched.is_ok() && started.elapsed() < Duration::from_secs(8),
+            "a blocked completion read prevented the second run from dispatching by its deadline"
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(reader.reads.load(Ordering::SeqCst), 1);
+        let saved = application.jobs.get(&old.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Waiting);
+        assert_eq!(saved.result, old.result);
+        assert_eq!(saved.updated_at_ms, old.updated_at_ms);
+    }
+
+    #[derive(Default)]
+    struct LaterCompletion(AtomicUsize);
+
+    impl WorkflowCompletionReader for LaterCompletion {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_secs(7));
+                return Ok(Some("expired answer".into()));
+            }
+            Ok(Some("later answer".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_tick_later_completion_advances_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let reader = Arc::new(LaterCompletion::default());
+        let application = with_reader(
+            hosted(
+                directory.path(),
+                Arc::new(CountingDeliver(deliveries.clone(), None)),
+            ),
+            reader.clone(),
+        );
+        let job = suspend_ask(
+            &application,
+            "later",
+            "async function main() {
+                const answer = await agent('codex', 'test').ask('hello');
+                await deliver({ session_ref: 'session:x', message: answer });
+                return answer;
+            }",
+        )
+        .await;
+        let job = mark_child_dispatched(&application, &job);
+        application.start_tick();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed);
+        assert_eq!(done.result, Some(json!("later answer")));
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(reader.0.load(Ordering::SeqCst), 2);
+        assert_eq!(deliveries.load(Ordering::SeqCst), 1);
+    }
+
     /// Wait until the run reaches a terminal state and return its record.
     async fn terminal(application: &WorkflowApplication, id: &str) -> JobRecord {
         for _ in 0..1000 {
@@ -3089,7 +3292,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(cancelled.is_error, Some(true));
-        application.tick();
+        application.tick().await;
         assert_eq!(
             application.jobs.get(&job.id).unwrap().unwrap().state,
             JobState::Cancelled
@@ -3175,9 +3378,9 @@ mod tests {
             application.jobs.get(&job.id).unwrap().unwrap().state,
             JobState::Waiting
         );
-        application.tick();
+        application.tick().await;
         // The first advance is still blocked inside the slow delivery.
-        application.tick();
+        application.tick().await;
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(
