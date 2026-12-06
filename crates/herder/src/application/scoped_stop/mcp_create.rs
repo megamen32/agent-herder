@@ -429,9 +429,19 @@ where
                 "mcp-create:{}",
                 crate::application::fleet::browser_scope(&principal.id.0, &request_key)
             );
-            if let Some(result) = self.check_admission(&options, &holder) {
-                return Some(result);
-            }
+            let queued_position = match self.creator.admit_create(&options, &holder) {
+                crate::application::model_admission::Admission::Proceed => None,
+                crate::application::model_admission::Admission::Queued { position } => {
+                    Some(position)
+                }
+                crate::application::model_admission::Admission::Unavailable { reason } => {
+                    return Some(CallToolResult::structured_error(json!({
+                        "code":"admission_unavailable",
+                        "message":reason,
+                        "effect":"none"
+                    })));
+                }
+            };
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
@@ -500,8 +510,22 @@ where
             let policy = self.policy.clone();
             let retain = self.retain_until.clone();
             let identity = identity.clone();
+            let creator_for_run = creator.clone();
+            let options_for_run = options.clone();
+            let holder_for_run = holder.clone();
             let run =
                 tokio::task::spawn_blocking(move || {
+                    while queued_position.is_some() {
+                        match creator_for_run.admit_create(&options_for_run, &holder_for_run) {
+                            crate::application::model_admission::Admission::Proceed => break,
+                            crate::application::model_admission::Admission::Queued { .. } => {
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            crate::application::model_admission::Admission::Unavailable { .. } => {
+                                return Err(GateError::Unavailable);
+                            }
+                        }
+                    }
                     let payload = SendPayload::new(&prompt, &attachments)
                         .map_err(GateError::InvalidAttachments)?
                         .with_settings(settings.as_ref());
@@ -556,7 +580,19 @@ where
                         &identity, &grants, &instance, &child, &intent, payload, &options, outcome,
                     )
                 })
-                .await;
+                ;
+            if let Some(position) = queued_position {
+                tokio::spawn(async move {
+                    let _ = run.await;
+                });
+                return Some(CallToolResult::structured(json!({
+                    "state":"queued",
+                    "jobId":holder,
+                    "position":position,
+                    "effect":"pending"
+                })));
+            }
+            let run = run.await;
             match run {
                 Ok(Ok(id)) => Some(CallToolResult::structured(
                     json!({"_herder_create_task":id}),
