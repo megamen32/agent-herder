@@ -14,6 +14,7 @@
 //! {
 //!   "endpoint": "https://bezbrowser.example/mcp",
 //!   "token_file": "/home/herder/.config/herder/bezbrowser.token",
+//!   "stdio_command": null,
 //!   "routes": {
 //!     "session_01Abc": {
 //!       "browser_id": "8aff552f-…",
@@ -23,6 +24,11 @@
 //!   }
 //! }
 //! ```
+//!
+//! On the browser's own host `stdio_command` can replace `endpoint` and
+//! `token_file`: it runs bezbrowser's stdio client (for example
+//! `["node", ".../cli.mjs", "stdio", "--config", ".../server.json"]`), which
+//! authenticates itself, so Herder holds no browser credential at all.
 //!
 //! A route key is the claude.ai cloud session that asked for the callback;
 //! `"*"` serves every cloud session that has no route of its own. Sessions
@@ -60,8 +66,12 @@ pub struct ChatRoute {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BrowserChatConfig {
-    pub endpoint: String,
-    pub token_file: PathBuf,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    #[serde(default)]
+    pub stdio_command: Option<Vec<String>>,
     #[serde(default = "default_client_id")]
     pub client_id: String,
     pub routes: BTreeMap<String, ChatRoute>,
@@ -100,6 +110,14 @@ pub enum Composer {
 pub fn parse_config(raw: &str) -> Result<BrowserChatConfig, String> {
     let config: BrowserChatConfig = serde_json::from_str(raw)
         .map_err(|error| format!("invalid browser chat config: {error}"))?;
+    let http = config.endpoint.is_some() && config.token_file.is_some();
+    let stdio = config
+        .stdio_command
+        .as_ref()
+        .is_some_and(|command| !command.is_empty());
+    if http == stdio || (stdio && (config.endpoint.is_some() || config.token_file.is_some())) {
+        return Err("browser chat config needs endpoint with token_file, or stdio_command".into());
+    }
     if config.routes.is_empty() {
         return Err("browser chat config has no routes".into());
     }
@@ -438,6 +456,110 @@ impl BrowserMcp for HttpBrowserMcp {
     }
 }
 
+/// bezbrowser's own stdio client, one short process per call. The client
+/// reads its credential itself; Herder only sees tool results.
+pub struct StdioBrowserMcp {
+    pub command: Vec<String>,
+    pub client_id: String,
+}
+
+/// The JSON-RPC lines one stdio call writes: handshake, then the call as id 2.
+pub fn stdio_script(tool: &str, args: &Value) -> String {
+    [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                          "clientInfo": {"name": "herder", "version": env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": tool, "arguments": args}}),
+    ]
+    .iter()
+    .map(|message| format!("{message}\n"))
+    .collect()
+}
+
+/// The response to the call among the stdio output lines.
+pub fn stdio_response(line: &str) -> Option<&str> {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .filter(|message| message["id"] == 2)
+        .map(|_| line)
+}
+
+impl BrowserMcp for StdioBrowserMcp {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let (program, rest) = self
+            .command
+            .split_first()
+            .ok_or(ParentSinkError::unknown("browser_chat_unreachable"))?;
+        let mut child = Command::new(program)
+            .args(rest)
+            .args(["--client-id", &self.client_id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+        // stdin stays open until the answer arrives: closing it ends the client.
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin
+            .write_all(stdio_script(tool, &args).as_bytes())
+            .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| stdio_response(&line).map(str::to_owned));
+            let _ = send.send(answer);
+        });
+        let answer = receive.recv_timeout(CALL_TIMEOUT);
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        match answer {
+            Ok(Some(line)) => parse_tool_response(&line),
+            Ok(None) => Err(ParentSinkError::unknown("browser_chat_invalid_response")),
+            Err(_) => Err(ParentSinkError::unknown("browser_chat_timeout")),
+        }
+    }
+}
+
+pub enum AnyBrowserMcp {
+    Http(HttpBrowserMcp),
+    Stdio(StdioBrowserMcp),
+}
+
+impl BrowserMcp for AnyBrowserMcp {
+    fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+        match self {
+            Self::Http(mcp) => mcp.call(tool, args),
+            Self::Stdio(mcp) => mcp.call(tool, args),
+        }
+    }
+}
+
+pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> {
+    let mcp = match (config.stdio_command, config.endpoint, config.token_file) {
+        (Some(command), _, _) => AnyBrowserMcp::Stdio(StdioBrowserMcp {
+            command,
+            client_id: config.client_id,
+        }),
+        (None, endpoint, token_file) => AnyBrowserMcp::Http(HttpBrowserMcp {
+            endpoint: endpoint.unwrap_or_default(),
+            token_file: token_file.unwrap_or_default(),
+            client_id: config.client_id,
+        }),
+    };
+    BrowserChatSender {
+        mcp,
+        routes: config.routes,
+    }
+}
+
 pub struct BrowserChatSender<M> {
     pub mcp: M,
     pub routes: BTreeMap<String, ChatRoute>,
@@ -465,7 +587,7 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
 /// The cloud callback sender every call site uses: the browser chat for routed
 /// sessions, the Claude CLI for the rest.
 pub struct CloudCallbackSender {
-    pub browser: Option<BrowserChatSender<HttpBrowserMcp>>,
+    pub browser: Option<BrowserChatSender<AnyBrowserMcp>>,
     pub cli: ClaudeCliCloudSessionSender,
 }
 
@@ -480,14 +602,7 @@ impl Default for CloudCallbackSender {
                     None
                 }
             })
-            .map(|config| BrowserChatSender {
-                mcp: HttpBrowserMcp {
-                    endpoint: config.endpoint,
-                    token_file: config.token_file,
-                    client_id: config.client_id,
-                },
-                routes: config.routes,
-            });
+            .map(transport);
         Self {
             browser,
             cli: ClaudeCliCloudSessionSender::default(),
@@ -533,6 +648,20 @@ mod tests {
         assert!(parse_config(&ok.replace("https://claude", "http://claude")).is_err());
         assert!(parse_config(r#"{"endpoint":"e","token_file":"/t","routes":{}}"#).is_err());
         assert!(parse_config(&ok.replace("\"L\"", "\"L\",\"extra\":1")).is_err());
+        let stdio = ok.replace(
+            r#""endpoint":"https://b/mcp","token_file":"/t""#,
+            r#""stdio_command":["node","cli.mjs"]"#,
+        );
+        assert!(matches!(
+            transport(parse_config(&stdio).unwrap()).mcp,
+            AnyBrowserMcp::Stdio(_)
+        ));
+        let both = ok.replace(
+            r#""token_file":"/t""#,
+            r#""token_file":"/t","stdio_command":["x"]"#,
+        );
+        assert!(parse_config(&both).is_err());
+        assert!(parse_config(&ok.replace(r#","token_file":"/t""#, "")).is_err());
     }
 
     #[test]
@@ -767,6 +896,44 @@ mod tests {
             sender.send_message("session_b", "m", "k").unwrap_err().code,
             "browser_chat_no_route"
         );
+    }
+
+    #[test]
+    fn stdio_script_handshakes_then_calls_once() {
+        let script = stdio_script("browser_status", &json!({}));
+        let lines: Vec<Value> = script
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["method"], "initialize");
+        assert_eq!(lines[1]["method"], "notifications/initialized");
+        assert_eq!(lines[2]["params"]["name"], "browser_status");
+        assert!(stdio_response(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#).is_none());
+        assert!(stdio_response(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdio_client_reads_the_call_answer_and_passes_the_client_id() {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!("herder-bb-stdio-{}", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ \"$2\" = herder-test ] || exit 3\nread a; read b; read c\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"structuredContent\":{\"typed\":true}}}'\nexec sleep 10\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let client = StdioBrowserMcp {
+            command: vec![script.to_string_lossy().into_owned()],
+            client_id: "herder-test".into(),
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(
+            client.call("browser_type", json!({})).unwrap()["typed"],
+            true
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::fs::remove_file(script).unwrap();
     }
 
     #[test]
