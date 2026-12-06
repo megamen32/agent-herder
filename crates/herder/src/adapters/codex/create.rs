@@ -157,7 +157,9 @@ impl crate::application::scoped_stop::BoundedFreshRootCreate for CodexCreateCont
                         );
                         break;
                     }
-                    crate::application::model_admission::Admission::Unavailable { .. } => break,
+                    crate::application::model_admission::Admission::Unavailable { .. } => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     crate::application::model_admission::Admission::Queued { .. } => {
                         std::thread::sleep(std::time::Duration::from_millis(100));
                     }

@@ -522,7 +522,7 @@ where
                                 std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                             crate::application::model_admission::Admission::Unavailable { .. } => {
-                                return Err(GateError::Unavailable);
+                                std::thread::sleep(std::time::Duration::from_millis(100));
                             }
                         }
                     }
