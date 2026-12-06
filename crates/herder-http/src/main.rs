@@ -32,6 +32,23 @@ use std::{
 };
 use tower_http::services::ServeDir;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sso_owner_subject(principal: &str, configured: Option<String>) -> String {
+    configured.unwrap_or_else(|| principal.to_owned())
+}
+
+#[cfg(test)]
+mod sso_owner_tests {
+    #[test]
+    fn configured_or_principal() {
+        assert_eq!(
+            super::sso_owner_subject("local-owner", Some("roomhacker".into())),
+            "roomhacker"
+        );
+        assert_eq!(super::sso_owner_subject("local-owner", None), "local-owner");
+    }
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> Result<(), &'static str> {
     Err("trusted owner profiles require Linux or macOS")
@@ -124,7 +141,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("--trusted-owner-profile required")?
         .owner
         .clone();
-    oauth.set_owner_subject(owner.principal.clone()).await;
+    oauth
+        .set_owner_subject(sso_owner_subject(
+            &owner.principal,
+            std::env::var("AGENT_HERDER_SSO_OWNER").ok(),
+        ))
+        .await;
     if let Some(path) = issue_token {
         let token = oauth.issue_local_token(&owner.principal).await?;
         write_token_file(&path, &token)?;
