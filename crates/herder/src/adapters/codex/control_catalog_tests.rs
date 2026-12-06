@@ -32,6 +32,8 @@ for line in sys.stdin:
         cursor = params.get("cursor")
         if case == "timeout":
             continue
+        if case == "slow" and cursor is None:
+            time.sleep(3)
         if case == "enabled-paused":
             (home / "refresh-started").touch()
             until = time.monotonic() + 2
@@ -39,6 +41,16 @@ for line in sys.stdin:
                 time.sleep(0.005)
         if case in ("enabled", "enabled-paused"):
             result = {"data": [{"model": "newly-enabled"}], "nextCursor": None}
+        elif case in ("empty", "all-hidden"):
+            rows = [{"model": "hidden", "hidden": True}] if case == "all-hidden" else []
+            result = {"data": rows, "nextCursor": None}
+        elif case in ("effort-enabled", "tier-enabled"):
+            row = {"model": "gpt-6.1-terra"}
+            if case == "effort-enabled":
+                row["supportedReasoningEfforts"] = [{"reasoningEffort": "high"}]
+            else:
+                row["serviceTiers"] = [{"id": "priority"}]
+            result = {"data": [row], "nextCursor": None}
         elif case == "malformed" and cursor == "p2":
             result = {"data": [{"model": ""}], "nextCursor": None}
         elif case == "partial":
@@ -49,6 +61,11 @@ for line in sys.stdin:
             result = {"data": pages.get(cursor, []), "nextCursor": "p2" if cursor is None else None}
     elif method == "thread/read":
         result = {"thread": {"id": params["threadId"], "model": "gpt-6.1-terra"}}
+    elif method == "thread/settings/update":
+        settings = {"model": "gpt-6.1-terra", **params}
+        print(json.dumps({"method": "thread/settings/updated", "params": {
+            "threadId": params["threadId"], "threadSettings": settings}}), flush=True)
+        result = {}
     elif method == "thread/start":
         started += 1
         with (home / "journal").open("a") as journal:
@@ -399,4 +416,109 @@ fn second_review_concurrent_cold_reads_share_one_refresh() {
 #[test]
 fn second_review_expired_snapshot_waits_for_refresh() {
     concurrent_discovery(true);
+}
+
+#[test]
+fn third_review_settings_wait_for_a_three_second_cold_catalog() {
+    let (control, root) = control_with_timeout(Some("slow"), Duration::from_secs(20));
+    let settings = TurnSettings {
+        model: Some("gpt-6.1-terra".into()),
+        ..Default::default()
+    };
+    let result = control.update_defaults("t1", &settings);
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    eprintln!("three-second cold catalog -> {result:?}");
+    assert_eq!(result, Ok(settings));
+}
+
+#[test]
+fn third_review_settings_refresh_before_refusing_new_options() {
+    let results = [
+        (
+            "effort-enabled",
+            TurnSettings {
+                reasoning_effort: Some("high".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "tier-enabled",
+            TurnSettings {
+                service_tier: Some("fast".into()),
+                ..Default::default()
+            },
+        ),
+    ]
+    .map(|(case, requested)| {
+        let (control, root) = control(None);
+        assert!(control.model_in_catalog("gpt-6.1-terra").unwrap());
+        fs::write(root.join("home/case"), case).unwrap();
+        let observed = control.update_defaults("t1", &requested);
+        drop(control);
+        fs::remove_dir_all(&root).unwrap();
+        (case, requested, observed)
+    });
+    for (case, requested, observed) in results {
+        eprintln!("{case} after snapshot -> {observed:?}");
+        let observed = observed.unwrap();
+        assert_eq!(observed.overlay(&requested), observed);
+    }
+}
+
+#[test]
+fn third_review_empty_and_all_hidden_reads_preserve_the_snapshot() {
+    let results = ["empty", "all-hidden"].map(|case| {
+        let (control, root) = control(None);
+        let mut expected = control.catalog.discover("codex");
+        assert_eq!(expected["source"], "live");
+        expected["source"] = json!("cached");
+        control.catalog.age_snapshot(Duration::from_secs(60));
+        fs::write(root.join("home/case"), case).unwrap();
+        let observed = control.catalog.discover("codex");
+        drop(control);
+        fs::remove_dir_all(&root).unwrap();
+        (case, expected, observed)
+    });
+    for (case, expected, observed) in results {
+        eprintln!("{case} after snapshot -> source={}", observed["source"]);
+        assert_eq!(observed, expected, "{case}");
+    }
+}
+
+#[test]
+fn third_review_refresh_outlives_the_initiators_deadline() {
+    let (control, root) = control(Some("enabled-paused"));
+    let (initiator, follower) = std::thread::scope(|scope| {
+        let initiator = scope.spawn(|| {
+            control
+                .catalog
+                .listed_model("newly-enabled", Instant::now() + Duration::from_millis(500))
+        });
+        let until = Instant::now() + Duration::from_secs(2);
+        while !root.join("home/refresh-started").exists() {
+            assert!(Instant::now() < until, "the fake refresh never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let follower = scope.spawn(|| control.catalog.discover("codex"));
+        let initiator = initiator.join().unwrap();
+        fs::write(root.join("home/refresh-release"), "").unwrap();
+        (initiator, follower.join().unwrap())
+    });
+    let reads = journal(&root)
+        .iter()
+        .filter(|line| *line == "rpc model/list")
+        .count();
+    drop(control);
+    fs::remove_dir_all(&root).unwrap();
+
+    eprintln!(
+        "initiator={initiator:?}, follower source={}, reads={reads}",
+        follower["source"]
+    );
+    assert!(initiator.is_err());
+    assert_eq!(follower["source"], "live");
+    assert_eq!(follower["models"], json!(["newly-enabled"]));
+    assert_eq!(reads, 1);
 }

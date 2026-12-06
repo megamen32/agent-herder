@@ -591,14 +591,18 @@ fn codex_mcp_creation_and_discovery_use_last_good_catalog() {
     assert_eq!(created["state"], "created", "{created}");
 
     create["model"] = json!("missing");
-    let refused = call("create", create);
-    assert_eq!(refused["code"], "unsupported_model", "{refused}");
+    let refused = call("create", create.clone());
+    assert_eq!(refused["code"], "model_catalog_unavailable", "{refused}");
 
     let cached = call("discover", discover);
     eprintln!("MCP discover with catalog offline -> source={}, models={}", cached["source"], cached["models"]);
     let mut expected = live;
     expected["source"] = json!("cached");
     assert_eq!(cached, expected);
+
+    fs::remove_file(f.root.join("catalog-offline")).unwrap();
+    let refused = call("create", create);
+    assert_eq!(refused["code"], "unsupported_model", "{refused}");
     let trace = fs::read_to_string(f.root.join("native-trace")).unwrap();
     assert_eq!(trace.lines().filter(|method| *method == "thread/start").count(), 1);
 }

@@ -100,17 +100,28 @@ impl Reader {
             Self::Codex(catalog) => {
                 let catalog = Arc::clone(catalog);
                 let harness = policy.harness.clone();
-                tokio::task::spawn_blocking(move || catalog.discover(&harness))
-                    .await
-                    .unwrap_or_else(|_| {
-                        models::catalog_reply(
-                            &policy.harness,
-                            "unavailable",
-                            Vec::new(),
-                            std::time::SystemTime::now(),
-                            Some("Codex catalog reader is unavailable".into()),
-                        )
-                    })
+                let deadline = tokio::time::Instant::now() + models::MODEL_TIMEOUT;
+                let read = tokio::task::spawn_blocking(move || {
+                    catalog.discover_until(&harness, deadline.into_std())
+                });
+                let cancel_queued_read = read.abort_handle();
+                let unavailable = |reason: &str| {
+                    models::catalog_reply(
+                        &policy.harness,
+                        "unavailable",
+                        Vec::new(),
+                        std::time::SystemTime::now(),
+                        Some(reason.into()),
+                    )
+                };
+                match tokio::time::timeout_at(deadline, read).await {
+                    Ok(Ok(reply)) => reply,
+                    Ok(Err(_)) => unavailable("Codex catalog reader is unavailable"),
+                    Err(_) => {
+                        cancel_queued_read.abort();
+                        unavailable("Model catalog timed out")
+                    }
+                }
             }
             Self::Other(source, cache) => {
                 let label = if matches!(source, Source::Zcode(..) | Source::FastAgent(..)) {

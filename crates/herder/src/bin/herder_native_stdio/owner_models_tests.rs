@@ -104,7 +104,10 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
         let _busy = messages.lock().unwrap();
         let _ = held.recv();
     });
-    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(instance)));
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(
+        instance,
+        Duration::from_secs(20),
+    )));
 
     let began = Instant::now();
     let value = tokio::time::timeout(Duration::from_secs(10), discover(&models, &policy))
@@ -135,7 +138,10 @@ async fn discover_models_does_not_wait_for_the_shared_message_reader() {
 async fn an_unreadable_catalog_is_reported_with_its_reason() {
     let (mut instance, policy, root) = fixture();
     instance.code_home = root.join("missing");
-    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(instance)));
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(
+        instance,
+        Duration::from_secs(20),
+    )));
     let value = discover(&models, &policy).await;
     let _ = std::fs::remove_dir_all(&root);
     eprintln!("unreadable: {value}");
@@ -150,7 +156,10 @@ async fn an_unreadable_catalog_is_reported_with_its_reason() {
 #[tokio::test]
 async fn discover_returns_the_same_snapshot_after_failure_and_timeout() {
     let (instance, policy, root) = fixture();
-    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(instance)));
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(
+        instance,
+        Duration::from_secs(20),
+    )));
     let live = discover(&models, &policy).await;
     assert_eq!(live["source"], "live");
     assert_eq!(live["defaultModel"], "gpt-6.2-astra");
@@ -168,4 +177,45 @@ async fn discover_returns_the_same_snapshot_after_failure_and_timeout() {
     }
     drop(models);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn third_review_discovery_deadline_includes_blocking_queue_time() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    let (instance, policy, root) = fixture();
+    let models = Reader::Codex(Arc::new(CodexModelCatalog::new(
+        instance,
+        Duration::from_secs(20),
+    )));
+
+    let (elapsed, result) = runtime.block_on(async {
+        assert_eq!(discover(&models, &policy).await["source"], "live");
+        let (started, occupied) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            started.send(()).unwrap();
+            let _ = held.recv();
+        });
+        occupied.await.unwrap();
+
+        let began = Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_millis(2750), discover(&models, &policy)).await;
+        let elapsed = began.elapsed();
+        drop(release);
+        blocker.await.unwrap();
+        (elapsed, result)
+    });
+    drop(runtime);
+    drop(models);
+    std::fs::remove_dir_all(&root).unwrap();
+
+    eprintln!("warm discovery with a saturated pool -> {result:?} after {elapsed:?}");
+    let result = result.expect("discovery must answer on its own 2.5-second deadline");
+    assert_eq!(result["source"], "unavailable");
+    assert_eq!(result["error"], "Model catalog timed out");
 }

@@ -38,7 +38,7 @@ pub(crate) use recovery::autopilot::{SemanticBaseline, SemanticTurn};
 #[path = "control_catalog_tests.rs"]
 mod catalog_tests;
 
-fn check_listed_model(catalog: &CodexModelCatalog, model: &str) -> Result<(), SubmitError> {
+fn check_listed_model(catalog: &Arc<CodexModelCatalog>, model: &str) -> Result<(), SubmitError> {
     match catalog.listed_model(model, Instant::now() + MODEL_TIMEOUT) {
         Ok(Some(_)) => Ok(()),
         Ok(None) => Err(SubmitError::DefinitelyNotSent {
@@ -181,7 +181,7 @@ impl CodexControl {
         }
         let connection = Self::connect(&process, timeout)?;
         Ok(Self {
-            catalog: Arc::new(CodexModelCatalog::new(process.clone())),
+            catalog: Arc::new(CodexModelCatalog::new(process.clone(), timeout)),
             instance,
             process,
             timeout,

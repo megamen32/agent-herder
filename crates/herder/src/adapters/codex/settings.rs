@@ -7,6 +7,19 @@ fn refusal(code: &str) -> Value {
     json!({"code":code,"effect":"none"})
 }
 
+fn advertises_fast_tier(info: &Value) -> bool {
+    info["serviceTiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|v| matches!(v["id"].as_str(), Some("fast" | "priority")))
+        || info["additionalSpeedTiers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| matches!(v.as_str(), Some("fast" | "priority")))
+}
+
 impl CodexControl {
     pub fn current_settings(&self, target: &SessionAddress) -> Result<TurnSettings, SubmitError> {
         let refuse = || SubmitError::DefinitelyNotSent {
@@ -120,9 +133,30 @@ impl CodexControl {
             .as_deref()
             .or_else(|| read["thread"]["model"].as_str())
             .ok_or_else(|| refusal("current_model_unavailable"))?;
+        let validate_options = |info: &Value| {
+            if let Some(effort) = &settings.reasoning_effort {
+                let allowed: Vec<_> = info["supportedReasoningEfforts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|row| row["reasoningEffort"].as_str())
+                    .collect();
+                if !allowed.contains(&effort.as_str()) {
+                    return Err(
+                        json!({"code":"unsupported_effort","model":model,"allowed":allowed,"effect":"none"}),
+                    );
+                }
+            }
+            match settings.service_tier.as_deref() {
+                None => Ok(None),
+                Some("normal") => Ok(Some("default")),
+                Some("fast") if advertises_fast_tier(info) => Ok(Some("fast")),
+                _ => Err(refusal("unsupported_service_tier")),
+            }
+        };
         let info = self
             .catalog
-            .listed_model(model, deadline.min(Instant::now() + MODEL_TIMEOUT))
+            .listed_model_matching(model, deadline, |info| validate_options(info).is_ok())
             .map_err(|error| {
                 refusal(match error.as_ref() {
                     CodexReadError::Rpc(RpcError::MalformedResponse { .. }) => {
@@ -132,40 +166,16 @@ impl CodexControl {
                 })
             })?
             .ok_or_else(|| refusal("unsupported_model"))?;
+        let tier = validate_options(&info)?;
         let mut params = json!({"threadId":thread});
         if let Some(model) = &settings.model {
             params["model"] = json!(model);
         }
         if let Some(effort) = &settings.reasoning_effort {
-            let allowed: Vec<_> = info["supportedReasoningEfforts"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|row| row["reasoningEffort"].as_str())
-                .collect();
-            if !allowed.contains(&effort.as_str()) {
-                return Err(
-                    json!({"code":"unsupported_effort","model":model,"allowed":allowed,"effect":"none"}),
-                );
-            }
             params["effort"] = json!(effort);
         }
-        if let Some(tier) = &settings.service_tier {
-            let advertised = info["serviceTiers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|v| matches!(v["id"].as_str(), Some("fast" | "priority")))
-                || info["additionalSpeedTiers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|v| matches!(v.as_str(), Some("fast" | "priority")));
-            params["serviceTier"] = match tier.as_str() {
-                "normal" => json!("default"),
-                "fast" if advertised => json!("fast"),
-                _ => return Err(refusal("unsupported_service_tier")),
-            };
+        if let Some(tier) = tier {
+            params["serviceTier"] = json!(tier);
         }
         let unknown = || json!({"code":"settings_update_unconfirmed","effect":"unknown"});
         if remaining().is_zero() {
