@@ -1991,7 +1991,16 @@ impl ApplicationPort for WorkflowApplication {
                     .workflows
                     .list()
                     .ok()
-                    .map(|workflows| CallToolResult::structured(json!({"workflows": workflows})))
+                    // Names only: sources are tens of KB and `get` returns one.
+                    .map(|workflows| {
+                        let rows: Vec<Value> = workflows
+                            .iter()
+                            .map(|w| {
+                                json!({"name": w.name, "triggers": w.triggers, "builtin": w.builtin, "source_bytes": w.source.len()})
+                            })
+                            .collect();
+                        CallToolResult::structured(json!({"workflows": rows, "hint": "workflow get {name} returns the source"}))
+                    })
                     .or(Some(Self::error("workflow_store_unavailable"))),
                 catalog::Request::Workflow(catalog::Workflow::Get { name, .. }) => self
                     .workflows
@@ -2979,11 +2988,7 @@ mod tests {
             .find(|workflow| workflow["name"] == "example.api")
             .expect("builtin API reference is listed");
         assert_eq!(api["builtin"], json!(true));
-        let reference = api["source"].as_str().unwrap();
-        assert!(
-            reference.contains(FACADE_DTS),
-            "reference drifted from the facade"
-        );
+        assert!(api.get("source").is_none(), "list stays small");
         let got = application
             .call(
                 &principal(),
@@ -2995,6 +3000,12 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(got.is_error, Some(true));
+        let got = got.structured_content.unwrap();
+        let reference = got["workflow"]["source"].as_str().unwrap();
+        assert!(
+            reference.contains(FACADE_DTS),
+            "reference drifted from the facade"
+        );
         assert!(
             validate_source(reference).is_ok(),
             "reference must compile against the facade"
