@@ -388,9 +388,6 @@ where
                     "Select the model supported by the owner binding.",
                 ));
             }
-            if let Some(result) = self.check_model(model.as_deref()) {
-                return Some(result);
-            }
             if reasoning_effort.as_deref().is_some_and(|s| {
                 owner.is_none()
                     || !matches!(
@@ -455,6 +452,9 @@ where
                     })));
                 }
             };
+            if let Some(result) = self.check_model(options.model.as_deref()) {
+                return Some(result);
+            }
             let attachments = attachments.unwrap_or_default();
             if prompt.is_empty() && attachments.is_empty() {
                 return Some(input_error(
