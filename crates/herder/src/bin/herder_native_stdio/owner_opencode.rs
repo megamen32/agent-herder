@@ -915,6 +915,12 @@ pub fn build_with_registry(
         policy.clone(),
         adapter.clone(),
     ));
+    let workflow_jobs = Arc::new(JobRegistry::open(JobRegistry::owner_path(
+        &policy.db,
+        &policy.principal.0,
+        &instance.node.0,
+        &instance.instance_id,
+    ))?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -927,6 +933,7 @@ pub fn build_with_registry(
             reconciler.clone(),
             policy.clone(),
         )
+        .with_workflow_jobs(Some(workflow_jobs))
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, adapter.clone()),
     );

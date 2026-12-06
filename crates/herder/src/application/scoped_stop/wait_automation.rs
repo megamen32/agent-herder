@@ -1269,7 +1269,12 @@ impl WaitAutomationApplication {
             return;
         };
         for rule in rules {
-            let _ = self.reconcile_rule(identity, &rule).await;
+            if let Err(reason) = self.reconcile_rule(identity, &rule).await {
+                eprintln!(
+                    "wait rule reconciliation failed: rule_ref={} reason={reason}",
+                    rule.rule_ref
+                );
+            }
         }
     }
     fn change(
