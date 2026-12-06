@@ -236,8 +236,8 @@ function aliasesNamed(aliases: Record<string, string>, modelIds: readonly string
 /**
  * One entry of the live OpenCode model catalog.
  *
- * `id` is the key OpenCode accepts (`omniroute/minimax/minimax-m4`),
- * `modelId` is the gateway id behind it (`minimax-combo-m4`). The route-proof
+ * `id` is the key OpenCode accepts (`omniroute/minimax/minimax-m3.1-flash`),
+ * `modelId` is the gateway id behind it (`minimax-combo-m3.1`). The route-proof
  * gate verifies the gateway spelling, OpenCode dispatches the key.
  */
 export interface OpenCodeCatalogModel {
@@ -247,9 +247,9 @@ export interface OpenCodeCatalogModel {
 }
 
 export interface OpenCodeDispatchableModel {
-  /** The id the caller asked for, e.g. `omniroute/minimax-combo-m4`. */
+  /** The id the caller asked for, e.g. `omniroute/minimax-combo-m3.1`. */
   requested: string;
-  /** The id OpenCode can dispatch, e.g. `omniroute/minimax/minimax-m4`. */
+  /** The id OpenCode can dispatch, e.g. `omniroute/minimax/minimax-m3.1-flash`. */
   dispatchable: string;
   /** The native route the request names. */
   nativeRoute: string;
@@ -644,7 +644,7 @@ export class OpenCodeAdapter implements HarnessAdapter {
    *
    * The route-proof gate verifies the native route (`omniroute/<native-id>`),
    * while OpenCode only accepts the key from its own live catalog
-   * (`omniroute/minimax/minimax-m4`). Handing OpenCode the native id
+   * (`omniroute/minimax/minimax-m3.1-flash`). Handing OpenCode the native id
    * fails there with an opaque "Model unavailable", so the route spelling is
    * translated here, on the way to OpenCode. The gate keeps proving the
    * native route, unchanged.

@@ -31,7 +31,7 @@ describe('NoticePlace V1 launch consumer seam', () => {
       expect(request.cwd).toBe(input.cwd);
       expect(request.message).toBe(input.message);
       expect(request.operationId).toBe(input.operationId);
-      expect(request.model).toBe('minimax-coding-plan/minimax-m4');
+      expect(request.model).toBe('minimax-coding-plan/MiniMax-M3.1-Flash');
       expect(request.harness).toBe('opencode');
       expect(request[NOTICEPLACE_HEALTH_AUTHORIZED]).toBe(true);
     }

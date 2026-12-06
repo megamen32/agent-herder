@@ -6,7 +6,7 @@ import { AutopilotSessionStore, type NoticeAttempt } from "../autopilot/session-
 import { parseNoticeIncident, type NoticeIncidentBinding } from "../autopilot/notice-incident.js";
 import type { HerderJobRegistry } from "../herder-jobs.js";
 
-export const V1_NOTICEPLACE_ROUTE = { provider: "minimax-coding-plan", model: "minimax-m4" } as const;
+export const V1_NOTICEPLACE_ROUTE = { provider: "minimax-coding-plan", model: "MiniMax-M3.1-Flash" } as const;
 const MODEL = `${V1_NOTICEPLACE_ROUTE.provider}/${V1_NOTICEPLACE_ROUTE.model}`;
 
 /** Supplied by the existing event stream, never synthesized from a timer. */

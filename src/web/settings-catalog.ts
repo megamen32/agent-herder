@@ -325,7 +325,7 @@ export const DEFAULT_PROFILES: readonly SettingsProfile[] = [
     action: "Среда opencode через комбо-модель.",
     scope: { kind: "mesh" },
     harness: "opencode",
-    model: "omniroute/minimax-combo-m4",
+    model: "omniroute/minimax-combo-m3.1",
   },
 ];
 
