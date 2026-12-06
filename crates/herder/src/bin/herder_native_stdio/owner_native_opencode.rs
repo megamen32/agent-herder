@@ -9,7 +9,7 @@ use super::{owner_opencode::BoundOwner, owner_policy::OwnerPolicy, scoped_profil
 use herder::{
     adapters::opencode::{
         connection::{OpenCodeAuth, OpenCodeConnection},
-        control::{InterruptOutcome, OpenCodeSessionControl},
+        control::{InterruptOutcome, OpenCodeSessionControl, WAIT_WAKE_PREFIX},
         create::OpenCodeCreateControl,
         read::{OpenCodeSessionMessages, OpenCodeSessionReader},
     },
@@ -102,6 +102,10 @@ impl BoundedNativeHandoff for NativeControl {
         key: &RequestKey,
     ) -> Result<Admission, herder::domain::adapter::SubmitError> {
         // Scoped delivery invokes this synchronous handoff inside its snapshot runtime.
+        // The gate has already checked the durable wait and its target.
+        if key.0.starts_with(WAIT_WAKE_PREFIX) {
+            return thread_block_on(self.control.submit_wait_wake(plan, message, key));
+        }
         thread_block_on(self.control.submit(plan, message, key))
     }
 }
@@ -364,7 +368,7 @@ impl NativeSessionReader for NativeReader {
         target: &SessionAddress,
         key: &RequestKey,
     ) -> Result<Option<NativeReceipt>, ReadError> {
-        if !key.0.starts_with("opencode-recovery:") {
+        if !key.0.starts_with("opencode-recovery:") && !key.0.starts_with(WAIT_WAKE_PREFIX) {
             return Ok(None);
         }
         self.recovery.recover_recovery_admission(target, key).await
@@ -715,6 +719,7 @@ pub async fn build(
         .unwrap_or_else(|| "opencode".into());
     let auth = password.map(|password| OpenCodeAuth::new(username, password));
     let connection = OpenCodeConnection::open(instance.clone(), &profile, auth).await?;
+    let automatic_continuation = connection.api().has_synthetic_queue;
     let control = Arc::new(NativeControl {
         create: OpenCodeCreateControl::new(connection.clone()),
         control: OpenCodeSessionControl::new(connection.clone()),
@@ -766,7 +771,7 @@ pub async fn build(
         .with_delivery_mode(SendMode::Queue)
         .map_err(|_| "invalid OpenCode delivery mode")?
         .with_policy(policy.clone())
-        .with_automatic_continuation(true),
+        .with_automatic_continuation(false),
     );
     let create = Arc::new(
         ScopedCreateApplication::new(
@@ -812,7 +817,7 @@ pub async fn build(
             policy.clone(),
         )
         .with_workflow_jobs(Some(workflow_jobs))
-        .with_automatic_continuation(true)
+        .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, control.clone()),
     );
     let session_recovery = profile.map(|profile| {

@@ -22,6 +22,7 @@ pub enum InterruptOutcome {
 
 use super::connection::{OpenCodeConnection, OpenCodeRequestFailure};
 
+pub const WAIT_WAKE_PREFIX: &str = "wait-wake:";
 const MAX_REQUEST_KEY_BYTES: usize = 4096;
 const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 

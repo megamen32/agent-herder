@@ -1027,6 +1027,81 @@ fn check_unmapped_recovery_fences(child: &mut std::process::Child, harness: &str
 }
 
 #[test]
+fn native_opencode_wait_register_wakes_one_turn() {
+    use serde_json::json;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::Child,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let f = Fixture::new();
+    let mut server = Server(
+        Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/opencode_recovery_listing.py"
+            ))
+            .current_dir(&f.root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    fs::write(&f.profile, json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
+        "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
+        "ahap_base_url":format!("http://127.0.0.1:{}", port.trim()),
+        "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":"ses_Interrupted"}
+    }}).to_string()).unwrap();
+
+    let mut owner = Server(launch_recovery_owner(&f));
+    let mut output = BufReader::new(owner.0.stdout.take().unwrap());
+    let mut call = |id, name, args: serde_json::Value| {
+        let input = owner.0.stdin.as_mut().unwrap();
+        writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"_meta":recovery_client_meta(),"name":name,"arguments":args}})).unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        response["result"]["structuredContent"].clone()
+    };
+    let session = call(1, "session", json!({"action":"register","instance_ref":"native-opencode",
+        "native_session_id":"ses_Interrupted","request_key":"register-fixture"}));
+    let wait = call(2, "wait", json!({"action":"register","session_ref":session["session_ref"],
+        "request_key":"wait-fixture","kind":{"kind":"timer","delay_ms":100},"wake_message":"continue once"}));
+    assert_eq!(wait["status"], "armed", "{wait}");
+
+    let path = f.root.join("wake-turns");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !path.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(30));
+    }
+    // Let the driver sweep again to catch a repeated handoff.
+    thread::sleep(Duration::from_millis(2100));
+    let turns = fs::read_to_string(path).unwrap_or_default();
+    println!("wait.register={} fixture_turns={} target=ses_Interrupted inputs={:?}",
+        wait["status"].as_str().unwrap(), turns.lines().count(), turns.lines().collect::<Vec<_>>());
+    assert_eq!(turns, "ses_Interrupted synthetic-queue\n");
+    drop(owner.0.stdin.take());
+    assert!(owner.0.wait().unwrap().success());
+}
+
+#[test]
 fn native_opencode_owner_discovers_and_recovers_an_unregistered_session_once() {
     use serde_json::json;
     use std::{

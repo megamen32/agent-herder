@@ -85,6 +85,7 @@ pub struct OpenCodeApiDescription {
     pub has_session_list: bool,
     pub has_session_create: bool,
     pub has_event_stream: bool,
+    pub has_synthetic_queue: bool,
 }
 
 /// HTTP client and native identity for exactly one configured instance.
@@ -182,6 +183,7 @@ impl OpenCodeConnection {
                 has_session_list: false,
                 has_session_create: false,
                 has_event_stream: false,
+                has_synthetic_queue: false,
             },
         };
 
@@ -223,6 +225,7 @@ impl OpenCodeConnection {
             has_session_list: has_route("/api/session", "get"),
             has_session_create: has_route("/api/session", "post"),
             has_event_stream: has_route("/api/event", "get"),
+            has_synthetic_queue: has_route("/api/session/{sessionID}/synthetic", "post"),
         };
         if !api.has_session_list
             || require_mutation_routes && (!api.has_session_create || !api.has_event_stream)

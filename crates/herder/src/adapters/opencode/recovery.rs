@@ -13,14 +13,14 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 
 use crate::domain::{
-    adapter::{Admission, NativeReceipt, ReadError, RequestKey, SubmitError},
+    adapter::{Admission, DispatchPlan, NativeReceipt, ReadError, RequestKey, SendMode, SubmitError},
     address::SessionAddress,
     recovery::{RecoveryBoundary, RecoveryFailure, RecoveryPermit, RecoveryRoute},
 };
 
 use super::{
-    MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, definitely_not_sent,
-    outcome_unknown, valid_message_id,
+    MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, WAIT_WAKE_PREFIX,
+    definitely_not_sent, outcome_unknown, valid_message_id,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -224,9 +224,42 @@ impl OpenCodeSessionControl {
             ));
         }
 
+        self.submit_synthetic(target, message, key, id, deadline).await
+    }
+
+    /// Admit a scoped wait through the synthetic queue, bypassing user prompt hooks.
+    pub async fn submit_wait_wake(
+        &self,
+        plan: DispatchPlan,
+        message: &str,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        if plan.mode != SendMode::Queue || !self.connection().api().has_synthetic_queue {
+            return Err(definitely_not_sent("OpenCode wait wake requires synthetic queue"));
+        }
+        if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
+            return Err(definitely_not_sent("invalid OpenCode wait wake input"));
+        }
+        let target = &plan.target;
+        self.check_recovery_target(target).map_err(read_refusal)?;
+        let id = recovery_id(&target.native_session_id, &key.0)
+            .ok_or_else(|| definitely_not_sent("invalid OpenCode wait wake request key"))?;
+        self.submit_synthetic(target, message, key, id, self.recovery_deadline())
+            .await
+    }
+
+    async fn submit_synthetic(
+        &self,
+        target: &SessionAddress,
+        message: &str,
+        key: &RequestKey,
+        id: String,
+        deadline: Instant,
+    ) -> Result<Admission, SubmitError> {
+        let sid = target.native_session_id.as_str();
         let request = self
             .connection()
-            .request(READ_ID, Method::POST, &format!("{base}/synthetic"))
+            .request(READ_ID, Method::POST, &format!("{}/synthetic", session_path(sid)))
             .map_err(|_| definitely_not_sent("could not build OpenCode synthetic input"))?
             .json(&json!({
                 "id": id,
@@ -747,7 +780,10 @@ fn valid_model_component(value: &str) -> bool {
 }
 
 fn recovery_id(sid: &str, key: &str) -> Option<String> {
-    if key.len() > MAX_REQUEST_KEY_BYTES || key.strip_prefix(KEY_PREFIX)?.trim().is_empty() {
+    let suffix = key
+        .strip_prefix(KEY_PREFIX)
+        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))?;
+    if key.len() > MAX_REQUEST_KEY_BYTES || suffix.trim().is_empty() {
         return None;
     }
     let encoded = serde_json::to_vec(&["herder-opencode-synthetic-queue-v1", sid, key]).ok()?;

@@ -34,7 +34,8 @@ class Handler(BaseHTTPRequestHandler):
         path, query = urlsplit(self.path).path, parse_qs(urlsplit(self.path).query)
         if path == "/openapi.json":
             return self.reply({"openapi": "3.1.0", "paths": {
-                "/api/session": {"get": {}, "post": {}}, "/api/event": {"get": {}}}})
+                "/api/session": {"get": {}, "post": {}}, "/api/event": {"get": {}},
+                "/api/session/{sessionID}/synthetic": {"post": {}}}})
         if path == "/api/session":
             assert query["limit"] == ["32"]
             if "cursor" not in query:
@@ -65,8 +66,15 @@ class Handler(BaseHTTPRequestHandler):
         self.reply({}, 404)
 
     def do_POST(self):
-        assert self.path == base + "/synthetic"
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == base + "/prompt":
+            # Model the observed Hindsight hook turn before the queued user turn.
+            with open("wake-turns", "a") as out:
+                print(session_id, "hindsight", file=out)
+                print(session_id, "queued-user", file=out)
+            return self.reply({"data": {"id": "msg_Queued", "sessionID": session_id,
+                                        "delivery": body["delivery"]}})
+        assert self.path == base + "/synthetic"
         assert body["resume"] and body["delivery"] == "queue"
         row = {"id": body["id"], "sessionID": session_id, "time": {"created": started + 30},
                "type": "synthetic", "delivery": "queue",
@@ -74,6 +82,9 @@ class Handler(BaseHTTPRequestHandler):
         inbox.append(row)
         with open("native-sends", "a") as out:
             print(body["metadata"]["agentHerderInputId"], file=out)
+        if body["metadata"]["agentHerderInputId"].startswith("wait-wake:"):
+            with open("wake-turns", "a") as out:
+                print(session_id, "synthetic-queue", file=out)
         self.reply({"data": row})
 
 
