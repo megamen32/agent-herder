@@ -124,8 +124,8 @@ impl ApplicationPort for App {
                 });
             }
             if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
-                if self.messages.is_none() && result.is_error != Some(true) {
-                    if let Some(mut data) = result.structured_content.take() {
+                if self.messages.is_none() && result.is_error != Some(true)
+                    && let Some(mut data) = result.structured_content.take() {
                         for field in ["instances"] {
                             if let Some(rows) = data[field].as_array_mut() {
                                 for row in rows {
@@ -136,7 +136,6 @@ impl ApplicationPort for App {
                         }
                         return Some(CallToolResult::structured(data));
                     }
-                }
                 return Some(result);
             }
             if let catalog::Request::Export(catalog::Export::Export { session_ref, .. }) = &request

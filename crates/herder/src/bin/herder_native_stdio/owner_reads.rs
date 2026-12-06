@@ -621,11 +621,10 @@ pub(super) fn handle(
             let observed = observe(&corpus, native)?;
             let mut paths = Vec::new();
             for path in observed.values().filter_map(project) {
-                if let Some(path) = registration::canonical_nested_workspace_path(path) {
-                    if !paths.contains(&path) {
+                if let Some(path) = registration::canonical_nested_workspace_path(path)
+                    && !paths.contains(&path) {
                         paths.push(path);
                     }
-                }
             }
             paths.sort();
             if paths.is_empty() {
@@ -1142,11 +1141,10 @@ pub(super) async fn native_opencode_registered_list(
                     "id":id, "harness":"opencode", "cwd":session.directory, "status":status,
                     "hostId":instance.node.0, "parentThreadId":session.parent_session_id, "needsPermission":session.needs_permission.unwrap_or(false)
                 });
-                if session.time.updated.is_finite() && session.time.updated >= 0.0 {
-                    if let Some(updated) = chrono::DateTime::from_timestamp_millis(session.time.updated as i64) {
+                if session.time.updated.is_finite() && session.time.updated >= 0.0
+                    && let Some(updated) = chrono::DateTime::from_timestamp_millis(session.time.updated as i64) {
                         row["lastActivity"] = json!(updated.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
                     }
-                }
                 if let Some(model) = session.model {
                     row["model"] = json!(model);
                 }
@@ -1472,7 +1470,7 @@ fn validate_raw(raw: &Value) -> ReadResult<()> {
 }
 
 fn valid_base64(s: &str) -> bool {
-    if s.len() % 4 != 0 {
+    if !s.len().is_multiple_of(4) {
         return false;
     }
     let bytes = s.as_bytes();

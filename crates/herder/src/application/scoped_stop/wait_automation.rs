@@ -1754,11 +1754,10 @@ fn reject_cycle(
         if session == target {
             return Err("wait_dependency_cycle");
         }
-        if seen.insert(session.clone()) {
-            if let Some(next) = graph.get(&session) {
+        if seen.insert(session.clone())
+            && let Some(next) = graph.get(&session) {
                 pending.extend(next.iter().cloned());
             }
-        }
     }
     Ok(())
 }

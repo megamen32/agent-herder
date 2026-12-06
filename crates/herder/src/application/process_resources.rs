@@ -120,19 +120,17 @@ impl ProcessResourceApplication {
             purpose,
             expires_at,
         } = &operation
-        {
-            if !Path::new(worktree).is_absolute()
+            && (!Path::new(worktree).is_absolute()
                 || [worktree.as_str(), scope.as_str(), purpose.as_str()]
                     .iter()
                     .any(|v| v.is_empty() || v.len() > 4096)
-                || claim::parse_expiry_seconds(expires_at)? <= claim::now_seconds()?
+                || claim::parse_expiry_seconds(expires_at)? <= claim::now_seconds()?)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "declaration needs an absolute worktree, scope, purpose and future expiry",
                 ));
             }
-        }
         let guard = match OpenOptions::new()
             .read(true)
             .write(true)

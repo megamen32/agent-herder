@@ -331,16 +331,14 @@ fn validate_userio_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     }
     let browser_scope = get("AHAP_BROWSER_ACCOUNT_SCOPE");
     let userio_scope = get("AHAP_USERIO_ACCOUNT_SCOPE");
-    if let Some(scope) = browser_scope {
-        if !valid_sha256_scope(scope) {
+    if let Some(scope) = browser_scope
+        && !valid_sha256_scope(scope) {
             return Err(invalid_browser_binding());
         }
-    }
-    if let Some(scope) = userio_scope {
-        if !valid_sha256_scope(scope) || browser_scope.is_some_and(|other| other != scope) {
+    if let Some(scope) = userio_scope
+        && (!valid_sha256_scope(scope) || browser_scope.is_some_and(|other| other != scope)) {
             return Err(invalid_browser_binding());
         }
-    }
     if browser_scope.is_none() && userio_scope.is_none() {
         return Err(invalid_browser_binding());
     }

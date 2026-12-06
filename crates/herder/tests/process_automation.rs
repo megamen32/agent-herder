@@ -301,8 +301,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(store) = ExecutionStore::open(&self.config.execution_root, &self.config.node_ref)
-        {
-            if let Ok(entries) = fs::read_dir(&self.config.execution_root) {
+            && let Ok(entries) = fs::read_dir(&self.config.execution_root) {
                 let references: Vec<_> = entries
                     .filter_map(Result::ok)
                     .filter_map(|entry| entry.file_name().into_string().ok())
@@ -320,7 +319,6 @@ impl Drop for Fixture {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
-        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }

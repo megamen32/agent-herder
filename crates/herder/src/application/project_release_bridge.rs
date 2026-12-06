@@ -87,16 +87,15 @@ impl ReleaseOwner {
                 return Err(invalid());
             }
         }
-        if let Some(process) = &self.process {
-            if process.pid <= 1
+        if let Some(process) = &self.process
+            && (process.pid <= 1
                 || process.boot_id.is_empty()
                 || process.boot_id.len() > 256
                 || process.boot_id.chars().any(char::is_control)
-                || process.start_ticks == 0
+                || process.start_ticks == 0)
             {
                 return Err(invalid());
             }
-        }
         Ok(())
     }
 }
@@ -304,7 +303,7 @@ impl Bridge {
             return Err(config_error());
         }
         canonical_path(&ledger.canonical.bridge).map_err(|_| config_error())?;
-        let binary_meta = fs::metadata(&executable).map_err(|_| config_error())?;
+        let binary_meta = fs::metadata(executable).map_err(|_| config_error())?;
         if !binary_meta.is_file()
             || binary_meta.uid() != unsafe { libc::geteuid() }
             || binary_meta.mode() & 0o022 != 0
@@ -717,11 +716,9 @@ impl Bridge {
         if let Some(binding) =
             claim::read_execution_binding(&self.authority, &mapping.resource_ref, AUTH)
                 .map_err(unavailable)?
-        {
-            if binding.resolved_receipt.is_none() && !self.stale_binding_recoverable(mapping)? {
+            && binding.resolved_receipt.is_none() && !self.stale_binding_recoverable(mapping)? {
                 return Ok(true);
             }
-        }
         self.execution_lock_held(mapping)
     }
 

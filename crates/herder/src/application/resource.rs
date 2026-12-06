@@ -22,13 +22,12 @@ pub fn get(
     authority: &StorageAuthority,
     resource_ref: &ResourceRef,
 ) -> Result<ResourceDescriptor, ResourceReadError> {
-    if !identity
+    if identity
         .authorize(
             grants,
             &PrivateResource::Resource(resource_ref.0.clone()),
             Action::Read,
-        )
-        .is_ok()
+        ).is_err()
     {
         return Err(ResourceReadError::Unauthorized);
     }

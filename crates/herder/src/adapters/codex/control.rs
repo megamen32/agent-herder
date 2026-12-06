@@ -219,7 +219,7 @@ impl CodexControl {
                 expected: expected_profile.clone(),
                 observed: "initialize omitted codexHome".into(),
             })?;
-        if PathBuf::from(observed) != expected_profile {
+        if *observed != expected_profile {
             return Err(CodexControlOpenError::ProfileMismatch {
                 expected: expected_profile,
                 observed: observed.to_owned(),

@@ -15,15 +15,14 @@ pub fn read(path: &Path) -> Value {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return json!({"enabled":true}),
         Err(_) => None,
     };
-    if let Some(doc) = data.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-        if let Some(enabled) = doc["enabled"].as_bool() {
+    if let Some(doc) = data.and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        && let Some(enabled) = doc["enabled"].as_bool() {
             let mut view = json!({"enabled":enabled});
             if let Some(at) = doc["updatedAt"].as_str() {
                 view["updatedAt"] = json!(at);
             }
             return view;
         }
-    }
     json!({"enabled":false,"reason":"Настройка индексации недоступна; новые записи приостановлены."})
 }
 

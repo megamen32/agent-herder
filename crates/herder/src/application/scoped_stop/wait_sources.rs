@@ -148,15 +148,15 @@ impl DependencySource {
             let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
             let mut stmt=writer.connection().prepare("SELECT session_ref FROM session_bindings WHERE node_ref=?1 AND instance_id=?2 AND native_session_id=?3")
                 .map_err(|_|"store_unavailable")?;
-            let rows = stmt
+
+            stmt
                 .query_map(
                     rusqlite::params![self.instance.node.0, self.instance.instance_id, native],
                     |r| r.get::<_, String>(0),
                 )
                 .map_err(|_| "store_unavailable")?
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| "store_unavailable")?;
-            rows
+                .map_err(|_| "store_unavailable")?
         };
         match rows.as_slice() {
             [] => Ok(None),
@@ -428,11 +428,10 @@ impl DependencyRegistry {
             }
             let gate = source.gate_identity()?;
             let anchor = (&source.authority.db, &source.authority.generation);
-            if let Some(existing) = gates.insert(gate, anchor) {
-                if existing != anchor {
+            if let Some(existing) = gates.insert(gate, anchor)
+                && existing != anchor {
                     return Err("ambiguous_authority_gate");
                 }
-            }
         }
         self.sources
             .set(sources)

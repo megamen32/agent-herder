@@ -446,8 +446,7 @@ impl ApplicationPort for App {
                         }
                         if let (Some(base), Some(extra)) =
                             (&mut result.structured_content, extra.structured_content)
-                        {
-                            if let (Some(rows), Some(add)) = (
+                            && let (Some(rows), Some(add)) = (
                                 base.get_mut("rules")
                                     .and_then(serde_json::Value::as_array_mut),
                                 extra.get("rules").and_then(serde_json::Value::as_array),
@@ -475,7 +474,6 @@ impl ApplicationPort for App {
                                         && process_complete
                                 );
                             }
-                        }
                     }
                     let extra = self.waits.call(identity, request).await?;
                     if extra.is_error == Some(true) {
@@ -483,31 +481,27 @@ impl ApplicationPort for App {
                     }
                     if let (Some(base), Some(extra)) =
                         (&mut result.structured_content, extra.structured_content)
-                    {
-                        if let (Some(rows), Some(add)) = (
+                        && let (Some(rows), Some(add)) = (
                             base.get_mut("rules")
                                 .and_then(serde_json::Value::as_array_mut),
                             extra.get("rules").and_then(serde_json::Value::as_array),
                         ) {
                             rows.extend(add.iter().cloned());
                         }
-                    }
                 }
-                if result.is_error != Some(true) {
-                    if let Some(value) = result.structured_content.take() {
+                if result.is_error != Some(true)
+                    && let Some(value) = result.structured_content.take() {
                         return Some(rmcp::model::CallToolResult::structured(value));
                     }
-                }
                 return Some(result);
             }
             if let Some(result) = self.waits.call(identity, request.clone()).await {
                 return Some(result);
             }
-            if let Some(process) = &self.process {
-                if let Some(result) = process.call(identity, request.clone()).await {
+            if let Some(process) = &self.process
+                && let Some(result) = process.call(identity, request.clone()).await {
                     return Some(result);
                 }
-            }
             if matches!(&request, catalog::Request::Resource(_)) {
                 return match &self.resources {
                     Some(resources) => resources.call(identity, request).await,

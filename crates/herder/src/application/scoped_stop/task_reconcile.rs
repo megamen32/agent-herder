@@ -203,11 +203,10 @@ impl ScopedAuthority {
                 None if snapshot.state == "confirmed" => return Ok(Reconciliation::Unknown),
                 None => None,
             };
-            if let Some(receipt) = &persisted {
-                if snapshot.already_confirmed(receipt) && !snapshot.dispatch_needs_finalization() {
+            if let Some(receipt) = &persisted
+                && snapshot.already_confirmed(receipt) && !snapshot.dispatch_needs_finalization() {
                     return Ok(Reconciliation::Confirmed(receipt.clone()));
                 }
-            }
             if snapshot.task_status == "completed"
                 && !snapshot.completed_unknown()
                 && !persisted

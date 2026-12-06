@@ -592,10 +592,9 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
 fn exact_native_session(session: &Value, session_id: &str, harness: &str) -> bool {
     session.get("id").and_then(Value::as_str) == Some(session_id)
         && session.get("harness").and_then(Value::as_str) == Some(harness)
-        && !session
+        && session
             .pointer("/meta/nativeSessionId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id != session_id)
+            .and_then(Value::as_str).is_none_or(|id| id == session_id)
         && session
             .pointer("/meta/nativeStateObserved")
             .and_then(Value::as_bool)

@@ -442,7 +442,7 @@ impl ApplicationPort for SessionAutopilot {
                 | Automation::Pause { rule_ref, .. }
                     if rule_ref.starts_with("autopilot-rule:") =>
                 {
-                    ()
+
                 }
                 _ => return None,
             }

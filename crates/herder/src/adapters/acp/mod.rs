@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use super::stdio::Rpc;
 use herder::{
     application::scoped_stop::mcp_read::ScopedMessageReader,

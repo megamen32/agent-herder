@@ -531,11 +531,11 @@ impl MultiOwner {
         }
         // Process rule refs are located in the exact owner authority. No
         // adapter request or native session probe is used for this routing.
-        if request.name.as_ref() == "automation" {
-            if let Some(rule_ref) = args.and_then(|a| a.get("rule_ref")).and_then(Value::as_str) {
-                if rule_ref.starts_with("process-rule:")
+        if request.name.as_ref() == "automation"
+            && let Some(rule_ref) = args.and_then(|a| a.get("rule_ref")).and_then(Value::as_str)
+                && (rule_ref.starts_with("process-rule:")
                     || rule_ref.starts_with("wait-rule:")
-                    || rule_ref.starts_with("autopilot-rule:")
+                    || rule_ref.starts_with("autopilot-rule:"))
                 {
                     let mut selected = None;
                     for binding in self.bindings.iter() {
@@ -558,8 +558,8 @@ impl MultiOwner {
                             }
                             selected = Some(binding);
                         }
-                        if let Some(process) = &binding.process {
-                            if process
+                        if let Some(process) = &binding.process
+                            && process
                                 .owns_rule(&binding.policy.principal.0, rule_ref)
                                 .map_err(|_| unavailable())?
                             {
@@ -568,15 +568,12 @@ impl MultiOwner {
                                 }
                                 selected = Some(binding);
                             }
-                        }
                     }
                     let Some(binding) = selected else {
                         return Ok(denied("rule_not_found"));
                     };
                     return binding.server.call_tool(request, ctx).await;
                 }
-            }
-        }
         if request.name.as_ref() == "resource" {
             if args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("bind") {
                 let Some(execution) = args

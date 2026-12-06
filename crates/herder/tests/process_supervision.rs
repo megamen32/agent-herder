@@ -117,24 +117,21 @@ impl Drop for Fixture {
             #[cfg(target_os = "linux")]
             for r in refs {
                 if let Ok(s) = self.store.status(&r) {
-                    if matches!(s.record.request, ExecutionRequest::Start(_)) {
-                        if let Some(p) = &s.record.process {
-                            if observe_process(p) == ProcessObservation::Alive
+                    if matches!(s.record.request, ExecutionRequest::Start(_))
+                        && let Some(p) = &s.record.process
+                            && observe_process(p) == ProcessObservation::Alive
                                 && unsafe { libc::getpgid(p.pid as i32) } == p.pid as i32
                             {
                                 unsafe {
                                     libc::kill(-(p.pid as i32), libc::SIGKILL);
                                 }
                             }
-                        }
-                    }
-                    if let Some(p) = &s.record.worker {
-                        if observe_process(p) == ProcessObservation::Alive {
+                    if let Some(p) = &s.record.worker
+                        && observe_process(p) == ProcessObservation::Alive {
                             unsafe {
                                 libc::kill(p.pid as i32, libc::SIGKILL);
                             }
                         }
-                    }
                 }
             }
         }

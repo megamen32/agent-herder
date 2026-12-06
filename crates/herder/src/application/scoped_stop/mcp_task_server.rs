@@ -340,14 +340,12 @@ impl ScopedTaskServer {
     }
 
     fn ordinary_result(task: Option<GetTaskResult>, task_id: &str) -> CallToolResult {
-        if let Some(task) = task {
-            if let TaskPayload::Completed { result } = task.task.payload {
-                if let Ok(result) = serde_json::from_value::<CallToolResult>(Value::Object(result))
+        if let Some(task) = task
+            && let TaskPayload::Completed { result } = task.task.payload
+                && let Ok(result) = serde_json::from_value::<CallToolResult>(Value::Object(result))
                 {
                     return result;
                 }
-            }
-        }
         let mut diagnostic = serde_json::to_value(crate::error::Diagnostic::outcome_unknown(None))
             .expect("static diagnostic");
         diagnostic["task_ref"] = json!(task_id);
