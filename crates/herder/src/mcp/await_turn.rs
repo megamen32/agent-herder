@@ -129,6 +129,32 @@ fn run_verdict(run_id: &str, progress: Progress, read: &Value) -> Verdict {
     })
 }
 
+/// The few fields a caller needs from the last read; the full status carries
+/// quota tables that only cost tokens here.
+fn brief(last: &Value) -> Value {
+    let run = &last["run"];
+    if run.is_object() {
+        return json!({"state": run["state"]});
+    }
+    json!({
+        "status": last["status"],
+        "lastActivityAt": last["lastActivityAt"],
+        "assistant": last["assistant"],
+    })
+}
+
+/// LLM clients and stale cached schemas send nested objects as JSON text.
+/// Accept `target` given as a JSON string; anything else passes unchanged.
+pub fn normalize_arguments(tool: &str, mut input: Value) -> Value {
+    if tool == "wait"
+        && let Some(text) = input.get("target").and_then(Value::as_str)
+        && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text)
+    {
+        input["target"] = parsed;
+    }
+    input
+}
+
 /// The answer when the hold ran out before the end.
 pub fn timed_out(kind: &AwaitKind, waited_ms: u64, last: &Value) -> Value {
     let target = match kind {
@@ -139,7 +165,7 @@ pub fn timed_out(kind: &AwaitKind, waited_ms: u64, last: &Value) -> Value {
         "status": "timeout",
         "target": target,
         "waited_ms": waited_ms,
-        "last": last,
+        "last": brief(last),
         "hint": "not finished yet: call wait action=await again, or use wait action=register to be woken",
     })
 }
@@ -246,8 +272,40 @@ mod tests {
     }
 
     #[test]
+    fn target_given_as_json_text_is_accepted() {
+        let input =
+            json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"s\"}"});
+        let out = normalize_arguments("wait", input);
+        assert_eq!(out["target"]["kind"], "session");
+        let other = json!({"target":"plain"});
+        assert_eq!(normalize_arguments("wait", other.clone()), other);
+    }
+
+    #[test]
+    fn timeout_reports_only_the_useful_fields() {
+        let last = json!({"status":"running","assistant":"a","interfaceQuota":{"big":1}});
+        let out = timed_out(&session(), 5, &last);
+        assert!(out["last"].get("interfaceQuota").is_none());
+        assert_eq!(out["last"]["status"], "running");
+    }
+
+    #[test]
     fn timeout_is_bounded() {
         assert_eq!(timeout_ms(None), DEFAULT_TIMEOUT_MS);
         assert_eq!(timeout_ms(Some(u64::MAX)), MAX_TIMEOUT_MS);
+    }
+}
+
+#[cfg(test)]
+mod client_spelling_tests {
+    use super::*;
+
+    /// The exact arguments the GPT Admin hub forwarded from a Claude client.
+    #[test]
+    fn hub_forwarded_arguments_dispatch() {
+        let input = json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"session:x\"}","timeout_ms":"1"});
+        let input = normalize_arguments("wait", input);
+        let parsed = catalog::dispatch("wait", input);
+        assert!(parsed.is_ok(), "{parsed:?}");
     }
 }

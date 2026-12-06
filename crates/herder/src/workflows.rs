@@ -776,6 +776,17 @@ fn remote_answer(status: &Value, messages: &Value, since_ms: u64) -> Result<Opti
         .map(|(_, text)| text))
 }
 
+/// A delivery whose outcome is still being confirmed, or whose key was
+/// already used, may have reached the child: treat it as sent and read the
+/// answer, instead of prompting the child again with the same request.
+fn delivery_may_have_landed(result: &CallToolResult) -> bool {
+    let code = result
+        .structured_content
+        .as_ref()
+        .and_then(|content| content["code"].as_str());
+    matches!(code, Some("outcome_unknown" | "idempotency_conflict"))
+}
+
 /// The error a bounded `ask` attempt fails with once its child stays silent too long.
 fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
     let timeout = call.args["timeout_ms"].as_u64()?;
@@ -1665,8 +1676,16 @@ impl WorkflowApplication {
             );
             return;
         };
-        if result.is_error == Some(true) {
-            self.record_dispatch_failure(&id, &source, &journal, &pending, &call, "deliver failed");
+        if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
+            let error = format!(
+                "deliver failed: {}",
+                result
+                    .structured_content
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_default()
+            );
+            self.record_dispatch_failure(&id, &source, &journal, &pending, &call, &error);
             return;
         }
         let native_session_id = created_native_session_id.unwrap_or_else(|| {
@@ -3883,6 +3902,16 @@ mod tests {
         assert_eq!(remote_answer(&json!({"status": "idle"}), &messages, 20_000), Ok(None));
         assert!(remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err());
         assert!(remote_answer(&json!({"status": "failed"}), &messages, 0).is_err());
+    }
+
+    #[test]
+    fn an_unconfirmed_delivery_counts_as_sent() {
+        let landed = |code: &str| {
+            delivery_may_have_landed(&CallToolResult::structured_error(json!({"code": code})))
+        };
+        assert!(landed("outcome_unknown"));
+        assert!(landed("idempotency_conflict"));
+        assert!(!landed("delivery_refused"));
     }
 
     #[test]

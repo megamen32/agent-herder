@@ -590,8 +590,13 @@ where
                     None => Ok(match result {
                         Err(crate::application::target::TargetError::Busy) => "busy",
                         Err(crate::application::target::TargetError::Store) => "unknown",
-                        Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent)
-                        | Err(_) => "refused",
+                        Ok(crate::application::reconcile::DurableDispatch::DefinitelyNotSent) => {
+                            "refused:not_sent"
+                        }
+                        Err(error) => {
+                            eprintln!("[deliver {}] refused: {error:?}", session.0);
+                            refusal_reason(&error)
+                        }
                         Ok(_) => "blocked",
                     }),
                 }
@@ -606,9 +611,13 @@ where
                 Ok(Ok("blocked")) => Some(CallToolResult::structured_error(
                     json!({"code":"delivery_blocked","effect":"none"}),
                 )),
-                Ok(Ok("refused")) => Some(CallToolResult::structured_error(
-                    json!({"code":"delivery_refused","effect":"none"}),
-                )),
+                Ok(Ok(refused)) if refused.starts_with("refused:") => {
+                    Some(CallToolResult::structured_error(json!({
+                        "code": "delivery_refused",
+                        "effect": "none",
+                        "reason": &refused["refused:".len()..],
+                    })))
+                }
                 Ok(Ok("migration_quarantined")) => Some(CallToolResult::structured_error(
                     json!({"code":"legacy_migration_quarantined","effect":"none"}),
                 )),
@@ -648,13 +657,60 @@ where
     }
 }
 
+/// A short, stable reason for a refused delivery, so a caller can tell an
+/// unknown session from a stale snapshot without reading server logs.
+fn refusal_reason(error: &crate::application::target::TargetError) -> &'static str {
+    use crate::application::target::TargetError as E;
+    match error {
+        E::Unauthorized => "refused:unauthorized",
+        E::RegistryUnavailable => "refused:registry_unavailable",
+        E::NotFound => "refused:session_not_found",
+        E::InvalidAddress => "refused:invalid_address",
+        E::WrongInstance => "refused:wrong_instance",
+        E::CreateReceiptMismatch => "refused:create_receipt_mismatch",
+        E::ReadUnavailable => "refused:native_read_unavailable",
+        E::SnapshotMismatch => "refused:native_snapshot_mismatch",
+        E::Decision(decision) => {
+            use crate::domain::adapter::DecisionError as D;
+            match decision {
+                D::Stopped => "refused:session_stopped",
+                D::UnsupportedMode(_) => "refused:mode_unsupported",
+                D::SupportUnknown(_) => "refused:mode_support_unknown",
+                D::Unavailable => "refused:session_unavailable",
+                D::AvailabilityUnknown => "refused:availability_unknown",
+                D::Denied => "refused:denied",
+                D::AuthorizationUnknown => "refused:authorization_unknown",
+                D::ActivityUnknown => "refused:activity_unknown",
+                D::ModeRequiresBusy => "refused:mode_requires_busy",
+                D::ModeRequiresIdle => "refused:mode_requires_idle",
+                #[allow(unreachable_patterns)]
+                _ => "refused:session_not_ready",
+            }
+        }
+        E::AttachmentsUnsupported => "refused:attachments_unsupported",
+        E::InvalidAttachments(_) => "refused:invalid_attachments",
+        E::Conflict => "refused:conflict",
+        E::Busy => "refused:busy",
+        E::Store => "refused:store",
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::is_composed_delivery_mode;
-    use crate::domain::adapter::SendMode;
+    use super::{is_composed_delivery_mode, refusal_reason};
+    use crate::application::target::TargetError;
+    use crate::domain::adapter::{DecisionError, SendMode};
 
     #[test]
     fn busy_current_delivery_is_admitted_to_native_steering() {
         assert!(is_composed_delivery_mode(SendMode::Current));
+    }
+
+    #[test]
+    fn activity_unknown_refusal_reason_is_stable() {
+        assert_eq!(
+            refusal_reason(&TargetError::Decision(DecisionError::ActivityUnknown)),
+            "refused:activity_unknown"
+        );
     }
 }

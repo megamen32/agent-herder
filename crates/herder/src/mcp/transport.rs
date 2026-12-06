@@ -503,9 +503,28 @@ impl ServerHandler for NativeServer {
                 .client_capabilities()
                 .and_then(|c| c.elicitation)
                 .is_some_and(|e| e.form.is_some());
-        let input = Value::Object(request.arguments.unwrap_or_default());
-        let parsed = catalog::dispatch(&request.name, input)
-            .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
+        let input = crate::mcp::await_turn::normalize_arguments(
+            &request.name,
+            Value::Object(request.arguments.unwrap_or_default()),
+        );
+        let parsed = match catalog::dispatch(&request.name, input) {
+            Ok(parsed) => parsed,
+            Err(catalog::DispatchError::UnknownTool) => {
+                return Err(ErrorData::invalid_params("unknown tool", None));
+            }
+            // A tool-level error reaches the model, which can correct its
+            // arguments; a JSON-RPC error is often dropped by proxies.
+            Err(error) => {
+                let detail = match error {
+                    catalog::DispatchError::InvalidInput(error) => error.to_string(),
+                    _ => "unclassified action".to_owned(),
+                };
+                return Ok(CallToolResult::structured_error(json!({
+                    "code":"invalid_arguments","effect":"none","message":detail
+                }))
+                .into());
+            }
+        };
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
@@ -897,7 +916,15 @@ mod wire_tests {
             match index {
                 0 => assert!(response.get("result").is_some(), "{response}"),
                 1 => assert_eq!(response["result"]["structuredContent"]["fake"], "read"),
-                2 | 4 => assert!(response.get("error").is_some(), "{response}"),
+                2 => {
+                    assert_eq!(response["result"]["isError"], true, "{response}");
+                    assert_eq!(
+                        response["result"]["structuredContent"]["code"],
+                        "invalid_arguments"
+                    );
+                    assert_eq!(response["result"]["structuredContent"]["effect"], "none");
+                }
+                4 => assert!(response.get("error").is_some(), "{response}"),
                 3 => {
                     assert_eq!(response["result"]["isError"], true);
                     assert_eq!(response["result"]["structuredContent"]["effect"], "none");
