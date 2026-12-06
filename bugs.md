@@ -202,3 +202,23 @@
 - **Расположение.** `crates/herder/tests/list_application.rs:245` (второй и третий инициализаторы `Sessions::List` получили `parent`, этот — нет); `crates/herder/tests/launcher_scoped_profile.rs:1330,1595`.
 - **Воспроизведение.** На чистом экспорте `main` 0c983537: первая команда даёт указанную ошибку; второй тест на чистом `main` — pass 4 / fail 2 из 6 прогонов по одному (свежий `HERDER_LEASE_DIR` на каждый прогон), на ветке с правками движка workflow — те же 4 / 2.
 - **Контекст.** Найдено на гейте стадий 2–3 контура «workflow» после слияния `main`. Поле `parent` добавлено коммитом 32ca3167 (контур «чтение»). Не устранял: правка тестов других контуров вне задания.
+
+## 2026-12-06 — deliver в сессию, созданную через create, отказан без причины
+
+- **Симптом.** `deliver {action:"session"}` в codex-сессию, созданную `create` с `on_complete: notify_parent`, отвечает `delivery_refused` (effect none): в работающую — в режимах `current` и `queue` (05:24–05:26), в освободившуюся — в режиме `start` (05:40); у ведущего Раст-волны тот же отказ назван `session_unavailable`. В журнале `agent-herder.service` записей нет: причина проглатывается.
+- **Расположение.** Бой `76a558c0`; путь отказа MCP `deliver` для codex-local; квитанция `deliver {action:"receipt"}` показывает `complete: true, found: false, automatic_continuation: true`.
+- **Воспроизведение.** Создать сессию (`instance_ref codex-local`), затем послать в неё сообщение тем же отправителем — отказ во всех трёх режимах.
+- **Контекст.** Найдено при попытке передать уточнение работающему исполнителю (ветка `fix/herder-ask-20261206`). Ветка `fix/herder-deliver-20261206` (425164bd) ждёт вливания; покрывает ли она этот случай, не проверено.
+
+## 2026-12-06 — create отвечает outcome_unknown, хотя сессия создана
+
+- **Симптом.** `create {action:"create"}` дважды (05:19:58 и 05:40:09) ответил `{"code":"outcome_unknown","effect":"unknown","retry":"forbidden","message":"durable mutation was admitted but its native receipt is not yet confirmed"}` с `task_ref create-operation:…`; оба раза сессия была создана и работала (rollout `…01a24926-a281…`, `…01a24939-1b9b…`), колбэк `notify_parent` дошёл. Первый раз совпал с перезапуском боя в 05:20:42, второй — с нагрузкой хоста 71; в 05:19 перед этим create ответил `model_catalog_unavailable`.
+- **Воспроизведение.** Создать сессию под нагрузкой (параллельные cargo-сборки) — ответ `outcome_unknown`; сессия находится по фразе промпта в `~/.codex/sessions/<дата>/rollout-*.jsonl`.
+- **Контекст.** Инструмента чтения `create-operation` в MCP нет (`job_get` отвечает `job: null`). Найдено при запуске исполнителей движка workflow.
+
+## 2026-12-06 — фикстура repair-тестов пишет псевдоскрипт в JSON-кавычках
+
+- **Симптом.** В фикстуре `project_release_bridge/reconcile/repair/tests.rs` файл `sealed-bridge` пишется через `private(&executable, &json!("#!/bin/sh\n"))`: в файле оказывается JSON-строка `"#!/bin/sh\n"` в кавычках, это не валидный shebang; `execve` такого файла вернёт ENOEXEC.
+- **Расположение.** `crates/herder/src/application/project_release_bridge/reconcile/repair/tests.rs:92` (коммит fa7d88ef).
+- **Воспроизведение.** Прочитать содержимое `sealed-bridge` после сборки фикстуры.
+- **Контекст.** Для семи guard-тестов безвредно: они не ждут успешного исполнения. Если фикстуру понадобится исполнять — писать байты напрямую (`fs::write(&executable, b"#!/bin/sh\n")`) с теми же правами.

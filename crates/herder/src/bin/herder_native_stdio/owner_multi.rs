@@ -168,6 +168,32 @@ impl MultiOwner {
             .unwrap_or_else(|| denied("session_unavailable")))
     }
 }
+#[derive(Debug, PartialEq)]
+enum AwaitRoute {
+    Instance(String),
+    Session(String),
+    Workflow,
+}
+
+/// Where `wait action=await` must run: the owner of the awaited session or
+/// workflow run. Pure over the call arguments.
+fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<AwaitRoute> {
+    let args = args?;
+    if tool != "wait" || args.get("action").and_then(Value::as_str) != Some("await") {
+        return None;
+    }
+    let target = args.get("target")?;
+    let text = |key: &str| target.get(key).and_then(Value::as_str).map(str::to_owned);
+    if let Some(instance) = text("instance_ref") {
+        return Some(AwaitRoute::Instance(instance));
+    }
+    match target.get("kind").and_then(Value::as_str)? {
+        "session" => text("session_ref").map(AwaitRoute::Session),
+        "workflow_run" => Some(AwaitRoute::Workflow),
+        _ => None,
+    }
+}
+
 impl MultiOwner {
     async fn route_call(
         &self,
@@ -192,6 +218,20 @@ impl MultiOwner {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
         let args = request.arguments.as_ref();
+        // `wait action=await` names its owner inside `target`, not at top level.
+        if let Some(route) = await_route(request.name.as_ref(), args) {
+            let binding = match route {
+                AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
+                AwaitRoute::Session(session) => self.by_session(&session).ok(),
+                AwaitRoute::Workflow => self.bindings.iter().find(|binding| {
+                    binding.adapter_available && serves_listing("workflow", &binding.harness)
+                }),
+            };
+            return match binding {
+                Some(binding) => binding.server.call_tool(request, ctx).await,
+                None => Ok(denied("instance_or_session_required")),
+            };
+        }
         let cloud_create = request.name.as_ref() == "create"
             && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("cloud");
         if self.bindings.len() == 1 || request.name.as_ref() == "accounts" || cloud_create {
@@ -933,7 +973,8 @@ fn is_instance_scoped_listing(tool: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_instance_scoped_listing, serves_listing};
+    use super::{AwaitRoute, await_route, is_instance_scoped_listing, serves_listing};
+    use serde_json::json;
 
     #[test]
     fn instance_scoped_listings_name_their_serving_harnesses() {
@@ -951,6 +992,19 @@ mod tests {
             );
         }
         // Workflows live in the native Codex owner only.
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":{"kind":"session","session_ref":"s1"}}).as_object()),
+            Some(AwaitRoute::Session("s1".into()))
+        );
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r","instance_ref":"codex-local"}}).as_object()),
+            Some(AwaitRoute::Instance("codex-local".into()))
+        );
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()),
+            Some(AwaitRoute::Workflow)
+        );
+        assert_eq!(await_route("wait", json!({"action":"register","session_ref":"s"}).as_object()), None);
         assert!(serves_listing("workflow", "codex"));
         assert!(serves_listing("workflow_block", "codex"));
         assert!(!serves_listing("workflow", "zcode"));

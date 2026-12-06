@@ -781,6 +781,13 @@ mod tests {
 
     #[test]
     fn descriptor_reports_the_callback_of_a_child_from_the_ledger() {
+        configure_callback_delivery(
+            vec![CallbackRoute {
+                host: "h".into(),
+                harness: "opencode".into(),
+            }],
+            None,
+        );
         let path = std::env::temp_dir().join(format!(
             "herder-callback-descriptor-{}-{}.sqlite",
             std::process::id(),
