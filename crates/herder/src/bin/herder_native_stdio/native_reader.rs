@@ -354,8 +354,10 @@ for line in sys.stdin:
  if 'id' not in r: continue
  if r['method']=='initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}
  elif r['method']=='thread/read':
-  assert r['params']['threadId']=='s' and r['params']['includeTurns'] is True
-  result={'thread':{'id':'s','turns':[{'id':'t','status':'completed','items':[{'type':'userMessage'}]}]}}
+  assert r['params']['threadId']=='s' and r['params']['includeTurns'] is False
+  result={'thread':{'id':'s'}}
+ elif r['method']=='thread/turns/list':
+  result={'data':[{'id':'t','status':'completed','items':[{'type':'userMessage'}]}], 'nextCursor':None}
  else: raise Exception('unexpected method')
  print(json.dumps({'id':r['id'],'result':result}),flush=True)
 "#).unwrap();
