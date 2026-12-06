@@ -169,32 +169,45 @@ fn observe(thread: &Value, receipt: &NativeReceipt) -> Observation {
     }
 }
 pub fn snapshot_from_metadata(target: &SessionAddress, thread: &Value) -> SessionSnapshot {
-    let mut snapshot = snapshot_from_thread(target, thread);
-    snapshot.activity = match thread
-        .get("status")
-        .and_then(|v| v.get("type"))
-        .and_then(Value::as_str)
-    {
-        Some("idle") => SessionActivity::Idle,
-        _ => SessionActivity::Unknown,
-    };
-    snapshot
+    snapshot_from_thread(target, thread)
 }
 pub fn snapshot_from_thread(target: &SessionAddress, thread: &Value) -> SessionSnapshot {
     SessionSnapshot {
         address: target.clone(),
         human_stop: false,
         activity: activity(thread),
-        capabilities: vec![Capability {
-            name: "deliver.start".into(),
-            version: CapabilityVersion {
-                adapter_version: "codex-native".into(),
-                capability_version: "1".into(),
+        capabilities: vec![
+            Capability {
+                name: "deliver.start".into(),
+                version: CapabilityVersion {
+                    adapter_version: "codex-native".into(),
+                    capability_version: "1".into(),
+                },
+                supported: Support::Supported,
+                available: Availability::Available,
+                authorized: Authorization::Authorized,
             },
-            supported: Support::Supported,
-            available: Availability::Available,
-            authorized: Authorization::Authorized,
-        }],
+            Capability {
+                name: "deliver.queue".into(),
+                version: CapabilityVersion {
+                    adapter_version: "codex-native".into(),
+                    capability_version: "1".into(),
+                },
+                supported: Support::Supported,
+                available: Availability::Available,
+                authorized: Authorization::Authorized,
+            },
+            Capability {
+                name: "deliver.current".into(),
+                version: CapabilityVersion {
+                    adapter_version: "codex-native".into(),
+                    capability_version: "1".into(),
+                },
+                supported: Support::Supported,
+                available: Availability::Available,
+                authorized: Authorization::Authorized,
+            },
+        ],
     }
 }
 impl NativeSessionReader for NativeReader {
@@ -302,23 +315,27 @@ mod tests {
         );
     }
     #[test]
-    fn metadata_requires_explicit_idle() {
+    fn metadata_uses_live_turn_state() {
         let r = receipt();
         assert_eq!(
-            snapshot_from_metadata(&r.target, &json!({"status":{"type":"idle"}})).activity,
+            snapshot_from_metadata(&r.target, &json!({"status":{"type":"active"},"turns":[]}))
+                .activity,
             SessionActivity::Idle
         );
-        for status in [
-            json!({"type":"active","activeFlags":[]}),
-            json!({"type":"notLoaded"}),
-            json!({"type":"systemError"}),
-            json!(null),
-        ] {
-            assert_eq!(
-                snapshot_from_metadata(&r.target, &json!({"status":status})).activity,
-                SessionActivity::Unknown
-            );
-        }
+        assert_eq!(
+            snapshot_from_metadata(
+                &r.target,
+                &json!({"status":{"type":"idle"},"turns":[{"id":"turn-1","status":"inProgress"}]})
+            )
+            .activity,
+            SessionActivity::Busy {
+                turn_id: "turn-1".into()
+            }
+        );
+        assert_eq!(
+            snapshot_from_metadata(&r.target, &json!({"status":{"type":"active"}})).activity,
+            SessionActivity::Unknown
+        );
     }
     #[tokio::test]
     async fn reader_checks_profile_target_and_exact_receipt_over_rpc() {
@@ -337,8 +354,10 @@ for line in sys.stdin:
  if 'id' not in r: continue
  if r['method']=='initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}
  elif r['method']=='thread/read':
-  assert r['params']['threadId']=='s' and r['params']['includeTurns'] is True
-  result={'thread':{'id':'s','turns':[{'id':'t','status':'completed','items':[{'type':'userMessage'}]}]}}
+  assert r['params']['threadId']=='s' and r['params']['includeTurns'] is False
+  result={'thread':{'id':'s'}}
+ elif r['method']=='thread/turns/list':
+  result={'data':[{'id':'t','status':'completed','items':[{'type':'userMessage'}]}], 'nextCursor':None}
  else: raise Exception('unexpected method')
  print(json.dumps({'id':r['id'],'result':result}),flush=True)
 "#).unwrap();
