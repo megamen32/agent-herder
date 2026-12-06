@@ -434,29 +434,61 @@ impl CodexControl {
         &self,
         target: &SessionAddress,
     ) -> Result<Value, crate::domain::adapter::ReadError> {
+        self.read_snapshot(target, None)?
+            .ok_or_else(|| crate::domain::adapter::ReadError("Codex snapshot unavailable".into()))
+    }
+
+    /// Poll the control connection without waiting for another operation to release it.
+    pub(crate) fn poll_snapshot_thread(
+        &self,
+        target: &SessionAddress,
+        timeout: Duration,
+    ) -> Result<Option<Value>, crate::domain::adapter::ReadError> {
+        self.read_snapshot(target, Some(timeout))
+    }
+
+    fn read_snapshot(
+        &self,
+        target: &SessionAddress,
+        poll_timeout: Option<Duration>,
+    ) -> Result<Option<Value>, crate::domain::adapter::ReadError> {
         use crate::domain::adapter::ReadError;
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
         }
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| ReadError("Codex control lock poisoned".into()))?;
-        let response = state
-            .connection
-            .request(
-                "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": false}),
-                self.timeout,
-            )
-            .map_err(|e| ReadError(e.to_string()))?;
+        let mut state = if poll_timeout.is_some() {
+            let Ok(state) = self.state.try_lock() else {
+                return Ok(None);
+            };
+            state
+        } else {
+            self.state
+                .lock()
+                .map_err(|_| ReadError("Codex control lock poisoned".into()))?
+        };
+        let response = match state.connection.request(
+            "thread/read",
+            json!({"threadId": target.native_session_id, "includeTurns": false}),
+            poll_timeout.unwrap_or(self.timeout),
+        ) {
+            Ok(response) => response,
+            Err(
+                RpcError::Timeout { .. }
+                | RpcError::NotRunning
+                | RpcError::Process(_)
+                | RpcError::Disconnected { .. }
+                | RpcError::Read { .. }
+                | RpcError::Write { .. },
+            ) if poll_timeout.is_some() => return Ok(None),
+            Err(error) => return Err(ReadError(error.to_string())),
+        };
         let thread = response
             .get("thread")
             .filter(|t| {
                 t.get("id").and_then(Value::as_str) == Some(target.native_session_id.as_str())
             })
             .ok_or_else(|| ReadError("thread identity mismatch".into()))?;
-        Ok(thread.clone())
+        Ok(Some(thread.clone()))
     }
 
     /// Hold a Herder-side queued delivery until Codex reports no running turn.

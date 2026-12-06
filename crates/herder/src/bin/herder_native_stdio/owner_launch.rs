@@ -578,12 +578,15 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
         };
-        let thread = self
+        let Some(thread) = self
             .control
             .create
             .native_control()
-            .read_snapshot_thread(&target)
-            .map_err(|error| error.0)?;
+            .poll_snapshot_thread(&target, Duration::from_secs(2))
+            .map_err(|error| error.0)?
+        else {
+            return Ok(None);
+        };
         let status = thread["status"]["type"].as_str().unwrap_or_default();
         if matches!(status, "failed" | "error" | "systemError") {
             return Err("Codex turn reported an error".into());
@@ -611,6 +614,9 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
 #[cfg(test)]
 #[path = "owner_recovery_receipt_tests.rs"]
 mod receipt_tests;
+#[cfg(test)]
+#[path = "owner_workflow_tests.rs"]
+mod workflow_tests;
 
 impl NativeSessionReader for OwnerNativeReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
