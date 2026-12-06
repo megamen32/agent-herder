@@ -415,14 +415,41 @@ impl BoundedNativeHandoff for Control {
     }
     fn submit_bounded_payload(
         &self,
-        mut plan: DispatchPlan,
+        plan: DispatchPlan,
         payload: herder::domain::adapter::SendPayload<'_>,
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         if plan.mode == herder::domain::adapter::SendMode::Queue {
-            self.create.native_control().wait_for_idle(&plan.target)?;
-            plan.mode = herder::domain::adapter::SendMode::Start;
-            plan.expected_turn = None;
+            let control = self.create.share_native_control();
+            let target = plan.target.clone();
+            let message = payload.text.to_owned();
+            let request_key = key.clone();
+            let settings = payload.decided().cloned();
+            let queued_plan = plan.clone();
+            std::thread::Builder::new()
+                .name("codex-queued-delivery".into())
+                .spawn(move || {
+                    if control.wait_for_idle(&target).is_ok() {
+                        let mut plan = queued_plan;
+                        plan.mode = herder::domain::adapter::SendMode::Start;
+                        plan.expected_turn = None;
+                        let _ = control.submit_with_settings(
+                            plan,
+                            serde_json::json!([{"type":"text","text":message}]),
+                            &request_key,
+                            settings.as_ref(),
+                        );
+                    }
+                })
+                .map_err(|error| SubmitError::DefinitelyNotSent {
+                    reason: format!("failed to start queued Codex delivery: {error}"),
+                })?;
+            return Ok(Admission {
+                receipt: NativeReceipt {
+                    target: plan.target,
+                    native_id: format!("queued:{}", key.0),
+                },
+            });
         }
         self.create.native_control().submit_with_settings(
             plan,
