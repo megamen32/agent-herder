@@ -295,3 +295,17 @@ mod tests {
         assert_eq!(timeout_ms(Some(u64::MAX)), MAX_TIMEOUT_MS);
     }
 }
+
+#[cfg(test)]
+mod client_spelling_tests {
+    use super::*;
+
+    /// The exact arguments the GPT Admin hub forwarded from a Claude client.
+    #[test]
+    fn hub_forwarded_arguments_dispatch() {
+        let input = json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"session:x\"}","timeout_ms":"1"});
+        let input = normalize_arguments("wait", input);
+        let parsed = catalog::dispatch("wait", input);
+        assert!(parsed.is_ok(), "{parsed:?}");
+    }
+}
