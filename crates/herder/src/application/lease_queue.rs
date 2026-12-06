@@ -345,7 +345,7 @@ fn apply_importing(
             .open(dir.join(format!("{name}.lock")))?;
         // A second healthy writer should see the first writer's position.
         // Only an unresponsive lock owner turns coordination off.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
