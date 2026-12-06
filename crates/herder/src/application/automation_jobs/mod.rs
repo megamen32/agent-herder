@@ -243,6 +243,20 @@ impl JobRegistry {
         })
     }
 
+    pub(crate) fn fail_interrupted_without_result(
+        &self,
+        id: &str,
+        reason: &str,
+    ) -> io::Result<Option<JobRecord>> {
+        self.update_allow_interrupted(id, |job| {
+            if job.state == JobState::Interrupted && job.result.is_none() {
+                job.state = JobState::Failed;
+                job.status_message = Some("workflow failed".into());
+                job.error = Some(reason.into());
+            }
+        })
+    }
+
     fn update_allow_interrupted<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
     where
         F: FnOnce(&mut JobRecord),

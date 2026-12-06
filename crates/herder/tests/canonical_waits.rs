@@ -570,6 +570,62 @@ async fn workflow_tick_wait_fires_only_after_workflow_completion() {
 }
 
 #[tokio::test]
+async fn review_poll_snapshotless_restart_fails_run_and_fires_wait() {
+    use herder::workflows::WorkflowApplication;
+
+    let owner = Owner::new("parent");
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("owner.db");
+    let path = WorkflowApplication::workflow_jobs_path(&database);
+    let jobs = JobRegistry::open(&path).unwrap();
+    let run = jobs
+        .start("workflow", "before-first-snapshot", None)
+        .unwrap();
+    let application = owner
+        .wait_application(registry(&[&owner]), true)
+        .with_workflow_jobs(Some(Arc::new(JobRegistry::open(&path).unwrap())));
+    let wait = call(
+        &application,
+        catalog::Automation::Create {
+            session_ref: owner.session.clone(),
+            request_key: "snapshotless-wait".into(),
+            rule: catalog::AutomationRule::WorkflowRunCompletion {
+                run_id: run.id.clone(),
+                wake_message: "workflow ended".into(),
+            },
+        },
+    )
+    .await;
+    assert_eq!(wait["status"], "armed", "{wait}");
+    drop(jobs);
+    let workflows = Arc::new(WorkflowApplication::open(&database).unwrap());
+    let jobs = JobRegistry::open(&path).unwrap();
+    assert_eq!(
+        jobs.get(&run.id).unwrap().unwrap().state,
+        JobState::Interrupted
+    );
+    workflows.start_tick();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let job = jobs.get(&run.id).unwrap().unwrap();
+        if job.state == JobState::Failed {
+            let error = job.error.unwrap();
+            assert!(error.contains("snapshot"), "{error}");
+            application.tick(&identity()).await;
+            assert_eq!(owner.native.submits.load(Ordering::SeqCst), 1);
+            eprintln!("snapshotless restart -> failed: {error}, wait fired");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "snapshotless run stayed {:?}",
+            job.state
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
 async fn claude_web_wait_admission_is_durable_without_a_local_claude_session() {
     let owner = Owner::new("parent");
     let routes = registry(&[&owner]);

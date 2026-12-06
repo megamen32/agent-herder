@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
-    sync::Mutex,
+    sync::{Mutex, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -442,45 +442,49 @@ impl CodexControl {
     pub(crate) fn poll_snapshot_thread(
         &self,
         target: &SessionAddress,
-        timeout: Duration,
+        read_timeout: &mut Option<Duration>,
     ) -> Result<Option<Value>, crate::domain::adapter::ReadError> {
-        self.read_snapshot(target, Some(timeout))
+        self.read_snapshot(target, Some(read_timeout))
     }
 
     fn read_snapshot(
         &self,
         target: &SessionAddress,
-        poll_timeout: Option<Duration>,
+        poll_timeout: Option<&mut Option<Duration>>,
     ) -> Result<Option<Value>, crate::domain::adapter::ReadError> {
         use crate::domain::adapter::ReadError;
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
         }
         let mut state = if poll_timeout.is_some() {
-            let Ok(state) = self.state.try_lock() else {
-                return Ok(None);
-            };
-            state
+            match self.state.try_lock() {
+                Ok(state) => state,
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(ReadError("Codex control lock poisoned".into()));
+                }
+            }
         } else {
             self.state
                 .lock()
                 .map_err(|_| ReadError("Codex control lock poisoned".into()))?
         };
+        let timeout = poll_timeout.as_deref().map_or(self.timeout, |bound| {
+            bound.unwrap_or(Duration::from_secs(2)).min(self.timeout)
+        });
         let response = match state.connection.request(
             "thread/read",
             json!({"threadId": target.native_session_id, "includeTurns": false}),
-            poll_timeout.unwrap_or(self.timeout),
+            timeout,
         ) {
             Ok(response) => response,
-            Err(
-                RpcError::Timeout { .. }
-                | RpcError::NotRunning
-                | RpcError::Process(_)
-                | RpcError::Disconnected { .. }
-                | RpcError::Read { .. }
-                | RpcError::Write { .. },
-            ) if poll_timeout.is_some() => return Ok(None),
-            Err(error) => return Err(ReadError(error.to_string())),
+            Err(error) => {
+                if let (RpcError::Timeout { .. }, Some(bound)) = (&error, poll_timeout) {
+                    *bound = Some(timeout.saturating_mul(2).min(self.timeout));
+                    return Ok(None);
+                }
+                return Err(ReadError(error.to_string()));
+            }
         };
         let thread = response
             .get("thread")
@@ -488,6 +492,9 @@ impl CodexControl {
                 t.get("id").and_then(Value::as_str) == Some(target.native_session_id.as_str())
             })
             .ok_or_else(|| ReadError("thread identity mismatch".into()))?;
+        if let Some(bound) = poll_timeout {
+            *bound = None;
+        }
         Ok(Some(thread.clone()))
     }
 

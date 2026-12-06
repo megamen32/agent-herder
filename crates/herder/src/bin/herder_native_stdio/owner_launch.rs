@@ -573,7 +573,11 @@ struct CodexWorkflowReader {
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+    fn completion(
+        &self,
+        native_session_id: &str,
+        read_timeout: &mut Option<Duration>,
+    ) -> Result<Option<String>, String> {
         let target = SessionAddress {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
@@ -582,7 +586,7 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             .control
             .create
             .native_control()
-            .poll_snapshot_thread(&target, Duration::from_secs(2))
+            .poll_snapshot_thread(&target, read_timeout)
             .map_err(|error| error.0)?
         else {
             return Ok(None);

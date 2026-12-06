@@ -707,7 +707,11 @@ pub struct WorkflowApplication {
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
+    fn completion(
+        &self,
+        native_session_id: &str,
+        read_timeout: &mut Option<Duration>,
+    ) -> Result<Option<String>, String>;
 }
 
 pub trait WorkflowCallback: Send + Sync {
@@ -844,8 +848,9 @@ impl WorkflowApplication {
     pub fn start_tick(self: &Arc<Self>) {
         let application = Arc::clone(self);
         tokio::spawn(async move {
+            let mut read_timeouts = BTreeMap::new();
             loop {
-                application.tick();
+                application.tick(&mut read_timeouts);
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
         });
@@ -916,11 +921,13 @@ impl WorkflowApplication {
             })
     }
 
-    fn tick(&self) {
+    fn tick(&self, read_timeouts: &mut BTreeMap<(String, String), Duration>) {
         let jobs = match self.jobs.list() {
             Ok(jobs) => jobs,
             Err(_) => return,
         };
+        // Carry over bounds only for calls still awaiting a completion read.
+        let mut previous_timeouts = std::mem::take(read_timeouts);
         for job in jobs {
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
@@ -929,10 +936,20 @@ impl WorkflowApplication {
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
                 continue;
             }
-            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
-            {
-                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
-                continue;
+            if job.state == JobState::Interrupted {
+                if job.result.is_none() {
+                    if let Err(error) = self.jobs.fail_interrupted_without_result(
+                        &job.id,
+                        "owner restarted before the first workflow snapshot",
+                    ) {
+                        eprintln!("[workflow {}] failed to record restart failure: {error}", job.id);
+                    }
+                    continue;
+                }
+                if self.jobs.resume_interrupted(&job.id).is_err() {
+                    eprintln!("[workflow {}] failed to resume interrupted job", job.id);
+                    continue;
+                }
             }
             let Some(result) = job.result.as_ref() else {
                 continue;
@@ -958,7 +975,9 @@ impl WorkflowApplication {
                         continue;
                     };
                     if let Some(host) = &self.host {
-                        match host.reader.completion(native_session_id) {
+                        let key = (job.id.clone(), call.key.clone());
+                        let mut read_timeout = previous_timeouts.remove(&key);
+                        match host.reader.completion(native_session_id, &mut read_timeout) {
                             Ok(Some(answer)) => {
                                 let mut completed = journal.clone();
                                 let value =
@@ -987,6 +1006,8 @@ impl WorkflowApplication {
                                         JournalValue::Err { ok: false, error },
                                     );
                                     self.spawn_advance(job.id.clone(), source.to_owned(), failed);
+                                } else if let Some(timeout) = read_timeout {
+                                    read_timeouts.insert(key, timeout);
                                 }
                             }
                         }
@@ -2770,7 +2791,7 @@ mod tests {
             before.result.as_ref().unwrap()["pending"][0]["kind"],
             "agent.ask"
         );
-        application.tick();
+        application.tick(&mut BTreeMap::new());
         let after = application.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(after.updated_at_ms, before.updated_at_ms);
         assert_eq!(after.result, before.result);
@@ -2799,7 +2820,7 @@ mod tests {
         drop(first);
 
         let second = WorkflowApplication::open(&database).unwrap();
-        second.tick();
+        second.tick(&mut BTreeMap::new());
         for _ in 0..20 {
             if second.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
                 assert_eq!(
@@ -2936,7 +2957,7 @@ mod tests {
     struct NoCompletion;
 
     impl WorkflowCompletionReader for NoCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+        fn completion(&self, _: &str, _: &mut Option<Duration>) -> Result<Option<String>, String> {
             Ok(None)
         }
     }
@@ -3089,7 +3110,7 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(cancelled.is_error, Some(true));
-        application.tick();
+        application.tick(&mut BTreeMap::new());
         assert_eq!(
             application.jobs.get(&job.id).unwrap().unwrap().state,
             JobState::Cancelled
@@ -3175,9 +3196,9 @@ mod tests {
             application.jobs.get(&job.id).unwrap().unwrap().state,
             JobState::Waiting
         );
-        application.tick();
+        application.tick(&mut BTreeMap::new());
         // The first advance is still blocked inside the slow delivery.
-        application.tick();
+        application.tick(&mut BTreeMap::new());
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(
