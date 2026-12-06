@@ -204,6 +204,67 @@ impl NativeServer {
         self.call_application(application, request).await
     }
 
+    /// Effectful edge of `wait action=await`: repeat the pure probe until the
+    /// pure verdict ends it, the hold runs out, or the client cancels.
+    async fn await_target(
+        &self,
+        application: &Arc<dyn ApplicationPort>,
+        target: &catalog::AwaitKind,
+        timeout_ms: Option<u64>,
+        cancelled: impl Future<Output = ()>,
+    ) -> CallToolResult {
+        tokio::pin!(cancelled);
+        use crate::mcp::await_turn::{self, Progress, Verdict};
+        let clock = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        let limit = Duration::from_millis(await_turn::timeout_ms(timeout_ms));
+        let begun = std::time::Instant::now();
+        let mut progress = Progress {
+            started_ms: clock(),
+            saw_running: false,
+        };
+        loop {
+            let probe = catalog::Dispatched {
+                request: await_turn::probe(target),
+                access: catalog::Access::Read,
+            };
+            let read = self.call_application(application, probe).await;
+            let (content, is_error) = match read {
+                Some(result) => (
+                    result.structured_content.unwrap_or(Value::Null),
+                    result.is_error == Some(true),
+                ),
+                None => (json!({"code":"unsupported"}), true),
+            };
+            match await_turn::verdict(target, progress, &content, is_error, clock()) {
+                Verdict::Done(outcome) if is_error => {
+                    return CallToolResult::structured_error(outcome);
+                }
+                Verdict::Done(outcome) => return CallToolResult::structured(outcome),
+                Verdict::Pending(next) => progress = next,
+            }
+            let last = content;
+            let left = limit.saturating_sub(begun.elapsed());
+            if left.is_zero() {
+                return CallToolResult::structured(await_turn::timed_out(
+                    target,
+                    begun.elapsed().as_millis() as u64,
+                    &last,
+                ));
+            }
+            tokio::select! {
+                _ = &mut cancelled => {
+                    return CallToolResult::structured_error(json!({"code":"cancelled","effect":"none"}));
+                }
+                _ = tokio::time::sleep(left.min(Duration::from_millis(await_turn::POLL_INTERVAL_MS))) => {}
+            }
+        }
+    }
+
     async fn call_application(
         &self,
         application: &Arc<dyn ApplicationPort>,
@@ -352,6 +413,8 @@ fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
     Ok(())
 }
 
+const WAIT_DESCRIPTION: &str = "register: herder wakes your session later; end your turn and do not poll. await (target session or workflow_run, timeout_ms ≤3h, default 55s): holds this call until the turn or run ends and returns its outcome; MCP-tasks clients (Claude Code via connector) run it in background and wake you, use it where herder cannot write into your session.";
+
 fn tools() -> Vec<Tool> {
     catalog::discovery()
         .into_iter()
@@ -366,7 +429,7 @@ fn tools() -> Vec<Tool> {
                     "watch" => "Report sessions created by the caller and optional owner-private pins. Use scope mine, tree or all on list/status. Use mark_reported to acknowledge results.".into(),
                     "export" => "Export by sessionId. The owner archives the full native transcript. Read digest and handle, pass query for BM25-ranked excerpts, or maxTokens (512–8192, default 1500). Use hostId to disambiguate. Explicit inline=true supports up to 8192 source bytes.".to_owned(),
                     "automation" => "Herder automation. For long commands use create with rule.kind=process_completion and existing resource claim bindings. After durable armed admission, end the agent turn; Herder renews leases and resumes the same session after completion. Inspect or reconcile the returned rule on an uncertain ACK. Do not poll with model turns, replay the command, or use HumanStop as sleep.".to_owned(),
-                    "wait" => "register the wait, then end your turn; do not poll — herder will wake you".to_owned(),
+                    "wait" => WAIT_DESCRIPTION.to_owned(),
                     "resource" => "FIFO rollout leases: acquire(resource_ref, holder=session ID, ttl=seconds), heartbeat, lease_release, cancel(queue_id), status. Each result identifies JSONL files ~/.herder/leases/<resource>.lease and .queue (HERDER_LEASE_DIR override). A queued session receives a grant callback. Canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
                     "sessions" => "List registered sessions of one owner instance. Each row carries the same status and activity time as session status, title, model, cwd and the native parent thread. Optional parent filters by the sender's nativeSessionId. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them.".to_owned(),
                     "workflow" => "Durable TypeScript workflow sandbox. save type-checks the source before accepting; actions: save, list, get, run, status, cancel, trigger. The sandbox API (agent, sleep, wait, mcp, git, herder, deliver, now, log, phase) is documented by the built-in reference: get with name example.api. Built-in examples: example.lead-branch-debt, example.lead-sessions-stalled. run returns {run_id, status}; read the outcome with status(run_id): run.result, run.error, run.metadata.events. The same name and args return the existing run instead of starting another.".to_owned(),
@@ -397,8 +460,9 @@ mod tests {
             .expect("wait tool is advertised");
         assert_eq!(
             wait.description.as_deref(),
-            Some("register the wait, then end your turn; do not poll — herder will wake you")
+            Some(super::WAIT_DESCRIPTION)
         );
+        assert!(super::WAIT_DESCRIPTION.contains("do not poll"));
     }
 }
 
@@ -463,6 +527,14 @@ impl ServerHandler for NativeServer {
                 )
                 .into());
             }
+        }
+        if let (Some(application), catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms })) =
+            (&self.application, &parsed.request)
+        {
+            return Ok(self
+                .await_target(application, target, *timeout_ms, ctx.ct.cancelled())
+                .await
+                .into());
         }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
@@ -614,6 +686,78 @@ mod wire_tests {
             .unwrap()
             .unwrap();
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A session that runs for two reads and then completes.
+    struct TurnThatEnds(AtomicUsize);
+    impl ApplicationPort for TurnThatEnds {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                assert!(matches!(
+                    request,
+                    catalog::Request::Session(catalog::Session::Status { .. })
+                ));
+                let n = self.0.fetch_add(1, Ordering::SeqCst);
+                let status = if n < 2 { "running" } else { "completed" };
+                Some(CallToolResult::structured(
+                    json!({"status": status, "assistant": "готово", "failure": null}),
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn await_holds_until_the_turn_ends_and_returns_the_answer() {
+        let app = Arc::new(TurnThatEnds(AtomicUsize::new(0)));
+        let caller = Caller::Principal(VerifiedPrincipal {
+            id: PrincipalId("alice".into()),
+        });
+        let server = NativeServer::with_application(caller, app.clone());
+        let application: Arc<dyn ApplicationPort> = app.clone();
+        let target = catalog::AwaitKind::Session {
+            session_ref: "session:child".into(),
+        };
+        let result = server
+            .await_target(&application, &target, Some(60_000), std::future::pending())
+            .await;
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["status"], "ended");
+        assert_eq!(content["assistant"], "готово");
+        assert_eq!(app.0.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn await_times_out_with_the_last_read() {
+        struct AlwaysRunning;
+        impl ApplicationPort for AlwaysRunning {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                _: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async { Some(CallToolResult::structured(json!({"status":"running"}))) })
+            }
+        }
+        let application: Arc<dyn ApplicationPort> = Arc::new(AlwaysRunning);
+        let server = NativeServer::with_application(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("alice".into()),
+            }),
+            application.clone(),
+        );
+        let target = catalog::AwaitKind::Session {
+            session_ref: "session:child".into(),
+        };
+        let result = server
+            .await_target(&application, &target, Some(1), std::future::pending())
+            .await;
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["status"], "timeout");
+        assert_eq!(content["last"]["status"], "running");
     }
 
     #[tokio::test]

@@ -103,6 +103,7 @@ pub mod ownership {
 }
 
 pub mod mcp {
+    pub mod await_turn;
     pub mod catalog;
     pub mod lax_int;
     pub mod transport;
