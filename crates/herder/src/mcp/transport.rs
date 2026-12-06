@@ -503,7 +503,10 @@ impl ServerHandler for NativeServer {
                 .client_capabilities()
                 .and_then(|c| c.elicitation)
                 .is_some_and(|e| e.form.is_some());
-        let input = Value::Object(request.arguments.unwrap_or_default());
+        let input = crate::mcp::await_turn::normalize_arguments(
+            &request.name,
+            Value::Object(request.arguments.unwrap_or_default()),
+        );
         let parsed = catalog::dispatch(&request.name, input)
             .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
         if matches!(

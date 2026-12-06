@@ -182,7 +182,8 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
     if tool != "wait" || args.get("action").and_then(Value::as_str) != Some("await") {
         return None;
     }
-    let target = args.get("target")?;
+    let normalized = herder::mcp::await_turn::normalize_arguments(tool, Value::Object(args.clone()));
+    let target = normalized.get("target")?;
     let text = |key: &str| target.get(key).and_then(Value::as_str).map(str::to_owned);
     if let Some(instance) = text("instance_ref") {
         return Some(AwaitRoute::Instance(instance));
@@ -1005,6 +1006,10 @@ mod tests {
             Some(AwaitRoute::Workflow)
         );
         assert_eq!(await_route("wait", json!({"action":"register","session_ref":"s"}).as_object()), None);
+        assert_eq!(
+            await_route("wait", json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"s2\"}"}).as_object()),
+            Some(AwaitRoute::Session("s2".into()))
+        );
         assert!(serves_listing("workflow", "codex"));
         assert!(serves_listing("workflow_block", "codex"));
         assert!(!serves_listing("workflow", "zcode"));
