@@ -136,6 +136,75 @@ def check_original(state, *, keep_scheduler=False):
     return pointer
 
 
+def inspect_interrupted_install(args):
+    """Observe the pre-switch FileExistsError case without settling the guard."""
+    state = rollout.read_state(args.job_dir)
+    evidence = state.get("recovery_evidence", {})
+    baseline = state["baseline_runtime"]
+    if (state.get("phase") != "unknown" or state.get("error_type") != "FileExistsError"
+            or evidence.get("outcome") != "baseline" or evidence.get("runtime") != baseline
+            or any(key in state for key in ("install_receipt", "awaiting_restart_at_unix_ms",
+                                            "canonical_reconciliation", "native_drain"))):
+        raise ValueError("expected an interrupted install with verified baseline recovery")
+    selector = Path(state["selector"])
+    with candidate.selector_lock(selector):
+        pointer = rollout.read_occupancy(selector)
+        if (not pointer or pointer.get("phase") != "active" or pointer.get("job_id") != state["job_id"]
+                or pointer.get("job_dir") != str(args.job_dir) or state["job_dir"] != str(args.job_dir)
+                or pointer.get("selector") != str(selector)
+                or rollout.identity_state(identity(state["coordinator"])) != "dead"):
+            raise ValueError("interrupted job no longer owns unresolved occupancy")
+        if (candidate.digest(selector) != state["selector_before_sha256"]
+                or candidate.digest(state["launcher"]) != state["launcher_before_sha256"]):
+            raise ValueError("baseline configuration changed")
+        backup = Path(state["backup"])
+        candidate.private_directory(backup)
+        if any(backup.iterdir()):
+            raise ValueError("backup contains install artifacts")
+        pair = rollout.runtime_pair(selector, Path(state["launcher"]), baseline["compat"]["pid"],
+                                    baseline["core"]["pid"], expected_cwd=baseline["core"]["cwd"])
+        if pair != baseline:
+            raise ValueError("baseline runtime changed")
+        return {"job_id": state["job_id"], "observed_outcome": "baseline",
+                "selector_switched": False, "requires_reconciliation": True}
+
+
+def prepare_interrupted_install(args):
+    inspect_interrupted_install(args)
+    state_pin = pin(args.job_dir / "state.json")
+    state = read_pin(state_pin)
+    proof = pin(args.proof)
+    bridge = bridge_evidence(state, proof)
+    consumer = pin(args.consumer_receipt)
+    preflight = pin(args.scheduler_proof)
+    stamp = readiness.now_ms()
+    paired = {"version": 1, "kind": FAILED_PAIRED_KIND, "failure_stage": "before_native_switch",
+              "outcome": "failed", "complete": True, "operational_readiness": False,
+              "job_id": state["job_id"], "original_state_sha256": state_pin["sha256"],
+              "old_scheduler_identity": state["scheduler_identity"], "native_consumer": consumer,
+              "scheduler_preflight": preflight, "validated_at_unix_ms": stamp}
+    root = args.output_directory
+    root.mkdir(mode=0o700)
+    snapshot = publish(root / "original-state.json", read_pin(state_pin, json_value=False), raw=True)
+    paired["original_state_snapshot"] = snapshot
+    evidence = {"version": 1, "kind": "herder-project-release-reconciliation-v1", "outcome": "failed",
+                "job_id": state["job_id"], "job_dir": state["job_dir"], "state": state_pin,
+                "occupancy": pin(rollout.occupancy_path(Path(state["selector"]))),
+                "guard_intent": bridge["guard_intent"], "binding_sha256": bridge["binding"]["sha256"],
+                "sealed_bridge": bridge["sealed_bridge"], "config_sha256": bridge["config"]["sha256"],
+                "ledger_sha256": bridge["ledger"]["sha256"], "process_config_sha256": bridge["process_config"]["sha256"],
+                "coordinator": state["coordinator"], "validated_at_unix_ms": stamp}
+    recovered = state["recovery_evidence"]
+    if (consumer["sha256"] != recovered["consumer_receipt_sha256"]
+            or preflight["sha256"] != recovered["scheduler_proof_sha256"]
+            or rollout.validate_consumer(state, read_pin(consumer), stamp - 60000, require_process=False) != recovered["consumer"]):
+        raise ValueError("baseline recovery receipts changed")
+    readiness.validate_receipt(read_pin(preflight), state["scheduler_identity"]["runtime"]["source_commit"],
+        stage="preflight", expected=state["scheduler_identity"], challenge=state["challenge"], minimum=stamp - 60000)
+    evidence["paired_proof"] = publish(root / "paired-proof.json", paired)
+    return {"evidence": publish(root / "evidence.json", evidence), "original_state": snapshot}
+
+
 def service_delta(old, new, approved):
     """Allow only explicit exact external-adapter configuration provenance."""
     if (old["unit"] != new["unit"] or old["canonical_environment_sha256"] != new["canonical_environment_sha256"]):
@@ -1354,6 +1423,11 @@ def repair_ts(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    prepare_baseline = commands.add_parser("prepare-interrupted-install")
+    for key in ("job-dir", "proof", "consumer-receipt", "scheduler-proof", "output-directory"):
+        prepare_baseline.add_argument("--" + key, type=Path, required=True)
+    inspect = commands.add_parser("inspect-interrupted-install")
+    inspect.add_argument("--job-dir", type=Path, required=True)
     p = commands.add_parser("prepare")
     for key in ("job-dir", "proof", "http-helper", "native-operator", "native-restart-binding", "output-directory"):
         p.add_argument("--" + key, type=Path, required=True)

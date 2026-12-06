@@ -16,8 +16,327 @@ use herder::{
     domain::address::InstanceRef,
 };
 use rmcp::model::CallToolResult;
-use serde_json::json;
-use std::path::PathBuf;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreSession {
+    native_session_id: String,
+    cwd: String,
+    title: Option<String>,
+    status: String,
+    updated_at_ms: i64,
+    archived: bool,
+}
+
+fn derive_status(task_status: Option<String>, cli_last_outcome: Option<String>) -> String {
+    task_status
+        .or(cli_last_outcome)
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn open_store(home: &Path) -> Result<Connection, &'static str> {
+    let path = home.join(".zcode/v2/tasks-index.sqlite");
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| "inventory_store_unavailable")
+}
+
+fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreSession> {
+    let status = derive_status(row.get(4)?, row.get(5)?);
+    let updated_at_ms = row
+        .get::<_, Option<i64>>(6)?
+        .or(row.get::<_, Option<i64>>(7)?)
+        .unwrap_or(0);
+    Ok(StoreSession {
+        native_session_id: row.get(0)?,
+        cwd: row.get(1)?,
+        title: row.get(3)?,
+        status,
+        updated_at_ms,
+        archived: row.get::<_, i64>(8)? != 0,
+    })
+}
+
+fn read_store(
+    home: &Path,
+    cwd: Option<&str>,
+    archived: Option<bool>,
+    updated_since_ms: Option<i64>,
+    cursor: Option<&str>,
+    limit: usize,
+) -> Result<(Vec<StoreSession>, bool), &'static str> {
+    if !(1..=200).contains(&limit) || cursor.is_some_and(|id| id.is_empty() || id.len() > 512) {
+        return Err("invalid_inventory_filter");
+    }
+    let db = open_store(home)?;
+    let mut sql = String::from(
+        "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,archived FROM tasks WHERE deleted=0 AND cli_deleted=0",
+    );
+    let mut values: Vec<String> = Vec::new();
+    if let Some(cwd) = cwd {
+        sql.push_str(" AND workspace_path=?");
+        values.push(cwd.to_owned());
+    }
+    if let Some(archived) = archived {
+        sql.push_str(" AND archived=?");
+        values.push(if archived { "1" } else { "0" }.into());
+    }
+    if let Some(updated_since_ms) = updated_since_ms {
+        if updated_since_ms < 0 {
+            return Err("invalid_inventory_filter");
+        }
+        sql.push_str(" AND COALESCE(updated_at,cli_updated_at)>=?");
+        values.push(updated_since_ms.to_string());
+    }
+    if let Some(cursor) = cursor {
+        sql.push_str(" AND task_id<?");
+        values.push(cursor.into());
+    }
+    sql.push_str(" ORDER BY task_id DESC LIMIT ?");
+    values.push((limit + 1).to_string());
+    let mut statement = db
+        .prepare(&sql)
+        .map_err(|_| "inventory_schema_unavailable")?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(values))
+        .map_err(|_| "inventory_read_failed")?;
+    let mut sessions = Vec::with_capacity(limit);
+    let mut more = false;
+    while let Some(row) = rows.next().map_err(|_| "inventory_read_failed")? {
+        if sessions.len() == limit {
+            more = true;
+            break;
+        }
+        sessions.push(map_row(row).map_err(|_| "inventory_invalid_session")?);
+    }
+    Ok((sessions, more))
+}
+
+fn session_row(session: &StoreSession) -> Value {
+    json!({
+        "native_session_id": session.native_session_id,
+        "cwd": session.cwd,
+        "title": session.title,
+        "status": session.status,
+        "updated_at_ms": session.updated_at_ms,
+        "archived": session.archived,
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct Store {
+    home: PathBuf,
+    instance: InstanceRef,
+}
+
+impl Store {
+    pub(super) fn new(home: PathBuf, instance: InstanceRef) -> Self {
+        Self { home, instance }
+    }
+
+    pub(super) fn is_available(&self) -> bool {
+        self.home.join(".zcode/v2/tasks-index.sqlite").is_file()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inventory(
+        &self,
+        node: &str,
+        instance: &str,
+        cwd: Option<&str>,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+        archived: Option<bool>,
+        updated_since_ms: Option<i64>,
+    ) -> CallToolResult {
+        inventory_from_store(
+            self,
+            node,
+            instance,
+            cwd,
+            cursor,
+            limit,
+            archived,
+            updated_since_ms,
+        )
+    }
+
+    fn find(&self, native_session_id: &str) -> Result<StoreSession, ()> {
+        let db = open_store(&self.home).map_err(|_| ())?;
+        db.query_row(
+            "SELECT task_id,workspace_path,workspace_identity,COALESCE(NULLIF(cli_title,''),title),task_status,cli_last_outcome,updated_at,cli_updated_at,archived FROM tasks WHERE task_id=? AND deleted=0 AND cli_deleted=0",
+            params![native_session_id],
+            map_row,
+        )
+        .optional()
+        .map_err(|_| ())?
+        .ok_or(())
+    }
+
+    pub(super) fn probe(
+        &self,
+        native_session_id: &str,
+    ) -> Result<herder::domain::adapter::SessionSnapshot, ()> {
+        let session = self.find(native_session_id)?;
+        let activity = match session.status.as_str() {
+            "running" | "busy" | "in_progress" => herder::domain::adapter::SessionActivity::Unknown,
+            _ => herder::domain::adapter::SessionActivity::ColdPreparable,
+        };
+        Ok(herder::domain::adapter::SessionSnapshot {
+            address: herder::domain::address::SessionAddress {
+                instance: self.instance.clone(),
+                native_session_id: session.native_session_id,
+            },
+            human_stop: false,
+            activity,
+            capabilities: vec![],
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inventory_from_store(
+    store: &Store,
+    node: &str,
+    instance: &str,
+    cwd: Option<&str>,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+    archived: Option<bool>,
+    updated_since_ms: Option<i64>,
+) -> CallToolResult {
+    let limit = limit.unwrap_or(100) as usize;
+    if cwd.is_some_and(|path| !Path::new(path).is_absolute() || path.contains('\0')) {
+        return CallToolResult::structured_error(
+            json!({"code":"invalid_inventory_filter","effect":"none"}),
+        );
+    }
+    let result = read_store(&store.home, cwd, archived, updated_since_ms, cursor, limit).map(
+        |(sessions, more)| {
+            json!({"sessions":sessions.iter().map(session_row).collect::<Vec<_>>(),
+            "next_cursor":sessions.last().map(|s| s.native_session_id.clone()).filter(|_| more),
+            "complete":!more,"source":"zcode_tasks_index_sqlite","order":"native_id_desc",
+            "node_ref":node,"instance_ref":instance})
+        },
+    );
+    match result {
+        Ok(value) => CallToolResult::structured(value),
+        Err(code) => CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+    }
+}
+
+#[allow(clippy::items_after_test_module)]
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_preserves_store_metadata() {
+        let session = StoreSession {
+            native_session_id: "sess_test".into(),
+            cwd: "/tmp/project".into(),
+            title: Some("fixture".into()),
+            status: derive_status(Some("interrupted".into()), Some("completed".into())),
+            updated_at_ms: 1234,
+            archived: false,
+        };
+        assert_eq!(session.status, "interrupted");
+        assert_eq!(session_row(&session)["updated_at_ms"], 1234);
+        assert_eq!(session_row(&session)["cwd"], "/tmp/project");
+    }
+
+    #[test]
+    fn status_derivation_uses_cli_outcome_only_when_task_status_is_missing() {
+        assert_eq!(derive_status(None, Some("completed".into())), "completed");
+        assert_eq!(derive_status(None, None), "unknown");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn inventory(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    store: Option<&Store>,
+    node: &str,
+    instance: &str,
+    cwd: Option<&str>,
+    cursor: Option<&str>,
+    limit: Option<u32>,
+    archived: Option<bool>,
+    updated_since_ms: Option<i64>,
+) -> CallToolResult {
+    if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
+        return CallToolResult::structured_error(json!({"code":"unauthorized","effect":"none"}));
+    }
+    if policy.harness != "zcode"
+        || policy.instance.node.0 != node
+        || policy.instance.instance_id != instance
+    {
+        return CallToolResult::structured_error(
+            json!({"code":"owner_profile_mismatch","effect":"none"}),
+        );
+    }
+    let Some(store) = store else {
+        return CallToolResult::structured_error(
+            json!({"code":"metadata_inventory_not_enabled","effect":"none"}),
+        );
+    };
+    store.inventory(
+        node,
+        instance,
+        cwd,
+        cursor,
+        limit,
+        archived,
+        updated_since_ms,
+    )
+}
+
+pub(super) fn status(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    store: Option<&Store>,
+    session_ref: &str,
+) -> CallToolResult {
+    let Some(store) = store else {
+        return CallToolResult::structured_error(
+            json!({"code":"metadata_inventory_not_enabled","effect":"none"}),
+        );
+    };
+    let address = match super::owner_reads::authorize_reference(
+        identity,
+        policy,
+        &policy.instance,
+        session_ref,
+    ) {
+        Ok((_, address, _)) => address,
+        Err(code) => return CallToolResult::structured_error(json!({"code":code,"effect":"none"})),
+    };
+    let session = match store.find(&address.native_session_id) {
+        Ok(session) => session,
+        Err(()) => {
+            return CallToolResult::structured_error(
+                json!({"code":"source_unavailable","effect":"none"}),
+            );
+        }
+    };
+    CallToolResult::structured(json!({
+        "session_ref": session_ref,
+        "id": session.native_session_id,
+        "harness": "zcode",
+        "cwd": session.cwd,
+        "title": session.title,
+        "status": session.status,
+        "lastActivity": session.updated_at_ms,
+        "source": "zcode_tasks_index_sqlite",
+    }))
+}
 
 pub(super) struct NativeQueue {
     instance: ZcodeInstance,
