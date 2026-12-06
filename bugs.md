@@ -222,3 +222,10 @@
 - **Расположение.** `crates/herder/src/application/project_release_bridge/reconcile/repair/tests.rs:92` (коммит fa7d88ef).
 - **Воспроизведение.** Прочитать содержимое `sealed-bridge` после сборки фикстуры.
 - **Контекст.** Для семи guard-тестов безвредно: они не ждут успешного исполнения. Если фикстуру понадобится исполнять — писать байты напрямую (`fs::write(&executable, b"#!/bin/sh\n")`) с теми же правами.
+
+## 2026-12-06 — wait вида `workflow_run` никогда не срабатывает: реестр запусков не подключён к wait-контуру
+
+- **Симптом.** Правило `wait { kind: "workflow_run", run_id }` принимается (`armed`), но остаётся `armed` без `detail` неограниченно долго — и на запуске, который уже `failed`, и на запуске, который завершился `completed` при живом правиле. Сессию никто не будит, причина до неё не доходит.
+- **Расположение.** `crates/herder/src/application/scoped_stop/wait_automation.rs:269-280` (`job_registry` требует `workflow_jobs`, иначе `workflow_runtime_unavailable`); `:255-263` (`with_workflow_jobs`); `:1033` (`external_condition(...)?`); `:1272` (`let _ = self.reconcile_rule(...)` глотает ошибку). Сеттер `with_workflow_jobs(` не вызывается ни в одном месте дерева (на `main` 71517073 и на 36c4d1b5 — 0 вызовов) с коммита 02c1f93f.
+- **Воспроизведение.** Изолированный dev-инстанс из 36c4d1b5 (port 18958, свой `CODEX_HOME` и `HERDER_LEASE_DIR`, профиль без recovery/autopilot): сохранить workflow с отказом create (`ask` на модели не из каталога) → запуск `failed` за 5 с; `wait {kind:"workflow_run"}` на него → `armed` спустя 110 с. Контроль: тот же wait, зарегистрированный на работающий запуск с `sleep(8000)` → запуск `completed`, правило всё равно `armed` спустя 50 с.
+- **Контекст.** Найдено при живой проверке кандидата 36c4d1b5 (контур «ask», п.4 — срабатывание wait на failed-запуске). Дефект `main`, не кандидата. Не устранял.
