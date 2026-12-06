@@ -22,6 +22,9 @@ use serde_json::{Value, json};
 /// The application must authorize each operation and its exact resources using
 /// the trusted caller; a verified principal alone is not a grant.
 pub type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = Option<CallToolResult>> + Send + 'a>>;
+
+#[derive(Clone)]
+pub struct OpenCodeCallerSession(pub catalog::DeliveryPeer);
 pub trait ApplicationPort: Send + Sync + 'static {
     /// None means this operation has no handler and must have no effect.
     fn call<'a>(
@@ -458,10 +461,7 @@ mod tests {
             .into_iter()
             .find(|tool| tool.name == "wait")
             .expect("wait tool is advertised");
-        assert_eq!(
-            wait.description.as_deref(),
-            Some(super::WAIT_DESCRIPTION)
-        );
+        assert_eq!(wait.description.as_deref(), Some(super::WAIT_DESCRIPTION));
         assert!(super::WAIT_DESCRIPTION.contains("do not poll"));
     }
 }
@@ -494,6 +494,19 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
+        let mut server = self.clone();
+        if matches!(server.identity.caller(), Caller::Principal(_))
+            && let Some(parent) = ctx
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>())
+        {
+            // This resolves the caller's declared session under the owner's principal; it is not transport-verified self binding.
+            server.identity = server
+                .identity
+                .clone()
+                .with_caller_session(Some(parent.0.clone()));
+        }
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
         let interactive = request.name == "human_request"
@@ -528,26 +541,28 @@ impl ServerHandler for NativeServer {
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
-        )
-            && let Err(error) = self.identity.require_self(None) {
-                let (code, message) = match error {
-                    IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
-                    IdentityError::SelfBindingRequired => (
-                        "self_binding_required",
-                        "verified self-session binding required",
-                    ),
-                    IdentityError::SelfBindingMismatch => (
-                        "self_binding_mismatch",
-                        "self-session binding does not match caller",
-                    ),
-                };
-                return Ok(CallToolResult::structured_error(
-                    json!({"code":code, "effect":"none", "message":message}),
-                )
-                .into());
-            }
-        if let (Some(application), catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms })) =
-            (&self.application, &parsed.request)
+        ) && let Err(error) = server.identity.require_self(None)
+        {
+            let (code, message) = match error {
+                IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
+                IdentityError::SelfBindingRequired => (
+                    "self_binding_required",
+                    "verified self-session binding required",
+                ),
+                IdentityError::SelfBindingMismatch => (
+                    "self_binding_mismatch",
+                    "self-session binding does not match caller",
+                ),
+            };
+            return Ok(CallToolResult::structured_error(
+                json!({"code":code, "effect":"none", "message":message}),
+            )
+            .into());
+        }
+        if let (
+            Some(application),
+            catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms }),
+        ) = (&self.application, &parsed.request)
         {
             return Ok(self
                 .await_target(application, target, *timeout_ms, ctx.ct.cancelled())
@@ -556,7 +571,7 @@ impl ServerHandler for NativeServer {
         }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
-                && !matches!(self.identity.caller(), Caller::Principal(_))
+                && !matches!(server.identity.caller(), Caller::Principal(_))
             {
                 return Ok(CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})).into());
             }
@@ -564,7 +579,7 @@ impl ServerHandler for NativeServer {
             let result = tokio::select! {
                 biased;
                 _ = ctx.ct.cancelled(), if read => return Err(ErrorData::internal_error("Read cancelled", None)),
-                result = self.call_application(application, parsed) => result,
+                result = server.call_application(application, parsed) => result,
             };
             if let Some(result) = result {
                 if interactive

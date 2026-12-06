@@ -26,6 +26,7 @@ name = "herder-browser"
 path = "src/bin/herder_browser.rs"
 
 [dependencies]
+http = "1"
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 base64 = "0.22"
 libc = "0.2"

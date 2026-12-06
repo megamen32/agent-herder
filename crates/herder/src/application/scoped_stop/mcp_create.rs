@@ -460,7 +460,11 @@ where
                     ));
                 }
             };
-            let authority = self.authority.clone();
+            let authority = std::sync::Arc::new(
+                (*self.authority)
+                    .clone()
+                    .with_caller_session(identity.caller_session().cloned()),
+            );
             let grants = self.grants.clone();
             let creator = self.creator.clone();
             let issuer = self.issuer.clone();

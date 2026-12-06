@@ -485,9 +485,15 @@ where
             };
             let principal_id = principal.id.0.clone();
             let authority = self.authority.clone();
-            let caller = self.authority.caller_session().cloned();
+            let caller = identity
+                .caller_session()
+                .cloned()
+                .or_else(|| self.authority.caller_session().cloned());
             let authority = std::sync::Arc::new((*authority).clone().with_caller_session(caller));
-            let delivery_caller = self.authority.caller_session().cloned();
+            let delivery_caller = identity
+                .caller_session()
+                .cloned()
+                .or_else(|| self.authority.caller_session().cloned());
             let instance = self.instance.clone();
             let grants = effective_grants;
             let reader = self.reader.clone();
