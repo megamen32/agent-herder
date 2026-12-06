@@ -390,6 +390,7 @@ pub(super) fn handle(
             scope,
             archived: _,
             parent,
+            ..
         }) => registered_listing(
             identity,
             caller_session,
@@ -1104,6 +1105,7 @@ pub(super) async fn native_opencode_registered_list(
         scope,
         archived: _,
         parent: _,
+        ..
     }) = request
     else {
         return None;
@@ -1177,6 +1179,7 @@ pub(super) fn codex_registered_list(
         scope,
         archived,
         parent,
+        ..
     }) = request
     else {
         return None;
@@ -1728,6 +1731,8 @@ mod tests {
             scope: None,
             archived: None,
             parent: None,
+            limit: None,
+            status: None,
         })
     }
     fn raw() -> Value {
@@ -2502,6 +2507,8 @@ for line in sys.stdin:
                 scope: None,
                 archived: None,
                 parent: None,
+                limit: None,
+                status: None,
             })
         };
         let native = |method: &str, _: Value| {
@@ -2564,6 +2571,8 @@ for line in sys.stdin:
                 scope: None,
                 archived: None,
                 parent: parent.map(str::to_owned),
+                limit: None,
+                status: None,
             })
         };
         let native = |method: &str, _: Value| {

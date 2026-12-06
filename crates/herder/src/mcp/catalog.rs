@@ -349,7 +349,13 @@ actions!(Sessions {
         node_ref: String, instance_ref: String, cwd: Option<String>, cursor: Option<String>,
         limit: Option<u32>, updated_since_ms: Option<i64>, archived: Option<bool>,
     },
-    List { project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String> },
+    List {
+        project_ref: Option<String>, node_ref: Option<String>, instance_ref: Option<String>, cursor: Option<String>, scope: Option<String>, archived: Option<bool>, parent: Option<String>,
+        /// Keep only the newest N rows (by last activity). Omit for all rows.
+        limit: Option<u32>,
+        /// Keep only rows with this status, e.g. running, idle, completed, failed.
+        status: Option<String>,
+    },
 });
 actions!(Accounts {
     List {

@@ -120,24 +120,8 @@ impl MultiOwner {
             .unwrap_or_else(|| denied("session_unavailable")))
     }
 }
-impl ServerHandler for MultiOwner {
-    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        self.primary().server.get_tool(name)
-    }
-    fn get_info(&self) -> ServerConfig {
-        self.primary().server.get_info()
-    }
-    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        self.primary().server.supported_protocol_versions()
-    }
-    async fn list_tools(
-        &self,
-        request: Option<PaginatedRequestParams>,
-        ctx: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        self.primary().server.list_tools(request, ctx).await
-    }
-    async fn call_tool(
+impl MultiOwner {
+    async fn route_call(
         &self,
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
@@ -600,6 +584,7 @@ impl ServerHandler for MultiOwner {
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
+            let item_count = items.len();
             for item in items {
                 if !rows.contains(item) {
                     rows.push(item.clone());
@@ -609,6 +594,13 @@ impl ServerHandler for MultiOwner {
                 binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
+            // The rows already sit in the merged `field` array; repeating them
+            // per source doubled every fan-out answer.
+            let mut data = data;
+            if let Some(object) = data.as_object_mut() {
+                object.remove(field);
+                object.insert(format!("{field}_count"), json!(item_count));
+            }
             sources.push(json!({"instance_ref":binding.instance.instance_id,"result":data}));
         }
         // Every source failed: report the concrete reason instead of an empty
@@ -688,6 +680,48 @@ impl ServerHandler for MultiOwner {
             value["coverage"] = json!(if complete { "complete" } else { "partial" });
         }
         Ok(CallToolResult::structured(value).into())
+    }
+}
+
+impl ServerHandler for MultiOwner {
+    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
+        self.primary().server.get_tool(name)
+    }
+    fn get_info(&self) -> ServerConfig {
+        self.primary().server.get_info()
+    }
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        self.primary().server.supported_protocol_versions()
+    }
+    async fn list_tools(
+        &self,
+        request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        self.primary().server.list_tools(request, ctx).await
+    }
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        // Token budget: `sessions list` may carry a thousand rows. limit/status
+        // shape the final answer here, once, whatever instance produced it.
+        if request.name.as_ref() == "sessions"
+            && let Some(mut args) = request.arguments.clone()
+            && args.get("action") == Some(&json!("list"))
+            && (args.contains_key("limit") || args.contains_key("status"))
+        {
+            let shape = ListShape {
+                limit: args.remove("limit").and_then(|v| v.as_u64()).map(|v| v as usize),
+                status: args.remove("status").and_then(|v| v.as_str().map(str::to_owned)),
+            };
+            let mut inner = request;
+            inner.arguments = Some(args);
+            let response = self.route_call(inner, ctx).await?;
+            return Ok(shape.apply(response));
+        }
+        self.route_call(request, ctx).await
     }
     async fn get_task(
         &self,
@@ -881,5 +915,78 @@ mod tests {
             assert!(!serves_listing("job_list", harness), "job_list/{harness}");
             assert!(!serves_listing("workflow", harness), "workflow/{harness}");
         }
+    }
+}
+
+/// Caller-requested trimming of a `sessions list` answer.
+struct ListShape {
+    limit: Option<usize>,
+    status: Option<String>,
+}
+
+impl ListShape {
+    fn apply(&self, response: CallToolResponse) -> CallToolResponse {
+        let CallToolResponse::Complete(result) = response else {
+            return response;
+        };
+        if result.is_error == Some(true) {
+            return result.into();
+        }
+        let Some(mut value) = result.structured_content.clone() else {
+            return result.into();
+        };
+        let Some(rows) = value.get_mut("sessions").and_then(Value::as_array_mut) else {
+            return result.into();
+        };
+        if let Some(status) = &self.status {
+            rows.retain(|row| row.get("status").and_then(Value::as_str) == Some(status));
+        }
+        let matched = rows.len();
+        rows.sort_by_key(|row| std::cmp::Reverse(activity_ms(row)));
+        if let Some(limit) = self.limit {
+            rows.truncate(limit);
+        }
+        let shown = rows.len();
+        value["matched"] = json!(matched);
+        if shown < matched {
+            value["omitted"] = json!(matched - shown);
+        }
+        CallToolResult::structured(value).into()
+    }
+}
+
+/// Last activity as epoch ms: adapters report a number or an RFC 3339 string.
+fn activity_ms(row: &Value) -> i64 {
+    match row.get("lastActivity") {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|t| t.timestamp_millis())
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod list_shape_tests {
+    use super::*;
+
+    #[test]
+    fn filters_sorts_newest_first_and_counts_omitted() {
+        let rows = json!({"complete":true,"sessions":[
+            {"id":"a","status":"idle","lastActivity":1000},
+            {"id":"b","status":"running","lastActivity":"2026-12-06T00:00:00.000Z"},
+            {"id":"c","status":"idle","lastActivity":3000},
+            {"id":"d","status":"idle"},
+        ]});
+        let shape = ListShape { limit: Some(2), status: Some("idle".into()) };
+        let CallToolResponse::Complete(out) = shape.apply(CallToolResult::structured(rows).into())
+        else {
+            panic!("complete expected");
+        };
+        let value = out.structured_content.unwrap();
+        let ids: Vec<_> = value["sessions"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+        assert_eq!(ids, vec![json!("c"), json!("a")]);
+        assert_eq!(value["matched"], 3);
+        assert_eq!(value["omitted"], 1);
     }
 }

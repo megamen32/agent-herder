@@ -54,7 +54,22 @@ struct Client {
     client_id: String,
     client_name: String,
     redirect_uri: String,
+    /// More redirect URIs from one registration (e.g. claude.ai and claude.com).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra_redirect_uris: Vec<String>,
     created_at: u64,
+}
+impl Client {
+    fn accepts(&self, requested: &str) -> bool {
+        std::iter::once(&self.redirect_uri)
+            .chain(&self.extra_redirect_uris)
+            .any(|registered| same_redirect(registered, requested))
+    }
+    fn redirect_uris(&self) -> Vec<&String> {
+        std::iter::once(&self.redirect_uri)
+            .chain(&self.extra_redirect_uris)
+            .collect()
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Transaction {
@@ -227,8 +242,9 @@ impl OAuthService {
         let _operation = self.operation.lock().await;
         // Lenient by RFC 7591 §3.2.1: the server may replace requested metadata
         // and answers with what it registered (public client, code + refresh).
-        if form.redirect_uris.len() != 1
-            || !allowed_redirect_uri(&form.redirect_uris[0])
+        if form.redirect_uris.is_empty()
+            || form.redirect_uris.len() > 8
+            || !form.redirect_uris.iter().all(|uri| allowed_redirect_uri(uri))
             || form.token_endpoint_auth_method.as_deref().is_some_and(|v| {
                 !matches!(v, "none" | "client_secret_post" | "client_secret_basic")
             })
@@ -249,7 +265,9 @@ impl OAuthService {
         {
             return Err("invalid_client_metadata".into());
         }
-        let redirect_uri = form.redirect_uris[0].clone();
+        let mut uris = form.redirect_uris.into_iter();
+        let redirect_uri = uris.next().unwrap_or_default();
+        let extra_redirect_uris: Vec<String> = uris.collect();
         let mut state = self.load().await?;
         let client = Client {
             client_id: format!("ahc_{}", random_token()),
@@ -257,12 +275,13 @@ impl OAuthService {
                 .client_name
                 .unwrap_or_else(|| "ChatGPT custom MCP".into()),
             redirect_uri,
+            extra_redirect_uris,
             created_at: now(),
         };
         state.clients.push(client.clone());
         self.save(state).await?;
         Ok(
-            json!({"client_id":client.client_id,"client_id_issued_at":client.created_at,"client_name":client.client_name,"redirect_uris":[client.redirect_uri],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
+            json!({"client_id":client.client_id,"client_id_issued_at":client.created_at,"client_name":client.client_name,"redirect_uris":client.redirect_uris(),"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
         )
     }
     async fn begin(&self, q: AuthorizeQuery, headers: &HeaderMap) -> Result<String, String> {
@@ -282,7 +301,7 @@ impl OAuthService {
         let client_row = state
             .clients
             .iter()
-            .find(|c| c.client_id == q.client_id && same_redirect(&c.redirect_uri, &q.redirect_uri))
+            .find(|c| c.client_id == q.client_id && c.accepts(&q.redirect_uri))
             .ok_or("invalid_client")?;
         let transaction = random_token();
         state.transactions.push(Transaction {
@@ -547,13 +566,38 @@ async fn as_metadata(State(service): State<Arc<OAuthService>>) -> Json<Value> {
         json!({"issuer":service.issuer,"authorization_endpoint":format!("{}/oauth/authorize",service.issuer),"token_endpoint":format!("{}/oauth/token",service.issuer),"registration_endpoint":format!("{}/oauth/register",service.issuer),"revocation_endpoint":format!("{}/oauth/revoke",service.issuer),"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"],"scopes_supported":[OWNER_SCOPE,OFFLINE_SCOPE]}),
     )
 }
-async fn register(
-    State(service): State<Arc<OAuthService>>,
-    Json(form): Json<RegisterForm>,
-) -> Response {
+async fn register(State(service): State<Arc<OAuthService>>, body: axum::body::Bytes) -> Response {
+    // Parse by hand: a wrong content type or shape must still answer RFC 7591
+    // JSON, and the journal must show what a client sent (no secrets in DCR).
+    let form: RegisterForm = match serde_json::from_slice(&body) {
+        Ok(form) => form,
+        Err(error) => {
+            eprintln!("oauth register rejected: unparsable body ({error})");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_client_metadata","error_description":error.to_string()})),
+            )
+                .into_response();
+        }
+    };
+    let summary = format!(
+        "client_name={:?} redirect_uris={:?} auth={:?} grants={:?} responses={:?} app={:?}",
+        form.client_name,
+        form.redirect_uris,
+        form.token_endpoint_auth_method,
+        form.grant_types,
+        form.response_types,
+        form.application_type
+    );
     match service.register_client(form).await {
-        Ok(value) => (StatusCode::CREATED, Json(value)).into_response(),
-        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response(),
+        Ok(value) => {
+            eprintln!("oauth register accepted: {summary}");
+            (StatusCode::CREATED, Json(value)).into_response()
+        }
+        Err(error) => {
+            eprintln!("oauth register rejected: {error}: {summary}");
+            (StatusCode::BAD_REQUEST, Json(json!({"error":error}))).into_response()
+        }
     }
 }
 async fn authorize(
