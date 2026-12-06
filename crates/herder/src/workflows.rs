@@ -455,9 +455,11 @@ declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
 interface AskStep {
   /** A model id of the step's instance catalog. */
   model?: string;
-  /** Recorded for the run log; `instance` picks where the step runs. */
+  /** Recorded for the run log. */
   harness?: string;
-  /** An instance_ref from `discover instances`, e.g. "opencode-noticeplace-local"; omit for this workflow's own instance. */
+  /** An instance_ref from `discover instances`; omit for this workflow's own instance. */
+  instance_ref?: string;
+  /** Legacy spelling accepted for saved workflows. */
   instance?: string;
   /** Working directory of a step on another instance; defaults to this workflow's. */
   cwd?: string;
@@ -1513,8 +1515,9 @@ impl WorkflowApplication {
             .unwrap_or_else(|| json!({}));
         // A route step may name another instance; it is created and driven
         // through the fleet port and polled by `poll_remote`.
-        let remote_instance = args["instance"]
+        let remote_instance = args["instance_ref"]
             .as_str()
+            .or_else(|| args["instance"].as_str())
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref)
             .map(str::to_owned);
         let (create_port, deliver_port) = match (&remote_instance, FLEET.get()) {
@@ -1571,6 +1574,7 @@ impl WorkflowApplication {
                     );
                     return;
                 };
+                let refused = result.is_error == Some(true);
                 if session_ref_from_create_content(&content).is_none()
                     && let Some(task_id) =
                         content.get("_herder_create_task").and_then(Value::as_str)
@@ -1615,14 +1619,19 @@ impl WorkflowApplication {
                 match session_ref_from_create_content(&content) {
                     Some((session_ref, native_session_id)) => (session_ref, native_session_id),
                     None => {
+                        let error = create_error_text(&content)
+                            .unwrap_or_else(|| "create session returned no session_ref".to_owned());
                         self.record_dispatch_failure(
                             &id,
                             &source,
                             &journal,
                             &pending,
                             &call,
-                            "create session returned no session_ref",
+                            &error,
                         );
+                        if refused || create_effect_is_none(&content) {
+                            self.mark_dispatch_terminal(&id, &call.key);
+                        }
                         return;
                     }
                 }
@@ -1706,6 +1715,14 @@ impl WorkflowApplication {
             job.state = JobState::Waiting;
         });
         eprintln!("[workflow {id} {}] {error}", call.key);
+    }
+
+    fn mark_dispatch_terminal(&self, id: &str, key: &str) {
+        let _ = self.jobs.update(id, |job| {
+            let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            result["dispatch"][key]["attempts"] = json!(5);
+            job.result = Some(result);
+        });
     }
 
     fn record_dispatch_attempt(&self, id: &str, key: &str) -> bool {
@@ -2084,6 +2101,29 @@ fn session_ref_from_create_content(content: &Value) -> Option<(String, Option<St
     Some((session_ref, native_session_id))
 }
 
+fn create_effect_is_none(content: &Value) -> bool {
+    content.get("effect").and_then(Value::as_str) == Some("none")
+}
+
+fn create_error_text(content: &Value) -> Option<String> {
+    let object = content.as_object()?;
+    let code = object.get("code").and_then(Value::as_str);
+    let message = object.get("message").and_then(Value::as_str);
+    let correction = object.get("correction").and_then(Value::as_str);
+    if code.is_none() && message.is_none() && correction.is_none() {
+        return None;
+    }
+    Some(
+        [code.map(|value| format!("code: {value}")),
+            message.map(|value| format!("message: {value}")),
+            correction.map(|value| format!("correction: {value}"))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("; "),
+    )
+}
+
 fn webhook_matches(trigger: &Value, event: &Value) -> bool {
     if trigger
         .get("source")
@@ -2303,7 +2343,7 @@ const ask = async (prompt, options = {}) => {
     const timeoutMs = step.timeoutMs ?? options.timeoutMs ?? null;
     for (let attempt = 1; attempt <= tries; attempt++) {
       try {
-        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance_ref: step.instance_ref ?? step.instance ?? null, instance: step.instance_ref ?? step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
         if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
         return value;
       } catch (error) {
