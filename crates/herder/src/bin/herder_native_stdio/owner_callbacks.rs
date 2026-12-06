@@ -272,6 +272,37 @@ mod callback_tests {
     }
 }
 
+/// A chat parent hears only the newest outcome of a child. Every message lands
+/// in a person's chat, so turns a newer turn already superseded are history:
+/// a restart forgets which children it has read and would otherwise replay
+/// each old failure as a fresh message.
+fn reportable<T>(turns: impl Iterator<Item = T>, chat_parent: bool) -> Vec<T> {
+    if chat_parent {
+        turns.last().into_iter().collect()
+    } else {
+        turns.collect()
+    }
+}
+
+#[cfg(test)]
+mod reportable_tests {
+    use super::reportable;
+
+    #[test]
+    fn a_chat_parent_hears_only_the_newest_outcome() {
+        assert_eq!(
+            reportable(["old", "older", "newest"].into_iter(), true),
+            ["newest"]
+        );
+        assert!(reportable(std::iter::empty::<&str>(), true).is_empty());
+    }
+
+    #[test]
+    fn a_session_parent_still_hears_every_turn() {
+        assert_eq!(reportable(["a", "b"].into_iter(), false), ["a", "b"]);
+    }
+}
+
 /// Full thread reads are the expensive part of a tick. A start or a restart
 /// spreads its first pass over several ticks instead of holding one tick for
 /// every child.
@@ -374,14 +405,13 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
                     parent.harness, parent.host_id, parent.native_session_id
                 ))
             };
-            for turn in turns {
-                if completion.as_ref().is_some_and(|callback| {
+            let wanted = turns.into_iter().filter(|turn| {
+                !(completion.as_ref().is_some_and(|callback| {
                     callback.turn_id != turn.enrolled_turn || turn.status == "needs_input"
                 }) || (completion.is_none()
-                    && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone())))
-                {
-                    continue;
-                }
+                    && explicit.contains(&(reference.clone(), turn.enrolled_turn.clone()))))
+            });
+            for turn in reportable(wanted, is_claude_web(&parent)) {
                 let body = if is_claude_web(&parent) {
                     let name = completion
                         .as_ref()
@@ -771,7 +801,9 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             // Half a minute per line, plus every tick that read a thread or
             // ran long: a slow scan starves the owner's other reads.
             if tracked > 0
-                && (elapsed >= Duration::from_millis(500) || full_reads > 0 || tick.is_multiple_of(15))
+                && (elapsed >= Duration::from_millis(500)
+                    || full_reads > 0
+                    || tick.is_multiple_of(15))
             {
                 eprintln!(
                     "parent callback scan: children={tracked} thread_reads={full_reads} elapsed_ms={}",
