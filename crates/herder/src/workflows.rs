@@ -19,7 +19,7 @@ use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -699,7 +699,25 @@ github.waitCI = async (owner: string, repo: string, runId: number) => {
     }
 }
 
-type CompletionRead = oneshot::Receiver<Result<Option<String>, String>>;
+#[derive(Debug)]
+pub enum WorkflowCompletionError {
+    Terminal(String),
+    Retryable(String),
+}
+
+type CompletionResult = Result<Option<String>, WorkflowCompletionError>;
+
+#[derive(PartialEq, Eq)]
+struct DispatchIdentity {
+    native_session_id: String,
+    attempt: Option<u64>,
+    dispatched_at: Option<u64>,
+}
+
+struct CompletionRead {
+    dispatch: DispatchIdentity,
+    result: oneshot::Receiver<CompletionResult>,
+}
 
 pub struct WorkflowApplication {
     workflows: WorkflowRepository,
@@ -711,8 +729,7 @@ pub struct WorkflowApplication {
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
-    /// A confirmed missing session is reported as `thread not found: <native_session_id>`.
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
+    fn completion(&self, native_session_id: &str) -> CompletionResult;
 }
 
 pub trait WorkflowCallback: Send + Sync {
@@ -928,29 +945,37 @@ impl WorkflowApplication {
         host: &WorkflowHost,
         job_id: &str,
         call_key: &str,
-        native_session_id: &str,
-    ) -> Option<Result<Option<String>, String>> {
+        dispatch: DispatchIdentity,
+    ) -> Option<CompletionResult> {
         let mut reads = self.completion_reads.lock().expect("workflow reads lock");
         let calls = reads.entry(job_id.to_owned()).or_default();
-        match calls.entry(call_key.to_owned()) {
-            Entry::Vacant(entry) => {
-                let (send, receive) = oneshot::channel();
-                entry.insert(receive);
-                let reader = Arc::clone(&host.reader);
-                let native_session_id = native_session_id.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    let _ = send.send(reader.completion(&native_session_id));
-                });
-                None
-            }
-            Entry::Occupied(mut entry) => match entry.get_mut().try_recv() {
+        if let Some(read) = calls.get_mut(call_key)
+            && read.dispatch == dispatch
+        {
+            return match read.result.try_recv() {
                 Err(oneshot::error::TryRecvError::Empty) => None,
                 result => {
-                    entry.remove();
+                    calls.remove(call_key);
                     result.ok()
                 }
-            },
+            };
         }
+
+        let (send, receive) = oneshot::channel();
+        let native_session_id = dispatch.native_session_id.clone();
+        // Replacing a dispatch drops its receiver, including any late result.
+        calls.insert(
+            call_key.to_owned(),
+            CompletionRead {
+                dispatch,
+                result: receive,
+            },
+        );
+        let reader = Arc::clone(&host.reader);
+        tokio::task::spawn_blocking(move || {
+            let _ = send.send(reader.completion(&native_session_id));
+        });
+        None
     }
 
     fn tick(&self) {
@@ -994,54 +1019,53 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
-                if result["dispatch"][&call.key]["dispatched"] == json!(true)
-                    && result["dispatch"][&call.key]["remote"] == json!(true)
-                {
-                    self.poll_remote(&job.id, source, &journal, call, &result["dispatch"][&call.key]);
-                } else if result["dispatch"][&call.key]["dispatched"] == json!(true) {
-                    let Some(native_session_id) =
-                        result["dispatch"][&call.key]["native_session_id"].as_str()
-                    else {
+                let dispatch = &result["dispatch"][&call.key];
+                if dispatch["dispatched"] == json!(true) && dispatch["remote"] == json!(true) {
+                    self.poll_remote(&job.id, source, &journal, call, dispatch);
+                } else if dispatch["dispatched"] == json!(true) {
+                    let Some(native_session_id) = dispatch["native_session_id"].as_str() else {
                         continue;
                     };
                     if let Some(host) = &self.host
-                        && let Some(completion) =
-                            self.poll_local_completion(host, &job.id, &call.key, native_session_id)
+                        && let Some(completion) = self.poll_local_completion(
+                            host,
+                            &job.id,
+                            &call.key,
+                            DispatchIdentity {
+                                native_session_id: native_session_id.to_owned(),
+                                attempt: dispatch["attempts"].as_u64(),
+                                dispatched_at: dispatch["dispatched_at"].as_u64(),
+                            },
+                        )
                     {
-                        match completion {
-                            Ok(Some(answer)) => {
-                                let mut completed = journal.clone();
-                                let value =
-                                    serde_json::from_str(&answer).unwrap_or(Value::String(answer));
-                                completed
-                                    .insert(call.key.clone(), JournalValue::Ok { ok: true, value });
-                                self.spawn_advance(job.id.clone(), source.to_owned(), completed);
+                        let value = match completion {
+                            Ok(Some(answer)) => Some(JournalValue::Ok {
+                                ok: true,
+                                value: serde_json::from_str(&answer)
+                                    .unwrap_or(Value::String(answer)),
+                            }),
+                            Err(WorkflowCompletionError::Terminal(error)) => {
+                                Some(JournalValue::Err { ok: false, error })
                             }
-                            Err(error)
-                                if error.strip_prefix("thread not found: ")
-                                    == Some(native_session_id) =>
-                            {
-                                let mut failed = journal.clone();
-                                failed.insert(
-                                    call.key.clone(),
-                                    JournalValue::Err { ok: false, error },
-                                );
-                                self.spawn_advance(job.id.clone(), source.to_owned(), failed);
+                            Ok(None) | Err(WorkflowCompletionError::Retryable(_)) => {
+                                // A silent child may exceed the existing route deadline.
+                                ask_timeout(call, dispatch)
+                                    .map(|error| JournalValue::Err { ok: false, error })
                             }
-                            Ok(None) | Err(_) => {
-                                // `ask` route steps may bound an attempt; a silent
-                                // child then fails it so the next step can run.
-                                if let Some(error) =
-                                    ask_timeout(call, &result["dispatch"][&call.key])
-                                {
-                                    let mut failed = journal.clone();
-                                    failed.insert(
-                                        call.key.clone(),
-                                        JournalValue::Err { ok: false, error },
-                                    );
-                                    self.spawn_advance(job.id.clone(), source.to_owned(), failed);
-                                }
-                            }
+                        };
+                        if let Some(value) = value {
+                            let mut completed = journal.clone();
+                            completed.insert(call.key.clone(), value);
+                            self.spawn_advance_if(
+                                job.id.clone(),
+                                source.to_owned(),
+                                completed,
+                                |current| {
+                                    current.result.as_ref().is_some_and(|result| {
+                                        &result["dispatch"][&call.key] == dispatch
+                                    })
+                                },
+                            );
                         }
                     }
                 } else if let Some(host) = &self.host {
@@ -1110,12 +1134,23 @@ impl WorkflowApplication {
 
     /// Claim a suspended run for exactly one advancing task; later ticks leave it alone.
     fn spawn_advance(&self, id: String, source: String, journal: Journal) {
+        self.spawn_advance_if(id, source, journal, |_| true);
+    }
+
+    fn spawn_advance_if(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        still_current: impl FnOnce(&JobRecord) -> bool,
+    ) {
         let mut claimed = false;
         let result = self.jobs.update(&id, |job| {
             if matches!(
                 job.state,
                 JobState::Queued | JobState::Waiting | JobState::Interrupted
-            ) {
+            ) && still_current(job)
+            {
                 job.state = JobState::Running;
                 job.status_message = Some("workflow running".into());
                 claimed = true;
@@ -2989,7 +3024,7 @@ mod tests {
     struct NoCompletion;
 
     impl WorkflowCompletionReader for NoCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+        fn completion(&self, _: &str) -> CompletionResult {
             Ok(None)
         }
     }
@@ -3037,7 +3072,7 @@ mod tests {
     struct BlockingCompletion(Mutex<std::sync::mpsc::Receiver<()>>);
 
     impl WorkflowCompletionReader for BlockingCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+        fn completion(&self, _: &str) -> CompletionResult {
             let _ = self.0.lock().unwrap().recv();
             Ok(None)
         }
@@ -3098,14 +3133,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_tick_discards_stale_completion_after_redispatch() {
+        struct RedispatchedCompletion(
+            Mutex<Option<(oneshot::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+        );
+
+        impl WorkflowCompletionReader for RedispatchedCompletion {
+            fn completion(&self, _: &str) -> CompletionResult {
+                let gate = self.0.lock().unwrap().take();
+                if let Some((started, release)) = gate {
+                    started.send(()).unwrap();
+                    release.recv().unwrap();
+                    Ok(Some("stale answer".into()))
+                } else {
+                    Ok(Some("current answer".into()))
+                }
+            }
+        }
+
+        for (next_session, next_attempt) in [("lost-child", 2), ("new-child", 1)] {
+            let directory = tempfile::tempdir().unwrap();
+            let (release, blocked) = std::sync::mpsc::channel();
+            let (started, reading) = oneshot::channel();
+            let application = ask_host(
+                directory.path(),
+                RedispatchedCompletion(Mutex::new(Some((started, blocked)))),
+            );
+            let job = suspend_ask(&application, "redispatched", ASK_SOURCE).await;
+            mark_child_dispatched(&application, &job);
+            let result = job.result.unwrap();
+            let key = result["pending"][0]["key"].as_str().unwrap();
+            let change_dispatch = |session, attempt| {
+                application
+                    .jobs
+                    .update(&job.id, |job| {
+                        let dispatch = &mut job.result.as_mut().unwrap()["dispatch"][key];
+                        dispatch["native_session_id"] = json!(session);
+                        dispatch["attempts"] = json!(attempt);
+                    })
+                    .unwrap();
+            };
+            change_dispatch("lost-child", 1);
+            application.tick();
+            tokio::time::timeout(Duration::from_secs(3), reading)
+                .await
+                .unwrap()
+                .unwrap();
+            change_dispatch(next_session, next_attempt);
+            release.send(()).unwrap();
+
+            let done = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    application.tick();
+                    let saved = application.jobs.get(&job.id).unwrap().unwrap();
+                    if saved.state.terminal() {
+                        break saved;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(done.state, JobState::Completed);
+            assert_eq!(
+                done.result,
+                Some(json!("current answer")),
+                "stale completion was consumed for {next_session}, attempt {next_attempt}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn workflow_tick_fails_only_on_confirmed_missing_session() {
         struct MissingAfterTransient(AtomicUsize);
         impl WorkflowCompletionReader for MissingAfterTransient {
-            fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+            fn completion(&self, native_session_id: &str) -> CompletionResult {
                 if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                    Err("reader temporarily unavailable".into())
+                    Err(WorkflowCompletionError::Retryable(
+                        "reader temporarily unavailable".into(),
+                    ))
                 } else {
-                    Err(format!("thread not found: {native_session_id}"))
+                    Err(WorkflowCompletionError::Terminal(format!(
+                        "thread not found: {native_session_id}"
+                    )))
                 }
             }
         }

@@ -564,6 +564,77 @@ for line in sys.stdin:
 }
 
 #[test]
+fn workflow_terminal_native_status_fails_the_step() {
+    use herder::{
+        application::automation_jobs::{JobRegistry, JobState},
+        workflows::WorkflowApplication,
+    };
+    use serde_json::json;
+    use std::{thread, time::{Duration, Instant}};
+
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let fake = f.root.join("fake-codex");
+    let script = fs::read_to_string(&fake).unwrap().replace(
+        " elif m=='thread/read':",
+        r#" elif m=='thread/read' and p['threadId'] in ('failed','error','systemError'):
+  v={'thread':{'id':p['threadId'],'status':{'type':p['threadId']}}}
+ elif m=='thread/read':"#,
+    );
+    fs::write(&fake, script).unwrap();
+
+    let path = WorkflowApplication::workflow_jobs_path(&f.db);
+    let jobs = JobRegistry::open(&path).unwrap();
+    let runs = ["failed", "error", "systemError"].map(|status| {
+        let job = jobs.start("workflow", status, None).unwrap();
+        jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.result = Some(json!({
+                "source": "async function main() { return await agent('codex','test').ask('hello'); }",
+                "journal": {},
+                "pending": [{"key":"0:agent.ask","kind":"agent.ask","args":{}}],
+                "dispatch": {"0:agent.ask":{"dispatched":true,"native_session_id":status,"attempts":1}}
+            }));
+        }).unwrap();
+        (job.id, status)
+    });
+    drop(jobs);
+    let jobs = JobRegistry::open(&path).unwrap();
+    let leases = f.root.join("leases");
+    fs::create_dir(&leases).unwrap();
+    let mut child = FixtureChild(
+        Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &f.root)
+            .env("HERDER_LEASE_DIR", leases)
+            .arg("--trusted-owner-profile")
+            .arg(&f.profile)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn().unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    for (id, status) in runs {
+        let saved = loop {
+            let saved = jobs.get(&id).unwrap().unwrap();
+            assert!(child.0.try_wait().unwrap().is_none(), "isolated owner exited");
+            if saved.state == JobState::Failed || Instant::now() >= deadline {
+                break saved;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(saved.state, JobState::Failed, "{status} left the workflow waiting");
+        assert_eq!(
+            saved.error.as_deref(),
+            Some(format!("Codex turn reported an error ({status})").as_str())
+        );
+    }
+}
+
+#[test]
 fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     use std::io::{BufRead, BufReader, Write};
     let f = Fixture::new();

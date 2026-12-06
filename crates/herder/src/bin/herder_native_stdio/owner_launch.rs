@@ -45,7 +45,9 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost},
+    workflows::{
+        CloudWorkflowCallback, WorkflowCompletionError, WorkflowCompletionReader, WorkflowHost,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -573,25 +575,34 @@ struct CodexWorkflowReader {
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+    fn completion(&self, native_session_id: &str) -> Result<Option<String>, WorkflowCompletionError> {
+        let control = self.control.create.native_control();
         let target = SessionAddress {
-            instance: self.control.create.native_control().instance().clone(),
+            instance: control.instance().clone(),
             native_session_id: native_session_id.to_owned(),
         };
-        let control = self.control.create.native_control();
         let thread = match control.read_snapshot_thread(&target) {
             Ok(thread) => thread,
             Err(error) => {
                 if control.confirms_missing_recovery_thread(native_session_id) {
-                    return Err(format!("thread not found: {native_session_id}"));
+                    return Err(WorkflowCompletionError::Terminal(format!(
+                        "thread not found: {native_session_id}"
+                    )));
                 }
-                return Err(error.0);
+                return Err(WorkflowCompletionError::Retryable(error.0));
             }
         };
         let status = thread["status"]["type"].as_str().unwrap_or_default();
         // A cold thread can be reported as not loaded even when it is missing.
         if status == "notLoaded" && control.confirms_missing_recovery_thread(native_session_id) {
-            return Err(format!("thread not found: {native_session_id}"));
+            return Err(WorkflowCompletionError::Terminal(format!(
+                "thread not found: {native_session_id}"
+            )));
+        }
+        if matches!(status, "failed" | "error" | "systemError") {
+            return Err(WorkflowCompletionError::Terminal(format!(
+                "Codex turn reported an error ({status})"
+            )));
         }
         if !matches!(status, "idle" | "completed" | "finished") {
             return Ok(None);
@@ -599,10 +610,10 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         let mut messages = self
             .messages
             .lock()
-            .map_err(|_| "Codex reader unavailable".to_owned())?;
+            .map_err(|_| WorkflowCompletionError::Retryable("Codex reader unavailable".into()))?;
         let page = messages
             .list_messages(native_session_id, None, 200)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| WorkflowCompletionError::Retryable(error.to_string()))?;
         Ok(page.data.into_iter().rev().find_map(|message| {
             matches!(
                 message.role,
