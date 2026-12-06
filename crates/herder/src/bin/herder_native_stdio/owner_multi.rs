@@ -28,6 +28,54 @@ mod owner_fleet;
 struct MultiOwner {
     bindings: Arc<Vec<BoundOwner>>,
 }
+
+/// Lets a workflow `ask` route step create, prompt and read a child session
+/// on any owner instance of this process. Each call runs through that
+/// owner's own server, limits and receipts, as the operator panel does.
+struct FleetPort {
+    bindings: std::sync::Weak<Vec<BoundOwner>>,
+}
+
+impl FleetPort {
+    fn attach(bindings: &Arc<Vec<BoundOwner>>) {
+        if bindings.len() > 1 {
+            herder::workflows::attach_fleet(Arc::new(Self {
+                bindings: Arc::downgrade(bindings),
+            }));
+        }
+    }
+}
+
+impl herder::mcp::transport::ApplicationPort for FleetPort {
+    fn call<'a>(
+        &'a self,
+        _identity: &'a herder::auth::identity::ConnectionIdentity,
+        request: herder::mcp::catalog::Request,
+    ) -> herder::mcp::transport::ApplicationFuture<'a> {
+        use herder::mcp::catalog::{Access, Create, Deliver, Dispatched, Request, Session};
+        Box::pin(async move {
+            let owner = MultiOwner {
+                bindings: self.bindings.upgrade()?,
+            };
+            let (binding, access) = match &request {
+                Request::Create(Create::Named { instance_ref, .. }) => {
+                    (owner.by_instance(instance_ref).ok()?, Access::Mutate)
+                }
+                Request::Deliver(Deliver::Session { session_ref, .. }) => {
+                    (owner.by_session(session_ref).ok()?, Access::Mutate)
+                }
+                Request::Session(
+                    Session::Status { session_ref } | Session::Messages { session_ref, .. },
+                ) => (owner.by_session(session_ref).ok()?, Access::Read),
+                _ => return None,
+            };
+            binding
+                .server
+                .panel_call(Dispatched { request, access })
+                .await
+        })
+    }
+}
 fn unavailable() -> ErrorData {
     ErrorData::invalid_params("unknown or ambiguous owner instance/session/task", None)
 }
@@ -833,6 +881,7 @@ pub async fn build_http(
         .server
         .clone();
     super::owner_callbacks::start(Arc::downgrade(&bindings));
+    FleetPort::attach(&bindings);
     Ok((Arc::new(MultiOwner { bindings }), Arc::new(primary)))
 }
 
@@ -845,6 +894,7 @@ pub(super) async fn serve_bindings(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let bindings = Arc::new(bindings);
     super::owner_callbacks::start(Arc::downgrade(&bindings));
+    FleetPort::attach(&bindings);
     if let Some(address) = std::env::var_os("AGENT_HERDER_WORKFLOW_HOOK_ADDR") {
         let address = address.to_string_lossy().into_owned();
         let secret = std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
