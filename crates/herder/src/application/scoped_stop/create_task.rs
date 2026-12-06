@@ -597,6 +597,44 @@ impl ScopedAuthority {
 }
 
 impl ScopedAuthority {
+    /// The child session of the caller's own create, once it exists. Its
+    /// first turn may still be running.
+    pub fn create_session_ref(
+        &self,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        id: &str,
+    ) -> Option<String> {
+        let Caller::Principal(principal) = identity.caller() else {
+            return None;
+        };
+        let (_gate, writer) = self.lock().ok()?;
+        let raw: Option<String> = writer
+            .connection()
+            .query_row(
+                "SELECT result_json FROM tasks WHERE task_id=?1 AND principal=?2",
+                params![id, principal.id.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()?;
+        let record: Record = serde_json::from_str(&raw?).ok()?;
+        if record.kind != "fresh_create_prompt_v1" {
+            return None;
+        }
+        let target = serde_json::to_string(&record.instance).ok()?;
+        identity
+            .authorize(
+                grants,
+                &PrivateResource::Resource(format!("instance:{target}")),
+                Action::Write,
+            )
+            .ok()?;
+        record.session_ref
+    }
+}
+
+impl ScopedAuthority {
     /// Resolve a working or terminal UNKNOWN aggregate to its exact delivery.
     /// The task grant resolver still independently authorizes session read.
     pub(super) fn create_child_for_reconciliation(
