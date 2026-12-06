@@ -268,3 +268,10 @@
 - **Расположение.** Тесты запуска `crates/herder-http` (фикстура `oauth_lock`); причина не локализована.
 - **Воспроизведение.** `cargo test --locked --manifest-path crates/herder-http/Cargo.toml` на `origin/main` (51b021a1): тот же тест падает с 400.
 - **Контекст.** Наблюдено исполнителем codex sol 06.12.2026 11:50–12:20 на ветке `feat/herder-autoparent-20261206` и на `origin/main` — одинаково, то есть ветка его не вызывает. Лид сам не воспроизводил. Не исправлено.
+
+## 2026-12-06 — интеграционный тест zcode_callback_registration красный на main: «ZCode parent was not registered»
+
+- **Симптом.** `cargo test --locked --manifest-path crates/herder/Cargo.toml --test zcode_callback_registration` на `origin/main` (69425d89): `0 passed; 1 failed`, паника в `tests/zcode_callback_registration.rs:228:5` — утверждение «ZCode parent was not registered».
+- **Расположение.** `crates/herder/tests/zcode_callback_registration.rs:173-228`; регистрация родителя колбэка create для stdio-владельца (точное место в коде не локализовано).
+- **Воспроизведение.** Команда выше по рецепту AGENTS.md (PATH с `~/.cargo/bin`, umask 077, приватный TMPDIR, модуль TypeScript): 06.12.2026 13:28 — падение на main; 13:27 — то же на ветке `feat/herder-autoparent-20261206` (b69fda6e).
+- **Контекст.** Тест лежит вне набора `--lib`, поэтому гейт его не видел. Ревью astra приняло его падение за регрессию ветки автородителя; лид проверил базу — на main падает так же. Если тест прав, колбэки create для stdio-владельцев на бою теряют родителя. Не исправлено.
