@@ -381,6 +381,16 @@ impl NativeSessionReader for NativeReader {
 }
 
 impl herder::application::scoped_stop::wait_automation::NativeTurnReader for NativeReader {
+    fn check_automatic_continuation(
+        &self,
+    ) -> Option<herder::application::scoped_stop::wait_automation::ContinuationCheck<'_>> {
+        Some(Box::pin(async {
+            self.recovery.connection().read_api().await
+                .map(|api| api.has_synthetic_queue)
+                .map_err(|_| "automatic_continuation_unavailable")
+        }))
+    }
+
     fn current_turn(
         &self,
         target: &SessionAddress,

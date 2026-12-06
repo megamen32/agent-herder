@@ -14,11 +14,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    future::Future,
     os::unix::fs::MetadataExt,
+    pin::Pin,
     sync::{Arc, OnceLock},
 };
 
 pub(super) type Result<T> = std::result::Result<T, &'static str>;
+pub type ContinuationCheck<'a> = Pin<Box<dyn Future<Output = Result<bool>> + Send + 'a>>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +47,10 @@ pub struct NativeTurn {
 
 /// A missing turn or idle state is never a completion receipt.
 pub trait NativeTurnReader: Send + Sync + 'static {
+    fn check_automatic_continuation(&self) -> Option<ContinuationCheck<'_>> {
+        None
+    }
+
     fn current_turn(
         &self,
         target: &SessionAddress,
@@ -100,6 +107,10 @@ pub struct DependencySource {
     reader: Arc<dyn NativeTurnReader>,
 }
 impl DependencySource {
+    pub(super) fn check_automatic_continuation(&self) -> Option<ContinuationCheck<'_>> {
+        self.reader.check_automatic_continuation()
+    }
+
     pub(super) fn harness(&self) -> &str {
         &self.harness
     }

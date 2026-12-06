@@ -63,7 +63,8 @@ class Handler(BaseHTTPRequestHandler):
                                          "text": "fixture work", "time": {"created": started + 10}}]})
         if path.startswith(base + "/message/"):
             for row in inbox:
-                if path == base + "/message/" + row["id"] and row["payload"]["metadata"]["agentHerderInputId"].startswith("compat-resume:v1:"):
+                key = row["payload"]["metadata"]["agentHerderInputId"]
+                if path == base + "/message/" + row["id"] and (key.startswith("compat-resume:v1:") or Path("confirm-waits").exists()):
                     return self.reply({"data": {**row, **row["payload"]}})
             return self.reply({"_tag": "MessageNotFoundError", "sessionID": session_id,
                                "messageID": path.split("/")[-1]}, 404)
@@ -77,7 +78,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"data": {"id": "msg_Queued", "sessionID": session_id,
                                         "delivery": body["delivery"]}})
         assert self.path == base + "/synthetic"
-        assert not Path("no-synthetic").exists()
+        if Path("no-synthetic").exists() or Path("no-synthetic-post").exists():
+            return self.reply({"code": "route_not_found"}, 404)
         assert body["resume"] and body["delivery"] == "queue"
         row = {"id": body["id"], "sessionID": session_id, "time": {"created": started + 30},
                "type": "synthetic", "delivery": "queue",
