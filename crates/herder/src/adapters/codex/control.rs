@@ -446,7 +446,7 @@ impl CodexControl {
             .connection
             .request(
                 "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": true}),
+                json!({"threadId": target.native_session_id, "includeTurns": false}),
                 self.timeout,
             )
             .map_err(|e| ReadError(e.to_string()))?;
@@ -464,19 +464,40 @@ impl CodexControl {
     pub fn wait_for_idle(&self, target: &SessionAddress) -> Result<(), SubmitError> {
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {
-            let thread = self
-                .read_snapshot_thread(target)
+            self.read_snapshot_thread(target)
                 .map_err(|error| SubmitError::DefinitelyNotSent { reason: error.0 })?;
-            let turns = thread
-                .get("turns")
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| SubmitError::DefinitelyNotSent {
+                    reason: "Codex control lock poisoned".into(),
+                })?;
+            let response = state
+                .connection
+                .request(
+                    "thread/turns/list",
+                    json!({
+                        "threadId": target.native_session_id,
+                        "cursor": null,
+                        "limit": LOOKUP_PAGE_LIMIT,
+                        "sortDirection": "desc",
+                        "itemsView": "notLoaded"
+                    }),
+                    self.timeout,
+                )
+                .map_err(|error| SubmitError::DefinitelyNotSent {
+                    reason: error.to_string(),
+                })?;
+            let busy = response
+                .get("data")
                 .and_then(Value::as_array)
                 .ok_or_else(|| SubmitError::DefinitelyNotSent {
-                    reason: "Codex turn state unavailable".into(),
-                })?;
-            if !turns
+                    reason: "thread/turns/list response omitted data array".into(),
+                })?
                 .iter()
-                .any(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
-            {
+                .any(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"));
+            drop(state);
+            if !busy {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -1210,6 +1231,18 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, SubmitError::DefinitelyNotSent { .. }));
+    }
+
+    #[test]
+    fn idle_wait_reads_turns_separately_from_thread_metadata() {
+        let _fixture = fixture_lock();
+        let body = "import json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read':\n  assert p['includeTurns'] is False\n  result={'thread':{'id':p['threadId'],'status':{'type':'active'}}}\n elif m == 'thread/turns/list': result={'data':[], 'nextCursor':None}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}), flush=True)";
+        let (control, _root) = fake_control(body, Duration::from_secs(2));
+        let target = SessionAddress {
+            instance: control.instance().clone(),
+            native_session_id: "thread-empty".into(),
+        };
+        control.wait_for_idle(&target).unwrap();
     }
 
     #[tokio::test]
