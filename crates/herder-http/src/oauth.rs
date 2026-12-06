@@ -1,6 +1,6 @@
 use axum::{
     Form, Json, Router,
-    extract::{Query, State},
+    extract::{Query, RawQuery, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -28,6 +28,7 @@ const CODE_TTL: u64 = 120;
 const TRANSACTION_TTL: u64 = 600;
 const LOCAL_ACCESS_TTL: u64 = 365 * 24 * 60 * 60;
 const OWNER_SSO_CHECK: &str = "http://127.0.0.1:18991/check";
+const OWNER_SSO_LOGIN: &str = "https://auth.bezrabotnyi.com/login";
 
 #[derive(Clone)]
 pub struct OAuthService {
@@ -110,7 +111,8 @@ struct AuthorizeQuery {
     response_type: String,
     code_challenge: String,
     code_challenge_method: String,
-    resource: String,
+    // RFC 8707: clients SHOULD send it; when absent the single resource applies.
+    resource: Option<String>,
     state: String,
     scope: Option<String>,
 }
@@ -126,12 +128,14 @@ struct RegisterForm {
 #[derive(Deserialize)]
 struct TokenForm {
     grant_type: String,
+    // Public clients send it in the body; some send it via HTTP Basic instead.
+    #[serde(default)]
     client_id: String,
     code: Option<String>,
     redirect_uri: Option<String>,
     code_verifier: Option<String>,
     refresh_token: Option<String>,
-    resource: String,
+    resource: Option<String>,
     scope: Option<String>,
 }
 #[derive(Deserialize)]
@@ -160,9 +164,20 @@ impl OAuthService {
     pub async fn set_owner_subject(&self, subject: String) {
         *self.owner_subject.lock().await = subject;
     }
+    /// Absent resource means this server's only resource; a trailing slash is
+    /// the same resource (clients normalise the URL the user typed).
+    fn resource_matches(&self, value: Option<&str>) -> bool {
+        value.is_none_or(|v| v.trim_end_matches('/') == self.resource.trim_end_matches('/'))
+    }
     pub fn routes(self: Arc<Self>) -> Router {
         Router::new()
             .route("/.well-known/oauth-authorization-server", get(as_metadata))
+            // RFC 8414 path-insertion form some clients probe for an issuer
+            // derived from the resource URL.
+            .route(
+                "/.well-known/oauth-authorization-server/mcp",
+                get(as_metadata),
+            )
             .route("/oauth/register", post(register))
             .route("/oauth/authorize", get(authorize))
             .route("/oauth/consent", post(consent))
@@ -210,22 +225,27 @@ impl OAuthService {
     }
     async fn register_client(&self, form: RegisterForm) -> Result<Value, String> {
         let _operation = self.operation.lock().await;
+        // Lenient by RFC 7591 §3.2.1: the server may replace requested metadata
+        // and answers with what it registered (public client, code + refresh).
         if form.redirect_uris.len() != 1
             || !allowed_redirect_uri(&form.redirect_uris[0])
-            || form
-                .token_endpoint_auth_method
-                .as_deref()
-                .is_some_and(|v| v != "none")
+            || form.token_endpoint_auth_method.as_deref().is_some_and(|v| {
+                !matches!(v, "none" | "client_secret_post" | "client_secret_basic")
+            })
             || form.grant_types.as_deref().is_some_and(|v| {
-                v.len() != 2
-                    || !v.iter().any(|item| item == "authorization_code")
-                    || !v.iter().any(|item| item == "refresh_token")
+                !v.iter().any(|item| item == "authorization_code")
+                    || v
+                        .iter()
+                        .any(|item| item != "authorization_code" && item != "refresh_token")
             })
             || form
                 .response_types
                 .as_deref()
                 .is_some_and(|v| v != ["code"])
-            || form.application_type.as_deref().is_some_and(|v| v != "web")
+            || form
+                .application_type
+                .as_deref()
+                .is_some_and(|v| v != "web" && v != "native")
         {
             return Err("invalid_client_metadata".into());
         }
@@ -251,7 +271,7 @@ impl OAuthService {
             || !allowed_redirect_uri(&q.redirect_uri)
             || q.code_challenge_method != "S256"
             || q.code_challenge.len() != 43
-            || q.resource != self.resource
+            || !self.resource_matches(q.resource.as_deref())
             || q.state.is_empty()
         {
             return Err("invalid_request".into());
@@ -262,7 +282,7 @@ impl OAuthService {
         let client_row = state
             .clients
             .iter()
-            .find(|c| c.client_id == q.client_id && c.redirect_uri == q.redirect_uri)
+            .find(|c| c.client_id == q.client_id && same_redirect(&c.redirect_uri, &q.redirect_uri))
             .ok_or("invalid_client")?;
         let transaction = random_token();
         state.transactions.push(Transaction {
@@ -270,7 +290,7 @@ impl OAuthService {
             client_id: client_row.client_id.clone(),
             redirect_uri: q.redirect_uri,
             challenge: q.code_challenge,
-            resource: q.resource,
+            resource: self.resource.clone(),
             scopes,
             state_hash: hash(&q.state),
             expires_at: now() + TRANSACTION_TTL,
@@ -367,7 +387,8 @@ impl OAuthService {
         let code = state.codes[index].clone();
         if code.client_id != form.client_id
             || form.redirect_uri.as_deref() != Some(&code.redirect_uri)
-            || form.resource != code.resource
+            || !self.resource_matches(form.resource.as_deref())
+            || code.resource != self.resource
             || !verify_pkce(
                 form.code_verifier.as_deref().ok_or("invalid_grant")?,
                 &code.challenge,
@@ -538,6 +559,7 @@ async fn register(
 async fn authorize(
     State(service): State<Arc<OAuthService>>,
     headers: HeaderMap,
+    RawQuery(raw): RawQuery,
     Query(query): Query<AuthorizeQuery>,
 ) -> Response {
     let client_id = query.client_id.clone();
@@ -551,6 +573,22 @@ async fn authorize(
             html_escape(&state_value),
         ))
         .into_response(),
+        Err(error) if error == "owner_sso_required" => {
+            // Send the browser to owner SSO ourselves: a proxy-level redirect
+            // puts the authorize URL into `rd` unencoded, so the SSO keeps only
+            // the part before the first `&` and the flow comes back broken.
+            let back = format!(
+                "{}/oauth/authorize?{}",
+                service.issuer(),
+                raw.unwrap_or_default()
+            );
+            let login = std::env::var("AGENT_HERDER_SSO_LOGIN_URL")
+                .unwrap_or_else(|_| OWNER_SSO_LOGIN.into());
+            match reqwest::Url::parse_with_params(&login, [("rd", back.as_str())]) {
+                Ok(url) => Redirect::to(url.as_str()).into_response(),
+                Err(_) => oauth_error(error),
+            }
+        }
         Err(error) => oauth_error(error),
     }
 }
@@ -577,7 +615,23 @@ async fn consent(
         Err(error) => oauth_error(error),
     }
 }
-async fn token(State(service): State<Arc<OAuthService>>, Form(form): Form<TokenForm>) -> Response {
+async fn token(
+    State(service): State<Arc<OAuthService>>,
+    headers: HeaderMap,
+    Form(mut form): Form<TokenForm>,
+) -> Response {
+    if form.client_id.is_empty() {
+        match basic_client_id(&headers) {
+            Some(id) => form.client_id = id,
+            None => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"error":"invalid_client"})),
+                )
+                    .into_response();
+            }
+        }
+    }
     let result = if form.grant_type == "authorization_code" {
         service.exchange(form).await
     } else if form.grant_type == "refresh_token" {
@@ -667,6 +721,40 @@ fn allowed_redirect_uri(value: &str) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Loopback redirects (RFC 8252 §7.3) match regardless of port: native
+/// clients such as Claude Code pick an ephemeral port per session.
+fn same_redirect(registered: &str, requested: &str) -> bool {
+    if registered == requested {
+        return true;
+    }
+    let (Ok(mut a), Ok(mut b)) = (
+        reqwest::Url::parse(registered),
+        reqwest::Url::parse(requested),
+    ) else {
+        return false;
+    };
+    let loopback = |u: &reqwest::Url| {
+        u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    };
+    if !loopback(&a) || !loopback(&b) {
+        return false;
+    }
+    let _ = a.set_port(None);
+    let _ = b.set_port(None);
+    a == b
+}
+
+fn basic_client_id(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let encoded = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic "))?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let text = String::from_utf8(decoded).ok()?;
+    let id = text.split(':').next()?.trim();
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
 fn random_token() -> String {
@@ -767,7 +855,7 @@ mod tests {
                 redirect_uri: Some(CHATGPT_REDIRECT.into()),
                 code_verifier: Some(verifier.into()),
                 refresh_token: None,
-                resource: service.resource.clone(),
+                resource: Some(service.resource.clone()),
                 scope: None,
             })
             .await
@@ -783,7 +871,7 @@ mod tests {
                 redirect_uri: None,
                 code_verifier: None,
                 refresh_token: Some(refresh.clone()),
-                resource: service.resource.clone(),
+                resource: Some(service.resource.clone()),
                 scope: None,
             })
             .await
@@ -798,12 +886,150 @@ mod tests {
                     redirect_uri: None,
                     code_verifier: None,
                     refresh_token: Some(refresh),
-                    resource: service.resource.clone(),
+                    resource: Some(service.resource.clone()),
                     scope: None
                 })
                 .await
                 .is_err()
         );
         assert!(!service.verify_access_token(access).await);
+    }
+
+    async fn serve(router: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// The shape claude.ai's connector sends: DCR with a client_secret_post
+    /// request, authorize/token without `resource`, client id over HTTP Basic,
+    /// and an owner who is not signed in to SSO yet.
+    #[tokio::test]
+    async fn claude_connector_flow_completes() {
+        let sso = serve(Router::new().route(
+            "/check",
+            get(|headers: HeaderMap| async move {
+                if headers.get(header::COOKIE).is_some_and(|c| c == "sso=ok") {
+                    (StatusCode::NO_CONTENT, [("X-GPTAdmin-User", "owner")]).into_response()
+                } else {
+                    StatusCode::UNAUTHORIZED.into_response()
+                }
+            }),
+        ))
+        .await;
+        // SAFETY: the only test in this crate that reads these variables.
+        unsafe {
+            std::env::set_var("AGENT_HERDER_SSO_CHECK_URL", format!("{sso}/check"));
+            std::env::set_var("AGENT_HERDER_SSO_LOGIN_URL", "https://sso.example/login");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(OAuthService::new(
+            root.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        service.set_owner_subject("owner".into()).await;
+        let base = serve(service.clone().routes()).await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+        ] {
+            let meta: Value = http.get(format!("{base}{path}")).send().await.unwrap().json().await.unwrap();
+            assert_eq!(meta["issuer"], "https://agent.example");
+        }
+
+        const CLAUDE: &str = "https://claude.ai/api/mcp/auth_callback";
+        let reg = http
+            .post(format!("{base}/oauth/register"))
+            .json(&json!({"client_name":"Claude","redirect_uris":[CLAUDE],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"client_secret_post","scope":"agent-herder:owner offline_access"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reg.status(), StatusCode::CREATED);
+        let reg: Value = reg.json().await.unwrap();
+        assert_eq!(reg["token_endpoint_auth_method"], "none");
+        let client_id = reg["client_id"].as_str().unwrap().to_owned();
+
+        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let mut authorize = reqwest::Url::parse(&format!("{base}/oauth/authorize")).unwrap();
+        authorize
+            .query_pairs_mut()
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", CLAUDE)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", "st-1")
+            .append_pair("scope", "agent-herder:owner offline_access");
+
+        // Not signed in: we redirect to SSO with the whole authorize URL in rd.
+        let anon = http.get(authorize.clone()).send().await.unwrap();
+        assert_eq!(anon.status(), StatusCode::SEE_OTHER);
+        let login = reqwest::Url::parse(anon.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let rd = login.query_pairs().find(|(k, _)| k == "rd").unwrap().1.into_owned();
+        assert!(rd.starts_with("https://agent.example/oauth/authorize?"));
+        assert!(rd.contains(&client_id) && rd.contains("code_challenge_method=S256"));
+
+        let page = http
+            .get(authorize)
+            .header(header::COOKIE, "sso=ok")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let html = page.text().await.unwrap();
+        let transaction = html
+            .split("name=\"transaction\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap()
+            .to_owned();
+        let consent = http
+            .post(format!("{base}/oauth/consent"))
+            .header(header::COOKIE, "sso=ok")
+            .form(&[
+                ("transaction", transaction.as_str()),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", CLAUDE),
+                ("state", "st-1"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        let back = reqwest::Url::parse(consent.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        assert!(back.as_str().starts_with(CLAUDE));
+        let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+
+        let tokens = http
+            .post(format!("{base}/oauth/token"))
+            .basic_auth(&client_id, Some(""))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("redirect_uri", CLAUDE),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tokens.status(), StatusCode::OK);
+        let tokens: Value = tokens.json().await.unwrap();
+        assert!(service.verify_access_token(tokens["access_token"].as_str().unwrap()).await);
+    }
+
+    #[test]
+    fn loopback_redirect_ignores_port() {
+        assert!(same_redirect("http://localhost:3118/callback", "http://localhost:4200/callback"));
+        assert!(same_redirect("http://127.0.0.1/callback", "http://127.0.0.1:9/callback"));
+        assert!(!same_redirect("http://localhost:1/callback", "http://localhost:1/other"));
+        assert!(!same_redirect("https://a.example:1/cb", "https://a.example:2/cb"));
     }
 }
