@@ -26,6 +26,7 @@ const facadeKey = (value: unknown): value is string => typeof value === "string"
 const phaseState: Record<string, ResumeAfterWait["state"]> = {
   armed: "waiting", paused: "delivery_blocked", cancelled: "cancelled", dispatching: "dispatching",
   waiting_receipt: "delivery_unknown", delivery_unknown: "delivery_unknown", confirmed: "resumed", rejected: "delivery_blocked",
+  failed: "delivery_failed",
 };
 
 function fingerprint(wait: Pick<ResumeAfterWait, "owner" | "dependencies" | "message" | "trigger" | "humanRequestId" | "expiresAt">): string {

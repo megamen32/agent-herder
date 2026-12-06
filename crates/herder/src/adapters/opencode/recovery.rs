@@ -13,14 +13,15 @@ use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 
 use crate::domain::{
-    adapter::{Admission, NativeReceipt, ReadError, RequestKey, SubmitError},
+    adapter::{Admission, DispatchPlan, NativeReceipt, ReadError, RequestKey, SendMode, SubmitError},
     address::SessionAddress,
     recovery::{RecoveryBoundary, RecoveryFailure, RecoveryPermit, RecoveryRoute},
 };
+use crate::application::delivery_keys::CANONICAL_RESUME_PREFIX;
 
 use super::{
-    MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, definitely_not_sent,
-    outcome_unknown, valid_message_id,
+    MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, WAIT_WAKE_PREFIX,
+    definitely_not_sent, outcome_unknown, valid_message_id,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -224,9 +225,50 @@ impl OpenCodeSessionControl {
             ));
         }
 
+        self.submit_synthetic(target, message, key, id, deadline).await
+    }
+
+    /// Admit automatic continuation through the synthetic queue, bypassing user prompt hooks.
+    pub async fn submit_automatic_continuation(
+        &self,
+        plan: DispatchPlan,
+        message: &str,
+        key: &RequestKey,
+    ) -> Result<Admission, SubmitError> {
+        if plan.mode != SendMode::Queue {
+            return Err(definitely_not_sent("OpenCode automatic continuation requires synthetic queue"));
+        }
+        if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
+            return Err(definitely_not_sent("invalid OpenCode continuation input"));
+        }
+        let target = &plan.target;
+        self.check_recovery_target(target).map_err(read_refusal)?;
+        let id = recovery_id(&target.native_session_id, &key.0)
+            .ok_or_else(|| definitely_not_sent("invalid OpenCode continuation request key"))?;
+        let deadline = self.recovery_deadline();
+        let api = timeout_at(deadline, self.connection().read_api())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| definitely_not_sent("OpenCode synthetic queue capability is unconfirmed"))?;
+        if !api.has_synthetic_queue {
+            return Err(definitely_not_sent("OpenCode synthetic route is unavailable"));
+        }
+        self.submit_synthetic(target, message, key, id, deadline).await
+    }
+
+    async fn submit_synthetic(
+        &self,
+        target: &SessionAddress,
+        message: &str,
+        key: &RequestKey,
+        id: String,
+        deadline: Instant,
+    ) -> Result<Admission, SubmitError> {
+        let sid = target.native_session_id.as_str();
         let request = self
             .connection()
-            .request(READ_ID, Method::POST, &format!("{base}/synthetic"))
+            .request(READ_ID, Method::POST, &format!("{}/synthetic", session_path(sid)))
             .map_err(|_| definitely_not_sent("could not build OpenCode synthetic input"))?
             .json(&json!({
                 "id": id,
@@ -240,25 +282,25 @@ impl OpenCodeSessionControl {
                 "delivery": "queue",
                 "resume": true,
             }));
-        let result = timeout_at(deadline, async {
-            let response = request.send().await.ok()?;
-            if response.status() != StatusCode::OK {
-                return None;
+        let unconfirmed = || outcome_unknown(None, "OpenCode synthetic admission is unconfirmed");
+        let wire = timeout_at(deadline, async {
+            let response = request.send().await.map_err(|_| unconfirmed())?;
+            match response.status() {
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                    Err(definitely_not_sent("OpenCode synthetic route or target is unavailable"))
+                }
+                StatusCode::OK => response.json::<Envelope<Value>>().await.map_err(|_| unconfirmed()),
+                _ => Err(unconfirmed()),
             }
-            response.json::<Envelope<Value>>().await.ok()
         })
-        .await;
-        match result {
-            Ok(Some(wire)) if inbox_matches(&wire.data, sid, &id, &key.0, Some(message)) => {
-                Ok(Admission {
-                    receipt: native_receipt(target, id),
-                })
-            }
-            _ => Err(outcome_unknown(
-                None,
-                "OpenCode synthetic admission is unconfirmed",
-            )),
+        .await
+        .map_err(|_| unconfirmed())??;
+        if !inbox_matches(&wire.data, sid, &id, &key.0, Some(message)) {
+            return Err(unconfirmed());
         }
+        Ok(Admission {
+            receipt: native_receipt(target, id),
+        })
     }
 
     /// Recover an ACK from the exact projected message or the durable pending inbox.
@@ -747,7 +789,11 @@ fn valid_model_component(value: &str) -> bool {
 }
 
 fn recovery_id(sid: &str, key: &str) -> Option<String> {
-    if key.len() > MAX_REQUEST_KEY_BYTES || key.strip_prefix(KEY_PREFIX)?.trim().is_empty() {
+    let suffix = key
+        .strip_prefix(KEY_PREFIX)
+        .or_else(|| key.strip_prefix(WAIT_WAKE_PREFIX))
+        .or_else(|| key.strip_prefix(CANONICAL_RESUME_PREFIX))?;
+    if key.len() > MAX_REQUEST_KEY_BYTES || suffix.trim().is_empty() {
         return None;
     }
     let encoded = serde_json::to_vec(&["herder-opencode-synthetic-queue-v1", sid, key]).ok()?;

@@ -1,6 +1,6 @@
 //! One-shot universal waits in the canonical authority.
 pub use super::wait_sources::{
-    DependencyRegistry, DependencySource, NativeOwner, NativeTurn, NativeTurnReader,
+    ContinuationCheck, DependencyRegistry, DependencySource, NativeOwner, NativeTurn, NativeTurnReader,
     NativeTurnStatus, native_turn,
 };
 use super::{
@@ -40,7 +40,7 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
     time::{SystemTime, UNIX_EPOCH},
 };
 use urlobservation::UrlObservation;
@@ -48,6 +48,7 @@ use urlobservation::UrlObservation;
 #[path = "wait_url_observation.rs"]
 mod urlobservation;
 type Result<T> = std::result::Result<T, &'static str>;
+const CONTINUATION_UNSUPPORTED: &str = "automatic_continuation_unsupported";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,7 +136,7 @@ impl WaitState {
         self.wake_cancelled
             || matches!(
                 self.phase.as_str(),
-                "confirmed" | "rejected" | "paused" | "cancelled"
+                "confirmed" | "rejected" | "failed" | "paused" | "cancelled"
             )
     }
     fn cancel(&mut self, detail: &str) {
@@ -213,7 +214,7 @@ pub struct WaitAutomationApplication {
     delivery_mode: catalog::DeliveryMode,
     reconciler: Arc<dyn super::task_reconcile::TaskReconciler>,
     policy: Arc<dyn super::create_prompt::FreshSessionGrantPolicy + Send + Sync>,
-    automatic_continuation: bool,
+    automatic_continuation: AtomicBool,
     recovery_handoff: Option<(LegacyRecoveryHandoff, Arc<dyn RecoveryListing>)>,
     workflow_jobs: Option<Arc<crate::application::automation_jobs::JobRegistry>>,
     external_runtime_available: bool,
@@ -235,15 +236,31 @@ impl WaitAutomationApplication {
             delivery_mode,
             reconciler,
             policy,
-            automatic_continuation: true,
+            automatic_continuation: AtomicBool::new(true),
             recovery_handoff: None,
             workflow_jobs: None,
             external_runtime_available: false,
         }
     }
     pub fn with_automatic_continuation(mut self, allowed: bool) -> Self {
-        self.automatic_continuation = allowed;
+        *self.automatic_continuation.get_mut() = allowed;
         self
+    }
+
+    async fn refresh_automatic_continuation(&self) -> Result<bool> {
+        let Some(check) = self.source.check_automatic_continuation() else {
+            return Ok(self.automatic_continuation.load(Ordering::Relaxed));
+        };
+        let supported = check.await?;
+        self.automatic_continuation.store(supported, Ordering::Relaxed);
+        Ok(supported)
+    }
+
+    async fn require_automatic_continuation(&self, session_ref: &str) -> Result<()> {
+        if cloud_wait_session(session_ref).is_none() && !self.refresh_automatic_continuation().await? {
+            return Err(CONTINUATION_UNSUPPORTED);
+        }
+        Ok(())
     }
     pub fn with_recovery_handoff(
         mut self,
@@ -389,6 +406,7 @@ impl WaitAutomationApplication {
                 | "delivery_unknown"
                 | "confirmed"
                 | "rejected"
+                | "failed"
         ) {
             return Err("invalid_wait_state");
         }
@@ -517,13 +535,13 @@ impl WaitAutomationApplication {
         }
         Ok(
             json!({"rule_ref":rule.rule_ref,"kind":rule.kind(),"session_ref":rule.session_ref,"owner":owner,
-            "automatic_continuation":self.automatic_continuation || cloud_wait_session(&rule.session_ref).is_some(),
+            "automatic_continuation":self.automatic_continuation.load(Ordering::Relaxed) || cloud_wait_session(&rule.session_ref).is_some(),
             "request_key":rule.request_key,"rule":rule.rule,"created_at":rule.created_at,
             "due_at":rule.due_unix_ms.map(utc_millis).transpose()?,"due_unix_ms":rule.due_unix_ms,
             "dependencies":dependencies,"revision":revision,"status":state.phase,"wait":state,
             "webhook_armed":state.webhook_token.is_some(),
             "baseline":rule.baseline,
-            "delivery_status":self.intent_state(rule)?,"instruction":"End the current turn; Herder owns this durable wait."}),
+            "delivery_status":self.intent_state(rule)?,"instruction":(state.phase != "failed").then_some("End the current turn; Herder owns this durable wait.")}),
         )
     }
     fn validate_request(rule: &catalog::AutomationRule, key: &str) -> Result<()> {
@@ -782,11 +800,12 @@ impl WaitAutomationApplication {
             }
             self.authorized_rule(identity, &rule_ref, false)?;
             self.ensure_state(&existing)?;
+            if self.read_state(&existing)?.1.phase != "confirmed" {
+                self.require_automatic_continuation(&session_ref).await?;
+            }
             return self.snapshot(&existing);
         }
-        if !self.automatic_continuation && cloud_wait_session(&session_ref).is_none() {
-            return Err("automatic_continuation_unsupported");
-        }
+        self.require_automatic_continuation(&session_ref).await?;
         let session = SessionRef(session_ref.clone());
         let target = match cloud_wait_session(&session_ref) {
             Some(native) => self.source.capture_cloud(identity, &session, native)?,
@@ -977,6 +996,7 @@ impl WaitAutomationApplication {
         &self,
         identity: &ConnectionIdentity,
         rule: &WaitRule,
+        capability: &tokio::sync::OnceCell<Result<bool>>,
     ) -> Result<Value> {
         let (_, grants) = self.authorized_rule(identity, &rule.rule_ref, false)?;
         let Some(_wake) = wake_lock(&self.authority, &rule.rule_ref)? else {
@@ -992,8 +1012,12 @@ impl WaitAutomationApplication {
         if state.settled() {
             return self.snapshot(rule);
         }
-        if !self.automatic_continuation && cloud_wait_session(&rule.session_ref).is_none() {
-            state.detail = Some("automatic_continuation_unsupported".into());
+        if state.phase == "armed" && cloud_wait_session(&rule.session_ref).is_none()
+            && !(*capability.get_or_init(|| self.refresh_automatic_continuation()).await)?
+        {
+            state.phase = "failed".into();
+            state.detail = Some(CONTINUATION_UNSUPPORTED.into());
+            state.completed_at = Some(utc_millis(now_ms()?)?);
             let _ = self.state_cas(rule, revision, &state)?;
             return self.snapshot(rule);
         }
@@ -1279,8 +1303,9 @@ impl WaitAutomationApplication {
         let Ok(rules) = self.rules(principal) else {
             return;
         };
+        let capability = tokio::sync::OnceCell::new();
         for rule in rules {
-            if let Err(reason) = self.reconcile_rule(identity, &rule).await {
+            if let Err(reason) = self.reconcile_rule(identity, &rule, &capability).await {
                 eprintln!(
                     "wait rule reconciliation failed: rule_ref={} reason={reason}",
                     rule.rule_ref
@@ -1307,7 +1332,7 @@ impl WaitAutomationApplication {
         if actual != revision {
             return Err("revision_conflict");
         }
-        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "cancelled")
+        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "failed" | "cancelled")
             && phase != "cancelled"
         {
             return Err("wait_already_resolved");
@@ -1327,8 +1352,8 @@ impl WaitAutomationApplication {
         revision: u64,
         rule: catalog::AutomationRule,
     ) -> Result<Value> {
-        if !self.automatic_continuation {
-            return Err("automatic_continuation_unsupported");
+        if !self.automatic_continuation.load(Ordering::Relaxed) {
+            return Err(CONTINUATION_UNSUPPORTED);
         }
         let (saved, _) = self.authorized_rule(identity, reference, true)?;
         Self::validate_request(&rule, &saved.request_key)?;
@@ -1595,6 +1620,7 @@ impl WaitAutomationApplication {
                 intent.as_deref(),
             ) {
                 (Ok("confirmed"), Some("confirmed")) => true,
+                (Ok("failed"), None) => true,
                 (Ok("cancelled"), None | Some("confirmed" | "rejected")) => true,
                 _ => false,
             };
@@ -2001,7 +2027,7 @@ pub(super) fn cancel_for_stop(
             },
             None => WaitState::new(&rule),
         };
-        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "cancelled") {
+        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "failed" | "cancelled") {
             continue;
         }
         state.cancel("HumanStop cancelled this wait; releasing the hold does not reauthorize it");

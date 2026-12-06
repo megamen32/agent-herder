@@ -965,9 +965,19 @@ fn recovery_client_meta() -> serde_json::Value {
 }
 
 fn launch_recovery_owner(f: &Fixture) -> std::process::Child {
+    launch_recovery_owner_with_config(f, None)
+}
+
+fn launch_recovery_owner_with_config(
+    f: &Fixture,
+    config: Option<&std::path::Path>,
+) -> std::process::Child {
     use std::io::{BufRead, BufReader, Write};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
-        .arg("--trusted-owner-profile")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"));
+    if let Some(config) = config {
+        command.env("HERDER_PROCESS_CONFIG", config);
+    }
+    let mut child = command.arg("--trusted-owner-profile")
         .arg(&f.profile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1024,6 +1034,293 @@ fn check_unmapped_recovery_fences(child: &mut std::process::Child, harness: &str
         );
         assert!(status["recoveryOwner"].is_null());
     }
+}
+
+struct FixtureChild(std::process::Child);
+impl Drop for FixtureChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn opencode_fixture_rpc(
+    owner: &mut std::process::Child,
+    method: &str,
+    mut params: serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    use std::io::{BufRead, BufReader, Write};
+    params["_meta"] = recovery_client_meta();
+    if method == "tasks/get" {
+        params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
+            json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+    }
+    let input = owner.stdin.as_mut().unwrap();
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+    input.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(owner.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert!(response["result"].is_object(), "{response}");
+    response["result"].clone()
+}
+
+fn call_opencode_fixture(
+    owner: &mut std::process::Child,
+    name: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    use serde_json::json;
+    use std::{thread, time::{Duration, Instant}};
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let response = opencode_fixture_rpc(owner, "tools/call", json!({"name":name,"arguments":args}));
+        let content = &response["structuredContent"];
+        assert!(content.is_object(), "{response}");
+        // The background sweep can briefly hold the scope gate.
+        if name != "wait" && name != "automation" && args["action"] != "receipt"
+            || !matches!(content["code"].as_str(), Some("scope_unavailable" | "scope_busy"))
+            || Instant::now() >= deadline
+        {
+            return content.clone();
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_json::Value) {
+    use herder::{
+        domain::address::NodeRef,
+        ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
+    };
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+
+    let mut server = FixtureChild(
+        Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/opencode_recovery_listing.py"
+            ))
+            .current_dir(&f.root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    fs::write(&f.profile, json!({"database":f.db,"gate":f.gate,"generation":"generation","owner":{
+        "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
+        "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
+        "ahap_base_url":format!("http://127.0.0.1:{}", port.trim()),
+        "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":"ses_Interrupted"}
+    }}).to_string()).unwrap();
+
+    let resources = f.root.join("resources");
+    fs::create_dir(&resources).unwrap();
+    let authority = StorageAuthority {
+        storage_id: StorageId("opencode-wake-fixture".into()),
+        authority_node: NodeRef("local".into()),
+        root: resources.clone(),
+        schema: "v1".into(),
+        route: AuthorityRoute::Local,
+    };
+    fs::write(resources.join("storage.json"), serde_json::to_vec(&StorageMarker {
+        schema: authority.schema.clone(), storage_id: authority.storage_id.clone(),
+    }).unwrap()).unwrap();
+    fs::write(&f.config, json!({"version":1,"node_ref":"local","resources":authority,
+        "worker":env!("CARGO_BIN_EXE_herder_process_worker"),"execution_root":f.root.join("executions"),
+        "administrators":["owner"]}).to_string()).unwrap();
+
+    let mut owner = FixtureChild(launch_recovery_owner_with_config(f, Some(&f.config)));
+    let session = call_opencode_fixture(&mut owner.0, "session", json!({"action":"register","instance_ref":"native-opencode",
+        "native_session_id":"ses_Interrupted","request_key":"register-fixture"}));
+    assert!(session["session_ref"].is_string(), "{session}");
+    (server, owner, session["session_ref"].clone())
+}
+
+fn stop_opencode_fixture_owner(mut owner: FixtureChild) {
+    drop(owner.0.stdin.take());
+    assert!(owner.0.wait().unwrap().success());
+}
+
+#[test]
+fn native_opencode_wait_and_resume_respect_synthetic_capability() {
+    use serde_json::json;
+    use std::{thread, time::{Duration, Instant}};
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
+    let wait = call_opencode_fixture(&mut owner.0, "wait", json!({"action":"register","session_ref":session_ref,
+        "request_key":"wait-fixture","kind":{"kind":"timer","delay_ms":1500},"wake_message":"continue once"}));
+    assert_eq!(wait["status"], "armed", "{wait}");
+
+    let path = f.root.join("wake-submissions");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !path.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(30));
+    }
+    // Let the driver sweep again to catch a repeated handoff.
+    thread::sleep(Duration::from_millis(2100));
+    let submissions = fs::read_to_string(&path).unwrap_or_default();
+    assert_eq!(submissions, "ses_Interrupted synthetic-queue\n");
+
+    let resume_key = format!("compat-resume:v1:{}", "a".repeat(64));
+    let receipt_args = json!({"action":"receipt","session_ref":session_ref,"request_key":resume_key});
+    let send_args = json!({"action":"session","session_ref":session_ref,"request_key":resume_key,
+        "mode":"queue","message":"resume after interruption"});
+    let projection = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+    let mut receipt = projection.clone();
+    if projection["automatic_continuation"] == true {
+        call_opencode_fixture(&mut owner.0, "deliver", send_args.clone());
+        receipt = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+        for _ in 0..3 {
+            if receipt["state"] == "confirmed" {
+                break;
+            }
+            opencode_fixture_rpc(&mut owner.0, "tasks/get", json!({"taskId":receipt["task_ref"]}));
+            receipt = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+        }
+        call_opencode_fixture(&mut owner.0, "deliver", send_args);
+    }
+    let late_wait = json!({"action":"register","session_ref":session_ref,
+        "request_key":"late-wait","kind":{"kind":"timer","delay_ms":60000},"wake_message":"later"});
+    let armed = call_opencode_fixture(&mut owner.0, "wait", late_wait.clone());
+    assert_eq!(armed["status"], "armed", "{armed}");
+    stop_opencode_fixture_owner(owner);
+
+    fs::write(f.root.join("no-synthetic"), "").unwrap();
+    let mut owner = FixtureChild(launch_recovery_owner_with_config(&f, Some(&f.config)));
+    let repeated = call_opencode_fixture(&mut owner.0, "wait", late_wait.clone());
+    let mut fresh_wait = late_wait;
+    fresh_wait["request_key"] = json!("fresh-wait");
+    let fresh = call_opencode_fixture(&mut owner.0, "wait", fresh_wait);
+    let retained = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+    let mut new_receipt = receipt_args;
+    new_receipt["request_key"] = json!(format!("compat-resume:v1:{}", "b".repeat(64)));
+    let unsupported = call_opencode_fixture(&mut owner.0, "deliver", new_receipt);
+    let sends = fs::read_to_string(f.root.join("native-sends")).unwrap_or_default();
+    let resume_sends = sends.lines().filter(|key| *key == resume_key).count();
+    println!("P1 capable={}; resume={}; synthetic_submissions={resume_sends}; route_lost={}; retained={}",
+        projection["automatic_continuation"].as_bool().map_or_else(
+            || projection["code"].as_str().unwrap_or("missing").to_owned(), |v| v.to_string()),
+        receipt["state"].as_str().unwrap_or("none"),
+        unsupported["automatic_continuation"].as_bool().map_or_else(
+            || unsupported["code"].as_str().unwrap_or("missing").to_owned(), |v| v.to_string()),
+        retained["state"].as_str().unwrap_or("none"));
+    println!("P2 repeated={}; fresh={}", repeated["code"].as_str().or(repeated["status"].as_str()).unwrap(),
+        fresh["code"].as_str().unwrap());
+    assert_eq!(projection["automatic_continuation"], true, "{projection}");
+    assert_eq!(receipt["state"], "confirmed", "{receipt}");
+    assert_eq!(resume_sends, 1);
+    assert_eq!(retained["state"], "confirmed", "{retained}");
+    assert_eq!(unsupported["automatic_continuation"], false, "{unsupported}");
+    assert_eq!(repeated["code"], "automatic_continuation_unsupported", "{repeated}");
+    assert_eq!(repeated, fresh);
+    assert_eq!(fs::read_to_string(path).unwrap(), submissions);
+    stop_opencode_fixture_owner(owner);
+}
+
+#[test]
+fn native_opencode_route_loss_fails_armed_wait_and_unblocks_session() {
+    use serde_json::json;
+    use std::{thread, time::{Duration, Instant}};
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
+    let args = json!({"action":"register","session_ref":session_ref,"request_key":"missing-route-wait",
+        "kind":{"kind":"timer","delay_ms":600000},"wake_message":"continue later"});
+    let armed = call_opencode_fixture(&mut owner.0, "wait", args);
+    assert_eq!(armed["status"], "armed", "{armed}");
+    stop_opencode_fixture_owner(owner);
+    fs::write(f.root.join("no-synthetic"), "").unwrap();
+    let mut owner = FixtureChild(launch_recovery_owner_with_config(&f, Some(&f.config)));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let state = loop {
+        let state = call_opencode_fixture(&mut owner.0, "automation", json!({
+            "action":"get","rule_ref":armed["rule_ref"]
+        }));
+        if state["wait"]["detail"] == "automatic_continuation_unsupported" || Instant::now() >= deadline {
+            break state;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let status = call_opencode_fixture(&mut owner.0, "automation", json!({
+        "action":"wait_status","harness":"opencode","native_session_id":"ses_Interrupted","node_ref":"local"
+    }));
+    println!("F1 wait={}; reason={}; blocked={}", state["status"].as_str().unwrap_or("missing"),
+        state["wait"]["detail"].as_str().unwrap_or("missing"), status["blocked"]);
+    assert_eq!(state["status"], "failed", "{state}");
+    assert_eq!(state["wait"]["detail"], "automatic_continuation_unsupported");
+    assert_eq!(status["blocked"], false, "{status}");
+}
+
+#[test]
+fn native_opencode_route_loss_refreshes_registration_and_refuses_missing_post() {
+    use serde_json::json;
+    let f = Fixture::new_in(&std::env::temp_dir());
+    let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
+    fs::write(f.root.join("no-synthetic-post"), "").unwrap();
+    let key = format!("compat-resume:v1:{}", "c".repeat(64));
+    let send = call_opencode_fixture(&mut owner.0, "deliver", json!({
+        "action":"session","session_ref":session_ref,"request_key":key,"mode":"queue","message":"continue"
+    }));
+    let receipt = call_opencode_fixture(&mut owner.0, "deliver", json!({
+        "action":"receipt","session_ref":session_ref,"request_key":key
+    }));
+    fs::write(f.root.join("no-synthetic"), "").unwrap();
+    let wait = call_opencode_fixture(&mut owner.0, "wait", json!({
+        "action":"register","session_ref":session_ref,"request_key":"hot-route-loss",
+        "kind":{"kind":"timer","delay_ms":600000},"wake_message":"continue later"
+    }));
+    println!("F2 missing_post={}; new_wait={}", receipt["state"].as_str().unwrap_or("missing"),
+        wait["code"].as_str().or(wait["status"].as_str()).unwrap_or("missing"));
+    assert_eq!(receipt["state"], "rejected", "send={send} receipt={receipt}");
+    assert_eq!(wait["code"], "automatic_continuation_unsupported", "{wait}");
+    assert!(!f.root.join("native-sends").exists());
+}
+
+#[test]
+fn native_opencode_route_loss_replays_confirmed_wait() {
+    use serde_json::json;
+    use std::{thread, time::{Duration, Instant}};
+    let f = Fixture::new_in(&std::env::temp_dir());
+    fs::write(f.root.join("confirm-waits"), "").unwrap();
+    let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
+    let args = json!({"action":"register","session_ref":session_ref,"request_key":"confirmed-wait",
+        "kind":{"kind":"timer","delay_ms":1500},"wake_message":"continue once"});
+    let armed = call_opencode_fixture(&mut owner.0, "wait", args.clone());
+    assert_eq!(armed["status"], "armed", "{armed}");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let confirmed = loop {
+        let state = call_opencode_fixture(&mut owner.0, "automation", json!({
+            "action":"get","rule_ref":armed["rule_ref"]
+        }));
+        if state["status"] == "confirmed" || Instant::now() >= deadline {
+            break state;
+        }
+        if state["wait"]["delivery_task"].is_string() {
+            opencode_fixture_rpc(&mut owner.0, "tasks/get", json!({
+                "taskId":state["wait"]["delivery_task"]
+            }));
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(confirmed["status"], "confirmed", "{confirmed}");
+    stop_opencode_fixture_owner(owner);
+    fs::write(f.root.join("no-synthetic"), "").unwrap();
+    let mut owner = FixtureChild(launch_recovery_owner_with_config(&f, Some(&f.config)));
+    let replay = call_opencode_fixture(&mut owner.0, "wait", args);
+    println!("F3 replay={}; same_rule={}; delivery={}",
+        replay["code"].as_str().or(replay["status"].as_str()).unwrap_or("missing"),
+        replay["rule_ref"] == confirmed["rule_ref"],
+        replay["delivery_status"].as_str().unwrap_or("missing"));
+    assert_eq!(replay["rule_ref"], confirmed["rule_ref"], "{replay}");
+    assert_eq!(replay["wait"], confirmed["wait"]);
+    assert_eq!(replay["status"], "confirmed");
+    assert_eq!(replay["delivery_status"], "confirmed");
+    assert_eq!(fs::read_to_string(f.root.join("wake-submissions")).unwrap().lines().count(), 1);
 }
 
 #[test]
