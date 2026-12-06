@@ -1,0 +1,128 @@
+name: Fleet session browser fixtures
+
+on:
+  workflow_dispatch:
+    inputs:
+      installed_source_sha:
+        description: 'Optional installed runtime commit; only a main ancestor with no runtime/UI/CI source changes is accepted'
+        required: false
+        type: string
+  schedule:
+    - cron: '17 2 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  native-recovery-browser:
+    name: Browser fixture and ChatGPT recovery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the Linux fixture tools and pinned harness binaries
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bubblewrap iproute2 python3-websocket
+          if ! unshare --user --map-root-user --net -- true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          npm install --prefix "$RUNNER_TEMP/herder-recovery-cli" --ignore-scripts --no-save --no-audit --no-fund \
+            'codex-native@npm:@openai/codex@0.170.0-linux-x64' '@opencode/cli-linux-x64@2.3.0' 'playwright-core@1.61.1'
+      - name: Build the Rust owner
+        run: |
+          cargo build --locked --manifest-path crates/herder/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/herder-recovery-core" --bin herder_native_stdio --bin herder-browser
+      - name: Verify browser delivery and ChatGPT recovery through the Herder extension
+        shell: bash
+        run: |
+          cargo build --locked --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml \
+            --target-dir "$RUNNER_TEMP/herder-recovery-core"
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/index.mjs"
+          export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/herder-playwright-browsers"
+          node "$RUNNER_TEMP/herder-recovery-cli/node_modules/playwright-core/cli.js" install chromium --no-shell
+          node --test crates/herder/src/adapters/chatgpt/native.test.mjs
+          for harness in chatgpt zai; do
+            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
+              --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension \
+              --harness "$harness" --surface mcp --content text --iterations 1 \
+              --output "$RUNNER_TEMP/browser-delivery-$harness"
+          done
+          for scenario in success failed-retry lost-receipt lost-ack stale zai-refusal; do
+            /usr/bin/python3 -uB tests/native/browser_adapter_smoke.py \
+              --bin-dir "$RUNNER_TEMP/herder-recovery-core/debug" --extension --recovery "$scenario" \
+              --output "$RUNNER_TEMP/browser-recovery-$scenario"
+          done
+
+
+  installed-browser:
+    name: Installed Vibe functional smoke
+    if: >-
+      github.repository == 'megamen32/agent-herder' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule')
+    # This exact label is registered by provision-installed-smoke-runner.py.
+    runs-on: [self-hosted, Linux, X64, agent-herder-installed-server100]
+    timeout-minutes: 40
+    concurrency:
+      group: agent-herder-installed-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run fixed installed runtime and Vibe collector
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import re
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          requested = os.environ["GITHUB_SHA"]
+          installed = event.get("inputs", {}).get("installed_source_sha") or requested
+          if not isinstance(installed, str) or not re.fullmatch(r"[0-9a-f]{40}", installed):
+              raise SystemExit("Invalid installed source SHA")
+          paths = ["src", "packages", "tests", "deploy", "scripts", "crates", ".cargo", ":(glob)Cargo.*", ".github/workflows/fleet-session.yml",
+                   ":(glob)package*.json", ":(glob)tsconfig*.json", "vite.config.ts", "vitest.config.ts"]
+          subprocess.run(["git", "merge-base", "--is-ancestor", installed, requested], check=True)
+          subprocess.run(["git", "diff", "--quiet", installed, requested, "--", *paths], check=True)
+          request = {
+              "run_id": "gha-" + os.environ["GITHUB_RUN_ID"] + "-" + os.environ["GITHUB_RUN_ATTEMPT"],
+              "expected_source_sha": installed,
+          }
+          completed = subprocess.run(
+              ["sudo", "-n", "-u", "roomhacker", "/usr/local/libexec/agent-herder-ci-smoke"],
+              input=json.dumps(request), text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              timeout=2100, check=False,
+          )
+          # The fixed helper emits status/check codes only. Raw browser/native
+          # evidence and credentials remain in its protected host run directory.
+          try:
+              summary = json.loads(completed.stdout)
+          except ValueError:
+              summary = {"mode": "installed-browser", "status": "FAIL", "error_code": "helper_output_invalid"}
+          summary.update(requested_commit_sha=requested, runtime_source_sha=installed, source_tree_equivalent=True)
+          Path("installed-browser-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+          print(json.dumps(summary, sort_keys=True))
+          sys.exit(0 if completed.returncode == 0 and summary.get("status") == "PASS" else 1)
+          PY
+      - name: Keep sanitized installed smoke summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installed-browser-summary
+          path: installed-browser-summary.json
+          if-no-files-found: error
+          retention-days: 14

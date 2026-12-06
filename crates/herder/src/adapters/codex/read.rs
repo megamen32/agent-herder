@@ -281,7 +281,7 @@ impl CodexReader {
         if self.shared_connection_closed() {
             self.reopen()?;
         }
-        let params = json!({"threadId": thread_id, "includeTurns": true});
+        let params = json!({"threadId": thread_id, "includeTurns": false});
         let response = match self
             .connection
             .request("thread/read", params.clone(), self.timeout)
@@ -296,13 +296,23 @@ impl CodexReader {
             }
             Err(error) => return Err(error.into()),
         };
-        response
+        let mut thread = response
             .get("thread")
-            .filter(|thread| thread["id"] == thread_id && thread["turns"].is_array())
+            .filter(|thread| thread["id"] == thread_id)
             .cloned()
             .ok_or_else(|| {
-                CodexReadError::InvalidThreadList("missing bound thread or turns".into())
-            })
+                CodexReadError::InvalidThreadList("missing bound thread".into())
+            })?;
+        let turns = self.connection.request(
+            "thread/turns/list",
+            json!({"threadId": thread_id, "cursor": null, "limit": 100, "sortDirection": "desc", "itemsView": "notLoaded"}),
+            self.timeout,
+        )?;
+        let data = turns.get("data").and_then(Value::as_array).ok_or_else(|| {
+            CodexReadError::InvalidThreadList("thread/turns/list omitted data".into())
+        })?;
+        thread["turns"] = Value::Array(data.clone());
+        Ok(thread)
     }
 }
 
