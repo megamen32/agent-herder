@@ -329,7 +329,7 @@ export function humanProviderName(modelId: string): string {
   return provider.split(/[-_]+/).filter(Boolean).map((part) => part[0]!.toUpperCase() + part.slice(1)).join(" ");
 }
 
-/** The readable name of a model: `minimax-combo-m4` becomes `MiniMax Combo M4`. */
+/** The readable name of a model: `minimax-combo-m3.1` becomes `MiniMax Combo M3.1`. */
 export function humanModelName(modelId: string): string {
   const trimmed = modelId.trim();
   if (!trimmed) return "";
@@ -338,7 +338,7 @@ export function humanModelName(modelId: string): string {
   return tail.split(/[-_\s]+/).filter(Boolean).map((word) => MODEL_WORD_NAMES[word.toLowerCase()] ?? word).join(" ");
 }
 
-/** The route of a model in words: `OmniRoute · MiniMax Combo M4`. */
+/** The route of a model in words: `OmniRoute · MiniMax Combo M3.1`. */
 export function modelRouteTitle(modelId: string): string {
   const provider = humanProviderName(modelId);
   const model = humanModelName(modelId);
@@ -1222,7 +1222,7 @@ export function ProjectRoutesEditor({
       <fieldset className="projects-fieldset" disabled={disabled}>
         <legend>Модель маршрута</legend>
         <p className="projects-concept-caption">{MODEL_CONCEPT_CAPTIONS.route}</p>
-        <p className="projects-help">Укажите модель, которую Herder отдаст этой среде для этого проекта. Например, <code>omniroute/minimax-combo-m4</code> для OpenCode. Пустое поле берёт общую модель среды.</p>
+        <p className="projects-help">Укажите модель, которую Herder отдаст этой среде для этого проекта. Например, <code>omniroute/minimax-combo-m3.1</code> для OpenCode. Пустое поле берёт общую модель среды.</p>
         {route.harnesses.map((harness) => <div className="projects-field" key={`${project}-${harness}`}>
           <label htmlFor={routeInputId(project, harness)}>Модель · {labelFor(harness, runtimes)}</label>
           <input id={routeInputId(project, harness)} type="text" maxLength={256} list={routeInputId(project, harness)}

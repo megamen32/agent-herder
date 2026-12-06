@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-const MODEL = 'minimax-coding-plan/minimax-m4';
+const MODEL = 'minimax-coding-plan/MiniMax-M3.1-Flash';
 const OLD_MODEL = 'minimax-coding-plan/MiniMax-M3.1-Flash';
 
 test('NoticePlace launcher and config schema agree with the M4 runtime', async () => {
