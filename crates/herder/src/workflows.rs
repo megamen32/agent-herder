@@ -451,6 +451,24 @@ declare function phase(value: string): Promise<null>;
 declare function retry<T>(count: number, fn: (attempt: number) => Promise<T>): Promise<T>;
 /** Return the first result; rethrows the last error when every function fails. */
 declare function fallback<T>(...fns: Array<() => Promise<T>>): Promise<T>;
+/** One step of an `ask` route: a model of this instance's catalog and how hard to try it. */
+interface AskStep {
+  model?: string;
+  /** Recorded for the run log; this workflow's instance serves every step. */
+  harness?: string;
+  /** Extra attempts after the first failure (default 0). */
+  retries?: number;
+  /** Pause before retry n is backoffMs * n (linear: 10000 gives 10 s, 20 s, ...). */
+  backoffMs?: number;
+  /** Fail the attempt when the child session has not answered within this many ms. */
+  timeoutMs?: number;
+}
+/**
+ * Ask a fresh child session with declarative retries and fallbacks, e.g.
+ * ask(prompt, { route: [{ model: "gpt-6.2-terra", retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: "gpt-6.2-sol" }] }).
+ * Steps run in order; each failed attempt (error, quota, timeout) moves on. Rejects with every attempt's error when all fail.
+ */
+declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number }): Promise<T>;
 /** Read-only git for one repository on this host; the host assembles every git argument. `branches` lists the local and remote-tracking branches whose tip is not an ancestor of `main` (default "main"). Rejects when the path is not a repository or the branch is missing. One call is limited to 20 s. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
 interface GitBranches {
@@ -878,7 +896,25 @@ impl WorkflowApplication {
                                 );
                                 self.spawn_advance(job.id.clone(), source.to_owned(), failed);
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                // `ask` route steps may bound an attempt; a silent
+                                // child then fails it so the next step can run.
+                                let timeout = call.args["timeout_ms"].as_u64();
+                                let started = result["dispatch"][&call.key]["dispatched_at"].as_u64();
+                                if let (Some(timeout), Some(started)) = (timeout, started)
+                                    && unix_ms().saturating_sub(started) > timeout
+                                {
+                                    let mut failed = journal.clone();
+                                    failed.insert(
+                                        call.key.clone(),
+                                        JournalValue::Err {
+                                            ok: false,
+                                            error: format!("timeout: no answer within {timeout} ms"),
+                                        },
+                                    );
+                                    self.spawn_advance(job.id.clone(), source.to_owned(), failed);
+                                }
+                            }
                         }
                     }
                 } else if let Some(host) = &self.host {
@@ -1470,6 +1506,7 @@ impl WorkflowApplication {
                 "native_session_id": native_session_id,
                 "attempts": attempts,
                 "dispatched": true,
+                "dispatched_at": unix_ms(),
             });
             job.result = Some(result);
             job.state = JobState::Waiting;
@@ -2078,6 +2115,26 @@ const fallback = async (...fns) => {
     try { return await fn(); } catch (error) { last = error; }
   }
   throw last;
+};
+const ask = async (prompt, options = {}) => {
+  const route = options.route && options.route.length ? options.route : [{ model: options.model }];
+  const errors = [];
+  for (const step of route) {
+    const tries = Math.max(1, (step.retries ?? options.retries ?? 0) + 1);
+    const backoffMs = step.backoffMs ?? options.backoffMs ?? 0;
+    const timeoutMs = step.timeoutMs ?? options.timeoutMs ?? null;
+    for (let attempt = 1; attempt <= tries; attempt++) {
+      try {
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, prompt, timeout_ms: timeoutMs });
+        if (errors.length) await log({ ask: "recovered", model: step.model ?? null, attempt, after: errors });
+        return value;
+      } catch (error) {
+        errors.push(`${step.model ?? "default"}#${attempt}: ${error && error.message ? error.message : String(error)}`);
+        if (attempt < tries && backoffMs > 0) await sleep(backoffMs * attempt);
+      }
+    }
+  }
+  throw new Error(`ask failed on every route step: ${errors.join("; ")}`);
 };
 globalThis.Date = undefined;
 globalThis.fetch = undefined;
@@ -3505,5 +3562,45 @@ mod tests {
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Failed, "{done:?}");
         assert!(done.error.unwrap().contains("only reads"));
+    }
+
+    #[test]
+    fn ask_route_retries_with_linear_backoff_then_falls_back() {
+        let source = "async function main() { return await ask('hi', { route: [{ model: 'terra', retries: 1, backoffMs: 10000, timeoutMs: 60000 }, { model: 'sol' }] }); }";
+        let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("first attempt must suspend");
+        };
+        assert_eq!(first[0].kind, "agent.ask");
+        assert_eq!(first[0].args["model"], "terra");
+        assert_eq!(first[0].args["timeout_ms"], 60000);
+        let mut journal = Journal::new();
+        journal.insert(first[0].key.clone(), JournalValue::Err { ok: false, error: "429".into() });
+        let StepResult::Suspended(pause) = run_step(source, &journal, &Value::Null) else {
+            panic!("backoff must suspend");
+        };
+        assert_eq!(pause[0].kind, "sleep");
+        assert_eq!(pause[0].args["value"], 10000);
+        journal.insert(pause[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else {
+            panic!("retry must suspend");
+        };
+        assert_eq!(second[0].args["model"], "terra");
+        journal.insert(second[0].key.clone(), JournalValue::Err { ok: false, error: "timeout".into() });
+        let StepResult::Suspended(fallback) = run_step(source, &journal, &Value::Null) else {
+            panic!("fallback must suspend");
+        };
+        assert_eq!(fallback[0].args["model"], "sol");
+        journal.insert(fallback[0].key.clone(), JournalValue::Ok { ok: true, value: json!("answer") });
+        let StepResult::Suspended(logged) = run_step(source, &journal, &Value::Null) else {
+            panic!("recovery is logged first");
+        };
+        assert_eq!(logged[0].kind, "log");
+        journal.insert(logged[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        assert_eq!(run_step(source, &journal, &Value::Null), StepResult::Completed(json!("answer")));
+    }
+
+    #[test]
+    fn ask_route_type_checks() {
+        validate_source("export default async function main() {\n  return await ask<string>('x', { route: [{ model: 'gpt-6.2-terra', retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: 'gpt-6.2-sol' }] });\n}").unwrap();
     }
 }
