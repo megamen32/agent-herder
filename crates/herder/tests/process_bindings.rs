@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use herder::{
@@ -220,6 +221,7 @@ impl Fixture {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(dir.join("worker.lock"))
             .unwrap();

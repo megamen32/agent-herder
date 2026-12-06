@@ -52,6 +52,7 @@ impl TargetExecutionLock {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(&path)?;
         #[cfg(unix)]
         {

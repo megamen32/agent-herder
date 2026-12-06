@@ -135,6 +135,7 @@ impl ProcessResourceApplication {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(dir.join("declarations.lock"))
         {
@@ -861,6 +862,7 @@ mod tests {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .mode(0o600)
             .open(dir.join("declarations.lock"))
             .unwrap();
