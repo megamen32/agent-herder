@@ -457,9 +457,6 @@ interface AskStep {
   model?: string;
   /** Recorded for the run log. */
   harness?: string;
-  /** An instance_ref from `discover instances`; omit for this workflow's own instance. */
-  instance_ref?: string;
-  /** Legacy spelling accepted for saved workflows. */
   instance?: string;
   /** Working directory of a step on another instance; defaults to this workflow's. */
   cwd?: string;
@@ -472,7 +469,7 @@ interface AskStep {
 }
 /**
  * Ask a fresh child session with declarative retries and fallbacks, e.g.
- * ask(prompt, { route: [{ model: "gpt-6.2-terra", retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: "gpt-6.2-sol" },
+ * ask(prompt, { route: [{ model: "gpt-6.1-terra", retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: "gpt-6.2-sol" },
  *   { instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4" }] }).
  * Steps run in order; each failed attempt (error, quota, timeout) moves on. Rejects with every attempt's error when all fail.
  */
@@ -1149,9 +1146,15 @@ impl WorkflowApplication {
                 job.progress = 100;
                 job.error = None;
             }
+            let failed = state == JobState::Failed;
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
+            }
+            if failed {
+                let mut terminal_result = job.result.clone().unwrap_or_else(|| json!({}));
+                terminal_result["pending"] = json!([]);
+                job.result = Some(terminal_result);
             }
             if let Some(result) = result {
                 job.result = Some(result);
@@ -1515,9 +1518,8 @@ impl WorkflowApplication {
             .unwrap_or_else(|| json!({}));
         // A route step may name another instance; it is created and driven
         // through the fleet port and polled by `poll_remote`.
-        let remote_instance = args["instance_ref"]
+        let remote_instance = args["instance"]
             .as_str()
-            .or_else(|| args["instance"].as_str())
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref)
             .map(str::to_owned);
         let (create_port, deliver_port) = match (&remote_instance, FLEET.get()) {
@@ -2343,7 +2345,7 @@ const ask = async (prompt, options = {}) => {
     const timeoutMs = step.timeoutMs ?? options.timeoutMs ?? null;
     for (let attempt = 1; attempt <= tries; attempt++) {
       try {
-        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance_ref: step.instance_ref ?? step.instance ?? null, instance: step.instance_ref ?? step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
         if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
         return value;
       } catch (error) {
@@ -2805,6 +2807,33 @@ mod tests {
             saved.result.unwrap()["dispatch"]["0:agent.ask"]["attempts"],
             5
         );
+    }
+
+    #[test]
+    fn failed_workflow_record_clears_suspended_pending_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "pending-test", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"pending": [{"kind": "agent.ask"}]}));
+            })
+            .unwrap();
+        application.record(
+            &job.id,
+            JobState::Failed,
+            Some("create session rejected".into()),
+            None,
+            json!({}),
+        );
+        let saved = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Failed);
+        assert_eq!(saved.error.as_deref(), Some("create session rejected"));
+        assert_eq!(saved.result.unwrap()["pending"], json!([]));
     }
 
     #[test]
@@ -3821,7 +3850,7 @@ mod tests {
 
     #[test]
     fn ask_route_type_checks() {
-        validate_source("export default async function main() {\n  return await ask<string>('x', { route: [{ model: 'gpt-6.2-terra', retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: 'gpt-6.2-sol' }, { instance: 'opencode-noticeplace-local', model: 'zai-coding-plan/glm-5.4', cwd: '/tmp' }] });\n}").unwrap();
+        validate_source("export default async function main() {\n  return await ask<string>('x', { route: [{ model: 'gpt-6.1-terra', retries: 3, backoffMs: 10000, timeoutMs: 1800000 }, { model: 'gpt-6.2-sol' }, { instance: 'opencode-noticeplace-local', model: 'zai-coding-plan/glm-5.4', cwd: '/tmp' }] });\n}").unwrap();
     }
 
     #[test]
@@ -3845,10 +3874,12 @@ mod tests {
     #[test]
     fn ask_route_passes_the_step_instance_to_the_dispatch() {
         let source = "async function main() { return await ask('p', { route: [{ instance: 'opencode-x', model: 'glm', cwd: '/w' }] }); }";
+        assert!(!PRELUDE.contains("instance_ref: step.instance_ref"));
         let StepResult::Suspended(pending) = run_step(source, &Journal::new(), &Value::Null) else {
             panic!("ask suspends on its first dispatch");
         };
         assert_eq!(pending[0].args["instance"], "opencode-x");
+        assert!(pending[0].args.get("instance_ref").is_none());
         assert_eq!(pending[0].args["cwd"], "/w");
     }
 }
