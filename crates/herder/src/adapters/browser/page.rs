@@ -308,11 +308,13 @@ impl PageConnection {
         } else if let Self::Bezbrowser {
             mcp,
             browser_id,
+            session_id,
             tab,
-            lease,
+            mut lease,
             ..
         } = self
         {
+            let _ = renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease).await;
             let _ = call_mcp_blocking(
                 mcp,
                 "browser_tab_release",
@@ -339,11 +341,13 @@ impl PageConnection {
             Self::Bezbrowser {
                 mcp,
                 browser_id,
+                session_id,
                 tab,
-                lease,
-                created,
+                mut lease,
+                created: true,
                 ..
-            } if created => {
+            } => {
+                let _ = renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease).await;
                 let _ = call_mcp_blocking(mcp, "browser_tabs", json!({
                     "action": "close", "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
                 })).await;
