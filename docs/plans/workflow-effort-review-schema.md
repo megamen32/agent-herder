@@ -102,3 +102,27 @@ documents that, and a message after the ask resolved is not seen by the script.
   child session (mode steer, request_key `<run>:<key>:msg:<input_id>`); refused if the ask already resolved.
 - Every child session gets title `wf <workflow>/<phase> <model>` so it is findable in session lists.
 - Tests: compact status shape; message to inbox wakes a `wait({kind:"message"})`; steer to a resolved key is refused.
+
+## 5. Retry continues the same session (owner bug report 2026-12-07)
+
+Observed in do-review-ci run job-6a9ceaa5...: build route sol retries 3 -> four separate Codex
+threads (01a24f76, 01a24fad, 01a24fc5, 01a24ffd). Attempts 1 and 3 hit the 1 h `timeoutMs` while
+still working; the next attempt started a fresh thread from zero in the same worktree, while the old
+thread may still be running there. Cause: `dispatch_agent` names a session per journal key
+(`wf_<run>_<key>`) and every PRELUDE retry is a new `__c` call, so a new key and a new session.
+
+- A retry on the same route step (same instance, harness, model) continues the previous session:
+  PRELUDE passes `continue_key` = key of the previous attempt; the engine reuses its `session_ref`
+  and delivers a continuation: "The previous turn ended with: <error>. Continue the same task from
+  where you stopped; do not restart; check git status first." The original prompt is not re-sent.
+- A new session only when the route step changes model/instance/harness, or the old session is
+  unrecoverable (thread not found / archived / create failed). Then: interrupt the old session first
+  (never two workers on one worktree) and put a handoff into the new prompt: original prompt + the old
+  session's last assistant message (max 4 KB) + "the previous worker may have left commits; check git log".
+- `timeoutMs` becomes an idle timeout: time since the child's last activity (turn item / message),
+  not since dispatch. Add `maxMs` for a hard cap. A busy child is never declared failed by idle rules.
+  On idle timeout: steer the same session "report status and continue", once, before failing the attempt.
+- `dispatch[key]` records `continued_from` so `status` shows one session across attempts.
+- Tests: retry after `Codex turn reported an error` reuses session_ref and sends the continuation,
+  not the prompt; route step with another model creates a new session and interrupts the old one;
+  a child with recent activity past `timeoutMs` is not failed; `maxMs` still fails it.
