@@ -81,6 +81,8 @@ pub enum OutboxError {
 
 const SCOPE: &str = "completion-outbox-v1";
 const LEGACY_CLOUD_LEASE_MS: u64 = 600_000;
+/// The newest attempts kept on a row; older ones are dropped.
+const ATTEMPT_LOG_LIMIT: usize = 16;
 
 fn cloud_callback(record: &Record) -> bool {
     record.item.parent.0.starts_with("claude-web:")
@@ -476,6 +478,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             outcome: "sending".into(),
             error: None,
         });
+        // A row can retry all night while the parent is offline. The store
+        // refuses a value over 64 KiB, which would strand the row mid-send.
+        let excess = record.attempt_log.len().saturating_sub(ATTEMPT_LOG_LIMIT);
+        record.attempt_log.drain(..excess);
         if !self.update(&key, revision, &record)? {
             return Err(OutboxError::LeaseUnavailable);
         }
@@ -633,6 +639,45 @@ mod tests {
         assert!(open().acquire_lease(&rejected, 600_000).is_err());
         now.set(1_410_000);
         assert!(open().acquire_lease(&rejected, 600_000).is_ok());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_long_retry_keeps_the_row_writable() {
+        let path = std::env::temp_dir().join(format!(
+            "herder-callback-retry-{}-{}.sqlite",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        drop(Writer::create_file(&path).unwrap());
+        let now = Cell::new(100);
+        let mut core = CompletionCore::new(Writer::open_file(&path).unwrap(), || now.get());
+        let event = ChildCompletion {
+            event_id: "offline-turn".into(),
+            child: SessionRef("native-child".into()),
+            parent: Some(SessionRef("claude-web:session_fixture".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        core.accept_payload(&event, json!({"message": "x".repeat(2000)}))
+            .unwrap();
+        let offline = ParentSinkError {
+            code: "cloud_sender_unreachable",
+            retry_at: None,
+            message: "browser_chat_tool_error before send ".repeat(8),
+        };
+        for _ in 0..600 {
+            let lease = core.acquire_lease(&event, 600_000).unwrap();
+            assert!(core.release(&event, lease, &offline).unwrap());
+            now.set(now.get() + 200_000);
+        }
+        let (_, record) = core.load(&key(&event)).unwrap().unwrap();
+        assert_eq!(record.attempt_log.len(), ATTEMPT_LOG_LIMIT);
+        let lease = core.acquire_lease(&event, 600_000).unwrap();
+        assert!(
+            core.complete(&event, lease, Some(json!({"ok": true})))
+                .unwrap()
+        );
         std::fs::remove_file(path).unwrap();
     }
 
