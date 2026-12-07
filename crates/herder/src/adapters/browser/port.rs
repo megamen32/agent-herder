@@ -70,7 +70,11 @@ impl Page {
         .map_err(|_| RpcError::Unavailable)?;
         let mut page = Self::from_extension(config, connection, target.is_none());
         if let Err(error) = page.verify_scope(config).await {
-            page.close_created().await;
+            if target.is_some() {
+                page.release().await;
+            } else {
+                page.close_created().await;
+            }
             return Err(error);
         }
         Ok(page)

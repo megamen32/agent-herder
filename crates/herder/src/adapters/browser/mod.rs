@@ -186,6 +186,7 @@ struct Config {
     origin_port: Option<u16>,
     extension: Option<extension::ExtensionLink>,
     browser_id: Option<String>,
+    bezbrowser_namespace: Option<String>,
     bezbrowser: Option<Arc<dyn crate::application::browser_chat_parent::BrowserMcp + Send + Sync>>,
     home: PathBuf,
     cwd: PathBuf,
@@ -219,7 +220,15 @@ impl Config {
             .filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect();
         validate_native_browser_env(&env)?;
-        let (extension, browser_id, bezbrowser, browser_context_id, target_id, endpoint) =
+        let (
+            extension,
+            browser_id,
+            bezbrowser_namespace,
+            bezbrowser,
+            browser_context_id,
+            target_id,
+            endpoint,
+        ) =
             if let Some(listen) = env.get("AHAP_BROWSER_EXTENSION_LISTEN") {
                 let address = extension::listen_address(listen)
                     .ok_or("invalid browser extension listener")?;
@@ -228,6 +237,7 @@ impl Config {
                     extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
                 (
                     Some(link),
+                    None,
                     None,
                     None,
                     "herder-extension".into(),
@@ -240,6 +250,7 @@ impl Config {
                 (
                     None,
                     Some(binding.browser_id.clone()),
+                    Some(binding.namespace),
                     Some(binding.mcp),
                     binding.browser_id,
                     "bezbrowser-anchor".into(),
@@ -247,6 +258,7 @@ impl Config {
                 )
             } else {
                 (
+                    None,
                     None,
                     None,
                     None,
@@ -274,6 +286,7 @@ impl Config {
                 .and_then(|s| s.parse().ok()),
             extension,
             browser_id,
+            bezbrowser_namespace,
             bezbrowser,
             home,
             cwd: std::env::current_dir().map_err(|_| "browser owner cwd unavailable")?,

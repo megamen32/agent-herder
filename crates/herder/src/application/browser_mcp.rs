@@ -9,8 +9,11 @@ use super::browser_chat_parent::{AnyBrowserMcp, BrowserMcp, HttpBrowserMcp, pars
 use crate::application::completion::ParentSinkError;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+#[cfg(not(unix))]
+use std::io::Write;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -18,7 +21,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    net::IpAddr,
+    time::{Duration, Instant},
 };
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
@@ -43,10 +47,12 @@ fn default_client_id() -> String {
 
 pub(crate) struct Binding {
     pub browser_id: String,
+    pub namespace: String,
     pub mcp: Arc<dyn BrowserMcp + Send + Sync>,
 }
 
 pub(crate) fn load(path: &Path) -> Result<Binding, String> {
+    trusted_config_file(path)?;
     let raw =
         std::fs::read_to_string(path).map_err(|_| "bezbrowser config is unreadable".to_owned())?;
     let config: ConfigFile =
@@ -78,8 +84,60 @@ pub(crate) fn load(path: &Path) -> Result<Binding, String> {
     };
     Ok(Binding {
         browser_id: config.browser_id,
+        namespace: namespace(&raw),
         mcp,
     })
+}
+
+fn namespace(raw: &str) -> String {
+    Sha256::digest(raw.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn trusted_config_file(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        })
+        || path
+            .canonicalize()
+            .map_err(|_| "bezbrowser config is untrusted")?
+            != path
+    {
+        return Err("bezbrowser config is untrusted".into());
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| "bezbrowser config is untrusted")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_file()
+            || metadata.uid() != uid
+            || metadata.mode() & 0o077 != 0
+            || path.ancestors().skip(1).any(|parent| {
+                match std::fs::symlink_metadata(parent) {
+                    Ok(meta) => {
+                        !meta.is_dir()
+                            || (meta.uid() != uid && meta.uid() != 0)
+                            || meta.mode() & 0o022 != 0
+                    }
+                    Err(_) => true,
+                }
+            })
+        {
+            return Err("bezbrowser config is untrusted".into());
+        }
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
+        return Err("bezbrowser config is untrusted".into());
+    }
+    Ok(())
 }
 
 fn valid_label(value: &str) -> bool {
@@ -95,7 +153,13 @@ fn valid_path(path: &Path) -> bool {
 
 fn valid_endpoint(value: &str) -> bool {
     reqwest::Url::parse(value).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
+        (url.scheme() == "https"
+            || (url.scheme() == "http"
+                && url.host_str().is_some_and(|host| {
+                    host.trim_matches(['[', ']'])
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+                })))
             && url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
@@ -176,6 +240,7 @@ impl PersistentStdioBrowserMcp {
             next_id: 2,
             eof,
         };
+        let deadline = Instant::now() + CALL_TIMEOUT;
         write_json(
             &mut session.stdin,
             &json!({
@@ -188,12 +253,14 @@ impl PersistentStdioBrowserMcp {
                     "clientInfo": {"name": "herder", "version": env!("CARGO_PKG_VERSION")}
                 }
             }),
+            deadline,
         )?;
         write_json(
             &mut session.stdin,
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            deadline,
         )?;
-        let response = receive_response(&session.responses, 1)?;
+        let response = receive_response(&session.responses, 1, deadline)?;
         if response.get("error").is_some() || response.get("result").is_none() {
             return Err(ParentSinkError::unknown("browser_chat_unreachable"));
         }
@@ -228,11 +295,12 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
             "method": "tools/call",
             "params": {"name": tool, "arguments": args}
         });
-        if write_json(&mut session.stdin, &request).is_err() {
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        if write_json(&mut session.stdin, &request, deadline).is_err() {
             guard.take();
             return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
         }
-        let response = match receive_response(&session.responses, id) {
+        let response = match receive_response(&session.responses, id, deadline) {
             Ok(response) => response,
             Err(error) => {
                 guard.take();
@@ -243,19 +311,88 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
     }
 }
 
-fn write_json(stdin: &mut ChildStdin, value: &Value) -> Result<(), ParentSinkError> {
-    writeln!(stdin, "{value}")
-        .and_then(|_| stdin.flush())
-        .map_err(|_| ParentSinkError::unknown("browser_chat_transport_unknown"))
+fn write_json(
+    stdin: &mut ChildStdin,
+    value: &Value,
+    deadline: Instant,
+) -> Result<(), ParentSinkError> {
+    let bytes = format!("{value}\n").into_bytes();
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let fd = stdin.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+        }
+        let mut offset = 0;
+        let result = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            let timeout = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let mut poll = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let polled = unsafe { libc::poll(&mut poll, 1, timeout) };
+            if polled == 0 {
+                break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            if polled < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            if poll.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            let written = unsafe {
+                libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset)
+            };
+            if written > 0 {
+                offset += written as usize;
+                if offset == bytes.len() {
+                    break Ok(());
+                }
+            } else if written < 0 {
+                let error = std::io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(errno) if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK) {
+                    continue;
+                }
+                break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            } else {
+                break Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+        };
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        result
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = deadline;
+        stdin
+            .write_all(&bytes)
+            .and_then(|_| stdin.flush())
+            .map_err(|_| ParentSinkError::unknown("browser_chat_transport_unknown"))
+    }
 }
 
 fn receive_response(
     responses: &mpsc::Receiver<Value>,
     expected_id: u64,
+    deadline: Instant,
 ) -> Result<Value, ParentSinkError> {
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+        }
         let value = responses
-            .recv_timeout(CALL_TIMEOUT)
+            .recv_timeout(remaining)
             .map_err(|_| ParentSinkError::unknown("browser_chat_transport_unknown"))?;
         if value["id"].as_u64() == Some(expected_id) {
             return Ok(value);
@@ -287,5 +424,74 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(mcp.call("second", json!({})).unwrap()["ok"], true);
         let _ = std::fs::remove_file(script);
+    }
+
+    #[test]
+    fn response_notifications_do_not_extend_the_call_deadline() {
+        let (send, receive) = mpsc::channel();
+        for id in 0..100_000 {
+            send.send(json!({"id": id})).unwrap();
+        }
+        let started = Instant::now();
+        let error =
+            receive_response(&receive, u64::MAX, started + Duration::from_millis(20)).unwrap_err();
+        assert_eq!(error.code, "browser_chat_transport_unknown");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_stdin_write_has_a_deadline() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 2"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let started = Instant::now();
+        let error = write_json(
+            &mut stdin,
+            &json!({"payload": "x".repeat(8 * 1024 * 1024)}),
+            started + Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "browser_chat_transport_unknown");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loader_rejects_a_config_that_is_readable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bezbrowser.json");
+        std::fs::write(
+            &path,
+            r#"{"browser_id":"browser","stdio_command":["true"]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            load(&path),
+            Err(error) if error == "bezbrowser config is untrusted"
+        ));
+    }
+
+    #[test]
+    fn endpoint_requires_tls_except_for_literal_loopback() {
+        assert!(valid_endpoint("https://remote.example/mcp"));
+        assert!(!valid_endpoint("http://remote.example/mcp"));
+        assert!(valid_endpoint("http://127.0.0.1:8080/mcp"));
+        assert!(valid_endpoint("http://[::1]:8080/mcp"));
+    }
+
+    #[test]
+    fn config_content_binds_the_bezbrowser_namespace() {
+        assert_ne!(
+            namespace(r#"{"browser_id":"browser","endpoint":"https://one"}"#),
+            namespace(r#"{"browser_id":"browser","endpoint":"https://two"}"#)
+        );
     }
 }

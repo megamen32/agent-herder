@@ -302,15 +302,19 @@ impl PageConnection {
             ..
         } = self
         {
-            let _ = renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease).await;
-            let _ = call_mcp_blocking(
-                mcp,
-                "browser_tab_release",
-                json!({
-                    "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
-                }),
-            )
-            .await;
+            if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                .await
+                .is_ok()
+            {
+                let _ = call_mcp_blocking(
+                    mcp,
+                    "browser_tab_release",
+                    json!({
+                        "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                    }),
+                )
+                .await;
+            }
         }
     }
 
@@ -335,10 +339,14 @@ impl PageConnection {
                 created: true,
                 ..
             } => {
-                let _ = renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease).await;
-                let _ = call_mcp_blocking(mcp, "browser_tabs", json!({
-                    "action": "close", "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
-                })).await;
+                if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                    .await
+                    .is_ok()
+                {
+                    let _ = call_mcp_blocking(mcp, "browser_tabs", json!({
+                        "action": "close", "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                    })).await;
+                }
             }
             Self::Bezbrowser { .. } => {}
         }
@@ -488,11 +496,15 @@ mod tests {
     struct FakeMcp {
         calls: Mutex<Vec<(String, Value)>>,
         drop_cdp: bool,
+        fail_claim: bool,
     }
 
     impl BrowserMcp for FakeMcp {
         fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
             self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            if tool == "browser_tab_claim" && self.fail_claim {
+                return Err(ParentSinkError::unknown("browser_chat_tool_error"));
+            }
             if tool == "browser_cdp" && self.drop_cdp {
                 return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
             }
@@ -617,5 +629,46 @@ mod tests {
                 .iter()
                 .any(|(tool, args)| tool == "browser_tabs" && args["action"] == "close")
         );
+    }
+
+    #[tokio::test]
+    async fn lost_renewal_never_releases_or_closes_without_current_ownership() {
+        let fake = Arc::new(FakeMcp {
+            fail_claim: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+            lease.expires_at = Instant::now();
+        }
+        page.close().await;
+        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
+            tool == "browser_tab_release" || args["action"] == "close"
+        }));
+
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+            lease.expires_at = Instant::now();
+        }
+        page.close_created_target().await;
+        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
+            tool == "browser_tabs" && args["action"] == "close"
+        }));
     }
 }

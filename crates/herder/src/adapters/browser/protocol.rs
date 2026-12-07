@@ -429,6 +429,7 @@ mod tests {
             origin_port: None,
             extension: None,
             browser_id: None,
+            bezbrowser_namespace: None,
             bezbrowser: None,
             identity: CdpTargetIdentity {
                 node_id: "n".into(),
