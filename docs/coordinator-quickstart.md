@@ -17,7 +17,7 @@ const {messages} = await call("human_messages", source);
 const humanCitations = [{...source, eventId:messages[0].eventId}];
 const {latestSequence:baseline} = await call("event_list", {limit:1});
 async function start(name, message) {
-  const result = await call("deliver", {project, harness:"codex", name,
+  const result = await call("deliver_message", {project, harness:"codex", name,
     cwd:source.cwd, inputId:project+"-start-"+name, message, humanCitations});
   if (!result.ok || !result.sessionId) throw new Error(JSON.stringify(result));
   return {harness:"codex", sessionId:result.sessionId};
@@ -47,35 +47,35 @@ for (;;) {
     break;
   }
 }
-await call("worker", {action:"update", project, ...b, state:"review-ready",
+await call("worker_update", project, ...b, state:"review-ready",
   prs:["https://github.com/example/project/pull/47"]});
-const roster = await call("worker", {action:"list", project});
-const card = await call("human_request", {action:"create", kind:"user", ...source,
+const roster = await call("worker_list", project});
+const card = await call("human_request_create", kind:"user", ...source,
   message:"Which revision should we ship?", decisionRequestKey:project+"-ship",
   choices:[{choiceId:"reviewed",label:"Reviewed revision"},{choiceId:"hold",label:"Hold"}],
   recommendedChoiceId:"reviewed"});
 // The human taps the Notice card. The existing completion callback resumes
 // owner with the canonical answer reference. In that resumed session:
-const {answer} = await call("human_request", {action:"get", requestId:card.request.requestId, includeAnswer:true});
+const {answer} = await call("human_request_get", requestId:card.request.requestId, includeAnswer:true});
 
 await call("resume_after", {action:"wait", owner, requestId:project+"-recheck",
   trigger:{kind:"delay", delayMs:600000}, message:"Recheck both workers."});
 // For an absolute wake use trigger:{kind:"at",at:"2026-12-01T12:00:00Z"}.
-const memory = await call("project_memory", {action:"read", project});
-const saved = await call("project_memory", {action:"write", project,
+const memory = await call("project_memory_read", {project});
+const saved = await call("project_memory_write", {project,
   ifMatch:memory.revision, text:"Both workers reviewed."});
 if (!saved.ok) throw new Error("Reread the document before merging concurrent edits.");
-const conflict = await call("project_memory", {action:"write",project,
+const conflict = await call("project_memory_write", {project,
   ifMatch:memory.revision,text:"This stale update must fail."});
 if (conflict.error !== "revision_conflict") throw new Error("Expected stale-write rejection");
-for (const target of [a,b]) await call("worker", {action:"resolve",project,...target});
+for (const target of [a,b]) await call("worker_resolve", {project,...target});
 ```
 
 ### Worker messages, receipts and lifecycle
 
 - The citation envelope carries the coordinator's instructions and a separate array of human messages. Each entry includes its source, event ID, original text, author role and receipt time. A worker can pass the entire JSON envelope to `human_messages({envelope})` to verify it. For a compacted message, read the full referenced message first. A human role in an arbitrary native transcript cannot establish human authorship. Herder reads accepted goal events and human inputs from its owner web composer.
 - To page recent exchanges call `session_info({...a,view:"digest",limit:10})`, then pass the returned `conversation.beforeMessageId` to get the previous page. For complete native exports use `view:"transcript"`, `limit:50`, then pass `conversation.nextCursor` as `cursor` on each subsequent call. Entries have 240-character previews by default. Add `fullText:true` for the complete text.
-- Acknowledge an actual message ID with `message_reaction({project,...a,messageId,ack:{actor:owner.sessionId,reaction:"👍"}})`. Omit `ack` to read acknowledgements. Rename with `rename({target:a,title:"Completed implementation"})`. Reopen with `worker({action:"reopen",project,...a})`. Resolve and reopen change the assignment record. Native stop and resume remain explicit actions.
+- Acknowledge an actual message ID with `message_reaction({project,...a,messageId,ack:{actor:owner.sessionId,reaction:"👍"}})`. Omit `ack` to read acknowledgements. Rename with `rename({target:a,title:"Completed implementation"})`. Reopen with `worker_reopen({project,...a})`. Resolve and reopen change the assignment record. Native stop and resume use session_stop and session_resume.
 - The native Codex status URL is `/api/sessions/codex/<encoded-id>/status?includeMessages=1`. For any adapter publishing message-resource updates, long-poll `event_list({uriPrefix:"herder://sessions/"+a.harness+"/"+encodeURIComponent(a.sessionId)+"/messages",afterSequence:cursor,timeoutMs:45000})`. Advance by the last processed sequence. Availability depends on the native adapter's observations.
 
 ### Watch a URL or batch updates for the human
@@ -90,11 +90,11 @@ for (;;) {
   revision = observation.revision;
   if (observation.changed) break;
 }
-await call("project_digest", {action:"presence",project,quietMs:60000});
-await call("project_digest", {action:"queue",project,id:"build",text:"Build passed."});
-await call("project_digest", {action:"queue",project,id:"review",text:"Review finished."});
-const batch = {action:"flush",project,batchId:"release-47-first",send:true};
-const digest = await call("project_digest", batch);
+await call("project_digest_presence", {project,quietMs:60000});
+await call("project_digest_queue", {project,id:"build",text:"Build passed."});
+await call("project_digest_queue", {project,id:"review",text:"Review finished."});
+const batch = {project,batchId:"release-47-first",send:true};
+const digest = await call("project_digest_flush", batch);
 if (digest.held) await call("resume_after",{action:"wait",owner,
   requestId:project+"-digest-"+digest.quietUntil,
   trigger:{kind:"at",at:new Date(digest.quietUntil).toISOString()},

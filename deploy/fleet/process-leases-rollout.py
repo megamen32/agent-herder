@@ -613,18 +613,18 @@ def validate_consumer(state, receipt, minimum, require_process=True):
     if len(names) != len(tools) or len(set(names)) != len(names):
         raise ValueError("consumer tool schemas are malformed or ambiguous")
     indexed = {tool["name"]: tool for tool in tools}
-    for name in (("automation", "resource", "session", "deliver") if require_process else ("automation", "resource")):
+    for name in (("automation_create", "resource_bind", "session_resolve", "deliver_receipt") if require_process else ("automation_create", "resource_bind")):
         if not isinstance(indexed.get(name, {}).get("inputSchema"), dict):
             raise ValueError("consumer is missing the public " + name + " schema")
     if require_process:
-        for value in ("process_completion", "reconcile_process", "cancel_execution", "timer", "session_completion", "wait_status"):
-            if not schema_has_value(indexed["automation"]["inputSchema"], value):
-                raise ValueError("running automation schema lacks " + value)
-        if not schema_has_value(indexed["resource"]["inputSchema"], "bind"):
+        for name, value in (("automation_create", "process_completion"), ("automation_reconcile_process", "rule_ref"), ("automation_cancel_execution", "request_key"), ("automation_wait_status", "native_session_id")):
+            if not schema_has_value(indexed[name]["inputSchema"], value):
+                raise ValueError("running automation schema lacks " + name)
+        if not schema_has_value(indexed["resource_bind"]["inputSchema"], "execution_ref"):
             raise ValueError("running resource schema lacks bind")
-        if not schema_has_value(indexed["session"]["inputSchema"], "resolve"):
+        if not schema_has_value(indexed["session_resolve"]["inputSchema"], "native_session_id"):
             raise ValueError("running session schema lacks resolve")
-        if not schema_has_value(indexed["deliver"]["inputSchema"], "receipt"):
+        if not schema_has_value(indexed["deliver_receipt"]["inputSchema"], "request_key"):
             raise ValueError("running deliver schema lacks receipt")
     return {"target": CONTROLLER, "ref": CHILD, "method": "mcp_tools",
             "provider_operation_id": receipt["provider_operation_id"],

@@ -36,8 +36,7 @@ export default async function main(
 ) {
   const stalledMinutes = args.stalled_minutes ?? 30;
   const nowMs = await now();
-  const listing: { sessions?: SessionRow[]; complete?: boolean | null } = await herder("sessions", {
-    action: "list",
+  const listing: { sessions?: SessionRow[]; complete?: boolean | null } = await herder("session_list", {
     instance_ref: args.instance_ref,
     parent: args.parent,
   });
@@ -50,7 +49,7 @@ export default async function main(
   for (const row of rows) {
     let status: SessionStatus;
     try {
-      status = await herder("session", { action: "status", session_ref: row.session_ref });
+      status = await herder("session_status", { session_ref: row.session_ref });
     } catch (error) {
       // One closed or foreign session must not hide the rest of the report.
       unreadable.push({ session_ref: row.session_ref, error: String(error) });

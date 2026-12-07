@@ -27,13 +27,11 @@ use rmcp::model::CallToolResult;
 use serde_json::json;
 use std::sync::Arc;
 
-/// Only an I/O failure during a verified runner's startup RPC uses this marker.
-/// Invalid profiles, mismatched harnesses, and invalid capabilities remain fatal.
 #[derive(Debug)]
-pub(super) struct AdapterStartupUnavailable;
+pub(super) struct AdapterStartupUnavailable(pub(super) String);
 impl std::fmt::Display for AdapterStartupUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("owner adapter startup transport unavailable")
+        write!(f, "owner adapter startup unavailable: {}", self.0)
     }
 }
 impl std::error::Error for AdapterStartupUnavailable {}
@@ -57,6 +55,7 @@ impl TaskReconciler for NoReconciliation {
 }
 struct RefuseNative {
     principal: PrincipalId,
+    reason: String,
 }
 impl ApplicationPort for RefuseNative {
     fn call<'a>(
@@ -69,6 +68,7 @@ impl ApplicationPort for RefuseNative {
                 matches!(identity.caller(), Caller::Principal(p) if p.id == self.principal);
             Some(CallToolResult::structured_error(json!({
                 "code":if authorized {"owner_adapter_unavailable"} else {"unauthorized"},
+                "reason":if authorized {self.reason.clone()} else {"unauthorized".into()},
                 "effect":"none"
             })))
         })
@@ -80,6 +80,7 @@ struct App {
     policy: Arc<OwnerPolicy>,
     waits: Arc<WaitAutomationApplication>,
     refuse: Arc<RefuseNative>,
+    reason: String,
 }
 impl ApplicationPort for App {
     fn call<'a>(
@@ -124,18 +125,20 @@ impl ApplicationPort for App {
                 });
             }
             if let Some(mut result) = self.policy.discover_instance(identity, &request, None) {
-                if self.messages.is_none() && result.is_error != Some(true)
-                    && let Some(mut data) = result.structured_content.take() {
-                        for field in ["instances"] {
-                            if let Some(rows) = data[field].as_array_mut() {
-                                for row in rows {
-                                    row["availability"] = json!("unavailable");
-                                    row["reason"] = json!("adapter_startup_unavailable");
-                                }
+                if self.messages.is_none()
+                    && result.is_error != Some(true)
+                    && let Some(mut data) = result.structured_content.take()
+                {
+                    for field in ["instances"] {
+                        if let Some(rows) = data[field].as_array_mut() {
+                            for row in rows {
+                                row["availability"] = json!("unavailable");
+                                row["reason"] = json!(self.reason);
                             }
                         }
-                        return Some(CallToolResult::structured(data));
                     }
+                    return Some(CallToolResult::structured(data));
+                }
                 return Some(result);
             }
             if let catalog::Request::Export(catalog::Export::Export { session_ref, .. }) = &request
@@ -150,7 +153,7 @@ impl ApplicationPort for App {
                     Err(code) => code,
                 };
                 return Some(CallToolResult::structured_error(
-                    json!({"code":code,"host":self.policy.instance.node.0,"effect":"none"}),
+                    json!({"code":code,"host":self.policy.instance.node.0,"reason":self.reason,"effect":"none"}),
                 ));
             }
             if matches!(
@@ -169,6 +172,14 @@ impl ApplicationPort for App {
 pub(super) fn build(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
+) -> Result<BoundOwner, Box<dyn std::error::Error>> {
+    build_with_reason(opened, registry, "adapter_startup_unavailable".into())
+}
+
+pub(super) fn build_with_reason(
+    opened: OpenedOwner,
+    registry: Arc<DependencyRegistry>,
+    reason: String,
 ) -> Result<BoundOwner, Box<dyn std::error::Error>> {
     // Offline transport must not suppress validation of static runtime policy.
     herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
@@ -226,7 +237,10 @@ pub(super) fn build(
         policy.clone(),
         Arc::new(UnavailableReader),
     ));
-    let refuse = Arc::new(RefuseNative { principal });
+    let refuse = Arc::new(RefuseNative {
+        principal,
+        reason: reason.clone(),
+    });
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -244,6 +258,7 @@ pub(super) fn build(
         policy: policy.clone(),
         waits: waits.clone(),
         refuse,
+        reason,
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)

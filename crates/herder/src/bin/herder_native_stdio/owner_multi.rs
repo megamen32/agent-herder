@@ -108,11 +108,10 @@ impl MultiOwner {
                 continue;
             }
             let mut arguments = serde_json::Map::new();
-            arguments.insert("action".into(), json!("resolve"));
             arguments.insert("harness".into(), json!(binding.harness));
             arguments.insert("native_session_id".into(), json!(native_session_id));
             arguments.insert("node_ref".into(), json!(node));
-            let resolve = CallToolRequestParams::new("session").with_arguments(arguments);
+            let resolve = CallToolRequestParams::new("session_resolve").with_arguments(arguments);
             if let Ok(CallToolResponse::Complete(result)) =
                 self.primary().server.call_tool(resolve, ctx.clone()).await
                 && result.is_error != Some(true)
@@ -124,7 +123,9 @@ impl MultiOwner {
                 found.insert(session_ref.to_owned());
             }
         }
-        (found.len() == 1).then(|| found.into_iter().next()).flatten()
+        (found.len() == 1)
+            .then(|| found.into_iter().next())
+            .flatten()
     }
 
     fn primary(&self) -> &BoundOwner {
@@ -213,10 +214,14 @@ enum AwaitRoute {
 /// workflow run. Pure over the call arguments.
 fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<AwaitRoute> {
     let args = args?;
-    if tool != "wait" || args.get("action").and_then(Value::as_str) != Some("await") {
+    let input = Value::Object(args.clone());
+    if herder::mcp::catalog::routed_tool(tool) != "wait"
+        || herder::mcp::catalog::routed_action(tool, &input).as_deref() != Some("await")
+    {
         return None;
     }
-    let normalized = herder::mcp::await_turn::normalize_arguments(tool, Value::Object(args.clone()));
+    let normalized =
+        herder::mcp::await_turn::normalize_arguments(tool, Value::Object(args.clone()));
     let target = normalized.get("target")?;
     let text = |key: &str| target.get(key).and_then(Value::as_str).map(str::to_owned);
     if let Some(instance) = text("instance_ref") {
@@ -231,10 +236,15 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
 
 fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
     let args = args?;
-    if tool != "wait" || args.get("action").and_then(Value::as_str) != Some("register") {
+    let input = Value::Object(args.clone());
+    if herder::mcp::catalog::routed_tool(tool) != "wait"
+        || herder::mcp::catalog::routed_action(tool, &input).as_deref() != Some("register")
+    {
         return None;
     }
-    args.get("session_ref").and_then(Value::as_str).map(str::to_owned)
+    args.get("session_ref")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 impl MultiOwner {
@@ -243,24 +253,27 @@ impl MultiOwner {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if request.name.as_ref() == "discover"
+        let args = request.arguments.as_ref();
+        let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
+        let route_action = request.arguments.as_ref().and_then(|args| {
+            herder::mcp::catalog::routed_action(request.name.as_ref(), &Value::Object(args.clone()))
+        });
+        if route_name == "discover"
             && request
                 .arguments
                 .as_ref()
-                .is_some_and(|a| a.get("action") == Some(&json!("model_quotas")))
+                .is_some_and(|_| route_action.as_deref() == Some("model_quotas"))
         {
-            let args = Value::Object(request.arguments.clone().unwrap_or_default());
-            if herder::mcp::catalog::dispatch("discover", args).is_err() {
+            if herder::mcp::catalog::dispatch("discover_model_quotas", json!({})).is_err() {
                 return Ok(denied("invalid_request"));
             }
             return Ok(
                 CallToolResult::structured(herder::application::model_quotas::read().await).into(),
             );
         }
-        if request.name.as_ref() == "watch" {
+        if route_name == "watch" {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
-        let args = request.arguments.as_ref();
         // `wait action=await` names its owner inside `target`, not at top level.
         if let Some(route) = await_route(request.name.as_ref(), args) {
             let binding = match route {
@@ -281,16 +294,13 @@ impl MultiOwner {
                 Err(_) => Ok(denied("instance_or_session_required")),
             };
         }
-        let cloud_create = request.name.as_ref() == "create"
-            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("cloud");
-        if self.bindings.len() == 1 || request.name.as_ref() == "accounts" || cloud_create {
+        let cloud_create = route_name == "create" && route_action.as_deref() == Some("cloud");
+        if self.bindings.len() == 1 || route_name == "accounts" || cloud_create {
             return self.primary().server.call_tool(request, ctx).await;
         }
-        let queue = request.name.as_ref() == "session"
-            && args.and_then(|a| a.get("action")).is_some_and(|action| {
-                matches!(action.as_str(), Some("queue_get" | "queue_resume"))
-            });
-        if queue || request.name.as_ref() == "export" {
+        let queue = route_name == "session"
+            && matches!(route_action.as_deref(), Some("queue_get" | "queue_resume"));
+        if queue || route_name == "export" {
             let Some(id) = args
                 .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
                 .and_then(Value::as_str)
@@ -335,8 +345,8 @@ impl MultiOwner {
             }
             return binding.server.call_tool(request, ctx).await;
         }
-        if request.name.as_ref() == "deliver"
-            && args.and_then(|a| a.get("action")).is_none()
+        if route_name == "deliver"
+            && route_action.is_none()
             && let Some(target) = args.and_then(|a| a.get("target"))
         {
             let Some(host) = target.get("hostId").and_then(Value::as_str) else {
@@ -368,11 +378,11 @@ impl MultiOwner {
             // All bindings share one ACL-checked registry. Resolve once and
             // select its exact instance from the matching host and harness.
             let mut resolve_args = serde_json::Map::new();
-            resolve_args.insert("action".into(), json!("resolve"));
             resolve_args.insert("harness".into(), json!(harness));
             resolve_args.insert("native_session_id".into(), json!(native_session_id));
             resolve_args.insert("node_ref".into(), json!(host));
-            let resolve = CallToolRequestParams::new("session").with_arguments(resolve_args);
+            let resolve =
+                CallToolRequestParams::new("session_resolve").with_arguments(resolve_args);
             let resolved = candidates[0].server.call_tool(resolve, ctx.clone()).await?;
             let CallToolResponse::Complete(result) = &resolved else {
                 return Ok(denied("native_session_not_registered"));
@@ -392,9 +402,7 @@ impl MultiOwner {
                 None => Ok(denied("native_session_not_registered")),
             };
         }
-        if request.name.as_ref() == "session"
-            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("resolve")
-        {
+        if route_name == "session" && route_action.as_deref() == Some("resolve") {
             // The shared registry resolves exact canonical metadata with fresh ACLs.
             return self.primary().server.call_tool(request, ctx).await;
         }
@@ -411,21 +419,19 @@ impl MultiOwner {
             .and_then(|a| a.get("session_ref"))
             .and_then(Value::as_str)
         {
-            if request.name.as_ref() == "session"
-                && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("status")
-            {
+            if route_name == "session" && route_action.as_deref() == Some("status") {
                 return self.route_native_reference(request, ctx).await;
             }
             if session.starts_with("ses_")
-                && (request.name.as_ref() == "session"
+                && (route_name == "session"
                     && matches!(
-                        args.and_then(|a| a.get("action")).and_then(Value::as_str),
+                        route_action.as_deref(),
                         Some("recent") | Some("context") | Some("messages")
                     ))
             {
                 return self.route_native_reference(request, ctx).await;
             }
-            if request.name.as_ref() == "automation"
+            if route_name == "automation"
                 && herder::application::claude_web_parent::cloud_wait_session(session).is_some()
             {
                 return self.bindings[0].server.call_tool(request, ctx).await;
@@ -453,14 +459,16 @@ impl MultiOwner {
             };
             return binding.server.call_tool(request, ctx).await;
         }
-        if request.name.as_ref() == "automation"
-            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("wait_status")
-        {
+        if route_name == "automation" && route_action.as_deref() == Some("wait_status") {
             let Some(arguments) = args else {
                 return Ok(denied("invalid_request"));
             };
-            let dispatched =
-                herder::mcp::catalog::dispatch("automation", Value::Object(arguments.clone()));
+            let mut routed = Value::Object(arguments.clone());
+            routed
+                .as_object_mut()
+                .expect("object arguments")
+                .remove("action");
+            let dispatched = herder::mcp::catalog::dispatch("automation_wait_status", routed);
             let Ok(herder::mcp::catalog::Dispatched {
                 request:
                     herder::mcp::catalog::Request::Automation(
@@ -545,51 +553,51 @@ impl MultiOwner {
         }
         // Process rule refs are located in the exact owner authority. No
         // adapter request or native session probe is used for this routing.
-        if request.name.as_ref() == "automation"
+        if route_name == "automation"
             && let Some(rule_ref) = args.and_then(|a| a.get("rule_ref")).and_then(Value::as_str)
-                && (rule_ref.starts_with("process-rule:")
-                    || rule_ref.starts_with("wait-rule:")
-                    || rule_ref.starts_with("autopilot-rule:"))
+            && (rule_ref.starts_with("process-rule:")
+                || rule_ref.starts_with("wait-rule:")
+                || rule_ref.starts_with("autopilot-rule:"))
+        {
+            let mut selected = None;
+            for binding in self.bindings.iter() {
+                if let Some(pilot) = &binding.autopilot
+                    && pilot.owns_rule(rule_ref).map_err(|_| unavailable())?
                 {
-                    let mut selected = None;
-                    for binding in self.bindings.iter() {
-                        if let Some(pilot) = &binding.autopilot
-                            && pilot.owns_rule(rule_ref).map_err(|_| unavailable())?
-                        {
-                            if selected.is_some() {
-                                return Ok(denied("ambiguous_automation_rule"));
-                            }
-                            selected = Some(binding);
-                        }
-                        if rule_ref.starts_with("wait-rule:")
-                            && binding
-                                .waits
-                                .owns_rule(&binding.policy.principal.0, rule_ref)
-                                .map_err(|_| unavailable())?
-                        {
-                            if selected.is_some() {
-                                return Ok(denied("ambiguous_automation_rule"));
-                            }
-                            selected = Some(binding);
-                        }
-                        if let Some(process) = &binding.process
-                            && process
-                                .owns_rule(&binding.policy.principal.0, rule_ref)
-                                .map_err(|_| unavailable())?
-                            {
-                                if selected.is_some() {
-                                    return Ok(denied("ambiguous_process_rule"));
-                                }
-                                selected = Some(binding);
-                            }
+                    if selected.is_some() {
+                        return Ok(denied("ambiguous_automation_rule"));
                     }
-                    let Some(binding) = selected else {
-                        return Ok(denied("rule_not_found"));
-                    };
-                    return binding.server.call_tool(request, ctx).await;
+                    selected = Some(binding);
                 }
-        if request.name.as_ref() == "resource" {
-            if args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("bind") {
+                if rule_ref.starts_with("wait-rule:")
+                    && binding
+                        .waits
+                        .owns_rule(&binding.policy.principal.0, rule_ref)
+                        .map_err(|_| unavailable())?
+                {
+                    if selected.is_some() {
+                        return Ok(denied("ambiguous_automation_rule"));
+                    }
+                    selected = Some(binding);
+                }
+                if let Some(process) = &binding.process
+                    && process
+                        .owns_rule(&binding.policy.principal.0, rule_ref)
+                        .map_err(|_| unavailable())?
+                {
+                    if selected.is_some() {
+                        return Ok(denied("ambiguous_process_rule"));
+                    }
+                    selected = Some(binding);
+                }
+            }
+            let Some(binding) = selected else {
+                return Ok(denied("rule_not_found"));
+            };
+            return binding.server.call_tool(request, ctx).await;
+        }
+        if route_name == "resource" {
+            if route_action.as_deref() == Some("bind") {
                 let Some(execution) = args
                     .and_then(|a| a.get("execution_ref"))
                     .and_then(Value::as_str)
@@ -616,9 +624,7 @@ impl MultiOwner {
         }
         // A completion callback routes only through its exact registered child.
         // The selected authority verifies the rule's parent/child binding.
-        if request.name.as_ref() == "automation"
-            && args.and_then(|a| a.get("action")).and_then(Value::as_str) == Some("reconcile")
-        {
+        if route_name == "automation" && route_action.as_deref() == Some("reconcile") {
             let Some(child) = args
                 .and_then(|a| a.get("child_ref"))
                 .and_then(Value::as_str)
@@ -630,15 +636,12 @@ impl MultiOwner {
             };
             return binding.server.call_tool(request, ctx).await;
         }
-        if herder::mcp::catalog::COORDINATION_TOOLS.contains(&request.name.as_ref()) {
+        if herder::mcp::catalog::COORDINATION_TOOLS.contains(&route_name) {
             return self.primary().server.call_tool(request, ctx).await;
         }
         // Only these read operations may fan out. Mutations never probe adapters.
-        let action = args
-            .and_then(|a| a.get("action"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if request.name.as_ref() == "session" && action == "context" {
+        let action = route_action.as_deref().unwrap_or("");
+        if route_name == "session" && action == "context" {
             // A shared account can invoke this core from several conversations.
             // Neither the first configured profile nor a previous registration
             // is proof of the current caller's conversation.
@@ -648,21 +651,20 @@ impl MultiOwner {
                 "correction":"Register the exact native session and pass its session_ref to session.context."
             })).into());
         }
-        let indexed = request.name.as_ref() == "agent_herder_search"
-            || request.name.as_ref() == "search"
+        let indexed = route_name == "agent_herder_search"
+            || route_name == "search"
                 && (action == "indexed"
                     || args.is_some_and(|a| {
                         a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
                     }));
         // Instance-scoped listings without instance_ref go to the bindings that
         // serve the tool. One candidate answers; several stay an explicit error.
-        if is_instance_scoped_listing(request.name.as_ref()) {
+        if is_instance_scoped_listing(route_name) {
             let candidates: Vec<_> = self
                 .bindings
                 .iter()
                 .filter(|binding| {
-                    binding.adapter_available
-                        && serves_listing(request.name.as_ref(), &binding.harness)
+                    binding.adapter_available && serves_listing(route_name, &binding.harness)
                 })
                 .collect();
             return match candidates.as_slice() {
@@ -678,7 +680,7 @@ impl MultiOwner {
                 .into()),
             };
         }
-        let field = match (request.name.as_ref(), action) {
+        let field = match (route_name, action) {
             _ if indexed => "results",
             ("discover", "nodes") => "nodes",
             ("discover", "instances") => "instances",
@@ -857,16 +859,25 @@ impl ServerHandler for MultiOwner {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
+        let route_action = request.arguments.as_ref().and_then(|args| {
+            herder::mcp::catalog::routed_action(request.name.as_ref(), &Value::Object(args.clone()))
+        });
         // Token budget: `sessions list` may carry a thousand rows. limit/status
         // shape the final answer here, once, whatever instance produced it.
-        if request.name.as_ref() == "sessions"
+        if route_name == "sessions"
             && let Some(mut args) = request.arguments.clone()
-            && args.get("action") == Some(&json!("list"))
+            && route_action.as_deref() == Some("list")
             && (args.contains_key("limit") || args.contains_key("status"))
         {
             let shape = ListShape {
-                limit: args.remove("limit").and_then(|v| v.as_u64()).map(|v| v as usize),
-                status: args.remove("status").and_then(|v| v.as_str().map(str::to_owned)),
+                limit: args
+                    .remove("limit")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize),
+                status: args
+                    .remove("status")
+                    .and_then(|v| v.as_str().map(str::to_owned)),
             };
             let mut inner = request;
             inner.arguments = Some(args);
@@ -941,16 +952,35 @@ async fn build_bindings(
             let registry = registry.clone();
             let runtime = runtime.clone();
             tokio::task::spawn_blocking(move || {
+                let fallback = profile.clone();
+                let harness = profile.owner.kind.clone();
+                let instance = profile.owner.instance.clone();
                 let result = if profile.owner.is_extra_harness() {
-                    super::owner_unavailable::build(profile, registry)
+                    super::owner_unavailable::build(profile, registry.clone())
                 } else if profile.owner.has_native_codex_binding() {
-                    owner_launch::build_with_registry(profile, registry)
+                    owner_launch::build_with_registry(profile, registry.clone())
                 } else if owner_launch::has_native_opencode_binding(&profile.owner) {
-                    runtime.block_on(owner_native_opencode::build(profile, registry))
+                    runtime.block_on(owner_native_opencode::build(profile, registry.clone()))
                 } else {
-                    owner_opencode::build_with_registry(profile, registry)
-                };
-                result.map_err(|error| error.to_string())
+                    owner_opencode::build_with_registry(profile, registry.clone())
+                }
+                .map_err(|error| error.to_string());
+                match result {
+                    Ok(binding) => Ok(binding),
+                    Err(error) => {
+                        let reason = error.to_string();
+                        eprintln!(
+                            "owner adapter startup unavailable harness={} instance={} cause={reason}",
+                            harness, instance
+                        );
+                        super::owner_unavailable::build_with_reason(
+                            fallback,
+                            registry,
+                            reason,
+                        )
+                        .map_err(|error| error.to_string())
+                    }
+                }
             })
         })
         .collect::<Vec<_>>();
@@ -1057,7 +1087,11 @@ mod tests {
         }
         // Workflows live in the native Codex owner only.
         assert_eq!(
-            await_route("wait", json!({"action":"await","target":{"kind":"session","session_ref":"s1"}}).as_object()),
+            await_route(
+                "wait",
+                json!({"action":"await","target":{"kind":"session","session_ref":"s1"}})
+                    .as_object()
+            ),
             Some(AwaitRoute::Session("s1".into()))
         );
         assert_eq!(
@@ -1065,12 +1099,25 @@ mod tests {
             Some(AwaitRoute::Instance("codex-local".into()))
         );
         assert_eq!(
-            await_route("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()),
+            await_route(
+                "wait",
+                json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()
+            ),
             Some(AwaitRoute::Workflow)
         );
-        assert_eq!(await_route("wait", json!({"action":"register","session_ref":"s"}).as_object()), None);
         assert_eq!(
-            await_route("wait", json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"s2\"}"}).as_object()),
+            await_route(
+                "wait",
+                json!({"action":"register","session_ref":"s"}).as_object()
+            ),
+            None
+        );
+        assert_eq!(
+            await_route(
+                "wait",
+                json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"s2\"}"})
+                    .as_object()
+            ),
             Some(AwaitRoute::Session("s2".into()))
         );
         assert!(serves_listing("workflow", "codex"));
@@ -1150,13 +1197,21 @@ mod list_shape_tests {
             {"id":"c","status":"idle","lastActivity":3000},
             {"id":"d","status":"idle"},
         ]});
-        let shape = ListShape { limit: Some(2), status: Some("idle".into()) };
+        let shape = ListShape {
+            limit: Some(2),
+            status: Some("idle".into()),
+        };
         let CallToolResponse::Complete(out) = shape.apply(CallToolResult::structured(rows).into())
         else {
             panic!("complete expected");
         };
         let value = out.structured_content.unwrap();
-        let ids: Vec<_> = value["sessions"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect();
+        let ids: Vec<_> = value["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect();
         assert_eq!(ids, vec![json!("c"), json!("a")]);
         assert_eq!(value["matched"], 3);
         assert_eq!(value["omitted"], 1);

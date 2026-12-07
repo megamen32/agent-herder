@@ -4,9 +4,10 @@ pub fn delivery_key(request_id: &str) -> String {
 
 /// Neither the opaque provider handle nor a secret answer belongs in the transcript.
 pub fn continuation(request_id: &str, session: &str) -> String {
-    let args = serde_json::json!({"action":"get","session_ref":session,"request_id":request_id,"include_answer":true});
+    let args =
+        serde_json::json!({"session_ref":session,"request_id":request_id,"include_answer":true});
     format!(
-        "Human request {request_id} has been answered. Continue the same task. Read the canonical answer with human_request({args})."
+        "Human request {request_id} has been answered. Continue the same task. Read the canonical answer with human_request_get({args})."
     )
 }
 
@@ -23,8 +24,8 @@ pub fn accept_input(request: &mut CallToolRequestParams) -> Result<(), ErrorData
     }
     let invalid = || ErrorData::invalid_params("invalid human request continuation", None);
     let args = request.arguments.as_mut().ok_or_else(invalid)?;
-    if request.name != "human_request"
-        || args.get("action") != Some(&json!("resolve_interactive"))
+    if request.name != "human_request_resolve_interactive"
+        || args.contains_key("action")
         || args.contains_key("resolution_ref")
     {
         return Err(invalid());

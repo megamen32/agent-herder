@@ -102,7 +102,7 @@ def activate(connection, bearer):
     names = catalog.get("tool_names")
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         raise ReadinessFailure("registered MCP catalog lookup returned invalid tool names")
-    if not {"discover", "session", "stop"} <= set(names):
+    if not {"discover_instances", "session_status", "session_stop"} <= set(names):
         raise ChildStarting("registered MCP catalog is missing required Rust tools")
 
 

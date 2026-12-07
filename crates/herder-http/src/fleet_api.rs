@@ -137,10 +137,7 @@ impl Peer {
     }
     async fn metadata(&self) -> Result<Value, &'static str> {
         let response = self
-            .read(
-                "discover",
-                json!({"action":"instances","node_ref":self.host}),
-            )
+            .read("discover_instances", json!({"node_ref":self.host}))
             .await?;
         let mut matching = response["instances"]
             .as_array()
@@ -207,8 +204,8 @@ async fn directory(
             let list = if inventory && meta.is_ok() {
                 Some(
                     peer.read(
-                        "sessions",
-                        json!({"action":"list","scope":"all","instance_ref":peer.instance,"node_ref":peer.host}),
+                        "session_list",
+                        json!({"scope":"all","instance_ref":peer.instance,"node_ref":peer.host}),
                     )
                     .await,
                 )
@@ -366,7 +363,13 @@ impl Fleet {
             .filter(|p| p.host == *host && p.harness == *harness)
         {
             peer.metadata().await.map_err(invalid)?;
-            let mapping=peer.read("session",json!({"action":"resolve","node_ref":host,"harness":harness,"native_session_id":id})).await.map_err(invalid)?;
+            let mapping = peer
+                .read(
+                    "session_resolve",
+                    json!({"node_ref":host,"harness":harness,"native_session_id":id}),
+                )
+                .await
+                .map_err(invalid)?;
             let owner = &mapping["owner"];
             if owner["instance_ref"] != peer.instance {
                 continue;
@@ -418,11 +421,11 @@ async fn control(
     let key = input["inputId"].as_str().filter(|k| !k.is_empty());
     match op {
         "details" | "transcript" => {
-            let mut args = json!({"action":"messages","session_ref":reference});
+            let mut args = json!({"session_ref":reference});
             if let Some(cursor) = input.get("cursor") {
                 args["cursor"] = cursor.clone();
             }
-            let value = peer.read("session", args).await.map_err(invalid)?;
+            let value = peer.read("session_messages", args).await.map_err(invalid)?;
             let messages = value
                 .pointer("/page/messages")
                 .and_then(Value::as_array)
@@ -445,8 +448,8 @@ async fn control(
             let key = key.ok_or_else(|| invalid("fleet_input_id_required"))?;
             let result = peer
                 .read(
-                    "deliver",
-                    json!({"action":"receipt","session_ref":reference,"request_key":key}),
+                    "deliver_receipt",
+                    json!({"session_ref":reference,"request_key":key}),
                 )
                 .await
                 .map_err(invalid)?;
@@ -460,8 +463,8 @@ async fn control(
                 _ => return Err(invalid("fleet_invalid_mode")),
             };
             let message = field(&input, "message")?;
-            let args = json!({"action":"session","mode":mode,"message":message,"sender":fleet.sender,"session_ref":reference,"request_key":key});
-            match (peer.call)("deliver", args).await {
+            let args = json!({"mode":mode,"message":message,"sender":fleet.sender,"session_ref":reference,"request_key":key});
+            match (peer.call)("deliver_message", args).await {
                 Ok(result) => Ok(Json(receipt(key, &result))),
                 Err(
                     "fleet_owner_unavailable"
@@ -477,8 +480,8 @@ async fn control(
                 ) => {
                     let result = peer
                         .read(
-                            "deliver",
-                            json!({"action":"receipt","session_ref":reference,"request_key":key}),
+                            "deliver_receipt",
+                            json!({"session_ref":reference,"request_key":key}),
                         )
                         .await;
                     match result {
@@ -535,10 +538,7 @@ async fn control(
         }
         "set-target" => {
             let current = peer
-                .read(
-                    "session",
-                    json!({"action":"context","session_ref":reference}),
-                )
+                .read("session_context", json!({"session_ref":reference}))
                 .await
                 .map_err(invalid)?;
             let workspace = &current["workspace"];
@@ -564,14 +564,11 @@ async fn control(
             let key = key.map(str::to_owned).unwrap_or_else(|| {
                 browser_scope(&reference, &json!([revision, host, cwd]).to_string())
             });
-            let result=(peer.call)("session",json!({"action":"workspace","session_ref":reference,"request_key":key,"workspace":{"node_ref":host,"path":cwd}})).await;
+            let result=(peer.call)("session_set_workspace",json!({"session_ref":reference,"request_key":key,"workspace":{"node_ref":host,"path":cwd}})).await;
             let observed = match result {
                 Ok(v) => v,
                 Err(_) => peer
-                    .read(
-                        "session",
-                        json!({"action":"context","session_ref":reference}),
-                    )
+                    .read("session_context", json!({"session_ref":reference}))
                     .await
                     .map_err(invalid)?,
             };
@@ -582,14 +579,15 @@ async fn control(
         }
         "stop" | "resume" => {
             let key = key.ok_or_else(|| invalid("fleet_input_id_required"))?;
-            let name = if op == "stop" { "stop" } else { "resume" };
-            (peer.call)(
-                name,
-                json!({"action":name,"session_ref":reference,"request_key":key}),
-            )
-            .await
-            .map(Json)
-            .map_err(invalid)
+            let name = if op == "stop" {
+                "session_stop"
+            } else {
+                "session_resume"
+            };
+            (peer.call)(name, json!({"session_ref":reference,"request_key":key}))
+                .await
+                .map(Json)
+                .map_err(invalid)
         }
         _ => Err(invalid("fleet_unsupported_control")),
     }
@@ -713,14 +711,13 @@ async fn create(
     if peer.metadata().await.is_err() {
         return Ok(reject("native_preflight_read_failed"));
     }
-    let mut args =
-        json!({"action":"named","instance_ref":peer.instance,"name":request["name"],"cwd":cwd});
+    let mut args = json!({"instance_ref":peer.instance,"name":request["name"],"cwd":cwd});
     for field in ["model", "reasoningEffort", "serviceTier"] {
         if let Some(value) = request.get(field) {
             args[field] = value.clone();
         }
     }
-    let result = (peer.call)("create",args).await.map(|row| {
+    let result = (peer.call)("session_create_named",args).await.map(|row| {
         if row["effect"] == "none" {
             json!({"inputId":id,"state":"not_attempted","reason":row["code"],"retryable":false})
         } else {

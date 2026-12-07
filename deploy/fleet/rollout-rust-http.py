@@ -157,7 +157,7 @@ def mcp_ready(port: int, origin: str, timeout: float) -> bool:
         tools = payload.get("tools") if isinstance(payload, dict) else None
         return (isinstance(tools, list) and result.get("id") == 1
                 and result.get("jsonrpc") == "2.0" and "error" not in result
-                and {"discover", "sessions"} <= {
+                and {"discover_instances", "session_list"} <= {
                     tool["name"] for tool in tools
                     if isinstance(tool, dict) and isinstance(tool.get("name"), str)
                 })
