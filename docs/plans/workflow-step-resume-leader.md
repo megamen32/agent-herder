@@ -124,12 +124,20 @@ while (!ok) {
 
 ## C. Leader: questions between sessions (PR C)
 
-Finding (probe 2026-12-07, see thread): `human_request create` never blocks. It stores the request
-and returns; the answer arrives later as a new turn ("Human request X has been answered... read it
-with human_request get"). It needs the child to have herder MCP tools; a workflow child usually has
-none, and nothing routes the question to anyone automatically. Native `request_user_input` of
-Codex is not handled by the adapter. So today a workflow child cannot ask a question that blocks
-until answered. (Probe result to be appended below.)
+Finding (live probe 2026-12-07, codex-local, session `probe-human-request-20261207`, astra low):
+- The Codex child lists three ways to ask: native `request_user_input`, native
+  `request_user_input_async`, and herder `human_request` (herder MCP is present in children).
+- Asked to ask a question that REQUIRES an answer, it chose `request_user_input_async`. herder saw it
+  only as an assistant message ("Which color...? - Red - Blue"); the turn COMPLETED at once with
+  `ANSWER=none`. Nobody was notified (`human_messages`: "operation is not connected").
+  A workflow `ask()` would have resolved with that text as the step's answer.
+- Delivering the answer as a new turn into the same session works: the child continued with it
+  (`GOT_ANSWER=Blue; HOW=this new message`).
+- `human_request create` never blocks either: it stores the request and returns; the answer comes
+  later as a new turn ("Human request X has been answered... read it with human_request get").
+Conclusion: there is no question that blocks until answered. The working primitive is
+"turn ends with a question, answer arrives as the next turn in the same session"; the engine has to
+recognise the question and keep the ask pending.
 
 ### C1. Protocol (harness-independent)
 
@@ -144,7 +152,10 @@ until answered. (Probe result to be appended below.)
   (request key `wf-answer:<run>:<key>:<qid>`): "Answer from the workflow leader: ... Continue the
   task." The ask keeps waiting for the next terminal turn. Max questions per ask: unlimited, but
   each is an event in `status`.
-- If the child has herder MCP and calls `human_request create` on its own session, the engine
+- A native Codex `request_user_input` / `request_user_input_async` item in the turn is a question
+  too: the Codex completion reader reports it (item type + question + options) instead of a final
+  answer. Worker: find the item type in the app-server stream / rollout and map it.
+- If the child calls herder `human_request create` on its own session, the engine
   treats it the same way (hook: a human request whose `session_ref` is a workflow child of a run
   with a leader is routed to the leader; resolved with the leader's answer). Second priority.
 
