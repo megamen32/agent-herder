@@ -3769,6 +3769,30 @@ mod tests {
         }
     }
 
+    struct CursorAwareCompletion(Arc<Mutex<Vec<Option<String>>>>);
+
+    impl WorkflowCompletionReader for CursorAwareCompletion {
+        fn completion(
+            &self,
+            _: &str,
+            last_message_id: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            self.0
+                .lock()
+                .expect("cursor-aware completion is not poisoned")
+                .push(last_message_id.map(str::to_owned));
+            let (message_id, text) = match last_message_id {
+                None => ("answer-1", r#"{"wrong":true}"#),
+                Some("answer-1") => ("answer-2", r#"{"ok":true}"#),
+                _ => return Ok(None),
+            };
+            Ok(Some(WorkflowCompletion {
+                message_id: message_id.into(),
+                text: text.into(),
+            }))
+        }
+    }
+
     struct FakeChild(Arc<AtomicUsize>);
 
     impl ApplicationPort for FakeChild {
@@ -5168,35 +5192,50 @@ mod tests {
         );
     }
 
-    #[test]
-    fn completion_cursor_is_persisted_in_dispatch_snapshot() {
+    #[tokio::test]
+    async fn completion_cursor_is_forwarded_after_schema_correction() {
         let directory = tempfile::tempdir().unwrap();
-        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let cursors = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(CursorAwareCompletion(Arc::clone(&cursors))),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
         let job = application
-            .jobs
-            .start("workflow", "completion-cursor", None)
+            .start_run(
+                "completion-cursor".into(),
+                r#"export default async function main() {
+                    return await ask("return json", { schema: {
+                        type: "object", additionalProperties: false, required: ["ok"],
+                        properties: { ok: { type: "boolean" } }
+                    }, route: [{ model: "gpt-6.1-terra", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
             .unwrap();
-        application
-            .jobs
-            .update(&job.id, |job| {
-                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
-            })
-            .unwrap();
-        let (result, metadata) = application.snapshot(
-            &job.id,
-            "export default async function main() { return 1; }",
-            &Journal::new(),
-            &[],
-            &Value::Null,
-            Some((&[], None)),
-            Some(("0:agent.ask", "answer-2")),
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"ok": true})));
+        assert_eq!(
+            *cursors.lock().unwrap(),
+            vec![None, Some("answer-1".into())]
         );
         assert_eq!(
-            result["dispatch"]["0:agent.ask"]["last_message_id"],
-            json!("answer-2")
-        );
-        assert_eq!(
-            metadata["dispatch"]["0:agent.ask"]["last_message_id"],
+            done.metadata.unwrap()["dispatch"]["0:agent.ask"]["last_message_id"],
             json!("answer-2")
         );
     }
