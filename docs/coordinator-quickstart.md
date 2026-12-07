@@ -58,8 +58,9 @@ const card = await call("human_request_create", kind:"user", ...source,
 // owner with the canonical answer reference. In that resumed session:
 const {answer} = await call("human_request_get", requestId:card.request.requestId, includeAnswer:true});
 
-await call("resume_after", {action:"wait", owner, requestId:project+"-recheck",
-  trigger:{kind:"delay", delayMs:600000}, message:"Recheck both workers."});
+await call("wait_register", {session_ref:owner.sessionId,
+  request_key:project+"-recheck", kind:{kind:"timer", delay_ms:600000},
+  wake_message:"Recheck both workers."});
 // For an absolute wake use trigger:{kind:"at",at:"2026-12-01T12:00:00Z"}.
 const memory = await call("project_memory_read", {project});
 const saved = await call("project_memory_write", {project,
@@ -95,10 +96,10 @@ await call("project_digest_queue", {project,id:"build",text:"Build passed."});
 await call("project_digest_queue", {project,id:"review",text:"Review finished."});
 const batch = {project,batchId:"release-47-first",send:true};
 const digest = await call("project_digest_flush", batch);
-if (digest.held) await call("resume_after",{action:"wait",owner,
-  requestId:project+"-digest-"+digest.quietUntil,
-  trigger:{kind:"at",at:new Date(digest.quietUntil).toISOString()},
-  message:"Retry this digest after the quiet period: "+JSON.stringify(batch)});
+if (digest.held) await call("wait_register",{session_ref:owner.sessionId,
+  request_key:project+"-digest-"+digest.quietUntil,
+  kind:{kind:"timer",delay_ms:Math.max(0,digest.quietUntil-Date.now())},
+  wake_message:"Retry this digest after the quiet period: "+JSON.stringify(batch)});
 ```
 
 Report presence on human activity to extend the quiet period. Flush uses the configured Notice event producer. After a lost response, repeat the same batch ID to recover the same body and provider idempotency key. Use a new batch ID for later updates.
