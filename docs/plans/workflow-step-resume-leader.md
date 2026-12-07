@@ -110,14 +110,22 @@ while (!ok) {
 - Same run id, state -> Waiting, `metadata.events += {kind:"resume", from_state, kept, dropped}`.
 - Journal rebuild (pure fn `resume_journal(journal, source_changed, rerun) -> Journal`):
   - keep every `step:*` entry that is `ok` and its `ok` inner entries;
-  - in each scope (top level, and each step body), drop the first `Err` entry and every entry of
-    that scope with a higher counter (a positional key after a changed outcome is unsafe);
+  - drop every `Err` entry, and every entry that was ISSUED after some dropped `Err` was
+    journaled (its code may have branched on the error). Concurrent siblings issued before the
+    error (`Promise.all([a, b, c])` where b failed) keep their `Ok` values: already-paid agents
+    are never re-run. Needs one new fact per entry: the engine keeps a journal revision counter;
+    each journal entry stores `rev` (when it was written) and each call stores `issued_rev` (the
+    revision when it first appeared in `pending`). Drop rule: `entry.issued_rev >= err.rev`.
+    Old runs without revisions fall back to "drop the first Err and every higher positional key".
+    Caveat (document in example.api): replay requires the same call order, so a sibling that is
+    re-run must be called at the same position; it is, because the script is unchanged;
   - `source: "latest"` (definition changed since the run started): keep only completed
     `step:*` entries and their inner entries; drop all top-level positional entries;
   - `rerun: ["review"]`: drop every `step:review#*` entry and its inner entries.
 - The run reuses `dispatch` records of kept keys; dropped keys whose child session still runs are
   stopped first (A5 helper).
-- Unit tests for `resume_journal` (pure): failure in the middle, failure in retry/fallback,
+- Unit tests for `resume_journal` (pure): Promise.all of three asks where the middle one failed
+  (the two others are kept, only the middle one re-dispatches), failure in the middle, failure in retry/fallback,
   failure inside a step body, source changed, rerun by name, loop occurrences.
 - Engine test: run with steps a, b(deps a), c fails at c; resume -> a and b are not re-dispatched,
   c is; resume with `rerun:["b"]` -> b and c re-run; changed deps of b -> b re-runs.
