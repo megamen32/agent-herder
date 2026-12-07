@@ -49,7 +49,6 @@ use herder::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -571,11 +570,14 @@ struct OwnerNativeReader {
 struct CodexWorkflowReader {
     control: Arc<Control>,
     messages: Arc<Mutex<CodexReader>>,
-    last_messages: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+    fn completion(
+        &self,
+        native_session_id: &str,
+        last_message_id: Option<&str>,
+    ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
         let target = SessionAddress {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
@@ -600,18 +602,13 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         let page = messages
             .list_messages(native_session_id, None, 200)
             .map_err(|error| error.to_string())?;
-        let mut last_messages = self
-            .last_messages
-            .lock()
-            .map_err(|_| "Codex completion state unavailable".to_owned())?;
         let Some(message) = page.data.into_iter().rev().find(|message| {
             matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
         }) else {
             return Ok(None);
         };
         Ok(herder::workflows::take_unseen_completion(
-            &mut last_messages,
-            native_session_id,
+            last_message_id,
             &message.id,
             message.text,
         ))
@@ -1467,7 +1464,6 @@ fn build_owner(
             reader: Arc::new(CodexWorkflowReader {
                 control: control.clone(),
                 messages: messages.clone(),
-                last_messages: Arc::new(Mutex::new(BTreeMap::new())),
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),

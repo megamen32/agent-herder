@@ -431,17 +431,24 @@ pub fn validate_source(source: &str) -> io::Result<()> {
     compile_workflow(source).map(|_| ())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowCompletion {
+    pub message_id: String,
+    pub text: String,
+}
+
 pub fn take_unseen_completion(
-    seen: &mut BTreeMap<String, String>,
-    session_id: &str,
+    last_message_id: Option<&str>,
     message_id: &str,
     text: Option<String>,
-) -> Option<String> {
-    if seen.get(session_id).is_some_and(|last| last == message_id) {
+) -> Option<WorkflowCompletion> {
+    if last_message_id == Some(message_id) {
         return None;
     }
-    seen.insert(session_id.to_owned(), message_id.to_owned());
-    text
+    text.map(|text| WorkflowCompletion {
+        message_id: message_id.to_owned(),
+        text,
+    })
 }
 
 const WORKFLOW_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
@@ -843,7 +850,11 @@ pub struct WorkflowApplication {
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
+    fn completion(
+        &self,
+        native_session_id: &str,
+        last_message_id: Option<&str>,
+    ) -> Result<Option<WorkflowCompletion>, String>;
 }
 
 pub trait WorkflowCallback: Send + Sync {
@@ -1121,8 +1132,10 @@ impl WorkflowApplication {
                         continue;
                     };
                     if let Some(host) = &self.host {
-                        match host.reader.completion(native_session_id) {
-                            Ok(Some(answer)) => {
+                        let last_message_id = result["dispatch"][&call.key]["last_message_id"]
+                            .as_str();
+                        match host.reader.completion(native_session_id, last_message_id) {
+                            Ok(Some(completion)) => {
                                 let inflight_key = format!("answer:{}:{}", job.id, call.key);
                                 let already_running = self
                                     .inflight
@@ -1141,7 +1154,12 @@ impl WorkflowApplication {
                                     tokio::spawn(async move {
                                         application
                                             .settle_agent_answer(
-                                                &id, &source, &journal, &call, &dispatch, &answer,
+                                                &id,
+                                                &source,
+                                                &journal,
+                                                &call,
+                                                &dispatch,
+                                                &completion,
                                                 host,
                                             )
                                             .await;
@@ -1243,6 +1261,16 @@ impl WorkflowApplication {
 
     /// Claim a suspended run for exactly one advancing task; later ticks leave it alone.
     fn spawn_advance(&self, id: String, source: String, journal: Journal) {
+        self.spawn_advance_with_cursor(id, source, journal, None);
+    }
+
+    fn spawn_advance_with_cursor(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        completion_cursor: Option<(String, String)>,
+    ) {
         let mut claimed = false;
         let result = self.jobs.update(&id, |job| {
             if matches!(
@@ -1259,7 +1287,9 @@ impl WorkflowApplication {
         }
         let application = self.clone_for_task();
         tokio::spawn(async move {
-            application.advance(id, source, journal).await;
+            application
+                .advance_with_cursor(id, source, journal, completion_cursor)
+                .await;
         });
     }
 
@@ -1288,8 +1318,9 @@ impl WorkflowApplication {
         events: &[Value],
         args: &Value,
         suspended: Option<(&[PendingCall], Option<u64>)>,
+        completion_cursor: Option<(&str, &str)>,
     ) -> (Value, Value) {
-        let dispatch = self
+        let mut dispatch = self
             .jobs
             .get(id)
             .ok()
@@ -1297,6 +1328,9 @@ impl WorkflowApplication {
             .and_then(|job| job.result)
             .and_then(|result| result.get("dispatch").cloned())
             .unwrap_or_else(|| json!({}));
+        if let Some((call_key, message_id)) = completion_cursor {
+            dispatch[call_key]["last_message_id"] = json!(message_id);
+        }
         let mut metadata = json!({
             "source": source,
             "journal": journal,
@@ -1365,7 +1399,18 @@ impl WorkflowApplication {
         });
     }
 
-    async fn advance(&self, id: String, source: String, mut journal: Journal) {
+    #[cfg(test)]
+    async fn advance(&self, id: String, source: String, journal: Journal) {
+        self.advance_with_cursor(id, source, journal, None).await;
+    }
+
+    async fn advance_with_cursor(
+        &self,
+        id: String,
+        source: String,
+        mut journal: Journal,
+        completion_cursor: Option<(String, String)>,
+    ) {
         let stored = self.jobs.get(&id).ok().flatten();
         let mut events: Vec<Value> = stored
             .as_ref()
@@ -1380,15 +1425,34 @@ impl WorkflowApplication {
             .and_then(|metadata| metadata.get("args"))
             .cloned()
             .unwrap_or(Value::Null);
+        let completion_cursor = completion_cursor
+            .as_ref()
+            .map(|(call_key, message_id)| (call_key.as_str(), message_id.as_str()));
         loop {
             match run_step(&source, &journal, &args) {
                 StepResult::Completed(value) => {
-                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, None);
+                    let (_, metadata) = self.snapshot(
+                        &id,
+                        &source,
+                        &journal,
+                        &events,
+                        &args,
+                        None,
+                        completion_cursor,
+                    );
                     self.record(&id, JobState::Completed, None, Some(value), metadata);
                     return;
                 }
                 StepResult::Failed(error) => {
-                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, None);
+                    let (_, metadata) = self.snapshot(
+                        &id,
+                        &source,
+                        &journal,
+                        &events,
+                        &args,
+                        None,
+                        completion_cursor,
+                    );
                     self.record(&id, JobState::Failed, Some(error), None, metadata);
                     return;
                 }
@@ -1399,8 +1463,15 @@ impl WorkflowApplication {
                         .filter_map(|call| call.args["kind"].as_str())
                         .find(|kind| *kind != "timer")
                     {
-                        let (_, metadata) =
-                            self.snapshot(&id, &source, &journal, &events, &args, None);
+                        let (_, metadata) = self.snapshot(
+                            &id,
+                            &source,
+                            &journal,
+                            &events,
+                            &args,
+                            None,
+                            completion_cursor,
+                        );
                         self.record(
                             &id,
                             JobState::Failed,
@@ -1475,6 +1546,7 @@ impl WorkflowApplication {
                         &events,
                         &args,
                         Some((&pending, due_at)),
+                        completion_cursor,
                     );
                     self.record(&id, JobState::Waiting, None, Some(result), metadata);
                     return;
@@ -1660,11 +1732,11 @@ impl WorkflowApplication {
         journal: &Journal,
         call: &PendingCall,
         dispatch: &Value,
-        answer: &str,
+        completion: &WorkflowCompletion,
         host: Arc<WorkflowHost>,
     ) {
         let value = match dispatch["schema"].as_object() {
-            Some(_) => match parse_structured(answer, &dispatch["schema"]) {
+            Some(_) => match parse_structured(&completion.text, &dispatch["schema"]) {
                 Ok(value) => value,
                 Err(errors) => {
                     let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
@@ -1770,17 +1842,25 @@ impl WorkflowApplication {
                         let mut result = job.result.clone().unwrap_or_else(|| json!({}));
                         result["dispatch"][&call.key]["schema_attempts"] = json!(next_attempt);
                         result["dispatch"][&call.key]["dispatched_at"] = json!(unix_ms());
+                        result["dispatch"][&call.key]["last_message_id"] =
+                            json!(completion.message_id);
                         job.result = Some(result);
                         job.state = JobState::Waiting;
                     });
                     return;
                 }
             },
-            None => serde_json::from_str(answer).unwrap_or(Value::String(answer.to_owned())),
+            None => serde_json::from_str(&completion.text)
+                .unwrap_or(Value::String(completion.text.clone())),
         };
         let mut completed = journal.clone();
         completed.insert(call.key.clone(), JournalValue::Ok { ok: true, value });
-        self.spawn_advance(id.to_owned(), source.to_owned(), completed);
+        self.spawn_advance_with_cursor(
+            id.to_owned(),
+            source.to_owned(),
+            completed,
+            Some((call.key.clone(), completion.message_id.clone())),
+        );
     }
 
     /// Poll a child session on another instance through the fleet port. One
@@ -1850,6 +1930,13 @@ impl WorkflowApplication {
             };
             match outcome {
                 Ok(Some(answer)) => {
+                    let completion = WorkflowCompletion {
+                        message_id: format!(
+                            "remote:{}",
+                            dispatch["dispatched_at"].as_u64().unwrap_or_default()
+                        ),
+                        text: answer,
+                    };
                     application
                         .settle_agent_answer(
                             &id,
@@ -1857,7 +1944,7 @@ impl WorkflowApplication {
                             &journal,
                             &call,
                             &dispatch,
-                            &answer,
+                            &completion,
                             Arc::clone(&host),
                         )
                         .await;
@@ -1954,8 +2041,8 @@ impl WorkflowApplication {
                         .filter(|cwd| !cwd.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| host.cwd.clone()),
-                    model: args["model"].as_str().map(str::to_owned),
-                    reasoning_effort: effort.clone(),
+                    model: is_codex.then(|| args["model"].as_str().map(str::to_owned)).flatten(),
+                    reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                     service_tier: None,
                 });
                 let Some(result) = create_port.call(&host.identity, request).await else {
@@ -2425,12 +2512,24 @@ async fn git_diff(
             .lines()
             .filter_map(|line| line.strip_prefix('+'))
             .filter_map(|line| {
-                let name = line
-                    .split_once("fn ")
-                    .map(|(_, rest)| rest)
-                    .or_else(|| line.split_once("function ").map(|(_, rest)| rest))?
-                    .split(['(', '<', ':', ' '])
-                    .next()?;
+                let name = [
+                    "fn ",
+                    "function ",
+                    "const ",
+                    "let ",
+                    "var ",
+                    "class ",
+                    "interface ",
+                    "type ",
+                    "enum ",
+                    "struct ",
+                    "trait ",
+                ]
+                .into_iter()
+                .filter_map(|marker| line.split_once(marker).map(|(_, rest)| rest))
+                .next()?
+                .split(['(', '<', ':', '=', ' ', ';'])
+                .next()?;
                 (!name.is_empty()
                     && name
                         .chars()
@@ -3641,7 +3740,11 @@ mod tests {
     struct NoCompletion;
 
     impl WorkflowCompletionReader for NoCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
             Ok(None)
         }
     }
@@ -3649,12 +3752,20 @@ mod tests {
     struct SequenceCompletion(Arc<Mutex<std::collections::VecDeque<String>>>);
 
     impl WorkflowCompletionReader for SequenceCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
             Ok(self
                 .0
                 .lock()
                 .expect("sequence completion is not poisoned")
-                .pop_front())
+                .pop_front()
+                .map(|text| WorkflowCompletion {
+                    message_id: text.clone(),
+                    text,
+                }))
         }
     }
 
@@ -3693,18 +3804,27 @@ mod tests {
             Box::pin(async move {
                 match request {
                     catalog::Request::Create(catalog::Create::Named {
-                        reasoning_effort, ..
+                        model,
+                        reasoning_effort,
+                        ..
                     }) => self
                         .0
                         .lock()
                         .expect("recording child is not poisoned")
-                        .push(json!({"kind":"create","effort":reasoning_effort})),
-                    catalog::Request::Deliver(catalog::Deliver::Session { settings, .. }) => self
+                        .push(json!({"kind":"create","model":model,"effort":reasoning_effort})),
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        settings,
+                        session_ref,
+                        request_key,
+                        ..
+                    }) => self
                         .0
                         .lock()
                         .expect("recording child is not poisoned")
                         .push(json!({
                             "kind":"deliver",
+                            "session_ref":session_ref,
+                            "request_key":request_key,
                             "effort":settings.and_then(|settings| settings.reasoning_effort)
                         })),
                     _ => {}
@@ -3829,7 +3949,7 @@ mod tests {
     #[tokio::test]
     async fn structured_ask_corrects_in_the_same_child_session() {
         let directory = tempfile::tempdir().unwrap();
-        let deliveries = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
             r#"{"wrong":true}"#.to_owned(),
             r#"{"ok":true}"#.to_owned(),
@@ -3839,9 +3959,9 @@ mod tests {
                 .unwrap()
                 .with_host(WorkflowHost {
                     identity: principal(),
-                    create: Arc::new(FakeChild(Arc::clone(&deliveries))),
+                    create: Arc::new(RecordingChild(Arc::clone(&requests))),
                     create_resolver: None,
-                    deliver: Arc::new(FakeChild(Arc::clone(&deliveries))),
+                    deliver: Arc::new(RecordingChild(Arc::clone(&requests))),
                     mcp: None,
                     callback: None,
                     reader: Arc::new(SequenceCompletion(answers)),
@@ -3866,11 +3986,56 @@ mod tests {
         let done = terminal_with_ticks(&application, &job.id).await;
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(done.result, Some(json!({"ok": true})));
-        assert_eq!(
-            deliveries.load(Ordering::SeqCst),
-            3,
-            "create, initial, correction"
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "create, initial, correction");
+        assert_eq!(requests[1]["session_ref"], json!("recorded-session"));
+        assert_eq!(requests[2]["session_ref"], json!("recorded-session"));
+        assert!(requests[1]["request_key"].as_str().unwrap().ends_with(":0:agent.ask"));
+        assert!(requests[2]["request_key"]
+            .as_str()
+            .unwrap()
+            .ends_with(":0:agent.ask:schema:1"));
+    }
+
+    #[tokio::test]
+    async fn non_codex_dispatch_omits_unsupported_create_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(NoCompletion),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
         );
+        let _job = application
+            .start_run(
+                "non-codex-options".into(),
+                "export default async function main() { return await ask('x', { route: [{ model: 'gpt-6.1-terra', harness: 'opencode', effort: 'low' }] }); }".into(),
+                Value::Null,
+            )
+            .unwrap();
+        for _ in 0..100 {
+            application.tick();
+            if requests.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0]["model"], Value::Null);
+        assert_eq!(requests[0]["effort"], Value::Null);
+        assert_eq!(requests[1]["effort"], Value::Null);
     }
 
     #[tokio::test]
@@ -3920,10 +4085,16 @@ mod tests {
             }
         }
         let requests = requests.lock().unwrap();
-        assert_eq!(requests[0], json!({"kind":"create","effort":"high"}));
-        assert_eq!(requests[1], json!({"kind":"deliver","effort":"high"}));
-        assert_eq!(requests[2], json!({"kind":"create","effort":"low"}));
-        assert_eq!(requests[3], json!({"kind":"deliver","effort":"low"}));
+        assert_eq!(
+            requests[0],
+            json!({"kind":"create","model":"gpt-6.1-terra","effort":"high"})
+        );
+        assert_eq!(requests[1]["effort"], json!("high"));
+        assert_eq!(
+            requests[2],
+            json!({"kind":"create","model":"gpt-6.1-terra","effort":"low"})
+        );
+        assert_eq!(requests[3]["effort"], json!("low"));
     }
 
     #[tokio::test]
@@ -4395,6 +4566,59 @@ mod tests {
         assert_eq!(report["truncated"], json!(true));
         assert!(!report["omitted"].as_array().unwrap().is_empty());
         assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn bounded_diff_includes_call_sites_for_exported_bindings() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("module.ts"), "const placeholder = 1;\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(
+            repo.join("module.ts"),
+            "export const exportedValue = () => 1;\nconst caller = exportedValue();\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "export"]);
+        let report = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "HEAD",
+            None,
+            120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            report["diff"]
+                .as_str()
+                .unwrap()
+                .contains("--- bounded call sites for exportedValue ---")
+        );
     }
 
     #[tokio::test]
@@ -4903,20 +5127,20 @@ mod tests {
 
     #[test]
     fn completion_reader_does_not_repeat_the_same_assistant_message() {
-        let mut seen = BTreeMap::new();
         assert_eq!(
             take_unseen_completion(
-                &mut seen,
-                "session",
+                None,
                 "answer-1",
                 Some(r#"{"wrong":true}"#.into()),
             ),
-            Some(r#"{"wrong":true}"#.into())
+            Some(WorkflowCompletion {
+                message_id: "answer-1".into(),
+                text: r#"{"wrong":true}"#.into(),
+            })
         );
         assert_eq!(
             take_unseen_completion(
-                &mut seen,
-                "session",
+                Some("answer-1"),
                 "answer-1",
                 Some(r#"{"wrong":true}"#.into()),
             ),
@@ -4924,12 +5148,56 @@ mod tests {
         );
         assert_eq!(
             take_unseen_completion(
-                &mut seen,
-                "session",
+                Some("answer-1"),
                 "answer-2",
                 Some(r#"{"ok":true}"#.into()),
             ),
-            Some(r#"{"ok":true}"#.into())
+            Some(WorkflowCompletion {
+                message_id: "answer-2".into(),
+                text: r#"{"ok":true}"#.into(),
+            })
+        );
+        assert_eq!(
+            take_unseen_completion(
+                Some("answer-2"),
+                "answer-2",
+                Some(r#"{"ok":true}"#.into()),
+            ),
+            None,
+            "the message cursor must survive an owner restart"
+        );
+    }
+
+    #[test]
+    fn completion_cursor_is_persisted_in_dispatch_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "completion-cursor", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+            })
+            .unwrap();
+        let (result, metadata) = application.snapshot(
+            &job.id,
+            "export default async function main() { return 1; }",
+            &Journal::new(),
+            &[],
+            &Value::Null,
+            Some((&[], None)),
+            Some(("0:agent.ask", "answer-2")),
+        );
+        assert_eq!(
+            result["dispatch"]["0:agent.ask"]["last_message_id"],
+            json!("answer-2")
+        );
+        assert_eq!(
+            metadata["dispatch"]["0:agent.ask"]["last_message_id"],
+            json!("answer-2")
         );
     }
 
