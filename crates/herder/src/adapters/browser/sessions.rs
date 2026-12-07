@@ -7,6 +7,7 @@ use super::{
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use tokio::time::{Duration, sleep};
 
 enum SessionId<'a> {
     Remote(&'a str),
@@ -86,6 +87,15 @@ fn local_activity(draft: &Draft) -> BrowserActivity {
     }
 }
 
+fn chatgpt_route(href: &Value) -> Option<String> {
+    let url = reqwest::Url::parse(href.as_str()?).ok()?;
+    if url.origin().ascii_serialization() != Provider::ChatGpt.origin() {
+        return None;
+    }
+    let route = url.path().strip_prefix("/c/")?;
+    valid_route(route).then(|| route.to_owned())
+}
+
 fn stored_error(error: std::io::Error) -> RpcError {
     match error.kind() {
         std::io::ErrorKind::NotFound => RpcError::Missing,
@@ -98,7 +108,15 @@ fn stored_error(error: std::io::Error) -> RpcError {
 pub(super) struct Sessions {
     anchor: Page,
     writer: Option<(String, Page)>,
+    uncertain_chatgpt: Option<UncertainChatGpt>,
     drafts: DraftStore,
+}
+
+struct UncertainChatGpt {
+    draft: String,
+    input: String,
+    text: String,
+    remote: String,
 }
 
 impl Sessions {
@@ -133,6 +151,7 @@ impl Sessions {
             anchor,
             drafts,
             writer: None,
+            uncertain_chatgpt: None,
         })
     }
 
@@ -381,22 +400,73 @@ impl Sessions {
 
     pub(super) async fn chatgpt_receipt_messages(
         &mut self,
+        config: &Config,
         id: &str,
         input: &str,
     ) -> Result<Value, RpcError> {
-        let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
+        if config.extension.is_some() {
+            let Some((remote, _)) = self.bound_route(Provider::ChatGpt, id)? else {
+                return Ok(json!([]));
+            };
+            let Page::ChatGpt(page) = &mut self.anchor else {
+                return Err(RpcError::Identity);
+            };
+            let Some(message) = page.recovery_receipt(&remote, input).await? else {
+                return Ok(json!([]));
+            };
+            return Ok(
+                json!([{"id":message,"nativeMessageId":message,"role":"user",
+                "sessionId":id,"inputId":input}]),
+            );
+        }
+
+        let Some(pending) = self.uncertain_chatgpt.as_ref() else {
+            return self.messages(config, id, 200).await;
+        };
+        let draft_id = id
+            .strip_prefix("chatgpt::")
+            .unwrap_or(id)
+            .strip_prefix("draft%3A")
+            .or_else(|| id.strip_prefix("draft%3A"))
+            .unwrap_or(id);
+        if pending.draft != format!("draft:{draft_id}") || pending.input != input {
+            return Ok(json!([]));
+        }
+        let Some((route, page)) = &mut self.writer else {
             return Ok(json!([]));
         };
-        let Page::ChatGpt(page) = &mut self.anchor else {
-            return Err(RpcError::Identity);
-        };
-        let Some(message) = page.recovery_receipt(&remote, input).await? else {
+        if route != &pending.remote {
+            return Ok(json!([]));
+        }
+        let target = page.target().to_owned();
+        let mut rows = None;
+        for _ in 0..60 {
+            match page.messages(&pending.remote, id, 200).await {
+                Ok(value) => {
+                    rows = Some(value);
+                    break;
+                }
+                Err(_) => sleep(Duration::from_millis(500)).await,
+            }
+        }
+        let Some(rows) = rows else {
             return Ok(json!([]));
         };
-        Ok(
-            json!([{"id":message,"nativeMessageId":message,"role":"user",
-            "sessionId":id,"inputId":input}]),
-        )
+        let Some(mut row) = rows.as_array().and_then(|rows| {
+            rows.iter()
+                .rev()
+                .find(|row| row["role"] == "user" && row["text"] == pending.text)
+                .cloned()
+        }) else {
+            return Ok(json!([]));
+        };
+        let message = row["id"].as_str().ok_or(RpcError::Unavailable)?;
+        self.drafts
+            .bind(&pending.draft, &pending.remote, message, &target)
+            .map_err(stored_error)?;
+        self.uncertain_chatgpt = None;
+        row["inputId"] = json!(input);
+        Ok(json!([row]))
     }
 
     /// A pending draft has no provider conversation. An unsettled draft cannot
@@ -576,6 +646,20 @@ impl Sessions {
                 Err(BeforeSend)
             }
             _ => {
+                if config.provider == Provider::ChatGpt
+                    && let Ok(href) = fresh.href().await
+                    && let Some(remote) = chatgpt_route(&href)
+                {
+                    self.uncertain_chatgpt = Some(UncertainChatGpt {
+                        draft: key.to_owned(),
+                        input: input.to_owned(),
+                        text: text.to_owned(),
+                        remote: remote.clone(),
+                    });
+                    self.writer = Some((remote, fresh));
+                    let _ = self.drafts.uncertain(key);
+                    return Err(Unknown);
+                }
                 let _ = self.drafts.uncertain(key);
                 Err(Unknown)
             }

@@ -162,6 +162,13 @@ impl Page {
         }
     }
 
+    pub(super) async fn href(&mut self) -> Result<Value, RpcError> {
+        self.connection()
+            .href()
+            .await
+            .map_err(|_| RpcError::Unavailable)
+    }
+
     fn connection(&mut self) -> &mut PageConnection {
         match self {
             Self::ChatGpt(page) => page.connection_mut(),
