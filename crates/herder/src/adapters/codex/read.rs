@@ -300,20 +300,25 @@ impl CodexReader {
             .get("thread")
             .filter(|thread| thread["id"] == thread_id)
             .cloned()
-            .ok_or_else(|| {
-                CodexReadError::InvalidThreadList("missing bound thread".into())
-            })?;
+            .ok_or_else(|| CodexReadError::InvalidThreadList("missing bound thread".into()))?;
+        // The newest 100 turns with their summary items: callers read each
+        // turn's final answer, and they walk turns oldest first.
         let turns = self.connection.request(
             "thread/turns/list",
-            json!({"threadId": thread_id, "cursor": null, "limit": 100, "sortDirection": "desc", "itemsView": "notLoaded"}),
+            json!({"threadId": thread_id, "cursor": null, "limit": 100, "sortDirection": "desc", "itemsView": "summary"}),
             self.timeout,
         )?;
         let data = turns.get("data").and_then(Value::as_array).ok_or_else(|| {
             CodexReadError::InvalidThreadList("thread/turns/list omitted data".into())
         })?;
-        thread["turns"] = Value::Array(data.clone());
+        thread["turns"] = Value::Array(oldest_first(data));
         Ok(thread)
     }
+}
+
+/// `thread/turns/list` pages newest first; a thread reads oldest first.
+pub fn oldest_first(newest_first: &[Value]) -> Vec<Value> {
+    newest_first.iter().rev().cloned().collect()
 }
 
 pub(super) fn receipt_time_left(deadline: Instant) -> Result<Duration, CodexReadError> {
@@ -576,6 +581,20 @@ fn optional_cursor(result: &Value, name: &str) -> Result<Option<String>, CodexRe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_turn_page_is_read_oldest_first() {
+        let page = [
+            json!({"id":"new"}),
+            json!({"id":"mid"}),
+            json!({"id":"old"}),
+        ];
+        let ids: Vec<_> = oldest_first(&page)
+            .iter()
+            .map(|turn| turn["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, ["old", "mid", "new"]);
+    }
+
     use super::*;
 
     #[test]

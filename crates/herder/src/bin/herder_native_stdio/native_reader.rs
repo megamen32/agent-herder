@@ -347,6 +347,7 @@ for line in sys.stdin:
   assert r['params']['threadId']=='s' and r['params']['includeTurns'] is False
   result={'thread':{'id':'s'}}
  elif r['method']=='thread/turns/list':
+  assert r['params']['itemsView']=='summary'
   result={'data':[{'id':'t','status':'completed','items':[{'type':'userMessage'}]}], 'nextCursor':None}
  else: raise Exception('unexpected method')
  print(json.dumps({'id':r['id'],'result':result}),flush=True)
