@@ -19,7 +19,7 @@ use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map::Entry},
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -27,6 +27,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+use tokio::sync::oneshot;
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
 /// The comparison is constant-time and accepts only the documented sha256
@@ -713,6 +714,7 @@ pub struct WorkflowApplication {
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    completion_reads: Arc<Mutex<BTreeMap<String, BTreeMap<String, oneshot::Receiver<Result<Option<String>, String>>>>>>,
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
@@ -842,6 +844,7 @@ impl WorkflowApplication {
             jobs,
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            completion_reads: Arc::default(),
         })
     }
 
@@ -867,7 +870,38 @@ impl WorkflowApplication {
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
+            completion_reads: Arc::clone(&self.completion_reads),
         })
+    }
+
+    fn poll_local_completion(
+        &self,
+        host: &WorkflowHost,
+        job_id: &str,
+        call_key: &str,
+        native_session_id: &str,
+    ) -> Option<Result<Option<String>, String>> {
+        let mut reads = self.completion_reads.lock().expect("workflow reads lock");
+        let calls = reads.entry(job_id.to_owned()).or_default();
+        match calls.entry(call_key.to_owned()) {
+            Entry::Vacant(entry) => {
+                let (send, receive) = oneshot::channel();
+                entry.insert(receive);
+                let reader = Arc::clone(&host.reader);
+                let native_session_id = native_session_id.to_owned();
+                tokio::task::spawn_blocking(move || {
+                    let _ = send.send(reader.completion(&native_session_id));
+                });
+                None
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut().try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                result => {
+                    entry.remove();
+                    result.ok()
+                }
+            },
+        }
     }
 
     fn start_run(
@@ -931,6 +965,13 @@ impl WorkflowApplication {
             Err(_) => return,
         };
         for job in jobs {
+            if job.state.terminal() {
+                self.completion_reads
+                    .lock()
+                    .expect("workflow reads lock")
+                    .remove(&job.id);
+                continue;
+            }
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
                 continue;
@@ -966,8 +1007,11 @@ impl WorkflowApplication {
                     else {
                         continue;
                     };
-                    if let Some(host) = &self.host {
-                        match host.reader.completion(native_session_id) {
+                    if let Some(host) = &self.host
+                        && let Some(completion) =
+                            self.poll_local_completion(host, &job.id, &call.key, native_session_id)
+                    {
+                        match completion {
                             Ok(Some(answer)) => {
                                 let mut completed = journal.clone();
                                 let value =
@@ -2948,6 +2992,110 @@ mod tests {
         fn completion(&self, _: &str) -> Result<Option<String>, String> {
             Ok(None)
         }
+    }
+
+    struct BlockingCompletion(Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl WorkflowCompletionReader for BlockingCompletion {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            let _ = self.0.lock().unwrap().recv();
+            Ok(None)
+        }
+    }
+
+    struct FakeAskPort;
+
+    impl ApplicationPort for FakeAskPort {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(_) => Some(CallToolResult::structured(json!({
+                        "session_ref": "session:new-child",
+                        "address": {"native_session_id": "new-child"},
+                    }))),
+                    catalog::Request::Deliver(_) => {
+                        Some(CallToolResult::structured(json!({"outcome": "confirmed"})))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    fn blocking_ask_host(
+        directory: &Path,
+        reader: impl WorkflowCompletionReader + 'static,
+    ) -> Arc<WorkflowApplication> {
+        let mut application = hosted(directory, Arc::new(FakeAskPort));
+        Arc::get_mut(
+            Arc::get_mut(&mut application)
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap()
+        .reader = Arc::new(reader);
+        application
+    }
+
+    #[tokio::test]
+    async fn blocked_completion_read_does_not_stop_other_job_dispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let application = blocking_ask_host(
+            directory.path(),
+            BlockingCompletion(Mutex::new(blocked)),
+        );
+        let old = application.jobs.start("workflow", "old", None).unwrap();
+        application
+            .advance(
+                old.id.clone(),
+                "async function main() { return await agent('codex', 'test').ask('hello'); }"
+                    .into(),
+                Journal::new(),
+            )
+            .await;
+        application.jobs.update(&old.id, |job| {
+            let result = job.result.as_mut().unwrap();
+            let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
+            result["dispatch"][key] = json!({
+                "dispatched": true,
+                "native_session_id": "blocked-child",
+            });
+        }).unwrap();
+        let new = application.jobs.start("workflow", "new", None).unwrap();
+        application
+            .advance(
+                new.id.clone(),
+                "async function main() { return await agent('codex', 'test').ask('hello'); }"
+                    .into(),
+                Journal::new(),
+            )
+            .await;
+        let key = application.jobs.get(&new.id).unwrap().unwrap().result.unwrap()
+            ["pending"][0]["key"].as_str().unwrap().to_owned();
+        let tick = tokio::task::spawn_blocking({
+            let application = application.clone();
+            move || application.tick()
+        });
+        let dispatched = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if application.jobs.get(&new.id).unwrap().unwrap().result.unwrap()
+                    ["dispatch"][&key]["dispatched"] == true
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await;
+        drop(release);
+        tick.await.unwrap();
+        assert!(dispatched.is_ok());
     }
 
     fn principal() -> ConnectionIdentity {
