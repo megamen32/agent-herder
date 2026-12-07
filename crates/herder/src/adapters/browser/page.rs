@@ -116,7 +116,7 @@ impl PageConnection {
         let lease_id = lease_id(&lease_value).ok_or(CdpError::Protocol)?;
         identity.browser_context_id = browser_id.clone();
         identity.target_id = format!("{BEZBROWSER_TAB_PREFIX}{tab}");
-        Ok(Self::Bezbrowser {
+        let mut connection = Self::Bezbrowser {
             mcp,
             browser_id,
             session_id,
@@ -127,7 +127,31 @@ impl PageConnection {
             },
             created,
             identity,
-        })
+        };
+        let ready = if created {
+            connection.wait_for_origin(origin).await
+        } else {
+            Ok(true)
+        };
+        match ready {
+            Ok(true) => Ok(connection),
+            Ok(false) => {
+                if created {
+                    connection.close_created_target().await;
+                } else {
+                    connection.close().await;
+                }
+                Err(CdpError::InvalidIdentity)
+            }
+            Err(error) => {
+                if created {
+                    connection.close_created_target().await;
+                } else {
+                    connection.close().await;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub(crate) fn identity(&self) -> &CdpTargetIdentity {
@@ -356,7 +380,7 @@ impl PageConnection {
         let Self::Bezbrowser {
             mcp,
             browser_id,
-            session_id,
+            session_id: lease_session_id,
             tab,
             lease,
             ..
@@ -364,17 +388,14 @@ impl PageConnection {
         else {
             return Err(CdpError::Protocol);
         };
-        renew_lease(mcp, browser_id, session_id, *tab, lease).await?;
-        let mut args = json!({
+        renew_lease(mcp, browser_id, lease_session_id, *tab, lease).await?;
+        let args = json!({
             "browserId": browser_id,
             "tabId": tab,
             "leaseId": lease.id,
             "method": method,
             "params": params,
         });
-        if !session_id.is_empty() {
-            args["sessionId"] = json!(session_id);
-        }
         let result = call_mcp(mcp.clone(), "browser_cdp", args).await?;
         cdp_value(result)
     }
@@ -520,6 +541,9 @@ mod tests {
                 "browser_tab_claim" => Ok(json!({
                     "lease": {"leaseId": "lease-renewed"}, "sessionId": "session-1"
                 })),
+                "browser_cdp" if args.get("sessionId").is_some() => {
+                    Err(ParentSinkError::unknown("browser_chat_tool_error"))
+                }
                 "browser_cdp" => Ok(json!({"result": {"value": {
                     "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
                 }}})),
@@ -569,8 +593,12 @@ mod tests {
                 .iter()
                 .filter(|(tool, _)| tool == "browser_cdp")
                 .count(),
-            2
+            3
         );
+        assert!(calls
+            .iter()
+            .filter(|(tool, _)| tool == "browser_cdp")
+            .all(|(_, args)| args.get("sessionId").is_none()));
     }
 
     #[tokio::test]

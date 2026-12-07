@@ -5,7 +5,9 @@
 //! one authenticated MCP child and can distinguish an uncertain write from a
 //! clean pre-call restart.
 
-use super::browser_chat_parent::{AnyBrowserMcp, BrowserMcp, HttpBrowserMcp, parse_tool_response};
+use super::browser_chat_parent::{
+    AnyBrowserMcp, BrowserMcp, ChatRoute, HttpBrowserMcp, parse_tool_response,
+};
 use crate::application::completion::ParentSinkError;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +15,7 @@ use sha2::{Digest, Sha256};
 #[cfg(not(unix))]
 use std::io::Write;
 use std::{
+    collections::BTreeMap,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
@@ -30,7 +33,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
-    browser_id: String,
+    #[serde(default)]
+    browser_id: Option<String>,
     #[serde(default)]
     endpoint: Option<String>,
     #[serde(default)]
@@ -39,6 +43,8 @@ struct ConfigFile {
     stdio_command: Option<Vec<String>>,
     #[serde(default = "default_client_id")]
     client_id: String,
+    #[serde(default)]
+    routes: Option<BTreeMap<String, ChatRoute>>,
 }
 
 fn default_client_id() -> String {
@@ -58,11 +64,11 @@ pub(crate) fn load(path: &Path) -> Result<Binding, String> {
         std::fs::read_to_string(path).map_err(|_| "bezbrowser config is unreadable".to_owned())?;
     let config: ConfigFile =
         serde_json::from_str(&raw).map_err(|_| "bezbrowser config is invalid".to_owned())?;
-    if !valid_label(&config.browser_id) || !valid_label(&config.client_id) {
+    let browser_id = configured_browser_id(&config)?;
+    if !valid_label(&browser_id) || !valid_label(&config.client_id) {
         return Err("bezbrowser config has an invalid browser or client id".into());
     }
-    let browser_id = config.browser_id.clone();
-    let namespace = namespace(&config);
+    let namespace = namespace(&browser_id, &config);
     let legacy_namespace = legacy_namespace(&raw);
     let mcp = match (config.stdio_command, config.endpoint, config.token_file) {
         (Some(command), None, None)
@@ -94,9 +100,24 @@ pub(crate) fn load(path: &Path) -> Result<Binding, String> {
     })
 }
 
-fn namespace(config: &ConfigFile) -> String {
+fn configured_browser_id(config: &ConfigFile) -> Result<String, String> {
+    let route_browser_id = config
+        .routes
+        .as_ref()
+        .and_then(|routes| routes.get("*"))
+        .map(|route| route.browser_id.as_str());
+    match (config.browser_id.as_deref(), route_browser_id) {
+        (Some(browser_id), Some(route_browser_id)) if browser_id != route_browser_id => {
+            Err("bezbrowser config has conflicting browser ids".into())
+        }
+        (Some(browser_id), _) | (None, Some(browser_id)) => Ok(browser_id.into()),
+        (None, None) => Err("bezbrowser config has no browser id".into()),
+    }
+}
+
+fn namespace(browser_id: &str, config: &ConfigFile) -> String {
     let values = (
-        &config.browser_id,
+        browser_id,
         &config.endpoint,
         &config.token_file,
         &config.stdio_command,
@@ -523,11 +544,53 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(namespace(&compact), namespace(&formatted));
+        assert_eq!(
+            namespace(&configured_browser_id(&compact).unwrap(), &compact),
+            namespace(&configured_browser_id(&formatted).unwrap(), &formatted)
+        );
         let other_endpoint: ConfigFile = serde_json::from_str(
             r#"{"browser_id":"browser","endpoint":"https://two","client_id":"herder-browser"}"#,
         )
         .unwrap();
-        assert_ne!(namespace(&compact), namespace(&other_endpoint));
+        assert_ne!(
+            namespace(&configured_browser_id(&compact).unwrap(), &compact),
+            namespace(
+                &configured_browser_id(&other_endpoint).unwrap(),
+                &other_endpoint
+            )
+        );
+    }
+
+    #[test]
+    fn callback_route_config_supplies_the_owner_browser_id() {
+        let config: ConfigFile = serde_json::from_str(
+            r#"{
+                "stdio_command":["ssh","macm1"],
+                "client_id":"herder-server-100",
+                "routes":{"*":{
+                    "browser_id":"browser",
+                    "url_prefix":"https://claude.ai/project",
+                    "composer_label":"Write your prompt"
+                }}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(configured_browser_id(&config).unwrap(), "browser");
+
+        let conflicting: ConfigFile = serde_json::from_str(
+            r#"{
+                "browser_id":"other",
+                "routes":{"*":{
+                    "browser_id":"browser",
+                    "url_prefix":"https://claude.ai/project",
+                    "composer_label":"Write your prompt"
+                }}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured_browser_id(&conflicting),
+            Err("bezbrowser config has conflicting browser ids".into())
+        );
     }
 }

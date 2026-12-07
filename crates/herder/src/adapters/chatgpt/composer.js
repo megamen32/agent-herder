@@ -148,7 +148,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
     // A background-created target may still be hydrating its composer.
-    for (let i = 0; i < 20 && exact(target) && !surface().editor; ++i) await pause(100);
+    for (let i = 0; i < 120 && exact(target) && !surface().editor; ++i) await pause(100);
     const {editor, form} = controls(target);
     if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
     if (request.op === 'open') {

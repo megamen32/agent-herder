@@ -361,9 +361,9 @@ impl ChatGptReader {
         }
         // Every remaining operation is read-only, including after an
         // ambiguous acknowledgment. Never issue a second click.
-        timeout(Duration::from_secs(10), async {
+        timeout(Duration::from_secs(30), async {
             let mut observed = conversation_id.map(str::to_owned);
-            for attempt in 0..7 {
+            for attempt in 0..20 {
                 if attempt != 0 {
                     sleep(Duration::from_millis(200 * attempt)).await;
                 }
