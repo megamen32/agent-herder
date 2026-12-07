@@ -589,6 +589,7 @@ impl BrowserMcp for HttpBrowserMcp {
             runtime.block_on(async move {
                 let response = reqwest::Client::builder()
                     .timeout(CALL_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?
                     .post(&endpoint)
@@ -605,7 +606,7 @@ impl BrowserMcp for HttpBrowserMcp {
                 let text = response
                     .text()
                     .await
-                    .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
+                    .map_err(|_| ParentSinkError::unknown("browser_chat_transport_unknown"))?;
                 if !status.is_success() {
                     return Err(ParentSinkError {
                         code: "browser_chat_http_error",
@@ -1405,5 +1406,34 @@ mod tests {
             client.call("x", json!({})).unwrap_err().code,
             "browser_chat_token_unreadable"
         );
+    }
+
+    #[test]
+    fn http_response_body_loss_is_an_unknown_result_after_dispatch() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{")
+                .unwrap();
+        });
+        let token = std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
+        std::fs::write(&token, "secret-token-value").unwrap();
+        let client = HttpBrowserMcp {
+            endpoint: format!("http://127.0.0.1:{port}/mcp"),
+            token_file: token.clone(),
+            client_id: "herder-test".into(),
+        };
+
+        assert_eq!(
+            client.call("browser_key", json!({})).unwrap_err().code,
+            "browser_chat_transport_unknown"
+        );
+        server.join().unwrap();
+        std::fs::remove_file(token).unwrap();
     }
 }

@@ -1,8 +1,17 @@
 use super::extension::ExtensionLink;
 use crate::adapters::cdp::{CdpConnection, CdpError, CdpTargetIdentity, CdpTargetInfo};
+use crate::application::browser_chat_parent::BrowserMcp;
 use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const TAB_PREFIX: &str = "extension-tab-";
+const BEZBROWSER_TAB_PREFIX: &str = "bezbrowser-tab-";
+const BEZBROWSER_OWNER: &str = "herder-chatgpt";
+const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
+const LEASE_RENEWAL_WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) enum PageConnection {
     Direct(CdpConnection),
@@ -12,6 +21,20 @@ pub(crate) enum PageConnection {
         tab: Option<u64>,
         created: bool,
     },
+    Bezbrowser {
+        mcp: Arc<dyn BrowserMcp + Send + Sync>,
+        browser_id: String,
+        session_id: String,
+        tab: u64,
+        lease: BezbrowserLease,
+        created: bool,
+        identity: CdpTargetIdentity,
+    },
+}
+
+pub(crate) struct BezbrowserLease {
+    id: String,
+    expires_at: Instant,
 }
 
 impl From<CdpConnection> for PageConnection {
@@ -57,10 +80,85 @@ impl PageConnection {
         })
     }
 
+    pub(super) async fn claim_bezbrowser(
+        mcp: Arc<dyn BrowserMcp + Send + Sync>,
+        browser_id: String,
+        mut identity: CdpTargetIdentity,
+        target: Option<&str>,
+        origin: &str,
+    ) -> Result<Self, CdpError> {
+        let (tab, lease_value, session_id, created) = match target {
+            Some(target) => {
+                let tab = parse_bezbrowser_tab(target).ok_or(CdpError::InvalidIdentity)?;
+                let result = call_mcp(
+                    mcp.clone(),
+                    "browser_tab_claim",
+                    json!({"browserId": browser_id, "tabId": tab,
+                           "owner": BEZBROWSER_OWNER, "ttlMs": LEASE_TTL.as_millis()}),
+                )
+                .await?;
+                let session_id = session_id(&result);
+                (tab, result, session_id, false)
+            }
+            None => {
+                let result = call_mcp(
+                    mcp.clone(),
+                    "browser_tabs",
+                    json!({"action": "create", "browserId": browser_id, "url": format!("{origin}/"),
+                           "active": false, "owner": BEZBROWSER_OWNER, "ttlMs": LEASE_TTL.as_millis()}),
+                )
+                .await?;
+                let tab = tab_id(&result).ok_or(CdpError::Protocol)?;
+                let session_id = session_id(&result);
+                (tab, result, session_id, true)
+            }
+        };
+        let lease_id = lease_id(&lease_value).ok_or(CdpError::Protocol)?;
+        identity.browser_context_id = browser_id.clone();
+        identity.target_id = format!("{BEZBROWSER_TAB_PREFIX}{tab}");
+        let mut connection = Self::Bezbrowser {
+            mcp,
+            browser_id,
+            session_id,
+            tab,
+            lease: BezbrowserLease {
+                id: lease_id,
+                expires_at: Instant::now() + LEASE_TTL,
+            },
+            created,
+            identity,
+        };
+        let ready = if created {
+            connection.wait_for_origin(origin).await
+        } else {
+            Ok(true)
+        };
+        match ready {
+            Ok(true) => Ok(connection),
+            Ok(false) => {
+                if created {
+                    connection.close_created_target().await;
+                } else {
+                    connection.close().await;
+                }
+                Err(CdpError::InvalidIdentity)
+            }
+            Err(error) => {
+                if created {
+                    connection.close_created_target().await;
+                } else {
+                    connection.close().await;
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) fn identity(&self) -> &CdpTargetIdentity {
         match self {
             Self::Direct(connection) => connection.identity(),
             Self::Extension { identity, .. } => identity,
+            Self::Bezbrowser { identity, .. } => identity,
         }
     }
 
@@ -68,6 +166,7 @@ impl PageConnection {
         match self {
             Self::Direct(connection) => connection.owns_target(),
             Self::Extension { created, .. } => *created,
+            Self::Bezbrowser { created, .. } => *created,
         }
     }
 
@@ -87,6 +186,7 @@ impl PageConnection {
                 link.call("site", json!({"tab":tab,"op":operation,"params":params}))
                     .await
             }
+            Self::Bezbrowser { .. } => self.evaluate(&direct_expression()).await,
         }
     }
 
@@ -100,6 +200,12 @@ impl PageConnection {
                     .await
             }
             Self::Extension { link, tab, .. } => link.call("location", json!({"tab":tab})).await,
+            Self::Bezbrowser { .. } => self.command("Runtime.evaluate", json!({
+                "expression": "({origin:location.origin,path:location.pathname,href:location.href})",
+                "awaitPromise": true,
+                "returnByValue": true,
+                "userGesture": false,
+            })).await,
         }
     }
 
@@ -114,6 +220,19 @@ impl PageConnection {
         match self {
             Self::Direct(connection) => connection.wait_for_origin(origin).await,
             Self::Extension { .. } => Ok(self.location().await?["origin"] == origin),
+            Self::Bezbrowser { .. } => {
+                let deadline = Instant::now() + Duration::from_secs(12);
+                while Instant::now() < deadline {
+                    match self.location().await {
+                        Ok(value) if value["origin"].as_str() == Some(origin) => return Ok(true),
+                        Ok(_) | Err(CdpError::Protocol) => {
+                            tokio::time::sleep(Duration::from_millis(200)).await
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -137,20 +256,89 @@ impl PageConnection {
                     })
                     .collect()
             }
+            Self::Bezbrowser {
+                mcp,
+                browser_id,
+                session_id,
+                tab,
+                lease,
+                ..
+            } => {
+                // A tab listing is a browser command too, so renew the lease
+                // before asking bezbrowser for its current targets.
+                let session_id = session_id.clone();
+                let tab = *tab;
+                renew_lease(mcp, browser_id, &session_id, tab, lease).await?;
+                let tabs = call_mcp(
+                    mcp.clone(),
+                    "browser_tabs",
+                    json!({"action": "list", "browserId": browser_id}),
+                )
+                .await?;
+                let tabs = tabs
+                    .as_array()
+                    .or_else(|| tabs["tabs"].as_array())
+                    .or_else(|| tabs["items"].as_array())
+                    .ok_or(CdpError::Protocol)?;
+                tabs.iter()
+                    .map(|tab| {
+                        let id = tab_id(tab).ok_or(CdpError::Protocol)?;
+                        Ok(CdpTargetInfo {
+                            target_id: format!("{BEZBROWSER_TAB_PREFIX}{id}"),
+                            browser_context_id: Some(browser_id.clone()),
+                            target_type: "page".into(),
+                            url: tab["url"].as_str().unwrap_or_default().into(),
+                        })
+                    })
+                    .collect()
+            }
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn evaluate(&mut self, expression: &str) -> Result<Value, CdpError> {
         match self {
             Self::Direct(connection) => connection.evaluate(expression).await,
             Self::Extension { .. } => Err(CdpError::Protocol),
+            Self::Bezbrowser { .. } => {
+                self.command(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "awaitPromise": true,
+                        "returnByValue": true,
+                        "userGesture": false,
+                    }),
+                )
+                .await
+            }
         }
     }
 
     pub(crate) async fn close(self) {
         if let Self::Direct(connection) = self {
             connection.close().await;
+        } else if let Self::Bezbrowser {
+            mcp,
+            browser_id,
+            session_id,
+            tab,
+            mut lease,
+            ..
+        } = self
+        {
+            if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                .await
+                .is_ok()
+            {
+                let _ = call_mcp_blocking(
+                    mcp,
+                    "browser_tab_release",
+                    json!({
+                        "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                    }),
+                )
+                .await;
+            }
         }
     }
 
@@ -166,6 +354,349 @@ impl PageConnection {
                 let _ = link.call("close", json!({"tab":tab})).await;
             }
             Self::Extension { .. } => {}
+            Self::Bezbrowser {
+                mcp,
+                browser_id,
+                session_id,
+                tab,
+                mut lease,
+                created: true,
+                ..
+            } => {
+                if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                    .await
+                    .is_ok()
+                {
+                    let _ = call_mcp_blocking(mcp, "browser_tabs", json!({
+                        "action": "close", "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                    })).await;
+                }
+            }
+            Self::Bezbrowser { .. } => {}
         }
+    }
+
+    async fn command(&mut self, method: &str, params: Value) -> Result<Value, CdpError> {
+        let Self::Bezbrowser {
+            mcp,
+            browser_id,
+            session_id: lease_session_id,
+            tab,
+            lease,
+            ..
+        } = self
+        else {
+            return Err(CdpError::Protocol);
+        };
+        renew_lease(mcp, browser_id, lease_session_id, *tab, lease).await?;
+        let args = json!({
+            "browserId": browser_id,
+            "tabId": tab,
+            "leaseId": lease.id,
+            "method": method,
+            "params": params,
+        });
+        let result = call_mcp(mcp.clone(), "browser_cdp", args).await?;
+        cdp_value(result)
+    }
+}
+
+async fn call_mcp(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    tool: &'static str,
+    args: Value,
+) -> Result<Value, CdpError> {
+    tokio::task::spawn_blocking(move || mcp.call(tool, args))
+        .await
+        .map_err(|_| CdpError::Closed)?
+        .map_err(map_mcp_error)
+}
+
+async fn call_mcp_blocking(
+    mcp: Arc<dyn BrowserMcp + Send + Sync>,
+    tool: &'static str,
+    args: Value,
+) -> Result<Value, CdpError> {
+    call_mcp(mcp, tool, args).await
+}
+
+fn map_mcp_error(error: crate::application::completion::ParentSinkError) -> CdpError {
+    match error.code {
+        "browser_chat_transport_unknown" | "browser_chat_timeout" => {
+            CdpError::OutcomeUnknown { request_id: 0 }
+        }
+        "browser_chat_unreachable" => CdpError::Connect,
+        _ => CdpError::Protocol,
+    }
+}
+
+async fn renew_lease(
+    mcp: &Arc<dyn BrowserMcp + Send + Sync>,
+    browser_id: &str,
+    session_id: &str,
+    tab: u64,
+    lease: &mut BezbrowserLease,
+) -> Result<(), CdpError> {
+    if lease.expires_at.saturating_duration_since(Instant::now()) > LEASE_RENEWAL_WINDOW {
+        return Ok(());
+    }
+    let mut args = json!({
+        "browserId": browser_id,
+        "tabId": tab,
+        "leaseId": lease.id,
+        "owner": BEZBROWSER_OWNER,
+        "ttlMs": LEASE_TTL.as_millis(),
+    });
+    if !session_id.is_empty() {
+        args["sessionId"] = json!(session_id);
+    }
+    let result = call_mcp(mcp.clone(), "browser_tab_claim", args).await?;
+    if let Some(id) = lease_id(&result) {
+        lease.id = id;
+    }
+    lease.expires_at = Instant::now() + LEASE_TTL;
+    Ok(())
+}
+
+fn cdp_value(value: Value) -> Result<Value, CdpError> {
+    if value.get("exceptionDetails").is_some() {
+        return Err(CdpError::Protocol);
+    }
+    if let Some(result) = value.get("result") {
+        if result.get("exceptionDetails").is_some() {
+            return Err(CdpError::Protocol);
+        }
+        if let Some(value) = result.get("value") {
+            return Ok(value.clone());
+        }
+    }
+    Ok(value)
+}
+
+fn tab_id(value: &Value) -> Option<u64> {
+    value["tab"]
+        .get("tabId")
+        .and_then(Value::as_u64)
+        .or_else(|| value["tab"].get("id").and_then(Value::as_u64))
+        .or_else(|| value["tabId"].as_u64())
+        .or_else(|| value["id"].as_u64())
+}
+
+fn parse_bezbrowser_tab(target: &str) -> Option<u64> {
+    target
+        .strip_prefix(BEZBROWSER_TAB_PREFIX)
+        .or_else(|| target.strip_prefix("extension-tab-"))
+        .or_else(|| target.strip_prefix("tab-"))
+        .or(Some(target))
+        .and_then(|value| value.parse().ok())
+}
+
+fn lease_id(value: &Value) -> Option<String> {
+    value["lease"]["leaseId"]
+        .as_str()
+        .or_else(|| value["leaseId"].as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+fn session_id(value: &Value) -> String {
+    value["sessionId"]
+        .as_str()
+        .or_else(|| value["session_id"].as_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeMcp {
+        calls: Mutex<Vec<(String, Value)>>,
+        drop_cdp: bool,
+        fail_claim: bool,
+    }
+
+    impl BrowserMcp for FakeMcp {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            if tool == "browser_tab_claim" && self.fail_claim {
+                return Err(ParentSinkError::unknown("browser_chat_tool_error"));
+            }
+            if tool == "browser_cdp" && self.drop_cdp {
+                return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            match tool {
+                "browser_tabs" if args["action"] == "create" => Ok(json!({
+                    "tab": {"tabId": 41}, "lease": {"leaseId": "lease-1"}, "sessionId": "session-1"
+                })),
+                "browser_tabs" if args["action"] == "list" => Ok(json!({
+                    "browserId": "browser",
+                    "tabs": [{"tabId": 41, "url": "https://chatgpt.com/"}],
+                    "leases": []
+                })),
+                "browser_tab_claim" => Ok(json!({
+                    "lease": {"leaseId": "lease-renewed"}, "sessionId": "session-1"
+                })),
+                "browser_cdp" if args.get("sessionId").is_some() => {
+                    Err(ParentSinkError::unknown("browser_chat_tool_error"))
+                }
+                "browser_cdp" => Ok(json!({"result": {"value": {
+                    "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
+                }}})),
+                "browser_tab_release" | "browser_tabs" => Ok(Value::Null),
+                _ => Err(ParentSinkError::unknown("browser_chat_tool_error")),
+            }
+        }
+    }
+
+    fn identity() -> CdpTargetIdentity {
+        CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: String::new(),
+            target_id: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_claim_evaluate_and_list_are_identity_bound() {
+        let fake = Arc::new(FakeMcp::default());
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        assert!(page.owns_target());
+        assert_eq!(page.identity().target_id, "bezbrowser-tab-41");
+        assert_eq!(
+            page.location().await.unwrap()["origin"],
+            "https://chatgpt.com"
+        );
+        assert_eq!(
+            page.evaluate("location.origin").await.unwrap()["origin"],
+            "https://chatgpt.com"
+        );
+        assert_eq!(page.list_targets().await.unwrap().len(), 1);
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "browser_tabs");
+        assert_eq!(calls[0].1["active"], false);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(tool, _)| tool == "browser_cdp")
+                .count(),
+            3
+        );
+        assert!(calls
+            .iter()
+            .filter(|(tool, _)| tool == "browser_cdp")
+            .all(|(_, args)| args.get("sessionId").is_none()));
+    }
+
+    #[tokio::test]
+    async fn lease_renews_before_a_near_expiry_command() {
+        let fake = Arc::new(FakeMcp::default());
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+            lease.expires_at = Instant::now();
+        }
+        page.href().await.unwrap();
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(tool, _)| tool == "browser_tab_claim")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_drop_is_unknown_and_attached_tabs_are_never_closed() {
+        let fake = Arc::new(FakeMcp {
+            drop_cdp: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            Some("bezbrowser-tab-41"),
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        assert!(!page.owns_target());
+        assert!(matches!(
+            page.site("send", Value::Null, || "drop".into()).await,
+            Err(CdpError::OutcomeUnknown { .. })
+        ));
+        page.close_created_target().await;
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, args)| tool == "browser_tabs" && args["action"] == "close")
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_renewal_never_releases_or_closes_without_current_ownership() {
+        let fake = Arc::new(FakeMcp {
+            fail_claim: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+            lease.expires_at = Instant::now();
+        }
+        page.close().await;
+        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
+            tool == "browser_tab_release" || args["action"] == "close"
+        }));
+
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        if let PageConnection::Bezbrowser { lease, .. } = &mut page {
+            lease.expires_at = Instant::now();
+        }
+        page.close_created_target().await;
+        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
+            tool == "browser_tabs" && args["action"] == "close"
+        }));
     }
 }
