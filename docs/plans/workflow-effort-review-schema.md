@@ -42,7 +42,7 @@ All code lives in `crates/herder/src/workflows.rs` (PRELUDE JS + engine) unless 
   2. Prompt states: review ONLY these files and hunks (listed), the diff is inline,
      you may open the listed files for context, do not review or explore other files,
      do not change anything. `focus`/`acceptance` go in verbatim.
-  3. Calls `ask(..., { schema: schema ?? REVIEW_SCHEMA, route: route ?? [{model:"gpt-6.1-terra"}] })`.
+  3. Calls `ask(..., { schema: schema ?? REVIEW_SCHEMA, route: route ?? [{model:"gpt-6.2-sol"}] })`.
   4. If `truncated`, split by files into several bounded asks and merge findings (pure merge fn).
 - `REVIEW_SCHEMA`: `{ verdict: "approve"|"request_changes", findings: [{ file, line, severity: "blocker"|"major"|"minor", message, fix }] }`,
   `additionalProperties:false`, all required. A finding on a file outside the list is dropped and logged.
@@ -55,7 +55,7 @@ All code lives in `crates/herder/src/workflows.rs` (PRELUDE JS + engine) unless 
   name (`git grep -n`, max 30 lines) so a broken caller is still visible. Looks only for bugs in the
   changed code; no style/architecture. Default effort: model default (sol=medium).
 - **full** (once after a batch of features is merged, before release): whole touched files,
-  bug hunt plus architecture, style, test quality. Default route terra/high.
+  bug hunt plus architecture, style, test quality. Default route sol with effort high (owner: the reviewer must be the smart model; terra is not for reviews).
 - The main quality gate is the integration test step of the workflow, not the review:
   `do-review-ci`/`code-review-ci` run tests first and only then the review; a red integration test
   ends the step without a review.
