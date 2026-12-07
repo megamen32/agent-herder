@@ -688,7 +688,17 @@ pub struct BoundOwner {
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    let binding = build(opened)?;
+    let registry = Arc::new(DependencyRegistry::new());
+    let fallback = opened.clone();
+    let binding = match build_with_registry(opened, registry.clone()) {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("owner adapter startup unavailable cause={reason}");
+            super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
+    };
+    registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await
 }
@@ -811,12 +821,6 @@ pub(super) fn open_adapter(
     Ok((adapter, delivery_mode))
 }
 
-pub fn build(opened: OpenedOwner) -> Result<BoundOwner, Box<dyn std::error::Error>> {
-    let registry = Arc::new(DependencyRegistry::new());
-    let binding = build_with_registry(opened, registry.clone())?;
-    registry.configure(vec![binding.source.clone()])?;
-    Ok(binding)
-}
 pub fn build_with_registry(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,

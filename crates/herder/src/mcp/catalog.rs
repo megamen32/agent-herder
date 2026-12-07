@@ -147,6 +147,7 @@ pub const LEGACY_TOOL_NAMES: &[&str] = &[
     "session_queue_processing_get",
     "session_queue_processing_resume",
     "coordination_note",
+    "project_digest",
     "project_memory",
     "worker",
     "project_integration",
@@ -816,7 +817,7 @@ pub const FLAT: &[Flat] = &[
         tool: "message_reaction",
         action: None,
         description: "Read or acknowledge reactions on a message.",
-        read_only: true,
+        read_only: false,
     },
     Flat {
         name: "human_messages",
@@ -1116,10 +1117,40 @@ fn flat(name: &str) -> Option<Flat> {
 }
 
 pub fn routed_tool(name: &str) -> &str {
+    match name {
+        "agent_herder_search" => return "search",
+        "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume" => {
+            return "session";
+        }
+        _ => {}
+    }
     flat(name).map_or(name, |row| row.tool)
 }
 
 pub fn routed_action(name: &str, input: &serde_json::Value) -> Option<String> {
+    if name == "agent_herder_search" {
+        return Some("indexed".into());
+    }
+    if matches!(
+        name,
+        "session_queue_processing_get" | "session_queue_processing_resume"
+    ) {
+        return Some(
+            if name.ends_with("_get") {
+                "queue_get"
+            } else {
+                "queue_resume"
+            }
+            .into(),
+        );
+    }
+    if name == "session_queue" {
+        return match input.get("action").and_then(serde_json::Value::as_str) {
+            Some("get") => Some("queue_get".into()),
+            Some("resume") => Some("queue_resume".into()),
+            _ => None,
+        };
+    }
     flat(name)
         .and_then(|row| row.action.map(str::to_owned))
         .or_else(|| {
@@ -1164,6 +1195,11 @@ fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat> {
         return input["action"]
             .as_str()
             .and_then(|action| flat(&format!("coordination_note_{action}")));
+    }
+    if name == "project_digest" {
+        return input["action"]
+            .as_str()
+            .and_then(|action| flat(&format!("project_digest_{action}")));
     }
     if let Some(action) = input["action"].as_str() {
         if name == "project_memory" || name == "worker" || name == "project_integration" {
@@ -1276,12 +1312,12 @@ macro_rules! catalog {
                 }
                 "session_queue_processing_get" | "session_queue_processing_resume" => {
                     if input.get("action").is_some() || !input.is_object() { return Err(DispatchError::UnclassifiedAction); }
-                    input["action"] = serde_json::json!(if name.ends_with("_get") {"get"} else {"resume"});
+                    input["action"] = serde_json::json!(if name.ends_with("_get") {"queue_get"} else {"queue_resume"});
                     "session"
                 }
                 other => other,
             };
-            if name == "export" && input.get("sessionId").is_some() && input.get("action").is_none() { input["action"] = serde_json::json!("export"); }
+            if name == "export" && input.get("action").is_none() && (input.get("sessionId").is_some() || input.get("session_ref").is_some()) { input["action"] = serde_json::json!("export"); }
             if name == "search" && input["action"] == "search" && input.get("mode").is_some() {
                 input["action"] = serde_json::json!("indexed");
                 if let Some(project) = input.as_object_mut().unwrap().remove("project_ref") { input["project"] = project; }
@@ -2518,6 +2554,49 @@ mod tests {
     }
 
     #[test]
+    fn coordination_operations_have_one_typed_flat_row_and_safe_hints() {
+        for name in [
+            "coordination_note_create",
+            "coordination_note_list",
+            "coordination_note_get",
+            "coordination_note_update",
+            "coordination_note_delete",
+            "coordination_ownership_read",
+            "coordination_ownership_claim",
+            "coordination_ownership_answer",
+            "message_reaction",
+            "human_messages",
+            "project_digest_presence",
+            "project_digest_queue",
+            "project_digest_flush",
+            "project_memory_read",
+            "project_memory_write",
+            "worker_list",
+            "worker_update",
+            "worker_resolve",
+            "worker_reopen",
+            "project_integration_status",
+            "project_integration_inventory",
+        ] {
+            assert_eq!(
+                FLAT.iter().filter(|row| row.name == name).count(),
+                1,
+                "{name}"
+            );
+            assert!(coordination_schema(name).is_some(), "{name}");
+        }
+        assert!(!flat("message_reaction").unwrap().read_only);
+        assert!(coordination_is_read(
+            "message_reaction",
+            &json!({"project":"p","harness":"h","sessionId":"s","messageId":"m"})
+        ));
+        assert!(!coordination_is_read(
+            "message_reaction",
+            &json!({"project":"p","harness":"h","sessionId":"s","messageId":"m","ack":{"actor":"a","reaction":"ok"}})
+        ));
+    }
+
+    #[test]
     fn every_flat_row_dispatches_like_its_legacy_route() {
         let tools = discovery();
         for row in FLAT {
@@ -2551,6 +2630,11 @@ mod tests {
                 "access mismatch for {}",
                 row.name
             );
+            assert!(
+                dispatch(row.name, json!({"action":"caller-supplied"})).is_err(),
+                "flat tool accepted action for {}",
+                row.name
+            );
         }
     }
 
@@ -2581,6 +2665,18 @@ mod tests {
                         path.display()
                     );
                 }
+                for needle in [
+                    format!("\"name\":\"{name}\""),
+                    format!("\"name\": \"{name}\""),
+                    format!("'name':'{name}'"),
+                    format!("Mcp-Name: {name}"),
+                ] {
+                    assert!(
+                        !text.contains(&needle),
+                        "legacy call site {needle} in {}",
+                        path.display()
+                    );
+                }
             }
         }
     }
@@ -2601,6 +2697,58 @@ mod tests {
             legacy_deprecation("discover", &input).unwrap()["use"],
             "discover_nodes"
         );
+    }
+
+    #[test]
+    fn legacy_aliases_dispatch_with_deprecation_metadata() {
+        let cases = [
+            (
+                "session_queue",
+                json!({"action":"get","hostId":"n","harness":"zcode","sessionId":"s"}),
+                "session_queue_get",
+            ),
+            (
+                "session_queue_processing_get",
+                json!({"hostId":"n","harness":"zcode","sessionId":"s"}),
+                "session_queue_get",
+            ),
+            (
+                "session_queue_processing_resume",
+                json!({"hostId":"n","harness":"zcode","sessionId":"s","inputId":"i","expectedRevision":1}),
+                "session_queue_resume",
+            ),
+            ("export", json!({"session_ref":"s"}), "session_export"),
+            (
+                "project_digest",
+                json!({"action":"queue","project":"p","id":"i","text":"t"}),
+                "project_digest_queue",
+            ),
+            (
+                "agent_herder_search",
+                json!({"query":"q"}),
+                "search_transcripts",
+            ),
+        ];
+        for (legacy, input, flat_name) in cases {
+            let parsed = dispatch(legacy, input.clone())
+                .unwrap_or_else(|error| panic!("{legacy} did not dispatch: {error:?}"));
+            assert_eq!(
+                legacy_deprecation(legacy, &input).unwrap()["use"],
+                flat_name,
+                "missing deprecation target for {legacy}"
+            );
+            assert_eq!(
+                routed_tool(legacy),
+                if legacy == "agent_herder_search" {
+                    "search"
+                } else {
+                    routed_tool(flat_name)
+                }
+            );
+            if legacy == "session_queue_processing_get" {
+                assert_eq!(parsed.access, Access::Read);
+            }
+        }
     }
 
     #[test]

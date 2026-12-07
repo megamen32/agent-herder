@@ -651,12 +651,11 @@ impl MultiOwner {
                 "correction":"Register the exact native session and pass its session_ref to session.context."
             })).into());
         }
-        let indexed = route_name == "agent_herder_search"
-            || route_name == "search"
-                && (action == "indexed"
-                    || args.is_some_and(|a| {
-                        a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
-                    }));
+        let indexed = route_name == "search"
+            && (action == "indexed"
+                || args.is_some_and(|a| {
+                    a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
+                }));
         // Instance-scoped listings without instance_ref go to the bindings that
         // serve the tool. One candidate answers; several stay an explicit error.
         if is_instance_scoped_listing(route_name) {
