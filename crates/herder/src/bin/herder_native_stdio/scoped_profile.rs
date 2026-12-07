@@ -134,6 +134,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
         "chatgpt" | "zai" => matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
+                | "AHAP_BEZBROWSER_CONFIG"
                 | "AHAP_BROWSER_PAGE_ID"
                 | "AHAP_BROWSER_ACCOUNT_SCOPE"
                 | "AHAP_BROWSER_CDP_WS_URL"
@@ -388,10 +389,41 @@ fn validate_browser_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     {
         return validate_userio_binding(env);
     }
+    if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
+        return validate_bezbrowser_binding(env);
+    }
     if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("mac-mini") {
         return validate_mac_binding(env);
     }
     validate_vibe_binding(env)
+}
+
+fn validate_bezbrowser_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid bezbrowser binding");
+    let path = Path::new(env.get("AHAP_BEZBROWSER_CONFIG").ok_or_else(bad)?);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(bad());
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| bad())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(bad());
+        }
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn validate_mac_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
@@ -1076,6 +1108,38 @@ mod enrollment_tests {
             assert!(allowed_adapter_env("zai", key));
             assert!(!allowed_adapter_env("codex", key));
         }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bezbrowser_binding_accepts_only_a_private_absolute_config() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let path = std::env::temp_dir().join(format!(
+            "herder-bezbrowser-config-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let env = BTreeMap::from([
+            ("AHAP_BROWSER_TRANSPORT".into(), "bezbrowser".into()),
+            (
+                "AHAP_BEZBROWSER_CONFIG".into(),
+                path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert!(validate_browser_binding(&env).is_ok());
+        assert!(allowed_adapter_env("chatgpt", "AHAP_BEZBROWSER_CONFIG"));
+        let mut unsafe_env = env.clone();
+        unsafe_env.insert("AHAP_BEZBROWSER_CONFIG".into(), "relative.json".into());
+        assert!(validate_browser_binding(&unsafe_env).is_err());
         fs::remove_file(path).unwrap();
     }
 

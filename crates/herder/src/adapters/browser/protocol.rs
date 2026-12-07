@@ -426,6 +426,8 @@ mod tests {
             scope: "0".repeat(64),
             origin_port: None,
             extension: None,
+            browser_id: None,
+            bezbrowser: None,
             identity: CdpTargetIdentity {
                 node_id: "n".into(),
                 instance_id: "i".into(),

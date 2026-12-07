@@ -16,7 +16,7 @@ pub use crate::domain::attachment::{
     AttachmentMetadata as BrowserFile, InlineAttachment as BrowserAttachment, MAX_ATTACHMENT_BYTES,
     validate_attachments,
 };
-use std::{collections::BTreeMap, ffi::OsString, path::PathBuf};
+use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, sync::Arc};
 
 /// After a possibly accepted click only a provider receipt can settle delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +83,7 @@ impl Provider {
     }
 }
 
-const NATIVE_ENV: [&str; 8] = [
+const NATIVE_ENV: [&str; 9] = [
     "AHAP_BROWSER_TRANSPORT",
     "AHAP_BROWSER_CDP_WS_URL",
     "AHAP_BROWSER_CDP_CONTEXT_ID",
@@ -92,6 +92,7 @@ const NATIVE_ENV: [&str; 8] = [
     "AHAP_BROWSER_CDP_ORIGIN_PORT",
     "AHAP_BROWSER_EXTENSION_LISTEN",
     "AHAP_BROWSER_EXTENSION_TOKEN_FILE",
+    "AHAP_BEZBROWSER_CONFIG",
 ];
 
 fn valid_label(value: &str) -> bool {
@@ -133,6 +134,12 @@ pub fn validate_native_browser_env(env: &BTreeMap<String, String>) -> Result<(),
         }
         return Ok(());
     }
+    if get("AHAP_BROWSER_TRANSPORT") == Some("bezbrowser") {
+        if env.len() != 3 || !get("AHAP_BEZBROWSER_CONFIG").is_some_and(valid_config_path) {
+            return Err("invalid bezbrowser binding");
+        }
+        return Ok(());
+    }
     if get("AHAP_BROWSER_TRANSPORT") != Some("direct-cdp")
         || env.keys().any(|k| !NATIVE_ENV[..6].contains(&k.as_str()))
         || !get("AHAP_BROWSER_CDP_CONTEXT_ID").is_some_and(valid_label)
@@ -163,6 +170,14 @@ pub fn validate_native_browser_env(env: &BTreeMap<String, String>) -> Result<(),
     Ok(())
 }
 
+fn valid_config_path(value: &str) -> bool {
+    let path = std::path::Path::new(value);
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
 struct Config {
     provider: Provider,
     identity: CdpTargetIdentity,
@@ -170,6 +185,8 @@ struct Config {
     scope: String,
     origin_port: Option<u16>,
     extension: Option<extension::ExtensionLink>,
+    browser_id: Option<String>,
+    bezbrowser: Option<Arc<dyn crate::application::browser_chat_parent::BrowserMcp + Send + Sync>>,
     home: PathBuf,
     cwd: PathBuf,
 }
@@ -202,27 +219,42 @@ impl Config {
             .filter_map(|&k| std::env::var(k).ok().map(|v| (k.to_owned(), v)))
             .collect();
         validate_native_browser_env(&env)?;
-        let (extension, browser_context_id, target_id, endpoint) = if let Some(listen) =
-            env.get("AHAP_BROWSER_EXTENSION_LISTEN")
-        {
-            let address =
-                extension::listen_address(listen).ok_or("invalid browser extension listener")?;
-            let token_file = std::path::Path::new(&env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]);
-            let link = extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
-            (
-                Some(link),
-                "herder-extension".into(),
-                "extension-anchor".into(),
-                format!("extension://{listen}"),
-            )
-        } else {
-            (
-                None,
-                env["AHAP_BROWSER_CDP_CONTEXT_ID"].clone(),
-                env["AHAP_BROWSER_CDP_TARGET_ID"].clone(),
-                env["AHAP_BROWSER_CDP_WS_URL"].clone(),
-            )
-        };
+        let (extension, browser_id, bezbrowser, browser_context_id, target_id, endpoint) =
+            if let Some(listen) = env.get("AHAP_BROWSER_EXTENSION_LISTEN") {
+                let address = extension::listen_address(listen)
+                    .ok_or("invalid browser extension listener")?;
+                let token_file = std::path::Path::new(&env["AHAP_BROWSER_EXTENSION_TOKEN_FILE"]);
+                let link =
+                    extension::ExtensionLink::bind(address, token_file, provider.name()).await?;
+                (
+                    Some(link),
+                    None,
+                    None,
+                    "herder-extension".into(),
+                    "extension-anchor".into(),
+                    format!("extension://{listen}"),
+                )
+            } else if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
+                let path = std::path::Path::new(&env["AHAP_BEZBROWSER_CONFIG"]);
+                let binding = crate::application::browser_mcp::load(path)?;
+                (
+                    None,
+                    Some(binding.browser_id.clone()),
+                    Some(binding.mcp),
+                    binding.browser_id,
+                    "bezbrowser-anchor".into(),
+                    provider.origin().into(),
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    None,
+                    env["AHAP_BROWSER_CDP_CONTEXT_ID"].clone(),
+                    env["AHAP_BROWSER_CDP_TARGET_ID"].clone(),
+                    env["AHAP_BROWSER_CDP_WS_URL"].clone(),
+                )
+            };
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -241,6 +273,8 @@ impl Config {
                 .get("AHAP_BROWSER_CDP_ORIGIN_PORT")
                 .and_then(|s| s.parse().ok()),
             extension,
+            browser_id,
+            bezbrowser,
             home,
             cwd: std::env::current_dir().map_err(|_| "browser owner cwd unavailable")?,
         })

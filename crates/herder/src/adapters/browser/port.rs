@@ -41,6 +41,7 @@ impl Page {
                 PageConnection::anchor(link.clone(), config.identity.clone()),
                 false,
             )),
+            None if config.bezbrowser.is_some() => Self::verified_bezbrowser(config, None).await,
             None => Self::attach(config, &config.identity.target_id).await,
         }
     }
@@ -53,6 +54,26 @@ impl Page {
             }
             Provider::Zai => Self::Zai(ZaiReader::from_extension(transport, scope, created)),
         }
+    }
+
+    async fn verified_bezbrowser(config: &Config, target: Option<&str>) -> Result<Self, RpcError> {
+        let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
+        let browser_id = config.browser_id.clone().ok_or(RpcError::Unavailable)?;
+        let connection = PageConnection::claim_bezbrowser(
+            mcp,
+            browser_id,
+            config.identity.clone(),
+            target,
+            config.provider.origin(),
+        )
+        .await
+        .map_err(|_| RpcError::Unavailable)?;
+        let mut page = Self::from_extension(config, connection, target.is_none());
+        if let Err(error) = page.verify_scope(config).await {
+            page.close_created().await;
+            return Err(error);
+        }
+        Ok(page)
     }
 
     async fn verified_extension(
@@ -75,6 +96,9 @@ impl Page {
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, Some(target)).await;
         }
+        if config.bezbrowser.is_some() {
+            return Self::verified_bezbrowser(config, Some(target)).await;
+        }
         let mut identity = config.identity.clone();
         identity.target_id = target.to_owned();
         let url = &config.endpoint;
@@ -93,6 +117,9 @@ impl Page {
     pub(super) async fn create(config: &Config) -> Result<Self, RpcError> {
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, None).await;
+        }
+        if config.bezbrowser.is_some() {
+            return Self::verified_bezbrowser(config, None).await;
         }
         let i = &config.identity;
         let url = &config.endpoint;
