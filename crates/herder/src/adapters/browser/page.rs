@@ -315,30 +315,31 @@ impl PageConnection {
     }
 
     pub(crate) async fn close(self) {
-        if let Self::Direct(connection) = self {
-            connection.close().await;
-        } else if let Self::Bezbrowser {
-            mcp,
-            browser_id,
-            session_id,
-            tab,
-            mut lease,
-            ..
-        } = self
-        {
-            if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
-                .await
-                .is_ok()
-            {
-                let _ = call_mcp_blocking(
-                    mcp,
-                    "browser_tab_release",
-                    json!({
-                        "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
-                    }),
-                )
-                .await;
+        match self {
+            Self::Direct(connection) => connection.close().await,
+            Self::Bezbrowser {
+                mcp,
+                browser_id,
+                session_id,
+                tab,
+                mut lease,
+                ..
+            } => {
+                if renew_lease(&mcp, &browser_id, &session_id, tab, &mut lease)
+                    .await
+                    .is_ok()
+                {
+                    let _ = call_mcp_blocking(
+                        mcp,
+                        "browser_tab_release",
+                        json!({
+                            "browserId": browser_id, "tabId": tab, "leaseId": lease.id,
+                        }),
+                    )
+                    .await;
+                }
             }
+            Self::Extension { .. } => {}
         }
     }
 
