@@ -48,6 +48,7 @@ fn default_client_id() -> String {
 pub(crate) struct Binding {
     pub browser_id: String,
     pub namespace: String,
+    pub legacy_namespace: String,
     pub mcp: Arc<dyn BrowserMcp + Send + Sync>,
 }
 
@@ -60,6 +61,9 @@ pub(crate) fn load(path: &Path) -> Result<Binding, String> {
     if !valid_label(&config.browser_id) || !valid_label(&config.client_id) {
         return Err("bezbrowser config has an invalid browser or client id".into());
     }
+    let browser_id = config.browser_id.clone();
+    let namespace = namespace(&config);
+    let legacy_namespace = legacy_namespace(&raw);
     let mcp = match (config.stdio_command, config.endpoint, config.token_file) {
         (Some(command), None, None)
             if !command.is_empty() && command.iter().all(|v| valid_label(v)) =>
@@ -83,14 +87,32 @@ pub(crate) fn load(path: &Path) -> Result<Binding, String> {
         }
     };
     Ok(Binding {
-        browser_id: config.browser_id,
-        namespace: namespace(&raw),
+        browser_id,
+        namespace,
+        legacy_namespace,
         mcp,
     })
 }
 
-fn namespace(raw: &str) -> String {
-    Sha256::digest(raw.as_bytes())
+fn namespace(config: &ConfigFile) -> String {
+    let values = (
+        &config.browser_id,
+        &config.endpoint,
+        &config.token_file,
+        &config.stdio_command,
+        &config.client_id,
+    );
+    stable_namespace(
+        &serde_json::to_vec(&values).expect("bezbrowser namespace values are serializable"),
+    )
+}
+
+fn legacy_namespace(raw: &str) -> String {
+    stable_namespace(raw.as_bytes())
+}
+
+fn stable_namespace(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -488,10 +510,24 @@ mod tests {
     }
 
     #[test]
-    fn config_content_binds_the_bezbrowser_namespace() {
-        assert_ne!(
-            namespace(r#"{"browser_id":"browser","endpoint":"https://one"}"#),
-            namespace(r#"{"browser_id":"browser","endpoint":"https://two"}"#)
-        );
+    fn config_formatting_does_not_change_the_bezbrowser_namespace() {
+        let compact: ConfigFile = serde_json::from_str(
+            r#"{"browser_id":"browser","endpoint":"https://one","client_id":"herder-browser"}"#,
+        )
+        .unwrap();
+        let formatted: ConfigFile = serde_json::from_str(
+            r#"{
+                "client_id": "herder-browser",
+                "endpoint": "https://one",
+                "browser_id": "browser"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(namespace(&compact), namespace(&formatted));
+        let other_endpoint: ConfigFile = serde_json::from_str(
+            r#"{"browser_id":"browser","endpoint":"https://two","client_id":"herder-browser"}"#,
+        )
+        .unwrap();
+        assert_ne!(namespace(&compact), namespace(&other_endpoint));
     }
 }

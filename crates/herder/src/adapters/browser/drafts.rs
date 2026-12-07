@@ -335,13 +335,23 @@ impl Record {
         Ok(())
     }
 
-    fn into_draft(self, provider: Provider, target_binding: &str) -> Draft {
+    fn into_draft(
+        self,
+        provider: Provider,
+        target_binding: &str,
+        legacy_target_binding: Option<&str>,
+    ) -> Draft {
         let remote_id = self.raw_remote(provider).map(str::to_owned);
         // The store supplies only a target ID for the caller's pinned endpoint.
         // The caller still verifies the live page origin, account, context and route.
+        let matches_binding = |binding: Option<&String>| {
+            binding.is_some_and(|binding| {
+                binding == target_binding || Some(binding.as_str()) == legacy_target_binding
+            })
+        };
         let target_id = self
             .target_id
-            .filter(|_| self.target_binding.as_deref() == Some(target_binding));
+            .filter(|_| matches_binding(self.target_binding.as_ref()));
         Draft {
             id: self.id,
             title: self.title,
@@ -349,7 +359,9 @@ impl Record {
             remote_id,
             target_id,
             first_message: self.native_input_message_id.or(self.native_message_id),
-            zai_attempt: self.zai_attempt.filter(|a| a.binding == target_binding),
+            zai_attempt: self.zai_attempt.filter(|a| {
+                a.binding == target_binding || Some(a.binding.as_str()) == legacy_target_binding
+            }),
         }
     }
 }
@@ -448,6 +460,7 @@ pub(super) struct DraftStore {
     provider: Option<Provider>,
     account_scope: String,
     target_binding: String,
+    legacy_target_binding: Option<String>,
     reset_owner: OnceLock<String>,
 }
 
@@ -470,6 +483,39 @@ impl DraftStore {
             "zai" => Some(Provider::Zai),
             _ => None,
         };
+        let target_binding = Self::target_binding(
+            harness,
+            account_scope,
+            endpoint,
+            node_id,
+            instance_id,
+            browser_context_id,
+        );
+        Self {
+            root,
+            provider,
+            account_scope: account_scope.into(),
+            target_binding,
+            legacy_target_binding: None,
+            reset_owner: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn with_legacy_target_binding(mut self, binding: &str) -> Self {
+        if binding != self.target_binding {
+            self.legacy_target_binding = Some(binding.into());
+        }
+        self
+    }
+
+    pub(super) fn target_binding(
+        harness: &str,
+        account_scope: &str,
+        endpoint: &str,
+        node_id: &str,
+        instance_id: &str,
+        browser_context_id: &str,
+    ) -> String {
         let mut hash = Sha256::new();
         for field in [
             harness,
@@ -482,14 +528,7 @@ impl DraftStore {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
         }
-        let target_binding = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        Self {
-            root,
-            provider,
-            account_scope: account_scope.into(),
-            target_binding,
-            reset_owner: OnceLock::new(),
-        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn directory(&self, create: bool) -> io::Result<(Provider, PathBuf, File)> {
@@ -510,7 +549,11 @@ impl DraftStore {
     pub(super) fn get(&self, id: &str) -> io::Result<Draft> {
         let (provider, dir, guard) = self.directory(false)?;
         guard.lock_shared()?;
-        Ok(read_record(&dir, provider, id)?.into_draft(provider, &self.target_binding))
+        Ok(read_record(&dir, provider, id)?.into_draft(
+            provider,
+            &self.target_binding,
+            self.legacy_target_binding.as_deref(),
+        ))
     }
 
     pub(super) fn list(&self) -> io::Result<Vec<Draft>> {
@@ -542,7 +585,11 @@ impl DraftStore {
             let created = DateTime::parse_from_rfc3339(&record.created_at).ok();
             newest.insert(
                 (created, id),
-                record.into_draft(provider, &self.target_binding),
+                record.into_draft(
+                    provider,
+                    &self.target_binding,
+                    self.legacy_target_binding.as_deref(),
+                ),
             );
             if newest.len() > MAX_DRAFTS {
                 newest.pop_first();
@@ -576,7 +623,11 @@ impl DraftStore {
             _ => {}
         }
         save(&dir, &guard, &record)?;
-        Ok(record.into_draft(provider, &self.target_binding))
+        Ok(record.into_draft(
+            provider,
+            &self.target_binding,
+            self.legacy_target_binding.as_deref(),
+        ))
     }
 
     fn update(&self, id: &str, change: Transition<'_>) -> io::Result<()> {
@@ -921,6 +972,37 @@ mod tests {
         let legacy = store.create("older unbound send").unwrap();
         store.begin(&legacy.id).unwrap();
         assert!(other.get(&legacy.id).unwrap().zai_attempt.is_none());
+    }
+
+    #[test]
+    fn migrated_binding_keeps_legacy_target_and_zai_attempt_readable() {
+        let home = Home::new();
+        let old = home.store("zai");
+        let id = old.create("migrate me").unwrap().id;
+        let key = "original-key";
+        old.begin(&id).unwrap();
+        old.arm_zai(&id, key, "tab", &new_uuid().unwrap()).unwrap();
+        old.bind(&id, REMOTE, MESSAGE, "tab").unwrap();
+
+        let migrated = home
+            .scoped(
+                "zai",
+                SCOPE,
+                ["canonical-namespace", "node", "instance", "context"],
+            )
+            .with_legacy_target_binding(&old.target_binding);
+        let restored = migrated.get(&id).unwrap();
+        assert_eq!(restored.target_id.as_deref(), Some("tab"));
+        assert!(restored.zai_attempt.unwrap().matches(key));
+
+        let without_legacy = home.scoped(
+            "zai",
+            SCOPE,
+            ["canonical-namespace", "node", "instance", "context"],
+        );
+        let unbound = without_legacy.get(&id).unwrap();
+        assert_eq!(unbound.target_id, None);
+        assert_eq!(unbound.zai_attempt, None);
     }
 
     #[test]

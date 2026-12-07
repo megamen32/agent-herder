@@ -116,6 +116,19 @@ impl Sessions {
             &config.identity.instance_id,
             &config.identity.browser_context_id,
         );
+        let drafts = if let Some(legacy_endpoint) = config.bezbrowser_legacy_namespace.as_deref() {
+            let legacy_binding = DraftStore::target_binding(
+                config.provider.name(),
+                &config.scope,
+                legacy_endpoint,
+                &config.identity.node_id,
+                &config.identity.instance_id,
+                &config.identity.browser_context_id,
+            );
+            drafts.with_legacy_target_binding(&legacy_binding)
+        } else {
+            drafts
+        };
         Ok(Self {
             anchor,
             drafts,

@@ -187,6 +187,7 @@ struct Config {
     extension: Option<extension::ExtensionLink>,
     browser_id: Option<String>,
     bezbrowser_namespace: Option<String>,
+    bezbrowser_legacy_namespace: Option<String>,
     bezbrowser: Option<Arc<dyn crate::application::browser_chat_parent::BrowserMcp + Send + Sync>>,
     home: PathBuf,
     cwd: PathBuf,
@@ -224,6 +225,7 @@ impl Config {
             extension,
             browser_id,
             bezbrowser_namespace,
+            bezbrowser_legacy_namespace,
             bezbrowser,
             browser_context_id,
             target_id,
@@ -240,6 +242,7 @@ impl Config {
                     None,
                     None,
                     None,
+                    None,
                     "herder-extension".into(),
                     "extension-anchor".into(),
                     format!("extension://{listen}"),
@@ -251,6 +254,7 @@ impl Config {
                     None,
                     Some(binding.browser_id.clone()),
                     Some(binding.namespace),
+                    Some(binding.legacy_namespace),
                     Some(binding.mcp),
                     binding.browser_id,
                     "bezbrowser-anchor".into(),
@@ -258,6 +262,7 @@ impl Config {
                 )
             } else {
                 (
+                    None,
                     None,
                     None,
                     None,
@@ -287,6 +292,7 @@ impl Config {
             extension,
             browser_id,
             bezbrowser_namespace,
+            bezbrowser_legacy_namespace,
             bezbrowser,
             home,
             cwd: std::env::current_dir().map_err(|_| "browser owner cwd unavailable")?,
