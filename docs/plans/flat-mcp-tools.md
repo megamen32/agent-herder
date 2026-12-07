@@ -43,10 +43,26 @@ Out of scope: the domain enums, adapters, workflow engine behaviour.
    (`invalid_arguments`, message names the tool); insert `action`; call the
    legacy path. Rows without action (job_*, coordination flat tools, deliver
    envelope) pass through.
-5. Legacy multiplexed names are no longer listed but stay accepted by
-   `dispatch` (no deprecation machinery). The duplicates `coordination_note`,
-   `agent_herder_search`, `session_queue`, `session_queue_processing_get/resume`
-   are removed from listing too.
+5. Legacy multiplexed names are no longer listed and are accepted by
+   `dispatch` only until a HARD DEADLINE (owner 07.12: no forgotten leftovers):
+   `pub const LEGACY_TOOL_NAMES_REMOVE_AFTER: &str = "2027-01-07";` in catalog.rs,
+   next to a single `LEGACY_TOOL_NAMES` list and one comment saying what to delete.
+   - A unit test `legacy_tool_names_are_removed_by_deadline` fails once the
+     current UTC date is after that date (message: "delete LEGACY_TOOL_NAMES and
+     their dispatch arm, see docs/plans/flat-mcp-tools.md"). It is not ignored,
+     not cfg-gated, and must stay red until the aliases are deleted.
+   - Every successful legacy-name call carries `deprecated: {use: "<flat name>",
+     removed_after: "2027-01-07"}` in its result (structured field) and logs one
+     warn line with the caller, so we see who still uses them.
+   - All internal callers in this repo switch to flat names NOW
+     (`dispatch("workflow", ...)`, `dispatch("wait", ...)`, `dispatch("discover", ...)`,
+     herder-http jobs/panel/hooks/scheduled, workflows.rs `herder()`,
+     scoped_stop, export_mesh, owner_multi, tests, deploy/workflows/*.ts), so the
+     deadline removal touches only the alias list. The workflow sandbox
+     `herder(tool, args)` accepts flat names; a legacy name there gets the same
+     deprecation field.
+   The duplicates `coordination_note`, `agent_herder_search`, `session_queue`,
+   `session_queue_processing_get/resume` fall under the same deadline.
 6. Coordination tools get real schemas (`#[derive(JsonSchema)]` on their request
    types or mirror structs) instead of `{"type":"object"}`.
 
@@ -94,7 +110,9 @@ really searches), pick a clearer verb-first name and note it in the PR.
 - Every flat schema: `type: object`, no `action` property, no `oneOf` at the top.
 - Equivalence: for each row, `dispatch(flat, args)` == `dispatch(tool, args+action)`
   on a sample input; `dispatch(flat, args with action)` is rejected.
-- `discovery()` contains no legacy multiplexed name; legacy names still dispatch.
+- `discovery()` contains no legacy multiplexed name; legacy names still dispatch
+  and carry the `deprecated` field; the deadline test above.
+- No call site in the repo (outside the alias table and its tests) uses a legacy name: a test greps `crates/` and `deploy/` sources.
 - `readOnlyHint` matches `Access::Read`.
 - Update `herder-http/tests/initialize_http.rs` and `crates/herder/tests/launcher_scoped_profile.rs`
   expectations instead of weakening them.
@@ -103,6 +121,6 @@ really searches), pick a clearer verb-first name and note it in the PR.
 
 - Skill codex-briefing-v2: `create`/`deliver`/`session_await` -> `session_create`,
   `deliver_message`, `wait_await`.
-- Saved workflows on server-100: keep working (legacy names dispatch); update
-  comments/source when next edited.
+- Saved workflows on server-100 that call `herder("sessions", ...)` etc.: rewrite to
+  flat names before 2027-01-07 (the lead lists them with workflow_list/get after deploy).
 - GPT Admin hub: no herder-specific tool names (checked go-hub); nothing to change.
