@@ -467,6 +467,12 @@ fn effective_effort(
         .or_else(|| default_effort(model).map(str::to_owned)))
 }
 
+fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
+    harness
+        .map(|harness| harness.eq_ignore_ascii_case("codex"))
+        .unwrap_or(!remote)
+}
+
 /// Parse and validate the one structured answer accepted from a child.
 pub fn parse_structured(text: &str, schema: &Value) -> Result<Value, Vec<String>> {
     let trimmed = text.trim();
@@ -1694,10 +1700,12 @@ impl WorkflowApplication {
                         return;
                     };
                     let next_attempt = attempts + 1;
-                    let is_codex = call.args["harness"]
-                        .as_str()
-                        .map(|harness| harness.eq_ignore_ascii_case("codex"))
-                        .unwrap_or(true);
+                    let is_codex = dispatch["is_codex"].as_bool().unwrap_or_else(|| {
+                        is_codex_dispatch(
+                            call.args["harness"].as_str(),
+                            dispatch["remote"].as_bool().unwrap_or(false),
+                        )
+                    });
                     let mut message = format!(
                         "Your answer did not match the schema: {}. Reply with only the corrected JSON.",
                         errors.join("; ")
@@ -1888,10 +1896,6 @@ impl WorkflowApplication {
         };
         let schema = args["schema"].is_object().then(|| args["schema"].clone());
         let schema_retries = args["schema_retries"].as_u64().unwrap_or(2).min(2);
-        let is_codex = args["harness"]
-            .as_str()
-            .map(|harness| harness.eq_ignore_ascii_case("codex"))
-            .unwrap_or(true);
         let dispatch = self
             .jobs
             .get(&id)
@@ -1905,6 +1909,10 @@ impl WorkflowApplication {
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref)
             .map(str::to_owned);
+        // An explicitly named harness is authoritative. When it is omitted,
+        // only the local workflow owner is known to be Codex. Remote routes
+        // must use the prompt fallback unless they name Codex explicitly.
+        let is_codex = is_codex_dispatch(args["harness"].as_str(), remote_instance.is_some());
         let (create_port, deliver_port) = match (&remote_instance, FLEET.get()) {
             (None, _) => (Arc::clone(&host.create), Arc::clone(&host.deliver)),
             (Some(_), Some(fleet)) => (Arc::clone(fleet), Arc::clone(fleet)),
@@ -2023,7 +2031,7 @@ impl WorkflowApplication {
             prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
             prompt.push_str(&schema.to_string());
         }
-        let settings = (effort.is_some() || schema.is_some()).then(|| {
+        let settings = (is_codex && (effort.is_some() || schema.is_some())).then(|| {
             crate::domain::turn_settings::TurnSettings {
                 model: None,
                 reasoning_effort: effort.clone(),
@@ -2087,6 +2095,7 @@ impl WorkflowApplication {
                 "remote": remote_instance.is_some(),
                 "instance": remote_instance,
                 "effort": effort,
+                "is_codex": is_codex,
                 "schema_attempts": 0,
                 "schema_retries": schema_retries,
                 "schema": schema,
@@ -3007,7 +3016,8 @@ const ask = async (prompt, options = {}) => {
 };
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);
-  return { verdict: findings.length ? "request_changes" : "approve", findings };
+  const requestsChanges = reviews.some(review => review.verdict === "request_changes");
+  return { verdict: findings.length || requestsChanges ? "request_changes" : "approve", findings };
 };
 const REVIEW_SCHEMA = {
   type: "object",
@@ -3036,7 +3046,9 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
   if (mode !== "bounded" && mode !== "full") throw new Error(`unsupported review mode: ${mode}`);
   const selected = files && files.length ? files : undefined;
   const diff = await git({ op: "diff", path, base, head, files: selected, max_bytes: 120000, full: mode === "full" });
-  const reviewRoute = route ?? [{ model: "gpt-6.2-sol", effort: mode === "full" ? "high" : undefined }];
+  const reviewRoute = (route ?? [{ model: "gpt-6.2-sol" }]).map(step =>
+    mode === "full" && step.effort == null ? { ...step, effort: "high" } : step
+  );
   const askOne = async part => {
     const result = await ask<any>(
       `Review ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
@@ -3045,7 +3057,8 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
     const allowed = new Set(part.files.map(file => file.path));
     const dropped = result.findings.filter(finding => !allowed.has(finding.file));
     if (dropped.length) await log({ review: "dropped_out_of_scope_findings", files: dropped.map(finding => finding.file) });
-    return { verdict: result.verdict, findings: result.findings.filter(finding => allowed.has(finding.file)) };
+    const findings = result.findings.filter(finding => allowed.has(finding.file));
+    return { verdict: findings.length ? "request_changes" : "approve", findings };
   };
   if (!diff.truncated) return askOne(diff);
   const parts = [];
@@ -4844,6 +4857,9 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid workflow reasoning effort")
         );
+        assert!(is_codex_dispatch(None, false));
+        assert!(!is_codex_dispatch(None, true));
+        assert!(!is_codex_dispatch(Some("opencode"), false));
     }
 
     #[test]
