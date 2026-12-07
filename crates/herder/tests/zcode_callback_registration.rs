@@ -194,7 +194,7 @@ fn zcode_parent_is_registered_for_callback_without_losing_attribution() {
         &mut input,
         &mut output,
         &mut stderr,
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"zcode-fixture","prompt":"child fixture","request_key":"create-child"}}}),
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"zcode-fixture","prompt":"child fixture","request_key":"create-child"}}}),
     );
     assert_eq!(create["result"]["resultType"], "task", "{create}");
     let task_id = create["result"]["taskId"].as_str().unwrap();

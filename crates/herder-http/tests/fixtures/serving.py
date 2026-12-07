@@ -133,7 +133,7 @@ def tool(base, name, args, label=None, expected=200, headers=(), source=None, to
         return value["result"]["structuredContent"]
 
 
-create = {"action": "create", "instance_ref": "fixture", "prompt": "first", "request_key": "http-create"}
+create = {"instance_ref": "fixture", "prompt": "first", "request_key": "http-create"}
 
 
 def serving():
@@ -151,12 +151,12 @@ def serving():
             "token_endpoint_auth_method": "none",
         })
         assert client["token_endpoint_auth_method"] == "none"
-        assert tool(base,"discover",{"action":"nodes"})["nodes"][0]["node_ref"]=="http-node"
-        assert tool(base,"sessions",{"action":"list"})["sessions"] == []
-        ref = tool(base, "create", create)["create"]["session_ref"]
-        ctx = tool(base,"session",{"action":"context","session_ref":ref})
+        assert tool(base,"discover_nodes",{})["nodes"][0]["node_ref"]=="http-node"
+        assert tool(base,"session_list",{})["sessions"] == []
+        ref = tool(base, "session_create", create)["create"]["session_ref"]
+        ctx = tool(base,"session_context",{"session_ref":ref})
         assert ctx["address"]["native_session_id"]=="http-session"
-        tool(base, "deliver", {"action":"session","session_ref":ref,"mode":"queue","message":"second","request_key":"http-send"})
+        tool(base, "deliver_message", {"session_ref":ref,"mode":"queue","message":"second","request_key":"http-send"})
         rows = curl(base,"/api/sessions?quick=1&status=idle&limit=1","panel list",200)
         assert rows["total"] == 1 and rows["sessions"][0]["title"]=="HTTP fixture session"
         prefix = "/api/sessions/chatgpt/http-session/"
@@ -169,10 +169,10 @@ def serving():
         if os.getenv("HX_HTTP_SCREENSHOT"):
             subprocess.run(["node",str(Path(__file__).with_name("panel.cjs")),base,os.environ["HX_HTTP_SCREENSHOT"]],check=True)
         for action in ["resume","stop"]:
-            tool(base,action,{"action":action,"session_ref":ref,"request_key":"http-"+action})
+            tool(base,"session_"+action,{"session_ref":ref,"request_key":"http-"+action})
 
         native_before=(root/"messages.json").read_bytes()
-        tool(base,"resume",{"action":"resume","session_ref":ref,"request_key":"held-resume"},"resume while held",tool_error=True)
+        tool(base,"session_resume",{"session_ref":ref,"request_key":"held-resume"},"resume while held",tool_error=True)
         assert native_before==(root/"messages.json").read_bytes()
 
 
@@ -183,10 +183,10 @@ def forward():
         for label,code,headers,source in [
             ("trusted",200,good,None),("missing header",401,[],None),("foreign owner",403,["X-Owner-Email: other"],None),
             ("untrusted TCP peer",403,good+["X-Forwarded-For: 127.0.0.1"],"127.0.0.2")]:
-            tool(base,"discover" if code==200 else "create",{"action":"nodes"} if code==200 else create,label,code,headers,source)
+            tool(base,"discover_nodes" if code==200 else "session_create",{} if code==200 else create,label,code,headers,source)
         curl(base,"/api/sessions","forward panel",200,good)
         curl(base,"/api/sessions","forward panel denied",401)
-        tool(base,"create",create,"forward create",headers=good)
+        tool(base,"session_create",create,"forward create",headers=good)
         if os.getenv("HX_HTTP_SCREENSHOT"):
             subprocess.run(["node",str(Path(__file__).with_name("panel.cjs")),base,
                 str(Path(os.environ["HX_HTTP_SCREENSHOT"]).with_name("forward-session-list.png")),"forward"],check=True)
@@ -243,24 +243,24 @@ def oidc():
                 ("valid RS256",200,token()),("expired",401,token(exp=10)),("future nbf",401,token(nbf=int(time.time())+90)),
                 ("wrong audience",401,token(aud="other")),("wrong issuer",401,token(iss="other")),("bad signature",401,token(bad=True)),("issuer array",401,token(iss=[issuer])),
                 ("other owner",403,token(sub="owner-b")),("wrong email",403,token(email="other")),("scope",403,token(scope="read")),("missing",401,[])]:
-                tool(base,"discover" if status==200 else "create",{"action":"nodes"} if status==200 else create,label,status,headers)
+            tool(base,"discover_nodes" if status==200 else "session_create",{} if status==200 else create,label,status,headers)
                 if status==401:assert 'resource_metadata="https://fixture.invalid/.well-known/oauth-protected-resource/mcp"' in (root/"headers").read_text()
-            ref=tool(base,"create",create,"owner A creates",headers=token())["create"]["session_ref"]
-            tool(base,"session",{"action":"context","session_ref":ref},"owner B reads A",403,token(sub="owner-b"))
+            ref=tool(base,"session_create",create,"owner A creates",headers=token())["create"]["session_ref"]
+            tool(base,"session_context",{"session_ref":ref},"owner B reads A",403,token(sub="owner-b"))
             assert Idp.reads==1
             keys.append({"alg":"ES256","kty":"EC","crv":"P-256","kid":"second","x":number(ec_pub.x,32),"y":number(ec_pub.y,32)})
-            tool(base,"discover",{"action":"nodes"},"rotated ES256",headers=token("second","ES256"))
+            tool(base,"discover_nodes",{},"rotated ES256",headers=token("second","ES256"))
             assert Idp.reads==2
             time.sleep(2.05)
-            tool(base,"create",create,"unknown kid",401,token("missing"))
+            tool(base,"session_create",create,"unknown kid",401,token("missing"))
             assert Idp.reads==3
         with launcher(dict(cfg,jwks_ttl_seconds=1)) as base:
-            tool(base,"discover",{"action":"nodes"},"warm TTL",headers=token())
+            tool(base,"discover_nodes",{},"warm TTL",headers=token())
             keys.pop(0)
             time.sleep(1.05)
-            tool(base,"create",create,"removed key after TTL",401,token())
+            tool(base,"session_create",create,"removed key after TTL",401,token())
         with launcher(dict(cfg,issuer=issuer+"/unavailable")) as base:
-            tool(base,"create",create,"discovery unavailable",401,token())
+            tool(base,"session_create",create,"discovery unavailable",401,token())
     finally:
         http.shutdown();http.server_close()
 
@@ -347,7 +347,7 @@ def https_origin():
     with launcher({"mode":"none"}, extra) as base:
         curl(base,"/.well-known/oauth-protected-resource/mcp","explicit mode none publishes no oauth metadata",404,host)
         assert curl(base,"/mcp","explicit mode none answers a standard initialize",200,wire,standard)["result"]["protocolVersion"]=="2025-06-18"
-        assert tool(base,"discover",{"action":"nodes"},headers=host)["nodes"][0]["node_ref"]=="http-node"
+        assert tool(base,"discover_nodes",{},headers=host)["nodes"][0]["node_ref"]=="http-node"
 
 
 {"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin}[mode]()

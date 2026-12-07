@@ -663,9 +663,11 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
         ready: None,
         proceed: None,
     };
-    assert!(f.authority()
+    assert!(
+        f.authority()
             .claim(&identity(), &grants(), &b, "scope-1", &p, "message", "t")
-            .unwrap());
+            .unwrap()
+    );
     assert!(matches!(
         f.authority()
             .handoff(

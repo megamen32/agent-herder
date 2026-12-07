@@ -565,7 +565,7 @@ for line in sys.stdin:
 
 #[test]
 fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Write};
     let f = Fixture::new();
     let p = codex_fixture_profile(&f, "fake-thread");
     fs::write(&f.profile, p.to_string()).unwrap();
@@ -1007,17 +1007,6 @@ fn launch_recovery_owner_with_config(
     input.flush().unwrap();
     let mut line = String::new();
     output.read_line(&mut line).unwrap();
-    if line.is_empty() {
-        let status = child.try_wait().unwrap();
-        let mut stderr = String::new();
-        child
-            .stderr
-            .take()
-            .unwrap()
-            .read_to_string(&mut stderr)
-            .unwrap();
-        panic!("owner exited before tools/list: status={status:?}, stderr={stderr}");
-    }
     let initialized: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(initialized["result"]["tools"].is_array(), "{initialized}");
     child.stdout = Some(output.into_inner());
@@ -1163,6 +1152,7 @@ fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_jso
         "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
         "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
         "ahap_base_url":format!("http://127.0.0.1:{}", port.trim()),
+        "ahap_env":{"AHAP_OPENCODE_PASSWORD":"fixture-only"},
         "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":"ses_Interrupted"}
     }}).to_string()).unwrap();
 

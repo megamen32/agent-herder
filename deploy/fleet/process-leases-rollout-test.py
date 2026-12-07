@@ -32,15 +32,19 @@ candidate = rollout.candidate
 
 
 def tools_schema(process=True):
-    values = ["create"]
-    if process:
-        values += ["process_completion", "reconcile_process", "cancel_execution", "timer", "session_completion", "wait_status"]
-    return [
-        {"name": "automation", "inputSchema": {"oneOf": [{"const": value} for value in values]}},
-        {"name": "resource", "inputSchema": {"properties": {"action": {"enum": ["claim", "bind"] if process else ["claim"]}}}},
-        {"name": "session", "inputSchema": {"properties": {"action": {"enum": ["resolve"] if process else ["list"]}}}},
-        {"name": "deliver", "inputSchema": {"properties": {"action": {"enum": ["receipt"] if process else ["session"]}}}},
+    tools = [
+        {"name": "automation_create", "inputSchema": {"properties": {"kind": {"const": "process_completion"}}}},
+        {"name": "resource_bind", "inputSchema": {"properties": {"execution_ref": {"type": "string"}}}},
     ]
+    if process:
+        tools.extend([
+            {"name": "automation_reconcile_process", "inputSchema": {"properties": {"rule_ref": {"type": "string"}}}},
+            {"name": "automation_cancel_execution", "inputSchema": {"properties": {"request_key": {"type": "string"}}}},
+            {"name": "automation_wait_status", "inputSchema": {"properties": {"native_session_id": {"type": "string"}}}},
+            {"name": "session_resolve", "inputSchema": {"properties": {"native_session_id": {"type": "string"}}}},
+            {"name": "deliver_receipt", "inputSchema": {"properties": {"request_key": {"type": "string"}}}},
+        ])
+    return tools
 
 
 class CoordinatorContracts(unittest.TestCase):

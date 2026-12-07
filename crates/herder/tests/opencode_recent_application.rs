@@ -197,7 +197,7 @@ async fn native_recent_wire_enforces_acl_and_instance() {
     let mut lines = BufReader::new(read).lines();
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"caller":"forged"});
     for (id, target) in [(1, "opaque-a"), (2, "opaque-b")] {
-        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"recent","session_ref":target}}});
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_recent","arguments":{"session_ref":target}}});
         write
             .write_all(format!("{request}\n").as_bytes())
             .await

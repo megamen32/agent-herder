@@ -119,8 +119,8 @@ impl Client {
 
     fn create(&mut self, instance: &str, key: &str) -> String {
         let accepted = self.call(
-            "create",
-            json!({"action":"create","instance_ref":instance,
+            "session_create",
+            json!({"instance_ref":instance,
             "prompt":"unique test prompt","settings":{"reasoningEffort":"low"},"request_key":key}),
             false,
         );
@@ -144,11 +144,7 @@ impl Client {
     }
 
     fn messages(&mut self, session: &str, error: bool) -> Value {
-        self.call(
-            "session",
-            json!({"action":"messages","session_ref":session}),
-            error,
-        )
+        self.call("session_messages", json!({"session_ref":session}), error)
     }
 }
 
@@ -189,7 +185,7 @@ fn quota_transport_error_and_timeout_allow_create_and_deliver() {
             }
         });
         let mut c = Client::open_configured(&f, None, None, Some(address));
-        let quotas = c.call("discover", json!({"action":"model_quotas"}), false);
+        let quotas = c.call("discover_model_quotas", json!({}), false);
         drop(done);
         assert!(
             listener.join().unwrap(),
@@ -204,7 +200,7 @@ fn quota_transport_error_and_timeout_allow_create_and_deliver() {
         assert_eq!(mm["state"], "unknown");
         assert_eq!(mm["error_class"], reason);
         let session = c.create("codex-test", "create-after-quota");
-        let task=c.call("deliver",json!({"action":"session","session_ref":session,"mode":"start","request_key":"deliver-after-quota","message":"continue"}),false);
+        let task=c.call("deliver_message",json!({"session_ref":session,"mode":"start","request_key":"deliver-after-quota","message":"continue"}),false);
         let receipt = c.call(
             "compat_task",
             json!({"action":"get","task_ref":task["task_ref"]}),
@@ -231,36 +227,23 @@ fn claude_stdio_connector_contract() {
     let mut client = Client::open(&a, log);
     let listing = client.request("tools/list", json!({}));
     let tools = listing["tools"].as_array().unwrap();
-    let expected = [
-        "discover",
-        "sessions",
-        "session",
-        "create",
-        "deliver",
-        "resume",
-        "stop",
-        "search",
-        "watch",
-        "export",
-        "automation",
-        "resource",
-        "configure",
-        "permission",
-        "human_request",
-        "compat_task",
-    ];
+    let expected: BTreeSet<_> = herder::mcp::catalog::TOOL_NAMES
+        .iter()
+        .copied()
+        .chain(["compat_task"])
+        .collect();
     let mut names = BTreeSet::new();
     for tool in tools {
         assert!(names.insert(tool["name"].as_str().unwrap()));
         assert_eq!(tool["inputSchema"]["type"], "object");
         jsonschema::validator_for(&tool["inputSchema"]).unwrap();
     }
-    assert_eq!(names, expected.into_iter().collect());
-    let nodes = client.call("discover", json!({"action":"nodes"}), false);
+    assert_eq!(names, expected);
+    let nodes = client.call("discover_nodes", json!({}), false);
     assert_eq!(nodes["nodes"][0]["node_ref"], "local");
     let inventory = client.call(
-        "sessions",
-        json!({"action":"inventory","node_ref":"local","instance_ref":"codex-test"}),
+        "session_inventory",
+        json!({"node_ref":"local","instance_ref":"codex-test"}),
         false,
     );
     assert_eq!(
@@ -274,8 +257,8 @@ fn claude_stdio_connector_contract() {
     };
     let before = counts();
     let denied = client.call(
-        "deliver",
-        json!({"action":"session","mode":"queue","session_ref":"missing",
+        "deliver_message",
+        json!({"mode":"queue","session_ref":"missing",
         "message":"never send","request_key":"missing"}),
         true,
     );
@@ -285,7 +268,7 @@ fn claude_stdio_connector_contract() {
     );
     assert_eq!(counts(), before);
     assert!(!a.root.join("sent").exists());
-    let quotas = client.call("discover", json!({"action":"model_quotas"}), false);
+    let quotas = client.call("discover_model_quotas", json!({}), false);
     assert!(
         quotas["providers"]
             .as_array()
@@ -294,18 +277,18 @@ fn claude_stdio_connector_contract() {
             .all(|q| q["state"] == "unknown")
     );
     let own = client.create("codex-test", "a-create");
-    let list = client.call("sessions", json!({"action":"list"}), false);
+    let list = client.call("session_list", json!({}), false);
     assert_eq!(list["sessions"][0]["session_ref"], own);
     assert_eq!(
         client.messages(&own, false)["page"]["messages"][0]["text"],
         "unique test prompt"
     );
     let deliver = |client: &mut Client, key: &str, explicit: Option<&str>| {
-        let mut args = json!({"action":"session","session_ref":own,"message":"edit","mode":"start","request_key":key});
+        let mut args = json!({"session_ref":own,"message":"edit","mode":"start","request_key":key});
         if let Some(effort) = explicit {
             args["settings"] = json!({"reasoningEffort":effort});
         }
-        let handle = client.call("deliver", args, false);
+        let handle = client.call("deliver_message", args, false);
         let task = client.call(
             "compat_task",
             json!({"action":"get","task_ref":handle["task_ref"]}),
@@ -334,13 +317,13 @@ fn claude_stdio_connector_contract() {
         "medium"
     );
     let settings = |effort: &str| {
-        json!({"action":"set_session","session_ref":own,
+        json!({"session_ref":own,
         "settings":{"model":"fixture","reasoningEffort":effort,"serviceTier":"normal"}})
     };
-    let updated = client.call("configure", settings("low"), false);
+    let updated = client.call("session_set_settings", settings("low"), false);
     assert_eq!(updated["message"], "applies from the next turn");
     assert_eq!(updated["observed"], settings("low")["settings"]);
-    let rejected = client.call("configure", settings("extreme"), true);
+    let rejected = client.call("session_set_settings", settings("extreme"), true);
     assert_eq!(rejected["code"], "unsupported_effort");
     assert_eq!(rejected["allowed"], json!(["low", "medium"]));
     let trace = fs::read_to_string(a.root.join("native-trace")).unwrap();
@@ -418,7 +401,7 @@ fn transcript_digest_over_stdio() {
     let bytes = records.map(|r| r.to_string() + "\n").concat();
     fs::write(directory.join("fixture.jsonl"), &bytes).unwrap();
     let args = json!({"sessionId":"fake-thread","maxTokens":512,"query":"ПРОВЕРКА"});
-    let result = client.call("export", args.clone(), false);
+    let result = client.call("session_export", args.clone(), false);
     let handle = &result["handle"];
     let path = std::path::Path::new(handle["path"].as_str().unwrap());
     assert_eq!(
@@ -440,10 +423,10 @@ fn transcript_digest_over_stdio() {
     assert!(result.get("bytes_base64").is_none());
     assert!(!result.to_string().contains(&"x".repeat(512)));
     let stamp = fs::metadata(path).unwrap().modified().unwrap();
-    assert_eq!(client.call("export", args, false), result);
+    assert_eq!(client.call("session_export", args, false), result);
     assert_eq!(stamp, fs::metadata(path).unwrap().modified().unwrap());
     let refused = client.call(
-        "export",
+        "session_export",
         json!({"sessionId":"fake-thread","inline":true}),
         true,
     );
@@ -467,7 +450,7 @@ fn transcript_digest_over_stdio() {
     fs::rename(&archived, fixture.root.join("saved-transcripts")).unwrap();
     let outside = Fixture::new();
     std::os::unix::fs::symlink(&outside.root, &archived).unwrap();
-    let e = client.call("export", json!({"sessionId":"fake-thread"}), true);
+    let e = client.call("session_export", json!({"sessionId":"fake-thread"}), true);
     assert_eq!(e["code"], "archive_write_failed");
     assert!(!outside.root.join("codex").exists());
 }
@@ -494,7 +477,11 @@ fn export_resolves_peer_before_writing() {
     .unwrap();
     let peers = json!({"peer":[env!("CARGO_BIN_EXE_herder_native_stdio"),"--trusted-owner-profile",peer.profile]});
     let mut client = Client::open_with_peers(&home, None, Some(peers));
-    let v = client.call("export", json!({"sessionId":"remote-thread"}), false);
+    let v = client.call(
+        "session_export",
+        json!({"sessionId":"remote-thread"}),
+        false,
+    );
     assert_eq!(v["handle"]["host"], "peer");
     assert!(
         peer.root
@@ -502,17 +489,17 @@ fn export_resolves_peer_before_writing() {
             .is_file()
     );
     assert!(!home.root.join(".agent-herder/transcripts").exists());
-    let goal = json!({"action":"pin","sessionId":"remote-thread","goal":"Check peer result"});
-    let pins = client.call("watch", goal, false);
+    let goal = json!({"sessionId":"remote-thread","goal":"Check peer result"});
+    let pins = client.call("watch_pin", goal, false);
     assert_eq!(pins["pins"][0]["target"]["hostId"], "peer");
-    let status = client.call("watch", json!({"action":"status"}), false);
+    let status = client.call("watch_status", json!({}), false);
     assert_eq!(status["pins"][0]["state"], "idle", "{status}");
     assert_eq!(status["pins"][0]["lastResult"]["counts"]["messages"], 0);
 
     drop(client);
     let mut offline = Client::open_with_peers(&home, None, Some(json!({"peer":["/bin/false"]})));
     let e = offline.call(
-        "export",
+        "session_export",
         json!({"sessionId":"remote-thread","hostId":"peer"}),
         true,
     );
@@ -543,9 +530,9 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
         records.map(|v| v.to_string()).join("\n"),
     )
     .unwrap();
-    let pin = json!({"action":"pin","sessionId":"watch-thread","goal":"Inspect result","note":"worker A"});
-    let first = c.call("watch", pin.clone(), false);
-    assert_eq!(c.call("watch", pin, false), first);
+    let pin = json!({"sessionId":"watch-thread","goal":"Inspect result","note":"worker A"});
+    let first = c.call("watch_pin", pin.clone(), false);
+    assert_eq!(c.call("watch_pin", pin, false), first);
     let target = first["pins"][0]["target"].clone();
     let offline = json!({"hostId":"offline","harness":"codex","nativeSessionId":"away"});
     drop(c);
@@ -557,20 +544,20 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
     let peers = json!({"offline":[env!("CARGO_BIN_EXE_herder_native_stdio"),"--trusted-owner-profile",peer.profile]});
     let mut c = Client::open_with_peers(&a, None, Some(peers));
     c.call(
-        "watch",
-        json!({"action":"pin","target":offline,"goal":"check remote worker"}),
+        "watch_pin",
+        json!({"target":offline,"goal":"check remote worker"}),
         false,
     );
     // Host/harness knowledge is not ownership evidence. Only the exact locally
     // authorized session or a trusted configured peer route may be pinned.
     c.call(
-        "watch",
-        json!({"action":"pin","target":{"hostId":"local","harness":"codex","nativeSessionId":"foreign-session"},"goal":"spoofed host match"}),
+        "watch_pin",
+        json!({"target":{"hostId":"local","harness":"codex","nativeSessionId":"foreign-session"},"goal":"spoofed host match"}),
         true,
     );
     drop(c);
     let mut c = Client::open_with_peers(&a, None, Some(json!({"offline":["/bin/false"]})));
-    let status = c.call("watch", json!({"action":"status"}), false);
+    let status = c.call("watch_status", json!({}), false);
     assert_eq!(
         status["counts"],
         json!({"completed":1,"owner_unreachable":1}),
@@ -585,17 +572,13 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
     assert_eq!(status["pins"][0]["lastActivityAt"], 1793491260000_i64);
     assert_eq!(status["attention"], json!([0]));
     assert!(!a.root.join(".agent-herder/transcripts").exists());
-    c.call(
-        "watch",
-        json!({"action":"mark_reported","targets":[target]}),
-        false,
-    );
+    c.call("watch_mark_reported", json!({"targets":[target]}), false);
     assert_eq!(
-        c.call("watch", json!({"action":"status"}), false)["attention"],
+        c.call("watch_status", json!({}), false)["attention"],
         json!([])
     );
     assert_eq!(
-        c.call("watch", json!({"action":"list","list":"elsewhere"}), false)["pins"],
+        c.call("watch_list", json!({"list":"elsewhere"}), false)["pins"],
         json!([])
     );
     drop(c);
@@ -608,24 +591,20 @@ fn watchlist_stdio_owner_lifecycle_and_offline_peer() {
     fs::write(&b.profile, profile.to_string()).unwrap();
     let mut other = Client::open(&b, None);
     assert_eq!(
-        other.call("watch", json!({"action":"list"}), false)["pins"],
+        other.call("watch_list", json!({}), false)["pins"],
         json!([])
     );
-    other.call(
-        "watch",
-        json!({"action":"pin","target":target,"goal":"foreign"}),
-        true,
-    );
-    other.call("watch", json!({"action":"unpin","target":target}), false);
-    other.call("watch", json!({"action":"mark_reported"}), false);
+    other.call("watch_pin", json!({"target":target,"goal":"foreign"}), true);
+    other.call("watch_unpin", json!({"target":target}), false);
+    other.call("watch_mark_reported", json!({}), false);
     drop(other);
     let mut c = Client::open(&a, None);
-    let pins = c.call("watch", json!({"action":"list"}), false);
+    let pins = c.call("watch_list", json!({}), false);
     assert_eq!(pins["pins"].as_array().unwrap().len(), 2);
     assert!(pins["pins"][1]["lastReportedAt"].is_null());
-    c.call("watch", json!({"action":"unpin","target":target}), false);
+    c.call("watch_unpin", json!({"target":target}), false);
     assert_eq!(
-        c.call("watch", json!({"action":"unpin","target":offline}), false)["pins"],
+        c.call("watch_unpin", json!({"target":offline}), false)["pins"],
         json!([])
     );
 }
@@ -652,7 +631,7 @@ fn watch_automatically_tracks_children_of_the_trusted_caller() {
     }
     configure("child-two", Some("parent-a"));
     let mut parent_a = Client::open(&fixture, None);
-    let status = parent_a.call("watch", json!({"action":"status"}), false);
+    let status = parent_a.call("watch_status", json!({}), false);
     let ids: BTreeSet<_> = status["pins"]
         .as_array()
         .unwrap()
@@ -660,22 +639,22 @@ fn watch_automatically_tracks_children_of_the_trusted_caller() {
         .map(|row| row["target"]["nativeSessionId"].as_str().unwrap())
         .collect();
     assert_eq!(ids, BTreeSet::from(["child-one", "child-two"]), "{status}");
-    parent_a.call("watch", json!({"action":"mark_reported"}), false);
-    let listed = parent_a.call("sessions", json!({"action":"list","scope":"mine"}), false);
+    parent_a.call("watch_mark_reported", json!({}), false);
+    let listed = parent_a.call("session_list", json!({"scope":"mine"}), false);
     assert_eq!(listed["sessions"].as_array().unwrap().len(), 2, "{listed}");
     drop(parent_a);
 
     configure("child-two", Some("parent-b"));
     let mut parent_b = Client::open(&fixture, None);
     assert_eq!(
-        parent_b.call("watch", json!({"action":"status"}), false)["pins"],
+        parent_b.call("watch_status", json!({}), false)["pins"],
         json!([])
     );
     assert_eq!(
-        parent_b.call("sessions", json!({"action":"list"}), false)["sessions"],
+        parent_b.call("session_list", json!({}), false)["sessions"],
         json!([])
     );
-    let all = parent_b.call("sessions", json!({"action":"list","scope":"all"}), false);
+    let all = parent_b.call("session_list", json!({"scope":"all"}), false);
     assert_eq!(all["sessions"].as_array().unwrap().len(), 4, "{all}");
 }
 
@@ -724,10 +703,10 @@ fn real_rollout_status(expected: &str) {
     }
     let mut c = Client::open(&f, None);
     for (i, id) in ids.iter().enumerate() {
-        c.call("session",json!({"action":"register","instance_ref":"local-snapshot","native_session_id":id,"request_key":format!("example-{i}")}),false);
-        c.call("watch",json!({"action":"pin","sessionId":id,"goal":"Review local session","note":"Read-only rollout snapshot"}),false);
+        c.call("session_register",json!({"instance_ref":"local-snapshot","native_session_id":id,"request_key":format!("example-{i}")}),false);
+        c.call("watch_pin",json!({"sessionId":id,"goal":"Review local session","note":"Read-only rollout snapshot"}),false);
     }
-    let status = c.call("watch", json!({"action":"status"}), false);
+    let status = c.call("watch_status", json!({}), false);
     for row in status["pins"].as_array().unwrap() {
         if row["state"] == "unknown" {
             eprintln!(
@@ -747,11 +726,7 @@ fn real_rollout_status(expected: &str) {
             assert_eq!(row["failure"]["cause"], "model_unavailable");
             assert_eq!(row["failure"]["class"], "http_connection_failed");
         }
-        let session = c.call(
-            "session",
-            json!({"action":"status","session_ref":ids[0]}),
-            false,
-        );
+        let session = c.call("session_status", json!({"session_ref":ids[0]}), false);
         assert_eq!(session["failure"], status["pins"][0]["failure"]);
         assert_eq!(session["status"], "failed");
         if std::env::var_os("HERDER_WATCH_EXAMPLE_OCX_HOME").is_some() {
@@ -770,7 +745,7 @@ fn real_rollout_status(expected: &str) {
             )
             .unwrap();
         }
-        let quotas = c.call("discover", json!({"action":"model_quotas"}), false);
+        let quotas = c.call("discover_model_quotas", json!({}), false);
         assert_eq!(quotas["providers"].as_array().unwrap().len(), 3);
         assert_eq!(status["quotas"]["codex"]["state"], "unknown");
     }
