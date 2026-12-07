@@ -124,3 +124,21 @@ really searches), pick a clearer verb-first name and note it in the PR.
 - Saved workflows on server-100 that call `herder("sessions", ...)` etc.: rewrite to
   flat names before 2027-01-07 (the lead lists them with workflow_list/get after deploy).
 - GPT Admin hub: no herder-specific tool names (checked go-hub); nothing to change.
+
+## Part B: one adapter never takes down the core (incident 07.12 19:52 MSK)
+
+herder-http on server-100 crash-looped: `AHAP zcode startup failed: Initialization
+{ phase: "init", cause: Remote }`. In `crates/herder/src/bin/herder_native_stdio/owner_opencode.rs`
+(`AhapClient::open_bounded_startup` map_err) only `OutcomeUnknown | BeforeSend | Unavailable`
+causes become `owner_unavailable::AdapterStartupUnavailable`; every other cause is a
+fatal startup error for the whole process.
+
+Fix: ANY adapter startup/initialization failure (all `AhapError::Initialization` causes,
+and other owner start errors of one instance) degrades only that instance to
+unavailable. The core starts; that instance's calls answer a structured
+`adapter_unavailable` with the original cause text (so `discover_instances` /
+`session_status` show why), and the log has one line with harness, instance and cause.
+Check `owner_multi.rs` and the other owner start paths for the same pattern.
+Test: a unit/integration test where one owner fails init with `Remote` and the other
+owners still serve requests. Accept with `cargo check --bins` plus the dev-instance
+live check of AGENTS.md (a profile whose zcode runner fails init; core must answer).
