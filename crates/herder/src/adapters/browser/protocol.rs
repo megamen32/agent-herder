@@ -52,6 +52,8 @@ fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
     let transport = if config.extension.is_some() {
         "herder-extension"
+    } else if config.bezbrowser.is_some() {
+        "bezbrowser"
     } else {
         "direct-cdp"
     };
