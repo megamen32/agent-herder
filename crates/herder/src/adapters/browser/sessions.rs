@@ -149,6 +149,14 @@ mod tests {
             "new"
         );
     }
+
+    #[test]
+    fn uncertain_first_send_releases_the_previous_writer_before_replacement() {
+        let source = include_str!("sessions.rs");
+        assert!(source.contains(
+            "self.release_writer().await;\n                    self.writer = Some((remote, fresh));"
+        ));
+    }
 }
 
 fn session(
@@ -179,15 +187,6 @@ fn local_activity(draft: &Draft) -> BrowserActivity {
     } else {
         BrowserActivity::Unknown
     }
-}
-
-fn chatgpt_route(href: &Value) -> Option<String> {
-    let url = reqwest::Url::parse(href.as_str()?).ok()?;
-    if url.origin().ascii_serialization() != Provider::ChatGpt.origin() {
-        return None;
-    }
-    let route = url.path().strip_prefix("/c/")?;
-    valid_route(route).then(|| route.to_owned())
 }
 
 fn stored_error(error: std::io::Error) -> RpcError {
@@ -772,13 +771,15 @@ impl Sessions {
             }
             _ => {
                 if config.provider == Provider::ChatGpt
-                    && let Ok(href) = fresh.href().await
-                    && let Some(remote) = chatgpt_route(&href)
+                    && let Ok(Some(remote)) = fresh.first_send_route().await
+                    && valid_route(&remote)
                 {
                     let _ = self.drafts.uncertain_chatgpt(key, &remote);
+                    self.release_writer().await;
                     self.writer = Some((remote, fresh));
                     return Err(Unknown);
                 }
+                fresh.close_created().await;
                 let _ = self.drafts.uncertain(key);
                 Err(Unknown)
             }

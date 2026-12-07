@@ -296,6 +296,12 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (!request.cdpClick) button.click();
     return true;
   }
+  if (request.op === 'witness') {
+    if (!witness?.clicked || witness.target !== id || witness.scope !== request.scope ||
+        witness.interrupted || id !== null || !witness.route || !witness.complete ||
+        witness.known.has(witness.route) || location.pathname !== '/c/' + witness.route) return null;
+    return {route: witness.route};
+  }
   if (request.op !== 'receipt') fail('invalid');
   if (!witness?.clicked || witness.target !== id || witness.scope !== request.scope ||
       witness.ticket !== request.ticket || witness.interrupted) {

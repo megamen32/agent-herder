@@ -162,13 +162,6 @@ impl Page {
         }
     }
 
-    pub(super) async fn href(&mut self) -> Result<Value, RpcError> {
-        self.connection()
-            .href()
-            .await
-            .map_err(|_| RpcError::Unavailable)
-    }
-
     fn connection(&mut self) -> &mut PageConnection {
         match self {
             Self::ChatGpt(page) => page.connection_mut(),
@@ -288,6 +281,13 @@ impl Page {
                 .await
                 .map(|value| value.unwrap_or(Value::Null))
                 .map_err(|_| RpcError::Unavailable),
+        }
+    }
+
+    pub(super) async fn first_send_route(&mut self) -> Result<Option<String>, RpcError> {
+        match self {
+            Self::ChatGpt(page) => page.first_send_route().await.map_err(RpcError::from),
+            Self::Zai(_) => Ok(None),
         }
     }
 

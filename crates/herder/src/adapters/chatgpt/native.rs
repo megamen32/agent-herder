@@ -212,6 +212,23 @@ impl ChatGptReader {
         }
     }
 
+    pub(crate) async fn first_send_route(
+        &mut self,
+    ) -> Result<Option<String>, ChatGptReadError> {
+        let value = self.native("witness", json!({"id": Value::Null})).await?;
+        match value {
+            Value::Null => Ok(None),
+            Value::Object(object) => object
+                .get("route")
+                .and_then(Value::as_str)
+                .filter(|id| native_id(id))
+                .map(str::to_owned)
+                .map(Some)
+                .ok_or(ChatGptReadError::InvalidResponse),
+            _ => Err(ChatGptReadError::InvalidResponse),
+        }
+    }
+
     pub async fn read_attachment(
         &mut self,
         remote: &str,
@@ -456,5 +473,13 @@ mod tests {
         assert!(COMPOSER.contains("cdpInserted"));
         assert!(COMPOSER.contains("request.cdpClick"));
         assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
+    }
+
+    #[test]
+    fn uncertain_first_send_route_requires_a_new_complete_inventory_witness() {
+        assert!(COMPOSER.contains("request.op === 'witness'"));
+        assert!(COMPOSER.contains("witness.complete"));
+        assert!(COMPOSER.contains("witness.known.has(witness.route)"));
+        assert!(COMPOSER.contains("location.pathname !== '/c/' + witness.route"));
     }
 }
