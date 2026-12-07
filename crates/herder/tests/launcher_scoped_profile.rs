@@ -2725,10 +2725,10 @@ try:
  if compat:
   call(1,'initialize',{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'lazy-fixture','version':'1'}})
   p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
-  result=call(2,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
+  result=call(2,'tools/call',{'name':'discover_instances','arguments':{}})
  else:
   call(1,'server/discover',{'_meta':meta})
-  result=call(2,'tools/call',{'_meta':meta,'name':'discover','arguments':{'action':'instances'}})
+  result=call(2,'tools/call',{'_meta':meta,'name':'discover_instances','arguments':{}})
  assert len(result['structuredContent']['instances'])==1,result
 finally:
  p.stdin.close();p.wait(timeout=5)
@@ -2820,23 +2820,23 @@ try:
   assert 'result' in receive(time.monotonic()+5)
   p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n');p.stdin.flush()
  if sys.argv[4]=='inventory':
-  send(1,'tools/call',{'name':'sessions','arguments':{'action':'inventory','node_ref':'node','instance_ref':'isolation-0','limit':1}})
+  send(1,'tools/call',{'name':'session_inventory','arguments':{'node_ref':'node','instance_ref':'isolation-0','limit':1}})
   reply=receive(time.monotonic()+3)
   assert reply['result']['isError'] and reply['result']['structuredContent']['code']=='unsupported',reply
-  send(2,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
+  send(2,'tools/call',{'name':'discover_instances','arguments':{}})
   reply=receive(time.monotonic()+3);assert len(reply['result']['structuredContent']['instances'])==2,reply
   sys.exit(0)
  for i in range(2):
-  send(10+i,'tools/call',{'name':'session','arguments':{'action':'register','instance_ref':'isolation-'+str(i),'native_session_id':'fixture-session','request_key':'fixture-register'}})
+  send(10+i,'tools/call',{'name':'session_register','arguments':{'instance_ref':'isolation-'+str(i),'native_session_id':'fixture-session','request_key':'fixture-register'}})
   reply=receive(time.monotonic()+5);assert 'result' in reply and not reply['result'].get('isError'),reply
- send(1,'tools/call',{'name':'sessions','arguments':{'action':'list','node_ref':'node','instance_ref':'isolation-0'}})
+ send(1,'tools/call',{'name':'session_list','arguments':{'node_ref':'node','instance_ref':'isolation-0'}})
  entered=os.path.join(os.path.dirname(sys.argv[2]),'entered')
  deadline=time.monotonic()+5
  while not os.path.exists(entered):
   assert time.monotonic()<deadline,'inventory did not reach adapter'
   time.sleep(.01)
- send(2,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
- send(3,'tools/call',{'name':'sessions','arguments':{'action':'list','node_ref':'node','instance_ref':'isolation-1'}})
+ send(2,'tools/call',{'name':'discover_instances','arguments':{}})
+ send(3,'tools/call',{'name':'session_list','arguments':{'node_ref':'node','instance_ref':'isolation-1'}})
  deadline=time.monotonic()+2
  responses={}
  while len(responses)<2:
@@ -2847,7 +2847,7 @@ try:
  assert len(responses[3]['sessions'])==1,responses
  reply=receive(time.monotonic()+22)
  assert reply['id']==1 and reply['result']['isError'] and reply['result']['structuredContent']['code']=='owner_read_timeout',reply
- send(5,'tools/call',{'name':'sessions','arguments':{'action':'list','node_ref':'node'}})
+ send(5,'tools/call',{'name':'session_list','arguments':{'node_ref':'node'}})
  partial=receive(time.monotonic()+2)['result']['structuredContent']
  assert partial.get('complete') is False and len(partial['sessions'])==1,partial
  assert any(source.get('error',{}).get('code')=='owner_read_cooling_down' for source in partial['sources']),partial
@@ -2856,7 +2856,7 @@ try:
  while not os.path.exists(os.path.join(os.path.dirname(sys.argv[2]),'released')):
   assert time.monotonic()<deadline,'fixture adapter did not leave blocked RPC'
   time.sleep(.01)
- send(4,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
+ send(4,'tools/call',{'name':'discover_instances','arguments':{}})
  reply=receive(time.monotonic()+2);assert reply['id']==4 and len(reply['result']['structuredContent']['instances'])==2,reply
 finally:
  os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
@@ -2997,33 +2997,33 @@ try:
    if state=='Z':break
    assert time.monotonic()<deadline,'timed out adapter left its spawned child alive'
    time.sleep(.01)
- result=call('tools/call',{'name':'discover','arguments':{'action':'nodes'}})
+ result=call('tools/call',{'name':'discover_nodes','arguments':{}})
  assert result['structuredContent']['nodes']==[{'node_ref':'node'}],result
- result=call('tools/call',{'name':'discover','arguments':{'action':'instances'}})
+ result=call('tools/call',{'name':'discover_instances','arguments':{}})
  rows=result['structuredContent']['instances'];assert len(rows)==4,rows
  for i in range(2):
   row=next(row for row in rows if row['instance_ref']=='startup-'+str(i))
   assert row['availability']=='unavailable' and 'capabilities' not in row,row
- result=call('tools/call',{'name':'session','arguments':{'action':'register','instance_ref':'startup-2','native_session_id':'fixture-session','request_key':'healthy-register'}})
+ result=call('tools/call',{'name':'session_register','arguments':{'instance_ref':'startup-2','native_session_id':'fixture-session','request_key':'healthy-register'}})
  assert not result.get('isError'),result
- result=call('tools/call',{'name':'sessions','arguments':{'action':'list','instance_ref':'startup-2','node_ref':'node'}})
+ result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'startup-2','node_ref':'node'}})
  assert not result.get('isError') and len(result['structuredContent']['sessions'])==1,result
- result=call('tools/call',{'name':'sessions','arguments':{'action':'list'}})
+ result=call('tools/call',{'name':'session_list','arguments':{}})
  data=result['structuredContent']
  assert not result.get('isError') and len(data['sessions'])==1 and data['complete']==False,data
  assert sum('error' in source for source in data['sources'])==2,data
- result=call('tools/call',{'name':'session','arguments':{'action':'resolve','harness':'codex','native_session_id':'fixture-session','node_ref':'node'}})
+ result=call('tools/call',{'name':'session_resolve','arguments':{'harness':'codex','native_session_id':'fixture-session','node_ref':'node'}})
  assert not result.get('isError') and result['structuredContent']['owner']['instance_ref']=='startup-2',result
- result=call('tools/call',{'name':'create','arguments':{'action':'create','instance_ref':'startup-0','prompt':'must not be sent','request_key':'offline-once'}})
+ result=call('tools/call',{'name':'session_create','arguments':{'instance_ref':'startup-0','prompt':'must not be sent','request_key':'offline-once'}})
  assert result['isError'] and result['structuredContent']['code']=='owner_adapter_unavailable' and result['structuredContent']['effect']=='none',result
  with sqlite3.connect(json.load(open(sys.argv[3]))['database']) as db:
   assert db.execute('SELECT count(*) FROM intents').fetchone()[0]==0,'offline owner admitted an intent'
- result=call('tools/call',{'name':'discover','arguments':{'action':'instances'}})
+ result=call('tools/call',{'name':'discover_instances','arguments':{}})
  assert len(result['structuredContent']['instances'])==4,result
- result=call('tools/call',{'name':'session','arguments':{'action':'register','instance_ref':'startup-3','native_session_id':'other-session','request_key':'other-register'}})
+ result=call('tools/call',{'name':'session_register','arguments':{'instance_ref':'startup-3','native_session_id':'other-session','request_key':'other-register'}})
  assert not result.get('isError'),result
  open(os.path.join(os.path.dirname(sys.argv[6]),'fail-reads'),'w').close()
- result=call('tools/call',{'name':'sessions','arguments':{'action':'list'}})
+ result=call('tools/call',{'name':'session_list','arguments':{}})
  data=result['structuredContent']
  assert not result.get('isError') and len(data['sessions'])==1 and data['complete']==False,data
  failed=next(source for source in data['sources'] if source['instance_ref']=='startup-3')
@@ -4094,7 +4094,9 @@ def exercise(mode):
   assert reply['id']==seq,reply
   return reply
  def resource(args,seconds=3):
-  return call('tools/call',{'name':'resource','arguments':args},seconds)['result']
+  args=dict(args);action=args.pop('action')
+  name={'list':'resource_list','get':'resource_get','status':'resource_status','register':'resource_register','update':'resource_update','claim':'resource_claim','renew':'resource_renew','release':'resource_release','declare':'resource_declare','bind':'resource_bind','acquire':'resource_acquire','heartbeat':'resource_heartbeat','lease_release':'resource_lease_release','cancel':'resource_cancel'}[action]
+  return call('tools/call',{'name':name,'arguments':args},seconds)['result']
  def value(reply):
   assert not reply.get('isError'),reply
   return reply['structuredContent']
@@ -4110,7 +4112,7 @@ def exercise(mode):
    assert listing.get('isError'),listing
    return
   rows=value(listing)['resources'];assert len(rows)==1 and rows[0]['resource']['resource_ref']=='native-resource-slot',rows
-  discovered=value(call('tools/call',{'name':'discover','arguments':{'action':'instances'}})['result'])
+  discovered=value(call('tools/call',{'name':'discover_instances','arguments':{}})['result'])
   assert {r['instance_ref'] for r in discovered['instances']}=={'native-primary','ahap-secondary'},discovered
   acquired=value(resource({'action':'claim','resource_ref':'native-resource-slot','purpose':'isolated wire fixture','request_key':'native-resource-claim','expires_at':'2099-01-01T00:00:00Z'}))
   assert acquired['status']=='acquired',acquired

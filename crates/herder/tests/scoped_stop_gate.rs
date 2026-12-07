@@ -2152,7 +2152,7 @@ async fn mcp_stop_wire_holds_only_authorized_scoped_session() {
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":session,"request_key":"stop-key"}}});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_stop","arguments":{"session_ref":session,"request_key":"stop-key"}}});
         write
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -2349,7 +2349,17 @@ async fn mcp_read_wire_requires_read_grant_and_exact_scoped_mapping() {
         let (r, mut w) = tokio::io::split(client);
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":arguments}});
+        let name = match arguments["action"].as_str() {
+            Some("messages") => "session_messages",
+            Some("attachment") => "session_attachment",
+            other => panic!("unexpected read action: {other:?}"),
+        };
+        let mut arguments = arguments;
+        arguments
+            .as_object_mut()
+            .expect("read arguments are an object")
+            .remove("action");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":arguments}});
         w.write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
@@ -2495,7 +2505,7 @@ fn mcp_stop_wire_waits_for_inflight_handoff_then_commits_hold() {
             let task=tokio::spawn(async move {server.serve(io).await.unwrap().waiting().await.unwrap()});
             let (r,mut w)=tokio::io::split(client); let mut lines=BufReader::new(r).lines();
             let meta=json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"barrier","version":"1"}});
-            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":"issued","request_key":"stop-key"}}});
+            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_stop","arguments":{"session_ref":"issued","request_key":"stop-key"}}});
             w.write_all(format!("{request}\n").as_bytes()).await.unwrap(); sent_tx.send(()).unwrap();
             let response:Value=serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             result_tx.send(response).unwrap(); drop(w); drop(lines); task.await.unwrap();
@@ -3418,9 +3428,9 @@ async fn scoped_task_wire_returns_durable_terminal_states_and_messages() {
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
         let requests = [
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":"message","mode":"start","request_key":"k"}}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"k"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":"task-i"}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"issued"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"issued"}}}),
         ];
         for (index, req) in requests.iter().enumerate() {
             w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
@@ -3624,9 +3634,9 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let (r, mut w) = tokio::io::split(client);
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-        let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
+        let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
         let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-        let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
+        let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
         assert!(unsupported.get("error").is_none(), "{unsupported}");
         assert_eq!(
             unsupported["result"]["resultType"], "complete",
@@ -3661,7 +3671,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         );
         let replay = request(&mut w, &mut lines, call(4, "message")).await;
         assert_eq!(replay["result"]["taskId"], task_id, "{replay}");
-        let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"issued"}}})).await;
+        let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"issued"}}})).await;
         assert_eq!(
             read["result"]["structuredContent"]["page"]["messages"][0]["text"],
             "fixture-read"
@@ -3939,9 +3949,9 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
             let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
@@ -4064,7 +4074,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "confirmed"
                 );
             }
-            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
+            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
             assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
             let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
             let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
@@ -4088,7 +4098,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 if scenario == "unknown_create" { 0 } else { 1 }
             );
             if scenario != "unknown_create" {
-                let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"issued"}}})).await;
+                let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"issued"}}})).await;
                 assert_eq!(
                     read["result"]["structuredContent"]["page"]["messages"][0]["text"],
                     "fixture-read",
@@ -4528,7 +4538,7 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
             )))
     };
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-    let first=exchange(server(),vec![json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":"message","mode":"start","request_key":"direct-key"}}})]).await;
+    let first=exchange(server(),vec![json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"direct-key"}}})]).await;
     assert_eq!(first[0]["result"]["resultType"], "task", "{:?}", first);
     let task = first[0]["result"]["taskId"].as_str().unwrap().to_owned();
     let get = || json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task}});
@@ -4642,36 +4652,36 @@ async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     for (id, args, field, code) in [
         (
             1,
-            json!({"action":"create","instance_ref":"wrong","prompt":"secret-marker","request_key":"key"}),
+            json!({"instance_ref":"wrong","prompt":"secret-marker","request_key":"key"}),
             "instance_ref",
             "instance_mismatch",
         ),
         (
             2,
-            json!({"action":"create","instance_ref":"profile-ref","project_ref":"private-project","prompt":"secret-marker","request_key":"key"}),
+            json!({"instance_ref":"profile-ref","project_ref":"private-project","prompt":"secret-marker","request_key":"key"}),
             "project_ref",
             "project_unsupported",
         ),
         (
             3,
-            json!({"action":"create","instance_ref":"profile-ref","prompt":"","request_key":"key"}),
+            json!({"instance_ref":"profile-ref","prompt":"","request_key":"key"}),
             "prompt",
             "prompt_required",
         ),
         (
             4,
-            json!({"action":"create","instance_ref":"profile-ref","prompt":"secret-marker","request_key":""}),
+            json!({"instance_ref":"profile-ref","prompt":"secret-marker","request_key":""}),
             "request_key",
             "request_key_invalid",
         ),
         (
             5,
-            json!({"action":"create","instance_ref":"profile-ref","prompt":"secret-marker","request_key":"bad\nkey"}),
+            json!({"instance_ref":"profile-ref","prompt":"secret-marker","request_key":"bad\nkey"}),
             "request_key",
             "request_key_invalid",
         ),
     ] {
-        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":args}});
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":args}});
         w.write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
@@ -4708,7 +4718,7 @@ async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     let job = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
     let (r, mut w) = tokio::io::split(client);
     let mut lines = BufReader::new(r).lines();
-    let request = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"wrong","project_ref":"private-project","prompt":"secret-marker","request_key":""}}});
+    let request = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"wrong","project_ref":"private-project","prompt":"secret-marker","request_key":""}}});
     w.write_all(format!("{request}\n").as_bytes())
         .await
         .unwrap();
