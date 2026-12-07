@@ -108,11 +108,27 @@ impl Sessions {
             &config.home,
             config.provider.name(),
             &config.scope,
-            &config.endpoint,
+            config
+                .bezbrowser_namespace
+                .as_deref()
+                .unwrap_or(&config.endpoint),
             &config.identity.node_id,
             &config.identity.instance_id,
             &config.identity.browser_context_id,
         );
+        let drafts = if let Some(legacy_endpoint) = config.bezbrowser_legacy_namespace.as_deref() {
+            let legacy_binding = DraftStore::target_binding(
+                config.provider.name(),
+                &config.scope,
+                legacy_endpoint,
+                &config.identity.node_id,
+                &config.identity.instance_id,
+                &config.identity.browser_context_id,
+            );
+            drafts.with_legacy_target_binding(&legacy_binding)
+        } else {
+            drafts
+        };
         Ok(Self {
             anchor,
             drafts,
@@ -194,12 +210,26 @@ impl Sessions {
         if status == BrowserActivity::Unknown
             && let Some(target) = target.filter(|t| *t != self.anchor.target())
             && let Ok(mut page) = Page::attach(config, target).await
-            && page.on_route(config.provider, id).await?
         {
-            let observed = page.activity(id).await?;
-            self.release_writer().await;
-            self.writer = Some((id.to_owned(), page));
-            return Ok(observed);
+            match page.on_route(config.provider, id).await {
+                Ok(true) => {
+                    let observed = match page.activity(id).await {
+                        Ok(observed) => observed,
+                        Err(error) => {
+                            page.release().await;
+                            return Err(error);
+                        }
+                    };
+                    self.release_writer().await;
+                    self.writer = Some((id.to_owned(), page));
+                    return Ok(observed);
+                }
+                Ok(false) => page.release().await,
+                Err(error) => {
+                    page.release().await;
+                    return Err(error);
+                }
+            }
         }
         Ok(status)
     }
@@ -310,11 +340,20 @@ impl Sessions {
         let (remote, message) = match (draft.remote_id, draft.first_message) {
             (Some(remote), Some(message)) => (remote, message),
             (None, None) if matches!(draft.state, DraftState::Sending | DraftState::Uncertain) => {
-                let Page::Zai(mut page) = Page::attach(config, &attempt.target).await? else {
+                let mut page = Page::attach(config, &attempt.target).await?;
+                if !matches!(page, Page::Zai(_)) {
+                    page.release().await;
                     return Err(RpcError::Identity);
+                }
+                let submission = match &mut page {
+                    Page::Zai(reader) => reader
+                        .read_submission(None, &attempt.ticket)
+                        .await
+                        .map_err(RpcError::from),
+                    Page::ChatGpt(_) => unreachable!(),
                 };
-                let Some((remote, message)) = page.read_submission(None, &attempt.ticket).await?
-                else {
+                page.release().await;
+                let Some((remote, message)) = submission? else {
                     return Ok(json!([]));
                 };
                 self.drafts
@@ -414,11 +453,19 @@ impl Sessions {
         }
         if let Some(target) = saved_target.filter(|t| t != self.anchor.target())
             && let Ok(mut page) = Page::attach(config, &target).await
-            && page.on_route(config.provider, &remote).await?
         {
-            let result = page.cancel(&remote, input).await;
-            page.release().await;
-            return result;
+            match page.on_route(config.provider, &remote).await {
+                Ok(true) => {
+                    let result = page.cancel(&remote, input).await;
+                    page.release().await;
+                    return result;
+                }
+                Ok(false) => page.release().await,
+                Err(error) => {
+                    page.release().await;
+                    return Err(error);
+                }
+            }
         }
         if self.anchor.on_route(config.provider, &remote).await? {
             return self.anchor.cancel(&remote, input).await;
@@ -459,9 +506,15 @@ impl Sessions {
         let mut page = None;
         if let Some(target) = target.filter(|t| *t != self.anchor.target())
             && let Ok(mut attached) = Page::attach(config, target).await
-            && attached.on_route(config.provider, remote).await?
         {
-            page = Some(attached);
+            match attached.on_route(config.provider, remote).await {
+                Ok(true) => page = Some(attached),
+                Ok(false) => attached.release().await,
+                Err(error) => {
+                    attached.release().await;
+                    return Err(error);
+                }
+            }
         }
         let page = match page {
             Some(page) => page,
