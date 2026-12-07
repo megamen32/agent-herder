@@ -146,6 +146,10 @@ impl ChatGptReader {
                 return Err(ChatGptReadError::Cdp(error));
             }
         }
+        if let Err(error) = reader.verify_chat_mode().await {
+            reader.cdp.close_created_target().await;
+            return Err(error);
+        }
         if let Err(error) = reader.verify_account_pin().await {
             reader.cdp.close_created_target().await;
             return Err(error);
@@ -238,6 +242,15 @@ impl ChatGptReader {
             .await
             .map_err(ChatGptReadError::Cdp)?;
         check_chatgpt_scope(&result, &self.account_scope)
+    }
+
+    pub(crate) async fn verify_chat_mode(&mut self) -> Result<(), ChatGptReadError> {
+        let href = self.cdp.href().await.map_err(ChatGptReadError::Cdp)?;
+        if href.as_str().is_some_and(native::regular_chat_url) {
+            Ok(())
+        } else {
+            Err(ChatGptReadError::InvalidResponse)
+        }
     }
 
     pub(crate) fn connection_mut(&mut self) -> &mut PageConnection {

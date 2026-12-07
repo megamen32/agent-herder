@@ -212,7 +212,7 @@ impl PageConnection {
                     self.insert_text(ticket, text).await?;
                 }
                 let result = self.evaluate(&direct_expression()).await?;
-                if cdp_click {
+                if cdp_click && result.as_bool() == Some(true) {
                     self.dispatch_enter().await?;
                 }
                 Ok(result)
@@ -611,13 +611,23 @@ fn session_id(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
-    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        accept_async, connect_async,
+        tungstenite::{Message, client::IntoClientRequest},
+    };
 
     #[derive(Default)]
     struct FakeMcp {
         calls: Mutex<Vec<(String, Value)>>,
         drop_cdp: AtomicBool,
         fail_claim: bool,
+        false_click: bool,
     }
 
     impl BrowserMcp for FakeMcp {
@@ -650,7 +660,16 @@ mod tests {
                             .as_str()
                             .is_some_and(|expression| {
                                 expression.contains("__herderCdpInsertTextTicket")
-                            }) => Ok(json!({"result": {"value": true}})),
+                            }) =>
+                {
+                    Ok(json!({"result": {"value": true}}))
+                }
+                "browser_cdp"
+                    if args["method"] == "Runtime.evaluate"
+                        && args["params"]["expression"] == "click" =>
+                {
+                    Ok(json!({"result": {"value": !self.false_click}}))
+                }
                 "browser_cdp" => Ok(json!({"result": {"value": {
                     "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
                 }}})),
@@ -702,10 +721,12 @@ mod tests {
                 .count(),
             6
         );
-        assert!(calls
-            .iter()
-            .filter(|(tool, _)| tool == "browser_cdp")
-            .all(|(_, args)| args.get("sessionId").is_none()));
+        assert!(
+            calls
+                .iter()
+                .filter(|(tool, _)| tool == "browser_cdp")
+                .all(|(_, args)| args.get("sessionId").is_none())
+        );
     }
 
     #[tokio::test]
@@ -757,13 +778,9 @@ mod tests {
         .await
         .unwrap();
 
-        page.site(
-            "click",
-            json!({"cdpClick": true}),
-            || "click".into(),
-        )
-        .await
-        .unwrap();
+        page.site("click", json!({"cdpClick": true}), || "click".into())
+            .await
+            .unwrap();
 
         let calls = fake.calls.lock().unwrap();
         let enter = calls
@@ -775,6 +792,165 @@ mod tests {
         assert_eq!(enter.len(), 2);
         assert_eq!(enter[0].1["params"]["type"], "keyDown");
         assert_eq!(enter[1].1["params"]["type"], "keyUp");
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_click_does_not_dispatch_enter_when_composer_rejects() {
+        let fake = Arc::new(FakeMcp {
+            false_click: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+
+        page.site("click", json!({"cdpClick": true}), || "click".into())
+            .await
+            .unwrap();
+
+        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
+            tool == "browser_cdp" && args["method"] == "Input.dispatchKeyEvent"
+        }));
+    }
+
+    #[tokio::test]
+    async fn direct_and_extension_sites_never_issue_bezbrowser_cdp_commands() {
+        let direct_methods = Arc::new(Mutex::new(Vec::new()));
+        let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_address = direct_listener.local_addr().unwrap();
+        let direct_methods_for_server = Arc::clone(&direct_methods);
+        let direct_server = tokio::spawn(async move {
+            let (stream, _) = direct_listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            for _ in 0..3 {
+                let Some(Ok(Message::Text(frame))) = socket.next().await else {
+                    return;
+                };
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                direct_methods_for_server
+                    .lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap().to_owned());
+                let result = if request["method"] == "Target.getTargetInfo" {
+                    json!({"targetInfo":{"targetId":"target","browserContextId":"context"}})
+                } else {
+                    json!({"result":{"value":true}})
+                };
+                socket
+                    .send(Message::Text(
+                        json!({"id":request["id"],"result":result})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+        let direct_identity = CdpTargetIdentity {
+            node_id: "node".into(),
+            instance_id: "instance".into(),
+            browser_context_id: "context".into(),
+            target_id: "target".into(),
+        };
+        let direct = CdpConnection::connect_page_with_timeout(
+            &format!("ws://{direct_address}/devtools/page/target"),
+            direct_identity,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let mut direct = PageConnection::from(direct);
+        direct
+            .site("fill", json!({"cdpInput":true}), || "fill".into())
+            .await
+            .unwrap();
+        direct
+            .site("click", json!({"cdpClick":true}), || "click".into())
+            .await
+            .unwrap();
+        direct.close().await;
+        direct_server.await.unwrap();
+        assert_eq!(
+            direct_methods.lock().unwrap().as_slice(),
+            [
+                "Target.getTargetInfo",
+                "Runtime.evaluate",
+                "Runtime.evaluate"
+            ]
+        );
+
+        let token = "a".repeat(32);
+        let token_path =
+            std::env::temp_dir().join(format!("herder-extension-token-{}", std::process::id()));
+        let _ = std::fs::remove_file(&token_path);
+        std::fs::write(&token_path, &token).unwrap();
+        let extension_address = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let link = ExtensionLink::bind(extension_address, &token_path, "chatgpt")
+            .await
+            .unwrap();
+        let mut request = format!("ws://{extension_address}/browser-extension")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "Origin",
+            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .parse()
+                .unwrap(),
+        );
+        let (mut socket, _) = connect_async(request).await.unwrap();
+        socket
+            .send(Message::Text(
+                json!({"type":"hello","version":1,"provider":"chatgpt","token":token})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        assert!(socket.next().await.is_some());
+        let extension_calls = Arc::new(Mutex::new(Vec::new()));
+        let extension_calls_for_client = Arc::clone(&extension_calls);
+        let client = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Some(Ok(Message::Text(frame))) = socket.next().await else {
+                    return;
+                };
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                extension_calls_for_client
+                    .lock()
+                    .unwrap()
+                    .push(request["operation"].clone());
+                socket
+                    .send(Message::Text(
+                        json!({"id":request["id"],"ok":true,"result":true})
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut extension = PageConnection::anchor(link, identity());
+        extension
+            .site("fill", json!({"cdpInput":true}), || "fill".into())
+            .await
+            .unwrap();
+        extension
+            .site("click", json!({"cdpClick":true}), || "click".into())
+            .await
+            .unwrap();
+        client.await.unwrap();
+        let _ = std::fs::remove_file(token_path);
+        assert_eq!(extension_calls.lock().unwrap().as_slice(), ["site", "site"]);
     }
 
     #[tokio::test]
@@ -855,9 +1031,14 @@ mod tests {
             lease.expires_at = Instant::now();
         }
         page.close().await;
-        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
-            tool == "browser_tab_release" || args["action"] == "close"
-        }));
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, args)| { tool == "browser_tab_release" || args["action"] == "close" })
+        );
 
         let mut page = PageConnection::claim_bezbrowser(
             fake.clone(),
@@ -872,8 +1053,13 @@ mod tests {
             lease.expires_at = Instant::now();
         }
         page.close_created_target().await;
-        assert!(!fake.calls.lock().unwrap().iter().any(|(tool, args)| {
-            tool == "browser_tabs" && args["action"] == "close"
-        }));
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, args)| { tool == "browser_tabs" && args["action"] == "close" })
+        );
     }
 }

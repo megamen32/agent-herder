@@ -358,6 +358,33 @@ impl Page {
         }
     }
 
+    pub(super) async fn submit_first<F>(
+        &mut self,
+        text: &str,
+        files: &[BrowserAttachment],
+        input: &str,
+        arm_attempt: F,
+    ) -> Result<(String, String), BrowserSubmitError>
+    where
+        F: FnMut(&[String]) -> Result<(), BrowserSubmitError>,
+    {
+        match self {
+            Self::ChatGpt(page) => {
+                let mut arm_attempt = arm_attempt;
+                page.submit_guarded_with_attempt(
+                    None,
+                    text,
+                    files,
+                    None,
+                    Some(input),
+                    Some(&mut arm_attempt),
+                )
+                .await
+            }
+            Self::Zai(_) => Err(BrowserSubmitError::BeforeSend),
+        }
+    }
+
     pub(super) async fn cancel(&mut self, remote: &str, input: &str) -> Result<bool, RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.cancel_turn(remote, input).await?),

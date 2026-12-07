@@ -26,7 +26,8 @@ async function fixture(t, id = null) {
   const page = await context.newPage();
   const url = origin + (id ? '/c/' + id : '/');
   await context.route('**/*', route => route.request().url() === url
-    ? route.fulfill({contentType: 'text/html', body: '<form><textarea id="prompt-textarea"></textarea>' +
+    ? route.fulfill({contentType: 'text/html', body: '<button type="button" data-testid="mode-selector">Chat</button>' +
+        '<form><textarea id="prompt-textarea"></textarea>' +
         '<input type="file" hidden><button type="submit" data-testid="send-button">Send</button></form>'})
     : route.abort('blockedbyclient'));
   await page.goto(url);
@@ -106,6 +107,31 @@ test('first receipt rejects a scripted same-document navigation to an old exact 
   const receipt = await call('receipt', {before});
   assert.equal(receipt.error, 'preflight');
   assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('new chats pin regular Chat mode before the first send', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => {
+    const mode = document.querySelector('[data-testid="mode-selector"]');
+    mode.textContent = 'Work';
+    mode.onclick = () => {
+      const chat = document.createElement('button');
+      chat.textContent = 'Chat';
+      chat.onclick = () => { mode.textContent = 'Chat'; chat.remove(); };
+      document.body.append(chat);
+    };
+  });
+  assert.deepEqual((await call('baseline')).value, []);
+  assert.equal(await page.locator('[data-testid="mode-selector"]').innerText(), 'Chat');
+});
+
+test('a mode change after baseline refuses the send before click', async t => {
+  const {page, call} = await fixture(t, 'old');
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  await page.locator('[data-testid="mode-selector"]').evaluate(mode => { mode.textContent = 'Work'; });
+  assert.equal((await call('click')).value, false);
+  assert.equal(await page.evaluate(() => clicks), 0);
 });
 
 test('a newly published conversation confirms its own native user ID', async t => {

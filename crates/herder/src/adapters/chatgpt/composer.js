@@ -1,4 +1,4 @@
-async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, sameAccount, fail}) {
+async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -101,6 +101,39 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const [button] = candidates;
     return {editor, form, button: button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null};
   };
+  const modeControl = () => {
+    const buttons = [...document.querySelectorAll('button')].filter(visible);
+    return buttons.find(button => {
+      const label = (button.getAttribute('aria-label') || '').trim();
+      const testid = button.getAttribute('data-testid') || '';
+      const text = (button.innerText || '').trim();
+      return /mode/i.test(label) || /mode/i.test(testid) || /^(Chat|Work|Чат|Работа)$/i.test(text);
+    });
+  };
+  const modeName = () => {
+    const button = modeControl();
+    if (!button) return null;
+    const label = (button.getAttribute('aria-label') || '').trim();
+    const text = (button.innerText || '').trim();
+    const value = `${label} ${text}`;
+    if (/\bWork\b|Работа/i.test(value)) return 'work';
+    if (/\bChat\b|Чат/i.test(value)) return 'chat';
+    return null;
+  };
+  const ensureChatMode = async pin => {
+    const current = modeName();
+    if (current === 'chat') return true;
+    if (current !== 'work' || !pin) return false;
+    const control = modeControl();
+    control.click();
+    await pause(100);
+    const chat = [...document.querySelectorAll('button,[role="menuitem"]')].find(element =>
+      visible(element) && /^(Chat|Чат)$/i.test((element.innerText || element.getAttribute('aria-label') || '').trim()));
+    if (!chat) return false;
+    chat.click();
+    await pause(100);
+    return modeName() === 'chat';
+  };
   // Keep the ordered user IDs even for messages that have no visible text.
   // A changed branch must not turn a previously sent duplicate into a receipt.
   const userTail = async (target, expected = null) => {
@@ -155,6 +188,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
+    if (!await ensureChatMode(target === null)) fail('preflight');
     if (recovery && !await recoveryMatches()) fail('preflight');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await inventory() : null;
@@ -234,7 +268,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       }
     }
     const {editor, button, form} = controls(id);
-    if (!prepared(editor) || !witness.expected || !button || draft(editor) !== text) return false;
+    if (!prepared(editor) || !witness.expected || !button || draft(editor) !== text || !await ensureChatMode(false)) return false;
     const expected = staged(form, witness.batch);
     if (!expected || expected.some((f, i) => witness.expected[i].id && witness.expected[i].id !== f.id)) return false;
     witness.expected = expected;
