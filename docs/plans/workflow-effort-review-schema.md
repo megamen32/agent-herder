@@ -126,3 +126,29 @@ thread may still be running there. Cause: `dispatch_agent` names a session per j
 - Tests: retry after `Codex turn reported an error` reuses session_ref and sends the continuation,
   not the prompt; route step with another model creates a new session and interrupts the old one;
   a child with recent activity past `timeoutMs` is not failed; `maxMs` still fails it.
+
+### 5a. Error classes and retry policy (owner, 2026-12-07)
+
+Pure fn `classify(error) -> transient | quota | permanent`:
+- transient: 429 rate limit, 500/502/503/504, overloaded / at capacity, network reset, timeout of a
+  transport call, `Codex turn reported an error` without a quota marker. Default: retry FOREVER in the
+  same session (continuation, see 5), exponential backoff with full jitter, base 10 s, cap 5 min.
+  `status` shows `{retrying: class, attempt, next_at, last_error}`.
+- quota: usage limit / quota exhausted / plan window used up. Switch to the next route step only if
+  one is declared; otherwise wait until the reset time when the error gives it, else back off at the cap.
+- permanent: invalid_request, empty prompt, auth refused, model not found, schema of the request
+  invalid. Fail the attempt at once, no retries (today an empty prompt burned 6 retries in 100 s).
+- `retries` in a route step becomes an optional cap for transient errors (default: unlimited).
+
+### 5b. Concurrency per model
+
+- Herder semaphore per (instance, model), default 8 slots, configurable. Slots = active workflow
+  child turns herder knows of. Codex subagents are invisible, so AIMD: on 429 halve the model's
+  limit (min 1), on each success +1 up to the configured max. A waiting ask shows `queued_for_slot`.
+
+### 5c. ask() must return the turn's final answer
+
+Reported: ask() resolved with an intermediate assistant message, so review ran extra rounds.
+The completion reader must resolve only on turn completion (turn/completed) and take the final
+answer of that turn (the last agent message after the last tool call), never an earlier commentary
+message. Test: a turn with commentary, tool call, final message resolves with the final message.
