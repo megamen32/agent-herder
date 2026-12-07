@@ -709,15 +709,42 @@ impl DraftStore {
         native_message: &str,
         target_id: &str,
     ) -> io::Result<()> {
-        self.update(
-            id,
+        let (provider, dir, guard) = self.directory(false)?;
+        guard.lock()?;
+        let record = read_record(&dir, provider, id)?;
+        let binding = record
+            .zai_attempt
+            .as_ref()
+            .map(|attempt| attempt.binding.as_str())
+            .filter(|binding| {
+                *binding == self.target_binding
+                    || self.legacy_target_binding.as_deref() == Some(*binding)
+            })
+            .unwrap_or(&self.target_binding)
+            .to_owned();
+        if record.state == DraftState::Admitted
+            && record.zai_attempt.is_some()
+            && record.raw_remote(provider) == Some(remote)
+            && record
+                .native_input_message_id
+                .as_deref()
+                .or(record.native_message_id.as_deref())
+                == Some(native_message)
+            && record.target_id.as_deref() == Some(target_id)
+            && record.target_binding.as_deref() == Some(binding.as_str())
+        {
+            return Ok(());
+        }
+        let updated = record.transition(
+            provider,
             Transition::Confirm {
                 remote,
                 message: native_message,
                 target: target_id,
-                binding: &self.target_binding,
+                binding: &binding,
             },
-        )
+        )?;
+        save(&dir, &guard, &updated)
     }
 }
 
@@ -994,6 +1021,14 @@ mod tests {
         let restored = migrated.get(&id).unwrap();
         assert_eq!(restored.target_id.as_deref(), Some("tab"));
         assert!(restored.zai_attempt.unwrap().matches(key));
+
+        let recovery = old.create("recover me").unwrap().id;
+        old.begin(&recovery).unwrap();
+        old.arm_zai(&recovery, key, "tab", &new_uuid().unwrap())
+            .unwrap();
+        old.uncertain(&recovery).unwrap();
+        migrated.bind(&recovery, REMOTE, MESSAGE, "tab").unwrap();
+        assert_eq!(migrated.get(&recovery).unwrap().state, DraftState::Admitted);
 
         let without_legacy = home.scoped(
             "zai",

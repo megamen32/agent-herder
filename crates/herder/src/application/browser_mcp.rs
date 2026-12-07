@@ -298,15 +298,15 @@ impl PersistentStdioBrowserMcp {
             }),
             deadline,
         )?;
+        let response = receive_response(&session.responses, 1, deadline)?;
+        if response.get("error").is_some() || response.get("result").is_none() {
+            return Err(ParentSinkError::unknown("browser_chat_unreachable"));
+        }
         write_json(
             &mut session.stdin,
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
             deadline,
         )?;
-        let response = receive_response(&session.responses, 1, deadline)?;
-        if response.get("error").is_some() || response.get("result").is_none() {
-            return Err(ParentSinkError::unknown("browser_chat_unreachable"));
-        }
         Ok(session)
     }
 }
@@ -467,6 +467,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(mcp.call("second", json!({})).unwrap()["ok"], true);
         let _ = std::fs::remove_file(script);
+    }
+
+    #[test]
+    fn failed_initialize_does_not_receive_initialized_notification() {
+        let root = std::env::temp_dir().join(format!(
+            "herder-bezbrowser-init-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let script = root.join("server.sh");
+        let marker = root.join("initialized");
+        let source = "while IFS= read -r line; do case \"$line\" in *'\"method\":\"initialize\"'*) printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-1,\"message\":\"rejected\"}}' ;; *'\"method\":\"notifications/initialized\"'*) printf initialized > '".to_owned()
+            + &marker.to_string_lossy()
+            + "' ;; esac; done\n";
+        std::fs::write(&script, source).unwrap();
+        let mcp = PersistentStdioBrowserMcp::new(
+            vec!["sh".into(), script.to_string_lossy().into_owned()],
+            "test-client".into(),
+        );
+
+        assert_eq!(
+            mcp.call("never", json!({})).unwrap_err().code,
+            "browser_chat_unreachable"
+        );
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

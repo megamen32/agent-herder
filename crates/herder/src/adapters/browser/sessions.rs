@@ -340,11 +340,20 @@ impl Sessions {
         let (remote, message) = match (draft.remote_id, draft.first_message) {
             (Some(remote), Some(message)) => (remote, message),
             (None, None) if matches!(draft.state, DraftState::Sending | DraftState::Uncertain) => {
-                let Page::Zai(mut page) = Page::attach(config, &attempt.target).await? else {
+                let mut page = Page::attach(config, &attempt.target).await?;
+                if !matches!(page, Page::Zai(_)) {
+                    page.release().await;
                     return Err(RpcError::Identity);
+                }
+                let submission = match &mut page {
+                    Page::Zai(reader) => reader
+                        .read_submission(None, &attempt.ticket)
+                        .await
+                        .map_err(RpcError::from),
+                    Page::ChatGpt(_) => unreachable!(),
                 };
-                let Some((remote, message)) = page.read_submission(None, &attempt.ticket).await?
-                else {
+                page.release().await;
+                let Some((remote, message)) = submission? else {
                     return Ok(json!([]));
                 };
                 self.drafts

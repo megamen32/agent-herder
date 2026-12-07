@@ -393,3 +393,15 @@ impl ChatGptReader {
         .unwrap_or(Err(Unknown))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::COMPOSER;
+
+    #[test]
+    fn navigation_witness_lives_through_receipt_and_is_aborted_afterwards() {
+        assert!(COMPOSER.contains("witness.navigation"));
+        assert!(COMPOSER.contains("navigation?.abort"));
+        assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
+    }
+}
