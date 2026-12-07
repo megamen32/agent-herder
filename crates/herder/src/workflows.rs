@@ -431,6 +431,19 @@ pub fn validate_source(source: &str) -> io::Result<()> {
     compile_workflow(source).map(|_| ())
 }
 
+pub fn take_unseen_completion(
+    seen: &mut BTreeMap<String, String>,
+    session_id: &str,
+    message_id: &str,
+    text: Option<String>,
+) -> Option<String> {
+    if seen.get(session_id).is_some_and(|last| last == message_id) {
+        return None;
+    }
+    seen.insert(session_id.to_owned(), message_id.to_owned());
+    text
+}
+
 const WORKFLOW_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
 /// Normalize a workflow effort at the host boundary so every adapter sees a
@@ -3050,6 +3063,9 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
     mode === "full" && step.effort == null ? { ...step, effort: "high" } : step
   );
   const askOne = async part => {
+    if (mode === "full" && part.truncated) {
+      throw new Error(`full review input is truncated for ${part.files.map(file => file.path).join(", ")}`);
+    }
     const result = await ask<any>(
       `Review ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
       { schema: schema ?? globalThis.REVIEW_SCHEMA, route: reviewRoute }
@@ -3064,7 +3080,7 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
   const parts = [];
   for (const file of diff.files) {
     const part = await git({ op: "diff", path, base, head, files: [file.path], max_bytes: 120000, full: mode === "full" });
-    parts.push({ files: [file], diff: part.diff });
+    parts.push({ files: [file], diff: part.diff, truncated: part.truncated });
   }
   return mergeReviews(await Promise.all(parts.map(askOne)));
 };
@@ -4886,6 +4902,38 @@ mod tests {
     }
 
     #[test]
+    fn completion_reader_does_not_repeat_the_same_assistant_message() {
+        let mut seen = BTreeMap::new();
+        assert_eq!(
+            take_unseen_completion(
+                &mut seen,
+                "session",
+                "answer-1",
+                Some(r#"{"wrong":true}"#.into()),
+            ),
+            Some(r#"{"wrong":true}"#.into())
+        );
+        assert_eq!(
+            take_unseen_completion(
+                &mut seen,
+                "session",
+                "answer-1",
+                Some(r#"{"wrong":true}"#.into()),
+            ),
+            None
+        );
+        assert_eq!(
+            take_unseen_completion(
+                &mut seen,
+                "session",
+                "answer-2",
+                Some(r#"{"ok":true}"#.into()),
+            ),
+            Some(r#"{"ok":true}"#.into())
+        );
+    }
+
+    #[test]
     fn review_schema_is_available_to_workflows() {
         assert_eq!(
             run_step(
@@ -4916,6 +4964,40 @@ mod tests {
                     }
                 }
             }))
+        );
+    }
+
+    #[test]
+    fn full_review_refuses_a_truncated_file() {
+        let report = json!({
+            "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "partial",
+            "truncated": true,
+            "omitted": ["large.rs"]
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report.clone(),
+            },
+        );
+        journal.insert(
+            "1:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let result = run_step(
+            "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe', mode: 'full' }); }",
+            &journal,
+            &Value::Null,
+        );
+        assert!(
+            matches!(result, StepResult::Failed(ref error) if error.contains("full review input is truncated")),
+            "{result:?}"
         );
     }
 

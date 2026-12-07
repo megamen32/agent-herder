@@ -6,7 +6,7 @@ use herder::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
-        read::{CodexReader, QuotaConfigReader},
+        read::{CodexReader, NativeMessageRole, QuotaConfigReader},
     },
     application::automation_jobs::JobRegistry,
     application::{
@@ -49,6 +49,7 @@ use herder::{
 };
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -570,6 +571,7 @@ struct OwnerNativeReader {
 struct CodexWorkflowReader {
     control: Arc<Control>,
     messages: Arc<Mutex<CodexReader>>,
+    last_messages: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
@@ -598,14 +600,21 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         let page = messages
             .list_messages(native_session_id, None, 200)
             .map_err(|error| error.to_string())?;
-        Ok(page.data.into_iter().rev().find_map(|message| {
-            matches!(
-                message.role,
-                herder::adapters::codex::read::NativeMessageRole::Assistant
-            )
-            .then_some(message.text)
-            .flatten()
-        }))
+        let mut last_messages = self
+            .last_messages
+            .lock()
+            .map_err(|_| "Codex completion state unavailable".to_owned())?;
+        let Some(message) = page.data.into_iter().rev().find(|message| {
+            matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
+        }) else {
+            return Ok(None);
+        };
+        Ok(herder::workflows::take_unseen_completion(
+            &mut last_messages,
+            native_session_id,
+            &message.id,
+            message.text,
+        ))
     }
 }
 #[cfg(test)]
@@ -1458,6 +1467,7 @@ fn build_owner(
             reader: Arc::new(CodexWorkflowReader {
                 control: control.clone(),
                 messages: messages.clone(),
+                last_messages: Arc::new(Mutex::new(BTreeMap::new())),
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
