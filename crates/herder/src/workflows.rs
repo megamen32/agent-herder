@@ -130,6 +130,15 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   values rather than on anything external.
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
+// - `ask()` without an `instance` resolves against this workflow's instance catalog. A model
+//   available on another instance can therefore fail with `unsupported_model`; select the
+//   instance explicitly in a route step. A JSON answer is already parsed into an object, so
+//   string methods such as `.indexOf()` do not apply. For example:
+//     const answer = await ask("return JSON with an answer field", { route: [{
+//       instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4"
+//     }] });
+//     if (typeof answer === "object" && answer !== null) return answer.answer;
+//     return answer;
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
 //   times; compilation and the script itself have no time limit, so never loop forever.
 // Cancelling a run marks it cancelled and skips its remaining steps; it does not stop a child
@@ -3280,6 +3289,9 @@ mod tests {
             validate_source(reference).is_ok(),
             "reference must compile against the facade"
         );
+        assert!(reference.contains("instance: \"opencode-noticeplace-local\""));
+        assert!(reference.contains("typeof answer === \"object\""));
+        assert!(reference.contains(".indexOf()"));
         let run = application
             .call(
                 &principal(),
