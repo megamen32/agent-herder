@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -745,11 +746,42 @@ fn read_tab_memory(path: &Path) -> BTreeMap<String, u64> {
         .unwrap_or_default()
 }
 
+fn tab_memory_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".lock");
+    lock.into()
+}
+
+fn with_tab_memory_lock<T>(
+    path: &Path,
+    update: impl FnOnce(&mut BTreeMap<String, u64>) -> T,
+) -> Option<T> {
+    let lock_path = tab_memory_lock_path(path);
+    let _guard = match crate::process::storage::lock(&lock_path, true) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return None,
+        Err(error) => {
+            eprintln!(
+                "herder: browser chat tab memory lock {} unavailable: {error}",
+                lock_path.display()
+            );
+            return None;
+        }
+    };
+    let mut memory = read_tab_memory(path);
+    Some(update(&mut memory))
+}
+
+static TAB_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
 fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
     let staged = path.with_extension(format!(
-        "{}.{:?}.tmp",
+        "{}.{}.{}.tmp",
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("tabs"),
         std::process::id(),
-        std::thread::current().id()
+        TAB_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
     let written = serde_json::to_vec(memory)
         .ok()
@@ -761,6 +793,20 @@ fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
             path.display()
         );
     }
+}
+
+fn remembered_tab(path: &Path, key: &str) -> Option<u64> {
+    with_tab_memory_lock(path, |memory| memory.get(key).copied()).flatten()
+}
+
+fn remember_tab(path: &Path, key: String, tab: Option<u64>) {
+    let _ = with_tab_memory_lock(path, |memory| {
+        match tab {
+            Some(tab) => memory.insert(key, tab),
+            None => memory.remove(&key),
+        };
+        write_tab_memory(path, memory);
+    });
 }
 
 impl<M: BrowserMcp> BrowserChatSender<M> {
@@ -779,12 +825,10 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
         let route = route_for(&self.routes, session)
             .ok_or(ParentSinkError::unknown("browser_chat_no_route"))?;
         let key = tab_key(route);
-        let mut memory = self
+        let remembered = self
             .tab_file
             .as_deref()
-            .map(read_tab_memory)
-            .unwrap_or_default();
-        let remembered = memory.get(&key).copied();
+            .and_then(|path| remembered_tab(path, &key));
         let (tab, outcome) = deliver(
             &self.mcp,
             route,
@@ -794,11 +838,7 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
             &std::thread::sleep,
         );
         if let (Some(path), true) = (&self.tab_file, tab != remembered) {
-            match tab {
-                Some(tab) => memory.insert(key, tab),
-                None => memory.remove(&key),
-            };
-            write_tab_memory(path, &memory);
+            remember_tab(path, key, tab);
         }
         outcome
     }
@@ -858,6 +898,7 @@ impl CloudSessionSender for CloudCallbackSender {
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::sync::{Arc, Barrier, Mutex};
 
     fn route() -> ChatRoute {
         ChatRoute {
@@ -1107,6 +1148,44 @@ mod tests {
         }
     }
 
+    struct ConcurrentFake {
+        list_barrier: Barrier,
+        next_tab: Mutex<u64>,
+    }
+
+    impl ConcurrentFake {
+        fn new() -> Self {
+            Self {
+                list_barrier: Barrier::new(2),
+                next_tab: Mutex::new(9),
+            }
+        }
+    }
+
+    impl BrowserMcp for ConcurrentFake {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            match (tool, args["action"].as_str()) {
+                ("browser_tabs", Some("list")) => {
+                    self.list_barrier.wait();
+                    Ok(json!({"tabs": []}))
+                }
+                ("browser_tabs", Some("create")) => {
+                    let mut next_tab = self.next_tab.lock().unwrap();
+                    let tab_id = *next_tab;
+                    *next_tab += 1;
+                    Ok(json!({
+                        "tab":{"tabId":tab_id,"url":args["url"]},
+                        "lease":{"tabId":tab_id,"leaseId":format!("lease-{tab_id}")}
+                    }))
+                }
+                ("browser_evaluate", _) => Ok(json!({
+                    "result":{"value":{"found":true,"text":""}}
+                })),
+                _ => Ok(json!({"ok":true})),
+            }
+        }
+    }
+
     fn typed(calls: &[Value]) -> Vec<String> {
         calls
             .iter()
@@ -1285,6 +1364,60 @@ mod tests {
         assert_eq!(
             read_tab_memory(&file),
             BTreeMap::from([(tab_key(&route()), 9)])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_deliveries_merge_tab_memory_instead_of_losing_a_route() {
+        let dir = std::env::temp_dir().join(format!(
+            "herder-tabs-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("tabs.json");
+        let first = ChatRoute {
+            browser_id: "browser-a".into(),
+            url_prefix: "https://claude.ai/code/project/a".into(),
+            ..route()
+        };
+        let second = ChatRoute {
+            browser_id: "browser-b".into(),
+            url_prefix: "https://claude.ai/code/project/b".into(),
+            ..route()
+        };
+        let sender = Arc::new(BrowserChatSender {
+            mcp: ConcurrentFake::new(),
+            routes: BTreeMap::from([
+                ("session_a".to_owned(), first.clone()),
+                ("session_b".to_owned(), second.clone()),
+            ]),
+            tab_file: Some(file.clone()),
+        });
+
+        std::thread::scope(|scope| {
+            let first_sender = Arc::clone(&sender);
+            let first = scope.spawn(move || first_sender.send_message("session_a", "a", "a"));
+            let second_sender = Arc::clone(&sender);
+            let second = scope.spawn(move || second_sender.send_message("session_b", "b", "b"));
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+        });
+
+        let memory = read_tab_memory(&file);
+        assert_eq!(memory.len(), 2);
+        assert!(memory.contains_key(&tab_key(&first)));
+        assert!(memory.contains_key(&tab_key(&second)));
+        assert_eq!(
+            memory
+                .values()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            std::collections::BTreeSet::from([9, 10])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
