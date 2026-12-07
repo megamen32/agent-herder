@@ -71,7 +71,9 @@ pub(crate) fn load(path: &Path) -> Result<Binding, String> {
             })) as Arc<dyn BrowserMcp + Send + Sync>
         }
         _ => {
-            return Err("bezbrowser config needs stdio_command, or endpoint with token_file".into());
+            return Err(
+                "bezbrowser config needs stdio_command, or endpoint with token_file".into(),
+            );
         }
     };
     Ok(Binding {
@@ -145,7 +147,7 @@ impl PersistentStdioBrowserMcp {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| ParentSinkError::unknown("browser_chat_unreachable"))?;
-        let mut stdin = child
+        let stdin = child
             .stdin
             .take()
             .ok_or_else(|| ParentSinkError::unknown("browser_chat_unreachable"))?;
@@ -167,8 +169,15 @@ impl PersistentStdioBrowserMcp {
             }
             reader_eof.store(true, Ordering::Release);
         });
+        let mut session = StdioSession {
+            stdin,
+            responses: receive,
+            child,
+            next_id: 2,
+            eof,
+        };
         write_json(
-            &mut stdin,
+            &mut session.stdin,
             &json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -181,18 +190,11 @@ impl PersistentStdioBrowserMcp {
             }),
         )?;
         write_json(
-            &mut stdin,
+            &mut session.stdin,
             &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         )?;
-        let session = StdioSession {
-            stdin,
-            responses: receive,
-            child,
-            next_id: 2,
-            eof,
-        };
         let response = receive_response(&session.responses, 1)?;
-        if response.get("error").is_some() {
+        if response.get("error").is_some() || response.get("result").is_none() {
             return Err(ParentSinkError::unknown("browser_chat_unreachable"));
         }
         Ok(session)

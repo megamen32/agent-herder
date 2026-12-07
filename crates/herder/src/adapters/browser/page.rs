@@ -162,18 +162,7 @@ impl PageConnection {
                 link.call("site", json!({"tab":tab,"op":operation,"params":params}))
                     .await
             }
-            Self::Bezbrowser { .. } => {
-                self.command(
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": direct_expression(),
-                        "awaitPromise": true,
-                        "returnByValue": true,
-                        "userGesture": false,
-                    }),
-                )
-                .await
-            }
+            Self::Bezbrowser { .. } => self.evaluate(&direct_expression()).await,
         }
     }
 
@@ -282,7 +271,6 @@ impl PageConnection {
         }
     }
 
-    #[cfg(test)]
     pub(crate) async fn evaluate(&mut self, expression: &str) -> Result<Value, CdpError> {
         match self {
             Self::Direct(connection) => connection.evaluate(expression).await,
@@ -512,9 +500,11 @@ mod tests {
                 "browser_tabs" if args["action"] == "create" => Ok(json!({
                     "tab": {"tabId": 41}, "lease": {"leaseId": "lease-1"}, "sessionId": "session-1"
                 })),
-                "browser_tabs" if args["action"] == "list" => Ok(json!([{
-                    "id": 41, "url": "https://chatgpt.com/"
-                }])),
+                "browser_tabs" if args["action"] == "list" => Ok(json!({
+                    "browserId": "browser",
+                    "tabs": [{"tabId": 41, "url": "https://chatgpt.com/"}],
+                    "leases": []
+                })),
                 "browser_tab_claim" => Ok(json!({
                     "lease": {"leaseId": "lease-renewed"}, "sessionId": "session-1"
                 })),
@@ -554,6 +544,10 @@ mod tests {
             page.location().await.unwrap()["origin"],
             "https://chatgpt.com"
         );
+        assert_eq!(
+            page.evaluate("location.origin").await.unwrap()["origin"],
+            "https://chatgpt.com"
+        );
         assert_eq!(page.list_targets().await.unwrap().len(), 1);
         let calls = fake.calls.lock().unwrap();
         assert_eq!(calls[0].0, "browser_tabs");
@@ -563,7 +557,7 @@ mod tests {
                 .iter()
                 .filter(|(tool, _)| tool == "browser_cdp")
                 .count(),
-            1
+            2
         );
     }
 
