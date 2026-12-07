@@ -92,6 +92,29 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_recovery_requires_the_exact_attempt_input() {
+        let draft = Draft {
+            id: "draft:11111111-1111-4111-8111-111111111111".into(),
+            title: "test".into(),
+            state: DraftState::Uncertain,
+            remote_id: None,
+            target_id: None,
+            first_message: None,
+            zai_attempt: None,
+            chatgpt_attempt: Some(ChatGptAttempt {
+                input: "input-1".into(),
+                text: "same text".into(),
+                remote: Some("11111111-1111-4111-8111-111111111111".into()),
+                target: "bezbrowser-tab-1".into(),
+                boundary: vec!["before-message".into()],
+                binding: "a".repeat(64),
+            }),
+        };
+        assert!(Sessions::recovery_attempt(&draft, "input-1").is_some());
+        assert!(Sessions::recovery_attempt(&draft, "input-2").is_none());
+    }
+
+    #[test]
     fn chatgpt_recovery_rejects_historical_duplicate_by_boundary() {
         let rows = json!([
             {"id":"old","role":"user","text":"same"},

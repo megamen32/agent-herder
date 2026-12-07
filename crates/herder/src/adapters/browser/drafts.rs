@@ -71,7 +71,7 @@ pub(super) struct ChatGptAttempt {
     pub(super) remote: Option<String>,
     pub(super) target: String,
     pub(super) boundary: Vec<String>,
-    binding: String,
+    pub(super) binding: String,
 }
 
 enum Transition<'a> {

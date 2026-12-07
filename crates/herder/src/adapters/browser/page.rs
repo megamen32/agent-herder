@@ -884,6 +884,15 @@ mod tests {
                 "Runtime.evaluate"
             ]
         );
+        assert!(direct_methods.lock().unwrap().iter().all(|method| {
+            !method.starts_with("Input.")
+                && !matches!(
+                    method.as_str(),
+                    "Emulation.setFocusEmulationEnabled"
+                        | "Page.setWebLifecycleState"
+                        | "Emulation.setIdleOverride"
+                )
+        }));
 
         let token = "a".repeat(32);
         let token_path =
@@ -951,6 +960,16 @@ mod tests {
         client.await.unwrap();
         let _ = std::fs::remove_file(token_path);
         assert_eq!(extension_calls.lock().unwrap().as_slice(), ["site", "site"]);
+        assert!(extension_calls.lock().unwrap().iter().all(|operation| {
+            !matches!(
+                operation.as_str(),
+                Some("Input.insertText")
+                    | Some("Input.dispatchKeyEvent")
+                    | Some("Emulation.setFocusEmulationEnabled")
+                    | Some("Page.setWebLifecycleState")
+                    | Some("Emulation.setIdleOverride")
+            )
+        }));
     }
 
     #[tokio::test]
