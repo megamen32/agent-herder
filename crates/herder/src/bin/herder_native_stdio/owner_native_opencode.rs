@@ -890,6 +890,7 @@ pub async fn build(
         policy,
         instance,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
     })
 }
 

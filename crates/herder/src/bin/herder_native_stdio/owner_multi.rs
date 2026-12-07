@@ -82,6 +82,13 @@ fn unavailable() -> ErrorData {
 fn denied(code: &str) -> CallToolResponse {
     CallToolResult::structured_error(json!({"code":code,"effect":"none"})).into()
 }
+fn denied_with_reason(code: &str, reason: Option<&str>) -> CallToolResponse {
+    let mut value = json!({"code":code,"effect":"none"});
+    if let Some(reason) = reason {
+        value["reason"] = json!(reason);
+    }
+    CallToolResult::structured_error(value).into()
+}
 pub(super) fn canonical_host_id(value: &str) -> &str {
     match value {
         "104.bezrabotnyi.com" | "remote-ssh-discovered:104.bezrabotnyi.com" => {
@@ -174,7 +181,12 @@ impl MultiOwner {
             .iter()
             .any(|binding| !binding.adapter_available)
         {
-            return Ok(denied("owner_adapter_unavailable"));
+            let reason = self
+                .bindings
+                .iter()
+                .find(|binding| !binding.adapter_available)
+                .and_then(|binding| binding.startup_reason.as_deref());
+            return Ok(denied_with_reason("owner_adapter_unavailable", reason));
         }
         // A native ID is scoped to one owner profile. Probe only read paths;
         // every owner still applies its own exact ACL and authority checks.
@@ -338,10 +350,15 @@ impl MultiOwner {
                 return Ok(denied("session_unavailable"));
             };
             if !binding.adapter_available {
-                return Ok(CallToolResult::structured_error(
-                    json!({"code":"owner_adapter_unavailable","host":binding.instance.node.0}),
-                )
-                .into());
+                let mut value = json!({
+                    "code":"owner_adapter_unavailable",
+                    "host":binding.instance.node.0,
+                    "effect":"none"
+                });
+                if let Some(reason) = binding.startup_reason.as_deref() {
+                    value["reason"] = json!(reason);
+                }
+                return Ok(CallToolResult::structured_error(value).into());
             }
             return binding.server.call_tool(request, ctx).await;
         }

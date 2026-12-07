@@ -1263,6 +1263,7 @@ macro_rules! catalog {
         }
         pub fn dispatch(mut name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
             let mut input = input;
+            let flat_request = flat(name).is_some();
             if let Some(row) = flat(name) {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
                 if fields.contains_key("action") {
@@ -1298,7 +1299,7 @@ macro_rules! catalog {
                 let access = if coordination_is_read(name, &input) { Access::Read } else { Access::Mutate };
                 return Ok(Dispatched { request: Request::Coordination { name, arguments: input }, access });
             }
-            if name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed")) {
+            if !flat_request && (name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed"))) {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
                 fields.remove("scope");
                 let filters = serde_json::from_value(input).map_err(DispatchError::InvalidInput)?;
@@ -1318,7 +1319,7 @@ macro_rules! catalog {
                 other => other,
             };
             if name == "export" && input.get("action").is_none() && (input.get("sessionId").is_some() || input.get("session_ref").is_some()) { input["action"] = serde_json::json!("export"); }
-            if name == "search" && input["action"] == "search" && input.get("mode").is_some() {
+            if !flat_request && name == "search" && input["action"] == "search" && input.get("mode").is_some() {
                 input["action"] = serde_json::json!("indexed");
                 if let Some(project) = input.as_object_mut().unwrap().remove("project_ref") { input["project"] = project; }
             }
@@ -2110,6 +2111,13 @@ struct CoordinationOwnershipRead {
 #[derive(JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[allow(dead_code)]
+struct CoordinationOwnershipClaim {
+    question_id: String,
+    reader_session_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
 struct CoordinationOwnershipAnswer {
     question_id: String,
     answerer_session_id: String,
@@ -2237,8 +2245,11 @@ fn coordination_schema(name: &str) -> Option<serde_json::Value> {
         "coordination_note_update" | "coordination_note_delete" => {
             serde_json::to_value(schemars::schema_for!(CoordinationNoteEdit)).ok()?
         }
-        "coordination_ownership_read" | "coordination_ownership_claim" => {
+        "coordination_ownership_read" => {
             serde_json::to_value(schemars::schema_for!(CoordinationOwnershipRead)).ok()?
+        }
+        "coordination_ownership_claim" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipClaim)).ok()?
         }
         "coordination_ownership_answer" => {
             serde_json::to_value(schemars::schema_for!(CoordinationOwnershipAnswer)).ok()?
@@ -2749,6 +2760,27 @@ mod tests {
                 assert_eq!(parsed.access, Access::Read);
             }
         }
+    }
+
+    #[test]
+    fn flat_search_sessions_rejects_indexed_compatibility_fields() {
+        assert!(matches!(
+            dispatch("search_sessions", json!({"query":"q", "mode":"hybrid"})),
+            Err(DispatchError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn ownership_claim_schema_requires_question_id() {
+        let schema = coordination_schema("coordination_ownership_claim").unwrap();
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("questionId"))
+        );
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(!validator.is_valid(&json!({"readerSessionId":"reader"})));
     }
 
     #[test]

@@ -17,15 +17,25 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
+pub fn is_interactive(request: &CallToolRequestParams) -> bool {
+    let input = Value::Object(request.arguments.clone().unwrap_or_default());
+    matches!(
+        request.name.as_ref(),
+        "human_request" | "human_request_resolve_interactive"
+    ) && crate::mcp::catalog::routed_action(request.name.as_ref(), &input).as_deref()
+        == Some("resolve_interactive")
+}
+
 /// A continuation can carry only the answer reference for the exact authorized request.
 pub fn accept_input(request: &mut CallToolRequestParams) -> Result<(), ErrorData> {
     if request.input_responses.is_none() && request.request_state.is_none() {
         return Ok(());
     }
     let invalid = || ErrorData::invalid_params("invalid human request continuation", None);
+    let interactive = is_interactive(request);
     let args = request.arguments.as_mut().ok_or_else(invalid)?;
-    if request.name != "human_request_resolve_interactive"
-        || args.contains_key("action")
+    if !interactive
+        || (request.name != "human_request" && args.contains_key("action"))
         || args.contains_key("resolution_ref")
     {
         return Err(invalid());
@@ -148,4 +158,36 @@ pub async fn notice_answer(
             .ok_or("answer_binding_mismatch")?
             .to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::{CallToolRequestParams, InputResponses};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn interactive_continuation_accepts_legacy_and_flat_names() {
+        for name in ["human_request", "human_request_resolve_interactive"] {
+            let mut arguments =
+                serde_json::Map::from_iter([("request_id".into(), json!("request-1"))]);
+            if name == "human_request" {
+                arguments.insert("action".into(), json!("resolve_interactive"));
+            }
+            let mut request = CallToolRequestParams::new(name)
+                .with_arguments(arguments)
+                .with_request_state("request-1")
+                .with_input_responses(InputResponses::from(BTreeMap::from([(
+                    "resolution".into(),
+                    json!({"action":"accept","content":{"resolution_ref":"ref-1"}}),
+                )])));
+            assert!(is_interactive(&request));
+            accept_input(&mut request).unwrap();
+            assert_eq!(
+                request.arguments.as_ref().unwrap()["resolution_ref"],
+                "ref-1"
+            );
+        }
+    }
 }

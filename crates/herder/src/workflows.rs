@@ -1371,7 +1371,9 @@ impl WorkflowApplication {
                 let Some(arguments) = call.args["args"].as_object() else {
                     return Err("herder args must be an object".to_owned());
                 };
-                let dispatched = match catalog::dispatch(tool, Value::Object(arguments.clone())) {
+                let input = Value::Object(arguments.clone());
+                let deprecated = catalog::legacy_deprecation(tool, &input);
+                let dispatched = match catalog::dispatch(tool, input) {
                     Ok(dispatched) => dispatched,
                     Err(catalog::DispatchError::InvalidInput(error)) => {
                         return Err(format!("herder {tool} read is not valid: {error}"));
@@ -1406,7 +1408,13 @@ impl WorkflowApplication {
                         .unwrap_or("refused");
                     return Err(format!("herder {tool} was refused: {code}"));
                 }
-                Ok(result.structured_content.unwrap_or(Value::Null))
+                let mut value = result.structured_content.unwrap_or(Value::Null);
+                if let Some(deprecated) = deprecated
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("deprecated".into(), deprecated);
+                }
+                Ok(value)
             }
             _ => Err("unsupported immediate workflow call".into()),
         }
@@ -3712,6 +3720,9 @@ mod tests {
                             other => panic!("unexpected status read {other}"),
                         }
                     }
+                    catalog::Request::Search(catalog::Search::Search { .. }) => {
+                        Some(CallToolResult::structured(json!({"hits":[]})))
+                    }
                     other => panic!("unexpected read {other:?}"),
                 }
             })
@@ -3844,6 +3855,13 @@ mod tests {
                 .len(),
             7
         );
+        let legacy = read(json!({
+            "tool": "search",
+            "args": {"action":"search", "query":"q"}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(legacy["deprecated"]["use"], "search_sessions");
 
         // A script cannot reach a mutation through herder() either.
         let job = application

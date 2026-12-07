@@ -685,6 +685,7 @@ pub struct BoundOwner {
     pub policy: Arc<OwnerPolicy>,
     pub instance: InstanceRef,
     pub caller_session: Option<DeliveryPeer>,
+    pub(super) startup_reason: Option<String>,
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
@@ -1078,6 +1079,7 @@ pub fn build_with_registry(
         source,
         identity,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
     })
 }
 

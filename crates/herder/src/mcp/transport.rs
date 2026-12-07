@@ -502,7 +502,7 @@ impl ServerHandler for NativeServer {
         check_metadata(&ctx)?;
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
-        let interactive = request.name == "human_request_resolve_interactive"
+        let interactive = crate::application::human_request::is_interactive(&request)
             && ctx
                 .client_capabilities()
                 .and_then(|c| c.elicitation)

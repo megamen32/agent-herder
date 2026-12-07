@@ -258,7 +258,7 @@ pub(super) fn build_with_reason(
         policy: policy.clone(),
         waits: waits.clone(),
         refuse,
-        reason,
+        reason: reason.clone(),
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
@@ -278,5 +278,6 @@ pub(super) fn build_with_reason(
         policy,
         instance,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: Some(reason.clone()),
     })
 }

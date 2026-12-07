@@ -925,6 +925,70 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
 }
 
 #[test]
+fn native_codex_startup_failure_keeps_core_available() {
+    use std::io::Write;
+
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    let fake = PathBuf::from(
+        profile["owner"]["ahap_env"]["AHAP_CODEX_BIN"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
+import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if r.get('method') == 'initialize':
+  print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'native remote startup failure'}}),flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&f.profile, profile.to_string()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"native-startup-test","version":"1"}},
+            "name":"discover_instances","arguments":{}
+        }
+    });
+    writeln!(input, "{request}").unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        response["result"]["structuredContent"]["instances"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("native remote startup failure")
+    );
+}
+
+#[test]
 fn native_codex_owner_recovers_the_same_thread_once_after_restart() {
     exercise_codex_owner_recovery(CodexHandoff::Cohort);
 }
@@ -3004,6 +3068,7 @@ try:
  for i in range(2):
   row=next(row for row in rows if row['instance_ref']=='startup-'+str(i))
   assert row['availability']=='unavailable' and 'capabilities' not in row,row
+  if sys.argv[2]=='remote' and i==0: assert 'cause: Remote' in row.get('reason',''),row
  result=call('tools/call',{'name':'session_register','arguments':{'instance_ref':'startup-2','native_session_id':'fixture-session','request_key':'healthy-register'}})
  assert not result.get('isError'),result
  result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'startup-2','node_ref':'node'}})
@@ -3016,6 +3081,7 @@ try:
  assert not result.get('isError') and result['structuredContent']['owner']['instance_ref']=='startup-2',result
  result=call('tools/call',{'name':'session_create','arguments':{'instance_ref':'startup-0','prompt':'must not be sent','request_key':'offline-once'}})
  assert result['isError'] and result['structuredContent']['code']=='owner_adapter_unavailable' and result['structuredContent']['effect']=='none',result
+ if sys.argv[2]=='remote': assert 'cause: Remote' in result['structuredContent'].get('reason',''),result
  with sqlite3.connect(json.load(open(sys.argv[3]))['database']) as db:
   assert db.execute('SELECT count(*) FROM intents').fetchone()[0]==0,'offline owner admitted an intent'
  result=call('tools/call',{'name':'discover_instances','arguments':{}})
@@ -3028,6 +3094,9 @@ try:
  assert not result.get('isError') and len(data['sessions'])==1 and data['complete']==False,data
  failed=next(source for source in data['sources'] if source['instance_ref']=='startup-3')
  assert failed['error']['code']=='source_unavailable',failed
+ if sys.argv[2]=='remote':
+  failed=next(source for source in data['sources'] if source['instance_ref']=='startup-0')
+  assert 'cause: Remote' in failed['error'].get('reason',''),failed
 finally:
  try:os.killpg(p.pid,signal.SIGKILL)
  except ProcessLookupError:pass
