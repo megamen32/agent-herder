@@ -251,6 +251,27 @@ two lenses via `step`, a confirmer `step` per finding (`deps: {finding}`), fixer
 tests via `run`, failing tail fed back to the same fixer (max 2 rounds), independent fix review,
 final `report` + `artifact`. It is also the acceptance test of A-E on a dev instance.
 
+E7. **Readable child session titles, always (owner 2026-12-07).** Today `dispatch_agent` names every
+child `wf_<job-id>_<key>` (`workflows.rs` ~1558, also ~2033) and Codex shows that as the thread
+title: the sidebar is a wall of `wf_job-<hash>`. The author must not have to ask for names.
+- Pure fn `child_title(workflow, ctx) -> String`, ctx = {agent name (E2), step path (B1, e.g.
+  `review#2`), phase (last `phase()`), route model, prompt}. Format:
+  `<workflow> · <agent or step or phase> [· #N]`, e.g. `do-review-ci · reviewer · #2`,
+  `grepmesh-redaction · dev`. Fallback when there is no agent/step/phase: the first line of the
+  prompt, words only, cut at a word boundary. Never a job id or hash. Max 60 chars; the workflow
+  name is shortened first so the meaningful tail fits a sidebar.
+- `#N` = occurrence of that agent/step in the run (B1 counter); retries in the same session keep
+  the title; a new session for a fallback model adds ` · <model family>`.
+- The title is sent as the create `name` (Codex `thread/name/set`, OpenCode/zcode title field).
+  Worker: check whether `Create::Named` uses `name` as an idempotency/dedup key; if so, keep the
+  old `wf_<run>_<key>` as the request key and pass the title separately. Run id and key stay
+  visible in `dispatch[key]` and herder `sessions` metadata, not in the title.
+- When the step/agent is known only after dispatch (phase changes), do not rename.
+- Tests: titles for agent, step in a loop, phase only, prompt fallback, long workflow name cut,
+  no `job-` substring ever.
+- Goes in PR A (small, no dependency on step/agents: uses phase + prompt fallback now; agent/step
+  names light up when B1/E2 land).
+
 Order: E3 and E5 are small and go with PR B; E1, E2, E4 form PR D after C (E2 after section 5 of
 the effort plan lands).
 
