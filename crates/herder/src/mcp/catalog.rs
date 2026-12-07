@@ -2275,10 +2275,10 @@ mod tests {
         if let Some(value) = schema.get("const") {
             return value.clone();
         }
-        if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-            if let Some(value) = values.iter().find(|value| !value.is_null()) {
-                return value.clone();
-            }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array)
+            && let Some(value) = values.iter().find(|value| !value.is_null())
+        {
+            return value.clone();
         }
         for key in ["oneOf", "anyOf"] {
             if let Some(branches) = schema.get(key).and_then(Value::as_array) {
