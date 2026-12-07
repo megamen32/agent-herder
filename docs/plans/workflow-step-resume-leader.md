@@ -193,6 +193,67 @@ recognise the question and keep the ask pending.
   with error `run_deadline_exceeded`. Default none.
 - CPU: A2. Default none.
 
+## E. Parity with the zcode demo workflow (owner 2026-12-07)
+
+Reference: the zcode demo (condensed in project files `plans/zcode-demo-workflow-summary.md`);
+herder workflows were originally copied from zcode. What herder has and what is missing:
+
+| zcode demo | herder today (main + effort branch) | Action |
+| --- | --- | --- |
+| `ask<T>(prompt)`, T = TS interface, JSDoc per field = schema | `ask(prompt, {schema})` with a hand-written JSON Schema (effort branch, section 3) | E1 |
+| `agent(name, persona)` reused across rounds, same session keeps context | `agent(harness, model).ask` = new session per call; section 5 continues a session only for retries | E2 |
+| `future(async () => ...)`, `Promise.all` | works already: un-awaited promises resolve on replay | example only |
+| `phase()`, `log()` | yes (`metadata.events`) | none |
+| `report(obj)` structured intermediate result | missing | E3 |
+| `world.run(cmd, args, {timeoutMs, output:{tail}})` -> `{exitCode, stdout, stderr}` | missing (only `mcp()` 30 s/64 KiB and read-only `git`) | E4 |
+| `artifact.markdown(id, md, {title, primary})` | missing | E5 |
+| researchers in `Promise.all`; one failure loses paid siblings | sibling results are journaled, but a failed run cannot be resumed | B2 (resume keeps siblings) |
+| confirmer agent per finding, then fixer, tests, fix loop | expressible | E6 example |
+
+E1. **`ask<T>()` from a TS type.** At `workflow save` the TypeScript driver already type-checks the
+source. Extend it: for every call `ask<T>(...)` / `s.ask<T>(...)` / `agentX.ask<T>(...)` with an
+explicit type argument, generate a JSON Schema of `T` with the checker (object, string, number,
+boolean, arrays, string-literal unions -> enum, optional -> not required, JSDoc of a property ->
+`description`, `additionalProperties:false`), and rewrite the emitted call to pass
+`{ schema: <generated> }` merged into its options (explicit `schema` wins). Unsupported types
+(generics, functions, index signatures) -> save error naming the field. Pure function in the driver;
+the engine sees an ordinary `schema` option. Tests: interface with JSDoc, enum union, optional,
+nested array of objects -> expected schema; unsupported type -> clear error.
+
+E2. **Named agents.** `const planner = agent("planner", { persona, route, effort })`;
+`planner.ask(...)` reuses one child session per (run, name): the first ask creates
+`wf_<run>_agent_<name>` with the persona as the first part of the first prompt; later asks deliver
+into the same session. Old `agent(harness, model)` signature keeps working (detected by the second
+argument being a string). `dispatch[key].agent = name`. Coordinate with section 5 (same reuse path
+as same-session retries). Tests: two asks of one named agent hit one session_ref; two names -> two
+sessions; resume keeps the agent's session.
+
+E3. **`report(value)`.** Journaled like `log`, event kind `report`; compact `status` shows the last
+report per run (`last_report`), full view lists all.
+
+E4. **`run(cmd, args, opts)` (world.run).** Executes a process on the herder host through the
+existing durable process executor (`wait kind=process mode=start` machinery: stable request key
+`wf-run:<run>:<key>`, survives restarts, never re-started blind after an unknown outcome).
+`opts: { cwd (required), env?, timeoutMs? (opt-in, default none), output?: { tail?: bytes (default
+16 KiB), head? } }`. Returns `{ exitCode, stdout, stderr, truncated }`; a non-zero exit is a value,
+not a throw. It is asynchronous like `ask` (the run waits in `Waiting`, the tick never blocks on it).
+Allowed `cwd` roots come from owner config (`workflow.run_roots`, default: the instance's workspace
+roots); outside -> error. Tests: echo, non-zero exit, tail truncation, restart while running
+resumes waiting instead of re-running.
+
+E5. **`artifact(id, content, { title, description?, kind: "markdown" | "json", primary? })`.**
+Stored in `result.artifacts[id]` (size guard: big content goes to a file under the run directory,
+status carries a path); `workflow status` lists `{id, title, bytes, primary}`; `workflow artifact
+{run_id, id}` returns the content. Publishing elsewhere stays the script's job via `mcp()`.
+
+E6. **Built-in example `example.review-confirm-fix`** (herder API, short): parallel reviewers with
+two lenses via `step`, a confirmer `step` per finding (`deps: {finding}`), fixer as a named agent,
+tests via `run`, failing tail fed back to the same fixer (max 2 rounds), independent fix review,
+final `report` + `artifact`. It is also the acceptance test of A-E on a dev instance.
+
+Order: E3 and E5 are small and go with PR B; E1, E2, E4 form PR D after C (E2 after section 5 of
+the effort plan lands).
+
 ## Order and gates
 
 1. Wait for `codex/workflow-effort-schema` to merge. Branch from main.
@@ -201,6 +262,7 @@ recognise the question and keep the ask pending.
    see the child turn stop.
 3. PR B (step + resume) on top of A. Live check: a 3-step workflow killed at step 3, resumed.
 4. PR C (leader). Live check: child question answered by a leader session on server-44.
-5. Full sol review of A+B+C, then deploy (dev-release.py, server-100), update `example.api`.
+5. PR D (E1, E2, E4, E6). Live check: run example.review-confirm-fix on a small repo.
+6. Full sol review of A-D, then deploy (dev-release.py, server-100), update `example.api`.
 
 Gate for every PR: `cargo check --bins`, `cargo clippy -D warnings`, `cargo test --lib` (AGENTS.md).
