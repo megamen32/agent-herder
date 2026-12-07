@@ -14,6 +14,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -204,7 +205,7 @@ impl NativeServer {
         self.call_application(application, request).await
     }
 
-    /// Effectful edge of `wait action=await`: repeat the pure probe until the
+    /// Effectful edge of `wait_await`: repeat the pure probe until the
     /// pure verdict ends it, the hold runs out, or the client cancels.
     async fn await_target(
         &self,
@@ -413,39 +414,38 @@ fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
     Ok(())
 }
 
-const WAIT_DESCRIPTION: &str = "register: herder wakes your session later; end your turn and do not poll. await (target session or workflow_run, timeout_ms ≤3h, default 55s): holds this call until the turn or run ends and returns its outcome; MCP-tasks clients (Claude Code via connector) run it in background and wake you, use it where herder cannot write into your session.";
-
 fn tools() -> Vec<Tool> {
     catalog::discovery()
         .into_iter()
         .map(|definition| {
-            Tool::new(
+            let mut tool = Tool::new(
                 definition.name,
-                match definition.name {
-                    "create" | "deliver" => format!("Herder {}. For Codex use settings with model, reasoningEffort or serviceTier on create or deliver.session. Explicit values win per field; otherwise keep current native settings. Task policy supplies missing fields. Read settingsDecision in the terminal delivery result. Create automatically attributes children to a known caller session. on_complete=none opts out of parent notifications.",definition.name),
-                    "configure" => "Change an existing Codex session with action=set_session, session_ref and settings containing model, reasoningEffort or serviceTier. Validates against the session model catalog, returns observed settings, and applies from the next turn without sending or interrupting a turn.".to_owned(),
-                    "discover" => "Discover nodes, instances, models and projects. model_quotas reads official GLM, MiniMax and Codex account plan windows, plus OpenCodex account-pool facts. Usage is per account, never per model: astra/sol/terra have no model windows. Unknown allowance is display-only.".into(),
-                    "session" => "Read or manage an owner-scoped session. Use status with session_ref for its last provider failure and model-interface quota breakdown.".into(),
-                    "watch" => "Report sessions created by the caller and optional owner-private pins. Use scope mine, tree or all on list/status. Use mark_reported to acknowledge results.".into(),
-                    "export" => "Export by sessionId. The owner archives the full native transcript. Read digest and handle, pass query for BM25-ranked excerpts, or maxTokens (512–8192, default 1500). Use hostId to disambiguate. Explicit inline=true supports up to 8192 source bytes.".to_owned(),
-                    "automation" => "Herder automation. For long commands use create with rule.kind=process_completion and existing resource claim bindings. After durable armed admission, end the agent turn; Herder renews leases and resumes the same session after completion. Inspect or reconcile the returned rule on an uncertain ACK. Do not poll with model turns, replay the command, or use HumanStop as sleep.".to_owned(),
-                    "wait" => WAIT_DESCRIPTION.to_owned(),
-                    "resource" => "FIFO rollout leases: acquire(resource_ref, holder=session ID, ttl=seconds), heartbeat, lease_release, cancel(queue_id), status. Each result identifies JSONL files ~/.herder/leases/<resource>.lease and .queue (HERDER_LEASE_DIR override). A queued session receives a grant callback. Canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
-                    "sessions" => "List registered sessions of one owner instance. Each row carries the same status and activity time as session status, title, model, cwd and the native parent thread. Optional parent filters by the sender's nativeSessionId. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them.".to_owned(),
-                    "workflow" => "Durable TypeScript workflow sandbox. save type-checks the source before accepting; actions: save, list, get, run, status, cancel, trigger. The sandbox API (agent, sleep, wait, mcp, git, herder, deliver, now, log, phase) is documented by the built-in reference: get with name example.api. Built-in examples: example.lead-branch-debt, example.lead-sessions-stalled. run returns {run_id, status}; read the outcome with status(run_id): run.result, run.error, run.metadata.events. The same name and args return the existing run instead of starting another.".to_owned(),
-                    "workflow_block" => "Reusable typed blocks composed into every workflow: save {name, signature, source}, list, get. Built-in: github.waitCI.".to_owned(),
-                    "job_list" => "List workflow jobs of one owner instance. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them. Durable background jobs support job_list (optional limit), job_get(jobId), and job_cancel(jobId). Workflow runs are read with workflow status(run_id).".to_owned(),
-                    "job_get" | "job_cancel" => "Durable background jobs of an owner instance: job_list (optional limit), job_get(jobId), job_cancel(jobId). Workflow runs are read with workflow status(run_id), not here.".to_owned(),
-                    _ => format!("Herder {} operation", definition.name),
-                },
+                definition.description,
                 definition
                     .input_schema
                     .as_object()
                     .expect("catalog schemas are objects")
                     .clone(),
-            )
+            );
+            tool.annotations = Some(ToolAnnotations::new().read_only(definition.read_only_hint));
+            tool
         })
         .collect()
+}
+
+fn deprecated_result(
+    mut result: CallToolResult,
+    deprecated: Option<serde_json::Value>,
+) -> CallToolResult {
+    if let Some(deprecated) = deprecated
+        && let Some(value) = result
+            .structured_content
+            .as_mut()
+            .and_then(|value| value.as_object_mut())
+    {
+        value.insert("deprecated".into(), deprecated);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -456,13 +456,19 @@ mod tests {
     fn wait_tool_description_requires_end_turn_without_polling() {
         let wait = tools()
             .into_iter()
-            .find(|tool| tool.name == "wait")
+            .find(|tool| tool.name == "wait_await")
             .expect("wait tool is advertised");
-        assert_eq!(
-            wait.description.as_deref(),
-            Some(super::WAIT_DESCRIPTION)
+        assert!(
+            wait.description
+                .as_deref()
+                .is_some_and(|text| text.contains("background"))
         );
-        assert!(super::WAIT_DESCRIPTION.contains("do not poll"));
+        assert_eq!(
+            wait.annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint),
+            Some(true)
+        );
     }
 }
 
@@ -496,17 +502,23 @@ impl ServerHandler for NativeServer {
         check_metadata(&ctx)?;
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
-        let interactive = request.name == "human_request"
-            && request.arguments.as_ref().and_then(|a| a.get("action"))
-                == Some(&json!("resolve_interactive"))
+        let interactive = request.name == "human_request_resolve_interactive"
             && ctx
                 .client_capabilities()
                 .and_then(|c| c.elicitation)
                 .is_some_and(|e| e.form.is_some());
-        let input = crate::mcp::await_turn::normalize_arguments(
-            &request.name,
-            Value::Object(request.arguments.unwrap_or_default()),
-        );
+        let raw_input = Value::Object(request.arguments.clone().unwrap_or_default());
+        let deprecated = catalog::legacy_deprecation(&request.name, &raw_input);
+        if let Some(deprecated) = &deprecated {
+            eprintln!(
+                "deprecated herder MCP tool caller={:?} tool={} use={} removed_after={}",
+                self.identity.caller(),
+                request.name,
+                deprecated["use"].as_str().unwrap_or("unknown"),
+                deprecated["removed_after"].as_str().unwrap_or("unknown")
+            );
+        }
+        let input = crate::mcp::await_turn::normalize_arguments(&request.name, raw_input);
         let parsed = match catalog::dispatch(&request.name, input) {
             Ok(parsed) => parsed,
             Err(catalog::DispatchError::UnknownTool) => {
@@ -517,6 +529,7 @@ impl ServerHandler for NativeServer {
             Err(error) => {
                 let detail = match error {
                     catalog::DispatchError::InvalidInput(error) => error.to_string(),
+                    catalog::DispatchError::InvalidArguments(message) => message,
                     _ => "unclassified action".to_owned(),
                 };
                 return Ok(CallToolResult::structured_error(json!({
@@ -528,31 +541,33 @@ impl ServerHandler for NativeServer {
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
-        )
-            && let Err(error) = self.identity.require_self(None) {
-                let (code, message) = match error {
-                    IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
-                    IdentityError::SelfBindingRequired => (
-                        "self_binding_required",
-                        "verified self-session binding required",
-                    ),
-                    IdentityError::SelfBindingMismatch => (
-                        "self_binding_mismatch",
-                        "self-session binding does not match caller",
-                    ),
-                };
-                return Ok(CallToolResult::structured_error(
-                    json!({"code":code, "effect":"none", "message":message}),
-                )
-                .into());
-            }
-        if let (Some(application), catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms })) =
-            (&self.application, &parsed.request)
+        ) && let Err(error) = self.identity.require_self(None)
         {
-            return Ok(self
+            let (code, message) = match error {
+                IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
+                IdentityError::SelfBindingRequired => (
+                    "self_binding_required",
+                    "verified self-session binding required",
+                ),
+                IdentityError::SelfBindingMismatch => (
+                    "self_binding_mismatch",
+                    "self-session binding does not match caller",
+                ),
+            };
+            return Ok(CallToolResult::structured_error(
+                json!({"code":code, "effect":"none", "message":message}),
+            )
+            .into());
+        }
+        if let (
+            Some(application),
+            catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms }),
+        ) = (&self.application, &parsed.request)
+        {
+            let result = self
                 .await_target(application, target, *timeout_ms, ctx.ct.cancelled())
-                .await
-                .into());
+                .await;
+            return Ok(deprecated_result(result, deprecated).into());
         }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
@@ -574,7 +589,7 @@ impl ServerHandler for NativeServer {
                 {
                     return Ok(crate::application::human_request::elicit(id)?.into());
                 }
-                return Ok(result.into());
+                return Ok(deprecated_result(result, deprecated).into());
             }
         }
         Ok(CallToolResult::structured_error(
@@ -638,7 +653,7 @@ mod wire_tests {
             mutation_timeout: Duration::from_secs(135),
             read_timeout: Duration::from_millis(20),
         }));
-        let read = || catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
+        let read = || catalog::dispatch("discover_projects", json!({})).unwrap();
         let started = std::time::Instant::now();
         let result = server.call_application(&app, read()).await.unwrap();
         assert_eq!(
@@ -659,10 +674,8 @@ mod wire_tests {
 
         tokio::time::sleep(Duration::from_millis(220)).await;
         let mutation = catalog::dispatch(
-            "stop",
-            json!({
-                "action":"stop","session_ref":"fixture","request_key":"fixture"
-            }),
+            "session_stop",
+            json!({"session_ref":"fixture","request_key":"fixture"}),
         )
         .unwrap();
         let result = server.call_application(&app, mutation).await.unwrap();
@@ -687,15 +700,13 @@ mod wire_tests {
             NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
         sibling.set_node_slots(node.clone());
         let mutation = catalog::dispatch(
-            "stop",
-            json!({
-                "action":"stop","session_ref":"fixture","request_key":"fixture"
-            }),
+            "session_stop",
+            json!({"session_ref":"fixture","request_key":"fixture"}),
         )
         .unwrap();
         let result = owner.call_application(&app, mutation).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["retry"], "read_receipt");
-        let read = catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
+        let read = catalog::dispatch("discover_projects", json!({})).unwrap();
         let result = sibling.call_application(&app, read).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["code"], "node_busy");
         // The worker returns the slot when the submitted operation finishes.
@@ -844,7 +855,7 @@ mod wire_tests {
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}, "caller":"bob"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"nodes"}}});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"discover_nodes","arguments":{}}});
         write
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -897,14 +908,14 @@ mod wire_tests {
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}, "io.modelcontextprotocol/clientInfo":{"name":"admin", "version":"1"}});
         let mut requests = vec![
             json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"nodes"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"nodes","extra":true}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"s","message":"m","mode":"current","request_key":"k"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"discover_nodes","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"discover_nodes","arguments":{"extra":true}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"s","message":"m","mode":"current","request_key":"k"}}}),
         ];
         let mut old = meta.clone();
         old["io.modelcontextprotocol/protocolVersion"] = json!("2025-06-18");
-        requests.push(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":old,"name":"discover","arguments":{"action":"nodes"}}}));
-        requests.push(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"instances"}}}));
+        requests.push(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":old,"name":"discover_nodes","arguments":{}}}));
+        requests.push(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"discover_instances","arguments":{}}}));
         for (index, request) in requests.iter().enumerate() {
             write
                 .write_all(format!("{request}\n").as_bytes())
@@ -997,12 +1008,17 @@ mod wire_tests {
             })
             .unwrap_or_default();
         assert!(
-            ["discover", "sessions", "create", "deliver"]
-                .iter()
-                .all(|name| names.contains(name)),
+            [
+                "discover_nodes",
+                "session_list",
+                "session_create",
+                "deliver_message"
+            ]
+            .iter()
+            .all(|name| names.contains(name)),
             "{listing}"
         );
-        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover","arguments":{"action":"nodes"}}});
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover_nodes","arguments":{}}});
         let response = wire_exchange(&mut write, &mut lines, &call).await;
         assert_eq!(
             response["result"]["structuredContent"]["fake"], "read",
