@@ -72,3 +72,20 @@ All code lives in `crates/herder/src/workflows.rs` (PRELUDE JS + engine) unless 
   three invalid answers fail with `schema_mismatch` and fall to the next route step.
 - Dispatch test: `Create.reasoning_effort` and deliver settings carry `high` for `gpt-6.1-terra` without explicit effort, and `low` when the step sets `effort:"light"`.
 - Gate: cargo check --bins, clippy -D warnings, cargo test --lib (per AGENTS.md).
+
+## 4. Observability and messages into a running workflow (next run, after 1-3 merge)
+
+Today: `workflow status(run_id)` returns the whole job record: state, `metadata.events`
+(every `phase()`/`log()`), `dispatch[key]` with the child `session_ref` (`wf_<run>_<key>`),
+plus the source twice and every pending prompt in full (~20 KB). No inbox: `trigger` only
+starts new runs, sandbox `wait` supports only `{kind:"timer"}`. The child is an ordinary
+herder session, so it can be read (session/watch) and delivered to by hand, but nothing
+documents that, and a message after the ask resolved is not seen by the script.
+
+- `status` default `view:"compact"`: `{state, phase, started_at, elapsed_ms, current: [{key, model, effort, instance, session_ref, dispatched_at, attempts}], last_events: last 10, error}`. `view:"full"` keeps today's record.
+- `workflow message {run_id, text, key?}`: appended to `result.inbox` (durable, idempotent by `input_id`).
+  Without `key`: the script reads it with `await inbox()` (returns and drains messages) or
+  `await wait({kind:"message", timeoutMs})`. With `key`: delivered as a steer into that running
+  child session (mode steer, request_key `<run>:<key>:msg:<input_id>`); refused if the ask already resolved.
+- Every child session gets title `wf <workflow>/<phase> <model>` so it is findable in session lists.
+- Tests: compact status shape; message to inbox wakes a `wait({kind:"message"})`; steer to a resolved key is refused.
