@@ -297,3 +297,33 @@ pub async fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std
 pub async fn run(_: impl Iterator<Item = OsString>) -> Result<(), Box<dyn std::error::Error>> {
     Err("native browser owner profiles require a Unix draft store".into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bezbrowser_env() -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("AHAP_BROWSER_TRANSPORT".into(), "bezbrowser".into()),
+            ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "a".repeat(64)),
+            (
+                "AHAP_BEZBROWSER_CONFIG".into(),
+                "/home/herder/.config/bezbrowser.json".into(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn bezbrowser_binding_requires_the_exact_scoped_environment() {
+        let env = bezbrowser_env();
+        assert!(validate_native_browser_env(&env).is_ok());
+
+        let mut missing_scope = env.clone();
+        missing_scope.remove("AHAP_BROWSER_ACCOUNT_SCOPE");
+        assert!(validate_native_browser_env(&missing_scope).is_err());
+
+        let mut extra_binding = env;
+        extra_binding.insert("AHAP_BROWSER_CDP_TARGET_ID".into(), "tab".into());
+        assert!(validate_native_browser_env(&extra_binding).is_err());
+    }
+}

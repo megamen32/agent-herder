@@ -333,13 +333,15 @@ fn validate_userio_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     let browser_scope = get("AHAP_BROWSER_ACCOUNT_SCOPE");
     let userio_scope = get("AHAP_USERIO_ACCOUNT_SCOPE");
     if let Some(scope) = browser_scope
-        && !valid_sha256_scope(scope) {
-            return Err(invalid_browser_binding());
-        }
+        && !valid_sha256_scope(scope)
+    {
+        return Err(invalid_browser_binding());
+    }
     if let Some(scope) = userio_scope
-        && (!valid_sha256_scope(scope) || browser_scope.is_some_and(|other| other != scope)) {
-            return Err(invalid_browser_binding());
-        }
+        && (!valid_sha256_scope(scope) || browser_scope.is_some_and(|other| other != scope))
+    {
+        return Err(invalid_browser_binding());
+    }
     if browser_scope.is_none() && userio_scope.is_none() {
         return Err(invalid_browser_binding());
     }
@@ -390,6 +392,8 @@ fn validate_browser_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
         return validate_userio_binding(env);
     }
     if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
+        herder::adapters::browser::validate_native_browser_env(env)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
         return validate_bezbrowser_binding(env);
     }
     if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("mac-mini") {
@@ -1130,6 +1134,7 @@ mod enrollment_tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let env = BTreeMap::from([
             ("AHAP_BROWSER_TRANSPORT".into(), "bezbrowser".into()),
+            ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "b".repeat(64)),
             (
                 "AHAP_BEZBROWSER_CONFIG".into(),
                 path.to_string_lossy().into_owned(),
