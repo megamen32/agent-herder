@@ -166,17 +166,19 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return users.map(user => user.id);
   }
   const witness = globalThis[witnessKey];
+  const cdpInserted = typeof request.ticket === 'string' &&
+    globalThis.__herderCdpInsertTextTicket === request.ticket;
   const prepared = editor => editor && globalThis[witnessKey] === witness && witness?.editor === editor && witness.target === id &&
     witness.scope === request.scope && witness.ticket === request.ticket && !witness.clicked;
   if (request.op === 'fill') {
     const {editor, form} = controls(id);
-    if (!prepared(editor) || witness.started || !empty(editor) || !clean(form)) return false;
+    if (!prepared(editor) || witness.started || (!cdpInserted && !empty(editor)) || !clean(form)) return false;
     const attachments = request.attachments ?? [];
     const batch = attachments.length ? prepareFiles(form, attachments) : null;
     if (attachments.length && !batch) return false;
     witness.started = true;
     editor.focus();
-    if (document.activeElement !== editor || controls(id).editor !== editor || !empty(editor) || !clean(form)) return false;
+    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) || !clean(form)) return false;
     const listeners = witness.listeners = new AbortController();
     const options = {capture: true, signal: listeners.signal};
     form.addEventListener('submit', () => { witness.outsideSend = true; }, options);
@@ -186,7 +188,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     }, options);
     // Chromium's editing command dispatches the native input event in the
     // same JS task as the route, empty-draft and focus checks.
-    if (text) {
+    if (text && !cdpInserted) {
       let accepted = false;
       const input = () => { accepted = true; };
       editor.addEventListener('input', input);
@@ -195,6 +197,8 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       if (witness.outsideSend) return 'unknown';
       if (!accepted) return false;
     }
+    if (text && draft(editor) !== text) return false;
+    delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
     if (batch) {
       if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return false;
@@ -255,7 +259,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     witness.editor = null;
     witness.listeners.abort();
     delete witness.batch;
-    button.click();
+    if (!request.cdpClick) button.click();
     return true;
   }
   if (request.op !== 'receipt') fail('invalid');

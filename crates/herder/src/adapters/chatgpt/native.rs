@@ -44,6 +44,12 @@ impl ChatGptReader {
         };
         args["op"] = json!(op);
         args["scope"] = json!(&self.account_scope);
+        if op == "fill" {
+            args["cdpInput"] = json!(true);
+        }
+        if op == "click" && self.cdp.is_bezbrowser() {
+            args["cdpClick"] = json!(true);
+        }
         let expression = || format!("/* herder.chatgpt.{op} */\n({NATIVE})({operation},\n{args})");
         let mut result = self
             .cdp
@@ -402,6 +408,8 @@ mod tests {
     fn navigation_witness_lives_through_receipt_and_is_aborted_afterwards() {
         assert!(COMPOSER.contains("witness.navigation"));
         assert!(COMPOSER.contains("navigation?.abort"));
+        assert!(COMPOSER.contains("cdpInserted"));
+        assert!(COMPOSER.contains("request.cdpClick"));
         assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
     }
 }

@@ -134,7 +134,17 @@ impl PageConnection {
             Ok(true)
         };
         match ready {
-            Ok(true) => Ok(connection),
+            Ok(true) => match connection.prepare_background_tab().await {
+                Ok(()) => Ok(connection),
+                Err(error) => {
+                    if created {
+                        connection.close_created_target().await;
+                    } else {
+                        connection.close().await;
+                    }
+                    Err(error)
+                }
+            },
             Ok(false) => {
                 if created {
                     connection.close_created_target().await;
@@ -174,6 +184,10 @@ impl PageConnection {
         matches!(self, Self::Extension { .. })
     }
 
+    pub(crate) fn is_bezbrowser(&self) -> bool {
+        matches!(self, Self::Bezbrowser { .. })
+    }
+
     pub(crate) async fn site(
         &mut self,
         operation: &str,
@@ -186,8 +200,94 @@ impl PageConnection {
                 link.call("site", json!({"tab":tab,"op":operation,"params":params}))
                     .await
             }
-            Self::Bezbrowser { .. } => self.evaluate(&direct_expression()).await,
+            Self::Bezbrowser { .. } => {
+                let cdp_input = operation == "fill" && params["cdpInput"] == true;
+                let cdp_click = operation == "click" && params["cdpClick"] == true;
+                if cdp_input || cdp_click {
+                    self.prepare_background_tab().await?;
+                }
+                if cdp_input {
+                    let text = params["text"].as_str().ok_or(CdpError::Protocol)?;
+                    let ticket = params["ticket"].as_str().ok_or(CdpError::Protocol)?;
+                    self.insert_text(ticket, text).await?;
+                }
+                let result = self.evaluate(&direct_expression()).await?;
+                if cdp_click {
+                    self.dispatch_enter().await?;
+                }
+                Ok(result)
+            }
         }
+    }
+
+    async fn prepare_background_tab(&mut self) -> Result<(), CdpError> {
+        self.command(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled": true}),
+        )
+        .await?;
+        self.command("Page.setWebLifecycleState", json!({"state": "active"}))
+            .await?;
+        self.command(
+            "Emulation.setIdleOverride",
+            json!({"isUserActive": true, "isScreenUnlocked": true}),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn insert_text(&mut self, ticket: &str, text: &str) -> Result<(), CdpError> {
+        let ticket = serde_json::to_string(ticket).map_err(|_| CdpError::Protocol)?;
+        let focused = self.command(
+            "Runtime.evaluate",
+            json!({
+                    "expression": format!(
+                    "(()=>{{const e=document.querySelector('[contenteditable=\\\"true\\\"][aria-label=\\\"Ask ChatGPT\\\"],[contenteditable=\\\"true\\\"][role=\\\"textbox\\\"],[contenteditable=\\\"true\\\"][data-composer-markdown],#prompt-textarea[contenteditable=\\\"true\\\"],textarea#prompt-textarea');if(!e)return false;e.focus();globalThis.__herderCdpInsertTextTicket={ticket};return document.activeElement===e}})()",
+                    ticket = ticket,
+                ),
+                "awaitPromise": true,
+                "returnByValue": true,
+                "userGesture": false,
+            }),
+        )
+        .await?;
+        if focused.as_bool() != Some(true) {
+            return Err(CdpError::Protocol);
+        }
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.command("Input.insertText", json!({"text": text}))
+            .await
+            .map(|_| ())
+    }
+
+    async fn dispatch_enter(&mut self) -> Result<(), CdpError> {
+        self.command(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "key": "Enter",
+                "code": "Enter",
+                "text": "\r",
+                "unmodifiedText": "\r",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            }),
+        )
+        .await?;
+        self.command(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            }),
+        )
+        .await
+        .map(|_| ())
     }
 
     pub(super) async fn location(&mut self) -> Result<Value, CdpError> {
@@ -511,12 +611,12 @@ fn session_id(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
     #[derive(Default)]
     struct FakeMcp {
         calls: Mutex<Vec<(String, Value)>>,
-        drop_cdp: bool,
+        drop_cdp: AtomicBool,
         fail_claim: bool,
     }
 
@@ -526,7 +626,7 @@ mod tests {
             if tool == "browser_tab_claim" && self.fail_claim {
                 return Err(ParentSinkError::unknown("browser_chat_tool_error"));
             }
-            if tool == "browser_cdp" && self.drop_cdp {
+            if tool == "browser_cdp" && self.drop_cdp.load(Ordering::Relaxed) {
                 return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
             }
             match tool {
@@ -544,6 +644,13 @@ mod tests {
                 "browser_cdp" if args.get("sessionId").is_some() => {
                     Err(ParentSinkError::unknown("browser_chat_tool_error"))
                 }
+                "browser_cdp"
+                    if args["method"] == "Runtime.evaluate"
+                        && args["params"]["expression"]
+                            .as_str()
+                            .is_some_and(|expression| {
+                                expression.contains("__herderCdpInsertTextTicket")
+                            }) => Ok(json!({"result": {"value": true}})),
                 "browser_cdp" => Ok(json!({"result": {"value": {
                     "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
                 }}})),
@@ -593,12 +700,81 @@ mod tests {
                 .iter()
                 .filter(|(tool, _)| tool == "browser_cdp")
                 .count(),
-            3
+            6
         );
         assert!(calls
             .iter()
             .filter(|(tool, _)| tool == "browser_cdp")
             .all(|(_, args)| args.get("sessionId").is_none()));
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_fill_uses_focused_cdp_input_without_lease_session() {
+        let fake = Arc::new(FakeMcp::default());
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+
+        page.site(
+            "fill",
+            json!({"cdpInput": true, "text": "PONG", "ticket": "ticket-1"}),
+            || "fill".into(),
+        )
+        .await
+        .unwrap();
+
+        let calls = fake.calls.lock().unwrap();
+        assert!(calls.iter().any(|(tool, args)| {
+            tool == "browser_cdp"
+                && args["method"] == "Input.insertText"
+                && args["params"]["text"] == "PONG"
+        }));
+        assert!(calls.iter().any(|(tool, args)| {
+            tool == "browser_cdp"
+                && args["method"] == "Runtime.evaluate"
+                && args["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|expression| expression.contains("__herderCdpInsertTextTicket"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_click_uses_cdp_enter_without_js_click() {
+        let fake = Arc::new(FakeMcp::default());
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+
+        page.site(
+            "click",
+            json!({"cdpClick": true}),
+            || "click".into(),
+        )
+        .await
+        .unwrap();
+
+        let calls = fake.calls.lock().unwrap();
+        let enter = calls
+            .iter()
+            .filter(|(tool, args)| {
+                tool == "browser_cdp" && args["method"] == "Input.dispatchKeyEvent"
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(enter.len(), 2);
+        assert_eq!(enter[0].1["params"]["type"], "keyDown");
+        assert_eq!(enter[1].1["params"]["type"], "keyUp");
     }
 
     #[tokio::test]
@@ -631,7 +807,7 @@ mod tests {
     #[tokio::test]
     async fn transport_drop_is_unknown_and_attached_tabs_are_never_closed() {
         let fake = Arc::new(FakeMcp {
-            drop_cdp: true,
+            drop_cdp: AtomicBool::new(false),
             ..Default::default()
         });
         let mut page = PageConnection::claim_bezbrowser(
@@ -644,6 +820,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!page.owns_target());
+        fake.drop_cdp.store(true, Ordering::Relaxed);
         assert!(matches!(
             page.site("send", Value::Null, || "drop".into()).await,
             Err(CdpError::OutcomeUnknown { .. })
