@@ -47,6 +47,19 @@ All code lives in `crates/herder/src/workflows.rs` (PRELUDE JS + engine) unless 
 - `REVIEW_SCHEMA`: `{ verdict: "approve"|"request_changes", findings: [{ file, line, severity: "blocker"|"major"|"minor", message, fix }] }`,
   `additionalProperties:false`, all required. A finding on a file outside the list is dropped and logged.
 
+### 2a. Two review levels (owner decision 2026-12-07)
+
+`review({..., mode})`, `mode: "bounded" | "full"`, default `"bounded"`.
+- **bounded** (every feature/step, target ~2 min): diff hunks + small excerpts around them only;
+  plus, when a changed hunk alters a function signature or exported name, the call sites of that
+  name (`git grep -n`, max 30 lines) so a broken caller is still visible. Looks only for bugs in the
+  changed code; no style/architecture. Default effort: model default (sol=medium).
+- **full** (once after a batch of features is merged, before release): whole touched files,
+  bug hunt plus architecture, style, test quality. Default route terra/high.
+- The main quality gate is the integration test step of the workflow, not the review:
+  `do-review-ci`/`code-review-ci` run tests first and only then the review; a red integration test
+  ends the step without a review.
+
 ## 3. Structured outputs
 
 - PRELUDE: `ask(prompt, { schema })` (JSON Schema object). Returns the validated object, never a string.
