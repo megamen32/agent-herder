@@ -327,12 +327,14 @@ where
                 model,
                 reasoning_effort,
                 service_tier,
+                output_schema: None,
             };
             let settings = settings.unwrap_or_default().overlay(&flat);
             let crate::domain::turn_settings::TurnSettings {
                 model,
                 reasoning_effort,
                 service_tier,
+                output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
             if model.as_deref().is_some_and(|s| {
