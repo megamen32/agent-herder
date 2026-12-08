@@ -27,7 +27,7 @@ class ResourceLease:
         if result.returncode or not result.stdout.strip():
             raise RuntimeError("resource_lease_unavailable")
         value = json.loads(result.stdout)
-        if value.get("status") != "granted" and action in {"acquire", "heartbeat"}:
+        if value.get("status") != "granted" and action in {"acquire", "renew"}:
             raise RuntimeError("resource_busy")
         return value
 
@@ -50,7 +50,7 @@ class ResourceLease:
         interval = max(1, self.ttl // 3)
         while not self._stop.wait(interval):
             try:
-                self._call("heartbeat")
+                self._call("renew")
             except RuntimeError as error:
                 self._failure = error
                 return

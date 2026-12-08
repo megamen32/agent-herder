@@ -11,7 +11,10 @@ class ResourceLeaseTests(unittest.TestCase):
         calls = []
 
         def bridge(command, **kwargs):
-            calls.append(json.loads(kwargs["input"]))
+            request = json.loads(kwargs["input"])
+            calls.append(request)
+            if request["action"] not in {"acquire", "renew", "release"}:
+                return type("Result", (), {"returncode": 1, "stdout": ""})()
             return type("Result", (), {"returncode": 0, "stdout": '{"status":"granted"}'})()
 
         with patch("deploy.fleet.resource_lease.subprocess.run", side_effect=bridge):
@@ -20,7 +23,7 @@ class ResourceLeaseTests(unittest.TestCase):
 
         actions = [call["action"] for call in calls]
         self.assertEqual(actions[0], "acquire")
-        self.assertIn("heartbeat", actions)
+        self.assertIn("renew", actions)
         self.assertEqual(actions[-1], "release")
         self.assertNotEqual(calls[0]["session"], f"agent-herder-rollout:{__import__('os').getpid()}")
         self.assertEqual(calls[0]["session"], calls[-1]["session"])
