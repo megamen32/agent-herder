@@ -43,6 +43,7 @@ pub struct VerifiedSelfBinding {
 pub struct ConnectionIdentity {
     caller: Caller,
     self_binding: Option<VerifiedSelfBinding>,
+    caller_session: Option<crate::mcp::catalog::DeliveryPeer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,20 @@ impl ConnectionIdentity {
         Self {
             caller,
             self_binding,
+            caller_session: None,
         }
+    }
+
+    pub fn with_caller_session(
+        mut self,
+        caller_session: Option<crate::mcp::catalog::DeliveryPeer>,
+    ) -> Self {
+        self.caller_session = caller_session;
+        self
+    }
+
+    pub fn caller_session(&self) -> Option<&crate::mcp::catalog::DeliveryPeer> {
+        self.caller_session.as_ref()
     }
 
     pub fn caller(&self) -> &Caller {
