@@ -212,10 +212,9 @@ impl Runner {
                     let id = session_id(params)?;
                     return match config.provider {
                         Provider::Zai => sessions.zai_receipt_messages(config, id, key, size).await,
-                        Provider::ChatGpt if config.extension.is_some() => {
-                            sessions.chatgpt_receipt_messages(id, key).await
+                        Provider::ChatGpt => {
+                            sessions.chatgpt_receipt_messages(config, id, key).await
                         }
-                        Provider::ChatGpt => sessions.messages(config, id, size).await,
                     };
                 }
                 sessions.messages(config, session_id(params)?, size).await

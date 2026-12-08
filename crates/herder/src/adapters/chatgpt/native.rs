@@ -20,6 +20,16 @@ const CANCEL: &str = include_str!("cancel.js");
 const DOWNLOAD: &str = include_str!("download.js");
 const ORIGIN: &str = "https://chatgpt.com";
 
+pub(super) fn regular_chat_url(href: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(href) else {
+        return false;
+    };
+    url.origin().ascii_serialization() == ORIGIN
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && (url.path() == "/" || url.path().strip_prefix("/c/").is_some_and(native_id))
+}
+
 pub(super) fn native_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -44,6 +54,12 @@ impl ChatGptReader {
         };
         args["op"] = json!(op);
         args["scope"] = json!(&self.account_scope);
+        if op == "fill" {
+            args["cdpInput"] = json!(true);
+        }
+        if op == "click" && self.cdp.is_bezbrowser() {
+            args["cdpClick"] = json!(true);
+        }
         let expression = || format!("/* herder.chatgpt.{op} */\n({NATIVE})({operation},\n{args})");
         let mut result = self
             .cdp
@@ -196,6 +212,26 @@ impl ChatGptReader {
         }
     }
 
+    pub(crate) async fn first_send_route(
+        &mut self,
+        ticket: &str,
+    ) -> Result<Option<String>, ChatGptReadError> {
+        let value = self
+            .native("witness", json!({"id": Value::Null, "ticket": ticket}))
+            .await?;
+        match value {
+            Value::Null => Ok(None),
+            Value::Object(object) => object
+                .get("route")
+                .and_then(Value::as_str)
+                .filter(|id| native_id(id))
+                .map(str::to_owned)
+                .map(Some)
+                .ok_or(ChatGptReadError::InvalidResponse),
+            _ => Err(ChatGptReadError::InvalidResponse),
+        }
+    }
+
     pub async fn read_attachment(
         &mut self,
         remote: &str,
@@ -288,6 +324,26 @@ impl ChatGptReader {
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
     ) -> Result<(String, String), BrowserSubmitError> {
+        self.submit_guarded_with_attempt(
+            conversation_id,
+            text,
+            attachments,
+            recovery,
+            request_key,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn submit_guarded_with_attempt(
+        &mut self,
+        conversation_id: Option<&str>,
+        text: &str,
+        attachments: &[BrowserAttachment],
+        recovery: Option<&RecoveryInput>,
+        request_key: Option<&str>,
+        mut arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
+    ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
         if (text.trim().is_empty() && attachments.is_empty())
             || text.len() > 16_000
@@ -298,6 +354,7 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         validate_attachments(attachments).map_err(|_| BeforeSend)?;
+        self.verify_chat_mode().await.map_err(|_| BeforeSend)?;
         if let Some(recovery) = recovery
             && self.cdp.is_extension()
         {
@@ -337,6 +394,9 @@ impl ChatGptReader {
             || (conversation_id.is_none() && !before.is_empty())
         {
             return Err(BeforeSend);
+        }
+        if let Some(arm_attempt) = arm_attempt.as_deref_mut() {
+            arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();
         fill["attachments"] = json!(attachments);
@@ -396,12 +456,34 @@ impl ChatGptReader {
 
 #[cfg(test)]
 mod tests {
-    use super::COMPOSER;
+    use super::{COMPOSER, regular_chat_url};
+
+    #[test]
+    fn regular_chat_mode_accepts_root_and_chat_routes_only() {
+        assert!(regular_chat_url("https://chatgpt.com/"));
+        assert!(regular_chat_url(
+            "https://chatgpt.com/c/11111111-1111-4111-8111-111111111111"
+        ));
+        assert!(!regular_chat_url("https://chatgpt.com/work"));
+        assert!(!regular_chat_url("https://chatgpt.com/c/chat?mode=work"));
+        assert!(!regular_chat_url("https://example.com/"));
+    }
 
     #[test]
     fn navigation_witness_lives_through_receipt_and_is_aborted_afterwards() {
         assert!(COMPOSER.contains("witness.navigation"));
         assert!(COMPOSER.contains("navigation?.abort"));
+        assert!(COMPOSER.contains("cdpInserted"));
+        assert!(COMPOSER.contains("request.cdpClick"));
         assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
+    }
+
+    #[test]
+    fn uncertain_first_send_route_requires_a_new_complete_inventory_witness() {
+        assert!(COMPOSER.contains("request.op === 'witness'"));
+        assert!(COMPOSER.contains("witness.ticket !== request.ticket"));
+        assert!(COMPOSER.contains("witness.complete"));
+        assert!(COMPOSER.contains("witness.known.has(witness.route)"));
+        assert!(COMPOSER.contains("location.pathname !== '/c/' + witness.route"));
     }
 }

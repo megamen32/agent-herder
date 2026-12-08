@@ -167,11 +167,11 @@ describe("SDK Vibe MCP lifecycle", () => {
     const client = fakeClient();
     const receipt = { taskId: "native-one", status: "working", pollInterval: 500 };
     vi.mocked(client.request).mockImplementation(async (request, schema) => {
-      expect(request).toEqual({ method: "tools/call", params: { name: "create", arguments: { request_key: "own-fixture" } } });
+      expect(request).toEqual({ method: "tools/call", params: { name: "session_create", arguments: { request_key: "own-fixture" } } });
       return (schema as { parse(value: unknown): unknown }).parse(receipt);
     });
     const port = new VibeMcpPort(() => ({}), () => client);
-    expect(await port.callTool("create", { request_key: "own-fixture" })).toEqual(receipt);
+    expect(await port.callTool("session_create", { request_key: "own-fixture" })).toEqual(receipt);
     expect(client.request).toHaveBeenCalledTimes(1);
   });
 
@@ -180,7 +180,7 @@ describe("SDK Vibe MCP lifecycle", () => {
     const native = { taskId: "pending-native", status: "working" };
     vi.mocked(client.request).mockRejectedValue(Object.assign(new Error("private error detail"), { data: native }));
     const port = new VibeMcpPort(() => ({}), () => client);
-    const error = await port.callTool("create", { request_key: "owned" }).catch(value => value);
+    const error = await port.callTool("session_create", { request_key: "owned" }).catch(value => value);
     expect(error.receipt.native).toBe(native);
     expect(error.message).toBe("vibe_mcp_outcome_unknown");
     expect(client.request).toHaveBeenCalledTimes(1);

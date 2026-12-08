@@ -50,7 +50,7 @@ def run(args, model_url, root):
         return client
 
     def create(prompt, **options):
-        accepted = rpc_tool(client, "create", dict(action="create", instance_ref="codex-fixture",
+        accepted = rpc_tool(client, "session_create", dict(instance_ref="codex-fixture",
                             request_key=prompt, prompt=prompt, **options))
         result = wait_task(client, accepted["taskId"])["result"]["structuredContent"]
         assert result["prompt"]["outcome"] == "confirmed", result

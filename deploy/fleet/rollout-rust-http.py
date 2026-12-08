@@ -55,6 +55,8 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
     if (manifest.get("runtime") != "rust-http" or manifest.get("source_sha") != sha
             or digest(binary) != manifest.get("binary_sha256")):
         raise ValueError("rust_candidate_invalid")
+    if manifest.get("catalog", "legacy") not in ("legacy", "flat"):
+        raise ValueError("rust_candidate_catalog_invalid")
     return release, manifest
 
 
@@ -122,7 +124,11 @@ def canonical_origin(value: str) -> str:
     return f"{origin.scheme}://{host}"
 
 
-def mcp_ready(port: int, origin: str, timeout: float) -> bool:
+def catalog_tools(catalog: str) -> set[str]:
+    return {"discover_instances", "session_list"} if catalog == "flat" else {"discover", "sessions"}
+
+
+def mcp_ready(port: int, origin: str, timeout: float, catalog: str = "flat") -> bool:
     # Connect to this listener only, but exercise the canonical Host/Origin.
     # Don't mint or forward a token. An HTTPS origin turns the built-in OAuth
     # door on, so that door's own RFC 9728 challenge is the readiness proof.
@@ -157,7 +163,7 @@ def mcp_ready(port: int, origin: str, timeout: float) -> bool:
         tools = payload.get("tools") if isinstance(payload, dict) else None
         return (isinstance(tools, list) and result.get("id") == 1
                 and result.get("jsonrpc") == "2.0" and "error" not in result
-                and {"discover", "sessions"} <= {
+                and catalog_tools(catalog) <= {
                     tool["name"] for tool in tools
                     if isinstance(tool, dict) and isinstance(tool.get("name"), str)
                 })
@@ -273,7 +279,7 @@ def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             generation = active_generation(args.unit, binary)
-            if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())))
+            if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())), manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
                 if state["config"].read_bytes() != config or state["current"].resolve() != release:
                     raise ValueError("current_release_changed")

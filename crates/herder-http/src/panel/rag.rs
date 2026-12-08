@@ -15,7 +15,7 @@ pub(super) async fn search(
     Json(input): Json<IndexedSearch>,
 ) -> Result<Json<Value>, Error> {
     panel
-        .call("agent_herder_search", json!(input))
+        .call("search_transcripts", json!(input))
         .await
         .map(Json)
 }
@@ -46,7 +46,7 @@ pub(super) async fn subscribe(
             }
             let t = Instant::now();
             input.mode = mode;
-            match panel.call("agent_herder_search", json!(input)).await {
+            match panel.call("search_transcripts", json!(input)).await {
                 Ok(result) => {
                     let elapsed = t.elapsed().as_millis();
                     times[format!("{stage}Ms")] = json!(elapsed);

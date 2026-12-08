@@ -1,4 +1,4 @@
-async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, sameAccount, fail}) {
+async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
   const {id, text} = request;
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -101,6 +101,43 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const [button] = candidates;
     return {editor, form, button: button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null};
   };
+  const modeControl = () => {
+    const buttons = [...document.querySelectorAll('button')].filter(visible);
+    return buttons.find(button => {
+      const label = (button.getAttribute('aria-label') || '').trim();
+      const testid = button.getAttribute('data-testid') || '';
+      const text = (button.innerText || '').trim();
+      return /mode/i.test(label) || /mode/i.test(testid) || /^(Chat|Work|Чат|Работа)$/i.test(text);
+    });
+  };
+  const modeName = () => {
+    const button = modeControl();
+    if (!button) return null;
+    const label = (button.getAttribute('aria-label') || '').trim();
+    const text = (button.innerText || '').trim();
+    const value = `${label} ${text}`;
+    if (/\bWork\b|Работа/i.test(value)) return 'work';
+    if (/\bChat\b|Чат/i.test(value)) return 'chat';
+    return null;
+  };
+  const ensureChatMode = async pin => {
+    let current = null;
+    for (let i = 0; i < 120 && !current; ++i) {
+      current = modeName();
+      if (!current) await pause(100);
+    }
+    if (current === 'chat') return true;
+    if (current !== 'work' || !pin) return false;
+    const control = modeControl();
+    control.click();
+    await pause(100);
+    const chat = [...document.querySelectorAll('button,[role="menuitem"]')].find(element =>
+      visible(element) && /^(Chat|Чат)$/i.test((element.innerText || element.getAttribute('aria-label') || '').trim()));
+    if (!chat) return false;
+    chat.click();
+    await pause(100);
+    return modeName() === 'chat';
+  };
   // Keep the ordered user IDs even for messages that have no visible text.
   // A changed branch must not turn a previously sent duplicate into a receipt.
   const userTail = async (target, expected = null) => {
@@ -155,6 +192,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
+    if (!await ensureChatMode(target === null)) fail('preflight');
     if (recovery && !await recoveryMatches()) fail('preflight');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await inventory() : null;
@@ -166,17 +204,19 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return users.map(user => user.id);
   }
   const witness = globalThis[witnessKey];
+  const cdpInserted = typeof request.ticket === 'string' &&
+    globalThis.__herderCdpInsertTextTicket === request.ticket;
   const prepared = editor => editor && globalThis[witnessKey] === witness && witness?.editor === editor && witness.target === id &&
     witness.scope === request.scope && witness.ticket === request.ticket && !witness.clicked;
   if (request.op === 'fill') {
     const {editor, form} = controls(id);
-    if (!prepared(editor) || witness.started || !empty(editor) || !clean(form)) return false;
+    if (!prepared(editor) || witness.started || (!cdpInserted && !empty(editor)) || !clean(form)) return false;
     const attachments = request.attachments ?? [];
     const batch = attachments.length ? prepareFiles(form, attachments) : null;
     if (attachments.length && !batch) return false;
     witness.started = true;
     editor.focus();
-    if (document.activeElement !== editor || controls(id).editor !== editor || !empty(editor) || !clean(form)) return false;
+    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) || !clean(form)) return false;
     const listeners = witness.listeners = new AbortController();
     const options = {capture: true, signal: listeners.signal};
     form.addEventListener('submit', () => { witness.outsideSend = true; }, options);
@@ -186,7 +226,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     }, options);
     // Chromium's editing command dispatches the native input event in the
     // same JS task as the route, empty-draft and focus checks.
-    if (text) {
+    if (text && !cdpInserted) {
       let accepted = false;
       const input = () => { accepted = true; };
       editor.addEventListener('input', input);
@@ -195,6 +235,8 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       if (witness.outsideSend) return 'unknown';
       if (!accepted) return false;
     }
+    if (text && draft(editor) !== text) return false;
+    delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
     if (batch) {
       if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return false;
@@ -230,7 +272,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       }
     }
     const {editor, button, form} = controls(id);
-    if (!prepared(editor) || !witness.expected || !button || draft(editor) !== text) return false;
+    if (!prepared(editor) || !witness.expected || !button || draft(editor) !== text || !await ensureChatMode(false)) return false;
     const expected = staged(form, witness.batch);
     if (!expected || expected.some((f, i) => witness.expected[i].id && witness.expected[i].id !== f.id)) return false;
     witness.expected = expected;
@@ -255,8 +297,14 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     witness.editor = null;
     witness.listeners.abort();
     delete witness.batch;
-    button.click();
+    if (!request.cdpClick) button.click();
     return true;
+  }
+  if (request.op === 'witness') {
+    if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
+        witness.interrupted || id !== null || !witness.route || !witness.complete ||
+        witness.known.has(witness.route) || location.pathname !== '/c/' + witness.route) return null;
+    return {route: witness.route};
   }
   if (request.op !== 'receipt') fail('invalid');
   if (!witness?.clicked || witness.target !== id || witness.scope !== request.scope ||

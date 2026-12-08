@@ -172,9 +172,8 @@ fn callback_parent_route(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     let request = herder::mcp::catalog::dispatch(
-        "session",
+        "session_register",
         json!({
-            "action": "register",
             "instance_ref": binding.instance.instance_id,
             "native_session_id": parent.native_session_id,
             "request_key": format!("callback-parent-register:{digest}")
@@ -658,6 +657,7 @@ fn spool_entry(raw: &[u8], now_ms: u64) -> SpoolEntry {
     else {
         return SpoolEntry::Drop("invalid_entry");
     };
+    value.remove("action");
     SpoolEntry::Register {
         instance_ref,
         arguments: Value::Object(value),
@@ -698,7 +698,7 @@ async fn ingest_spool(owners: &[BoundOwner]) {
         else {
             continue;
         };
-        let request = match herder::mcp::catalog::dispatch("session", arguments) {
+        let request = match herder::mcp::catalog::dispatch("session_register", arguments) {
             Ok(request) => request,
             Err(error) => {
                 eprintln!(
@@ -872,8 +872,8 @@ mod tests {
         };
         assert_eq!(instance_ref, "codex-100");
         assert!(arguments.get("created_at_ms").is_none());
-        let request =
-            herder::mcp::catalog::dispatch("session", arguments).expect("register request");
+        let request = herder::mcp::catalog::dispatch("session_register", arguments)
+            .expect("register request");
         assert!(matches!(
             request.request,
             herder::mcp::catalog::Request::Session(herder::mcp::catalog::Session::Register {

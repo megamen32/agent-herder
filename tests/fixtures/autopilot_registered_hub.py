@@ -53,12 +53,12 @@ def canonical_environment(stack, root, owner):
                 target, tool, args = json.loads("[" + match[1] + "]")
                 if target != AUTHORITY:
                     # The rest of the rendered panel can ask for fleet inventory.
-                    assert tool not in ("session", "automation"), (target, tool)
+                    assert tool not in ("session_resolve", "automation_list"), (target, tool)
                     self.send_error(404)
                     return
-                assert tool in ("discover", "session", "automation"), tool
+                assert tool in ("discover_instances", "session_resolve", "session_register", "automation_list", "automation_get", "automation_create", "automation_update", "automation_pause"), tool
                 with lock:
-                    calls.append((tool, args["action"]))
+                    calls.append((tool, args.get("action", tool)))
                     result = owner.tool(tool, **args)
             raw = json.dumps({"jsonrpc": "2.0", "id": frame["id"], "result": result}).encode()
             self.send_response(200)

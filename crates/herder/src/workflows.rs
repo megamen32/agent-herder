@@ -119,12 +119,12 @@ pub struct WorkflowDefinition {
 /// Built-in definitions own this prefix; saved definitions never use it.
 const BUILTIN_PREFIX: &str = "example.";
 
-const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow get` with name example.api returns this text.
+const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow_get` with name example.api returns this text.
 //
 // A workflow is TypeScript and its default export is the entry point:
 //   export default async function main(args) { /* ... */ return result; }
-// - args is the `args` object of `workflow run`, or the webhook event of a triggered run.
-// - The return value is the run result, read with `workflow status`: run.result. A main without
+// - args is the `args` object of `workflow_run`, or the webhook event of a triggered run.
+// - The return value is the run result, read with `workflow_status`: run.result. A main without
 //   return completes with null; a thrown error fails the run and lands in run.error.
 // - Every call below is journaled by its position in the call order. After a restart the run replays
 //   the journal and only missing calls execute, so keep the call order stable and branch on journaled
@@ -144,8 +144,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   Codex receives outputSchema; other harnesses receive the schema in the prompt. Invalid answers get
 //   at most two same-session corrections before the route falls back.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
-//   example herder("sessions", { action: "list" }). Only operations that read are accepted; 20 s.
-// Built-in examples, source included in `workflow get`: example.lead-branch-debt and
+//   example herder("session_list", {}). Only operations that read are accepted; 20 s.
+// Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
 //   example.lead-sessions-stalled.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
 
@@ -652,8 +652,8 @@ interface GitBranch {
   /** Directory of the worktree holding the local branch, when there is one. */
   worktree_path: string | null;
 }
-/** Read herder's own data in the host process under the caller's rights. `tool` names a herder tool and `args` its arguments, for example "sessions" with { action: "list" }. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
-declare function herder(tool: string, args: { action: string; [key: string]: unknown }): Promise<any>;
+/** Read herder's own data in the host process under the caller's rights. `tool` is a flat herder tool name and `args` its arguments, for example "session_list" with {}. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
+declare function herder(tool: string, args: { [key: string]: unknown }): Promise<any>;
 "#;
 
 const TYPESCRIPT_DRIVER: &str = r#"
@@ -1704,9 +1704,14 @@ impl WorkflowApplication {
                 let Some(arguments) = call.args["args"].as_object() else {
                     return Err("herder args must be an object".to_owned());
                 };
-                let dispatched = match catalog::dispatch(tool, Value::Object(arguments.clone())) {
+                let input = Value::Object(arguments.clone());
+                let deprecated = catalog::legacy_deprecation(tool, &input);
+                let dispatched = match catalog::dispatch(tool, input) {
                     Ok(dispatched) => dispatched,
                     Err(catalog::DispatchError::InvalidInput(error)) => {
+                        return Err(format!("herder {tool} read is not valid: {error}"));
+                    }
+                    Err(catalog::DispatchError::InvalidArguments(error)) => {
                         return Err(format!("herder {tool} read is not valid: {error}"));
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
@@ -1736,7 +1741,13 @@ impl WorkflowApplication {
                         .unwrap_or("refused");
                     return Err(format!("herder {tool} was refused: {code}"));
                 }
-                Ok(result.structured_content.unwrap_or(Value::Null))
+                let mut value = result.structured_content.unwrap_or(Value::Null);
+                if let Some(deprecated) = deprecated
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("deprecated".into(), deprecated);
+                }
+                Ok(value)
             }
             _ => Err("unsupported immediate workflow call".into()),
         }
@@ -5288,6 +5299,9 @@ mod tests {
                             other => panic!("unexpected status read {other}"),
                         }
                     }
+                    catalog::Request::Search(catalog::Search::Search { .. }) => {
+                        Some(CallToolResult::structured(json!({"hits":[]})))
+                    }
                     other => panic!("unexpected read {other:?}"),
                 }
             })
@@ -5376,7 +5390,7 @@ mod tests {
                     .await
             }
         };
-        let list = json!({"tool": "sessions", "args": {"action": "list"}});
+        let list = json!({"tool": "session_list", "args": {}});
         assert!(
             read(list.clone())
                 .await
@@ -5390,11 +5404,11 @@ mod tests {
         );
         for (args, expected) in [
             (
-                json!({"tool": "workflow", "args": {"action": "run", "name": "x", "args": {}}}),
+                json!({"tool": "workflow_run", "args": { "name": "x", "args": {}}}),
                 "only reads",
             ),
             (
-                json!({"tool": "deliver", "args": {"action": "session", "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}}),
+                json!({"tool": "deliver_message", "args": { "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}}),
                 "only reads",
             ),
             (
@@ -5402,11 +5416,11 @@ mod tests {
                 "not a known read",
             ),
             (
-                json!({"tool": "sessions", "args": {"action": "list", "bogus": 1}}),
+                json!({"tool": "session_list", "args": {"bogus": 1}}),
                 "is not valid: unknown field `bogus`",
             ),
             (
-                json!({"tool": "session", "args": {"action": "status", "session_ref": "session:closed"}}),
+                json!({"tool": "session_status", "args": { "session_ref": "session:closed"}}),
                 "was refused: unauthorized",
             ),
         ] {
@@ -5420,12 +5434,19 @@ mod tests {
                 .len(),
             7
         );
+        let legacy = read(json!({
+            "tool": "search",
+            "args": {"action":"search", "query":"q"}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(legacy["deprecated"]["use"], "search_sessions");
 
         // A script cannot reach a mutation through herder() either.
         let job = application
             .start_run(
                 "mutation".into(),
-                "export default async function main() {\n  const t = await now();\n  return await herder(\"workflow\", { action: \"run\", name: \"x\", args: {} });\n}".into(),
+                "export default async function main() {\n  const t = await now();\n  return await herder(\"workflow_run\", { name: \"x\", args: {} });\n}".into(),
                 Value::Null,
             )
             .unwrap();

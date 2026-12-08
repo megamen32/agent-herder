@@ -155,12 +155,10 @@ def _schema_field_literals(value, field):
 
 
 def validate_v1_public_contract(tools):
-    """Reject an old/incomplete artifact before any native mutation."""
+    """Reject an old/incomplete flat artifact before any native mutation."""
     by_name = {tool["name"]: tool for tool in tools if isinstance(tool, dict)}
-    required = {"discover": {"action": {"projects"}},
-                "deliver": {"action": {"session"}},
-                "search": {"action": {"search"}},
-                "export": {"action": {"export"}, "format": {"native", "common"}}}
+    required = {"discover_projects": {}, "deliver_envelope": {}, "search_sessions": {},
+                "session_export": {"format": {"native", "common"}}}
     missing = []
     schema_audit = {}
     for name, fields in required.items():
@@ -175,7 +173,7 @@ def validate_v1_public_contract(tools):
             schema_audit[name][field] = sorted(actual) if actual else "not-enumerated"
             if actual and not expected <= actual:
                 missing.append(f"{name}.{field}={sorted(expected)} (advertised {sorted(actual)})")
-    deliver = by_name.get("deliver")
+    deliver = by_name.get("deliver_envelope")
     deliver_schema = deliver.get("inputSchema") if isinstance(deliver, dict) else None
     branches = deliver_schema.get("oneOf") if isinstance(deliver_schema, dict) else None
     if isinstance(branches, list) and any(isinstance(branch, dict) and
@@ -186,11 +184,17 @@ def validate_v1_public_contract(tools):
                           and "action" not in (branch.get("properties") or {})), None)
         required_envelope = {"target", "sender", "inputId", "message"}
         advertised = set(envelope.get("required") or []) if isinstance(envelope, dict) else set()
-        schema_audit.setdefault("deliver", {})["envelope"] = sorted(advertised) if advertised else "not-advertised"
+        schema_audit.setdefault("deliver_envelope", {})["envelope"] = sorted(advertised) if advertised else "not-advertised"
         if not required_envelope <= advertised:
-            missing.append("deliver.envelope requires target/sender/inputId/message")
+            missing.append("deliver_envelope requires target/sender/inputId/message")
+    elif branches is None:
+        required_envelope = {"target", "sender", "inputId", "message"}
+        advertised = set(deliver_schema.get("required") or []) if isinstance(deliver_schema, dict) else set()
+        schema_audit.setdefault("deliver_envelope", {})["envelope"] = sorted(advertised) if advertised else "not-advertised"
+        if not required_envelope <= advertised:
+            missing.append("deliver_envelope requires target/sender/inputId/message")
     else:
-        schema_audit.setdefault("deliver", {})["envelope"] = "not-enumerated"
+        schema_audit.setdefault("deliver_envelope", {})["envelope"] = "not-enumerated"
     if missing:
         raise RuntimeError("V1 public MCP contract missing before mutation: " + "; ".join(missing))
     return schema_audit
@@ -958,8 +962,8 @@ def run_case(args):
         core = RpcProcess(args.core, profile_path, env)
         available_tools = core.preflight()
         v1_schema_audit = validate_v1_public_contract(core.native_tool_catalog)
-        projects_arguments = {"action": "projects", "instance_ref": args.instance}
-        projects_wire = rpc_tool(core, "discover", projects_arguments)
+        projects_arguments = {"instance_ref": args.instance}
+        projects_wire = rpc_tool(core, "discover_projects", projects_arguments)
         project_payload = _structured_content(projects_wire)
         has_project_response = (isinstance(project_payload, (dict, list))
                                 or isinstance(projects_wire, dict)
@@ -1020,7 +1024,7 @@ def run_case(args):
                          "manifest_sha256": identity["manifest_sha256"], "run_id": run_id,
                          "instance_ref": args.instance})
         persist_evidence(evidence_path, evidence)
-        created = rpc_tool(core, "create", {"action": "create", "instance_ref": args.instance,
+        created = rpc_tool(core, "session_create", {"instance_ref": args.instance,
                             "prompt": marker_one, "request_key": request_one})
         task_id_one = created.get("taskId") if isinstance(created, dict) else None
         if not isinstance(task_id_one, str) or created.get("resultType") != "task":
@@ -1040,7 +1044,7 @@ def run_case(args):
                   "nativeSessionId": "isolated-sender-session"}
         envelope_two = delivery_envelope(target_host, "opencode", session_one, sender,
                                          request_two, marker_two)
-        delivered = rpc_tool(core, "deliver", envelope_two)
+        delivered = rpc_tool(core, "deliver_envelope", envelope_two)
         task_id_two = delivered.get("taskId") if isinstance(delivered, dict) else None
         if not isinstance(task_id_two, str) or delivered.get("resultType") != "task":
             raise RuntimeError(f"second same-session deliver did not return a Task: {delivered}")
@@ -1055,7 +1059,7 @@ def run_case(args):
                                                     receipt_two["native_receipt_id"], env)
         if receipt_one["native_receipt_id"] == receipt_two["native_receipt_id"]:
             raise RuntimeError("separate same-session deliveries reused a native user message id")
-        receipt_read = rpc_tool(core, "deliver", {"action": "receipt", "session_ref": session,
+        receipt_read = rpc_tool(core, "deliver_receipt", {"session_ref": session,
                                                    "request_key": request_two})
         receipt_payload = _structured_content(receipt_read)
         stored_sender = ((receipt_payload or {}).get("native_receipt") or {}).get("sender") \
@@ -1070,7 +1074,7 @@ def run_case(args):
             requests_after_first_envelope = json.loads(response.read(4096)).get("requests") - model_requests_before
         if requests_after_first_envelope != 2:
             raise RuntimeError(f"expected two model requests after create plus envelope, got {requests_after_first_envelope}")
-        replay_wire = rpc_tool(core, "deliver", envelope_two)
+        replay_wire = rpc_tool(core, "deliver_envelope", envelope_two)
         replay_task_id = replay_wire.get("taskId") if isinstance(replay_wire, dict) else None
         if replay_task_id != task_id_two:
             raise RuntimeError(f"same-key replay did not return the original task: {replay_wire}")
@@ -1080,7 +1084,7 @@ def run_case(args):
             raise RuntimeError("same-key replay returned a different durable receipt")
         conflict_envelope = dict(envelope_two)
         conflict_envelope["message"] = marker_two + "_changed_payload"
-        conflict_wire = rpc_tool(core, "deliver", conflict_envelope)
+        conflict_wire = rpc_tool(core, "deliver_envelope", conflict_envelope)
         conflict_payload = _structured_content(conflict_wire)
         if not isinstance(conflict_payload, dict) or conflict_payload.get("code") != "idempotency_conflict":
             raise RuntimeError(f"changed envelope payload was not rejected before admission: {conflict_wire}")
@@ -1093,7 +1097,7 @@ def run_case(args):
         evidence["negative_delivery"] = {"replay": replay_wire, "conflict": conflict_wire,
                                           "model_requests": requests_after_negative}
 
-        native_read = rpc_tool(core, "session", {"action": "messages", "session_ref": session})
+        native_read = rpc_tool(core, "session_messages", {"session_ref": session})
         native_rows = [row for row in message_records(native_read)
                        if row.get("role") in ("user", "assistant")]
         expected_pairs = [
@@ -1117,8 +1121,8 @@ def run_case(args):
                          "native_pairs": native_pairs, "receipts": [receipt_one, receipt_two]})
         persist_evidence(evidence_path, evidence)
 
-        export_arguments = {"action": "export", "session_ref": session, "format": "native", "inline": True}
-        export_wire = rpc_tool(core, "export", export_arguments)
+        export_arguments = {"session_ref": session, "format": "native", "inline": True}
+        export_wire = rpc_tool(core, "session_export", export_arguments)
         export_result = public_export_readiness(export_wire, "native")
         export_bytes = export_result.pop("_payload_bytes", None)
         export_base64 = export_result.pop("_payload_base64", None)
@@ -1139,8 +1143,8 @@ def run_case(args):
         evidence["scenarios"]["export_native"] = "PASS"
         evidence["public_export"] = export_check
 
-        common_arguments = {"action": "export", "session_ref": session, "format": "common"}
-        common_result = public_common_export_status(rpc_tool(core, "export", common_arguments))
+        common_arguments = {"session_ref": session, "format": "common"}
+        common_result = public_common_export_status(rpc_tool(core, "session_export", common_arguments))
         evidence["common_export"] = {"request": common_arguments, **common_result}
         evidence["scenarios"]["export_common"] = ("UNSUPPORTED" if common_result["expected"]
                                                     else common_result["status"].upper())
@@ -1149,8 +1153,8 @@ def run_case(args):
             raise RuntimeError(f"common export did not return the explicit unsupported contract: {common_result}")
         common_result["request"] = common_arguments
 
-        search_arguments = {"action": "search", "query": marker_two}
-        search_wire = rpc_tool(core, "search", search_arguments)
+        search_arguments = {"query": marker_two}
+        search_wire = rpc_tool(core, "search_sessions", search_arguments)
         search_result = {"request": search_arguments,
                          **search_marker_coverage(search_wire, marker_two), "wire": search_wire}
         evidence["search"] = search_result
@@ -1160,7 +1164,7 @@ def run_case(args):
             raise RuntimeError(f"search did not prove complete marker coverage: {search_result}")
         # The fresh authority has no registered sessions during preflight. Check
         # projects after create/deliver, against the actual native fixture cwd.
-        projects_wire = rpc_tool(core, "discover", projects_arguments)
+        projects_wire = rpc_tool(core, "discover_projects", projects_arguments)
         projects_check = public_projects_readiness(projects_wire, expected_project=str(project))
         evidence["projects_before_registration"] = evidence["projects"]
         evidence["projects"] = {"request": projects_arguments, **projects_check, "wire": projects_wire}
@@ -1185,7 +1189,7 @@ def run_case(args):
         reopened.preflight()
         validate_v1_public_contract(reopened.native_tool_catalog)
         reopened_tasks = [wait_task(reopened, task_id) for task_id in (task_id_one, task_id_two)]
-        reopened_read = rpc_tool(reopened, "session", {"action": "messages", "session_ref": session})
+        reopened_read = rpc_tool(reopened, "session_messages", {"session_ref": session})
         reopened_rows = [row for row in message_records(reopened_read)
                          if row.get("role") in ("user", "assistant")]
         for marker, user_id, completion in expected_pairs:
@@ -1198,18 +1202,18 @@ def run_case(args):
                 raise RuntimeError("reopened native transcript lost the exact assistant reply")
         if any(task.get("status") != "completed" for task in reopened_tasks):
             raise RuntimeError("reopened Tasks did not preserve both completed delivery receipts")
-        export_after = public_export_readiness(rpc_tool(reopened, "export", export_arguments), "native")
+        export_after = public_export_readiness(rpc_tool(reopened, "session_export", export_arguments), "native")
         after_bytes = export_after.pop("_payload_bytes", None)
         export_after.pop("_payload_base64", None)
         if (export_after.get("status") != "confirmed" or after_bytes is None
                 or hashlib.sha256(after_bytes).hexdigest() != export_check["payload_sha256"]
                 or export_after.get("source") != export_check["source"]):
             raise RuntimeError("native export bytes/source changed after core restart")
-        search_after = search_marker_coverage(rpc_tool(reopened, "search", search_arguments), marker_two)
+        search_after = search_marker_coverage(rpc_tool(reopened, "search_sessions", search_arguments), marker_two)
         if search_after["status"] != "confirmed":
             raise RuntimeError(f"search lost marker coverage after restart: {search_after}")
         projects_after = public_projects_readiness(
-            rpc_tool(reopened, "discover", projects_arguments), expected_project=str(project))
+            rpc_tool(reopened, "discover_projects", projects_arguments), expected_project=str(project))
         evidence["projects_after_restart"] = projects_after
         if projects_after["status"] != "confirmed":
             raise RuntimeError(f"registered project lost after core restart: {projects_after}")
@@ -1222,14 +1226,14 @@ def run_case(args):
         # Archive before installing the durable HumanStop hold; the hold is
         # deliberately tested on the already verified session and must not be
         # cleared as a cleanup side effect.
-        archive = rpc_tool(reopened, "session", {"action": "archive", "session_ref": session,
+        archive = rpc_tool(reopened, "session_archive", {"session_ref": session,
                                                   "request_key": run_id + "-archive"})
         evidence["cleanup"] = {"archive": archive}
         archive_payload = _structured_content(archive)
         if not isinstance(archive_payload, dict) or archive_payload.get("archived") is not True:
             raise RuntimeError("test chat archive not confirmed before HumanStop proof")
 
-        stop_wire = rpc_tool(reopened, "stop", {"action": "stop", "session_ref": session,
+        stop_wire = rpc_tool(reopened, "session_stop", {"session_ref": session,
                                                 "request_key": run_id + "-human-stop"})
         stop_payload = _structured_content(stop_wire)
         if not isinstance(stop_payload, dict) or stop_payload.get("hold") != "active":
@@ -1238,7 +1242,7 @@ def run_case(args):
         held_envelope = delivery_envelope(target_host, "opencode", session_one, sender,
                                           held_input_id, "must-not-be-sent")
         requests_before_hold = requests_after_restart
-        blocked_wire = rpc_tool(reopened, "deliver", held_envelope)
+        blocked_wire = rpc_tool(reopened, "deliver_envelope", held_envelope)
         blocked_payload = _structured_content(blocked_wire)
         if not isinstance(blocked_payload, dict) or blocked_payload.get("effect") != "none":
             raise RuntimeError(f"HumanStop did not block delivery before admission: {blocked_wire}")
@@ -1254,7 +1258,7 @@ def run_case(args):
         validate_v1_public_contract(reopened.native_tool_catalog)
         held_after_restart = dict(held_envelope)
         held_after_restart["inputId"] = run_id + "-held-delivery-after-restart"
-        blocked_after_restart_wire = rpc_tool(reopened, "deliver", held_after_restart)
+        blocked_after_restart_wire = rpc_tool(reopened, "deliver_envelope", held_after_restart)
         blocked_after_restart = _structured_content(blocked_after_restart_wire)
         if not isinstance(blocked_after_restart, dict) or blocked_after_restart.get("effect") != "none":
             raise RuntimeError(f"HumanStop hold did not survive core restart: {blocked_after_restart_wire}")

@@ -1,7 +1,7 @@
 // Agent Herder workflow code-review-ci: acceptance of a branch before it merges.
-// Save on the herder: MCP tool workflow, action save, name code-review-ci, source = this file.
-// Run:  workflow run code-review-ci with args branch, worktree, check (the text of the live check, or skip), notes (optional facts for the workers).
-// Wake: wait register of kind workflow_run for the run id wakes the lead's session when the run ends.
+// Save on the herder: MCP tool workflow_save, name code-review-ci, source = this file.
+// Run:  workflow_run code-review-ci with args branch, worktree, check (the text of the live check, or skip), notes (optional facts for the workers).
+// Wake: wait_register of kind workflow_run for the run id wakes the lead's session when the run ends.
 // Proven live 06.12.2026 11:45-12:08 on a comment-only branch: gate PASS, review APPROVE, verdict APPROVE.
 
 // code-review-ci: gate, code review and (unless check = skip) one live check on an isolated dev instance, all on codex workers.

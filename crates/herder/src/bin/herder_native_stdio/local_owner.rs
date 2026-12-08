@@ -61,14 +61,23 @@ pub async fn server(
 ) -> Result<(ScopedTaskServer, impl Send + Sync), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
     let message_prefix = opened.owner.callback_message_prefix.clone();
-    let binding = if opened.owner.is_extra_harness() {
-        owner_unavailable::build(opened, registry.clone())?
+    let fallback = opened.clone();
+    let result = if opened.owner.is_extra_harness() {
+        owner_unavailable::build(opened, registry.clone())
     } else if owner_launch::has_native_opencode_binding(&opened.owner) {
-        owner_native_opencode::build(opened, registry.clone()).await?
+        owner_native_opencode::build(opened, registry.clone()).await
     } else if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
-        owner_opencode::build_with_registry(opened, registry.clone())?
+        owner_opencode::build_with_registry(opened, registry.clone())
     } else {
-        owner_launch::build_with_registry(opened, registry.clone())?
+        owner_launch::build_with_registry(opened, registry.clone())
+    };
+    let binding = match result {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("owner adapter startup unavailable cause={reason}");
+            owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
     };
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;

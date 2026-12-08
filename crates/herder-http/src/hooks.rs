@@ -43,8 +43,8 @@ async fn receive(
         "event": headers.get("X-GitHub-Event").and_then(|value| value.to_str().ok()),
         "payload": payload,
     });
-    let arguments = serde_json::json!({"action":"trigger", "event": event});
-    let request = match herder::mcp::catalog::dispatch("workflow", arguments) {
+    let arguments = serde_json::json!({"event": event});
+    let request = match herder::mcp::catalog::dispatch("workflow_trigger", arguments) {
         Ok(request) => request,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid workflow trigger").into_response(),
     };

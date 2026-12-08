@@ -255,12 +255,13 @@ class MCP:
         raise TimeoutError("MCP timeout: effect UNKNOWN, no replay")
 
     def call(self, name, args):
-        read_only = (name, args.get("action")) in {
-            ("automation", "get"), ("resource", "get"),
-            ("session", "messages"), ("sessions", "list"), ("compat_task", "get"), ("automation", "wait_status")}
-        read_only = read_only or (name == "export" and args.get("action") == "export"
-            and args.get("format") == "native" and isinstance(args.get("session_ref"), str)
-            and bool(args["session_ref"]) and set(args) <= {"action", "session_ref", "format", "inline"} and args.get("inline", True) is True)
+        read_only = name in {
+            "automation_get", "resource_get", "session_messages", "session_list",
+            "compat_task", "automation_wait_status", "session_export"}
+        read_only = read_only and (name != "session_export" or (
+            args.get("format") == "native"
+            and isinstance(args.get("session_ref"), str)
+            and bool(args["session_ref"]) and set(args) <= {"session_ref", "format", "inline"} and args.get("inline", True) is True))
         retry_deadline = time.monotonic()+150
         while True:
             value = self.rpc("tools/call", {"name": name, "arguments": args})
@@ -341,7 +342,7 @@ def messages(client, session):
     check(session == state.get("session_ref") and state.get("native_session_id"), "exact native history binding missing")
     if client.history_reader is None:
         client.history_reader = require_history_reader(state)
-    value = client.call("export", {"action": "export", "session_ref": session, "format": "native", "inline": True})
+    value = client.call("session_export", {"session_ref": session, "format": "native", "inline": True})
     proof, rows = parse_native_export(value, session, state["native_session_id"])
     # Native read plus optional indexing in this private authority. The full
     # export is retained so the ID/count proof remains independently reviewable.
@@ -393,7 +394,7 @@ def initial_prompt_key(state):
 def assert_native_idle(client, session):
     state = client.state
     check(session == state.get("session_ref"), "native idle target mismatch")
-    listing = client.call("sessions", {"action": "list"})
+    listing = client.call("session_list", {})
     selected = [row for row in listing.get("sessions", []) if row.get("session_ref") == session]
     check(listing.get("native_coverage_complete") is True and len(selected) == 1, "native_status_incomplete")
     native = selected[0].get("native", {})
@@ -439,7 +440,7 @@ def wait_marker(client, session, marker, timeout=120):
             # A first streamed answer can precede another native turn promoted
             # from the same inbox item. Wait for stable native idle, then inspect
             # the history again before claiming a single continuation.
-            listing = client.call("sessions", {"action":"list"})
+            listing = client.call("session_list", {})
             selected = [row for row in listing.get("sessions", []) if row.get("session_ref")==session]
             native = selected[0].get("native") if len(selected)==1 else None
             idle = (listing.get("native_coverage_complete") is True and isinstance(native,dict)
@@ -577,7 +578,7 @@ def session_start(client, root, state):
     prompt = ("This is a disposable test session for Agent Herder. Do not use tools, inspect files, contact anyone, or start work. "
               "Reply exactly "+marker+" and end this turn. When a later process completion receipt arrives, "
               "reply exactly RESUMED_"+MARKER+" exit=0 and end the turn. Never continue a repository task.")
-    result = effect(client,root,state,"create_session","create",{"action":"create","instance_ref":state["instance_ref"],
+    result = effect(client,root,state,"create_session","session_create",{"instance_ref":state["instance_ref"],
         "prompt":prompt,"request_key":state["run"]+"-create"})
     state["create_admission"] = result;save(root/"checkpoint.json",state)
     completed = observe_task(client,root,state,"create_session")
@@ -602,15 +603,15 @@ def run_process(client,root,state):
     state["before_wait_native"] = native_baseline(client,state)
     save(root/"checkpoint.json",state)
     resource=state["resource_ref"]
-    descriptor=effect(client,root,state,"resource_register","resource",{"action":"register","resource_ref":resource,
+    descriptor=effect(client,root,state,"resource_register","resource_register",{"resource_ref":resource,
         "scope":{"type":"global"},"kind":{"type":"other","name":"build"},"external_ref":"fixture:"+state["run"],
         "authority_ref":state["storage_id"]})
     state["descriptor"]=descriptor
     expires=int(time.time())+15
-    claim=effect(client,root,state,"resource_claim","resource",{"action":"claim","resource_ref":resource,
+    claim=effect(client,root,state,"resource_claim","resource_claim",{"resource_ref":resource,
         "purpose":"Only this QA build","request_key":state["run"]+"-claim","expires_at":"unix-seconds:"+str(expires)})
     state["initial_claim"]=claim;save(root/"checkpoint.json",state)
-    current=client.call("resource",{"action":"get","resource_ref":resource})
+    current=client.call("resource_get",{"resource_ref":resource})
     state["initial_resource"]=current
     claim_id=(current.get("claim") or {}).get("claim_id") or claim.get("claim_id")
     revision=(current.get("resource") or {}).get("revision") or descriptor.get("revision")
@@ -619,20 +620,20 @@ def run_process(client,root,state):
         "cwd":state["work"],"deadline_unix_ms":int(time.time()*1000)+180000,"stop_grace_ms":1000},
         "bindings":[{"resource_ref":resource,"claim_id":claim_id,"revision":revision,"ttl_seconds":15,"on_exit":"release"}],
         "wake_message":"The supervised QA build has finished. Do not use tools. Reply exactly RESUMED_"+MARKER+" exit=0 and end."}
-    admission=effect(client,root,state,"process_wait","automation",{"action":"create","session_ref":state["session_ref"],
+    admission=effect(client,root,state,"process_wait","automation_create",{"session_ref":state["session_ref"],
         "rule":rule,"request_key":state["run"]+"-process"})
     state["process_admission"]=admission
     state["rule_ref"]=admission.get("rule_ref")
     state["status"]="process_registered";save(root/"checkpoint.json",state)
     check(state["rule_ref"],"durable rule reference missing")
     time.sleep(4)
-    state["before_restart"]=client.call("automation",{"action":"get","rule_ref":state["rule_ref"]})
+    state["before_restart"]=client.call("automation_get",{"rule_ref":state["rule_ref"]})
     save(root/"checkpoint.json",state)
     client.close()
     time.sleep(18)
     client=MCP(root,state)
-    state["renewed_resource"]=client.call("resource",{"action":"get","resource_ref":resource})
-    state["after_restart"]=client.call("automation",{"action":"get","rule_ref":state["rule_ref"]})
+    state["renewed_resource"]=client.call("resource_get",{"resource_ref":resource})
+    state["after_restart"]=client.call("automation_get",{"rule_ref":state["rule_ref"]})
     renewed=(state["renewed_resource"].get("claim") or {}).get("expires_at")
     check(renewed and renewed.startswith("unix-seconds:") and int(renewed.split(":")[1])>int(time.time()),
           "worker did not renew the claim while core was absent")
@@ -645,7 +646,7 @@ def observe(client,root,state):
     check(state.get("rule_ref") and state.get("session_ref"), "existing process receipt required")
     deadline=time.monotonic()+180
     while time.monotonic()<deadline:
-        value=client.call("automation",{"action":"get","rule_ref":state["rule_ref"]})
+        value=client.call("automation_get",{"rule_ref":state["rule_ref"]})
         state["process_observed"]=value;save(root/"checkpoint.json",state)
         # Read the persisted wait state without guessing a tool response projection.
         with sqlite3.connect("file:"+state["database"]+"?mode=ro",uri=True) as db:
@@ -661,7 +662,7 @@ def observe(client,root,state):
     check(isinstance(baseline,dict) and baseline.get("history_complete") is True,
           "original pre-effect native baseline missing; cannot infer continuation count")
     state["wake_reply"]=verify_reply(client,state,baseline,"process-wake:"+state["rule_ref"],"RESUMED_"+MARKER+" exit=0")
-    state["terminal_resource"]=client.call("resource",{"action":"get","resource_ref":state["resource_ref"]})
+    state["terminal_resource"]=client.call("resource_get",{"resource_ref":state["resource_ref"]})
     check(state["terminal_resource"].get("claim") is None,"claim not released after complete process tree")
     check(state["wake_reply"]["count"]==1,"unexpected multiple native assistant wake replies")
     state["artifact_sha256"]=sha(root/"work/hello")
@@ -697,7 +698,7 @@ def main():
             client=MCP(root,state)
             if args.action=="preflight":
                 state["preflight"]={"tools":[x["name"] for x in client.tools],
-                    "instances":client.call("discover",{"action":"instances"})}
+                    "instances":client.call("discover_instances",{})}
                 save(root/"checkpoint.json",state)
             elif args.action=="start-session":session_start(client,root,state)
             elif args.action=="reconcile-session":
@@ -712,7 +713,7 @@ def main():
             elif args.action=="observe":observe(client,root,state)
             elif args.action=="archive":
                 check(state.get("status")=="PASS","archive only verified completed QA")
-                state["archive"]=effect(client,root,state,"archive","session",{"action":"archive","session_ref":state["session_ref"],"request_key":state["run"]+"-archive"})
+                state["archive"]=effect(client,root,state,"archive","session_archive",{"session_ref":state["session_ref"],"request_key":state["run"]+"-archive"})
                 save(root/"checkpoint.json",state)
         print(json.dumps({"status":state["status"],"checkpoint":str(root/"checkpoint.json"),
             "session_ref":state.get("session_ref"),"native_session_id":state.get("native_session_id"),

@@ -122,7 +122,7 @@ cd /home/roomhacker/agents-projects/agent-herder && \
 
 ### 4. Предупредить волну и проверить отсутствие живых потоков
 
-Ведущих предупредить за 30 минут. Перед restart получить через MCP `sessions` с `action=list` и убедиться, что нет `running`, `working` или другого живого хода. Не начинать `create` до подтверждения свободной волны. Если есть живые потоки — окно не продолжать.
+Ведущих предупредить за 30 минут. Перед restart получить через MCP `session_list` и убедиться, что нет `running`, `working` или другого живого хода. Не начинать `session_create` до подтверждения свободной волны. Если есть живые потоки — окно не продолжать.
 
 ### 5. Выполнить promote с явным auth-none и четырьмя профилями
 
@@ -174,7 +174,7 @@ cd /home/roomhacker/agents-projects/agent-herder && \
     --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"herder-release-acceptance","version":"1"}}}'
 ```
 
-Ожидается HTTP 200 и JSON-RPC `result.protocolVersion=2025-11-25`, с `result.capabilities.tools`. Затем отправить `notifications/initialized` и `tools/list` на той же loopback-двери; список должен содержать как минимум `discover`, `sessions`, `create`, `deliver`.
+Ожидается HTTP 200 и JSON-RPC `result.protocolVersion=2025-11-25`, с `result.capabilities.tools`. Затем отправить `notifications/initialized` и `tools/list` на той же loopback-двери; список должен содержать как минимум `discover_nodes`, `session_list`, `session_create`, `deliver_message`.
 
 Точные следующие запросы:
 
@@ -203,8 +203,8 @@ cd /home/roomhacker/agents-projects/agent-herder && \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -H 'MCP-Protocol-Version: 2026-07-28' \
-    -H 'Mcp-Method: tools/call' -H 'Mcp-Name: sessions' \
-    --data "$(jq -nc --argjson meta "$MCP_META" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{_meta:$meta,name:"sessions",arguments:{action:"list"}}}')"
+    -H 'Mcp-Method: tools/call' -H 'Mcp-Name: session_list' \
+    --data "$(jq -nc --argjson meta "$MCP_META" '{jsonrpc:"2.0",id:2,method:"tools/call",params:{_meta:$meta,name:"session_list",arguments:{}}}')"
 ```
 
 Успех — JSON-RPC 200, `isError` отсутствует/false, `structuredContent.sessions` читается, `complete=true` и в списке нет живых потоков перед callback-проверкой.
@@ -223,11 +223,11 @@ cd /home/roomhacker/agents-projects/agent-herder && \
     -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' \
     -H 'MCP-Protocol-Version: 2026-07-28' \
-    -H 'Mcp-Method: tools/call' -H 'Mcp-Name: create' \
-    --data "$(jq -nc --argjson meta "$MCP_META" --arg instance "$OPENCODE_INSTANCE_REF" --arg parent "$PARENT_NATIVE_SESSION_ID" --arg key "$REQUEST_KEY" '{jsonrpc:"2.0",id:3,method:"tools/call",params:{_meta:$meta,name:"create",arguments:{action:"create",instance_ref:$instance,project_ref:"/home/roomhacker/agents-projects/agent-herder",model:"<A1-confirmed-model>",prompt:"Ответь одним словом: OK",request_key:$key,on_complete:"notify_parent",sender:{hostId:"roomhacker-server-100",harness:"openchamber",nativeSessionId:$parent}}}}')"
+    -H 'Mcp-Method: tools/call' -H 'Mcp-Name: session_create' \
+    --data "$(jq -nc --argjson meta "$MCP_META" --arg instance "$OPENCODE_INSTANCE_REF" --arg parent "$PARENT_NATIVE_SESSION_ID" --arg key "$REQUEST_KEY" '{jsonrpc:"2.0",id:3,method:"tools/call",params:{_meta:$meta,name:"session_create",arguments:{instance_ref:$instance,project_ref:"/home/roomhacker/agents-projects/agent-herder",model:"<A1-confirmed-model>",prompt:"Ответь одним словом: OK",request_key:$key,on_complete:"notify_parent",sender:{hostId:"roomhacker-server-100",harness:"openchamber",nativeSessionId:$parent}}}}')"
 ```
 
-Ожидаемый результат — подтверждённое admission либо task-ref с последующим query-only `tasks/get`; повторять `create` при потерянном ответе нельзя. Для task-ref читать `tasks/get` по тому же `taskId`, с тем же `Mcp-Name`, пока не получен конечный подтверждённый исход. При завершении хердер должен создать ровно один durable completion-outbox item с ключом `parent-callback:sha256(child,turn)` и передать callback через OpenCode binding. Приёмка A1 должна независимо подтвердить сообщение в очереди OpenCode: `POST /api/session/{id}/prompt`, metadata `agentHerderInputId`, ровно один callback и отсутствие дублей. Потерянный ответ — `reconciliation_pending` и readback по тому же ключу, не повторная отправка.
+Ожидаемый результат — подтверждённое admission либо task-ref с последующим query-only `tasks/get`; повторять `session_create` при потерянном ответе нельзя. Для task-ref читать `tasks/get` по тому же `taskId`, с тем же `Mcp-Name`, пока не получен конечный подтверждённый исход. При завершении хердер должен создать ровно один durable completion-outbox item с ключом `parent-callback:sha256(child,turn)` и передать callback через OpenCode binding. Приёмка A1 должна независимо подтвердить сообщение в очереди OpenCode: `POST /api/session/{id}/prompt`, metadata `agentHerderInputId`, ровно один callback и отсутствие дублей. Потерянный ответ — `reconciliation_pending` и readback по тому же ключу, не повторная отправка.
 
 ## Отличия «до → после»
 

@@ -1,7 +1,9 @@
 //! Ordinary user and secret requests. Native permission decisions use their own dispatcher.
 mod resolution;
 mod store;
-pub use resolution::{accept_input, continuation, delivery_key, elicit, notice_answer};
+pub use resolution::{
+    accept_input, continuation, delivery_key, elicit, is_interactive, notice_answer,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use store::Store;

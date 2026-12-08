@@ -241,7 +241,7 @@ def wait_readback(core, session, markers, receipts, timeout=75):
     from ahap_opencode_stand import message_records
     deadline = time.monotonic() + timeout
     while True:
-        wire = rpc_tool(core, 'session', {'action': 'messages', 'session_ref': session})
+        wire = rpc_tool(core, 'session_messages', {'session_ref': session})
         rows = message_records(wire)
         if len(markers) == 1:
             ref = receipt_reference(receipts[0].get('native_receipt_id'))
@@ -351,7 +351,7 @@ def main():
         persist_evidence(evidence_path, evidence)
         evidence.update(phase='create_submitted', result='UNKNOWN')
         persist_evidence(evidence_path, evidence)
-        created = rpc_tool(core, 'create', {'action': 'create', 'instance_ref': instance,
+        created = rpc_tool(core, 'session_create', {'instance_ref': instance,
                           'prompt': marker, 'request_key': key})
         if created.get('resultType') != 'task' or not created.get('taskId'):
             raise RuntimeError('create outcome unknown: no task receipt; no replay')
@@ -373,7 +373,7 @@ def main():
         persist_evidence(evidence_path, evidence)
         evidence.update(phase='second_submitted', result='UNKNOWN')
         persist_evidence(evidence_path, evidence)
-        delivered = rpc_tool(core, 'deliver', {'action': 'session', 'session_ref': session,
+        delivered = rpc_tool(core, 'deliver_message', {'session_ref': session,
                              'message': second, 'mode': 'start' if args.native_rust else 'queue',
                              'request_key': second_key})
         if not isinstance(delivered, dict) or delivered.get('resultType') != 'task' or not isinstance(delivered.get('taskId'), str) or not delivered['taskId']:
@@ -399,22 +399,22 @@ def main():
                                 'export_native_complete':'UNKNOWN','search_with_coverage':'UNKNOWN',
                                 'projects_with_provenance':'UNKNOWN','reopen_without_resend':'UNKNOWN'})
         persist_evidence(evidence_path, evidence)
-        export_args = {'action':'export', 'session_ref':session, 'format':'native', 'inline':True}
-        exported = rpc_tool(core, 'export', export_args)
+        export_args = {'session_ref':session, 'format':'native', 'inline':True}
+        exported = rpc_tool(core, 'session_export', export_args)
         evidence['native_export'] = exported
         persist_evidence(evidence_path, evidence)
         if not export_matches(exported, [marker, second, *native_ids]):
             raise RuntimeError('native export lacks complete source or correlated transcript identities')
         evidence['checks']['export_native_complete'] = 'PASS'
-        search_args = {'action':'search', 'query':second}
-        search = rpc_tool(core, 'search', search_args)
+        search_args = {'query':second}
+        search = rpc_tool(core, 'search_sessions', search_args)
         evidence['search'] = search
         persist_evidence(evidence_path, evidence)
         if not search_matches(search, second):
             raise RuntimeError('search did not prove marker and complete coverage')
         evidence['checks']['search_with_coverage'] = 'PASS'
-        projects_args = {'action':'projects', 'instance_ref':instance}
-        projects = rpc_tool(core, 'discover', projects_args)
+        projects_args = {'instance_ref':instance}
+        projects = rpc_tool(core, 'discover_projects', projects_args)
         evidence['projects'] = projects
         persist_evidence(evidence_path, evidence)
         if not projects_match(projects, str(project)):
@@ -433,16 +433,16 @@ def main():
         after_tasks = [wait_task(core, task_id) for task_id in (created['taskId'], second_id)]
         if any(confirmed_receipt(t) is None for t in after_tasks) or [confirmed_receipt(t)['native_receipt_id'] for t in after_tasks] != ids:
             raise RuntimeError('restart did not preserve exact confirmed receipts')
-        export_after = rpc_tool(core, 'export', export_args)
+        export_after = rpc_tool(core, 'session_export', export_args)
         if not export_matches(export_after, [marker, second, *native_ids]):
             raise RuntimeError('restart lost native export evidence')
         before_payload = exported.get('structuredContent', {})
         after_payload = export_after.get('structuredContent', {})
         if before_payload.get('source') != after_payload.get('source') or before_payload.get('bytes_base64') != after_payload.get('bytes_base64'):
             raise RuntimeError('native export bytes or source changed after restart')
-        if not search_matches(rpc_tool(core, 'search', search_args), second):
+        if not search_matches(rpc_tool(core, 'search_sessions', search_args), second):
             raise RuntimeError('restart lost search coverage')
-        if not projects_match(rpc_tool(core, 'discover', projects_args), str(project)):
+        if not projects_match(rpc_tool(core, 'discover_projects', projects_args), str(project)):
             raise RuntimeError('restart lost project provenance')
         with urllib.request.urlopen(base[:-3] + '/_stats', timeout=5) as response:
             after_restart = json.load(response)['requests']
@@ -454,7 +454,7 @@ def main():
         persist_evidence(evidence_path, evidence)
         evidence['archive_attempted'] = True
         persist_evidence(evidence_path, evidence)
-        cleanup = rpc_tool(core, 'session', {'action':'archive','session_ref':session,'request_key':run_id+'-archive'})
+        cleanup = rpc_tool(core, 'session_archive', {'session_ref':session,'request_key':run_id+'-archive'})
         evidence['archive'] = cleanup
         persist_evidence(evidence_path, evidence)
         if cleanup.get('structuredContent', {}).get('archived') is not True:
@@ -468,7 +468,7 @@ def main():
             evidence['archive_attempted'] = True
             persist_evidence(evidence_path, evidence)
             try:
-                evidence['archive'] = rpc_tool(core, 'session', {'action':'archive',
+                evidence['archive'] = rpc_tool(core, 'session_archive', {
                     'session_ref':evidence['session_ref'],'request_key':run_id+'-archive'})
             except Exception as error:
                 evidence['archive'] = {'effect':'unknown','error':str(error)[:500]}

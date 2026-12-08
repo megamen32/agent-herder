@@ -147,7 +147,7 @@ class Mcp:
         discovery = self.rpc("server/discover", {"_meta":META})
         check("result" in discovery or "serverInfo" in discovery or isinstance(discovery, dict), f"public discover failed: {discovery}")
         self.tools = {tool["name"] for tool in self.rpc("tools/list", {"_meta":META}).get("tools", [])}
-        check({"automation","create","stop"}.issubset(self.tools), f"public MCP tools missing: {self.tools}")
+        check({"automation_create","session_create","session_stop","automation_reconcile"}.issubset(self.tools), f"public MCP tools missing: {self.tools}")
 
     def call(self, name: str, arguments: dict) -> dict:
         result = self.rpc("tools/call", {"_meta":META,"name":name,"arguments":arguments})
@@ -163,7 +163,7 @@ class Mcp:
 
 
 def create_root(mcp: Mcp, db: Path, root: Path, profile_index: int, instance: str, key: str) -> str:
-    created = mcp.call("create", {"action":"create","instance_ref":instance,
+    created = mcp.call("session_create", {"instance_ref":instance,
         "prompt":"WIRE-FIXTURE-NO-MODEL","request_key":key})
     check(created.get("resultType") == "task" and isinstance(created.get("taskId"), str),
           f"public create did not return its durable task handle: {created}")
@@ -219,19 +219,19 @@ def main() -> None:
         state["sessions"][child_native_id]["meta"]["nativeLastTurn"] = {"turnId":"wire-turn-1","status":"completed"}
         child_state.write_text(json.dumps(state))
 
-        created = server.call("automation", {"action":"create","session_ref":parent,
+        created = server.call("automation_create", {"session_ref":parent,
             "rule":{"kind":"child_completion","child_ref":child,"wake_message":"WAKE-WIRE-RESUME"},
             "request_key":"automation-rule-key"})
         rule_ref = created.get("rule_ref")
         check(isinstance(rule_ref, str) and rule_ref.startswith("completion-rule:"), f"automation create failed: {created}")
-        changed_rule = server.rpc("tools/call", {"_meta":META,"name":"automation","arguments":{
-            "action":"create","session_ref":parent,
+        changed_rule = server.rpc("tools/call", {"_meta":META,"name":"automation_create","arguments":{
+            "session_ref":parent,
             "rule":{"kind":"child_completion","child_ref":child,"wake_message":"WAKE-WIRE-CHANGED"},
             "request_key":"automation-rule-key"}})
         check(changed_rule.get("isError") is True
               and changed_rule.get("structuredContent", {}).get("code") == "idempotency_conflict",
               f"same owner request key with changed rule payload must conflict: {changed_rule}")
-        reconciled = server.call("automation", {"action":"reconcile","rule_ref":rule_ref,
+        reconciled = server.call("automation_reconcile", {"rule_ref":rule_ref,
             "child_ref":child,"event_id":"wire-turn-1"})
         receipt = find_key(reconciled, {"_herder_delivery_task"})
         check(receipt, f"reconcile did not return durable delivery task receipt: {reconciled}")
@@ -244,19 +244,19 @@ def main() -> None:
 
         server.close(); server = None
         server = Mcp(profiles)
-        replay = server.call("automation", {"action":"reconcile","rule_ref":rule_ref,
+        replay = server.call("automation_reconcile", {"rule_ref":rule_ref,
             "child_ref":child,"event_id":"wire-turn-1"})
         replay_receipt = replay.get("delivery", {}).get("taskId")
         check(replay_receipt == receipt, f"restart replay did not read the original task receipt: {replay}")
         check(replay.get("delivery", {}).get("taskId") == receipt, f"restart readback did not return original durable task receipt: {replay}")
         check(len(json.loads(child_state.read_text())["wake_calls"]) == 1, "restart duplicate caused an additional native send")
 
-        stop = server.call("stop", {"action":"stop","session_ref":parent,"request_key":"humanstop-parent"})
+        stop = server.call("session_stop", {"session_ref":parent,"request_key":"humanstop-parent"})
         check(not stop.get("code") == "unauthorized", f"HumanStop request rejected unexpectedly: {stop}")
         state = json.loads(child_state.read_text())
         state["sessions"][child_native_id]["meta"]["nativeLastTurn"] = {"turnId":"wire-turn-2","status":"completed"}
         child_state.write_text(json.dumps(state))
-        held = server.rpc("tools/call", {"_meta":META,"name":"automation","arguments":{"action":"reconcile",
+        held = server.rpc("tools/call", {"_meta":META,"name":"automation_reconcile","arguments":{
             "rule_ref":rule_ref,"child_ref":child,"event_id":"wire-turn-2"}})
         held_data = held.get("structuredContent", {})
         check(held_data.get("delivery", {}).get("isError") is True

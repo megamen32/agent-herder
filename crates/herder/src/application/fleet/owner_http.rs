@@ -54,7 +54,13 @@ impl OwnerHttp {
         if value["id"] != id || value["jsonrpc"] != "2.0" {
             return Err("fleet_rpc_identity_mismatch");
         }
+        if super::is_unknown_tool_response(&value) {
+            return Err(super::LEGACY_TOOL_REQUIRED);
+        }
         let result = &value["result"];
+        if super::is_unknown_tool_response(result) {
+            return Err(super::LEGACY_TOOL_REQUIRED);
+        }
         if result["isError"] == true {
             return Err(match result["structuredContent"]["code"].as_str() {
                 Some("unauthorized" | "permission_denied") => "fleet_permission_denied",

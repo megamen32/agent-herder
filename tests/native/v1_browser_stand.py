@@ -124,9 +124,9 @@ def run(config, run_case=False):
             record['phase'] = 'create' if index == 0 else 'second_deliver'
             record['native_sends'] = index + 1  # attempts, not proof of acceptance
             save()
-            call = helpers.rpc_tool(core, 'create' if index == 0 else 'deliver',
-                {'action':'create','instance_ref':config['instance'],'prompt':prompt,'request_key':keys[index]}
-                if index == 0 else {'action':'session','session_ref':session,'message':prompt,'mode':'queue','request_key':keys[index]})
+            call = helpers.rpc_tool(core, 'session_create' if index == 0 else 'deliver_message',
+                {'instance_ref':config['instance'],'prompt':prompt,'request_key':keys[index]}
+                if index == 0 else {'session_ref':session,'message':prompt,'mode':'queue','request_key':keys[index]})
             task_id = retain_mutation_reply(record, call, save)
             tasks.append(task_id)
             record['task_ids'] = tasks
@@ -149,7 +149,7 @@ def run(config, run_case=False):
                 raise RuntimeError('delivery not confirmed; do not replay')
             deadline = time.monotonic() + 150
             while True:
-                rows = helpers.message_texts(helpers.rpc_tool(core, 'session', {'action':'messages','session_ref':session}))
+                rows = helpers.message_texts(helpers.rpc_tool(core, 'session_messages', {'session_ref':session}))
                 if ('user', prompt) in rows and ('assistant', markers[index]) in rows:
                     break
                 if time.monotonic() >= deadline:
@@ -158,8 +158,8 @@ def run(config, run_case=False):
         if len({r['native_receipt_id'] for r in record['delivery_receipts']}) != 2:
             raise RuntimeError('separate browser inputs lack distinct native receipts')
         record['checks'].update(create='PASS', second_deliver_same_session='PASS', read_both='PASS')
-        exported = helpers.public_export_readiness(helpers.rpc_tool(core,'export',
-            {'action':'export','session_ref':session,'format':'native'}), 'native')
+        exported = helpers.public_export_readiness(helpers.rpc_tool(core,'session_export',
+            {'session_ref':session,'format':'native'}), 'native')
         raw = exported.pop('_payload_bytes', None)
         record['export'] = exported
         if raw:
@@ -169,12 +169,12 @@ def run(config, run_case=False):
         if exported['status'] != 'confirmed' or not raw or not all(m.encode() in raw for m in markers + [r['native_receipt_id'] for r in record['delivery_receipts']]):
             raise RuntimeError('full native export unproven')
         record['checks']['export_native_complete'] = 'PASS'
-        search = helpers.search_marker_coverage(helpers.rpc_tool(core,'search',{'action':'search','query':markers[1]}),markers[1])
+        search = helpers.search_marker_coverage(helpers.rpc_tool(core,'search_sessions',{'query':markers[1]}),markers[1])
         record['search'] = search
         if search['status'] != 'confirmed':
             raise RuntimeError('search marker coverage unproven')
         record['checks']['search_with_coverage'] = 'PASS'
-        projects = helpers.rpc_tool(core,'discover',{'action':'projects','instance_ref':config['instance']})
+        projects = helpers.rpc_tool(core,'discover_projects',{'instance_ref':config['instance']})
         record['projects'] = projects
         if projects.get('isError') or helpers._unsupported_receipt(projects):
             raise RuntimeError('public projects unavailable')
@@ -187,7 +187,7 @@ def run(config, run_case=False):
         core.close()
         core = BrowserRpc(manifest['core'], profile_path, env)
         core.preflight()
-        rows = helpers.message_texts(helpers.rpc_tool(core,'session',{'action':'messages','session_ref':session}))
+        rows = helpers.message_texts(helpers.rpc_tool(core,'session_messages',{'session_ref':session}))
         if not all(('user',p) in rows and ('assistant',m) in rows for p,m in zip(prompts,markers)):
             raise RuntimeError('reopened readback incomplete')
         record['checks']['reopen_without_resend'] = 'PASS'
@@ -206,7 +206,7 @@ def run(config, run_case=False):
             if run_case and record.get('session_ref'):
                 save()
                 try:
-                    cleanup = helpers.rpc_tool(core, 'session', {'action':'archive',
+                    cleanup = helpers.rpc_tool(core, 'session_archive', {
                         'session_ref':record['session_ref'], 'request_key':config['run_id']+'-archive'})
                     record['cleanup'] = cleanup
                     record['checks']['archive_test_chat'] = 'PASS' if cleanup.get('structuredContent', cleanup).get('archived') is True else 'INCOMPLETE'

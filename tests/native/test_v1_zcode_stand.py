@@ -117,14 +117,14 @@ class SuccessReceipt(unittest.TestCase):
         calls=[]
         def rpc(client, name, args):
             calls.append((name,args))
-            if name in ('create','deliver'): return {'resultType':'task','taskId':name}
-            if name=='session' and args['action']=='messages': return messages
-            if name=='export': return {'structuredContent':{'complete':True,'bytes_base64':
+            if name in ('session_create','deliver_message'): return {'resultType':'task','taskId':name}
+            if name=='session_messages': return messages
+            if name=='session_export': return {'structuredContent':{'complete':True,'bytes_base64':
                 base64.b64encode(json.dumps(rows).encode()).decode()}}
-            if name=='search': return {'structuredContent':{'complete':True,'hits':[{'session_ref':session}]}}
-            if name=='discover': return {'structuredContent':{'projects':[
+            if name=='search_sessions': return {'structuredContent':{'complete':True,'hits':[{'session_ref':session}]}}
+            if name=='discover_projects': return {'structuredContent':{'projects':[
                 {'project_ref':'/herder-owner-home/work','source':'authorized_native_session'}]}}
-            if name=='session' and args['action']=='archive':
+            if name=='session_archive':
                 saved=json.loads((root/'zcode-v1-receipt.json').read_text())
                 self.assertTrue(saved['archive_attempted'])
                 self.assertEqual(saved['archive_key'],args['request_key'])
@@ -150,12 +150,15 @@ class SuccessReceipt(unittest.TestCase):
                'structuredContent':{'archived':True,'effect':'confirmed','session_ref':'session:fixture'}}
         with tempfile.TemporaryDirectory() as tmp:
             calls,output,saved=self.run_fixture(Path(tmp),reply)
-            self.assertEqual([a for n,a in calls if a.get('action')=='archive'],[
-                {'action':'archive','session_ref':'session:fixture','request_key':'zcode-v1-create-archive-fixture-archive'}])
-            self.assertEqual(calls[-1][1]['action'],'archive')
+            self.assertEqual([a for n,a in calls if n=='session_archive'],[
+                {'session_ref':'session:fixture','request_key':'zcode-v1-create-archive-fixture-archive'}])
+            self.assertEqual(calls[-1][0],'session_archive')
             self.assertEqual(saved['archive'],reply)
         report=json.loads(output)
         self.assertEqual(report['status'],'PASS')
+        self.assertIn('export',report['evidence'])
+        self.assertIn('search',report['evidence'])
+        self.assertIn('discover',report['evidence'])
         self.assertEqual(report['evidence']['archive'],reply)
         self.assertTrue(report['evidence']['archive_attempted'])
         self.assertEqual(report['evidence']['archive_key'],'zcode-v1-create-archive-fixture-archive')
@@ -167,7 +170,7 @@ class SuccessReceipt(unittest.TestCase):
             RuntimeError('archive transport outcome unknown')]:
             with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:
                 calls,output,saved=self.run_fixture(Path(tmp),reply)
-                self.assertEqual(sum(a.get('action')=='archive' for n,a in calls),1)
+                self.assertEqual(sum(n=='session_archive' for n,a in calls),1)
                 self.assertEqual(output,'')
                 self.assertNotEqual(saved['result'],'PASS')
                 self.assertIn('archive',saved)

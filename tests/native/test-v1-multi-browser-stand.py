@@ -59,9 +59,9 @@ class MultiBrowserStandTests(unittest.TestCase):
                     clock[0] += min(40, timeout)
                     return {'taskId': 'create-operation:owned', 'status': 'working'}
                 name, args = params['name'], params['arguments']
-                if name == 'discover':
+                if name == 'discover_instances':
                     return {'structuredContent': {'instances': [{'instance_ref': 'chatgpt-profile-0'}]}}
-                if name == 'create':
+                if name == 'session_create':
                     profile = json.loads(Path(client.process.argv[-1]).read_text())
                     with sqlite3.connect(profile['database']) as connection:
                         connection.execute('INSERT INTO tasks VALUES (?,?,?,?)', (
@@ -72,7 +72,7 @@ class MultiBrowserStandTests(unittest.TestCase):
                         connection.execute('INSERT INTO session_bindings VALUES (?,?,?,?)',
                             ('session:owned', 'qa-controller', 'chatgpt-profile-0', 'native-owned'))
                     return {'taskId': 'create-operation:owned', 'status': 'working'}
-                if name == 'session' and args['action'] == 'archive':
+                if name == 'session_archive':
                     return {'structuredContent': {'archived': True}}
                 raise AssertionError((method, params))
 
@@ -103,10 +103,10 @@ class MultiBrowserStandTests(unittest.TestCase):
                 self.assertLessEqual(polls[-1]['timeout_s'], 150)
             else:
                 self.assertTrue(all(poll['response']['status'] == 'working' for poll in polls))
-            mutations = [params for method, params, *_ in calls if method == 'tools/call' and params['name'] in ('create', 'deliver')]
+            mutations = [params for method, params, *_ in calls if method == 'tools/call' and params['name'] in ('session_create', 'deliver_message')]
             self.assertEqual(len(mutations), 1, 'accepted create must never be reissued')
             archives = [(params, pid) for method, params, _, pid in calls if method == 'tools/call'
-                        and params['name'] == 'session' and params['arguments']['action'] == 'archive']
+                        and params['name'] == 'session_archive']
             self.assertEqual(len(archives), 1)
             self.assertEqual(archives[0][0]['arguments']['session_ref'], 'session:owned')
             if transport_timeout:

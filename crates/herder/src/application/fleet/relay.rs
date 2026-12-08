@@ -120,6 +120,9 @@ impl Relay {
                     .map_err(|_| "gptadmin_invalid_response")?;
             }
         };
+        if super::is_unknown_tool_response(&envelope) {
+            return Err(super::LEGACY_TOOL_REQUIRED);
+        }
         if envelope["id"] != id || envelope.get("error").is_some() {
             return Err("gptadmin_rpc_failed");
         }
@@ -198,6 +201,9 @@ impl Relay {
 
 fn unwrap(mut value: Value) -> Result<Value, &'static str> {
     for _ in 0..8 {
+        if super::is_unknown_tool_response(&value) {
+            return Err(super::LEGACY_TOOL_REQUIRED);
+        }
         if value["isError"] == true || value["status"] == "failed" {
             return Err("gptadmin_tool_failed");
         }

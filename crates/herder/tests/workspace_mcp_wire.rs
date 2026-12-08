@@ -141,8 +141,8 @@ async fn server(f: &Fixture, principal: &str) -> Wire {
         task,
     }
 }
-async fn call(wire: &mut Wire, id: u64, args: Value) -> Value {
-    let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"workspace-wire-test","version":"1"}},"name":"resource","arguments":args}});
+async fn call(wire: &mut Wire, id: u64, name: &str, args: Value) -> Value {
+    let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"workspace-wire-test","version":"1"}},"name":name,"arguments":args}});
     wire.write
         .write_all(format!("{request}\n").as_bytes())
         .await
@@ -159,7 +159,13 @@ async fn close(wire: Wire) {
 async fn native_tools_call_and_offline_cli_share_claim_owner() {
     let f = Fixture::new();
     let mut alice = server(&f, "alice").await;
-    let claim = call(&mut alice, 1, json!({"action":"claim","resource_ref":f.resource,"purpose":"wire owner","request_key":"alice-key"})).await;
+    let claim = call(
+        &mut alice,
+        1,
+        "resource_claim",
+        json!({"resource_ref":f.resource,"purpose":"wire owner","request_key":"alice-key"}),
+    )
+    .await;
     assert_eq!(
         claim["result"]["structuredContent"]["status"], "acquired",
         "{claim}"
@@ -178,7 +184,8 @@ async fn native_tools_call_and_offline_cli_share_claim_owner() {
     let denied = call(
         &mut bob,
         2,
-        json!({"action":"release","resource_ref":f.resource,"claim_id":claim_id}),
+        "resource_release",
+        json!({"resource_ref":f.resource,"claim_id":claim_id}),
     )
     .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
