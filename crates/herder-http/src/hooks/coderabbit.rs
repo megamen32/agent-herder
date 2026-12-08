@@ -86,59 +86,62 @@ impl CodeRabbit {
         server: &ScopedTaskServer,
         headers: &HeaderMap,
         payload: &Value,
-    ) -> Response {
-        let Some((pr, comment_id)) = self.event_ids(payload) else {
-            return StatusCode::NO_CONTENT.into_response();
+    ) -> Option<Response> {
+        let (pr, comment_id) = self.event_ids(payload)?;
+        let work = tokio::time::timeout(Duration::from_secs(8), self.lookup(pr, comment_id)).await;
+        let args = match work {
+            Ok(Ok(args)) => args?,
+            _ => {
+                return Some(
+                    (StatusCode::BAD_GATEWAY, "CodeRabbit GitHub lookup failed").into_response(),
+                );
+            }
         };
         let Some(delivery) = headers
             .get("X-GitHub-Delivery")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| uuid::Uuid::parse_str(v).ok())
         else {
-            return (
-                StatusCode::BAD_REQUEST,
-                "missing or invalid GitHub delivery ID",
-            )
-                .into_response();
-        };
-        let work = tokio::time::timeout(Duration::from_secs(8), self.lookup(pr, comment_id)).await;
-        let args = match work {
-            Ok(Ok(Some(args))) => args,
-            Ok(Ok(None)) => return StatusCode::NO_CONTENT.into_response(),
-            _ => {
-                return (StatusCode::BAD_GATEWAY, "CodeRabbit GitHub lookup failed").into_response();
-            }
-        };
-        match server
-            .coderabbit_finding(
-                self.config.repository_id,
-                comment_id,
-                delivery.to_string(),
-                args,
-            )
-            .await
-        {
-            Some(result) if result.is_error != Some(true) => {
-                (StatusCode::ACCEPTED, axum::Json(result.structured_content)).into_response()
-            }
-            Some(result)
-                if result
-                    .structured_content
-                    .as_ref()
-                    .is_some_and(|value| value["code"] == "coderabbit_pr_busy") =>
-            {
+            return Some(
                 (
-                    StatusCode::CONFLICT,
-                    "CodeRabbit repair already active; redeliver after completion",
+                    StatusCode::BAD_REQUEST,
+                    "missing or invalid GitHub delivery ID",
                 )
-                    .into_response()
-            }
-            _ => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "CodeRabbit workflow unavailable",
-            )
-                .into_response(),
-        }
+                    .into_response(),
+            );
+        };
+        Some(
+            match server
+                .coderabbit_finding(
+                    self.config.repository_id,
+                    comment_id,
+                    delivery.to_string(),
+                    args,
+                )
+                .await
+            {
+                Some(result) if result.is_error != Some(true) => {
+                    (StatusCode::ACCEPTED, axum::Json(result.structured_content)).into_response()
+                }
+                Some(result)
+                    if result
+                        .structured_content
+                        .as_ref()
+                        .is_some_and(|value| value["code"] == "coderabbit_delivery_conflict") =>
+                {
+                    (
+                        StatusCode::CONFLICT,
+                        "GitHub delivery ID already belongs to a different finding",
+                    )
+                        .into_response()
+                }
+                _ => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "CodeRabbit workflow unavailable",
+                )
+                    .into_response(),
+            },
+        )
     }
 
     fn event_ids(&self, payload: &Value) -> Option<(u64, u64)> {
@@ -174,12 +177,11 @@ impl CodeRabbit {
                 .header("Accept", "application/vnd.github+json")
         };
         let pull_url = format!("{base}/pulls/{pr}");
-        let pull: Value = get(pull_url.clone())
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+        let response = get(pull_url.clone()).send().await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let pull: Value = response.error_for_status()?.json().await?;
         let Some(branch) = pull["head"]["ref"]
             .as_str()
             .filter(|branch| safe_branch(branch))
@@ -198,9 +200,11 @@ impl CodeRabbit {
         for page in 1..=100 {
             let response = get(format!("{pull_url}/comments?per_page=100&page={page}"))
                 .send()
-                .await?
-                .error_for_status()?;
-            let comments: Vec<Value> = response.json().await?;
+                .await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            let comments: Vec<Value> = response.error_for_status()?.json().await?;
             for comment in &comments {
                 let body = comment["body"].as_str().unwrap_or_default();
                 if comment["in_reply_to_id"].as_u64() == Some(comment_id) {
@@ -224,7 +228,6 @@ impl CodeRabbit {
                     json!({
                         "repo": self.config.repo, "pr": pr, "branch": branch,
                         "worktree": self.config.worktree, "gate": self.config.gate,
-                        "comment_id": comment_id,
                     })
                 }));
             }

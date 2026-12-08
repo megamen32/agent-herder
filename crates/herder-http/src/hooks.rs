@@ -45,8 +45,9 @@ async fn receive(
             .get("X-GitHub-Event")
             .is_some_and(|event| event == "pull_request_review_comment")
         && let Some(config) = &state.coderabbit
+        && let Some(response) = config.receive(&state.server, &headers, &payload).await
     {
-        return config.receive(&state.server, &headers, &payload).await;
+        return response;
     }
     let event = serde_json::json!({
         "source": source,

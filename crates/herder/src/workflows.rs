@@ -1010,10 +1010,17 @@ impl WorkflowApplication {
         database.with_extension("workflow-jobs.json")
     }
 
+    /// Both the workflow engine and the owner's wait tools open this store.
+    pub fn open_jobs(database: &Path) -> io::Result<JobRegistry> {
+        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), |job| {
+            queued_finding_source(job).is_some()
+        })
+    }
+
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
-        let jobs = Arc::new(JobRegistry::open(Self::workflow_jobs_path(database))?);
+        let jobs = Arc::new(Self::open_jobs(database)?);
         Ok(Self {
             workflows,
             blocks,
@@ -1069,7 +1076,18 @@ impl WorkflowApplication {
             Some((repo, comment, _)) => format!("coderabbit-fix:github:{repo}:{comment}"),
             None => format!("{}:{}", name, digest(args.to_string().as_bytes())),
         };
-        let args = normalize_workflow_args(args);
+        let mut args = normalize_workflow_args(args);
+        if name == "coderabbit-fix"
+            && let Some(args) = args.as_object_mut()
+        {
+            args.remove("comment_id");
+            if let Some((_, comment, _)) = finding.as_ref() {
+                args.insert("comment_id".into(), json!(comment));
+            }
+        }
+        if finding.is_some() && !source.starts_with("// coderabbit-fix: verified-comment-v1\n") {
+            return Err("coderabbit_verified_workflow_required");
+        }
         let legacy_request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let blocks = self
             .blocks
@@ -1099,45 +1117,26 @@ impl WorkflowApplication {
         if let Some((repo, comment, delivery)) = &finding {
             metadata["github"] =
                 json!({"repository_id": repo, "comment_id": comment, "delivery": delivery});
+            metadata["queued_source"] = json!(source);
         }
         let (job, created) = self
             .jobs
-            .admit("workflow", request_key, None, Some(metadata), |job| {
+            .admit("workflow", request_key, None, Some(metadata.clone()), |job| {
                 let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
-                let number =
-                    |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
-                if name != "coderabbit-fix"
-                    || job.kind != "workflow"
-                    || !job.request_key.starts_with("coderabbit-fix:")
-                {
-                    return false;
-                }
-                let same_repository_id = finding.as_ref().is_some_and(|(repo, _, _)| {
+                if let Some((repo, _, delivery)) = &finding {
                     existing["github"]["repository_id"].as_u64() == Some(*repo)
-                });
-                if same_repository_id && finding.as_ref().is_some_and(|(_, _, delivery)| {
-                    existing["github"]["delivery"].as_str() == Some(delivery)
-                }) {
-                    return true;
+                        && existing["github"]["delivery"].as_str() == Some(delivery)
+                } else {
+                    name == "coderabbit-fix" && repair_conflicts(job, &metadata, false)
                 }
-                let same_repo = same_repository_id || existing["args"]["repo"]
-                    .as_str().zip(args["repo"].as_str())
-                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
-                let same_pr = same_repo && number(&existing["args"]["pr"])
-                    .is_some_and(|pr| Some(pr) == number(&args["pr"]));
-                let same_worktree = existing["args"]["worktree"].as_str()
-                    .is_some_and(|path| Some(path) == args["worktree"].as_str());
-                (same_pr || same_worktree) && (!job.state.terminal()
-                    || (job.state == JobState::Interrupted && job.result.is_some())
-                    // A cancelled workflow can still have a live native child.
-                    || (finding.is_some() && job.state == JobState::Cancelled))
             })
             .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock if finding.is_some() => "coderabbit_delivery_conflict",
                 io::ErrorKind::WouldBlock => "coderabbit_pr_busy",
                 _ => "workflow_store_unavailable",
             })?;
         // A retry returns the admitted run as it is: replaying it would repeat its effects.
-        if !created {
+        if !created || finding.is_some() {
             return Ok(job);
         }
         let id = job.id.clone();
@@ -1171,9 +1170,36 @@ impl WorkflowApplication {
             Ok(jobs) => jobs,
             Err(_) => return,
         };
-        for job in jobs {
+        for job in &jobs {
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
+                continue;
+            }
+            if job.state == JobState::Queued
+                && let Some(source) = queued_finding_source(job)
+            {
+                let metadata = job.metadata.as_ref().unwrap_or(&Value::Null);
+                if jobs.iter().any(|peer| {
+                    peer.state == JobState::Cancelled && repair_conflicts(peer, metadata, true)
+                }) {
+                    self.cancel(&job.id);
+                    continue;
+                }
+                let claimed = self.jobs.claim_queued(
+                    &job.id,
+                    |peer| repair_conflicts(peer, metadata, true),
+                    |job| {
+                        if let Some(metadata) = job.metadata.as_mut().and_then(Value::as_object_mut) {
+                            metadata.remove("queued_source");
+                        }
+                        // Resume through the regular journal if the owner exits before the worker starts.
+                        job.result = Some(json!({"source": source, "journal": Journal::new(), "due_at": 0}));
+                        job.status_message = Some("workflow running".into());
+                    },
+                );
+                if matches!(claimed, Ok(true)) {
+                    self.advance_claimed(job.id.clone(), source.to_owned(), Journal::new(), None);
+                }
                 continue;
             }
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
@@ -1375,6 +1401,16 @@ impl WorkflowApplication {
         if result.is_err() || !claimed {
             return;
         }
+        self.advance_claimed(id, source, journal, completion_cursor);
+    }
+
+    fn advance_claimed(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        completion_cursor: Option<(String, String)>,
+    ) {
         let application = self.clone_for_task();
         tokio::spawn(async move {
             application
@@ -3079,6 +3115,39 @@ fn webhook_matches(trigger: &Value, event: &Value) -> bool {
         })
 }
 
+fn queued_finding_source(job: &JobRecord) -> Option<&str> {
+    job.metadata.as_ref()?.get("queued_source")?.as_str()
+}
+
+fn repair_conflicts(job: &JobRecord, candidate: &Value, automatic: bool) -> bool {
+    if job.kind != "workflow" || !job.request_key.starts_with("coderabbit-fix:") {
+        return false;
+    }
+    if automatic && queued_finding_source(job).is_some() {
+        return false;
+    }
+    let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
+    let same_repo = existing["github"]["repository_id"]
+        .as_u64()
+        .is_some_and(|id| Some(id) == candidate["github"]["repository_id"].as_u64())
+        || existing["args"]["repo"]
+            .as_str()
+            .zip(candidate["args"]["repo"].as_str())
+            .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+    let number = |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
+    let same_pr = same_repo
+        && number(&existing["args"]["pr"])
+            .is_some_and(|pr| Some(pr) == number(&candidate["args"]["pr"]));
+    let same_worktree = existing["args"]["worktree"]
+        .as_str()
+        .is_some_and(|path| Some(path) == candidate["args"]["worktree"].as_str());
+    (same_pr || same_worktree)
+        && (!job.state.terminal()
+            || (job.state == JobState::Interrupted && job.result.is_some())
+            // A cancelled, activated workflow can still have a live native child.
+            || (automatic && job.state == JobState::Cancelled))
+}
+
 impl ApplicationPort for WorkflowApplication {
     fn call<'a>(
         &'a self,
@@ -3726,6 +3795,51 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("workflow did not complete using the saved block");
+    }
+
+    #[tokio::test]
+    async fn verified_findings_wait_durably_for_the_active_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&db).unwrap();
+        let args = json!({"repo": "owner/repo", "pr": 17, "worktree": "/dedicated", "comment_id": 999});
+        let source = "// coderabbit-fix: verified-comment-v1\nglobalThis.main = async function main(args: any) { return args.comment_id; };";
+        let admit = |app: &WorkflowApplication, comment, delivery: &str| {
+            app.admit_run(
+                "coderabbit-fix".into(),
+                source.into(),
+                args.clone(),
+                Some((1, comment, delivery.into())),
+            )
+            .unwrap()
+        };
+        let first = admit(&app, 31, "first");
+        let second = admit(&app, 32, "second");
+        assert_eq!(second.state, JobState::Queued);
+        assert_eq!(admit(&app, 32, "fresh delivery").id, second.id);
+        drop(app);
+
+        let wait_tools = WorkflowApplication::open_jobs(&db).unwrap();
+        assert_eq!(wait_tools.get(&second.id).unwrap().unwrap().state, JobState::Queued);
+        let app = WorkflowApplication::open(&db).unwrap();
+        assert_eq!(app.jobs.get(&second.id).unwrap().unwrap().state, JobState::Queued);
+        // The current-thread test cannot advance a spawned task during this tick.
+        app.tick();
+        assert_eq!(app.jobs.get(&first.id).unwrap().unwrap().state, JobState::Running);
+        assert_eq!(app.jobs.get(&second.id).unwrap().unwrap().state, JobState::Queued);
+        for _ in 0..100 {
+            app.tick();
+            if let Some(record) = app.jobs.get(&second.id).unwrap()
+                && record.state == JobState::Completed
+            {
+                assert_eq!(app.jobs.get(&first.id).unwrap().unwrap().result, Some(json!(31)));
+                assert_eq!(record.result, Some(json!(32)));
+                assert_eq!(app.jobs.list().unwrap().len(), 2);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("queued verified finding did not advance");
     }
 
     #[tokio::test]

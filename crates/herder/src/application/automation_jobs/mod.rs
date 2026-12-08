@@ -77,6 +77,13 @@ impl JobRegistry {
     }
 
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_queued(path, |_| false)
+    }
+
+    pub(crate) fn open_with_queued(
+        path: impl Into<PathBuf>,
+        durable_queue: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<Self> {
         let registry = Self {
             path: path.into(),
             owned: Mutex::default(),
@@ -85,6 +92,9 @@ impl JobRegistry {
         let (_guard, mut store) = registry.load()?;
         let mut changed = false;
         for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
+            if job.state == JobState::Queued && durable_queue(job) {
+                continue;
+            }
             let owner = registry.owner_file(&job.id)?;
             match owner.try_lock() {
                 Ok(()) => {
@@ -209,6 +219,41 @@ impl JobRegistry {
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
         let (_guard, store) = self.load()?;
         Ok(store.jobs.iter().find(|job| job.id == id).cloned())
+    }
+
+    /// Check peer jobs and claim an effect-free queued job in one transaction.
+    pub(crate) fn claim_queued(
+        &self,
+        id: &str,
+        conflicts: impl Fn(&JobRecord) -> bool,
+        activate: impl FnOnce(&mut JobRecord),
+    ) -> io::Result<bool> {
+        let (_guard, mut store) = self.load()?;
+        let Some(index) = store.jobs.iter().position(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if store.jobs[index].state != JobState::Queued
+            || store.jobs.iter().any(|job| job.id != id && conflicts(job))
+        {
+            return Ok(false);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        if !owned.contains_key(id) {
+            let owner = self.owner_file(id)?;
+            match owner.try_lock() {
+                Ok(()) => {
+                    owned.insert(id.to_owned(), owner);
+                }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        let job = &mut store.jobs[index];
+        job.state = JobState::Running;
+        job.updated_at_ms = now_ms();
+        activate(job);
+        self.persist(&store)?;
+        Ok(true)
     }
 
     pub fn list(&self) -> io::Result<Vec<JobRecord>> {
