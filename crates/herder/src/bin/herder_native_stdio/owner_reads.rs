@@ -2594,6 +2594,85 @@ for line in sys.stdin:
         assert_eq!(none["sessions"].as_array().unwrap().len(), 0, "{none}");
         assert_eq!(none["complete"], true);
     }
+
+    #[test]
+    #[ignore = "large registered corpus; run explicitly to compare against the owner read deadline"]
+    fn large_scoped_listing_resolves_receipts_within_owner_read_deadline() {
+        let mut f = Fixture::new();
+        f.policy.harness = "codex".into();
+        for i in 0..1_002 {
+            let reference = format!("child-{i:04}");
+            f.create(
+                "alice",
+                &reference,
+                &f.policy.instance,
+                &format!("native-{reference}"),
+            );
+        }
+        f.create("bob", "foreign-child", &f.policy.instance, "foreign-native");
+        let db = Connection::open(&f.policy.db).unwrap();
+        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3))
+            .unwrap();
+        let peer = |id: &str| DeliveryPeer {
+            host_id: "node".into(),
+            harness: "opencode".into(),
+            native_session_id: id.into(),
+        };
+        for (reference, caller) in [
+            ("child-0001", "parent-a"),
+            ("child-1001", "parent-b"),
+            ("foreign-child", "parent-a"),
+        ] {
+            let record = AttributionRecord {
+                created_by_session: Some(peer(caller)),
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO settings(scope,setting_key,value_json,revision,updated_at)
+                 VALUES(?1,'created_by',?2,1,'now')",
+                params![
+                    json!(["attribution", reference]).to_string(),
+                    serde_json::to_string(&record).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let mut elapsed = Vec::new();
+        for (caller, expected) in [("parent-a", "child-0001"), ("parent-b", "child-1001")] {
+            let caller_id = identity("alice").with_caller_session(Some(peer(caller)));
+            let start = std::time::Instant::now();
+            let rows = registered_listing(
+                &caller_id,
+                caller_id.caller_session(),
+                &f.policy,
+                &f.policy.instance,
+                None,
+                None,
+                None,
+                None,
+                Some("mine"),
+                None,
+                CODEX_CORPUS_LIMIT,
+                |corpus| {
+                    assert_eq!(corpus.sessions.len(), 1_002);
+                    assert!(corpus.sessions.iter().all(|(reference, _)| reference.0 != "foreign-child"));
+                    Ok(corpus.sessions.iter().map(|(_, address)| {
+                        (address.native_session_id.clone(), json!({"id":address.native_session_id,"cwd":"/repo"}))
+                    }).collect())
+                },
+            )
+            .unwrap();
+            let duration = start.elapsed();
+            println!("{caller}: {:.3}s", duration.as_secs_f64());
+            elapsed.push(duration);
+            let sessions = rows["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0]["session_ref"], expected);
+        }
+        assert!(elapsed.iter().all(|d| d.as_secs() < 20), "exceeds owner read deadline: {elapsed:?}");
+    }
     #[test]
     fn context_requires_verified_self_and_only_claims_proven_root_lineage() {
         let f = Fixture::new();

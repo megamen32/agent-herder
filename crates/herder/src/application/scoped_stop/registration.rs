@@ -299,7 +299,13 @@ fn membership_source_inner(
     let mut source = None;
     for row in rows {
         let (key, raw, native, payload) = row?;
-        if raw.len() > 65536 || !valid(&key) || !valid(&native) {
+        // A matching JSON string contains this reference literally or uses escapes.
+        // Keep escaped receipts on the normal proof-validation path.
+        if raw.len() > 65536
+            || (!raw.contains(&session.0) && !raw.contains('\\'))
+            || !valid(&key)
+            || !valid(&native)
+        {
             continue;
         }
         let matched = if payload.starts_with("create-v1:") {

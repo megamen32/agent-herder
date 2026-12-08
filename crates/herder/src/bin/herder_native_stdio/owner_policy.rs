@@ -284,6 +284,27 @@ mod tests {
         .unwrap();
         assert!(!is_member(&c, "owner", &i, "g", &s).unwrap());
     }
+
+    #[test]
+    fn escaped_session_reference_still_counts_as_an_exact_proof() {
+        let (c, instance, _) = setup();
+        let reference = SessionRef("canary-legacy".into());
+        c.execute_batch(
+            "UPDATE session_bindings SET session_ref='canary-legacy';
+             UPDATE humanstop_sessions SET session_ref='canary-legacy';
+             UPDATE lineage SET session_ref='canary-legacy';
+             UPDATE humanstop_scopes SET session_ref='canary-legacy', scope_ref=CASE
+                WHEN scope_ref='global' THEN scope_ref ELSE 'session:canary-legacy' END;",
+        ).unwrap();
+        let receipt = serde_json::json!({"version":1,"request_key":"k","instance":instance,
+            "native_session_id":"native","session_ref":reference.0,"parent_ref":null})
+            .to_string().replace("canary-legacy", r"canary-\u006cegacy");
+        assert!(!receipt.contains(&reference.0));
+        c.execute("UPDATE intents SET native_receipt=?1", [&receipt]).unwrap();
+        assert!(is_member(&c, "owner", &instance, "g", &reference).unwrap());
+        c.execute("INSERT INTO intents SELECT * FROM intents", []).unwrap();
+        assert!(!is_member(&c, "owner", &instance, "g", &reference).unwrap());
+    }
     #[test]
     fn imported_unscoped_and_ambiguous_receipts_are_denied() {
         let (c, i, s) = setup();
