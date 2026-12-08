@@ -148,7 +148,7 @@ export async function assertCodexQuota(operation:string,reader:QuotaReader=readC
 
 /** Caller-side fleet protection uses the recipient's quota, never another host's account. */
 export async function assertRemoteCodexAdmission(tool:string,args:Record<string,unknown>,readRemote:QuotaReader):Promise<void> {
-  const admission=["create_session","fleet_create_session","new_or_resume","send_message","resume_agent","deliver_envelope","mesh_deliver","message","resume"];
+  const admission=["create_session","fleet_create_session","new_or_resume","send_message","resume_agent","deliver","deliver_envelope","mesh_deliver","message","resume"];
   if(!admission.includes(tool))return;
   const harness=args.harness??object(args.target).harness;
   if(harness!==undefined && harness!=="codex")return;

@@ -10,6 +10,7 @@ import { registerSessionTools } from "../src/mcp/session-tools.js";
 import { withToolConsolidation } from "../src/mcp/tool-consolidation.js";
 import { FleetGptAdminTransport } from "../src/mesh/fleet-gptadmin-transport.js";
 import { FleetDirectTransport } from "../src/mesh/fleet-direct-transport.js";
+import { registerFleetNodeTools } from "../src/mesh/fleet-node.js";
 import type { GptAdminTransport } from "../src/mesh/gptadmin.js";
 import { AutomationDisarmStore } from "../src/automation-disarm/index.js";
 import type { ProjectModelPolicyStateProvider } from "../src/project-model-delivery-gate.js";
@@ -36,6 +37,7 @@ afterEach(async () => {
 
 async function browserConsumer(harness: "chatgpt" | "zai", options: {
   policy?: ProjectModelPolicyStateProvider; transport?: GptAdminTransport;
+  routingPeers?: Parameters<typeof registerSessionTools>[1]["routingPeers"];
 } = {}) {
   // Immutable fields captured from the existing browser_registration Rust
   // fixture's deliver.receipt for ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions.
@@ -85,11 +87,15 @@ async function browserConsumer(harness: "chatgpt" | "zai", options: {
   const adapter = { type: harness, getSession: legacyRead, sendMessage: legacySend } as unknown as HarnessAdapter;
   const events = new HerderEventBus();
   server = new McpServer({ name: "mesh-receiver", version: "1" });
-  withToolConsolidation(server, () => registerSessionTools(server, {
-    adapters: new Map([[harness, adapter]]), events, canonicalClient, transport: options.transport,
-    deliveryPolicy: options.policy ?? (async () => ({ kind: "valid", policy: {} })),
-    jobs: new HerderJobRegistry(events, { persistencePath: join(fixture.root, "jobs.json") }),
-  }), new Set());
+  const adapters = new Map([[harness, adapter]]);
+  withToolConsolidation(server, () => {
+    registerFleetNodeTools(server, { adapters, fleetPeers: [] });
+    registerSessionTools(server, {
+      adapters, events, canonicalClient, transport: options.transport, routingPeers: options.routingPeers,
+      deliveryPolicy: options.policy ?? (async () => ({ kind: "valid", policy: {} })),
+      jobs: new HerderJobRegistry(events, { persistencePath: join(fixture.root, "jobs.json") }),
+    });
+  }, new Set());
   const [clientPort, serverPort] = InMemoryTransport.createLinkedPair();
   client = new Client({ name: "mesh-consumer", version: "1" });
   await server.connect(serverPort);
@@ -163,6 +169,44 @@ it("reports the GPTAdmin frame limit before dispatching an otherwise valid attac
     reason: "fleet_attachment_frame_too_large", retryable: false });
   expect(f.owner.mock.calls.some(([, args]) => args.target)).toBe(false);
 });
+
+it("keeps the GPTAdmin frame limit on the TypeScript deliver tool", async () => {
+  const fetch = vi.fn(async () => { throw new Error("unexpected relay request"); });
+  const transport = new FleetGptAdminTransport({ endpoint: "http://127.0.0.1:1/mcp", headersProvider: () => ({}), fetch });
+  const f = await browserConsumer("chatgpt");
+  const packet = { ...f.request, attachments: [{ ...uploads[0], data_base64: Buffer.alloc(50_000).toString("base64") }] };
+  await expect(transport.call("mcp:shell:browser-node:HerderFleet", "deliver", packet)).rejects.toThrow("fleet_attachment_frame_too_large");
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(["accepted", "blocked quota", "foreign sender", "lost reply"] as const)(
+  "returns the ordinary TypeScript delivery outcome with task options (%s)", async outcome => {
+    const peer = { hostId: "opencode-node", sshHost: "127.0.0.1", nativeUser: "fixture", port: 1, python: "/unused" };
+    const args = { hostId: peer.hostId, sessionId: "fixture-session", harness: "codex", inputId: "fixture-input",
+      message: "fixture", activation: "always", serviceTier: "fast" };
+    const receipt = { ok: true, inputId: args.inputId, delivery: "queued" };
+    const call = vi.fn(async (_target: string, tool: string, wireArgs: Record<string, unknown>) => {
+      if (tool === "model_quotas") return { providers: [{ provider: "codex", state: "reported",
+        details: { primary_used: outcome === "blocked quota" ? 99 : 10, secondary_used: 10, allowed: true, limit_reached: false },
+      }] };
+      expect(tool).toBe("deliver");
+      expect(wireArgs).toMatchObject(args);
+      if (outcome === "lost reply") throw new Error("fixture relay disconnected");
+      return receipt;
+    });
+    const transport = new FleetDirectTransport([peer], 1000, { discover: vi.fn(), schema: vi.fn(), call });
+    await browserConsumer("chatgpt", { transport, routingPeers: [peer] });
+    const sender = { hostId: "claude-web", harness: "claude", nativeSessionId: "session_fixture" };
+    const response = await client.callTool({ name: "deliver", arguments: outcome === "foreign sender" ? { ...args, sender } : args });
+    const expected = outcome === "accepted" ? receipt
+      : outcome === "lost reply" ? { delivery: "unknown", admissionUnknown: true }
+      : { delivery: "not_attempted", notSubmitted: true, error: outcome === "foreign sender"
+        ? "direct_sender_host_mismatch" : expect.stringContaining("codex_quota_guard") };
+    expect(JSON.parse(response.content[0]?.text ?? "{}")).toMatchObject({ ...expected, inputId: args.inputId });
+    expect(call.mock.calls.map(([, tool]) => tool)).toEqual(outcome === "foreign sender" ? []
+      : outcome === "blocked quota" ? ["model_quotas"] : ["model_quotas", "deliver"]);
+  },
+);
 
 it.each([true, false])("only forwards files to a Fleet receiver that accepts them (capability %s)", async supported => {
   vi.mocked(hostname).mockReturnValue("opencode-node");
@@ -277,7 +321,7 @@ it.each([true, false])("checks Fleet's browser admission against the original ow
   const transport = new FleetDirectTransport([{ hostId: "browser-node", sshHost: "unused.invalid", nativeUser: "fixture",
     port: 1, python: "/unused" }], 1000, {
     discover: async () => ({ servers: [{ server_id: relay, status: "online" }] }),
-    schema: async () => ({ tools: [{ name: "fleet_node_info" }, { name: "deliver" }] }), call,
+    schema: async () => client.listTools(), call,
   });
   const f = await browserConsumer("zai", { transport });
   f.owner.mockReturnValueOnce(f.resolution).mockReturnValueOnce(f.proof);
