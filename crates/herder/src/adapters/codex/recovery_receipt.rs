@@ -217,6 +217,13 @@ fn superseding_429(old: &Value, latest: &Value) -> bool {
             .is_some_and(|(end, start)| end <= start)
 }
 
+fn superseding_interruption(old: &Value, latest: &Value) -> bool {
+    old["id"] != latest["id"]
+        && (latest["rootTurnId"].is_null() || latest["rootTurnId"] == latest["id"])
+        && old["status"] == "interrupted"
+        && latest["status"] == "completed"
+}
+
 impl CodexConnection {
     pub(in crate::adapters::codex) fn read_admitted_receipt(
         &mut self,
@@ -268,6 +275,7 @@ impl CodexConnection {
                 );
             }
             Some("failed") if superseding_429(&old, &latest) => {}
+            Some("interrupted") if superseding_interruption(&old, &latest) => {}
             _ => return Ok(unknown),
         }
         let latest_id =
@@ -307,7 +315,7 @@ impl CodexConnection {
 
 #[cfg(test)]
 mod staged_key_tests {
-    use super::staged_recovery_key;
+    use super::{staged_recovery_key, superseding_interruption};
     #[test]
     fn only_exact_staged_keys_use_failed_receipt_reconciliation() {
         let digest = "a".repeat(64);
@@ -325,5 +333,16 @@ mod staged_key_tests {
         ] {
             assert!(!staged_recovery_key(&key));
         }
+    }
+
+    #[test]
+    fn interrupted_turn_can_be_reconciled_with_its_completed_continuation() {
+        let old = serde_json::json!({"id":"old","status":"interrupted"});
+        let latest = serde_json::json!({"id":"new","status":"completed","rootTurnId":"new"});
+        assert!(superseding_interruption(&old, &latest));
+        assert!(!superseding_interruption(
+            &old,
+            &serde_json::json!({"id":"new","status":"inProgress","rootTurnId":"new"})
+        ));
     }
 }
