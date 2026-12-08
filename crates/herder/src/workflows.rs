@@ -1054,8 +1054,21 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
+        self.admit_run(name, source, args, None)
+    }
+
+    fn admit_run(
+        &self,
+        name: String,
+        source: String,
+        args: Value,
+        finding: Option<(u64, u64, String)>,
+    ) -> Result<JobRecord, &'static str> {
         // Keep retries compatible with runs admitted before string arguments were normalized.
-        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        let request_key = match &finding {
+            Some((repo, comment, _)) => format!("coderabbit-fix:github:{repo}:{comment}"),
+            None => format!("{}:{}", name, digest(args.to_string().as_bytes())),
+        };
         let args = normalize_workflow_args(args);
         let legacy_request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let blocks = self
@@ -1064,7 +1077,7 @@ impl WorkflowApplication {
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        if legacy_request_key != request_key {
+        if finding.is_none() && legacy_request_key != request_key {
             let jobs = self
                 .jobs
                 .list()
@@ -1082,22 +1095,52 @@ impl WorkflowApplication {
                 return Ok(job);
             }
         }
+        let mut metadata = json!({"args": args});
+        if let Some((repo, comment, delivery)) = &finding {
+            metadata["github"] =
+                json!({"repository_id": repo, "comment_id": comment, "delivery": delivery});
+        }
         let (job, created) = self
             .jobs
-            .start_new("workflow", request_key, None)
-            .map_err(|_| "workflow_store_unavailable")?;
+            .admit("workflow", request_key, None, Some(metadata), |job| {
+                let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
+                let number =
+                    |value: &Value| value.as_u64().or_else(|| value.as_str()?.parse().ok());
+                if name != "coderabbit-fix"
+                    || job.kind != "workflow"
+                    || !job.request_key.starts_with("coderabbit-fix:")
+                {
+                    return false;
+                }
+                let same_repository_id = finding.as_ref().is_some_and(|(repo, _, _)| {
+                    existing["github"]["repository_id"].as_u64() == Some(*repo)
+                });
+                if same_repository_id && finding.as_ref().is_some_and(|(_, _, delivery)| {
+                    existing["github"]["delivery"].as_str() == Some(delivery)
+                }) {
+                    return true;
+                }
+                let same_repo = same_repository_id || existing["args"]["repo"]
+                    .as_str().zip(args["repo"].as_str())
+                    .is_some_and(|(left, right)| left.eq_ignore_ascii_case(right));
+                let same_pr = same_repo && number(&existing["args"]["pr"])
+                    .is_some_and(|pr| Some(pr) == number(&args["pr"]));
+                let same_worktree = existing["args"]["worktree"].as_str()
+                    .is_some_and(|path| Some(path) == args["worktree"].as_str());
+                (same_pr || same_worktree) && (!job.state.terminal()
+                    || (job.state == JobState::Interrupted && job.result.is_some())
+                    // A cancelled workflow can still have a live native child.
+                    || (finding.is_some() && job.state == JobState::Cancelled))
+            })
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::WouldBlock => "coderabbit_pr_busy",
+                _ => "workflow_store_unavailable",
+            })?;
         // A retry returns the admitted run as it is: replaying it would repeat its effects.
         if !created {
             return Ok(job);
         }
         let id = job.id.clone();
-        if self
-            .jobs
-            .update(&id, |job| job.metadata = Some(json!({"args": args})))
-            .is_err()
-        {
-            return Err("workflow_store_unavailable");
-        }
         self.spawn_advance(id, source, Journal::new());
         Ok(job)
     }
@@ -1116,7 +1159,7 @@ impl WorkflowApplication {
                             .is_some_and(|webhook| webhook_matches(webhook, event))
                     })
                 });
-                if matched {
+                if matched && workflow.name != "coderabbit-fix" {
                     runs.push(self.start_run(workflow.name, workflow.source, event.clone())?);
                 }
                 Ok(runs)
@@ -1441,6 +1484,10 @@ impl WorkflowApplication {
             }
             if let Some(result) = result {
                 job.result = Some(result);
+            }
+            let mut metadata = metadata;
+            if let Some(github) = job.metadata.as_ref().and_then(|old| old.get("github")) {
+                metadata["github"] = github.clone();
             }
             job.metadata = Some(metadata);
         });
@@ -3170,6 +3217,20 @@ impl ApplicationPort for WorkflowApplication {
                 catalog::Request::Workflow(catalog::Workflow::Trigger { event, .. }) => {
                     match self.trigger_event(&event) {
                         Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))),
+                        Err(code) => Some(Self::error(code)),
+                    }
+                }
+                catalog::Request::Workflow(catalog::Workflow::VerifiedCodeRabbit {
+                    repository_id, comment_id, delivery, args,
+                }) => {
+                    let name = "coderabbit-fix";
+                    let workflow = match self.workflows.get(name) {
+                        Ok(Some(workflow)) => workflow,
+                        Ok(None) => return Some(Self::error("workflow_not_found")),
+                        Err(_) => return Some(Self::error("workflow_store_unavailable")),
+                    };
+                    match self.admit_run(name.into(), workflow.source, args, Some((repository_id, comment_id, delivery))) {
+                        Ok(job) => Some(CallToolResult::structured(json!({"run_id": job.id, "status": job.state}))),
                         Err(code) => Some(Self::error(code)),
                     }
                 }

@@ -146,6 +146,17 @@ impl JobRegistry {
         request_key: impl Into<String>,
         owner_session_id: Option<String>,
     ) -> io::Result<(JobRecord, bool)> {
+        self.admit(kind, request_key, owner_session_id, None, |_| false)
+    }
+
+    pub(crate) fn admit(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+        metadata: Option<serde_json::Value>,
+        conflicts: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<(JobRecord, bool)> {
         let kind = kind.into();
         let request_key = request_key.into();
         if kind.is_empty() || kind.len() > 128 || request_key.is_empty() || request_key.len() > 256
@@ -163,6 +174,9 @@ impl JobRegistry {
         {
             return Ok((existing.clone(), false));
         }
+        if store.jobs.iter().any(conflicts) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
         let now = now_ms();
         let job = JobRecord {
             id: format!(
@@ -178,7 +192,7 @@ impl JobRegistry {
             progress: 0,
             status_message: None,
             result: None,
-            metadata: None,
+            metadata,
             error: None,
         };
         let owner = self.owner_file(&job.id)?;

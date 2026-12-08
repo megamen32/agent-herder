@@ -1838,6 +1838,14 @@ pub enum Workflow {
         instance_ref: Option<String>,
         event: serde_json::Value,
     },
+    #[serde(skip)]
+    #[schemars(skip)]
+    VerifiedCodeRabbit {
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
