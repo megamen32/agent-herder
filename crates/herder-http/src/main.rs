@@ -150,6 +150,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("--trusted-owner-profile required")?
         .owner
         .clone();
+    let accepts_opencode_caller =
+        has_local_opencode_caller(&owner, profiles.iter().map(|profile| &profile.owner));
     oauth
         .set_owner_subject(sso_owner_subject(
             &owner.principal,
@@ -174,6 +176,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg,
             insecure,
             owner,
+            accepts_opencode_caller,
             server.clone(),
             server,
             oauth.clone(),
@@ -183,9 +186,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
     serve_http(
-        listener, address, origin, web, cfg, insecure, owner, handler, server, oauth,
+        listener, address, origin, web, cfg, insecure, owner, accepts_opencode_caller, handler,
+        server, oauth,
     )
     .await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_local_opencode_caller<'a>(
+    owner: &local_owner::scoped_profile::OwnerProfile,
+    profiles: impl IntoIterator<Item = &'a local_owner::scoped_profile::OwnerProfile>,
+) -> bool {
+    // The header carries a session ID only, so it cannot select a remote node or owner.
+    profiles.into_iter().any(|binding| {
+        binding.kind == "opencode"
+            && binding.node == owner.node
+            && binding.principal == owner.principal
+    })
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod caller_profile_tests {
+    use super::{has_local_opencode_caller, local_owner::scoped_profile::OwnerProfile};
+
+    fn profile(kind: &str, node: &str, principal: &str) -> OwnerProfile {
+        serde_json::from_value(serde_json::json!({
+            "kind": kind, "node": node, "principal": principal, "instance": kind,
+            "executable": "/fixture/runner", "code_home": "/fixture", "cwd": "/fixture"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn codex_primary_uses_only_the_same_owner_and_node_opencode_binding() {
+        let codex = profile("codex", "local", "owner");
+        let zcode = profile("zcode", "local", "owner");
+        let chatgpt = profile("chatgpt", "local", "owner");
+        let remote = profile("opencode", "remote", "owner");
+        let other_owner = profile("opencode", "local", "other");
+        let opencode = profile("opencode", "local", "owner");
+
+        assert!(!has_local_opencode_caller(&codex, [&codex, &zcode, &chatgpt]));
+        assert!(!has_local_opencode_caller(&codex, [&codex, &remote, &other_owner]));
+        assert!(has_local_opencode_caller(&codex, [&codex, &zcode, &chatgpt, &opencode]));
+        assert!(has_local_opencode_caller(&opencode, [&opencode]));
+    }
 }
 
 #[cfg(unix)]
@@ -208,6 +253,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     cfg: access::Config,
     insecure: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
+    accepts_opencode_caller: bool,
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
     oauth: Arc<oauth::OAuthService>,
@@ -222,7 +268,6 @@ async fn serve_http<H: ServerHandler + 'static>(
     let middleware_origin = origin.clone();
     let harness = owner.kind.clone();
     let node = owner.node.clone();
-    let caller_harness = harness.clone();
     let caller_node = node.clone();
     let sender = owner.caller_session.clone();
     let principal = owner.principal.clone();
@@ -299,12 +344,11 @@ async fn serve_http<H: ServerHandler + 'static>(
                     .get_all(header::ORIGIN)
                     .iter()
                     .all(|s| s == middleware_origin.as_str());
-            let caller_harness = caller_harness.clone();
             let caller_node = caller_node.clone();
             async move {
                 if allowed {
                     let mut request = request;
-                    if caller_harness == "opencode"
+                    if accepts_opencode_caller
                         && let Some(session) = request
                             .headers()
                             .get("x-opencode-session")
