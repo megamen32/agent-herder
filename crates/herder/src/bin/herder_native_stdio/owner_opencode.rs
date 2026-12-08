@@ -542,6 +542,34 @@ impl ApplicationPort for App {
             if matches!(&request, catalog::Request::Automation(_)) {
                 return self.automation.call(identity, request).await;
             }
+            if let catalog::Request::Export(catalog::Export::Export { format: catalog::ExportFormat::ClaudeProject, options, .. }) = &request {
+                let Some(output_dir) = options.output_dir.as_deref() else {
+                    return Some(rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"output_dir_required","effect":"none"}),
+                    ));
+                };
+                if !herder::application::claude_project_export::valid_output_dir(std::path::Path::new(output_dir)) {
+                    return Some(rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"invalid_output_dir","effect":"none"}),
+                    ));
+                }
+                let Some(document) = options.document.as_ref() else {
+                    return Some(rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"document_required","effect":"none"}),
+                    ));
+                };
+                return Some(match herder::application::claude_project_export::export(
+                    document, std::path::Path::new(output_dir)
+                ) {
+                    Ok(result) => rmcp::model::CallToolResult::structured(serde_json::json!({
+                        "project_id": result.project_id, "thread_count": result.thread_count,
+                        "files": result.files
+                    })),
+                    Err(error) => rmcp::model::CallToolResult::structured_error(
+                        serde_json::json!({"code":"claude_project_export_failed","effect":"none","message":error}),
+                    ),
+                });
+            }
             let session = match &request {
                 catalog::Request::Session(
                     catalog::Session::Messages { session_ref, .. }
