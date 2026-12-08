@@ -40,6 +40,14 @@ pub struct OwnedAttribution {
     pub record: AttributionRecord,
 }
 
+fn scope_address(peer: &DeliveryPeer) -> (&str, &str, &str) {
+    let harness = match peer.harness.as_str() {
+        "openchamber" => "opencode",
+        harness => harness,
+    };
+    (&peer.host_id, harness, &peer.native_session_id)
+}
+
 /// Select only among rows the caller has already been authorized to read.
 pub fn selected(
     scope: Scope,
@@ -50,19 +58,22 @@ pub fn selected(
         return rows.iter().map(|r| r.session_ref.clone()).collect();
     };
     let mut selected = HashSet::new();
-    let mut seen = HashSet::from([root.clone()]);
-    let mut queue = VecDeque::from([root.clone()]);
+    let root = scope_address(root);
+    let mut seen = HashSet::from([root]);
+    let mut queue = VecDeque::from([root]);
     while let Some(parent) = queue.pop_front() {
         for row in rows {
-            if row.record.created_by_session.as_ref() != Some(&parent)
-                && !(scope == Scope::Tree && row.record.parent_session.as_ref() == Some(&parent))
+            if row.record.created_by_session.as_ref().map(scope_address) != Some(parent)
+                && !(scope == Scope::Tree
+                    && row.record.parent_session.as_ref().map(scope_address) == Some(parent))
             {
                 continue;
             }
-            if seen.insert(row.target.clone()) {
+            let target = scope_address(&row.target);
+            if seen.insert(target) {
                 selected.insert(row.session_ref.clone());
                 if scope == Scope::Tree {
-                    queue.push_back(row.target.clone());
+                    queue.push_back(target);
                 }
             }
         }
@@ -347,6 +358,42 @@ mod tests {
         ] {
             let found = selected(scope, caller.map(peer).as_ref(), &rows);
             assert_eq!(found, expected.into_iter().map(String::from).collect());
+        }
+    }
+
+    #[test]
+    fn openchamber_and_opencode_aliases_match_only_on_the_same_host_and_session() {
+        let parent = DeliveryPeer {
+            harness: "openchamber".into(),
+            ..peer("parent")
+        };
+        let rows = [OwnedAttribution {
+            target: peer("child"),
+            session_ref: "child".into(),
+            record: AttributionRecord {
+                created_by_session: Some(parent.clone()),
+                ..Default::default()
+            },
+        }];
+        let caller = DeliveryPeer {
+            harness: "opencode".into(),
+            ..parent
+        };
+        assert_eq!(
+            selected(Scope::Mine, Some(&caller), &rows),
+            HashSet::from(["child".into()])
+        );
+        for other in [
+            DeliveryPeer {
+                host_id: "different".into(),
+                ..caller.clone()
+            },
+            DeliveryPeer {
+                native_session_id: "different".into(),
+                ..caller
+            },
+        ] {
+            assert!(selected(Scope::Mine, Some(&other), &rows).is_empty());
         }
     }
 }
