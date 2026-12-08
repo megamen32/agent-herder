@@ -336,7 +336,11 @@ impl Mesh {
         }
     }
 }
-async fn call_once(peer: &Peer<RoleClient>, request: CallToolRequestParams, timeout: Duration) -> Result<CallToolResponse, String> {
+async fn call_once(
+    peer: &Peer<RoleClient>,
+    request: CallToolRequestParams,
+    timeout: Duration,
+) -> Result<CallToolResponse, String> {
     let response = tokio::time::timeout(timeout, peer.call_tool_once(request))
         .await
         .map_err(|_| "owner_unreachable".to_owned())?
