@@ -965,7 +965,12 @@ impl WorkflowApplication {
             Err(_) => return,
         };
         for job in jobs {
-            if job.state.terminal() {
+            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
+            {
+                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
+                continue;
+            }
+            if job.state.terminal() && job.state != JobState::Interrupted {
                 self.completion_reads
                     .lock()
                     .expect("workflow reads lock")
@@ -977,11 +982,6 @@ impl WorkflowApplication {
                 continue;
             }
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
-                continue;
-            }
-            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
-            {
-                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
                 continue;
             }
             let Some(result) = job.result.as_ref() else {
