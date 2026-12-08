@@ -885,7 +885,7 @@ fn registered_corpus_with_limit(
 #[allow(clippy::too_many_arguments)]
 fn registered_listing(
     identity: &ConnectionIdentity,
-    caller_session: Option<&DeliveryPeer>,
+    launcher_session: Option<&DeliveryPeer>,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
     project_ref: Option<&str>,
@@ -897,6 +897,7 @@ fn registered_listing(
     limit: usize,
     observation: impl FnOnce(&Corpus) -> ReadResult<BTreeMap<String, Value>>,
 ) -> ReadResult<Value> {
+    let caller_session = identity.caller_session().or(launcher_session);
     if cursor.is_some() {
         return Err("unsupported_cursor");
     }
@@ -1092,7 +1093,7 @@ fn project_registered_listing(
 
 pub(super) async fn native_opencode_registered_list(
     identity: &ConnectionIdentity,
-    caller_session: Option<&DeliveryPeer>,
+    launcher_session: Option<&DeliveryPeer>,
     request: &catalog::Request,
     policy: &OwnerPolicy,
     reader: OpenCodeSessionReader,
@@ -1110,6 +1111,7 @@ pub(super) async fn native_opencode_registered_list(
     else {
         return None;
     };
+    let caller_session = identity.caller_session().or(launcher_session);
     let instance = &policy.instance;
     let result = async {
         if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
