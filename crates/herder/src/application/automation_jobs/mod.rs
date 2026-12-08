@@ -98,9 +98,15 @@ impl JobRegistry {
             let owner = registry.owner_file(&job.id)?;
             match owner.try_lock() {
                 Ok(()) => {
-                    job.state = JobState::Interrupted;
                     job.updated_at_ms = now_ms();
-                    job.error = Some("owner exited before job completion".into());
+                    if job.state == JobState::Cancelling {
+                        job.state = JobState::Cancelled;
+                        job.status_message =
+                            Some("cancellation retained after owner restart".into());
+                    } else {
+                        job.state = JobState::Interrupted;
+                        job.error = Some("owner exited before job completion".into());
+                    }
                     changed = true;
                 }
                 Err(TryLockError::WouldBlock) => (),
@@ -441,6 +447,31 @@ mod tests {
             JobState::Interrupted
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_does_not_make_a_cancel_requested_job_resumable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry
+            .start("workflow", "stop-before-restart", None)
+            .unwrap();
+        assert_eq!(
+            registry.cancel(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        drop(registry);
+
+        let registry = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            registry.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            registry.resume_interrupted(&job.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
     }
 
     #[test]
