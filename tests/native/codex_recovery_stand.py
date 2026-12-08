@@ -656,8 +656,10 @@ def verify_crash(read, active, database, thread, interrupted, ref, original_prom
             "recovery dispatch preceded the ownership handoff")
     private_write(activation, "true\n")
     try:
+        # The owner scans native sessions every 30 seconds. Allow a complete
+        # scan interval after the app-server restart before declaring recovery lost.
         receipt = wait_for("Codex did not reconcile the crash turn with the same owner",
-                           lambda: crash_receipt(read, database, thread), seconds=45)
+                           lambda: crash_receipt(read, database, thread), seconds=90)
     except TimeoutError as error:
         retained = [row[1] for row in receipt_rows(database) if row[0] == thread]
         statuses = [turn["status"] for turn in turns(read, thread)]
