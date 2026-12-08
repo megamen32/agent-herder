@@ -35,6 +35,7 @@ pub mod application {
     pub(crate) mod browser_mcp;
     pub mod browser_chat_parent;
     pub mod claude_web_parent;
+    pub mod claude_project_export;
     pub mod codex_cloud;
     pub mod completion_message;
     pub mod cadence;

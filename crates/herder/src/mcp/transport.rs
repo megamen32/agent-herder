@@ -23,6 +23,10 @@ use serde_json::{Value, json};
 /// The application must authorize each operation and its exact resources using
 /// the trusted caller; a verified principal alone is not a grant.
 pub type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = Option<CallToolResult>> + Send + 'a>>;
+
+#[derive(Clone)]
+pub struct OpenCodeCallerSession(pub catalog::DeliveryPeer);
+
 pub trait ApplicationPort: Send + Sync + 'static {
     /// None means this operation has no handler and must have no effect.
     fn call<'a>(
@@ -500,6 +504,19 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
+        let mut server = self.clone();
+        if matches!(server.identity.caller(), Caller::Principal(_))
+            && let Some(parent) = ctx
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>())
+        {
+            // This resolves the caller's declared session under the owner's principal; it is not transport-verified self binding.
+            server.identity = server
+                .identity
+                .clone()
+                .with_caller_session(Some(parent.0.clone()));
+        }
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
         let interactive = crate::application::human_request::is_interactive(&request)
@@ -571,7 +588,7 @@ impl ServerHandler for NativeServer {
         }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
-                && !matches!(self.identity.caller(), Caller::Principal(_))
+                && !matches!(server.identity.caller(), Caller::Principal(_))
             {
                 return Ok(CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})).into());
             }
@@ -579,7 +596,7 @@ impl ServerHandler for NativeServer {
             let result = tokio::select! {
                 biased;
                 _ = ctx.ct.cancelled(), if read => return Err(ErrorData::internal_error("Read cancelled", None)),
-                result = self.call_application(application, parsed) => result,
+                result = server.call_application(application, parsed) => result,
             };
             if let Some(result) = result {
                 if interactive

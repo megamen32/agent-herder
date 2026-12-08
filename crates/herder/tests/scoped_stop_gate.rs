@@ -4113,6 +4113,83 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
 }
 
 #[tokio::test]
+async fn native_create_attribution_uses_authenticated_parent_session() {
+    use herder::application::scoped_stop::{
+        create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
+    };
+    use herder::mcp::transport::ApplicationPort;
+
+    struct Submit;
+    impl BoundedNativeHandoff for Submit {
+        fn submit_bounded(
+            &self,
+            plan: DispatchPlan,
+            _: &str,
+            _: &RequestKey,
+        ) -> Result<Admission, SubmitError> {
+            Ok(Admission {
+                receipt: NativeReceipt {
+                    target: plan.target,
+                    native_id: "turn-1".into(),
+                },
+            })
+        }
+    }
+
+    let f = Fixture::new();
+    let authority = Arc::new(f.authority());
+    let app = ScopedCreateApplication::new(
+        authority,
+        "isolated".into(),
+        grants(),
+        Arc::new(Creator(address().instance.clone())),
+        Arc::new(Issuer),
+        Arc::new(Generation),
+        Arc::new(FixtureReader {
+            target: address(),
+            reads: AtomicUsize::new(0),
+            db: f.db.clone(),
+        }),
+        Arc::new(Submit),
+        Arc::new(NoAdditionalGrant),
+        "9999-12-31T23:59:59Z".into(),
+    )
+    .unwrap();
+    let parent = catalog::DeliveryPeer {
+        host_id: "lead-host".into(),
+        harness: "openchamber".into(),
+        native_session_id: "lead-session".into(),
+    };
+    let identity = identity().with_caller_session(Some(parent.clone()));
+    let request = catalog::Request::Create(catalog::Create::Create {
+        on_complete: None,
+        sender: None,
+        settings: None,
+        instance_ref: "isolated".into(),
+        project_ref: None,
+        model: None,
+        reasoning_effort: None,
+        service_tier: None,
+        prompt: "prompt".into(),
+        attachments: None,
+        request_key: "callback-parent".into(),
+    });
+
+    let result = app.call(&identity, request).await.unwrap();
+    assert_eq!(result.is_error, Some(false));
+
+    let db = Connection::open(&f.db).unwrap();
+    let callback = herder::application::completion::callback_descriptor(
+        &db,
+        "issued",
+        None,
+    )
+    .unwrap();
+    assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());
+    assert_ne!(callback["reason"], "no_parent", "{callback}");
+}
+
+#[tokio::test]
 async fn create_prompt_recovers_stopped_before_handoff_before_and_after_projection() {
     use herder::application::scoped_stop::create_prompt::{
         CreatePromptOutcome, NoAdditionalGrant, create_with_prompt,
