@@ -251,16 +251,16 @@ it("rejects fields outside the registered autopilot protocol before contacting t
   const transport = new FleetGptAdminTransport({endpoint: "http://127.0.0.1/fixture-hub", headersProvider: () => ({}),
     nativeHerderAuthority: authority, fetch: send});
   const rule = {kind: "autopilot", instructions: "Check the last turn"};
-  const update = {action: "update", revision: 2, rule_ref: "rule", rule};
+  const update = {revision: 2, rule_ref: "rule", rule};
   for (const [tool, args] of [
-    ["discover", {action: "instances", profiles: ["wrong"]}],
-    ["session", {action: "register", native_session_id: id, instance_ref: "instance", request_key: "key", message: "extra"}],
-    ["automation", {action: "list", session_ref: ""}],
-    ["automation", {...update, revision: 0}],
-    ["automation", {...update, rule: {...rule, kind: "timer"}}],
-    ["automation", {...update, rule: {...rule, instructions: " "}}],
-    ["automation", {...update, rule: {...rule, instructions: "я".repeat(2049)}}],
-    ["automation", {action: "create", session_ref: "s", request_key: "key", rule: {...rule, target: "other"}}],
+    ["discover_instances", {profiles: ["wrong"]}],
+    ["session_register", {native_session_id: id, instance_ref: "instance", request_key: "key", message: "extra"}],
+    ["automation_list", {session_ref: ""}],
+    ["automation_update", {...update, revision: 0}],
+    ["automation_update", {...update, rule: {...rule, kind: "timer"}}],
+    ["automation_update", {...update, rule: {...rule, instructions: " "}}],
+    ["automation_update", {...update, rule: {...rule, instructions: "я".repeat(2049)}}],
+    ["automation_create", {session_ref: "s", request_key: "key", rule: {...rule, target: "other"}}],
   ] as const) await expect(transport.call(authority, tool, args)).rejects.toThrow("native_herder_call_not_allowed");
   expect(send).not.toHaveBeenCalled();
 });
