@@ -120,6 +120,10 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
   };
+  const visibleRoute = () => {
+    const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
+    return validId(route) ? route : null;
+  };
   const ensureChatMode = async pin => {
     let current = null;
     for (let i = 0; i < 120 && !current; ++i) {
@@ -297,14 +301,16 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     witness.editor = null;
     witness.listeners.abort();
     delete witness.batch;
-    if (!request.cdpClick) button.click();
+    button.click();
     return true;
   }
   if (request.op === 'witness') {
+    const route = witness?.route ?? visibleRoute();
     if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
-        witness.interrupted || id !== null || !witness.route || !witness.complete ||
-        witness.known.has(witness.route) || location.pathname !== '/c/' + witness.route) return null;
-    return {route: witness.route};
+        witness.interrupted || id !== null || !route || !witness.complete ||
+        witness.known.has(route) || location.pathname !== '/c/' + route) return null;
+    witness.route = route;
+    return {route};
   }
   if (request.op !== 'receipt') fail('invalid');
   if (!witness?.clicked || witness.target !== id || witness.scope !== request.scope ||
@@ -318,7 +324,8 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || (!witness.interrupted && witness.route === target && !witness.known.has(target)));
+      (id !== null || (!witness.interrupted && (witness.route ?? visibleRoute()) === target &&
+        !witness.known.has(target)));
     if (!bound()) fail('preflight');
     let users;
     try { users = await userTail(target, witness.expected); }

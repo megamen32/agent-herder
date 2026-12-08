@@ -139,6 +139,15 @@ test('new chats wait for a delayed mode control before the first send', async t 
   assert.deepEqual((await call('baseline')).value, []);
 });
 
+test('bezbrowser submit clicks the provider control after CDP input', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'attempt-cdp-click';
+  assert.deepEqual((await call('baseline', {ticket})).value, []);
+  assert.equal((await call('fill', {ticket, text})).value, true);
+  assert.equal((await call('click', {ticket, cdpClick: true})).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
 test('a mode change after baseline refuses the send before click', async t => {
   const {page, call} = await fixture(t, 'old');
   assert.deepEqual((await call('baseline')).value, ['old-user']);
@@ -164,6 +173,25 @@ test('a newly published conversation confirms its own native user ID', async t =
   assert.equal((await call('click')).value, true);
   assert.deepEqual((await call('receipt', {before})).value, {id: 'fresh', messageId: 'new-user'});
   assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('a visible new route confirms the first receipt after the navigation witness is lost', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'attempt-route-readback';
+  const before = (await call('baseline', {ticket})).value;
+  assert.deepEqual(before, []);
+  assert.equal((await call('fill', {ticket, text})).value, true);
+  assert.equal((await call('click', {ticket, cdpClick: true})).value, true);
+  await page.evaluate(() => {
+    chats.fresh = {conversation_id: 'fresh', messages: [
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}},
+    ]};
+    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    history.replaceState({}, '', '/c/fresh');
+    globalThis[Symbol.for('agent-herder.chatgpt.submission')].route = null;
+  });
+  assert.deepEqual((await call('receipt', {before, ticket})).value,
+    {id: 'fresh', messageId: 'new-user'});
 });
 
 test('a first-send witness is bound to the same attempt ticket', async t => {
