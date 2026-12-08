@@ -166,8 +166,13 @@ impl ScopedAuthority {
             }
         };
         tx.commit().map_err(|_| GateError::Store)?;
+        let task_status = if matches!(payload, TaskPayload::Completed { .. }) {
+            TaskStatus::Completed
+        } else {
+            TaskStatus::Working
+        };
         let mut result = GetTaskResult::new(DetailedTask::new(
-            Task::new(task_id, TaskStatus::Working, created, updated),
+            Task::new(task_id, task_status, created, updated),
             payload,
         ));
         if let Some(decision) = decision {

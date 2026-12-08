@@ -3653,7 +3653,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let first = request(&mut w, &mut lines, call(1, "message")).await;
         assert_eq!(first["result"]["resultType"], "task", "{first}");
         let task_id = first["result"]["taskId"].as_str().unwrap().to_owned();
-        if outcome == "confirmed" {
+        if matches!(outcome, "not_sent" | "confirmed") {
             assert_eq!(first["result"]["status"], "completed");
         }
         let poll=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task_id}})).await;
