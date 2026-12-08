@@ -6,7 +6,7 @@ use herder::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
-        read::{CodexReader, QuotaConfigReader},
+        read::{CodexReader, NativeMessageRole, QuotaConfigReader},
     },
     application::automation_jobs::JobRegistry,
     application::{
@@ -573,7 +573,11 @@ struct CodexWorkflowReader {
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String> {
+    fn completion(
+        &self,
+        native_session_id: &str,
+        last_message_id: Option<&str>,
+    ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
         let target = SessionAddress {
             instance: self.control.create.native_control().instance().clone(),
             native_session_id: native_session_id.to_owned(),
@@ -598,14 +602,16 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         let page = messages
             .list_messages(native_session_id, None, 200)
             .map_err(|error| error.to_string())?;
-        Ok(page.data.into_iter().rev().find_map(|message| {
-            matches!(
-                message.role,
-                herder::adapters::codex::read::NativeMessageRole::Assistant
-            )
-            .then_some(message.text)
-            .flatten()
-        }))
+        let Some(message) = page.data.into_iter().rev().find(|message| {
+            matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
+        }) else {
+            return Ok(None);
+        };
+        Ok(herder::workflows::take_unseen_completion(
+            last_message_id,
+            &message.id,
+            message.text,
+        ))
     }
 }
 #[cfg(test)]

@@ -594,7 +594,8 @@ fn exact_native_session(session: &Value, session_id: &str, harness: &str) -> boo
         && session.get("harness").and_then(Value::as_str) == Some(harness)
         && session
             .pointer("/meta/nativeSessionId")
-            .and_then(Value::as_str).is_none_or(|id| id == session_id)
+            .and_then(Value::as_str)
+            .is_none_or(|id| id == session_id)
         && session
             .pointer("/meta/nativeStateObserved")
             .and_then(Value::as_bool)
@@ -927,6 +928,7 @@ impl BoundedNativeHandoff for AhapOpenCode {
                 .get("serviceTier")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            output_schema: None,
         })
     }
     fn requires_attachment_caption(&self) -> bool {
