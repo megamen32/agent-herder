@@ -41,7 +41,7 @@ function fakeRust(): NoticePlaceRustToolPort & { calls: Array<{tool:string,args:
   const state = { calls: [] as Array<{tool:string,args:Record<string,unknown>;key?:string}> };
   return { ...state, async call(tool,args,key) {
     state.calls.push({tool,args,key}); wireCalls.push({tool,args,key});
-    if (tool==='create') return {structuredContent:{task_ref:'task-create-1',status:'working',native_task:true}};
+    if (tool==='session_create') return {structuredContent:{task_ref:'task-create-1',status:'working',native_task:true}};
     if (tool==='compat_task') {
       taskReads++;
       if (wireMode==='delayed-complete' && taskReads===1) return {structuredContent:{resultType:'complete',taskId:'task-create-1',status:'working'}};
@@ -53,8 +53,8 @@ function fakeRust(): NoticePlaceRustToolPort & { calls: Array<{tool:string,args:
       if (wireMode==='completed-without-admission') return {structuredContent:{resultType:'complete',taskId:'task-create-1',status:'completed',result:{isError:false,structuredContent:{create:{effect:'confirmed',session_ref:coreRef},prompt:{}}}}};
       return {structuredContent:{resultType:'complete',taskId:'task-create-1',status:'completed',result:{isError:false,structuredContent:{create:{effect:'confirmed',session_ref:coreRef},prompt:{outcome:'confirmed',native_receipt_id:'native-receipt-1'}}}}};
     }
-    if (tool==='sessions') return {structuredContent:{sessions:[{session_ref:coreRef,native:{session_id:nativeId,status:'stopped',title:'repair'}}],complete:true,next_cursor:null}};
-    if (tool==='deliver') return {structuredContent:{task_ref:'delivery-task-2',status:'working',native_task:true}};
+    if (tool==='session_list') return {structuredContent:{sessions:[{session_ref:coreRef,native:{session_id:nativeId,status:'stopped',title:'repair'}}],complete:true,next_cursor:null}};
+    if (tool==='deliver_message') return {structuredContent:{task_ref:'delivery-task-2',status:'working',native_task:true}};
     throw new Error(`unexpected tool ${tool}`);
   }};
 }
@@ -74,9 +74,9 @@ async function listen(): Promise<{server:Server;url:string}> {
   const server=createV1NoticePlaceServer({policyStore,attempts,runner,ownerState,autopilot,
     identity:{async toCoreRef(id){return id===nativeId||id===coreRef?coreRef:null;},async toNativeId(ref){if(identityMode==='throws')throw new Error('identity lookup unavailable');return identityMode==='null'?null:ref===coreRef?nativeId:null;}},
     resume:{deliveryMode,async call(tool,args,key){wireCalls.push({tool,args,key});
-      if(tool==='deliver'&&resumeMode==='immediate-human-stop')return {isError:true,structuredContent:{code:'human_stop_active',effect:'none'}};
-      if(tool==='deliver'&&resumeMode==='immediate-unsupported')return {isError:true,structuredContent:{code:'unsupported_mode',effect:'none'}};
-      if(tool==='deliver')return {structuredContent:{task_ref:'resume-task-1'}};
+      if(tool==='deliver_message'&&resumeMode==='immediate-human-stop')return {isError:true,structuredContent:{code:'human_stop_active',effect:'none'}};
+      if(tool==='deliver_message'&&resumeMode==='immediate-unsupported')return {isError:true,structuredContent:{code:'unsupported_mode',effect:'none'}};
+      if(tool==='deliver_message')return {structuredContent:{task_ref:'resume-task-1'}};
       if(tool==='compat_task'){
         resumeTaskReads++;
         if(resumeMode==='working-then-completed'&&resumeTaskReads===1)return {structuredContent:{resultType:'complete',taskId:'resume-task-1',status:'working'}};
@@ -127,7 +127,7 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const body=await response.json();
     expect(body).toMatchObject({ok:true,admitted:true,outcome:'accepted',sessionId:nativeId,core_session_ref:coreRef,inputId:'resume-input-7',native_receipt_id:'resume-receipt-1'});
     expect(body).toMatchObject({native_receipt:{outcome:'confirmed',native_receipt_id:'resume-receipt-1'}});
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toEqual([{tool:'deliver',args:{action:'session',session_ref:coreRef,message:'continue the existing repair\nwith this follow-up',mode:deliveryMode,request_key:'resume-input-7'},key:'resume-input-7'}]);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toEqual([{tool:'deliver_message',args:{session_ref:coreRef,message:'continue the existing repair\nwith this follow-up',mode:deliveryMode,request_key:'resume-input-7'},key:'resume-input-7'}]);
   });
 
   it('does not invent a resume mode when its configured port is missing one',async()=>{
@@ -143,18 +143,18 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const response=await fetch(`${url}/api/sessions/opencode/${nativeId}/resume`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:'continue',humanRequested:false,inputId:'resume-working'})});
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ok:true,admitted:true,outcome:'accepted',sessionId:nativeId,inputId:'resume-working',native_receipt_id:'resume-receipt-1'});
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toHaveLength(1);
     expect(wireCalls.filter(call=>call.tool==='compat_task')).toHaveLength(2);
   });
 
   it('returns bounded UNKNOWN quickly when a task remains working',async()=>{
     const calls:string[]=[];
     const result=await resumeNoticePlaceSession({coreSessionRef:coreRef,message:'continue',humanRequested:false,inputId:'resume-timeout',pollIntervalMs:0,pollDeadlineMs:0,
-      port:{deliveryMode:'queue',async call(tool){calls.push(tool);return tool==='deliver'
+      port:{deliveryMode:'queue',async call(tool){calls.push(tool);return tool==='deliver_message'
         ?{structuredContent:{task_ref:'resume-task-timeout'}}
         :{structuredContent:{resultType:'complete',taskId:'resume-task-timeout',status:'working'}};}}});
     expect(result).toMatchObject({outcome:'admission_unknown',task_ref:'resume-task-timeout',native_receipt:{taskId:'resume-task-timeout',status:'working'}});
-    expect(calls).toEqual(['deliver','compat_task']);
+    expect(calls).toEqual(['deliver_message','compat_task']);
   });
 
   it.each(['human-stop','unknown','task-only'] as const)('keeps resume %s distinct from accepted',async(mode)=>{
@@ -170,7 +170,7 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     expect(body.admitted).toBe(false);
     expect(body.native_receipt_id).toBeUndefined();
     expect(body.native_receipt).toMatchObject(mode==='human-stop'?{code:'human_stop',effect:'none'}:mode==='unknown'?{taskId:'resume-task-1',status:'unknown'}:{});
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toEqual([expect.objectContaining({args:expect.objectContaining({mode:'queue'})})]);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toEqual([expect.objectContaining({args:expect.objectContaining({mode:'queue'})})]);
   });
 
   it.each([
@@ -182,7 +182,7 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const response=await fetch(`${url}/api/sessions/opencode/${nativeId}/resume`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:'continue',humanRequested:false,inputId:`resume-${mode}`})});
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({outcome,ok:false,admitted:false,sessionId:nativeId,code,native_receipt:{code,effect:'none'}});
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toEqual([expect.objectContaining({args:expect.objectContaining({mode:'queue'})})]);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toEqual([expect.objectContaining({args:expect.objectContaining({mode:'queue'})})]);
     expect(wireCalls.filter(call=>call.tool==='compat_task')).toHaveLength(0);
   });
 
@@ -199,7 +199,7 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const response=await fetch(`${url}/api/sessions/opencode/${nativeId}/resume`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({message:'continue',humanRequested:false,inputId:'resume-stopped'})});
     expect(response.status).toBe(503);
     expect(await response.json()).toMatchObject({ok:false,admitted:false,outcome:'human_hold',code:'human_stop_active',inputId:'resume-stopped'});
-    expect(wireCalls.filter(call=>call.tool==='deliver'||call.tool==='compat_task')).toHaveLength(0);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message'||call.tool==='compat_task')).toHaveLength(0);
   });
 
   it('rejects other harnesses and non-installed read query shapes without touching the reader',async()=>{
@@ -222,7 +222,7 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const {url}=await listen();
     const response=await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)});
     expect(await response.json()).toMatchObject({outcome:'accepted',sessionId:nativeId,session_id:nativeId,core_session_ref:coreRef});
-    expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
     expect(wireCalls.filter(call=>call.tool==='compat_task')).toHaveLength(2);
   });
   it.each(['null','throws'] as const)('keeps unavailable native identity %s UNKNOWN without leaking core IDs or repeating create',async(mode)=>{
@@ -244,8 +244,8 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
         expect(attempt.result.session_id).toBeUndefined();
       }
     }
-    expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toHaveLength(0);
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toHaveLength(0);
   });
 
   it.each(['unknown','stopped'] as const)('exposes fail-closed fleet disarm state and blocks launch for %s',async(mode)=>{
@@ -285,11 +285,11 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const followup=await fetch(`${second.url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify({...input,operation_id:'op-stable-43',message:`follow-up\n${JSON.stringify(facts)}`})});
     const followupResult=await followup.json();
     expect(followupResult,JSON.stringify({followupResult,wireCalls})).toMatchObject({outcome:'accepted',session_id:nativeId,core_session_ref:coreRef});
-    expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toHaveLength(1);
-    expect(wireCalls.filter(call=>call.tool==='create')[0]?.args.request_key).toBe('herder-launch:opencode:op-stable-42');
-    expect(wireCalls.filter(call=>call.tool==='deliver')[0]).toMatchObject({args:{session_ref:coreRef,mode:'queue'},key:'herder-launch:opencode:op-stable-43'});
-    expect(Object.keys(wireCalls.filter(call=>call.tool==='deliver')[0]!.args).sort()).toEqual(['action','message','mode','request_key','session_ref']);
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='session_create')[0]?.args.request_key).toBe('herder-launch:opencode:op-stable-42');
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')[0]).toMatchObject({args:{session_ref:coreRef,mode:'queue'},key:'herder-launch:opencode:op-stable-43'});
+    expect(Object.keys(wireCalls.filter(call=>call.tool==='deliver_message')[0]!.args).sort()).toEqual(['message','mode','request_key','session_ref']);
   });
 
   it('requires exact runtime route and bearer before any Rust tool call',async()=>{
@@ -308,7 +308,7 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     await new Promise<void>(resolve=>first.server.close(()=>resolve())); servers=servers.filter(s=>s!==first.server);
     const second=await listen();
     expect(await (await fetch(`${second.url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)})).json()).toMatchObject({outcome:'admission_unknown'});
-    expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
   });
 
   it('lets Rust HumanStop refusal hold the retained session without creating a replacement',async()=>{
@@ -317,8 +317,8 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     expect(await (await post('op-first')).json()).toMatchObject({outcome:'accepted'});
     wireMode='human-stop';
     expect(await (await post('op-after-stop')).json()).toMatchObject({outcome:'human_hold'});
-    expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
-    expect(wireCalls.filter(call=>call.tool==='deliver')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='deliver_message')).toHaveLength(1);
   });
 
   it.each(['partial-create','nested-create-prompt-unknown','iserror-create-unknown','completed-without-admission'] as const)(
@@ -333,8 +333,8 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
       // Same unchanged source group is still fenced; it cannot create a replacement.
       const second=await (await post('op-new-after-partial')).json();
       expect(second).toMatchObject({outcome:'admission_unknown'});
-      expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
-      expect(wireCalls.filter(call=>call.tool==='deliver')).toHaveLength(0);
+      expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
+      expect(wireCalls.filter(call=>call.tool==='deliver_message')).toHaveLength(0);
     });
 
   it('classifies Rust human_stop code from the exact create prompt shape',async()=>{
@@ -342,6 +342,6 @@ describe('V1 NoticePlace HTTP → Rust MCP consumer',()=>{
     const {url}=await listen();
     const result=await (await fetch(`${url}/api/automation/project-launch`,{method:'POST',headers:{authorization:`Bearer ${token}`,'content-type':'application/json'},body:JSON.stringify(input)})).json();
     expect(result).toMatchObject({outcome:'human_hold',sessionId:nativeId,session_id:nativeId,core_session_ref:coreRef});
-    expect(wireCalls.filter(call=>call.tool==='create')).toHaveLength(1);
+    expect(wireCalls.filter(call=>call.tool==='session_create')).toHaveLength(1);
   });
 });

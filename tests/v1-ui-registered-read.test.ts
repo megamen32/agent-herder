@@ -17,16 +17,16 @@ function row(instance: ReturnType<typeof owner>, id = `${instance.harness}-nativ
 function fixture(initial = V1_UI_EXPECTED_HARNESSES.map(harness => owner(harness))) {
   const state = { owners: initial, rows: new Map(initial.map(instance => [instance.instance_ref, [row(instance)]])),
     failed: new Set<string>(), discoveryError: false, history: undefined as Record<string, unknown> | undefined };
-  const call = vi.fn(async (tool: 'discover' | 'sessions' | 'session', args: Record<string, unknown>) => {
-    if (tool === 'discover' && args.action === 'instances') {
+  const call = vi.fn(async (tool: 'discover_instances' | 'session_list' | 'session_messages', args: Record<string, unknown>) => {
+    if (tool === 'discover_instances') {
       if (state.discoveryError) throw new Error('private discovery failure');
       return { scope: 'configured_owner_instances', complete: true, instances: state.owners };
     }
-    if (tool === 'sessions' && args.action === 'list') {
+    if (tool === 'session_list') {
       if (state.failed.has(String(args.instance_ref))) throw new Error('private native failure');
       return { scope: 'authorized_registered_sessions', complete: true, native_coverage_complete: true, sessions: state.rows.get(String(args.instance_ref)) ?? [] };
     }
-    if (tool === 'session' && args.action === 'messages') return state.history ?? { session_ref: args.session_ref,
+    if (tool === 'session_messages') return state.history ?? { session_ref: args.session_ref,
       page: { messages: [{ id: 'message-native', role: 'assistant', text: 'Visible native token', parts: [{ type: 'text', text: 'Visible native token' }] }], complete: false, next_cursor: null } };
     throw new Error('Unexpected control effect');
   });
@@ -47,7 +47,7 @@ describe('V1 registered control catalog', () => {
     }
     expect(result.sources).toHaveLength(5);
     expect(result.sources.every(source => source.complete === false && source.scope === 'authorized_registered_sessions' && source.registeredComplete === true)).toBe(true);
-    expect(call.mock.calls.every(([tool, args]) => tool === 'discover' && args.action === 'instances' || tool === 'sessions' && args.action === 'list')).toBe(true);
+    expect(call.mock.calls.every(([tool]) => tool === 'discover_instances' || tool === 'session_list')).toBe(true);
   });
 
   it('retains working owners and makes one unavailable owner explicit', async () => {
@@ -98,7 +98,7 @@ describe('V1 registered exact native details', () => {
     expect(result.body).toMatchObject({ session: { id: selected.address.native_session_id, harness, hostId: 'host-100' },
       core_session_ref: selected.session_ref, messages: [{ text: 'Visible native token' }], history: { complete: false },
       coverage: { source: 'v1-authorized-registered-sessions', complete: false } });
-    expect(call).toHaveBeenCalledWith('session', { action: 'messages', session_ref: selected.session_ref });
+    expect(call).toHaveBeenCalledWith('session_messages', { session_ref: selected.session_ref });
   });
 
   it('never echoes an unconfirmed selected host into the response', async () => {
@@ -107,7 +107,7 @@ describe('V1 registered exact native details', () => {
     const result = await reader.read({ harness: 'codex', nativeId, hostId: 'host-44', kind: 'details', limit: 50 });
     expect(result.status).toBe(503);
     expect(result.body).not.toHaveProperty('session');
-    expect(call.mock.calls.some(([tool]) => tool === 'session')).toBe(false);
+    expect(call.mock.calls.some(([tool]) => tool === 'session_messages')).toBe(false);
   });
 
   it('requires a unique native/core/host binding and permits exact host selection', async () => {
@@ -116,7 +116,7 @@ describe('V1 registered exact native details', () => {
     state.rows.set(one.instance_ref, [row(one, 'same-native')]); state.rows.set(two.instance_ref, [row(two, 'same-native')]);
     const input = { harness: 'codex', nativeId: 'same-native', kind: 'details' as const, limit: 50 };
     expect((await reader.read(input)).status).toBe(409);
-    expect(call.mock.calls.some(([tool]) => tool === 'session')).toBe(false);
+    expect(call.mock.calls.some(([tool]) => tool === 'session_messages')).toBe(false);
     const exact = await reader.read({ ...input, hostId: 'host-44' });
     expect(exact.status).toBe(200);
     expect(exact.body.session).toMatchObject({ id: 'same-native', hostId: 'host-44' });
@@ -185,7 +185,7 @@ describe('V1 partial UI merge with independent native activity', () => {
     const native = nativeProvider();
     native.adapter.getSessionSnapshotReceipt = () => ({ exhaustive: true, observedAt: new Date().toISOString(), source: 'native-catalog' });
     const scopedRegistry = createV1RegisteredUiRead({ port: { call: async tool => {
-      if (tool === 'discover') return { scope: 'configured_owner_instances', complete: true, instances: state.owners };
+      if (tool === 'discover_instances') return { scope: 'configured_owner_instances', complete: true, instances: state.owners };
       throw new Error('owner unavailable');
     } }, expectedHarnesses: ['opencode'] });
     const result = await createV1NativeUiRead({ providers: [native], registered: scopedRegistry, completeScope: true }).read('/api/sessions', query());

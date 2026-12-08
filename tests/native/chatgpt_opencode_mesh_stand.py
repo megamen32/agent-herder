@@ -90,7 +90,7 @@ def relay(stack, nodes, rust, trace):
         trace.append({"target": target, "tool": name, "action": arguments.get("action"),
                       "input_id": arguments.get("inputId", arguments.get("request_key"))})
         if target == NATIVE:
-            check(name in ("session", "deliver"), "unexpected Rust owner tool")
+            check(name in ("session_register", "deliver_envelope"), "unexpected Rust owner tool")
             return rpc_tool(rust, name, arguments, tasks=False)
         check(name in ("fleet_node_info", "agent_info", "deliver"), "unexpected fleet tool")
         return nodes[FLEET[target]].tool(name, **arguments)
@@ -388,10 +388,11 @@ class Pair:
         opencode = self.deliver(CHAT, OPEN, answer["text"], answer["id"])
         self.verify_open(opencode)
         chat_input = chat["envelope"]["inputId"]
-        writes = [(call["target"], call["input_id"]) for call in self.trace
-                  if call.get("tool") == "deliver" and call.get("action") is None]
-        check(writes == [(f"mcp:shell:{CHAT}:HerderFleet", chat_input), (NATIVE, chat_input),
-                         (f"mcp:shell:{OPEN}:HerderFleet", opencode["envelope"]["inputId"])],
+        writes = [(call["target"], call["tool"], call["input_id"]) for call in self.trace
+                  if call.get("tool") in ("deliver", "deliver_envelope") and call.get("action") is None]
+        check(writes == [(f"mcp:shell:{CHAT}:HerderFleet", "deliver", chat_input),
+                         (NATIVE, "deliver_envelope", chat_input),
+                         (f"mcp:shell:{OPEN}:HerderFleet", "deliver", opencode["envelope"]["inputId"])],
               "unexpected relay writes or delivery keys")
 
     def failed(self, error):

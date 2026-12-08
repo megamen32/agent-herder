@@ -310,10 +310,10 @@ def oauth_lock():
                                         "code_challenge_method": "S256", "resource": origin + "/mcp",
                                         "state": "fixture-state", "scope": "agent-herder:owner"})
         status, _, _ = request("GET", "/oauth/authorize?" + query, (("Host", "agent.bezrabotnyi.com"),))
-        assert status == 401, status
+        assert status == 303, status
         status, _, _ = request("GET", "/oauth/authorize?" + query,
                                (("Host", "agent.bezrabotnyi.com"), ("Cookie", "foreign=1")))
-        assert status == 401, status
+        assert status == 303, status
         form = urllib.parse.urlencode({"transaction": "invalid", "client_id": client["client_id"],
                                        "redirect_uri": client["redirect_uris"][0],
                                        "state": "fixture-state"}).encode()

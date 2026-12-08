@@ -8,7 +8,7 @@ import { NOTICEPLACE_V1_MODEL } from './v1-noticeplace-launch.js';
 import type { GptAdminTransport } from '../mesh/gptadmin.js';
 
 export interface NoticePlaceRustToolPort {
-  call(tool: 'sessions' | 'create' | 'deliver' | 'compat_task' | 'stop', args: Record<string, unknown>, operationKey?: string): Promise<unknown>;
+  call(tool: 'session_list' | 'session_create' | 'deliver_message' | 'compat_task' | 'session_stop', args: Record<string, unknown>, operationKey?: string): Promise<unknown>;
 }
 
 /** Route calls through the already authenticated shared GPTAdmin child MCP ref. */
@@ -111,7 +111,7 @@ function nativeSession(row: Record<string, unknown>, instance: NoticePlaceRustIn
 async function findBoundSession(port: NoticePlaceRustToolPort, instance: NoticePlaceRustInstance, sessionRef: string): Promise<AgentSession | null> {
   let cursor: string | undefined;
   for (let page = 0; page < 16; page++) {
-    const result = toolValue(await port.call('sessions', {action:'list',instance_ref:instance.instanceRef,...(cursor?{cursor}:{})}));
+    const result = toolValue(await port.call('session_list', {instance_ref:instance.instanceRef,...(cursor?{cursor}:{})}));
     for (const row of Array.isArray(result.sessions) ? result.sessions : []) {
       const session = obj(row);
       if (session?.session_ref === sessionRef) return nativeSession(session,instance) ?? null;
@@ -154,7 +154,7 @@ export function createNoticePlaceRustRunner(options: {
       if (existingSessionId) {
         const prior = await readBound(existingSessionId);
         if (!prior) return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'not_attempted',nonRetryable:true,error:'Bound Rust session is unavailable; a replacement was not created.'};
-        const raw = await port.call('deliver', {action:'session',session_ref:existingSessionId,message:request.message,mode:instance.deliveryMode,request_key:request.inputId}, request.inputId);
+        const raw = await port.call('deliver_message', {session_ref:existingSessionId,message:request.message,mode:instance.deliveryMode,request_key:request.inputId}, request.inputId);
         const task = taskRef(raw);
         if (!task) return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'admission_unknown',admissionUnknown:true,pending:true,nonRetryable:true,error:'Rust delivery returned no task reference; result is UNKNOWN.'};
         const receipt = deliverReceipt(await readTask(port,task,request.inputId));
@@ -163,7 +163,7 @@ export function createNoticePlaceRustRunner(options: {
         if (receipt.state === 'not_sent') return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'not_attempted',nonRetryable:true,error:'Rust refused delivery before native admission.'};
         return {ok:true,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,sessionId:existingSessionId,inputId:request.inputId,delivery:'accepted',model:request.model};
       }
-      const raw = await port.call('create', {action:'create',instance_ref:instance.instanceRef,prompt:request.message,request_key:request.inputId}, request.inputId);
+        const raw = await port.call('session_create', {instance_ref:instance.instanceRef,prompt:request.message,request_key:request.inputId}, request.inputId);
       const task = taskRef(raw);
       if (!task) return {ok:false,created:false,harness:request.harness,name:'noticeplace-incident',cwd:request.cwd,inputId:request.inputId,delivery:'admission_unknown',admissionUnknown:true,nonRetryable:true,error:'Rust create returned no durable task reference; admission is unknown.'};
       const receipt = createPromptReceipt(await readTask(port,task,request.inputId));

@@ -62,7 +62,7 @@ export class CanonicalBrowserActions {
     const binding = { session_ref: target.sessionRef, request_key: inputId };
     let original: { taskRef: unknown; mode: "queue" | "start" } | undefined;
     const read = async () => {
-      const row = await this.client.call("deliver", { action: "receipt", ...binding });
+      const row = await this.client.call("deliver_receipt", binding);
       const mode = canonicalDeliveryReceiptMode(row, target, inputId, message, attachments);
       if (original && (row.task_ref !== original.taskRef || mode !== original.mode)) throw new Error("canonical_browser_task_changed");
       original ??= { taskRef: row.task_ref, mode };
@@ -80,7 +80,7 @@ export class CanonicalBrowserActions {
         catch { return refused(inputId, "canonical_browser_migration_unavailable"); }
         submitted = true;
         try {
-          const result = await this.client.call("deliver", { action: "session", ...binding, message, mode, ...(attachments && { attachments }) });
+          const result = await this.client.call("deliver_message", { ...binding, message, mode, ...(attachments && { attachments }) });
           reportedReceipt = result.native_receipt_id;
         } catch (error) {
           if (error instanceof FleetAttachmentFrameTooLarge) return refused(inputId, error.message);
@@ -114,7 +114,7 @@ export class CanonicalBrowserActions {
     try { target = await this.resolve(harness, id); }
     catch { return refused(inputId, "canonical_browser_session_unresolved"); }
     try {
-      const row = await this.client.call("stop", { action: "stop", session_ref: target.sessionRef, request_key: inputId });
+      const row = await this.client.call("session_stop", { session_ref: target.sessionRef, request_key: inputId });
       if (row.session_ref === target.sessionRef && row.hold === "active") {
         const base = { sessionId: id, held: true };
         switch (row.native_interrupt) {

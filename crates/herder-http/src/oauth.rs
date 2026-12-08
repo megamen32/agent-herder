@@ -566,7 +566,23 @@ async fn as_metadata(State(service): State<Arc<OAuthService>>) -> Json<Value> {
         json!({"issuer":service.issuer,"authorization_endpoint":format!("{}/oauth/authorize",service.issuer),"token_endpoint":format!("{}/oauth/token",service.issuer),"registration_endpoint":format!("{}/oauth/register",service.issuer),"revocation_endpoint":format!("{}/oauth/revoke",service.issuer),"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"],"scopes_supported":[OWNER_SCOPE,OFFLINE_SCOPE]}),
     )
 }
-async fn register(State(service): State<Arc<OAuthService>>, body: axum::body::Bytes) -> Response {
+async fn register(
+    State(service): State<Arc<OAuthService>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"));
+    if !content_type {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Json(json!({"error":"invalid_client_metadata","error_description":"application/json is required"})),
+        )
+            .into_response();
+    }
     // Parse by hand: a wrong content type or shape must still answer RFC 7591
     // JSON, and the journal must show what a client sent (no secrets in DCR).
     let form: RegisterForm = match serde_json::from_slice(&body) {
