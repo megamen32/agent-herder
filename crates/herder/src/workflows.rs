@@ -1741,6 +1741,17 @@ impl WorkflowApplication {
                 Err(errors) => {
                     let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
                     let retries = dispatch["schema_retries"].as_u64().unwrap_or(2);
+                    let fail_schema_correction = |error: &str| {
+                        let mut failed = journal.clone();
+                        failed.insert(
+                            call.key.clone(),
+                            JournalValue::Err {
+                                ok: false,
+                                error: error.to_owned(),
+                            },
+                        );
+                        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+                    };
                     if attempts >= retries {
                         let mut failed = journal.clone();
                         failed.insert(
@@ -1817,25 +1828,11 @@ impl WorkflowApplication {
                         sender: None,
                     });
                     let Some(result) = deliver_port.call(&host.identity, request).await else {
-                        self.record_dispatch_failure(
-                            id,
-                            source,
-                            journal,
-                            std::slice::from_ref(call),
-                            call,
-                            "schema correction delivery unsupported",
-                        );
+                        fail_schema_correction("schema correction delivery unsupported");
                         return;
                     };
                     if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
-                        self.record_dispatch_failure(
-                            id,
-                            source,
-                            journal,
-                            std::slice::from_ref(call),
-                            call,
-                            "schema correction delivery failed",
-                        );
+                        fail_schema_correction("schema correction delivery failed");
                         return;
                     }
                     let _ = self.jobs.update(id, |job| {
@@ -3862,6 +3859,51 @@ mod tests {
         }
     }
 
+    struct RefusingSchemaCorrectionChild(Arc<Mutex<Vec<Value>>>);
+
+    impl ApplicationPort for RefusingSchemaCorrectionChild {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(catalog::Create::Named { model, .. }) => {
+                        self.0
+                            .lock()
+                            .expect("refusing child is not poisoned")
+                            .push(json!({"kind":"create","model":model}));
+                        Some(CallToolResult::structured(json!({
+                            "session_ref":"refusing-session",
+                            "native_session_id":"refusing-native"
+                        })))
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        request_key, ..
+                    }) => {
+                        let refuses_correction = request_key.ends_with(":schema:1");
+                        self.0
+                            .lock()
+                            .expect("refusing child is not poisoned")
+                            .push(json!({"kind":"deliver","request_key":request_key}));
+                        if refuses_correction {
+                            Some(CallToolResult::structured_error(json!({
+                                "code":"delivery_refused",
+                                "effect":"none"
+                            })))
+                        } else {
+                            Some(CallToolResult::structured(json!({
+                                "outcome":"confirmed"
+                            })))
+                        }
+                    }
+                    _ => Some(CallToolResult::structured(json!({"outcome":"confirmed"}))),
+                }
+            })
+        }
+    }
+
     fn principal() -> ConnectionIdentity {
         ConnectionIdentity::new(
             Caller::Principal(VerifiedPrincipal {
@@ -4164,6 +4206,56 @@ mod tests {
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(done.result, Some(json!({"ok": true})));
         assert_eq!(deliveries.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn refused_schema_correction_falls_back_to_the_next_route() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            r#"{"wrong":true}"#.to_owned(),
+            r#"{"ok":true}"#.to_owned(),
+        ])));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: Arc::new(RefusingSchemaCorrectionChild(Arc::clone(&requests))),
+                    create_resolver: None,
+                    deliver: Arc::new(RefusingSchemaCorrectionChild(Arc::clone(&requests))),
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(SequenceCompletion(answers)),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let job = application
+            .start_run(
+                "schema-refusal-fallback".into(),
+                r#"export default async function main() {
+                    return await ask("return json", { schema: {
+                        type: "object", additionalProperties: false, required: ["ok"],
+                        properties: { ok: { type: "boolean" } }
+                    }, route: [{ model: "gpt-6.1-terra", harness: "codex" }, { model: "gpt-6.2-sol", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"ok": true})));
+        let creates = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["kind"] == "create")
+            .map(|request| request["model"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(creates, vec![json!("gpt-6.1-terra"), json!("gpt-6.2-sol")]);
     }
 
     #[tokio::test]
