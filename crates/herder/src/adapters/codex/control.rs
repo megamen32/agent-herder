@@ -338,6 +338,7 @@ impl CodexControl {
                 Some(v) if v == "priority" || v == "fast" => Some("fast".into()),
                 _ => options.service_tier.clone(),
             },
+            output_schema: None,
         };
         state.initial_settings.insert(thread_id.clone(), initial);
         state.owned_threads.insert(thread_id.clone());
@@ -908,6 +909,9 @@ impl CodexControl {
                 } else {
                     tier.as_str()
                 });
+            }
+            if let Some(schema) = &settings.output_schema {
+                params["outputSchema"] = schema.clone();
             }
         }
         let result = {

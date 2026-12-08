@@ -39,6 +39,7 @@ rmcp = { version = "=3.9.0", default-features = false, features = ["server", "tr
 schemars = "1.2.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+jsonschema = { version = "0.60.2", default-features = false }
 serde_yaml_ng = "0.10"
 sha2 = "0.11"
 serde_path_to_error = "0.1"
@@ -46,7 +47,6 @@ tokio = { version = "1", features = ["io-std", "macros", "net", "process", "rt",
 tempfile = "3.27"
 
 [dev-dependencies]
-jsonschema = { version = "0.60.2", default-features = false }
 
 [lints.clippy]
 type_complexity = "allow"

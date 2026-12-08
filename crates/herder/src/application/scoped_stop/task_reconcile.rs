@@ -17,7 +17,7 @@ use crate::{
 use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 /// Compare every intent byte and its task/native authority binding after I/O.
 /// A changed payload, timestamp or retained diagnostic is a conflict too.
@@ -362,12 +362,20 @@ impl<R: NativeSessionReader + Send + Sync + 'static> TaskReconciler for ScopedRe
             .enable_all()
             .build()
         {
-            let _ = runtime.block_on(self.authority.reconcile_delivery_task(
-                &identity,
-                &grants,
-                &target,
-                self.reader.as_ref(),
-            ));
+            for attempt in 0..4 {
+                let result = runtime.block_on(self.authority.reconcile_delivery_task(
+                    &identity,
+                    &grants,
+                    &target,
+                    self.reader.as_ref(),
+                ));
+                if !matches!(result, Ok(Reconciliation::Unknown)) {
+                    break;
+                }
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
         }
     }
 }

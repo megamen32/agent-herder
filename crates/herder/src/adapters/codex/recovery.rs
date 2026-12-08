@@ -936,7 +936,9 @@ fn read_observation(
     };
     let child = lineage != ThreadLineage::Root;
     let unloaded = thread["status"]["type"] == "notLoaded";
-    if !is_quiescent(&thread) || (child && !unloaded && !accepts_child_input(&thread)) {
+    if (!is_quiescent(&thread) && !is_interrupted_after_disconnect(&thread))
+        || (child && !unloaded && !accepts_child_input(&thread))
+    {
         return Ok(None);
     }
     let cwd = required_string(&thread, "cwd")
@@ -1083,6 +1085,18 @@ fn accepts_child_input(thread: &Value) -> bool {
 fn is_quiescent(thread: &Value) -> bool {
     index_is_quiescent(thread)
         && (thread["status"]["type"] != "systemError" || thread["canAcceptDirectInput"] == true)
+}
+
+fn is_interrupted_after_disconnect(thread: &Value) -> bool {
+    thread["status"]["type"] == "active"
+        && thread["status"]["activeFlags"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && absent_or_null(thread, "activeTurnId")
+        && thread["turns"]
+            .as_array()
+            .and_then(|turns| turns.last())
+            .is_some_and(|turn| recovery_failure(turn) == Some(RecoveryFailure::Interrupted))
 }
 
 // The state-DB-only list omits canAcceptDirectInput on root threads.
@@ -1697,6 +1711,16 @@ mod tests {
             recovery_failure(&older_history),
             Some(RecoveryFailure::Interrupted)
         );
+    }
+
+    #[test]
+    fn disconnected_interrupted_thread_is_recoverable_without_an_active_turn() {
+        let thread = json!({
+            "status": {"type": "active", "activeFlags": []},
+            "activeTurnId": null,
+            "turns": [{"status": "interrupted", "startedAt": 100, "completedAt": null}],
+        });
+        assert!(is_interrupted_after_disconnect(&thread));
     }
 
     #[test]
