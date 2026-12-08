@@ -8,23 +8,49 @@ pub fn is_unknown_tool_response(value: &serde_json::Value) -> bool {
     if value.pointer("/error/code").and_then(serde_json::Value::as_i64) == Some(-32601) {
         return true;
     }
-    [
-        value.pointer("/error/message"),
-        value.pointer("/result/structuredContent/code"),
-        value.pointer("/result/structuredContent/message"),
-        value.pointer("/result/content/0/text"),
-        value.pointer("/structuredContent/code"),
-        value.pointer("/structuredContent/message"),
-    ]
-    .into_iter()
-    .filter_map(|value| value.and_then(serde_json::Value::as_str))
-    .map(str::to_ascii_lowercase)
-    .any(|value| {
-        matches!(value.as_str(), "unknown_tool" | "invalid_tool" | "invalid_tool_name")
-            || value.contains("unknown tool")
-            || value.contains("invalid tool name")
-            || value.contains("tool not found")
-    })
+    if let Some(message) = value
+        .pointer("/error/message")
+        .and_then(serde_json::Value::as_str)
+    {
+        return unknown_tool_message(message);
+    }
+    if value["status"] == "failed"
+        && let Some(message) = value["error"].as_str()
+    {
+        return unknown_tool_message(message);
+    }
+
+    let result = value.get("result").unwrap_or(value);
+    let content = &result["structuredContent"];
+    result["isError"] == true
+        && content.get("effect").is_none_or(|effect| effect == "none")
+        && [
+            content["code"].as_str(),
+            content["message"].as_str(),
+            result
+                .pointer("/content/0/text")
+                .and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .any(unknown_tool_message)
+}
+
+fn unknown_tool_message(message: &str) -> bool {
+    let message = message.trim().to_ascii_lowercase();
+    let kind = message
+        .split_once(':')
+        .map_or(message.as_str(), |(kind, _)| kind);
+    matches!(
+        kind,
+        "unknown_tool"
+            | "invalid_tool"
+            | "invalid_tool_name"
+            | "unknown tool"
+            | "invalid tool name"
+            | "tool not found"
+            | "unknown tool or invalid arguments"
+    )
 }
 
 #[cfg(test)]
@@ -34,8 +60,24 @@ mod unknown_tool_tests {
 
     #[test]
     fn only_unknown_tool_errors_request_legacy_retry() {
-        assert!(is_unknown_tool_response(&json!({"error":{"message":"unknown tool"}})));
-        assert!(!is_unknown_tool_response(&json!({"result":{"structuredContent":{"code":"invalid_arguments"}}})));
+        assert!(is_unknown_tool_response(
+            &json!({"error":{"message":"unknown tool"}})
+        ));
+        assert!(is_unknown_tool_response(&json!({
+            "result":{"isError":true,"structuredContent":{"code":"unknown_tool"}}
+        })));
+        assert!(is_unknown_tool_response(
+            &json!({"status":"failed","error":"unknown tool: session_stop"})
+        ));
+        assert!(!is_unknown_tool_response(&json!({
+            "result":{"structuredContent":{"message":"unknown tool","effect":"committed"}}
+        })));
+        assert!(!is_unknown_tool_response(&json!({
+            "result":{"isError":true,"structuredContent":{"message":"delivery submitted before unknown tool error"}}
+        })));
+        assert!(!is_unknown_tool_response(
+            &json!({"result":{"structuredContent":{"code":"invalid_arguments"}}})
+        ));
     }
 }
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

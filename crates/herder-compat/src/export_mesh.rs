@@ -5,7 +5,7 @@ use rmcp::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ClientCapabilities, ClientConfig,
         Implementation, ProtocolVersion,
     },
-    service::{ClientLifecycleMode, RunningService},
+    service::{ClientLifecycleMode, RunningService, ServiceError},
     transport::TokioChildProcess,
 };
 use serde_json::{Value, json};
@@ -338,14 +338,23 @@ impl Mesh {
 }
 async fn call_once(peer: &Peer<RoleClient>, request: CallToolRequestParams, timeout: Duration) -> Result<CallToolResponse, String> {
     let response = tokio::time::timeout(timeout, peer.call_tool_once(request))
-        .await.map_err(|_| "owner_unreachable".to_owned())?
-        .map_err(|error| if herder::application::fleet::is_unknown_tool_response(&json!({"error":{"message":error.to_string()}})) {
-            herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()
-        } else { "owner_unreachable".to_owned() })?;
+        .await
+        .map_err(|_| "owner_unreachable".to_owned())?
+        .map_err(|error| {
+            if let ServiceError::McpError(error) = error
+                && herder::application::fleet::is_unknown_tool_response(&json!({"error":error}))
+            {
+                herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()
+            } else {
+                "owner_unreachable".to_owned()
+            }
+        })?;
     if let CallToolResponse::Complete(result) = &response
         && result.is_error == Some(true)
-        && result.structured_content.as_ref().is_some_and(herder::application::fleet::is_unknown_tool_response)
-    { return Err(herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()); }
+        && herder::application::fleet::is_unknown_tool_response(&json!(result))
+    {
+        return Err(herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned());
+    }
     Ok(response)
 }
 
@@ -354,8 +363,11 @@ async fn call_with_legacy(peer: &Peer<RoleClient>, request: CallToolRequestParam
     let args = Value::Object(request.arguments.clone().unwrap_or_default());
     match call_once(peer, request.clone(), timeout).await {
         Err(error) if error == herder::application::fleet::LEGACY_TOOL_REQUIRED => {
-            let Some((legacy, legacy_args)) = herder::mcp::catalog::flat_to_legacy(&name, args) else { return Err(error); };
-            if legacy == name { return Err(error); }
+            let Some((legacy, legacy_args)) =
+                herder::mcp::catalog::legacy_peer_fallback(&name, args)
+            else {
+                return Err(error);
+            };
             let mut request = request;
             request.name = legacy.into();
             request.arguments = legacy_args.as_object().cloned();

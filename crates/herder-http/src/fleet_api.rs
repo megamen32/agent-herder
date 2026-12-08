@@ -133,7 +133,8 @@ impl Peer {
     pub async fn call(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
         let result = (self.call)(name, args.clone()).await;
         if result == Err(herder::application::fleet::LEGACY_TOOL_REQUIRED)
-            && let Some((legacy, legacy_args)) = herder::mcp::catalog::flat_to_legacy(name, args)
+            && let Some((legacy, legacy_args)) =
+                herder::mcp::catalog::legacy_peer_fallback(name, args)
         {
             return (self.call)(legacy, legacy_args).await;
         }
@@ -621,21 +622,42 @@ mod tests {
     async fn peer_retries_flat_inventory_stop_and_delivery_names_once_for_legacy_owner() {
         let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let observed = calls.clone();
-        let peer = Peer {
-            host: "old".into(),
-            instance: "instance".into(),
-            harness: "codex".into(),
-            call: Box::new(move |name, args| {
-                observed.lock().unwrap().push((name.into(), args.clone()));
-                Box::pin(async move {
-                    if matches!(name, "session_list" | "session_stop" | "deliver_message") {
-                        Err(herder::application::fleet::LEGACY_TOOL_REQUIRED)
-                    } else {
-                        Ok(json!({"name":name,"args":args}))
-                    }
-                })
+        let app = Router::new().route(
+            "/mcp",
+            axum::routing::post(move |Json(request): Json<Value>| {
+                let observed = observed.clone();
+                async move {
+                    let name = request["params"]["name"].as_str().unwrap();
+                    let args = &request["params"]["arguments"];
+                    observed.lock().unwrap().push((name.into(), args.clone()));
+                    let id = &request["id"];
+                    Json(match name {
+                        "session_list" | "session_stop" | "deliver_message" => json!({
+                            "jsonrpc":"2.0","id":id,
+                            "error":{"code":-32602,"message":"invalid tool name"}
+                        }),
+                        _ => json!({
+                            "jsonrpc":"2.0","id":id,
+                            "result":{"structuredContent":{"name":name,"args":args}}
+                        }),
+                    })
+                }
             }),
-        };
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let owner = herder::application::fleet::owner_http::OwnerHttp::new(
+            endpoint.parse().unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        let peer = Peer::owner_http(
+            "old".into(),
+            "instance".into(),
+            "codex".into(),
+            Arc::new(owner),
+        );
 
         for (name, args, legacy) in [
             ("session_list", json!({}), "sessions"),
@@ -645,6 +667,7 @@ mod tests {
             let result = peer.call(name, args).await.unwrap();
             assert_eq!(result["name"], legacy);
         }
+        server.abort();
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 6);
         assert_eq!(calls[1].1["action"], "list");

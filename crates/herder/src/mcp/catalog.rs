@@ -124,7 +124,7 @@ pub const LEGACY_TOOL_NAMES_REMOVE_AFTER: &str = "2027-01-07";
 const LEGACY_REMOVAL_ITEMS: &[&str] = &[
     "LEGACY_TOOL_NAMES",
     "flat_to_legacy",
-    "mixed-version forwarding",
+    "legacy_peer_fallback and its forwarding callers",
 ];
 
 pub const LEGACY_TOOL_NAMES: &[&str] = &[
@@ -1239,11 +1239,33 @@ pub fn flat_to_legacy(
     mut args: serde_json::Value,
 ) -> Option<(&'static str, serde_json::Value)> {
     let row = flat(name)?;
+    let fields = args.as_object_mut()?;
+    if row.tool == name || fields.contains_key("action") {
+        return None;
+    }
     if let Some(action) = row.action {
-        args.as_object_mut()?
-            .insert("action".into(), serde_json::Value::String(action.into()));
+        fields.insert("action".into(), serde_json::Value::String(action.into()));
     }
     Some((row.tool, args))
+}
+
+/// Mixed-version forwarding is subject to the same deadline as legacy aliases.
+pub fn legacy_peer_fallback(
+    name: &str,
+    args: serde_json::Value,
+) -> Option<(&'static str, serde_json::Value)> {
+    legacy_peer_fallback_on(&chrono::Utc::now().date_naive().to_string(), name, args)
+}
+
+fn legacy_peer_fallback_on(
+    date: &str,
+    name: &str,
+    args: serde_json::Value,
+) -> Option<(&'static str, serde_json::Value)> {
+    if date > LEGACY_TOOL_NAMES_REMOVE_AFTER {
+        return None;
+    }
+    flat_to_legacy(name, args)
 }
 
 // Discovery and input dispatch both come from this declaration. Dispatch only
@@ -2842,6 +2864,7 @@ mod tests {
         .unwrap();
         assert_eq!(name, "create");
         assert_eq!(args["action"], "cloud");
+        assert!(flat_to_legacy("session_create_cloud", json!({"action":"named"})).is_none());
     }
 
     #[test]
@@ -2869,6 +2892,11 @@ mod tests {
     fn legacy_tool_names_are_removed_by_deadline() {
         let today = chrono::Utc::now().date_naive().to_string();
         // The same deadline removes aliases and their mixed-version retry path.
+        assert!(
+            legacy_peer_fallback_on(LEGACY_TOOL_NAMES_REMOVE_AFTER, "session_list", json!({}))
+                .is_some()
+        );
+        assert!(legacy_peer_fallback_on("2027-01-08", "session_list", json!({})).is_none());
         for item in LEGACY_REMOVAL_ITEMS {
             assert!(
                 today.as_str() <= LEGACY_TOOL_NAMES_REMOVE_AFTER,

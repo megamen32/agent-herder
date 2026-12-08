@@ -45,10 +45,14 @@ impl ServerHandler for Native {
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
         let value = match request.name.as_ref() {
-            "discover_instances" => json!({
+            "discover_instances" => {
+                return Ok(CallToolResult::structured_error(json!({"code":"unknown_tool"})).into());
+            }
+            "discover" if args["action"] == "instances" => json!({
                 "instances":[{"node_ref":"local","harness":"codex"}]
             }),
-            "session_resolve" => json!({
+            "session_resolve" => return Err(ErrorData::invalid_params("invalid tool name", None)),
+            "session" if args["action"] == "resolve" => json!({
                 "owner":{"node_ref":"local","harness":"codex","native_session_id":"native-session"},
                 "session_ref":"session:local"
             }),

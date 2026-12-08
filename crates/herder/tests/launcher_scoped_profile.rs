@@ -4650,12 +4650,12 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
         "prompt":"Tiny test", "name":"cloud test",
         "sender":{"hostId":"claude-web","harness":"claude","nativeSessionId":"session_fixture"}
     });
-    let mut launch = |id, arguments| {
+    let mut launch = |id, name, arguments| {
         send(
             id,
             "tools/call",
             json!({
-                "_meta":meta, "name":"session_create_cloud", "arguments":arguments
+                "_meta":meta, "name":name, "arguments":arguments
             }),
         )
     };
@@ -4663,7 +4663,7 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     explicit["account"] = json!("default");
     let unknown_marker = fixture.root.join("default-unknown");
     fs::write(&unknown_marker, "").unwrap();
-    let rejected = launch(3, explicit);
+    let rejected = launch(3, "session_create_cloud", explicit);
     fs::remove_file(unknown_marker).unwrap();
     assert_eq!(
         rejected["result"]["structuredContent"]["code"], "cloud_account_quota_exhausted",
@@ -4671,7 +4671,7 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
     );
 
     fs::write(fixture.root.join("unconfirmed"), "").unwrap();
-    let unknown = launch(4, launch_args.clone());
+    let unknown = launch(4, "session_create_cloud", launch_args.clone());
     assert_eq!(
         unknown["result"]["structuredContent"]["effect"], "unknown",
         "{unknown}"
@@ -4682,7 +4682,16 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
         "default\ndefault\n"
     );
 
-    let launched = launch(5, launch_args);
+    let mut invalid = launch_args.clone();
+    invalid["action"] = json!("cloud");
+    let refused = launch(6, "session_create", invalid);
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("submissions")).unwrap(),
+        "default\ndefault\n"
+    );
+
+    let launched = launch(5, "session_create", launch_args);
     assert_eq!(
         launched["result"]["structuredContent"]["taskId"], "task_fixture",
         "{launched}"

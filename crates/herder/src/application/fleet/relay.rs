@@ -120,10 +120,13 @@ impl Relay {
                     .map_err(|_| "gptadmin_invalid_response")?;
             }
         };
+        if envelope["id"] != id {
+            return Err("gptadmin_rpc_failed");
+        }
         if super::is_unknown_tool_response(&envelope) {
             return Err(super::LEGACY_TOOL_REQUIRED);
         }
-        if envelope["id"] != id || envelope.get("error").is_some() {
+        if envelope.get("error").is_some() {
             return Err("gptadmin_rpc_failed");
         }
         Ok((
