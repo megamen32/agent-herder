@@ -84,11 +84,10 @@ def green_command(args: argparse.Namespace, sha: str) -> list[str]:
 
 
 def promote_command(args: argparse.Namespace, sha: str, previous: str) -> list[str]:
-    if not args.release_proof:
-        raise RuntimeError("--release-proof is required for promote")
     public_origin_args = ["--public-origin", args.public_origin] if args.public_origin else []
     auth_config_args = ["--auth-config", str(args.auth_config)] if args.auth_config else []
-    command = [sys.executable, str(RUST_ROLLOUT), "--release-proof", str(args.release_proof),
+    command = [sys.executable, str(RUST_ROLLOUT), "--resource-bridge", args.resource_bridge,
+            "--resource", args.resource,
             "--fleet-dir", str(args.catalog), "--unit", args.unit, "--sha", sha,
             "--previous-sha", previous, "--port", str(args.port),
             *public_origin_args, *auth_config_args,
@@ -166,7 +165,11 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--public-origin")
     root.add_argument("--auth-config", type=Path)
     root.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
-    root.add_argument("--release-proof", type=Path)
+    root.add_argument("--resource-bridge", default=os.environ.get(
+        "AGENT_HERDER_RESOURCE_BRIDGE",
+        str(ROOT / "crates/herder/target/release/herder_resource_bridge"),
+    ))
+    root.add_argument("--resource", default="agent-herder.service")
     root.add_argument("--codex-bin", default="")
     root.add_argument("--opencode-bin", default="")
     root.add_argument("--apply", action="store_true")
