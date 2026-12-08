@@ -35,7 +35,7 @@ def record(text):
 
 
 @contextlib.contextmanager
-def launcher(config, extra=(), sso=False):
+def launcher(config, extra=(), sso=False, stderr=None):
     args = [binary, "--listen", "127.0.0.1:0", "--trusted-owner-profile", str(profile), *extra]
     if config:
         path = root/"auth.json"
@@ -57,7 +57,7 @@ def launcher(config, extra=(), sso=False):
                     self.end_headers()
                     return
                 self.send_response(204)
-                self.send_header("X-GPTAdmin-User", "test-owner" if self.headers.get("Cookie") == "owner=1" else "foreign")
+                self.send_header("X-GPTAdmin-User", "test-owner" if self.headers.get("Cookie") == "owner=fixture-private-sso" else "foreign")
                 self.end_headers()
 
         sso_server = ThreadingHTTPServer(("127.0.0.1", 0), SsoHandler)
@@ -65,6 +65,7 @@ def launcher(config, extra=(), sso=False):
         sso_thread.start()
         environment["AGENT_HERDER_SSO_CHECK_URL"] = f"http://127.0.0.1:{sso_server.server_port}/check"
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment) as child:
+        line = ""
         try:
             assert select.select([child.stderr], [], [], 20)[0], "startup timeout"
             line = child.stderr.readline().strip()
@@ -73,7 +74,9 @@ def launcher(config, extra=(), sso=False):
         finally:
             child.terminate()
             out, err = child.communicate(timeout=10)
-            record(out + err)
+            record(line + "\n" + out + err)
+            if stderr is not None:
+                stderr.extend(err.splitlines())
     if sso_server is not None:
         sso_server.shutdown()
         sso_server.server_close()
@@ -270,9 +273,28 @@ def oauth_lock():
     metadata_path = "/.well-known/oauth-protected-resource/mcp"
     register_headers = [("Content-Type", "application/json"), ("Accept", "application/json")]
 
-    with launcher(None, ("--public-origin", origin), sso=True) as base:
+    stderr, expected = [], []
+    host = (("Host", "agent.bezrabotnyi.com"),)
+    owner_cookie = (("Cookie", "owner=fixture-private-sso"),)
+    verifier = "fixture-private-pkce-verifier-" + "v" * 32
+    code_challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    state = "fixture-private-oauth-state"
+    redirect = "https://client.example/callback?fixture-private-redirect=1"
+    basic_secret = "fixture-private-basic-secret"
+    unknown_bearer = "fixture-private-unknown-bearer"
+    placeholder = "${FIXTURE_PRIVATE_TOKEN}"
+    sensitive.extend([owner_cookie[0][1], verifier, code_challenge, state, redirect, basic_secret,
+                      unknown_bearer, placeholder, "fixture-private-client-name", "fixture-private-bad-json"])
+
+    with launcher(None, ("--public-origin", origin), sso=True, stderr=stderr) as base:
         def request(method, path, headers=(), body=b""):
             return http_call(base, method, path, headers, body)
+
+        def watch(headers, step, status, reason, client_id=None, route=None):
+            request_id = next((value for key, value in headers.items() if key.lower() == "x-herder-request-id"), None)
+            expected.append({"request_id": request_id, "mode": "oauth", "step": step,
+                             "route": route or f"/oauth/{step}", "status": status,
+                             "reason": reason, **({"client_id": client_id} if client_id else {})})
 
         for path in ("/.well-known/oauth-protected-resource", metadata_path):
             status, _, body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
@@ -281,58 +303,153 @@ def oauth_lock():
         mcp_headers = (("Host", "agent.bezrabotnyi.com"), ("Accept", "application/json, text/event-stream"),
                        ("Content-Type", "application/json"), ("MCP-Protocol-Version", "2026-07-28"),
                        ("Mcp-Method", "tools/list"))
-        status, response_headers, _ = request("POST", "/mcp", mcp_headers,
+        status, response_headers, _ = request("POST", "/mcp", mcp_headers + (("X-Herder-Request-Id", "injected-id"),),
                                               b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
         assert status == 401, status
         challenge = next((value for key, value in response_headers.items() if key.lower() == "www-authenticate"), None)
         assert challenge == f'Bearer resource_metadata="{origin}{metadata_path}"', response_headers
+        assert "injected-id" not in response_headers.values()
+        watch(response_headers, "mcp_entry", status, "missing_bearer", route="/mcp")
+
+        initialize = b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}'
+        init_headers = host + (("Accept", "application/json, text/event-stream"),
+                               ("Content-Type", "application/json"))
+        status, headers, _ = request("POST", "/mcp", init_headers + (("Origin", "https://foreign.example"),), initialize)
+        assert status == 403, status
+        watch(headers, "mcp_entry", status, "host_or_origin_rejected", route="/mcp")
+        for value, reason in [("Bearer", "malformed_authorization"), ("Bearer " + placeholder, "placeholder_credential"),
+                              ("Bearer " + unknown_bearer, "bearer_rejected")]:
+            status, headers, _ = request("POST", "/mcp", init_headers + (("Authorization", value),), initialize)
+            assert status == 401, status
+            watch(headers, "mcp_entry", status, reason, route="/mcp")
 
         def register(redirect):
-            payload = json.dumps({"client_name": "fixture", "redirect_uris": [redirect],
+            payload = json.dumps({"client_name": "fixture-private-client-name", "redirect_uris": [redirect],
                                   "token_endpoint_auth_method": "none",
                                   "grant_types": ["authorization_code", "refresh_token"],
                                   "response_types": ["code"], "application_type": "web"}).encode()
-            status, _, body = request("POST", "/oauth/register", register_headers, payload)
-            return status, json.loads(body) if body else {}
+            status, headers, body = request("POST", "/oauth/register", register_headers, payload)
+            data = json.loads(body) if body else {}
+            reason = "client_registered" if status == 201 else "registration_rejected"
+            watch(headers, "register", status, reason, data.get("client_id"))
+            return status, data
 
-        status, client = register("https://client.example/callback")
-        assert status == 201 and client["redirect_uris"] == ["https://client.example/callback"], client
+        status, client = register(redirect)
+        assert status == 201 and client["redirect_uris"] == [redirect], client
         status, loopback = register("http://127.0.0.1:43123/callback")
         assert status == 201 and loopback["redirect_uris"] == ["http://127.0.0.1:43123/callback"], loopback
         status, _ = register("javascript:alert(1)")
         assert status == 400, status
-        status, _, _ = request("POST", "/oauth/register", (("Content-Type", "text/plain"),), b"{}")
+        status, headers, _ = request("POST", "/oauth/register", (("Content-Type", "text/plain"),), b"{}")
         assert status == 415, status
+        watch(headers, "register", status, "invalid_request")
+        status, headers, _ = request("POST", "/oauth/register", register_headers,
+                                     b'{"redirect_uris":"fixture-private-bad-json"}')
+        assert status == 400, status
+        watch(headers, "register", status, "invalid_request")
+        status, headers, _ = request("GET", "/oauth/authorize?state=" + state, host)
+        assert status == 400, status
+        watch(headers, "authorize", status, "invalid_request")
+        status, headers, _ = request("POST", "/oauth/token", register_headers, b"{}")
+        assert status == 415, status
+        watch(headers, "token", status, "invalid_request")
 
         query = urllib.parse.urlencode({"client_id": client["client_id"],
                                         "redirect_uri": client["redirect_uris"][0],
-                                        "response_type": "code", "code_challenge": "A" * 43,
+                                        "response_type": "code", "code_challenge": code_challenge,
                                         "code_challenge_method": "S256", "resource": origin + "/mcp",
-                                        "state": "fixture-state", "scope": "agent-herder:owner"})
-        status, _, _ = request("GET", "/oauth/authorize?" + query, (("Host", "agent.bezrabotnyi.com"),))
+                                        "state": state, "scope": "agent-herder:owner"})
+        status, headers, _ = request("GET", "/oauth/authorize?" + query, host)
         assert status == 303, status
-        status, _, _ = request("GET", "/oauth/authorize?" + query,
+        watch(headers, "authorize", status, "owner_sso_required", client["client_id"])
+        status, headers, _ = request("GET", "/oauth/authorize?" + query,
                                (("Host", "agent.bezrabotnyi.com"), ("Cookie", "foreign=1")))
         assert status == 303, status
+        watch(headers, "authorize", status, "owner_sso_identity_mismatch", client["client_id"])
         form = urllib.parse.urlencode({"transaction": "invalid", "client_id": client["client_id"],
                                        "redirect_uri": client["redirect_uris"][0],
-                                       "state": "fixture-state"}).encode()
+                                       "state": state}).encode()
         form_headers = (("Content-Type", "application/x-www-form-urlencoded"),)
-        status, _, _ = request("POST", "/oauth/consent", form_headers, form)
+        status, headers, _ = request("POST", "/oauth/consent", form_headers, form)
         assert status == 401, status
-        status, _, _ = request("POST", "/oauth/consent", form_headers + (("Cookie", "foreign=1"),), form)
+        watch(headers, "consent", status, "owner_sso_required", client["client_id"])
+        status, headers, _ = request("POST", "/oauth/consent", form_headers + (("Cookie", "foreign=1"),), form)
         assert status == 401, status
-        token_form = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": client["client_id"],
-                                             "code": "bogus", "redirect_uri": client["redirect_uris"][0],
-                                             "code_verifier": "bogus", "resource": origin + "/mcp"}).encode()
-        status, _, _ = request("POST", "/oauth/token", form_headers, token_form)
+        watch(headers, "consent", status, "owner_sso_identity_mismatch", client["client_id"])
+        token = {"grant_type": "authorization_code", "code": "fixture-private-invalid-code",
+                 "redirect_uri": redirect, "code_verifier": verifier, "resource": origin + "/mcp"}
+        sensitive.append(token["code"])
+        unknown_client = "ahc_" + "u" * 43
+        status, headers, _ = request("GET", "/oauth/authorize?" + query.replace(client["client_id"], unknown_client), host + owner_cookie)
         assert status == 400, status
+        watch(headers, "authorize", status, "client_unknown", unknown_client)
+        status, headers, _ = request("POST", "/oauth/token", form_headers,
+                                     urllib.parse.urlencode({**token, "client_id": unknown_client}).encode())
+        assert status == 400, status
+        watch(headers, "token", status, "code_invalid", unknown_client)
+        status, headers, _ = request("POST", "/oauth/token", form_headers,
+                                     urllib.parse.urlencode({**token, "client_id": "fixture-private-client-name"}).encode())
+        assert status == 400, status
+        watch(headers, "token", status, "code_invalid")
+
+        status, headers, body = request("GET", "/oauth/authorize?" + query, host + owner_cookie)
+        assert status == 200, status
+        watch(headers, "authorize", status, "authorization_started", client["client_id"])
+        transaction = body.split(b'name="transaction" value="', 1)[1].split(b'"', 1)[0].decode()
+        sensitive.append(transaction)
+        form = urllib.parse.urlencode({"transaction": transaction, "client_id": client["client_id"],
+                                       "redirect_uri": redirect, "state": state}).encode()
+        status, headers, _ = request("POST", "/oauth/consent", form_headers + owner_cookie, form)
+        assert status == 307, status
+        watch(headers, "consent", status, "consent_granted", client["client_id"])
+        location = next(value for key, value in headers.items() if key.lower() == "location")
+        token["code"] = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["code"][0]
+        sensitive.append(token["code"])
+
+        no_verifier = {key: value for key, value in token.items() if key != "code_verifier"}
+        status, headers, _ = request("POST", "/oauth/token", form_headers,
+                                     urllib.parse.urlencode({**no_verifier, "client_id": client["client_id"],
+                                                             "client_secret": basic_secret}).encode())
+        assert status == 400, status
+        watch(headers, "token", status, "pkce_failed", client["client_id"])
+
+        basic = base64.b64encode(f'{client["client_id"]}:{basic_secret}'.encode()).decode()
+        sensitive.append(basic)
+        status, headers, body = request("POST", "/oauth/token", form_headers + (("Authorization", "Basic " + basic),),
+                                        urllib.parse.urlencode(token).encode())
+        assert status == 200, status
+        watch(headers, "token", status, "token_issued", client["client_id"])
+        tokens = json.loads(body)
+        sensitive.extend([tokens["access_token"], tokens["refresh_token"]])
+        status, headers, _ = request("POST", "/mcp", init_headers + (("Authorization", "Bearer " + tokens["access_token"]),), initialize)
+        assert status == 200, status
+        watch(headers, "mcp_entry", status, "auth_accepted", client["client_id"], route="/mcp")
+
+        refresh = urllib.parse.urlencode({"grant_type": "refresh_token", "client_id": client["client_id"],
+                                          "refresh_token": tokens["refresh_token"], "client_secret": basic_secret}).encode()
+        status, headers, body = request("POST", "/oauth/token", form_headers, refresh)
+        assert status == 200, status
+        watch(headers, "token", status, "token_issued", client["client_id"])
+        rotated = json.loads(body)
+        sensitive.extend([rotated["access_token"], rotated["refresh_token"]])
+        revoke = urllib.parse.urlencode({"token": rotated["refresh_token"], "client_id": client["client_id"]}).encode()
+        status, headers, _ = request("POST", "/oauth/revoke", form_headers, revoke)
+        assert status == 200, status
+        watch(headers, "revoke", status, "token_revoked", client["client_id"])
 
         with launcher(None) as unlocked:
             for path in ("/api/models", "/api/events", "/api/fleet/hosts"):
                 unlocked_status, _, unlocked_body = http_call(unlocked, "GET", path)
                 locked_status, _, locked_body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
                 assert locked_status == unlocked_status and locked_status != 401, (path, locked_status, unlocked_status)
+
+        sensitive.extend(hashlib.sha256(secret.encode()).hexdigest() for secret in list(sensitive))
+
+    prefix = "herder-http auth_trace "
+    events = [json.loads(line[len(prefix):]) for line in stderr if line.startswith(prefix)]
+    ids = {event["request_id"] for event in expected}
+    assert None not in ids and len(ids) == len(expected), "missing or reused server request ID"
+    assert events == expected, "authorization events differ from observed HTTP responses"
 
 
 def https_origin():
