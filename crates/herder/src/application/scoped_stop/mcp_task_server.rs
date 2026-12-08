@@ -445,26 +445,25 @@ impl ServerHandler for ScopedTaskServer {
             }
             return Ok(super::codex_cloud::list().await.into());
         }
-        if route_name == "create" {
-            let original_args = Value::Object(request.arguments.clone().unwrap_or_default());
-            if matches!(
+        let original_args = Value::Object(request.arguments.clone().unwrap_or_default());
+        if route_name == "create"
+            && matches!(
                 crate::mcp::catalog::dispatch(request.name.as_ref(), original_args.clone()),
                 Ok(crate::mcp::catalog::Dispatched {
-                    request:
-                        crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud {
-                            ..
-                        }),
+                    request: crate::mcp::catalog::Request::Create(
+                        crate::mcp::catalog::Create::Cloud { .. }
+                    ),
                     ..
                 })
-            ) {
-                let mut args = original_args;
-                args.as_object_mut()
-                    .expect("object arguments")
-                    .remove("action");
-                return Ok(super::codex_cloud::launch(&self.authority, args)
-                    .await
-                    .into());
-            }
+            )
+        {
+            let mut args = original_args;
+            args.as_object_mut()
+                .expect("object arguments")
+                .remove("action");
+            return Ok(super::codex_cloud::launch(&self.authority, args)
+                .await
+                .into());
         }
         if route_name == "resume" {
             use crate::mcp::catalog::{self, Request, Resume};

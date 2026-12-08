@@ -82,12 +82,16 @@ fn unavailable() -> ErrorData {
 fn denied(code: &str) -> CallToolResponse {
     CallToolResult::structured_error(json!({"code":code,"effect":"none"})).into()
 }
-fn denied_with_reason(code: &str, reason: Option<&str>) -> CallToolResponse {
-    let mut value = json!({"code":code,"effect":"none"});
-    if let Some(reason) = reason {
-        value["reason"] = json!(reason);
+fn native_reference_unavailable(authorized: bool, reason: Option<&str>) -> CallToolResponse {
+    if authorized {
+        let mut value = json!({"code":"owner_adapter_unavailable","effect":"none"});
+        if let Some(reason) = reason {
+            value["reason"] = json!(reason);
+        }
+        CallToolResult::structured_error(value).into()
+    } else {
+        denied("session_unavailable")
     }
-    CallToolResult::structured_error(value).into()
 }
 pub(super) fn canonical_host_id(value: &str) -> &str {
     match value {
@@ -174,45 +178,40 @@ impl MultiOwner {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        // An offline owner still owns its native namespace. A bare native ID
-        // cannot be selected by excluding an unavailable candidate.
-        if self
-            .bindings
-            .iter()
-            .any(|binding| !binding.adapter_available)
-        {
-            let reason = self
-                .bindings
-                .iter()
-                .find(|binding| !binding.adapter_available)
-                .and_then(|binding| binding.startup_reason.as_deref());
-            return Ok(denied_with_reason("owner_adapter_unavailable", reason));
-        }
-        // A native ID is scoped to one owner profile. Probe only read paths;
-        // every owner still applies its own exact ACL and authority checks.
-        let mut winner = None;
-        let mut first_error = None;
+        let Some(supplied) = request
+            .arguments
+            .as_ref()
+            .and_then(|args| args.get("session_ref"))
+            .and_then(Value::as_str)
+        else {
+            return Ok(denied("session_unavailable"));
+        };
+        let mut selected = None;
         for binding in self.bindings.iter() {
-            let response = binding
-                .server
-                .call_tool(request.clone(), ctx.clone())
-                .await?;
-            let successful = matches!(
-                &response,
-                CallToolResponse::Complete(result) if result.is_error != Some(true)
-            );
-            if successful {
-                if winner.is_some() {
+            if super::owner_reads::authorize_reference(
+                &binding.identity,
+                &binding.policy,
+                &binding.instance,
+                supplied,
+            )
+            .is_ok()
+            {
+                if selected.is_some() {
                     return Ok(denied("ambiguous_native_identity"));
                 }
-                winner = Some(response);
-            } else if first_error.is_none() {
-                first_error = Some(response);
+                selected = Some(binding);
             }
         }
-        Ok(winner
-            .or(first_error)
-            .unwrap_or_else(|| denied("session_unavailable")))
+        let Some(binding) = selected else {
+            return Ok(denied("session_unavailable"));
+        };
+        if !binding.adapter_available {
+            return Ok(native_reference_unavailable(
+                true,
+                binding.startup_reason.as_deref(),
+            ));
+        }
+        binding.server.call_tool(request, ctx).await
     }
 }
 #[derive(Debug, PartialEq)]
@@ -260,10 +259,7 @@ fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> 
 }
 
 fn routed_action_for(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
-    herder::mcp::catalog::routed_action(
-        tool,
-        &Value::Object(args.cloned().unwrap_or_default()),
-    )
+    herder::mcp::catalog::routed_action(tool, &Value::Object(args.cloned().unwrap_or_default()))
 }
 
 #[cfg(test)]
@@ -273,7 +269,11 @@ mod route_argument_tests {
     #[test]
     fn omitted_arguments_route_like_an_empty_object() {
         let empty = serde_json::Map::new();
-        for tool in ["session_list", "discover_instances", "discover_model_quotas"] {
+        for tool in [
+            "session_list",
+            "discover_instances",
+            "discover_model_quotas",
+        ] {
             assert_eq!(
                 routed_action_for(tool, None),
                 routed_action_for(tool, Some(&empty)),
@@ -292,9 +292,7 @@ impl MultiOwner {
         let args = request.arguments.clone().unwrap_or_default();
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
         let route_action = routed_action_for(request.name.as_ref(), Some(&args));
-        if route_name == "discover"
-            && route_action.as_deref() == Some("model_quotas")
-        {
+        if route_name == "discover" && route_action.as_deref() == Some("model_quotas") {
             if herder::mcp::catalog::dispatch("discover_model_quotas", json!({})).is_err() {
                 return Ok(denied("invalid_request"));
             }
@@ -443,15 +441,13 @@ impl MultiOwner {
             // The shared registry resolves exact canonical metadata with fresh ACLs.
             return self.primary().server.call_tool(request, ctx).await;
         }
-        if let Some(instance) = args.get("instance_ref").and_then(Value::as_str)
-        {
+        if let Some(instance) = args.get("instance_ref").and_then(Value::as_str) {
             let Ok(binding) = self.by_instance(instance) else {
                 return Ok(denied("invalid_instance"));
             };
             return binding.server.call_tool(request, ctx).await;
         }
-        if let Some(session) = args.get("session_ref").and_then(Value::as_str)
-        {
+        if let Some(session) = args.get("session_ref").and_then(Value::as_str) {
             if route_name == "session" && route_action.as_deref() == Some("status") {
                 return self.route_native_reference(request, ctx).await;
             }
@@ -628,8 +624,7 @@ impl MultiOwner {
         }
         if route_name == "resource" {
             if route_action.as_deref() == Some("bind") {
-                let Some(execution) = args.get("execution_ref").and_then(Value::as_str)
-                else {
+                let Some(execution) = args.get("execution_ref").and_then(Value::as_str) else {
                     return Ok(denied("execution_ref_required"));
                 };
                 let Some(process) = &self.primary().process else {
@@ -653,8 +648,7 @@ impl MultiOwner {
         // A completion callback routes only through its exact registered child.
         // The selected authority verifies the rule's parent/child binding.
         if route_name == "automation" && route_action.as_deref() == Some("reconcile") {
-            let Some(child) = args.get("child_ref").and_then(Value::as_str)
-            else {
+            let Some(child) = args.get("child_ref").and_then(Value::as_str) else {
                 return Ok(denied("child_binding_required"));
             };
             let Ok(binding) = self.by_session(child) else {
@@ -679,7 +673,8 @@ impl MultiOwner {
         }
         let indexed = route_name == "search"
             && (action == "indexed"
-                || args.contains_key("mode") || args.get("scope") == Some(&json!("indexed")));
+                || args.contains_key("mode")
+                || args.get("scope") == Some(&json!("indexed")));
         // Instance-scoped listings without instance_ref go to the bindings that
         // serve the tool. One candidate answers; several stay an explicit error.
         if is_instance_scoped_listing(route_name) {
@@ -1232,5 +1227,28 @@ mod list_shape_tests {
         assert_eq!(ids, vec![json!("c"), json!("a")]);
         assert_eq!(value["matched"], 3);
         assert_eq!(value["omitted"], 1);
+    }
+}
+
+#[cfg(test)]
+mod disclosure_tests {
+    use super::native_reference_unavailable;
+    use rmcp::model::CallToolResponse;
+
+    #[test]
+    fn unavailable_native_reference_does_not_disclose_startup_reason() {
+        let CallToolResponse::Complete(result) =
+            native_reference_unavailable(false, Some("secret"))
+        else {
+            panic!("expected a complete refusal")
+        };
+        let content = result.structured_content.unwrap();
+        assert_eq!(content["code"], "session_unavailable");
+        assert!(content.get("reason").is_none());
+        let CallToolResponse::Complete(result) = native_reference_unavailable(true, Some("detail"))
+        else {
+            panic!("expected a complete refusal")
+        };
+        assert_eq!(result.structured_content.unwrap()["reason"], "detail");
     }
 }

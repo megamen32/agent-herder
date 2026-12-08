@@ -133,6 +133,19 @@ async fn flat_session_export_uses_the_configured_export_mesh() {
         "0 pinned; 0 need attention. "
     );
 
+    let response = legacy_client
+        .peer()
+        .call_tool_once(CallToolRequestParams::new("watch_status"))
+        .await
+        .unwrap();
+    let CallToolResponse::Complete(result) = response else {
+        panic!("expected a complete watch response without arguments")
+    };
+    assert_eq!(
+        result.structured_content.unwrap()["summary"],
+        "0 pinned; 0 need attention. "
+    );
+
     legacy_client.cancel().await.unwrap();
     native_client.cancel().await.unwrap();
     legacy_server.abort();

@@ -120,6 +120,12 @@ pub struct Flat {
 
 /// Hard deadline for deleting the multiplexed compatibility aliases below.
 pub const LEGACY_TOOL_NAMES_REMOVE_AFTER: &str = "2027-01-07";
+#[cfg(test)]
+const LEGACY_REMOVAL_ITEMS: &[&str] = &[
+    "LEGACY_TOOL_NAMES",
+    "flat_to_legacy",
+    "mixed-version forwarding",
+];
 
 pub const LEGACY_TOOL_NAMES: &[&str] = &[
     "discover",
@@ -1216,11 +1222,28 @@ fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat> {
 
 pub fn legacy_deprecation(name: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
     legacy_flat(name, input).map(|row| {
-        serde_json::json!({
+        let mut hint = serde_json::json!({
             "use": row.name,
             "removed_after": LEGACY_TOOL_NAMES_REMOVE_AFTER,
-        })
+        });
+        if name == "search" && input["action"] == "search" && input["mode"].is_string() {
+            hint["argument_renames"] = serde_json::json!({"project_ref":"project"});
+        }
+        hint
     })
+}
+
+/// Translate a flat name for a peer that still exposes the multiplexed catalog.
+pub fn flat_to_legacy(
+    name: &str,
+    mut args: serde_json::Value,
+) -> Option<(&'static str, serde_json::Value)> {
+    let row = flat(name)?;
+    if let Some(action) = row.action {
+        args.as_object_mut()?
+            .insert("action".into(), serde_json::Value::String(action.into()));
+    }
+    Some((row.tool, args))
 }
 
 // Discovery and input dispatch both come from this declaration. Dispatch only
@@ -2779,10 +2802,9 @@ mod tests {
     #[test]
     fn legacy_indexed_search_with_mode_uses_transcripts_and_maps_project() {
         let input = json!({"action":"search","query":"q","mode":"hybrid","project_ref":"p"});
-        assert_eq!(
-            legacy_deprecation("search", &input).unwrap()["use"],
-            "search_transcripts"
-        );
+        let hint = legacy_deprecation("search", &input).unwrap();
+        assert_eq!(hint["use"], "search_transcripts");
+        assert_eq!(hint["argument_renames"]["project_ref"], "project");
         let parsed = dispatch("search", input).unwrap();
         match parsed.request {
             Request::Search(Search::Indexed(filters)) => {
@@ -2812,6 +2834,17 @@ mod tests {
     }
 
     #[test]
+    fn flat_to_legacy_adds_the_declared_action() {
+        let (name, args) = flat_to_legacy(
+            "session_create_cloud",
+            json!({"prompt":"p","sender":{"hostId":"h"}}),
+        )
+        .unwrap();
+        assert_eq!(name, "create");
+        assert_eq!(args["action"], "cloud");
+    }
+
+    #[test]
     fn flat_search_sessions_rejects_indexed_compatibility_fields() {
         assert!(matches!(
             dispatch("search_sessions", json!({"query":"q", "mode":"hybrid"})),
@@ -2835,10 +2868,13 @@ mod tests {
     #[test]
     fn legacy_tool_names_are_removed_by_deadline() {
         let today = chrono::Utc::now().date_naive().to_string();
-        assert!(
-            today.as_str() <= LEGACY_TOOL_NAMES_REMOVE_AFTER,
-            "delete LEGACY_TOOL_NAMES and their dispatch arm, see docs/plans/flat-mcp-tools.md"
-        );
+        // The same deadline removes aliases and their mixed-version retry path.
+        for item in LEGACY_REMOVAL_ITEMS {
+            assert!(
+                today.as_str() <= LEGACY_TOOL_NAMES_REMOVE_AFTER,
+                "delete {item} and its dispatch arm, see docs/plans/flat-mcp-tools.md"
+            );
+        }
     }
 
     #[test]

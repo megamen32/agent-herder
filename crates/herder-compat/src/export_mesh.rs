@@ -208,7 +208,7 @@ impl Mesh {
             mcp::catalog::{self, Watch},
         };
         let tool = request.name.to_string();
-        let args = request.arguments.as_ref()?;
+        let args = request.arguments.clone().unwrap_or_default();
         let catalog::Request::Watch(action) = catalog::dispatch(&tool, Value::Object(args.clone()))
             .ok()?
             .request
@@ -238,8 +238,7 @@ impl Mesh {
                 );
                 let forwarded = CallToolRequestParams::new(tool.clone()).with_arguments(args);
                 Some(
-                    local
-                        .call_tool_once(forwarded)
+                    call_with_legacy(local, forwarded, Duration::from_secs(5))
                         .await
                         .unwrap_or_else(|_| refused("owner_unreachable", "local")),
                 )
@@ -331,18 +330,44 @@ impl Mesh {
             .as_mut()
             .unwrap()
             .insert("hostId".into(), json!(host));
-        match tokio::time::timeout(Duration::from_secs(30), peer.call_tool_once(request)).await {
-            Ok(Ok(response)) => response,
-            _ => refused("owner_unreachable", &host),
+        match call_with_legacy(&peer, request, Duration::from_secs(30)).await {
+            Ok(response) => response,
+            Err(_) => refused("owner_unreachable", &host),
         }
     }
 }
+async fn call_once(peer: &Peer<RoleClient>, request: CallToolRequestParams, timeout: Duration) -> Result<CallToolResponse, String> {
+    let response = tokio::time::timeout(timeout, peer.call_tool_once(request))
+        .await.map_err(|_| "owner_unreachable".to_owned())?
+        .map_err(|error| if herder::application::fleet::is_unknown_tool_response(&json!({"error":{"message":error.to_string()}})) {
+            herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()
+        } else { "owner_unreachable".to_owned() })?;
+    if let CallToolResponse::Complete(result) = &response
+        && result.is_error == Some(true)
+        && result.structured_content.as_ref().is_some_and(herder::application::fleet::is_unknown_tool_response)
+    { return Err(herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()); }
+    Ok(response)
+}
+
+async fn call_with_legacy(peer: &Peer<RoleClient>, request: CallToolRequestParams, timeout: Duration) -> Result<CallToolResponse, String> {
+    let name = request.name.to_string();
+    let args = Value::Object(request.arguments.clone().unwrap_or_default());
+    match call_once(peer, request.clone(), timeout).await {
+        Err(error) if error == herder::application::fleet::LEGACY_TOOL_REQUIRED => {
+            let Some((legacy, legacy_args)) = herder::mcp::catalog::flat_to_legacy(&name, args) else { return Err(error); };
+            if legacy == name { return Err(error); }
+            let mut request = request;
+            request.name = legacy.into();
+            request.arguments = legacy_args.as_object().cloned();
+            call_once(peer, request, timeout).await
+        }
+        result => result,
+    }
+}
+
 async fn read(peer: &Peer<RoleClient>, name: &'static str, args: Value) -> Result<Value, String> {
-    let request =
-        CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
-    let Ok(Ok(CallToolResponse::Complete(result))) =
-        tokio::time::timeout(Duration::from_secs(5), peer.call_tool_once(request)).await
-    else {
+    let request = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+    let CallToolResponse::Complete(result) = call_with_legacy(peer, request, Duration::from_secs(5)).await? else {
         return Err("owner_unreachable".into());
     };
     let value = result.structured_content.ok_or("invalid_owner_response")?;

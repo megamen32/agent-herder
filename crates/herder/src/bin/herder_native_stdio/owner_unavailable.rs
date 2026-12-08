@@ -82,6 +82,9 @@ struct App {
     refuse: Arc<RefuseNative>,
     reason: String,
 }
+fn export_failure_reason<'a>(code: &str, startup_reason: &'a str) -> Option<&'a str> {
+    (code == "owner_adapter_unavailable").then_some(startup_reason)
+}
 impl ApplicationPort for App {
     fn call<'a>(
         &'a self,
@@ -152,9 +155,12 @@ impl ApplicationPort for App {
                     Ok(_) => "owner_adapter_unavailable",
                     Err(code) => code,
                 };
-                return Some(CallToolResult::structured_error(
-                    json!({"code":code,"host":self.policy.instance.node.0,"reason":self.reason,"effect":"none"}),
-                ));
+                let mut value =
+                    json!({"code":code,"host":self.policy.instance.node.0,"effect":"none"});
+                if let Some(reason) = export_failure_reason(code, &self.reason) {
+                    value["reason"] = json!(reason);
+                }
+                return Some(CallToolResult::structured_error(value));
             }
             if matches!(
                 &request,
@@ -280,4 +286,18 @@ pub(super) fn build_with_reason(
         caller_session: opened.owner.caller_session.clone(),
         startup_reason: Some(reason.clone()),
     })
+}
+
+#[cfg(test)]
+mod export_diagnostic_tests {
+    use super::export_failure_reason;
+
+    #[test]
+    fn auth_failure_hides_startup_diagnostic() {
+        assert_eq!(export_failure_reason("unauthorized", "secret"), None);
+        assert_eq!(
+            export_failure_reason("owner_adapter_unavailable", "startup"),
+            Some("startup")
+        );
+    }
 }

@@ -661,6 +661,22 @@ class CoordinatorContracts(unittest.TestCase):
         self.assertEqual(result["status"], "receipt_recorded")
         self.assertEqual(rollout.record_receipt(args), result)
 
+    def test_consumer_catalog_is_selected_for_the_target_release(self):
+        args = self.prepare_recovery()
+        state = rollout.read_state(self.args.job_dir)
+        flat = self.receipt(state, process=False)
+        legacy = self.receipt(state, process=False, legacy=True)
+        self.assertEqual(rollout.validate_consumer(
+            state, flat, state["created_at_unix_ms"], require_process=False, flat_catalog=True
+        )["method"], "mcp_tools")
+        self.assertEqual(rollout.validate_consumer(
+            state, legacy, state["created_at_unix_ms"], require_process=False, flat_catalog=False
+        )["method"], "mcp_tools")
+        with self.assertRaisesRegex(ValueError, "missing the public automation_create schema"):
+            rollout.validate_consumer(
+                state, legacy, state["created_at_unix_ms"], require_process=False, flat_catalog=True
+            )
+
     def test_live_coordinator_cannot_be_recovered(self):
         self.args.deadline_seconds = 0.01
         with self.assertRaises(TimeoutError):

@@ -130,8 +130,17 @@ impl Peer {
             }),
         }
     }
+    pub async fn call(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
+        let result = (self.call)(name, args.clone()).await;
+        if result == Err(herder::application::fleet::LEGACY_TOOL_REQUIRED)
+            && let Some((legacy, legacy_args)) = herder::mcp::catalog::flat_to_legacy(name, args)
+        {
+            return (self.call)(legacy, legacy_args).await;
+        }
+        result
+    }
     async fn read(&self, name: &'static str, args: Value) -> Result<Value, &'static str> {
-        tokio::time::timeout(Duration::from_secs(10), (self.call)(name, args))
+        tokio::time::timeout(Duration::from_secs(10), self.call(name, args))
             .await
             .map_err(|_| "fleet_read_deadline")?
     }
@@ -464,7 +473,7 @@ async fn control(
             };
             let message = field(&input, "message")?;
             let args = json!({"mode":mode,"message":message,"sender":fleet.sender,"session_ref":reference,"request_key":key});
-            match (peer.call)("deliver_message", args).await {
+            match peer.call("deliver_message", args).await {
                 Ok(result) => Ok(Json(receipt(key, &result))),
                 Err(
                     "fleet_owner_unavailable"
@@ -564,7 +573,7 @@ async fn control(
             let key = key.map(str::to_owned).unwrap_or_else(|| {
                 browser_scope(&reference, &json!([revision, host, cwd]).to_string())
             });
-            let result=(peer.call)("session_set_workspace",json!({"session_ref":reference,"request_key":key,"workspace":{"node_ref":host,"path":cwd}})).await;
+            let result=peer.call("session_set_workspace",json!({"session_ref":reference,"request_key":key,"workspace":{"node_ref":host,"path":cwd}})).await;
             let observed = match result {
                 Ok(v) => v,
                 Err(_) => peer
@@ -584,7 +593,7 @@ async fn control(
             } else {
                 "session_resume"
             };
-            (peer.call)(name, json!({"session_ref":reference,"request_key":key}))
+            peer.call(name, json!({"session_ref":reference,"request_key":key}))
                 .await
                 .map(Json)
                 .map_err(invalid)
@@ -601,6 +610,47 @@ fn receipt(key: &str, v: &Value) -> Value {
         _ => reply["admissionUnknown"] = json!(true),
     }
     reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn peer_retries_flat_inventory_stop_and_delivery_names_once_for_legacy_owner() {
+        let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let observed = calls.clone();
+        let peer = Peer {
+            host: "old".into(),
+            instance: "instance".into(),
+            harness: "codex".into(),
+            call: Box::new(move |name, args| {
+                observed.lock().unwrap().push((name.into(), args.clone()));
+                Box::pin(async move {
+                    if matches!(name, "session_list" | "session_stop" | "deliver_message") {
+                        Err(herder::application::fleet::LEGACY_TOOL_REQUIRED)
+                    } else {
+                        Ok(json!({"name":name,"args":args}))
+                    }
+                })
+            }),
+        };
+
+        for (name, args, legacy) in [
+            ("session_list", json!({}), "sessions"),
+            ("session_stop", json!({"session_ref":"s","request_key":"k"}), "stop"),
+            ("deliver_message", json!({"session_ref":"s","message":"m"}), "deliver"),
+        ] {
+            let result = peer.call(name, args).await.unwrap();
+            assert_eq!(result["name"], legacy);
+        }
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[1].1["action"], "list");
+        assert_eq!(calls[3].1["action"], "stop");
+        assert_eq!(calls[5].1["action"], "session");
+    }
 }
 async fn session_details(
     State(fleet): State<Arc<Fleet>>,
@@ -717,7 +767,7 @@ async fn create(
             args[field] = value.clone();
         }
     }
-    let result = (peer.call)("session_create_named",args).await.map(|row| {
+    let result = peer.call("session_create_named",args).await.map(|row| {
         if row["effect"] == "none" {
             json!({"inputId":id,"state":"not_attempted","reason":row["code"],"retryable":false})
         } else {
@@ -750,4 +800,42 @@ async fn create(
             json!({"inputId":id,"state":"unknown","retryable":false,"reason":"native_creation_receipt_unverified"}),
         ),
     ))
+}
+
+#[cfg(test)]
+mod flat_retry_tests {
+    use super::Peer;
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn peer_retries_inventory_stop_and_delivery_once() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let captured = seen.clone();
+        let peer = Peer {
+            host: "old".into(),
+            instance: "instance".into(),
+            harness: "codex".into(),
+            call: Box::new(move |name, args| {
+                captured.lock().unwrap().push((name.into(), args.clone()));
+                Box::pin(async move {
+                    if matches!(name, "session_list" | "session_stop" | "deliver_message") {
+                        Err(herder::application::fleet::LEGACY_TOOL_REQUIRED)
+                    } else {
+                        Ok(json!({"name":name}))
+                    }
+                })
+            }),
+        };
+        for name in ["session_list", "session_stop", "deliver_message"] {
+            peer.call(name, json!({})).await.unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[1].0, "sessions");
+        assert_eq!(seen[3].0, "stop");
+        assert_eq!(seen[5].0, "deliver");
+        assert_eq!(seen[1].1["action"], "list");
+        assert_eq!(seen[3].1["action"], "stop");
+        assert_eq!(seen[5].1["action"], "session");
+    }
 }
