@@ -4,38 +4,47 @@ pub mod relay;
 
 pub const LEGACY_TOOL_REQUIRED: &str = "legacy_tool_required";
 
-pub fn is_unknown_tool_response(value: &serde_json::Value) -> bool {
-    if value.pointer("/error/code").and_then(serde_json::Value::as_i64) == Some(-32601) {
-        return true;
+fn is_unknown_tool_rpc_error(value: &serde_json::Value) -> bool {
+    if value.get("result").is_some() {
+        return false;
     }
-    [
-        value.pointer("/error/message"),
-        value.pointer("/result/structuredContent/code"),
-        value.pointer("/result/structuredContent/message"),
-        value.pointer("/result/content/0/text"),
-        value.pointer("/structuredContent/code"),
-        value.pointer("/structuredContent/message"),
-    ]
-    .into_iter()
-    .filter_map(|value| value.and_then(serde_json::Value::as_str))
-    .map(str::to_ascii_lowercase)
-    .any(|value| {
-        matches!(value.as_str(), "unknown_tool" | "invalid_tool" | "invalid_tool_name")
-            || value.contains("unknown tool")
-            || value.contains("invalid tool name")
-            || value.contains("tool not found")
-    })
+    let error = &value["error"];
+    match error["code"].as_i64() {
+        Some(-32601) => true,
+        // Both Herder transports emit these exact errors before application dispatch.
+        Some(-32602) => matches!(
+            error["message"].as_str(),
+            Some("unknown tool" | "unknown tool or invalid arguments")
+        ),
+        _ => false,
+    }
+}
+
+fn is_unknown_tool_result(result: &serde_json::Value) -> bool {
+    result["isError"] == true
+        && result["structuredContent"]["effect"] == "none"
+        && matches!(
+            result["structuredContent"]["code"].as_str(),
+            Some("unknown_tool" | "invalid_tool" | "invalid_tool_name")
+        )
 }
 
 #[cfg(test)]
 mod unknown_tool_tests {
-    use super::is_unknown_tool_response;
+    use super::{is_unknown_tool_result, is_unknown_tool_rpc_error};
     use serde_json::json;
 
     #[test]
-    fn only_unknown_tool_errors_request_legacy_retry() {
-        assert!(is_unknown_tool_response(&json!({"error":{"message":"unknown tool"}})));
-        assert!(!is_unknown_tool_response(&json!({"result":{"structuredContent":{"code":"invalid_arguments"}}})));
+    fn only_pre_dispatch_rejections_request_a_legacy_retry() {
+        assert!(is_unknown_tool_rpc_error(
+            &json!({"error":{"code":-32602,"message":"unknown tool"}})
+        ));
+        assert!(!is_unknown_tool_rpc_error(
+            &json!({"error":{"code":-32602,"message":"handler reported an unknown tool"}})
+        ));
+        let result = |effect| json!({"isError":true,"structuredContent":{"code":"unknown_tool","effect":effect}});
+        assert!(is_unknown_tool_result(&result("none")));
+        assert!(!is_unknown_tool_result(&result("unknown")));
     }
 }
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

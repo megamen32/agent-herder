@@ -896,13 +896,67 @@ pub fn attach_fleet(port: Arc<dyn ApplicationPort>) -> bool {
 /// How often a step on another instance is polled for its answer.
 const REMOTE_POLL_MS: u64 = 5_000;
 
-/// The answer of a child session on another instance, read from the generic
-/// `session status` and `session messages` results. `since_ms` is when the
-/// prompt was delivered: an older assistant message never counts as the answer.
+const REMOTE_ANSWER_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
+
+fn ask_delivery_key(id: &str, call_key: &str, schema_attempt: u64) -> String {
+    if schema_attempt == 0 {
+        format!("{id}:{call_key}")
+    } else {
+        format!("{id}:{call_key}:schema:{schema_attempt}")
+    }
+}
+
+/// A receipt binds the request key to a native turn or user message ID.
+async fn read_remote_answer(
+    fleet: &dyn ApplicationPort,
+    identity: &ConnectionIdentity,
+    session_ref: &str,
+    request_key: &str,
+) -> Result<Option<WorkflowCompletion>, String> {
+    let read = |request| async move {
+        fleet
+            .call(identity, request)
+            .await
+            .filter(|result| result.is_error != Some(true))
+            .and_then(|result| result.structured_content)
+            .unwrap_or(Value::Null)
+    };
+    let receipt = read(catalog::Request::Deliver(catalog::Deliver::Receipt {
+        session_ref: session_ref.to_owned(),
+        request_key: request_key.to_owned(),
+    }))
+    .await;
+    if receipt["found"] != true {
+        return Ok(None);
+    }
+    if receipt["session_ref"] != session_ref || receipt["request_key"] != request_key {
+        return Err("remote delivery receipt binding mismatch".into());
+    }
+    if receipt["state"] == "rejected" {
+        return Err("remote delivery was rejected".into());
+    }
+    let Some(native_id) = receipt["native_receipt"]["native_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let status = read(catalog::Request::Session(catalog::Session::Status {
+        session_ref: session_ref.to_owned(),
+    }))
+    .await;
+    let messages = read(catalog::Request::Session(catalog::Session::Messages {
+        session_ref: session_ref.to_owned(),
+        cursor: None,
+    }))
+    .await;
+    remote_answer(&status, &messages, native_id)
+}
+
 fn remote_answer(
     status: &Value,
     messages: &Value,
-    last_message_id: Option<&str>,
+    native_id: &str,
 ) -> Result<Option<WorkflowCompletion>, String> {
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         return Err(failure
@@ -917,17 +971,9 @@ fn remote_answer(
     if !matches!(state, "idle" | "completed" | "finished" | "stopped") {
         return Ok(None);
     }
-    let list = messages["page"]["messages"]
+    let Some(list) = messages["page"]["messages"]
         .as_array()
-        .or_else(|| messages["messages"].as_array());
-    let Some(list) = list else {
-        return Ok(None);
-    };
-    let Some(last_user_index) = list
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| (message["role"] == "user").then_some(index))
+        .or_else(|| messages["messages"].as_array())
     else {
         return Ok(None);
     };
@@ -938,26 +984,49 @@ fn remote_answer(
             .or_else(|| message["messageId"].as_str())
             .or_else(|| message["nativeMessageId"].as_str())
     }
-    let messages = &list[last_user_index + 1..];
-    let start = last_message_id
-        .and_then(|last| {
-            messages
-                .iter()
-                .rposition(|message| message_id(message) == Some(last))
-        })
-        .map_or(0, |index| index + 1);
-    Ok(messages[start..]
+    let latest_user = list.iter().rposition(|message| message["role"] == "user");
+    let anchored = latest_user.filter(|&index| {
+        message_id(&list[index]) == Some(native_id) || list[index]["nativeMessageId"] == native_id
+    });
+    Ok(list
         .iter()
+        .enumerate()
         .rev()
-        .filter(|message| message["role"] == "assistant")
-        .find_map(|message| {
+        .filter(|(_, message)| message["role"] == "assistant" && message["partial"] != true)
+        .find_map(|(index, message)| {
+            let links = [
+                "turnId",
+                "turn_id",
+                "nativeParentMessageId",
+                "parent_message_id",
+            ];
+            let mut ids = links
+                .iter()
+                .filter_map(|field| message[*field].as_str())
+                .peekable();
+            let matches = if ids.peek().is_some() {
+                ids.any(|id| id == native_id)
+            } else {
+                // Older adapters only expose message IDs and chronological history.
+                anchored.is_some_and(|user| index > user)
+            };
             let message_id = message_id(message)?;
             let text = message["text"].as_str()?.trim();
-            (!text.is_empty()).then(|| WorkflowCompletion {
+            (matches && !text.is_empty()).then(|| WorkflowCompletion {
                 message_id: message_id.to_owned(),
                 text: text.to_owned(),
             })
         }))
+}
+
+/// Bound the whole remote read attempt even when the caller supplied no timeout.
+fn remote_poll_budget(call: &PendingCall, dispatch: &Value) -> Option<Duration> {
+    let timeout = call.args["timeout_ms"]
+        .as_u64()
+        .unwrap_or(REMOTE_ANSWER_TIMEOUT_MS);
+    let elapsed = unix_ms().saturating_sub(dispatch["dispatched_at"].as_u64()?);
+    let remaining = timeout.checked_sub(elapsed)?;
+    (remaining > 0).then(|| Duration::from_millis(remaining).min(HERDER_READ_TIMEOUT))
 }
 
 /// A delivery whose outcome is still being confirmed, or whose key was
@@ -1320,7 +1389,7 @@ impl WorkflowApplication {
         &self,
         id: String,
         source: String,
-        journal: Journal,
+        mut journal: Journal,
         completion_cursor: Option<(String, String)>,
     ) {
         let mut claimed = false;
@@ -1329,6 +1398,14 @@ impl WorkflowApplication {
                 job.state,
                 JobState::Queued | JobState::Waiting | JobState::Interrupted
             ) {
+                if let Some(result) = &mut job.result
+                    && let Some(entries) = result.get("journal")
+                    && let Ok(stored) = serde_json::from_value::<Journal>(entries.clone())
+                {
+                    // Stored entries won an earlier claim and are authoritative.
+                    journal.extend(stored);
+                    result["journal"] = json!(journal);
+                }
                 job.state = JobState::Running;
                 job.status_message = Some("workflow running".into());
                 claimed = true;
@@ -1887,9 +1964,27 @@ impl WorkflowApplication {
                         message,
                         attachments: None,
                         mode: catalog::DeliveryMode::Start,
-                        request_key: format!("{id}:{}:schema:{next_attempt}", call.key),
+                        request_key: ask_delivery_key(id, &call.key, next_attempt),
                         sender: None,
                     });
+                    let active = |job: &JobRecord| {
+                        job.state == JobState::Waiting
+                            && job.result.as_ref().is_some_and(|result| {
+                                result["pending"].as_array().is_some_and(|pending| {
+                                    pending.iter().any(|pending| pending["key"] == call.key)
+                                }) && result["dispatch"][&call.key] == *dispatch
+                            })
+                    };
+                    if !self
+                        .jobs
+                        .get(id)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(active)
+                    {
+                        return;
+                    }
                     let Some(result) = deliver_port.call(&host.identity, request).await else {
                         fail_schema_correction("schema correction delivery unsupported");
                         return;
@@ -1899,14 +1994,7 @@ impl WorkflowApplication {
                         return;
                     }
                     let _ = self.jobs.update(id, |job| {
-                        let active = job.state == JobState::Waiting
-                            && job.result.as_ref().is_some_and(|result| {
-                                result["pending"].as_array().is_some_and(|pending| {
-                                    pending.iter().any(|pending| pending["key"] == call.key)
-                                }) && result["dispatch"][&call.key]["session_ref"]
-                                    == dispatch["session_ref"]
-                            });
-                        if !active {
+                        if !active(job) {
                             return;
                         }
                         let mut result = job.result.clone().unwrap_or_else(|| json!({}));
@@ -1970,33 +2058,20 @@ impl WorkflowApplication {
             call.clone(),
         );
         let dispatch = dispatch.clone();
-        let last_message_id = dispatch["last_message_id"].as_str().map(str::to_owned);
-        let timeout = ask_timeout(&call, &dispatch);
+        let request_key = ask_delivery_key(
+            &id,
+            &call.key,
+            dispatch["schema_attempts"].as_u64().unwrap_or(0),
+        );
         tokio::spawn(async move {
-            let read = |request| {
-                let fleet = Arc::clone(&fleet);
-                let identity = host.identity.clone();
-                async move {
-                    fleet
-                        .call(&identity, request)
-                        .await
-                        .and_then(|result| result.structured_content)
-                        .unwrap_or(Value::Null)
-                }
-            };
-            let status = read(catalog::Request::Session(catalog::Session::Status {
-                session_ref: session_ref.clone(),
-            }))
-            .await;
-            let outcome = if status.is_null() {
-                Ok(None)
-            } else {
-                let messages = read(catalog::Request::Session(catalog::Session::Messages {
-                    session_ref: session_ref.clone(),
-                    cursor: None,
-                }))
-                .await;
-                remote_answer(&status, &messages, last_message_id.as_deref())
+            let outcome = match remote_poll_budget(&call, &dispatch) {
+                Some(budget) => tokio::time::timeout(
+                    budget,
+                    read_remote_answer(fleet.as_ref(), &host.identity, &session_ref, &request_key),
+                )
+                .await
+                .unwrap_or(Ok(None)),
+                None => Err("timeout: no answer matched the remote delivery receipt".into()),
             };
             match outcome {
                 Ok(Some(completion)) => {
@@ -2018,13 +2093,7 @@ impl WorkflowApplication {
                     application.spawn_advance(id, source, next);
                 }
                 Ok(None) => {
-                    if let Some(error) = timeout {
-                        let mut next = journal;
-                        next.insert(call.key.clone(), JournalValue::Err { ok: false, error });
-                        application.spawn_advance(id, source, next);
-                    } else {
-                        tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await;
-                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await;
                 }
             }
             application
@@ -2192,7 +2261,7 @@ impl WorkflowApplication {
                 }
             }
         };
-        let request_key = format!("{}:{}", id, call.key);
+        let request_key = ask_delivery_key(&id, &call.key, 0);
         let mut prompt = args["prompt"].as_str().unwrap_or_default().to_owned();
         if !is_codex && let Some(schema) = &schema {
             prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
@@ -2680,8 +2749,10 @@ async fn git_diff(
             })
             .collect();
         for name in changed_signatures {
-            if full_diff.len() > max_bytes {
-                break;
+            let header = format!("\n--- bounded call sites for {name} ---\n");
+            let remaining = max_bytes.saturating_sub(full_diff.len());
+            if remaining <= header.len() {
+                continue;
             }
             let grep_args = [
                 "grep",
@@ -2694,11 +2765,18 @@ async fn git_diff(
             if let Ok(callsites) = git(repo, GIT_OUTPUT_LIMIT, &grep_args).await
                 && !callsites.is_empty()
             {
-                full_diff.push_str("\n--- bounded call sites for ");
-                full_diff.push_str(&name);
-                full_diff.push_str(" ---\n");
-                full_diff.push_str(&callsites.lines().take(30).collect::<Vec<_>>().join("\n"));
-                full_diff.push('\n');
+                let header_len = header.len();
+                let mut section = header;
+                for line in callsites.lines().take(30) {
+                    if section.len() + line.len() + 1 > remaining {
+                        break;
+                    }
+                    section.push_str(line);
+                    section.push('\n');
+                }
+                if section.len() > header_len {
+                    full_diff.push_str(&section);
+                }
             }
         }
     }
@@ -2734,6 +2812,8 @@ async fn git_diff(
         }));
     }
     Ok(json!({
+        "base_commit": base_commit,
+        "head_commit": head_commit,
         "files": rows,
         "diff": diff,
         "truncated": truncated,
@@ -3250,7 +3330,7 @@ const fallback = async (...fns) => {
   }
   throw last;
 };
-const ask = async (prompt, options = {}) => {
+const ask = async (prompt, options = {}, validate) => {
   const route = options.route && options.route.length ? options.route : [{ model: options.model }];
   const errors = [];
   for (const step of route) {
@@ -3262,6 +3342,7 @@ const ask = async (prompt, options = {}) => {
     for (let attempt = 1; attempt <= tries; attempt++) {
       try {
         const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs, effort, options_effort: options.effort ?? null, schema: options.schema ?? null, schema_retries: schemaRetries });
+        if (validate) validate(value);
         if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
         return value;
       } catch (error) {
@@ -3300,6 +3381,29 @@ const REVIEW_SCHEMA = {
     }
   }
 };
+const changedReviewLines = diff => {
+  const changed = new Map();
+  let path, line;
+  for (const row of diff.split("\n")) {
+    if (row.startsWith("--- bounded call sites for ")) break;
+    if (row.startsWith("diff --git ")) {
+      path = line = undefined;
+    } else if (line === undefined && row.startsWith("+++ ")) {
+      const header = row.slice(4).split("\t", 1)[0];
+      const name = header.startsWith('"') ? JSON.parse(header) : header;
+      if (name.startsWith("b/")) {
+        path = name.slice(2);
+        changed.set(path, new Set());
+      }
+    } else if (row.startsWith("@@ ")) {
+      line = Number(row.match(/^@@ -\d+(?:,\d+)? \+(\d+)/)?.[1]);
+    } else if (path !== undefined && line !== undefined) {
+      if (row.startsWith("+")) changed.get(path).add(line++);
+      else if (row.startsWith(" ")) line++;
+    }
+  }
+  return changed;
+};
 const review = async ({ path, base, head, files, focus, acceptance, route, schema, mode = "bounded" }) => {
   if (mode !== "bounded" && mode !== "full") throw new Error(`unsupported review mode: ${mode}`);
   const selected = files && files.length ? files : undefined;
@@ -3311,25 +3415,41 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
     if (part.truncated) {
       throw new Error(`${mode} review input is truncated for ${part.files.map(file => file.path).join(", ")}`);
     }
+    const allowed = new Set(part.files.map(file => file.path));
+    const changed = mode === "bounded" ? changedReviewLines(part.diff) : null;
+    const validate = result => {
+      if (!result || !["approve", "request_changes"].includes(result.verdict) || !Array.isArray(result.findings) ||
+          result.findings.some(finding => !finding || typeof finding.file !== "string" ||
+            !Number.isInteger(finding.line) || finding.line < 1 ||
+            !["blocker", "major", "minor"].includes(finding.severity) ||
+            typeof finding.message !== "string" || typeof finding.fix !== "string")) {
+        throw new Error("review answer has invalid verdict or findings");
+      }
+      if (changed && result.findings.some(finding =>
+          !allowed.has(finding.file) || !changed.get(finding.file)?.has(finding.line))) {
+        throw new Error("review finding is outside the changed scope");
+      }
+    };
     const result = await ask(
       `Worktree: ${path}\nReview ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
       { schema: schema ?? globalThis.REVIEW_SCHEMA, route: reviewRoute.map(step =>
         step.cwd == null && step.instance == null ? { ...step, cwd: path } : step
-      ) }
+      ) },
+      validate
     );
-    const allowed = new Set(part.files.map(file => file.path));
+    const findings = result.findings.filter(finding => allowed.has(finding.file));
     const dropped = result.findings.filter(finding => !allowed.has(finding.file));
     if (dropped.length) await log({ review: "dropped_out_of_scope_findings", files: dropped.map(finding => finding.file) });
-    const findings = result.findings.filter(finding => allowed.has(finding.file));
     return {
       verdict: result.verdict === "request_changes" || findings.length ? "request_changes" : "approve",
       findings,
     };
   };
   if (!diff.truncated) return askOne(diff);
+  if (!diff.base_commit || !diff.head_commit) throw new Error("split review requires resolved commit IDs");
   const parts = [];
   for (const file of diff.files) {
-    const part = await git({ op: "diff", path, base, head, files: [file.path], max_bytes: 120000, full: mode === "full" });
+    const part = await git({ op: "diff", path, base: diff.base_commit, head: diff.head_commit, files: [file.path], max_bytes: 120000, full: mode === "full" });
     parts.push({ files: [file], diff: part.diff, truncated: part.truncated });
   }
   return mergeReviews(await Promise.all(parts.map(askOne)));
@@ -4415,7 +4535,8 @@ mod tests {
     #[tokio::test]
     async fn schema_correction_does_not_reopen_a_cancelling_workflow() {
         let directory = tempfile::tempdir().unwrap();
-        let child = Arc::new(RecordingChild(Arc::new(Mutex::new(Vec::new()))));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
         let application = Arc::new(
             WorkflowApplication::open(&directory.path().join("owner.db"))
                 .unwrap()
@@ -4443,7 +4564,10 @@ mod tests {
             "schema_attempts": 0,
             "schema_retries": 2
         });
-        let job = application.jobs.start("workflow", "cancelling", None).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "cancelling", None)
+            .unwrap();
         application
             .jobs
             .update(&job.id, |job| {
@@ -4455,22 +4579,12 @@ mod tests {
             })
             .unwrap();
         application.jobs.cancel(&job.id).unwrap();
-        let dispatch = json!({
-            "session_ref": "recorded-session",
-            "schema": {"type":"object","required":["ok"]},
-            "schema_attempts": 0,
-            "schema_retries": 2
-        });
         application
             .settle_agent_answer(
                 &job.id,
                 "source",
                 &Journal::new(),
-                &PendingCall {
-                    key: "0:agent.ask".into(),
-                    kind: "agent.ask".into(),
-                    args: json!({}),
-                },
+                &call,
                 &dispatch,
                 &WorkflowCompletion {
                     message_id: "answer-1".into(),
@@ -4479,7 +4593,44 @@ mod tests {
                 application.host.as_ref().unwrap().clone(),
             )
             .await;
-        assert_eq!(application.jobs.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+        assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+    }
+
+    #[tokio::test]
+    async fn late_answer_preserves_the_committed_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "async function main() { return await Promise.all([agent('codex').ask('one'), agent('codex').ask('two')]); }";
+        let job = application
+            .jobs
+            .start("workflow", "parallel", None)
+            .unwrap();
+        let entry = |value| JournalValue::Ok {
+            ok: true,
+            value: json!(value),
+        };
+        let committed = Journal::from([("0:agent.ask".into(), entry("first"))]);
+        let stale = Journal::from([("1:agent.ask".into(), entry("second"))]);
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"journal":committed}));
+            })
+            .unwrap();
+        application.spawn_advance_with_cursor(
+            job.id.clone(),
+            source.into(),
+            stale,
+            Some(("1:agent.ask".into(), "msg-2".into())),
+        );
+        tokio::task::yield_now().await;
+        let done = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(done.result, Some(json!(["first", "second"])));
     }
 
     #[tokio::test]
@@ -4858,15 +5009,68 @@ mod tests {
         git(&["branch", "-q", "-D", "remote-work"]);
     }
 
-    #[test]
-    fn all_diff_commands_disable_external_drivers_and_text_conversion() {
-        for options in [vec!["--name-status"], vec!["--numstat"], vec![]] {
-            let args = ["diff"].into_iter().chain(options).collect::<Vec<_>>();
-            let command = git_command(Path::new("."), &args);
-            let args = command.as_std().get_args().collect::<Vec<_>>();
-            assert!(args.contains(&std::ffi::OsStr::new("--no-ext-diff")));
-            assert!(args.contains(&std::ffi::OsStr::new("--no-textconv")));
+    #[tokio::test]
+    async fn all_diff_commands_disable_external_drivers_and_text_conversion() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {:?}", output.stderr);
+        };
+        git(&["init", "-q", "-b", "main"]);
+        fs::write(
+            repo.join(".gitattributes"),
+            "*.txt diff=probe\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("driver"),
+            "touch driver-ran\ncat \"$1\"\n",
+        )
+        .unwrap();
+        git(&["config", "diff.probe.command", "sh ./driver"]);
+        git(&["config", "diff.probe.textconv", "sh ./driver"]);
+        fs::write(
+            repo.join("sample.txt"),
+            "old\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        fs::write(
+            repo.join("sample.txt"),
+            "new\n",
+        )
+        .unwrap();
+        git(&["commit", "-qam", "edit"]);
+        for flags in [&["--ext-diff"][..], &["--no-ext-diff", "--textconv"]] {
+            let mut args = vec!["diff", "HEAD^", "HEAD"];
+            args.extend(flags);
+            git(&args);
+            fs::remove_file(repo.join("driver-ran")).unwrap();
         }
+        let base = super::git(repo, GIT_OUTPUT_LIMIT, &["rev-parse", "HEAD^"])
+            .await
+            .unwrap();
+        let report = git_diff(repo.to_str().unwrap(), &base, "HEAD", None, 120_000, false)
+            .await
+            .unwrap();
+        assert!(report["diff"].as_str().unwrap().contains("+new"));
+        assert!(!repo.join("driver-ran").exists());
     }
 
     #[tokio::test]
@@ -5055,6 +5259,15 @@ mod tests {
         let patch = report["diff"].as_str().unwrap();
         assert!(patch.contains("--- bounded call sites for exportedValue ---"));
         assert!(patch.contains(&format!("{head_commit}:module.ts:2:")));
+        let raw_patch = patch.split("\n--- bounded call sites").next().unwrap();
+        let limit = raw_patch.len() + 1;
+        let near_cap = git_diff(repo.to_str().unwrap(), "main", "HEAD", None, limit, false)
+            .await
+            .unwrap();
+        assert_eq!(near_cap["truncated"], false);
+        assert!(near_cap["diff"].as_str().unwrap().starts_with(raw_patch));
+        assert!(near_cap["diff"].as_str().unwrap().len() <= limit);
+        assert_eq!(near_cap["head_commit"], head_commit);
     }
 
     #[tokio::test]
@@ -5784,6 +5997,8 @@ mod tests {
     #[test]
     fn full_review_refuses_a_truncated_file() {
         let report = json!({
+            "base_commit": "a".repeat(40),
+            "head_commit": "b".repeat(40),
             "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
             "diff": "partial",
             "truncated": true,
@@ -5852,6 +6067,8 @@ mod tests {
     #[test]
     fn bounded_review_refuses_a_truncated_file() {
         let report = json!({
+            "base_commit": "a".repeat(40),
+            "head_commit": "b".repeat(40),
             "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
             "diff": "partial",
             "truncated": true,
@@ -5880,6 +6097,71 @@ mod tests {
         assert!(
             matches!(result, StepResult::Failed(ref error) if error.contains("bounded review input is truncated")),
             "{result:?}"
+        );
+    }
+
+    #[test]
+    fn split_review_uses_the_initial_commits() {
+        let journal = Journal::from([(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!({
+                    "files":[{"path":"file.rs"}], "truncated":true, "base_commit":"a".repeat(40),
+                    "head_commit":"b".repeat(40)
+                }),
+            },
+        )]);
+        let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'feature' }); }";
+        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
+            panic!("expected split diff");
+        };
+        assert_eq!(pending[0].args["base"], "a".repeat(40));
+        assert_eq!(pending[0].args["head"], "b".repeat(40));
+    }
+
+    #[test]
+    fn bounded_review_enforces_contract_and_changed_lines_inside_ask() {
+        let mut journal = Journal::from([(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!({
+                    "files":[{"path":"file.rs"}], "truncated":false,
+                    "diff":"diff --git a/file.rs b/file.rs\n--- a/file.rs\n+++ b/file.rs\n@@ -1,2 +1,2 @@\n unchanged\n-old\n+new\n"
+                }),
+            },
+        )]);
+        let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'feature', schema: { type: 'object' }, route: [{ model:'first' }, { model:'second' }] }); }";
+        let answer = |line| {
+            json!({"verdict":"request_changes","findings":[
+                {"file":"file.rs","line":line,"severity":"major","message":"bug","fix":"fix"}
+            ]})
+        };
+        for invalid in [json!({"verdict":"approve"}), answer(1)] {
+            journal.insert(
+                "1:agent.ask".into(),
+                JournalValue::Ok {
+                    ok: true,
+                    value: invalid,
+                },
+            );
+            let result = run_step(source, &journal, &Value::Null);
+            let StepResult::Suspended(pending) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(pending[0].args["model"], "second");
+        }
+        journal.insert(
+            "1:agent.ask".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: answer(2),
+            },
+        );
+        assert_eq!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(answer(2))
         );
     }
 
@@ -6004,29 +6286,104 @@ mod tests {
             {"role": "assistant", "id": "answer-1", "text": "new"},
         ]}});
         assert_eq!(
-            remote_answer(&json!({"status": "running"}), &messages, None),
+            remote_answer(&json!({"status": "running"}), &messages, "prompt"),
             Ok(None)
         );
         assert_eq!(
-            remote_answer(&json!({"status": "idle", "failure": null}), &messages, None),
+            remote_answer(
+                &json!({"status": "idle", "failure": null}),
+                &messages,
+                "prompt"
+            ),
             Ok(Some(WorkflowCompletion {
                 message_id: "answer-1".into(),
                 text: "new".into(),
             }))
         );
         assert_eq!(
-            remote_answer(&json!({"status": "idle"}), &messages, Some("answer-1")),
+            remote_answer(&json!({"status": "idle"}), &messages, "unrelated"),
             Ok(None)
         );
         assert!(
             remote_answer(
                 &json!({"status": "idle", "failure": "quota"}),
                 &messages,
-                None
+                "prompt"
             )
             .is_err()
         );
-        assert!(remote_answer(&json!({"status": "failed"}), &messages, None).is_err());
+        assert!(remote_answer(&json!({"status": "failed"}), &messages, "prompt").is_err());
+    }
+
+    #[tokio::test]
+    async fn remote_read_requires_the_exact_correction_receipt_before_reading_history() {
+        struct RemoteFixture(bool);
+        impl ApplicationPort for RemoteFixture {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let value = match request {
+                        catalog::Request::Deliver(catalog::Deliver::Receipt {
+                            session_ref, request_key,
+                        }) => {
+                            assert_eq!(session_ref, "child");
+                            assert_eq!(request_key, "run:0:agent.ask:schema:1");
+                            json!({"found":self.0,"session_ref":session_ref,"request_key":request_key,
+                                "native_receipt":{"native_id":"correction"}})
+                        }
+                        catalog::Request::Session(catalog::Session::Status { .. }) if self.0 => {
+                            json!({"status":"idle"})
+                        }
+                        catalog::Request::Session(catalog::Session::Messages { .. }) if self.0 => {
+                            json!({"page":{"messages":[
+                                {"role":"assistant","id":"first","turnId":"original","text":"old"},
+                                {"role":"assistant","id":"second","turnId":"correction","text":"fixed"},
+                                {"role":"assistant","id":"third","turnId":"unrelated","text":"other"}
+                            ]}})
+                        }
+                        _ => panic!("read must follow the delivery receipt"),
+                    };
+                    Some(CallToolResult::structured(value))
+                })
+            }
+        }
+        let key = ask_delivery_key("run", "0:agent.ask", 1);
+        assert_eq!(
+            read_remote_answer(&RemoteFixture(false), &principal(), "child", &key).await,
+            Ok(None)
+        );
+        assert_eq!(
+            read_remote_answer(&RemoteFixture(true), &principal(), "child", &key).await,
+            Ok(Some(WorkflowCompletion { message_id: "second".into(), text: "fixed".into() }))
+        );
+    }
+
+    #[test]
+    fn remote_answer_can_match_native_turn_when_the_prompt_falls_off_the_page() {
+        let messages = json!({"messages":[
+            {"id":"matched", "role":"assistant", "turnId":"receipt-turn", "text":"answer"},
+            {"id":"other", "role":"assistant", "turnId":"different-turn", "text":"unrelated"}
+        ]});
+        let status = json!({"status":"idle"});
+        assert_eq!(
+            remote_answer(&status, &messages, "receipt-turn"),
+            Ok(Some(WorkflowCompletion {
+                message_id: "matched".into(),
+                text: "answer".into()
+            }))
+        );
+        assert_eq!(remote_answer(&status, &messages, "missing"), Ok(None));
+
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({"dispatched_at":unix_ms().saturating_sub(REMOTE_ANSWER_TIMEOUT_MS)});
+        assert_eq!(remote_poll_budget(&call, &dispatch), None);
     }
 
     #[test]

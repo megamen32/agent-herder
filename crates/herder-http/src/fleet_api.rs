@@ -618,6 +618,51 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[tokio::test]
+    async fn successful_owner_delivery_with_unknown_tool_text_is_not_retried() {
+        use axum::{Router, routing::post};
+        use herder::application::fleet::owner_http::OwnerHttp;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(request["params"]["name"].clone());
+                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "structuredContent":{"message":"Fixed an unknown tool error"},
+                        "content":[{"type":"text","text":"Fixed an unknown tool error"}],
+                        "isError":false
+                    }}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let owner = OwnerHttp::new(endpoint.parse().unwrap(), Default::default()).unwrap();
+        let peer = Peer::owner_http(
+            "host".into(),
+            "instance".into(),
+            "codex".into(),
+            Arc::new(owner),
+        );
+        let reply = peer
+            .call(
+                "deliver_message",
+                json!({"session_ref":"s","message":"m","request_key":"k"}),
+            )
+            .await;
+        server.abort();
+        assert_eq!(*calls.lock().unwrap(), vec![json!("deliver_message")]);
+        assert_eq!(reply.unwrap()["message"], "Fixed an unknown tool error");
+    }
+
+    #[tokio::test]
     async fn peer_retries_flat_inventory_stop_and_delivery_names_once_for_legacy_owner() {
         let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
         let observed = calls.clone();

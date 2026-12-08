@@ -120,9 +120,6 @@ impl Relay {
                     .map_err(|_| "gptadmin_invalid_response")?;
             }
         };
-        if super::is_unknown_tool_response(&envelope) {
-            return Err(super::LEGACY_TOOL_REQUIRED);
-        }
         if envelope["id"] != id || envelope.get("error").is_some() {
             return Err("gptadmin_rpc_failed");
         }
@@ -189,7 +186,14 @@ impl Relay {
                     args["owner_target"] = json!(owner);
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                row = self.facade("job", args).await?;
+                row = self.facade("job", args).await.map_err(|error| {
+                    // A rejection of the receipt read says nothing about the original effect.
+                    if error == super::LEGACY_TOOL_REQUIRED {
+                        "gptadmin_tool_failed"
+                    } else {
+                        error
+                    }
+                })?;
             }
             Ok(row)
         };
@@ -201,7 +205,7 @@ impl Relay {
 
 fn unwrap(mut value: Value) -> Result<Value, &'static str> {
     for _ in 0..8 {
-        if super::is_unknown_tool_response(&value) {
+        if super::is_unknown_tool_result(&value) {
             return Err(super::LEGACY_TOOL_REQUIRED);
         }
         if value["isError"] == true || value["status"] == "failed" {
