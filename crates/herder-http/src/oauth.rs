@@ -33,6 +33,7 @@ const OWNER_SSO_LOGIN: &str = "https://auth.bezrabotnyi.com/login";
 #[derive(Clone)]
 pub struct OAuthService {
     path: PathBuf,
+    pub(crate) legacy_registry: Option<PathBuf>,
     issuer: String,
     resource: String,
     state: Arc<Mutex<Option<Store>>>,
@@ -58,6 +59,18 @@ struct Client {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     extra_redirect_uris: Vec<String>,
     created_at: u64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyRegistry {
+    schema_version: u32,
+    clients: Vec<LegacyRegistration>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyRegistration {
+    client_id: String,
+    redirect_uri: String,
 }
 impl Client {
     fn accepts(&self, requested: &str) -> bool {
@@ -163,6 +176,7 @@ impl OAuthService {
     pub fn new(path: PathBuf, issuer: String, resource: String) -> Self {
         Self {
             path,
+            legacy_registry: None,
             issuer,
             resource,
             state: Arc::new(Mutex::new(None)),
@@ -298,15 +312,17 @@ impl OAuthService {
         let scopes = scopes(q.scope.as_deref())?;
         self.check_owner(headers).await?;
         let mut state = self.load().await?;
-        let client_row = state
-            .clients
-            .iter()
-            .find(|c| c.client_id == q.client_id && c.accepts(&q.redirect_uri))
-            .ok_or("invalid_client")?;
+        let accepted = match state.clients.iter().find(|c| c.client_id == q.client_id) {
+            Some(client) => client.accepts(&q.redirect_uri),
+            None => self.legacy_registration_matches(&q).await?,
+        };
+        if !accepted {
+            return Err("invalid_client".into());
+        }
         let transaction = random_token();
         state.transactions.push(Transaction {
             hash: hash(&transaction),
-            client_id: client_row.client_id.clone(),
+            client_id: q.client_id,
             redirect_uri: q.redirect_uri,
             challenge: q.code_challenge,
             resource: self.resource.clone(),
@@ -316,6 +332,28 @@ impl OAuthService {
         });
         self.save(state).await?;
         Ok(transaction)
+    }
+    async fn legacy_registration_matches(&self, q: &AuthorizeQuery) -> Result<bool, String> {
+        use tokio::io::AsyncReadExt;
+        let Some(path) = &self.legacy_registry else { return Ok(false) };
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err("oauth_store_unavailable".into()),
+        };
+        let meta = file.metadata().await.map_err(|_| "oauth_store_unavailable")?;
+        #[cfg(not(unix))]
+        return Ok(false);
+        #[cfg(unix)]
+        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
+            return Err("oauth_store_invalid".into());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).await.map_err(|_| "oauth_store_unavailable")?;
+        let registry: LegacyRegistry = serde_json::from_slice(&bytes).map_err(|_| "oauth_store_invalid")?;
+        Ok(registry.schema_version == 1 && registry.clients.iter().any(|c| {
+            c.client_id == q.client_id && c.redirect_uri == q.redirect_uri
+        }))
     }
     async fn check_owner(&self, headers: &HeaderMap) -> Result<(), String> {
         let owner = headers
@@ -984,11 +1022,13 @@ mod tests {
             std::env::set_var("AGENT_HERDER_SSO_LOGIN_URL", "https://sso.example/login");
         }
         let root = tempfile::tempdir().unwrap();
-        let service = Arc::new(OAuthService::new(
+        let mut service = OAuthService::new(
             root.path().join("oauth.json"),
             "https://agent.example".into(),
             "https://agent.example/mcp".into(),
-        ));
+        );
+        service.legacy_registry = Some(root.path().join("mcp-oauth-tokens.json"));
+        let service = Arc::new(service);
         service.set_owner_subject("owner".into()).await;
         let base = serve(service.clone().routes()).await;
         let http = reqwest::Client::builder()
@@ -1016,6 +1056,15 @@ mod tests {
         let reg: Value = reg.json().await.unwrap();
         assert_eq!(reg["token_endpoint_auth_method"], "none");
         let client_id = reg["client_id"].as_str().unwrap().to_owned();
+        let legacy = root.path().join("mcp-oauth-tokens.json");
+        std::fs::write(&legacy, json!({"schemaVersion":1,"clients":[{"clientId":"ahc_fixture","redirectUri":CHATGPT_REDIRECT}]}).to_string()).unwrap();
+        std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        for (client_id, redirect, accepted) in [
+            (client_id, CLAUDE, true),
+            ("ahc_fixture".into(), CHATGPT_REDIRECT, true),
+            ("ahc_fixture".into(), CLAUDE, false),
+            ("ahc_unknown".into(), CHATGPT_REDIRECT, false),
+        ] {
 
         let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -1024,7 +1073,7 @@ mod tests {
             .query_pairs_mut()
             .append_pair("response_type", "code")
             .append_pair("client_id", &client_id)
-            .append_pair("redirect_uri", CLAUDE)
+            .append_pair("redirect_uri", redirect)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", "st-1")
@@ -1044,6 +1093,11 @@ mod tests {
             .send()
             .await
             .unwrap();
+        if !accepted {
+            assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(page.json::<Value>().await.unwrap()["error"], "invalid_client");
+            continue;
+        }
         assert_eq!(page.status(), StatusCode::OK);
         let html = page.text().await.unwrap();
         let transaction = html
@@ -1058,14 +1112,14 @@ mod tests {
             .form(&[
                 ("transaction", transaction.as_str()),
                 ("client_id", client_id.as_str()),
-                ("redirect_uri", CLAUDE),
+                ("redirect_uri", redirect),
                 ("state", "st-1"),
             ])
             .send()
             .await
             .unwrap();
         let back = reqwest::Url::parse(consent.headers()[header::LOCATION].to_str().unwrap()).unwrap();
-        assert!(back.as_str().starts_with(CLAUDE));
+        assert!(back.as_str().starts_with(redirect));
         let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
 
         let tokens = http
@@ -1074,7 +1128,7 @@ mod tests {
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code.as_str()),
-                ("redirect_uri", CLAUDE),
+                ("redirect_uri", redirect),
                 ("code_verifier", verifier),
             ])
             .send()
@@ -1083,6 +1137,7 @@ mod tests {
         assert_eq!(tokens.status(), StatusCode::OK);
         let tokens: Value = tokens.json().await.unwrap();
         assert!(service.verify_access_token(tokens["access_token"].as_str().unwrap()).await);
+        }
     }
 
     #[test]
