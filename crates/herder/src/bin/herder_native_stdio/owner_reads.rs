@@ -36,7 +36,9 @@ use herder::{
     store::Writer,
 };
 use herder::{
-    application::scoped_stop::attribution::{AttributionRecord, OwnedAttribution, Scope, selected},
+    application::scoped_stop::attribution::{
+        AttributionRecord, OwnedAttribution, Scope, scope_address, selected,
+    },
     mcp::catalog::DeliveryPeer,
 };
 use rmcp::model::CallToolResult;
@@ -836,13 +838,14 @@ pub(super) fn registered_corpus(
     policy: &OwnerPolicy,
     instance: &InstanceRef,
 ) -> ReadResult<Corpus> {
-    registered_corpus_with_limit(identity, policy, instance, CORPUS_LIMIT)
+    registered_corpus_with_limit(identity, policy, instance, CORPUS_LIMIT, None)
 }
 fn registered_corpus_with_limit(
     identity: &ConnectionIdentity,
     policy: &OwnerPolicy,
     instance: &InstanceRef,
     limit: usize,
+    mine: Option<&DeliveryPeer>,
 ) -> ReadResult<Corpus> {
     let db = read_store(policy)?;
     let mut stmt = db.prepare("SELECT b.session_ref,b.native_session_id FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE l.creator_ref=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND h.authority_generation=?4 ORDER BY b.session_ref LIMIT ?5")
@@ -862,8 +865,36 @@ fn registered_corpus_with_limit(
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|_| "scope_unavailable")?;
     let truncated = candidates.len() > limit;
+    let mut mine = mine
+        .map(|caller| {
+            db.prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")
+                .map(|stmt| (caller, stmt))
+        })
+        .transpose()
+        .map_err(|_| "scope_unavailable")?;
     let mut sessions = Vec::new();
     for (session, native) in candidates.into_iter().take(limit) {
+        if let Some((caller, stmt)) = mine.as_mut() {
+            let raw: Option<String> = stmt
+                .query_row(params![json!(["attribution", session.0]).to_string()], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(|_| "scope_unavailable")?;
+            // Ambiguous or corrupt attribution still reaches the authorized reader.
+            let possible = raw.is_some_and(|raw| {
+                serde_json::from_str::<AttributionRecord>(&raw)
+                    .map(|record| {
+                        record.created_by_session.as_ref().is_some_and(|creator| {
+                            scope_address(creator) == scope_address(caller)
+                        })
+                    })
+                    .unwrap_or(true)
+            });
+            if !possible {
+                continue;
+            }
+        }
         if !policy
             .is_member(&db, &session)
             .map_err(|_| "scope_unavailable")?
@@ -906,7 +937,9 @@ fn registered_listing(
     {
         return Err("invalid_instance");
     }
-    let corpus = registered_corpus_with_limit(identity, policy, instance, limit)?;
+    // Mine only uses stored create attribution. Tree also needs native parent edges.
+    let mine = caller_session.filter(|_| scope.unwrap_or("mine") == "mine");
+    let corpus = registered_corpus_with_limit(identity, policy, instance, limit, mine)?;
     let observed = observation(&corpus)?;
     // `parent` is the sender's native session ID: the recorded attribution
     // creator, or the native thread parent of a spawned worker.
@@ -2596,6 +2629,112 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn mine_limits_native_observation_to_exact_granted_caller_candidates() {
+        let f = Fixture::new();
+        f.create("alice", "mine", &f.policy.instance, "native-mine");
+        f.create("alice", "other", &f.policy.instance, "native-other");
+        f.create("alice", "unattributed", &f.policy.instance, "native-unattributed");
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        let caller = DeliveryPeer {
+            host_id: "node".into(),
+            harness: "opencode".into(),
+            native_session_id: "caller".into(),
+        };
+        let db = Connection::open(&f.policy.db).unwrap();
+        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3))
+            .unwrap();
+        for (reference, creator) in [
+            ("mine", "caller"),
+            ("other", "alternate"),
+            ("foreign", "caller"),
+        ] {
+            let record = AttributionRecord {
+                created_by_session: Some(DeliveryPeer {
+                    native_session_id: creator.into(),
+                    harness: "openchamber".into(),
+                    ..caller.clone()
+                }),
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO settings VALUES (?1,'created_by',?2,1,'now')",
+                params![
+                    json!(["attribution", reference]).to_string(),
+                    serde_json::to_string(&record).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        let rows = registered_listing(
+            &identity("alice"),
+            Some(&caller),
+            &f.policy,
+            &f.policy.instance,
+            None,
+            None,
+            None,
+            None,
+            Some("mine"),
+            None,
+            CODEX_CORPUS_LIMIT,
+            |corpus| {
+                assert_eq!(corpus.sessions.len(), 1);
+                let (reference, _) = &corpus.sessions[0];
+                assert_eq!(reference.0, "mine");
+                Ok(BTreeMap::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(rows["sessions"][0]["session_ref"], "mine");
+
+        let alternate = DeliveryPeer {
+            native_session_id: "alternate".into(),
+            ..caller.clone()
+        };
+        let capped = registered_listing(
+            &identity("alice"),
+            Some(&alternate),
+            &f.policy,
+            &f.policy.instance,
+            None,
+            None,
+            None,
+            None,
+            Some("mine"),
+            None,
+            1,
+            |corpus| {
+                assert!(corpus.sessions.is_empty());
+                Ok(BTreeMap::new())
+            },
+        )
+        .unwrap();
+        assert_eq!(capped["sessions"], json!([]));
+        assert_eq!(capped["complete"], false);
+
+        db.execute(
+            "UPDATE settings SET value_json='{}invalid', revision=revision+1 WHERE scope=?1",
+            [json!(["attribution", "other"]).to_string()],
+        )
+        .unwrap();
+        let invalid = registered_listing(
+            &identity("alice"),
+            Some(&caller),
+            &f.policy,
+            &f.policy.instance,
+            None,
+            None,
+            None,
+            None,
+            Some("mine"),
+            None,
+            CODEX_CORPUS_LIMIT,
+            |_| Ok(BTreeMap::new()),
+        );
+        assert_eq!(invalid.unwrap_err(), "invalid_attribution_store");
+    }
+
+    #[test]
     #[ignore = "large registered corpus; run explicitly to compare against the owner read deadline"]
     fn large_scoped_listing_resolves_receipts_within_owner_read_deadline() {
         let mut f = Fixture::new();
@@ -2656,8 +2795,9 @@ for line in sys.stdin:
                 None,
                 CODEX_CORPUS_LIMIT,
                 |corpus| {
-                    assert_eq!(corpus.sessions.len(), 1_002);
-                    assert!(corpus.sessions.iter().all(|(reference, _)| reference.0 != "foreign-child"));
+                    assert_eq!(corpus.sessions.len(), 1);
+                    let (reference, _) = &corpus.sessions[0];
+                    assert_eq!(reference.0, expected);
                     Ok(corpus.sessions.iter().map(|(_, address)| {
                         (address.native_session_id.clone(), json!({"id":address.native_session_id,"cwd":"/repo"}))
                     }).collect())

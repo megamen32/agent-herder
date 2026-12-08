@@ -40,7 +40,7 @@ pub struct OwnedAttribution {
     pub record: AttributionRecord,
 }
 
-fn scope_address(peer: &DeliveryPeer) -> (&str, &str, &str) {
+pub(crate) fn scope_address(peer: &DeliveryPeer) -> (&str, &str, &str) {
     let harness = match peer.harness.as_str() {
         "openchamber" => "opencode",
         harness => harness,
