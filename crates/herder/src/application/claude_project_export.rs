@@ -78,15 +78,22 @@ mod tests {
         let document = json!({
             "coordinator": {"id":"coordinator","messages":[{"role":"user","content":"root"}]},
             "projects": [{"id":"project-1","threads":[
-                {"id":"thread/one","messages":[{"role":"assistant","content":"ok"}]}
+            {"id":"thread/one","messages":[{"role":"assistant","content":"ok"}]},
+            {"id":"thread/two","messages":[{"role":"user","content":"next"}]}
             ]}]
         });
         let first = export(&document, dir.path()).unwrap();
         let second = export(&document, dir.path()).unwrap();
         assert_eq!(first, second);
-        assert_eq!(first.thread_count, 2);
+        assert_eq!(first.thread_count, 3);
         assert_eq!(fs::read_to_string(dir.path().join("coordinator.json")).unwrap(),
             "{\n  \"id\": \"coordinator\",\n  \"messages\": [\n    {\n      \"content\": \"root\",\n      \"role\": \"user\"\n    }\n  ]\n}\n");
         assert!(dir.path().join("projects/project-1/threads/thread_one.json").is_file());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fs::read_to_string(
+                dir.path().join("projects/project-1/threads/thread_two.json")
+            ).unwrap()).unwrap()["messages"][0]["content"],
+            "next"
+        );
     }
 }
