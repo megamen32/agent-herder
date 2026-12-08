@@ -12,7 +12,9 @@ SSO check that never leaves the machine, then exercises only the public wire:
 * ``initialize`` and ``tools/list`` over the wire;
 * one read-only tool and one safe write in the isolated fixture, with
   readback, request-key dedup and principal-scope isolation;
-* the advertised tool inventory against the installed catalog.
+* the advertised tool inventory against the installed catalog. That inventory
+  check proves what the door advertises, not how every tool behaves; only the
+  tools named by the behavioral cases are executed.
 
 Two isolated owners share one coordination store, so the principal scope of a
 write is observable on the wire and not only inside the store.
@@ -671,12 +673,14 @@ class Suite:
         self.cases = []
         self.state = {}
 
-    def case(self, group, name, function):
-        self.cases.append((group, name, function))
+    def case(self, group, name, function, kind="behavioral"):
+        """kind: behavioral = the wire answered as asserted; inventory = the
+        door only advertises it, nothing was executed."""
+        self.cases.append((group, name, function, kind))
 
     def run(self):
         results = []
-        for group, name, function in self.cases:
+        for group, name, function, kind in self.cases:
             started = time.monotonic()
             try:
                 detail = function()
@@ -684,6 +688,7 @@ class Suite:
                     {
                         "group": group,
                         "name": name,
+                        "kind": kind,
                         "status": "pass",
                         "detail": detail or "",
                         "seconds": round(time.monotonic() - started, 3),
@@ -694,6 +699,7 @@ class Suite:
                     {
                         "group": group,
                         "name": name,
+                        "kind": kind,
                         "status": "fail",
                         "detail": f"{type(error).__name__}: {error}",
                         "seconds": round(time.monotonic() - started, 3),
@@ -1144,9 +1150,54 @@ def build_suite(owner, client, other=None):
         )
         require(tokens.get("access_token"), "no access token for the pre-registered client")
         state["preregistered_token"] = tokens["access_token"]
+        state["preregistered_refresh"] = tokens["refresh_token"]
         return "pre-registered client completed consent and the exchange"
 
     suite.case("authorization", "legacy.preregistered_client", preregistered_client)
+
+    def refresh_grant():
+        status, headers, raw = oauth.token(
+            [
+                ("grant_type", "refresh_token"),
+                ("client_id", "ahc_preregistered"),
+                ("refresh_token", state["preregistered_refresh"]),
+                ("resource", owner.origin + "/mcp"),
+            ]
+        )
+        require(status == 200, f"refresh answered HTTP {status}: {raw[:200]!r}")
+        tokens = json_body(raw)
+        require(tokens.get("access_token"), "the refresh issued no access token")
+        require(
+            tokens.get("refresh_token") != state["preregistered_refresh"],
+            "the refresh did not rotate the refresh token",
+        )
+        state["refreshed_token"] = tokens["access_token"]
+        return "the refresh grant issued a rotated token pair"
+
+    suite.case("exchange", "token.refresh_grant", refresh_grant)
+
+    def refresh_replay():
+        status, headers, raw = oauth.token(
+            [
+                ("grant_type", "refresh_token"),
+                ("client_id", "ahc_preregistered"),
+                ("refresh_token", state["preregistered_refresh"]),
+                ("resource", owner.origin + "/mcp"),
+            ]
+        )
+        require(status == 400, f"a replayed refresh answered HTTP {status}")
+        body = json_body(raw)
+        require(body.get("error") == "invalid_grant", f"unexpected error {body}")
+        status, headers, raw = client.mcp(
+            "tools/list", {"_meta": META}, token=state["refreshed_token"]
+        )
+        require(
+            status == 401,
+            f"the refreshed bearer still works after a replayed refresh: HTTP {status}",
+        )
+        return "a replayed refresh is refused and the grant loses its access"
+
+    suite.case("exchange", "token.refresh_replay_revokes_grant", refresh_replay)
 
     # -- bearer acceptance ---------------------------------------------------
 
@@ -1249,7 +1300,12 @@ def build_suite(owner, client, other=None):
         require(not wrong_hint, f"read-only hints differ for {wrong_hint}")
         return f"{len(catalog)} catalog tools advertised with matching schemas"
 
-    suite.case("mcp", "tools.inventory_matches_installed_catalog", tools_inventory)
+    suite.case(
+        "mcp",
+        "tools.inventory_matches_installed_catalog",
+        tools_inventory,
+        kind="inventory",
+    )
 
     def read_only_tool():
         content = client.structured(state["access_token"], "discover_instances", {})
@@ -1385,6 +1441,85 @@ def build_suite(owner, client, other=None):
         return "400 for an unsupported protocol version header"
 
     suite.case("transport", "post.unsupported_protocol_version", unsupported_version)
+
+    def cursor_is_refused():
+        status, headers, raw = client.mcp(
+            "tools/list",
+            {"_meta": META, "cursor": "page-2"},
+            token=state["access_token"],
+        )
+        require(status == 200, f"a cursor answered HTTP {status}")
+        body = json_body(raw)
+        require("error" in body, f"a cursor did not answer an error: {body}")
+        require(body["error"].get("code") == -32602, f"unexpected error {body['error']}")
+        require(
+            body["error"].get("message") == "unknown cursor",
+            f"unexpected message {body['error']}",
+        )
+        return "the door refuses a tools/list cursor with -32602"
+
+    suite.case("transport", "post.tools_list_cursor_refused", cursor_is_refused)
+
+    def notification_is_accepted():
+        status, headers, raw = wire(
+            "POST",
+            f"{owner.origin}/mcp",
+            body=json.dumps(
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+            ).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Mcp-Method": "notifications/initialized",
+                "MCP-Protocol-Version": PROTOCOL_VERSION,
+                "Authorization": f"Bearer {state['access_token']}",
+            },
+        )
+        require(status == 202, f"a notification answered HTTP {status}")
+        require(raw == b"", f"a notification answered a body: {raw[:120]!r}")
+        return "202 with an empty body"
+
+    suite.case("transport", "post.notification_accepted", notification_is_accepted)
+
+    def notification_without_method_header():
+        status, headers, raw = wire(
+            "POST",
+            f"{owner.origin}/mcp",
+            body=json.dumps(
+                {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
+            ).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": PROTOCOL_VERSION,
+                "Authorization": f"Bearer {state['access_token']}",
+            },
+        )
+        require(status == 400, f"a notification without the header answered HTTP {status}")
+        body = json_body(raw)
+        require("error" in body, f"no json-rpc error: {body}")
+        require(
+            body["error"].get("message") == "missing required Mcp-Method header",
+            f"unexpected message {body['error']}",
+        )
+        return "400 with the missing Mcp-Method header envelope"
+
+    suite.case(
+        "transport",
+        "post.notification_without_method_header_refused",
+        notification_without_method_header,
+    )
+
+    def delete_is_refused():
+        status, headers, raw = wire(
+            "DELETE",
+            f"{owner.origin}/mcp",
+            headers={"Authorization": f"Bearer {state['access_token']}"},
+        )
+        require(status in (405, 404), f"DELETE /mcp answered HTTP {status}")
+        return f"DELETE /mcp answered HTTP {status}"
+
+    suite.case("transport", "delete.is_refused_without_a_session", delete_is_refused)
 
     # -- one safe write in the isolated fixture -----------------------------
 
@@ -1532,6 +1667,22 @@ def build_suite(owner, client, other=None):
 
     suite.case("tools", "write.principal_scope_blocks_foreign_edit", other_owner_cannot_edit)
 
+    # -- revocation (last: it invalidates the bearer of this owner) ----------
+
+    def revoke_bearer():
+        status, headers, raw = oauth.client.post_form(
+            "/oauth/revoke",
+            [("client_id", state["client_id"]), ("token", state["access_token"])],
+        )
+        require(status == 200, f"revoke answered HTTP {status}: {raw[:200]!r}")
+        status, headers, raw = client.mcp(
+            "tools/list", {"_meta": META}, token=state["access_token"]
+        )
+        require(status == 401, f"the revoked bearer still works: HTTP {status}")
+        return "a revoked bearer is refused"
+
+    suite.case("bearer", "token.revoked_bearer_refused", revoke_bearer)
+
     return suite
 
 
@@ -1539,28 +1690,92 @@ def build_suite(owner, client, other=None):
 
 
 def matrix(results):
-    covered = []
-    remaining = []
+    """Separate what the wire proved from what it only advertised.
+
+    behavioral  - the door answered as the case asserted
+    inventory   - the door only advertises the surface; nothing was executed
+    inapplicable- the surface exists in production but cannot run in this
+                  fixture (public SSO, production legacy registry, native
+                  effects, SSE streaming)
+    missing     - the surface exists but this suite does not exercise it
+    """
+    behavioral = []
+    inventory = []
+    failing = []
     for row in results:
         label = f"{row['group']}: {row['name']}"
-        if row["status"] == "pass":
-            covered.append(label)
+        if row["status"] != "pass":
+            failing.append(f"{label} -- {row['detail']}")
+        elif row.get("kind") == "inventory":
+            inventory.append(label)
         else:
-            remaining.append(f"{label} -- {row['detail']}")
+            behavioral.append(label)
     inapplicable = [
-        "authorization: production owner SSO consent -- needs a real IdP and a "
-        "signed-in owner; the suite drives the loopback SSO check instead",
+        "authorization: public SSO consent -- the production IdP and a signed-in "
+        "owner; the suite drives a loopback SSO check instead",
         "authorization: the production legacy registration file -- wired only for "
-        "the production public origin, so the suite uses a client that was "
-        "registered earlier in the private OAuth store instead",
-        "tools: native harness tools (session_create, deliver_message) -- need a "
-        "live Codex or OpenCode child, which the isolated fixture refuses on purpose",
-        "transport: SSE streaming replies -- the door answers with JSON responses, "
-        "so no event stream is opened",
-        "transport: MCP session ids -- the door serves the sessionless 2026-07-28 "
-        "lifecycle, so no session is negotiated",
+        "the production public origin, so the suite proves the pre-existing "
+        "registration path with a client registered earlier in the private store",
+        "tools: native effects (session_create, deliver_message, session_resume) -- "
+        "need a live Codex or OpenCode child; the isolated fixture refuses them and "
+        "the suite asserts only the refusal envelope",
+        "transport: SSE streaming replies -- the door answers with JSON responses, so "
+        "no event stream is opened",
     ]
-    return {"covered": covered, "inapplicable": inapplicable, "remaining": remaining}
+    missing = [
+        "transport: MCP session ids (Mcp-Session-Id) -- the door serves the "
+        "sessionless 2026-07-28 lifecycle, so no session is negotiated",
+        "transport: the tasks extension (tasks/get, create_task) -- advertised by "
+        "the server capabilities but not exercised by this suite",
+        "transport: the forward-auth and OIDC bearer modes of --auth-config -- the "
+        "suite drives the built-in OAuth mode only",
+        "tools: the remaining advertised tools -- only the tools named in "
+        "behavioral were called; the catalog check above is advertisement only",
+    ]
+    return {
+        "behavioral": behavioral,
+        "inventory": inventory,
+        "inapplicable": inapplicable,
+        "missing": missing,
+        "failing": failing,
+    }
+
+
+def transport_summary():
+    """What the door supports, and where the suite stops."""
+    return {
+        "supported_and_proven": [
+            "POST /mcp with Content-Type: application/json and Accept: "
+            "application/json, text/event-stream (406 otherwise)",
+            "a single Authorization: Bearer header (401 and a Bearer "
+            "resource_metadata challenge without one, 401 for an unknown, expired, "
+            "narrow, foreign-audience or revoked bearer)",
+            "JSON replies (with_json_response) over the sessionless 2026-07-28 "
+            "lifecycle: the per-request _meta carries protocolVersion and "
+            "clientCapabilities",
+            "initialize (negotiates 2025-06-18) and tools/list with object input "
+            "schemas and readOnlyHint annotations",
+            "tools/call for the tools named in the behavioral list; unknown names "
+            "answer a json-rpc -32602 error, wrong arguments answer the tool error "
+            "invalid_arguments",
+            "a tools/list cursor is refused (invalid_params, -32602)",
+            "a notification needs the SEP-2243 Mcp-Method header: with it the door "
+            "answers 202 and an empty body, without it 400 with the -32020 missing "
+            "required Mcp-Method header envelope",
+            "GET /mcp (405) and DELETE /mcp (405): no stream and no session",
+            "the OAuth surface: metadata, dynamic registration, authorize, consent, "
+            "the S256 code exchange, the refresh grant with rotation and replay "
+            "revocation, token revocation, and the error envelopes of each step",
+        ],
+        "not_exercised": [
+            "MCP sessions and the SSE event stream",
+            "the tasks extension (tasks/get)",
+            "the forward-auth and OIDC bearer modes",
+            "every advertised tool except the ones the behavioral list names",
+            "the production SSO, the production legacy registration file and every "
+            "native harness effect",
+        ],
+    }
 
 
 def main():
@@ -1637,6 +1852,7 @@ def main():
         "seconds": round(time.monotonic() - started, 3),
         "results": results,
         "matrix": matrix(results),
+        "transport": transport_summary(),
         "herder_http_stderr_tail": stderr_tail[-2000:],
     }
     report["ok"] = bool(results) and all(row["status"] == "pass" for row in results)
