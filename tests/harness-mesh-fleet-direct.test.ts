@@ -107,10 +107,10 @@ describe('owner direct route local logic only',()=>{
  });
  it('allows only the exact owner queue controls and owner job read on the existing peer route',async()=>{
   const t=new FleetDirectTransport([peer]);const target='mcp:shell:roomhacker-server-88:AgentHerder';
-  await t.call(target,'session_queue_processing_get',{hostId:'roomhacker-server-88',harness:'zcode',sessionId:'z-session'});
-  await t.call(target,'session_queue_processing_resume',{hostId:'roomhacker-server-88',harness:'zcode',sessionId:'z-session',inputId:'resume-once',expectedRevision:7});
+  await t.call(target,'session_queue_get',{hostId:'roomhacker-server-88',harness:'zcode',sessionId:'z-session'});
+  await t.call(target,'session_queue_resume',{hostId:'roomhacker-server-88',harness:'zcode',sessionId:'z-session',inputId:'resume-once',expectedRevision:7});
   await t.call(target,'job_get',{jobId:'job_exact'});
-  expect(state.spawns.map(call=>call.body.params?.name)).toEqual(['session_queue_processing_get','session_queue_processing_resume','job_get']);
+  expect(state.spawns.map(call=>call.body.params?.name)).toEqual(['session_queue_get','session_queue_resume','job_get']);
   await expect(t.call(target,'session_queue_processing_force',{})).rejects.toThrow('direct_tool_not_authorized');
   expect(state.spawns).toHaveLength(3);
  });
@@ -393,7 +393,7 @@ exec(compile(source,'fleet-direct-bridge','exec'))`;
  it.each(['chatgpt','zai'])('carries 16 files totalling exactly 2 MiB through stdin to %s', async harness => {
   const originals = Array.from({length:16}, (_,i) => Buffer.alloc(128*1024, i+1));
   const args = delivery(harness, originals.map((bytes,i)=>attachment(bytes,i)));
-  await transport().call(target, 'deliver', args);
+  await transport().call(target, 'deliver_envelope', args);
   expect(state.spawns).toHaveLength(1);
   const call = state.spawns[0];
   expect(call.bin).toBe('/usr/bin/ssh');
@@ -405,19 +405,19 @@ exec(compile(source,'fleet-direct-bridge','exec'))`;
   }
   const result = await runBridge(call.args.at(-1), JSON.stringify(call.body));
   expect(result.status, result.stderr).toBe(0);
-  expect(JSON.parse(result.stdout)).toEqual({tool:'deliver', message:args.message, files:originals.map((bytes,i)=>[
+  expect(JSON.parse(result.stdout)).toEqual({tool:'deliver_envelope', message:args.message, files:originals.map((bytes,i)=>[
    args.attachments[i]!.name, args.attachments[i]!.mime_type, createHash('sha256').update(bytes).digest('hex'),
   ])});
  });
 
  it('checks the extended frame ceiling, addressed tool and native owner before HTTP', async () => {
   const args = delivery('chatgpt',[attachment(Buffer.alloc(16384))]);
-  await transport().call(target,'deliver',args);
+  await transport().call(target,'deliver_envelope',args);
   const {body,args:argv} = state.spawns[0];
   for (const [input,reason] of [
    [' '.repeat(3*1024*1024+1),'direct_request_limit'],
    [JSON.stringify({...body,params:{name:'mesh_deliver',arguments:args}}),'direct_request_limit'],
-   [JSON.stringify({...body,params:{name:'deliver',arguments:{...args,target:{...args.target,hostId:'foreign'}}}}),'direct_request_limit'],
+   [JSON.stringify({...body,params:{name:'deliver_envelope',arguments:{...args,target:{...args.target,hostId:'foreign'}}}}),'direct_request_limit'],
    [JSON.stringify({...body,nativeUser:'foreign'}),'native_owner_identity_mismatch'],
   ] as const) {
    const result = await runBridge(argv.at(-1),input);
@@ -439,10 +439,10 @@ exec(compile(source,'fleet-direct-bridge','exec'))`;
    {...args, message:''},
    {...args, extra:'x'.repeat(17000)},
   ]) {
-   expect(await t.call(target,'deliver',invalid)).toMatchObject({state:'not_attempted',inputId:args.inputId,retryable:false});
+   expect(await t.call(target,'deliver_envelope',invalid)).toMatchObject({state:'not_attempted',inputId:args.inputId,retryable:false});
   }
-  await expect(t.call(target,'deliver',{...args,sender:{...args.sender,hostId:'foreign'}})).rejects.toThrow('direct_sender_host_mismatch');
-  await expect(t.call('mcp:shell:foreign:AgentHerder','deliver',args)).rejects.toThrow('direct_target_not_authorized');
+  await expect(t.call(target,'deliver_envelope',{...args,sender:{...args.sender,hostId:'foreign'}})).rejects.toThrow('direct_sender_host_mismatch');
+  await expect(t.call('mcp:shell:foreign:AgentHerder','deliver_envelope',args)).rejects.toThrow('direct_target_not_authorized');
   await expect(t.call(target,'shell_exec',args)).rejects.toThrow('direct_tool_not_authorized');
   expect(state.spawns).toHaveLength(0);
  });
@@ -465,7 +465,7 @@ exec(compile(source,'fleet-direct-bridge','exec'))`;
    await expect(t.call(target,tool,files)).rejects.toThrow('direct_request_limit');
   }
   const escapedCaption = 'x'+'\u0001'.repeat(3999);
-  await expect(t.call(target,'deliver',{...files,message:escapedCaption,attachments:[]})).rejects.toThrow('direct_request_limit');
+  await expect(t.call(target,'deliver_envelope',{...files,message:escapedCaption,attachments:[]})).rejects.toThrow('direct_request_limit');
   expect(state.spawns).toHaveLength(1);
  });
 
@@ -473,7 +473,7 @@ exec(compile(source,'fleet-direct-bridge','exec'))`;
   const args = delivery('zai',[attachment(Buffer.alloc(65536))]);
   const mesh = {discover:vi.fn(),schema:vi.fn(),call:vi.fn().mockRejectedValue(new Error('fixture exec limit'))};
   const t = new FleetDirectTransport([receiver],10000,mesh);
-  await expect(t.call(target,'deliver',args)).rejects.toThrow('fixture exec limit');
+  await expect(t.call(target,'deliver_envelope',args)).rejects.toThrow('fixture exec limit');
   expect(mesh.call).toHaveBeenCalledOnce();
   expect(state.spawns).toHaveLength(0);
  });

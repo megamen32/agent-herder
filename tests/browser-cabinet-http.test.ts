@@ -77,7 +77,7 @@ async function cabinet(harness: Harness, legacy = false) {
   };
   const address = { node_ref: target.nodeRef, instance_ref: target.instanceRef, native_session_id: id };
   const resolution = { complete: true, session_ref: target.sessionRef, owner: { harness, ...address } };
-  const resolveCall = ["session", { action: "resolve", harness, node_ref: target.nodeRef, native_session_id: id }];
+  const resolveCall = ["session_resolve", { harness, node_ref: target.nodeRef, native_session_id: id }];
   const lookup = { version: 1, complete: true, found: false, reserved_payload_hash: null, session_ref: target.sessionRef,
     request_key: inputId, task_ref: "delivery-task", delivery_mode: "queue", target: address };
   const nativeReceipt = { sender: null, native_id: 'ahap-receipt:v1:{"kind":"message","native_id":"provider-input"}',
@@ -108,8 +108,8 @@ it.each(["chatgpt", "zai"] as const)("delivers %s cabinet uploads once after a l
   expect((await f.queue(message, payload)).status).toBe(200);
   expect((await f.queue("different payload", payload)).status).toBe(400);
   const exact = { session_ref: f.target.sessionRef, request_key: f.inputId };
-  const read = ["deliver", { action: "receipt", ...exact }];
-  expect(f.owner.mock.calls).toEqual([f.resolveCall, read, ["deliver", { action: "session", ...exact, mode: "queue", message, attachments }], read]);
+  const read = ["deliver_receipt", { ...exact }];
+  expect(f.owner.mock.calls).toEqual([f.resolveCall, read, ["deliver_message", { ...exact, mode: "queue", message, attachments }], read]);
   expect(local.sendMessage).not.toHaveBeenCalled();
 });
 
@@ -127,7 +127,7 @@ it.each(["missing", "pending", "wrong-hash", "wrong-recipient", "mesh-sender"] a
   expect(result).toMatchObject({ ok: false, admissionUnknown: true, nonRetryable: true, inputId: f.inputId });
   expect(result.admitted).toBeUndefined();
   expect((await f.queue(message)).status).toBe(502);
-  expect(f.owner.mock.calls.filter(([tool, args]) => tool === "deliver" && args.action === "session")).toHaveLength(1);
+  expect(f.owner.mock.calls.filter(([tool]) => tool === "deliver_message")).toHaveLength(1);
   expect(local.sendMessage).not.toHaveBeenCalled();
 });
 
@@ -152,7 +152,7 @@ it("reads an existing native delivery before attempting a new handoff", async ()
     payload_hash: canonicalResumePayloadHash(f.target, "queue", message), native_receipt: { ...f.nativeReceipt, native_id: "older-message-id" } });
   expect((await f.queue(message)).status).toBe(202);
   expect(await f.status()).toMatchObject({ ok: true, admitted: true, nativeInputMessageId: "older-message-id" });
-  expect(f.owner.mock.calls).toEqual([f.resolveCall, ["deliver", { action: "receipt", session_ref: f.target.sessionRef, request_key: f.inputId }]]);
+  expect(f.owner.mock.calls).toEqual([f.resolveCall, ["deliver_receipt", { session_ref: f.target.sessionRef, request_key: f.inputId }]]);
   expect(local.sendMessage).not.toHaveBeenCalled();
 });
 
@@ -197,7 +197,7 @@ it.each(["chatgpt", "zai"] as const)("retains the %s stop key on loss and reads 
   })).rejects.toThrow("Прерывание не подтверждено");
   await requestBrowserStop(target, "provider-input", storage, http);
   expect(values.size).toBe(0);
-  const stop = ["stop", { action: "stop", session_ref: f.target.sessionRef, request_key: inputId }];
+  const stop = ["session_stop", { session_ref: f.target.sessionRef, request_key: inputId }];
   expect(f.owner.mock.calls).toEqual([f.resolveCall, stop, f.resolveCall, stop, f.resolveCall, stop]);
   expect(local.stopTurn).not.toHaveBeenCalled();
 });
@@ -221,7 +221,7 @@ it("preserves the stock stop caller's key and unknown outcome on the shared brow
     { ledgerPath: f.ledgerPath });
   expect((await stop()).structured).toMatchObject({ state: "unknown", held: true, retryable: false });
   expect((await stop()).structured.state).toBe("unknown");
-  expect(f.owner.mock.calls).toEqual([f.resolveCall, ["stop", { action: "stop", session_ref: f.target.sessionRef, request_key: "original-stop" }]]);
+  expect(f.owner.mock.calls).toEqual([f.resolveCall, ["session_stop", { session_ref: f.target.sessionRef, request_key: "original-stop" }]]);
   expect(local.stopTurn).not.toHaveBeenCalled();
 });
 
@@ -243,16 +243,16 @@ it.runIf(process.platform === "linux" && existsSync(binary)).each(["chatgpt", "z
     const f = await cabinet(harness);
     const native = cabinetNativeOwner(binary, harness, f.target.nodeRef);
     cleanups.push(async () => native.cleanup());
-    const registration = await native.call("session", { action: "register", instance_ref: harness, native_session_id: f.id, request_key: "register-fixture" });
+    const registration = await native.call("session_register", { instance_ref: harness, native_session_id: f.id, request_key: "register-fixture" });
     expect(registration.session_ref).toEqual(expect.any(String));
     let lostSend = false, lostStop = false;
     f.owner.mockImplementation(async (tool, args) => {
       const reply = await native.call(tool, args);
-      if (tool === "deliver" && args.action === "session" && !lostSend) {
+      if (tool === "deliver_message" && !lostSend) {
         lostSend = true;
         throw new Error("lost response after Rust handoff");
       }
-      if (tool === "stop" && !lostStop) {
+      if (tool === "session_stop" && !lostStop) {
         lostStop = true;
         throw new Error("lost response after Rust interrupt");
       }
@@ -283,7 +283,7 @@ it.runIf(process.platform === "linux" && existsSync(binary))("keeps UNKNOWN afte
   const f = await cabinet("chatgpt");
   const native = cabinetNativeOwner(binary, f.harness, f.target.nodeRef);
   cleanups.push(async () => native.cleanup());
-  await native.call("session", { action: "register", instance_ref: f.harness, native_session_id: f.id, request_key: "register-fixture" });
+  await native.call("session_register", { instance_ref: f.harness, native_session_id: f.id, request_key: "register-fixture" });
   f.owner.mockImplementation(native.call);
   expect((await f.queue("lose native response")).status).toBe(202);
   expect(await f.status()).toMatchObject({ ok: false, admissionUnknown: true, nonRetryable: true });

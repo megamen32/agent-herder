@@ -192,25 +192,23 @@ class AhapOpenCodeStandTest(unittest.TestCase):
 
     def test_v1_public_contract_requires_projects_native_export_and_search(self):
         def tool(name, actions, properties=None):
-            schema_properties = {"action": {"enum": actions}}
-            schema_properties.update(properties or {})
+            schema_properties = properties or {}
             return {"name": name, "inputSchema": {"properties": schema_properties}}
-        catalog = [tool("discover", ["nodes", "projects"]),
-                   tool("deliver", ["session"]), tool("search", ["search"]),
-                   tool("export", ["export"], {"format": {"enum": ["native", "common"]}})]
+        catalog = [tool("discover_projects", [], {"instance_ref": {"type": "string"}}),
+                   tool("deliver_envelope", []), tool("search_sessions", [], {"query": {"type": "string"}}),
+                   tool("session_export", [], {"format": {"enum": ["native", "common"]}})]
         validate_v1_public_contract(catalog)
         with self.assertRaisesRegex(RuntimeError, "V1 public MCP contract missing"):
             validate_v1_public_contract(catalog[:1])
 
     def test_v1_public_contract_accepts_nested_or_non_enumerated_tool_schemas_for_wire_probe(self):
         catalog = [{"name": name, "inputSchema": {"oneOf": [{"type": "object"}]}}
-                   for name in ("discover", "deliver", "search", "export")]
+                   for name in ("discover_projects", "deliver_envelope", "search_sessions", "session_export")]
         audit = validate_v1_public_contract(catalog)
-        self.assertEqual(audit["discover"]["action"], "not-enumerated")
-        nested = [{"name": "discover", "inputSchema": {"oneOf": [
-            {"properties": {"action": {"const": "projects"}}}]}}]
-        self.assertEqual(stand._schema_field_literals(nested[0]["inputSchema"], "action"),
-                         {"projects"})
+        self.assertEqual(audit["discover_projects"], {})
+        nested = [{"name": "discover_projects", "inputSchema": {"oneOf": [
+            {"properties": {"instance_ref": {"type": "string"}}}]}}]
+        self.assertEqual(stand._schema_field_literals(nested[0]["inputSchema"], "action"), set())
 
     def test_search_requires_marker_and_complete_coverage(self):
         self.assertEqual(search_marker_coverage({"structuredContent": {
@@ -238,11 +236,11 @@ class AhapOpenCodeStandTest(unittest.TestCase):
 
             def request(self, method, params):
                 self.calls.append((method, params))
-                return {"tools": [{"name": "create"}, {"name": "session"}]}
+                return {"tools": [{"name": "session_create"}, {"name": "session_register"}]}
 
         client = Client()
         names = probe_native_tools(client)
-        self.assertEqual(names, ["create", "session"])
+        self.assertEqual(names, ["session_create", "session_register"])
         self.assertEqual([method for method, _ in client.calls], ["tools/list"])
         meta = client.calls[0][1]["_meta"]
         self.assertEqual(meta["io.modelcontextprotocol/protocolVersion"], "2026-07-28")
@@ -251,13 +249,13 @@ class AhapOpenCodeStandTest(unittest.TestCase):
 
     def test_mcp_create_uses_task_capability_and_exact_tool_arguments(self):
         client = FakeRpc()
-        args = {"action": "create", "instance_ref": "opencode-fixture",
+        args = {"instance_ref": "opencode-fixture",
                 "prompt": "AHAP marker", "request_key": "request-once"}
-        result = rpc_tool(client, "create", args)
+        result = rpc_tool(client, "session_create", args)
         self.assertEqual(result["taskId"], "task-fixture")
         method, params = client.calls[0]
         self.assertEqual(method, "tools/call")
-        self.assertEqual(params["name"], "create")
+        self.assertEqual(params["name"], "session_create")
         self.assertEqual(params["arguments"], args)
         self.assertIn("io.modelcontextprotocol/tasks",
                       params["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"])

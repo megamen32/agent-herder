@@ -32,14 +32,14 @@ try:
   task=r['result']['taskId'];return call('tasks/get',{'taskId':task})
  if len(sys.argv)>4 and sys.argv[4]=='unknown':
   control({'hideNext':True})
-  args={'action':'create','instance_ref':'chatgpt-fixture','prompt':'unknown fixture message','request_key':'unknown-create'}
-  created=finish(tool('create',args));assert created['result']['result']['structuredContent']['prompt']['code']=='outcome_unknown'
+  args={'instance_ref':'chatgpt-fixture','prompt':'unknown fixture message','request_key':'unknown-create'}
+  created=finish(tool('session_create',args));assert created['result']['result']['structuredContent']['prompt']['code']=='outcome_unknown'
   assert control()['sends']==1
   files=list((home/'.local/state/agent-herder/browser-chat-drafts/chatgpt'/info['scope']).glob('*.json'));assert len(files)==1
   draft=json.loads(files[0].read_text());assert draft['state']=='uncertain' and draft['commandId']
   original=draft['commandId'];assert any(r['id']==original and r['action']=='gpt_first_send' for r in control()['results'])
   core.stdin.close();core.wait(timeout=20);core=start()
-  replay=finish(tool('create',args));assert control()['sends']==1
+  replay=finish(tool('session_create',args));assert control()['sends']==1
   core.stdin.close();core.wait(timeout=20);core=None
   nativeenv={'HOME':str(home),'PATH':'/usr/bin:/bin','AHAP_HARNESS':'chatgpt','AHAP_VERSION':'0.1',**env}
   adapter=subprocess.Popen([profile['owner']['executable'],str(bundle)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,env=nativeenv,bufsize=1)
@@ -54,16 +54,16 @@ try:
   adapter.stdin.close();adapter.wait(timeout=20)
   print(json.dumps({'PASS':'UNKNOWN original command receipt recovered after restart; no resend','commandId':original}),flush=True)
   sys.exit(0)
- bad=tool('create',{'action':'create','instance_ref':'foreign','prompt':'forbidden','request_key':'bad'});assert bad['result']['isError'];assert control()['sends']==0
- created=finish(tool('create',{'action':'create','instance_ref':'chatgpt-fixture','prompt':'first fixture message','request_key':'create-one'}))
+ bad=tool('session_create',{'instance_ref':'foreign','prompt':'forbidden','request_key':'bad'});assert bad['result']['isError'];assert control()['sends']==0
+ created=finish(tool('session_create',{'instance_ref':'chatgpt-fixture','prompt':'first fixture message','request_key':'create-one'}))
  content=created['result']['result']['structuredContent'];assert content['prompt']['outcome']=='confirmed',content
  session=content['create']['session_ref'];assert control()['sends']==1
- second=finish(tool('deliver',{'action':'session','session_ref':session,'message':'second fixture message','mode':'queue','request_key':'second-one'}));assert second['result']['result']['structuredContent']['outcome']=='confirmed',second
+ second=finish(tool('deliver_message',{'session_ref':session,'message':'second fixture message','mode':'queue','request_key':'second-one'}));assert second['result']['result']['structuredContent']['outcome']=='confirmed',second
  assert control()['sends']==2
  core.stdin.close();core.wait(timeout=20);core=start()
- read=tool('session',{'action':'messages','session_ref':session});rows=read['result']['structuredContent']['page']['messages'];assert any(m['text']=='first fixture message' for m in rows);assert any(m['text']=='second fixture message' for m in rows)
- archived=tool('session',{'action':'archive','session_ref':session,'request_key':'archive-one'});assert archived['result']['structuredContent']['archived'];assert control()['archived']
- control({'mismatch':True});denied=tool('session',{'action':'messages','session_ref':session});assert denied['result'].get('isError');assert control()['sends']==2;control({'mismatch':False})
+ read=tool('session_messages',{'session_ref':session});rows=read['result']['structuredContent']['page']['messages'];assert any(m['text']=='first fixture message' for m in rows);assert any(m['text']=='second fixture message' for m in rows)
+ archived=tool('session_archive',{'session_ref':session,'request_key':'archive-one'});assert archived['result']['structuredContent']['archived'];assert control()['archived']
+ control({'mismatch':True});denied=tool('session_messages',{'session_ref':session});assert denied['result'].get('isError');assert control()['sends']==2;control({'mismatch':False})
  print(json.dumps({'PASS':'first send, second send, restart read, scope refusal, archive','state':control()}),flush=True)
 finally:
  if core and core.poll() is None:

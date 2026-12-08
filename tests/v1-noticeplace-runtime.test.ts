@@ -98,9 +98,9 @@ describe('NoticePlace runtime composition ports', () => {
     let currentMessages=messages;
     const port={async call(tool:string,args:Record<string,unknown>,key?:string){
       calls.push({tool,args,...(key?{key}:{})});
-      if(tool==='sessions')return {sessions:[row]};
-      if(tool==='session')return {page:currentMessages.page};
-      if(tool==='deliver')return {task_ref:'delivery-task'};
+      if(tool==='session_list')return {sessions:[row]};
+      if(tool==='session_messages')return {page:currentMessages.page};
+      if(tool==='deliver_message')return {task_ref:'delivery-task'};
       throw new Error('unexpected_tool');
     }};
     const rust=createNoticePlaceRustAutopilotPort(port,'opencode-noticeplace-local',deliveryMode);
@@ -108,12 +108,12 @@ describe('NoticePlace runtime composition ports', () => {
     const input={sessionRef:'opaque-rust-ref',nativeSessionId:'native-session',message:'continue',requestKey:'stable-key',model:row.native.model,expectedRevision:snapshot.revision,turnId:snapshot.turnId};
     currentMessages={page:{messages:[...messages.page.messages,{role:'assistant',turnId:'later-turn',text:'changed'}]}};
     await expect(rust.deliver(input)).rejects.toThrow('noticeplace_snapshot_changed');
-    expect(calls.filter(call=>call.tool==='deliver')).toHaveLength(0);
+    expect(calls.filter(call=>call.tool==='deliver_message')).toHaveLength(0);
     currentMessages=messages;
     await rust.deliver(input);
-    expect(calls.filter(call=>call.tool==='deliver')).toHaveLength(1);
-    const delivery=calls.find(call=>call.tool==='deliver')!;
-    expect(delivery.args).toEqual({action:'session',session_ref:'opaque-rust-ref',message:'continue',mode:deliveryMode,request_key:'stable-key'});
+    expect(calls.filter(call=>call.tool==='deliver_message')).toHaveLength(1);
+    const delivery=calls.find(call=>call.tool==='deliver_message')!;
+    expect(delivery.args).toEqual({session_ref:'opaque-rust-ref',message:'continue',mode:deliveryMode,request_key:'stable-key'});
     expect(delivery.key).toBe('stable-key');
   });
 });

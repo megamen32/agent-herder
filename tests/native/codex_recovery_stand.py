@@ -355,7 +355,9 @@ def owner_client(binary, profile, env):
     client = RpcProcess(binary, profile, env)
     try:
         tools = client.request("tools/list", {"_meta": MCP_META})["tools"]
-        require(any(tool["name"] == "session" for tool in tools), "native session tool unavailable")
+        names = {tool["name"] for tool in tools}
+        require({"session_register", "session_messages", "session_stop", "automation_wait_status"} <= names,
+                "native flat session tools unavailable")
         yield client
     finally:
         client.close()
@@ -383,16 +385,19 @@ def recovery_service(binary, profile, env):
 
 
 def session_tool(owner, **arguments):
-    result = owner.request("tools/call", {"_meta": MCP_META, "name": "session", "arguments": arguments})
-    require(not result.get("isError"), f"session {arguments['action']} failed: {result}")
+    action = arguments.pop("action")
+    names = {"register": "session_register", "messages": "session_messages"}
+    name = names[action]
+    result = owner.request("tools/call", {"_meta": MCP_META, "name": name, "arguments": arguments})
+    require(not result.get("isError"), f"session {action} failed: {result}")
     return result["structuredContent"]
 
 
 def wait_for_transcript_answer(owner, session_ref, answer, description):
     def visible():
         result = owner.request("tools/call", {
-            "_meta": MCP_META, "name": "session",
-            "arguments": {"action": "messages", "session_ref": session_ref},
+            "_meta": MCP_META, "name": "session_messages",
+            "arguments": {"session_ref": session_ref},
         })
         if result.get("isError") and result.get("structuredContent") == {"code": "scope_unavailable", "effect": "none"}:
             # The receipt and transcript readers share the scope with the recovery worker.
@@ -900,8 +905,8 @@ experimental_bearer_token = "{cold_token}"
             held_ref = session_tool(provision, action="register", instance_ref=INSTANCE,
                                     native_session_id=held_thread, request_key="register-human-stop")["session_ref"]
             stop = provision.request("tools/call", {
-                "_meta": MCP_META, "name": "stop",
-                "arguments": {"action": "stop", "session_ref": held_ref, "request_key": "fixture-human-stop"},
+                "_meta": MCP_META, "name": "session_stop",
+                "arguments": {"session_ref": held_ref, "request_key": "fixture-human-stop"},
             })
             require(not stop.get("isError") and stop["structuredContent"]["hold"] == "active",
                     "the owner did not record HumanStop for the fixture chat")
@@ -937,8 +942,8 @@ experimental_bearer_token = "{cold_token}"
         def check_holds(client):
             for _, thread, _, reason in protected.values():
                 def read_status():
-                    result = client.request("tools/call", {"_meta": MCP_META, "name": "automation", "arguments": {
-                        "action": "wait_status", "harness": "codex", "native_session_id": thread,
+                    result = client.request("tools/call", {"_meta": MCP_META, "name": "automation_wait_status", "arguments": {
+                        "harness": "codex", "native_session_id": thread,
                         "node_ref": "fixture-node",
                     }})
                     status = result["structuredContent"]

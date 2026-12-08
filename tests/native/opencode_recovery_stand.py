@@ -209,8 +209,8 @@ def verified(owner, endpoint, database, native_id, session_ref, original, answer
                 "the original user input is absent from the resumed session")
         require(assistant[0]["model"]["providerID"] == expected_provider
                 and assistant[0]["model"]["id"] == expected_model, "recovery used a different model")
-        response = owner.request("tools/call", {"_meta": MCP_META, "name": "session",
-            "arguments": {"action": "messages", "session_ref": session_ref}})
+        response = owner.request("tools/call", {"_meta": MCP_META, "name": "session_messages",
+            "arguments": {"session_ref": session_ref}})
         projection = response["structuredContent"]
         if response.get("isError") and projection.get("code") == "scope_unavailable":
             return None
@@ -322,8 +322,8 @@ def main():
                 refs = {r["address"]["native_session_id"]: r["session_ref"] for r in registered}
                 require(set(refs) == set(sessions), "registered session identities differ")
                 stopped = provision.request("tools/call", {
-                    "_meta": MCP_META, "name": "stop",
-                    "arguments": {"action": "stop", "session_ref": refs[protected[STOPPED_MODEL]],
+                    "_meta": MCP_META, "name": "session_stop",
+                    "arguments": {"session_ref": refs[protected[STOPPED_MODEL]],
                                   "request_key": "fixture-operator-stop"},
                 })
                 require(not stopped.get("isError") and stopped["structuredContent"]["hold"] == "active",
@@ -417,8 +417,8 @@ def main():
                     require(any(m["id"] == chained_input and m["type"] == "user" for m in packet),
                             "the original input is absent from the recovered session")
                     require(answers[0]["model"]["providerID"] == FALLBACK_PROVIDER, "wrong fallback route")
-                    projection = active.request("tools/call", {"_meta": MCP_META, "name": "session",
-                        "arguments": {"action": "messages", "session_ref": refs[chained]}})
+                    projection = active.request("tools/call", {"_meta": MCP_META, "name": "session_messages",
+                        "arguments": {"session_ref": refs[chained]}})
                     if projection.get("isError") and projection["structuredContent"].get("code") == "scope_unavailable":
                         return False
                     require(not projection.get("isError") and module.ANSWER in json.dumps(projection["structuredContent"]),

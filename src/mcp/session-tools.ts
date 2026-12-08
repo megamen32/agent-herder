@@ -975,7 +975,7 @@ export function registerSessionTools(server: McpServer, deps: {
       if (scope && scope.kind !== "ordinary") throw new Error("remote_project_delivery_unsupported");
       try {
         if (Object.keys(taskOptions(args)).length) {
-          return await (peerTransport ?? new FleetDirectTransport([peer])).call(`mcp:shell:${peer.hostId}:AgentHerder`, "deliver", { ...args, hostId: peer.hostId }) as {content:Array<{type:"text";text:string}>};
+          return await (peerTransport ?? new FleetDirectTransport([peer])).call(`mcp:shell:${peer.hostId}:AgentHerder`, "deliver_envelope", { ...args, hostId: peer.hostId }) as {content:Array<{type:"text";text:string}>};
         }
         return await (peerTransport ?? new FleetDirectTransport([peer])).call(`mcp:shell:${peer.hostId}:AgentHerder`, "send_message", {sessionId:args.sessionId,harness:args.harness,inputId:args.inputId,message:args.message,mode:"queue"}) as {content:Array<{type:"text";text:string}>};
       } catch {
@@ -1025,8 +1025,8 @@ export function registerSessionTools(server: McpServer, deps: {
             // Optional remote path for an owner that does not ingest the spool
             // yet. The spool entry stays until one of them confirms.
             try {
-              const enrolled = await client.call("session", {
-                action: "register", instance_ref: profiles[0].instance_ref,
+            const enrolled = await client.call("session_register", {
+                instance_ref: profiles[0].instance_ref,
                 native_session_id: receipt.sessionId,
                 request_key: `cloud-completion:${receipt.sessionId}:${receipt.turnId}`,
                 cloud_completion: { sender: args.sender, turn_id: receipt.turnId, name: args.name },

@@ -486,8 +486,8 @@ def changed_file(args):
 
 def check_zai_mcp_blank_captions(rpc, fixture, inventory, session, database, record):
     record["phase"] = "ordinary MCP blank-caption rejection"
-    calls = (("create", "prompt", {"action": "create", "instance_ref": INSTANCE}),
-             ("deliver", "message", {"action": "session", "session_ref": session, "mode": "queue"}))
+    calls = (("session_create", "prompt", {"instance_ref": INSTANCE}),
+             ("deliver_message", "message", {"session_ref": session, "mode": "queue"}))
     uri = Path(database).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         def effects():
@@ -521,7 +521,7 @@ def lost_receipt_case(rpc, start, fixture, setup, name, args, record):
     result = task["result"]
     payload = result["structuredContent"]
     exact((task["status"], result.get("isError")), ("completed", True), "unconfirmed owner task")
-    if name == "create":
+    if name == "session_create":
         exact(payload["create"]["effect"], "confirmed", "local draft creation")
         session = payload["create"]["session_ref"]
         prompt = payload["prompt"]
@@ -536,7 +536,7 @@ def lost_receipt_case(rpc, start, fixture, setup, name, args, record):
     accepted = snapshot["sends"]
     exact(accepted[:-1], before["sends"], "only one new submit before owner restart")
     send = accepted[-1]
-    exact(send["addressed"], None if name == "create" else accepted[0]["id"], "unconfirmed submit route")
+    exact(send["addressed"], None if name == "session_create" else accepted[0]["id"], "unconfirmed submit route")
     check(send["id"] not in setup["seedIds"], "unconfirmed submit reached a seed")
     user, _ = projected(send["rows"])
     exact(user[1:], ("user", args.get("prompt", args.get("message"))), "fixture's accepted input")
@@ -552,7 +552,7 @@ def lost_receipt_case(rpc, start, fixture, setup, name, args, record):
     fixture.call("withholdReceipt", {"enabled": False})
     rpc = start()
     restored = wait_task(rpc, task_id)
-    if record["harness"] == "zai" and name == "create":
+    if record["harness"] == "zai" and name == "session_create":
         recovered = task_delivery_receipt(restored)
         check(recovered and recovered.get("outcome") == "confirmed", "late first-send receipt")
         exact(receipt_reference(recovered["native_receipt_id"]), ("message", user[0]),
@@ -613,7 +613,7 @@ def zai_recovery_refusal(binary, home, fixture, setup, record, stack):
 
 def recovery_case(fixture, setup, seed, refs, tool, rpc, start, activation, scenario, record):
     route, protected = setup["seedIds"]
-    stop = tool("stop", action="stop", session_ref=refs[1], request_key="fixture-explicit-stop")
+    stop = tool("session_stop", session_ref=refs[1], request_key="fixture-explicit-stop")
     exact(stop["hold"], "active", "HumanStop before failure")
     failure = fixture.call("failedTurn", {"id": route})
     fixture.call("failedTurn", {"id": protected})
@@ -750,19 +750,19 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
         return mcp_content(rpc_tool(rpc, name, args, tasks=False))
 
     def read(key):
-        return tool("session", action="messages", session_ref=key)["page"]["messages"]
+        return tool("session_messages", session_ref=key)["page"]["messages"]
 
     def download(session, mid, aid):
-        return tool("session", action="attachment", session_ref=session, message_id=mid, attachment_id=aid)
+        return tool("session_attachment", session_ref=session, message_id=mid, attachment_id=aid)
 
     def refuse(session, mid, aid):
-        reply = rpc_tool(rpc, "session", {"action": "attachment", "session_ref": session,
+        reply = rpc_tool(rpc, "session_attachment", {"session_ref": session,
                                          "message_id": mid, "attachment_id": aid}, tasks=False)
         check(reply.get("isError"), "owner returned success for out-of-scope attachment")
         return reply["structuredContent"]
 
     def inventory():
-        listing = tool("sessions", action="list", instance_ref=INSTANCE)
+        listing = tool("session_list", instance_ref=INSTANCE)
         check(listing["native_coverage_complete"], "owner list omitted native session metadata")
         rows = listing["sessions"]
         return [r["session_ref"] for r in rows]
@@ -788,10 +788,10 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     rpc = start()
     seeds = []
     for i, key in enumerate(seed_keys):
-        binding = tool("session", action="register", instance_ref=INSTANCE, native_session_id=key,
+        binding = tool("session_register", instance_ref=INSTANCE, native_session_id=key,
                        request_key=f"register-seed-{i}")
         ref = binding["session_ref"]
-        exact(tool("session", action="context", session_ref=ref)["address"]["native_session_id"],
+        exact(tool("session_context", session_ref=ref)["address"]["native_session_id"],
               key, "owner exact binding")
         seeds.append(ref)
     exact(sorted(inventory()), sorted(seeds), "owner seed inventory")
@@ -800,7 +800,7 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     if recovery:
         return recovery_case(fixture, setup, seed, seeds, tool, rpc, start,
                              Path(handoff["activation_file"]), recovery, record)
-    create_args = {"action": "create", "instance_ref": INSTANCE,
+    create_args = {"instance_ref": INSTANCE,
                    "request_key": "first-input", "prompt": PROMPT}
     if media and harness == "zai" and not lost_receipt:
         check_zai_mcp_blank_captions(rpc, fixture, inventory, seeds[1], seed["database"], record)
@@ -809,28 +809,28 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     if media:
         create_args["attachments"] = input_files(0)
     if lost_receipt == "create":
-        return lost_receipt_case(rpc, start, fixture, setup, "create", create_args, record)
+        return lost_receipt_case(rpc, start, fixture, setup, "session_create", create_args, record)
     record["phase"] = "owner create"
     if media and not lost_receipt:
-        payload, first = timed(record, "create", lambda: ordinary("create", create_args))
-        task, first_task, replay_id = mutation("create", create_args)
+        payload, first = timed(record, "create", lambda: ordinary("session_create", create_args))
+        task, first_task, replay_id = mutation("session_create", create_args)
         exact((task["result"]["structuredContent"], replay_id), (payload, first),
               "task-capable replay of ordinary create")
         record["ordinary_mcp"] = {"create": {"session_ref": payload["create"]["session_ref"], "native_message": first}}
     else:
-        task, first_task, first = timed(record, "create", lambda: mutation("create", create_args))
+        task, first_task, first = timed(record, "create", lambda: mutation("session_create", create_args))
     session = task["result"]["structuredContent"]["create"]["session_ref"]
     record.update(session=session, receipt_ids=[first], task_ids=[first_task])
     expected = check_sends(fixture, [first], setup["seedIds"], media, followup_text)
     exact(projected(read(session)), expected, "owner create readback")
     record["phase"] = "owner deliver"
-    delivery = {"action": "session", "session_ref": session, "mode": "queue",
+    delivery = {"session_ref": session, "mode": "queue",
                 "message": followup_text, "request_key": "second-input"}
     if media:
         delivery["attachments"] = input_files(1)
     if lost_receipt == "deliver":
-        return lost_receipt_case(rpc, start, fixture, setup, "deliver", delivery, record)
-    _, second_task, second = timed(record, "deliver", lambda: mutation("deliver", delivery))
+        return lost_receipt_case(rpc, start, fixture, setup, "deliver_message", delivery, record)
+    _, second_task, second = timed(record, "deliver", lambda: mutation("deliver_message", delivery))
     ids = record["receipt_ids"]
     ids.append(second)
     record["task_ids"].append(second_task)
@@ -844,15 +844,15 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     rpc = start()
     exact(projected(read(session)), expected, "owner reopened history")
     exact_seeds(read, seeds)
-    _, replay_task, replay_id = mutation("deliver", delivery)
+    _, replay_task, replay_id = mutation("deliver_message", delivery)
     exact((replay_task, replay_id), (second_task, second), "same key replay after owner restart")
-    conflict(rpc, "deliver", {**delivery, "message": "changed fixture payload"})
+    conflict(rpc, "deliver_message", {**delivery, "message": "changed fixture payload"})
     if media:
-        payload, create_message = ordinary("create", create_args)
+        payload, create_message = ordinary("session_create", create_args)
         exact((payload["create"]["session_ref"], create_message), (session, first), "ordinary same-key create")
         exact(payload, task["result"]["structuredContent"], "ordinary create replay receipt after restart")
         record["ordinary_mcp"]["create_replay"] = {"session_ref": session, "native_message": create_message}
-        for name, args in (("create", create_args), ("deliver", delivery)):
+        for name, args in (("session_create", create_args), ("deliver_message", delivery)):
             conflict(rpc, name, changed_file(args))
         record["changed_bytes_conflicts"] = ["create", "deliver"]
     check_sends(fixture, ids, setup["seedIds"], media, followup_text)
@@ -872,7 +872,7 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
         file = limit_file()
         current_key = "active-limit-file"
         limit_delivery = {**delivery, "request_key": current_key, "message": caption, "attachments": [file]}
-        payload, current = timed(record, "limit_file_delivery", lambda: ordinary("deliver", limit_delivery))
+        payload, current = timed(record, "limit_file_delivery", lambda: ordinary("deliver_message", limit_delivery))
         exact(payload["outcome"], "confirmed", "ordinary 2 MiB delivery outcome")
         record["ordinary_mcp"]["limit_file_delivery"] = {
             "outcome": payload["outcome"], "native_receipt_id": payload["native_receipt_id"]}
@@ -880,24 +880,24 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
         rpc.close()
         rpc = start()
         check_limit_original(fixture, session, current, file, read, download, record, "after_restart")
-        replay, current_task, replay_mid = mutation("deliver", limit_delivery)
+        replay, current_task, replay_mid = mutation("deliver_message", limit_delivery)
         exact((replay["result"]["structuredContent"], replay_mid), (payload, current),
               "task-capable replay of ordinary 2 MiB delivery")
         record["ordinary_mcp"]["limit_file_replay_task"] = current_task
         record["phase"] = "owner stop with stale and active delivery keys"
         fixture.call("holdNext")
-        _, other_task, other = mutation("deliver", {"action": "session", "session_ref": seeds[1], "mode": "queue",
+        _, other_task, other = mutation("deliver_message", {"session_ref": seeds[1], "mode": "queue",
                                                     "message": OTHER_PROMPT, "request_key": "other-active"})
         record["task_ids"].extend([current_task, other_task])
         seed = setup["seedIds"][1]
         route = active_pair(fixture, seed, current, other, total=4)
-        stale = tool("stop", action="stop", session_ref=session, request_key=delivery["request_key"])
+        stale = tool("session_stop", session_ref=session, request_key=delivery["request_key"])
         check(stale["hold"] == "active" and stale["native_interrupt"] in ("not_sent", "required_or_reconcile"),
               f"stale delivery stop was acknowledged: {stale}")
         record["stale_stop"] = stale
         active_pair(fixture, seed, current, other, total=4)
         def stop():
-            return tool("stop", action="stop", session_ref=session, request_key=current_key)
+            return tool("session_stop", session_ref=session, request_key=current_key)
         ack = checked_stop(fixture, route, current, seed, other, stop, record)
         exact((ack["session_ref"], ack["hold"], ack["native_interrupt"]),
               (session, "active", "acknowledged"), "owner interrupt acknowledgement")
@@ -906,13 +906,13 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     record["phase"] = "owner wrong account"
     before = fixture.call("snapshot")
     fixture.call("switchAccount")
-    denied = rpc_tool(rpc, "session", {"action": "messages", "session_ref": session})
+    denied = rpc_tool(rpc, "session_messages", {"session_ref": session})
     check(denied.get("isError") and denied["structuredContent"]["code"] == "source_unavailable",
           f"owner read did not fail closed: {denied}")
     record["wrong_scope"] = {"messages": denied["structuredContent"]["code"]}
     if media:
         check_denied_download(fixture, refuse, session, first, aid, record, "account_switch")
-        failed = tool("stop", action="stop", session_ref=seeds[1], request_key="other-active")
+        failed = tool("session_stop", session_ref=seeds[1], request_key="other-active")
         check(failed["native_interrupt"] in ("not_sent", "required_or_reconcile"), "wrong-account stop acknowledged")
         record["wrong_scope"]["stop"] = failed["native_interrupt"]
     after = fixture.call("snapshot")

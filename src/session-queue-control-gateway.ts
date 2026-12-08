@@ -23,7 +23,7 @@ export class SessionQueueControlGateway {
     const peer=this.peer(target.hostId);
     if(!peer||!this.options.transport)return {available:false,target,error:'Владелец native-сессии недоступен для чтения очереди.'};
     try{
-      const value=unwrapResult(await this.options.transport.call(peer.target,'session_queue_processing_get',{...target}));
+      const value=unwrapResult(await this.options.transport.call(peer.target,'session_queue_get',{...target}));
       const remoteTarget=value.target&&typeof value.target==='object'?value.target as Record<string,unknown>:undefined;
       if(value.available===false&&remoteTarget?.hostId===target.hostId&&remoteTarget.harness===target.harness&&remoteTarget.sessionId===target.sessionId){
         return {available:false,target,error:typeof value.error==='string'?value.error:'Владелец native-сессии недоступен для чтения очереди.'};
@@ -42,7 +42,7 @@ export class SessionQueueControlGateway {
     // The remote owner is the only writer. A transport failure after call begins
     // is ambiguous, so this request ID is terminal and must not be retried.
     let promise:Promise<unknown>;
-    try{promise=Promise.resolve(this.options.transport.call(peer.target,'session_queue_processing_resume',{...input}));}
+    try{promise=Promise.resolve(this.options.transport.call(peer.target,'session_queue_resume',{...input}));}
     catch{return {target:targetOf(input),inputId:input.inputId,state:'unknown',nonRetryable:true,error:'Не удалось установить исход вызова владельцу; повтор запрещён.'};}
     return await this.remoteSubmission(input,promise);
   }

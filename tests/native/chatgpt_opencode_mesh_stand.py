@@ -90,9 +90,9 @@ def relay(stack, nodes, rust, trace):
         trace.append({"target": target, "tool": name, "action": arguments.get("action"),
                       "input_id": arguments.get("inputId", arguments.get("request_key"))})
         if target == NATIVE:
-            check(name in ("session", "deliver"), "unexpected Rust owner tool")
+            check(name in ("session_register", "deliver_envelope"), "unexpected Rust owner tool")
             return rpc_tool(rust, name, arguments, tasks=False)
-        check(name in ("fleet_node_info", "agent_info", "deliver"), "unexpected fleet tool")
+        check(name in ("fleet_node_info", "agent_info", "deliver_envelope"), "unexpected fleet tool")
         return nodes[FLEET[target]].tool(name, **arguments)
 
     class Handler(BaseHTTPRequestHandler):
@@ -217,7 +217,7 @@ class Pair:
         persist_evidence(self.profile, profile)
         self.rust = self.rust_client()
         chat_id = browser.native_ids("chatgpt", setup["seedIds"])[0]
-        binding = browser.mcp_content(rpc_tool(self.rust, "session", {"action": "register",
+        binding = browser.mcp_content(rpc_tool(self.rust, "session_register", {
                   "instance_ref": "fixture-chrome", "native_session_id": chat_id,
                   "request_key": "register-" + self.run_id}, tasks=False))
         self.ref = binding["session_ref"]
@@ -269,7 +269,7 @@ class Pair:
         self.save()
 
     def chat_history(self, reader):
-        return browser.mcp_content(rpc_tool(reader, "session", {"action": "messages",
+        return browser.mcp_content(rpc_tool(reader, "session_messages", {
                                    "session_ref": self.ref}, tasks=False))["page"]["messages"]
 
     def deliver(self, source, target, message, source_message_id, attachments=None):
@@ -282,7 +282,7 @@ class Pair:
         row = {"envelope": packet, "source_assistant_message_id": source_message_id}
         directions[target] = row
         self.save()
-        response = self.nodes[source].tool("deliver", **packet)
+        response = self.nodes[source].tool("deliver_envelope", **packet)
         row["receipt"] = response.get("structuredContent", response)
         self.save()
         receipt = browser.mcp_content(response)
@@ -317,7 +317,7 @@ class Pair:
         check(native_input["text"] == packet["message"] and native_reply["text"] == "Fixture received " + packet["message"],
               "wrong browser input or reply")
         fresh = self.rust_client()
-        proof = browser.mcp_content(rpc_tool(fresh, "deliver", {"action": "receipt",
+        proof = browser.mcp_content(rpc_tool(fresh, "deliver_receipt", {
                   "session_ref": self.ref, "request_key": packet["inputId"]}, tasks=False))
         history = self.chat_history(fresh)
         check(proof["state"] == "confirmed" and proof["native_receipt"]["sender"] == packet["sender"]
@@ -330,8 +330,8 @@ class Pair:
         browser.check_recorded_files(native_input["files"], packet["attachments"], "mesh upload")
 
         def download(session, mid, aid):
-            return browser.mcp_content(rpc_tool(fresh, "session", {
-                "action": "attachment", "session_ref": session, "message_id": mid, "attachment_id": aid,
+            return browser.mcp_content(rpc_tool(fresh, "session_attachment", {
+                "session_ref": session, "message_id": mid, "attachment_id": aid,
             }, tasks=False))
 
         user, assistant = history[-2:]
@@ -364,7 +364,7 @@ class Pair:
               "fake provider/model observation missing")
         if receipt["state"] == "queued":
             def terminal_job():
-                job = browser.mcp_content(self.nodes[OPEN].tool("job", action="get", jobId=receipt["jobId"]))["job"]
+                job = browser.mcp_content(self.nodes[OPEN].tool("job_get", jobId=receipt["jobId"]))["job"]
                 return job if job and job["state"] == "completed" else None
             job = wait_for("durable queue completion", terminal_job)
             result = job["result"]
@@ -389,7 +389,7 @@ class Pair:
         self.verify_open(opencode)
         chat_input = chat["envelope"]["inputId"]
         writes = [(call["target"], call["input_id"]) for call in self.trace
-                  if call.get("tool") == "deliver" and call.get("action") is None]
+                  if call.get("tool") == "deliver_envelope" and call.get("action") is None]
         check(writes == [(f"mcp:shell:{CHAT}:HerderFleet", chat_input), (NATIVE, chat_input),
                          (f"mcp:shell:{OPEN}:HerderFleet", opencode["envelope"]["inputId"])],
               "unexpected relay writes or delivery keys")

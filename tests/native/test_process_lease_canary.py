@@ -253,7 +253,7 @@ class RetryAndNoReplayTests(unittest.TestCase):
         success = {"structuredContent": {"ok": True}}
         client = self.client([refusal, success])
         with mock.patch.object(qa.time, "sleep"):
-            self.assertEqual(client.call("export", {"action": "export", "session_ref": SESSION, "format": "native"}), {"ok": True})
+            self.assertEqual(client.call("session_export", {"session_ref": SESSION, "format": "native"}), {"ok": True})
         self.assertEqual(client.rpc.call_count, 2)
         self.assertEqual(client.rpc.call_args_list[0], client.rpc.call_args_list[1])
 
@@ -261,16 +261,16 @@ class RetryAndNoReplayTests(unittest.TestCase):
         refusal = {"isError": True, "structuredContent": {"code": "scope_unavailable", "effect": "none"}}
         client = self.client([refusal, {"structuredContent": {"complete": True}}])
         with mock.patch.object(qa.time, "sleep"):
-            client.call("automation", {"action": "wait_status", "harness": "zcode", "native_session_id": NATIVE})
+            client.call("automation_wait_status", {"harness": "zcode", "native_session_id": NATIVE})
         self.assertEqual(client.rpc.call_count, 2)
-        variants = [("create", {"action": "create"}, refusal),
-                    ("automation", {"action": "create"}, refusal),
-                    ("resource", {"action": "claim"}, refusal),
-                    ("export", {"action": "export", "session_ref": SESSION, "format": "common"}, refusal),
-                    ("export", {"action": "export", "session_ref": SESSION, "format": "native", "extra": True}, refusal)]
+        variants = [("session_create", {}, refusal),
+                    ("automation_create", {}, refusal),
+                    ("resource_claim", {}, refusal),
+                    ("session_export", {"session_ref": SESSION, "format": "common"}, refusal),
+                    ("session_export", {"session_ref": SESSION, "format": "native", "extra": True}, refusal)]
         for detail in ({"code": "scope_unavailable", "effect": "unknown"}, {"code": "other", "effect": "none"}):
-            variants.append(("export", {"action": "export", "session_ref": SESSION, "format": "native"}, {"isError": True, "structuredContent": detail}))
-        variants.append(("export", {"action": "export", "session_ref": SESSION, "format": "native"}, {"isError": True, "content": refusal["structuredContent"]}))
+            variants.append(("session_export", {"session_ref": SESSION, "format": "native"}, {"isError": True, "structuredContent": detail}))
+        variants.append(("session_export", {"session_ref": SESSION, "format": "native"}, {"isError": True, "content": refusal["structuredContent"]}))
         for name, args, error in variants:
             with self.subTest(name=name, args=args, error=error):
                 client = self.client([error])
@@ -279,13 +279,13 @@ class RetryAndNoReplayTests(unittest.TestCase):
 
     def test_read_retry_has_a_deadline_and_timeout_is_not_retried(self):
         refusal = {"isError": True, "structuredContent": {"code": "scope_unavailable", "effect": "none"}}
-        args = {"action": "export", "session_ref": SESSION, "format": "native"}
+        args = {"session_ref": SESSION, "format": "native"}
         client = self.client([refusal, refusal])
         with mock.patch.object(qa.time, "monotonic", side_effect=[0, 149, 150]), mock.patch.object(qa.time, "sleep"):
-            with self.assertRaises(RuntimeError): client.call("export", args)
+            with self.assertRaises(RuntimeError): client.call("session_export", args)
         self.assertEqual(client.rpc.call_count, 2)
         client = self.client([TimeoutError("unknown")])
-        with self.assertRaises(TimeoutError): client.call("export", args)
+        with self.assertRaises(TimeoutError): client.call("session_export", args)
         self.assertEqual(client.rpc.call_count, 1)
 
     def test_unknown_effect_is_durable_before_call_and_cannot_replay(self):

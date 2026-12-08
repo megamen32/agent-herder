@@ -23,7 +23,7 @@ try {
       if (!session.id || !session.marker || !journey.harness) throw new Error('missing exact search expectation');
       let response;
       for (let attempt = 0; attempt < 100; attempt++) {
-        const result = await client.callTool({ name: 'search', arguments: { scope: 'fleet', query: session.marker, harnesses: [journey.harness], limit: 20 } });
+        const result = await client.callTool({ name: 'search_transcripts', arguments: { scope: 'fleet', query: session.marker, harnesses: [journey.harness], limit: 20 } });
         response = result.isError ? null : result.structuredContent;
         if (attempt === 0) process.stderr.write(`search status ${JSON.stringify({ error: !!result.isError, partial: response?.partial, hosts: response?.hosts?.map(h => ({ state: h.state, partial: h.partial, run: h.index?.run?.status, sources: h.index?.sources?.filter(s => s.harness === journey.harness).map(s => ({ state: s.state, reason: s.reason })) })) })}\n`);
         if (!result.isError && response?.partial === false && response.results?.some(r => r.harness === journey.harness && r.nativeSessionId === session.id)) break;

@@ -121,9 +121,9 @@ it.each(["absent", "old", "current"])("uses one exact Rust rule across the CLI a
   expect(await inspector(true)).toMatchObject({ ...active, revision: 3 });
   expect(await cli("off")).toMatchObject({ ...paused, revision: 4 });
   const calls = (await readFile(join(root, "calls.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  expect(calls.filter(c => ["create", "pause", "update"].includes(c.action)).map(c => c.action))
-    .toEqual(["create", "pause", "update", "pause"]);
-  expect(calls.filter(c => c.action === "list").every(c => c.session_ref === "ses_exact")).toBe(true);
+  expect(calls.filter(c => ["automation_create", "automation_pause", "automation_update"].includes(c.name)).map(c => c.name))
+    .toEqual(["automation_create", "automation_pause", "automation_update", "automation_pause"]);
+  expect(calls.filter(c => c.name === "automation_list").every(c => c.session_ref === "ses_exact")).toBe(true);
 });
 
 it("prints the acknowledged state of a refused slash-command on", async () => {
@@ -185,7 +185,7 @@ it("returns the saved legacy status and refuses a human-stopped on from either s
   expect(await cli("on")).toMatchObject({ enabled: false, human_stop_held: true });
   expect(await inspector(true)).toMatchObject({ enabled: false, human_stop_held: true });
   const log = await readFile(join(root,"calls.jsonl"),"utf8").catch(() => "");
-  expect(log.trim().split("\n").filter(Boolean).every(line => JSON.parse(line).action === "resolve")).toBe(true);
+  expect(log.trim().split("\n").filter(Boolean).every(line => JSON.parse(line).name === "session_resolve")).toBe(true);
 });
 
 it("uses the exact registered instance when several Codex owners share the state directory", async () => {

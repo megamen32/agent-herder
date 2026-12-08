@@ -150,7 +150,7 @@ def run(manifest_path, scopes, root, *, stage):
         save(); core = MultiRpc(); state['core_pid'] = core.process.pid
         state['tools'] = core.preflight()
         h.validate_v1_public_contract(core.native_tool_catalog)
-        discovery = h.rpc_tool(core, 'discover', {'action': 'instances'})
+        discovery = h.rpc_tool(core, 'discover_instances', {})
         assert len(discovery['structuredContent']['instances']) == len(scopes)
         state['checks']['single_core_discovery'] = 'PASS'; save()
         # Both adapters are alive; alternate accounts for the first and second turn.
@@ -164,9 +164,9 @@ def run(manifest_path, scopes, root, *, stage):
                 item['keys'].append(key); item['status'] = 'UNKNOWN'
                 state['native_send_attempts'] += 1; save()
                 try:
-                    args = {'action':'create', 'instance_ref':item['instance'], 'prompt':prompt, 'request_key':key} if turn == 0 else {
-                        'action':'session', 'session_ref':item['session_ref'], 'message':prompt, 'mode':'queue', 'request_key':key}
-                    reply = h.rpc_tool(core, 'create' if turn == 0 else 'deliver', args)
+                    args = {'instance_ref':item['instance'], 'prompt':prompt, 'request_key':key} if turn == 0 else {
+                        'session_ref':item['session_ref'], 'message':prompt, 'mode':'queue', 'request_key':key}
+                    reply = h.rpc_tool(core, 'session_create' if turn == 0 else 'deliver_message', args)
                     item.setdefault('raw_calls', []).append(reply); save()
                     task_id = reply.get('taskId')
                     if not task_id: raise RuntimeError('missing task receipt; retained, no resend')
@@ -187,7 +187,7 @@ def run(manifest_path, scopes, root, *, stage):
                     if not receipt or receipt.get('outcome') != 'confirmed': raise RuntimeError('native delivery not confirmed')
                     deadline = time.monotonic() + 150
                     while True:
-                        read = h.rpc_tool(core, 'session', {'action':'messages', 'session_ref':item['session_ref']})
+                        read = h.rpc_tool(core, 'session_messages', {'session_ref':item['session_ref']})
                         item['readback'] = read; save()
                         rows = h.message_texts(read)
                         if ('user', prompt) in rows and ('assistant', marker) in rows: break
@@ -200,21 +200,21 @@ def run(manifest_path, scopes, root, *, stage):
                         raise  # do not continue RPC on a stream with an outstanding response
         for item in state['instances']:
             if item['status'] == 'BLOCKED': continue
-            exported = h.public_export_readiness(h.rpc_tool(core,'export',{'action':'export','session_ref':item['session_ref'],'format':'native'}), 'native')
+            exported = h.public_export_readiness(h.rpc_tool(core,'session_export',{'session_ref':item['session_ref'],'format':'native'}), 'native')
             raw = exported.pop('_payload_bytes', None)
             item['export'] = exported
             if raw: (root/(item['instance']+'-transcript.json')).write_bytes(raw)
             item['checks']['export'] = 'PASS' if raw and all(m.encode() in raw for m in item['markers']) and exported['status']=='confirmed' else 'INCOMPLETE'
-            item['search'] = h.search_marker_coverage(h.rpc_tool(core,'search',{'action':'search','query':item['markers'][-1]}),item['markers'][-1])
+            item['search'] = h.search_marker_coverage(h.rpc_tool(core,'search_sessions',{'query':item['markers'][-1]}),item['markers'][-1])
             item['checks']['search'] = 'PASS' if item['search']['status']=='confirmed' else 'INCOMPLETE'
-            item['projects'] = h.rpc_tool(core,'discover',{'action':'projects','instance_ref':item['instance']})
+            item['projects'] = h.rpc_tool(core,'discover_projects',{'instance_ref':item['instance']})
             projects = item['projects'].get('structuredContent', {}).get('projects', [])
             item['checks']['projects'] = 'PASS' if projects and all(p.get('project_ref') and p.get('source') in ('native_project_inventory', 'authorized_native_session') for p in projects) else 'INCOMPLETE'
             save()
         core.close(); core = MultiRpc(); core.preflight(); state['restart_pid'] = core.process.pid
         for item in state['instances']:
             if item['status'] == 'BLOCKED' or not item.get('session_ref'): continue
-            rows = h.message_texts(h.rpc_tool(core,'session',{'action':'messages','session_ref':item['session_ref']}))
+            rows = h.message_texts(h.rpc_tool(core,'session_messages',{'session_ref':item['session_ref']}))
             item['checks']['restart'] = 'PASS' if all(('user',p) in rows and ('assistant',m) in rows for p,m in zip(item['prompts'],item['markers'])) else 'INCOMPLETE'
         state['status'] = 'CHECKED'; save()
     except Exception as error:
@@ -236,7 +236,7 @@ def run(manifest_path, scopes, root, *, stage):
             for item in state['instances']:
                 if not item.get('session_ref'): continue
                 try:
-                    item['cleanup'] = h.rpc_tool(core,'session',{'action':'archive','session_ref':item['session_ref'],'request_key':item['instance']+'-archive'})
+                    item['cleanup'] = h.rpc_tool(core,'session_archive',{'session_ref':item['session_ref'],'request_key':item['instance']+'-archive'})
                     item['checks']['archive'] = 'PASS' if item['cleanup'].get('structuredContent',{}).get('archived') is True else 'INCOMPLETE'
                 except Exception as error:
                     item['cleanup_error'] = str(error)[:500]; item['checks']['archive'] = 'INCOMPLETE'

@@ -252,7 +252,7 @@ class RustMcpProbeTests(unittest.TestCase):
                 pass
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            server.body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"discover"},{"name":"sessions"}]}}'
+            server.body = b'{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"discover_instances"},{"name":"session_list"}]}}'
             worker = Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:

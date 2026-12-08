@@ -21,12 +21,12 @@ test("canonical transport passes exact Claude Web enrollment to the Rust owner",
       return Response.json({jsonrpc:"2.0",id:request.id,result:{cloud_completion_enrolled:true}});
     },
   });
-  const register = {action:"register",instance_ref:"codex-local",native_session_id:"thread",request_key:"key",
+  const register = {instance_ref:"codex-local",native_session_id:"thread",request_key:"key",
     cloud_completion:{sender,turn_id:"turn",name:"hx_cb_test"}};
-  await transport.call(target,"session",register);
+  await transport.call(target,"session_register",register);
   expect(calls).toHaveLength(1);
   expect(calls[0]).toContain('"cloud_completion"');
-  await expect(transport.call(target,"session",{...register,
+  await expect(transport.call(target,"session_register",{...register,
     cloud_completion:{...register.cloud_completion,sender:{...sender,hostId:"another-host"}}}))
     .rejects.toThrow("native_herder_call_not_allowed");
 });

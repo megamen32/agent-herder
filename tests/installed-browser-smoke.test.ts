@@ -20,24 +20,24 @@ function stand(overrides: {hidden?: boolean; wrongHost?: boolean; unknownCreate?
     core: {
       async callTool(name, args) {
         calls.push({name, args});
-        if (name === 'create' || name === 'deliver') {
-          if (overrides.unknownCreate && name === 'create') throw new Error('PRIVATE_TOKEN');
-          const h = name === 'create' ? args.instance_ref.replace(/-qa$/, '') : args.session_ref.slice(8);
+        if (name === 'session_create' || name === 'deliver_message') {
+          if (overrides.unknownCreate && name === 'session_create') throw new Error('PRIVATE_TOKEN');
+          const h = name === 'session_create' ? args.instance_ref.replace(/-qa$/, '') : args.session_ref.slice(8);
           const ref = 'session:' + h, prompt = args.prompt ?? args.message, token = prompt.split(': ').at(-1);
           const history = texts.get(ref) ?? []; history.push({role: 'user', text: prompt}, {role: 'assistant', text: token}); texts.set(ref, history);
           const id = 'task-' + calls.length;
           tasks.set(id, {status: 'completed', result: {structuredContent: {
-            ...(name === 'create' ? {create: {session_ref: ref}} : {}), delivery: {native_receipt_id: 'receipt-' + id, outcome: 'confirmed'}}}});
+            ...(name === 'session_create' ? {create: {session_ref: ref}} : {}), delivery: {native_receipt_id: 'receipt-' + id, outcome: 'confirmed'}}}});
           return {taskId: id};
         }
-        if (name === 'sessions') {
+        if (name === 'session_list') {
           const h = args.instance_ref.replace(/-qa$/, '');
           return {structuredContent: {scope: 'authorized_registered_sessions', complete: true, next_cursor: null, sessions: [{
             session_ref: 'session:' + h, address: {instance: {instance_id: args.instance_ref, node: 'owner-qa'}, native_session_id: h + '-canary'}, native: {id: h + '-canary', harness: h, hostId: 'owner-qa', cwd: '/owned/project', status}}]}};
         }
-        if (name === 'session' && args.action === 'messages') return {structuredContent: {messages: texts.get(args.session_ref)}};
-        if (name === 'session' && args.action === 'archive') return {structuredContent: {archived: overrides.cleanup !== false}};
-        if (name === 'stop') return {structuredContent: {session_ref: args.session_ref, hold: 'active', native_interrupt: 'not_attempted_no_known_handoff'}};
+        if (name === 'session_messages') return {structuredContent: {messages: texts.get(args.session_ref)}};
+        if (name === 'session_archive') return {structuredContent: {archived: overrides.cleanup !== false}};
+        if (name === 'session_stop') return {structuredContent: {session_ref: args.session_ref, hold: 'active', native_interrupt: 'not_attempted_no_known_handoff'}};
         throw new Error('unexpected call');
       },
       async request(_method, args) {return tasks.get(args.taskId);},
@@ -84,9 +84,9 @@ describe('installed browser smoke effect and evidence contract', {timeout: 30000
   it('runs five lanes through native reply, same-session continuation, UI evidence and owned cleanup', async () => {
     const {report, calls} = await run({stopped: true});
     expect(report.status).toBe('PASS');
-    expect(calls.filter(c => c.name === 'create')).toHaveLength(5);
-    expect(calls.filter(c => c.name === 'deliver')).toHaveLength(5);
-    expect(calls.filter(c => c.args.action === 'archive')).toHaveLength(5);
+    expect(calls.filter(c => c.name === 'session_create')).toHaveLength(5);
+    expect(calls.filter(c => c.name === 'deliver_message')).toHaveLength(5);
+    expect(calls.filter(c => c.name === 'session_archive')).toHaveLength(5);
     for (const h of SMOKE_HARNESSES) {
       expect(report.lanes[h].browser_evidence.native_active_session_ids).toEqual([h + '-unregistered-active']);
       expect(report.lanes[h].browser_evidence.native_state).toBe('stopped');
@@ -98,8 +98,8 @@ describe('installed browser smoke effect and evidence contract', {timeout: 30000
   it('never resends an UNKNOWN create and does not echo a private error', async () => {
     const {report, calls, raw} = await run({unknownCreate: true});
     expect(report.status).toBe('FAIL');
-    expect(calls.filter(c => c.name === 'create')).toHaveLength(5);
-    expect(calls.some(c => c.name === 'deliver' || c.args.action === 'archive')).toBe(false);
+    expect(calls.filter(c => c.name === 'session_create')).toHaveLength(5);
+    expect(calls.some(c => c.name === 'deliver_message' || c.name === 'session_archive')).toBe(false);
     expect(raw).not.toContain('PRIVATE_TOKEN');
   });
   it('requires installed process identity before native adapter preflight or the first native effect', async () => {
@@ -231,7 +231,7 @@ describe('installed browser smoke effect and evidence contract', {timeout: 30000
       native.cancelOwned=async()=>{cancelCount++;terminal=true;throw Object.assign(Error('unknown native reply'),{receipt:{accepted:true}});};
     });
     expect(report.status).toBe('PASS');expect(cancelCount).toBe(1);
-    expect(calls.filter(call=>call.name==='stop')).toHaveLength(1);
+    expect(calls.filter(call=>call.name==='session_stop')).toHaveLength(1);
     expect(report.lanes.opencode.cleanup_receipts.map((row:any)=>row.kind)).toEqual(['state_before','cancel_intent','cancel_unknown','terminal_state']);
     expect(report.lanes.opencode.checks.owned_cleanup).toBe('PASS');
   });

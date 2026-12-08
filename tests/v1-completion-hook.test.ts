@@ -28,7 +28,7 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body));
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'reconcile' } } }] } }] }
+          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : {};
         const sse = req.method === 'tools/list';
         return new Response(req.method === 'notifications/initialized' ? null : sse
@@ -49,8 +49,8 @@ describe('v1 Codex completion hook', () => {
       expect(requests.map((r) => r.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list', 'tools/call']);
       const call = calls[3] as { url: string; init: RequestInit };
       const request = requests[3];
-      expect(request.params).toEqual({ name: 'automation', arguments: {
-        action: 'reconcile', child_ref: 'child-ref', rule_ref: 'rule-ref',
+      expect(request.params).toEqual({ name: 'automation_reconcile', arguments: {
+        child_ref: 'child-ref', rule_ref: 'rule-ref',
         event_id: expect.any(String),
       } });
       expect(request.params.arguments.event_id).toBe(input.turn_id);
@@ -85,7 +85,7 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'reconcile' } } }] } }] }
+          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : {};
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200,
@@ -109,7 +109,7 @@ describe('v1 Codex completion hook', () => {
       await reconcileCompletion(input, { configPath, fetchImpl: async (_url, init) => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'list' } } }] } }] }
+          : req.method === 'tools/list' ? { tools: [{ name: 'automation_list', inputSchema: {} }] }
             : {};
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
@@ -128,7 +128,7 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'reconcile' } } }] } }] }
+          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : (++reconcileCalls === 1 ? { isError: true, structuredContent: { code: 'completion_unconfirmed', effect: 'none' } }
               : { structuredContent: { event_id: input.turn_id, admission: 'admitted' } });
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
@@ -149,7 +149,7 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'reconcile' } } }] } }] }
+          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
             : (++callsToTool, { isError: true, structuredContent: { code: 'completion_source_unavailable', effect: 'none' } });
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
@@ -169,7 +169,7 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-            : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'reconcile' } } }] } }] }
+            : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] }
               : (++toolCalls, { isError: true, structuredContent: { code: 'completion_unconfirmed' } });
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200, headers: { 'content-type': 'application/json' } });
@@ -203,7 +203,7 @@ describe('v1 Codex completion hook', () => {
         const req = JSON.parse(String(init?.body)); calls.push(req.method);
         const result = req.method === 'notifications/initialized' ? null
           : req.method === 'initialize' ? { protocolVersion: '2025-03-26', serverInfo: { name: 'fixture', version: '1' } }
-          : req.method === 'tools/list' ? { tools: [{ name: 'automation', inputSchema: { oneOf: [{ properties: { action: { const: 'reconcile' } } }] } }] } : {};
+          : req.method === 'tools/list' ? { tools: [{ name: 'automation_reconcile', inputSchema: {} }] } : {};
         return new Response(req.method === 'notifications/initialized' ? null : JSON.stringify({ jsonrpc: '2.0', id: req.id, result }),
           { status: req.method === 'notifications/initialized' ? 204 : 200 });
       } });

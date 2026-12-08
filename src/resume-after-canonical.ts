@@ -146,7 +146,7 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
 
   private async readCanonical(id: string): Promise<ReturnType<typeof projection> | null> {
     try {
-      const result = projection(await this.client.call("automation", { action: "get", rule_ref: id }), this.client.epoch);
+      const result = projection(await this.client.call("automation_get", { rule_ref: id }), this.client.epoch);
       if (result.wait.id !== id) throw new Error("canonical_wait_identity_mismatch");
       return result;
     } catch (error) {
@@ -172,8 +172,8 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
       kind: "timer", trigger: input.trigger.kind === "delay" ? { kind: "delay", delay_ms: input.trigger.delayMs }
         : { kind: "at", at: input.trigger.at }, wake_message: normalized.message,
     } : { kind: "session_completion", dependencies: dependencies.map(ref => ref.sessionRef).sort(), wake_message: normalized.message };
-    const result = projection(await this.client.call("automation", {
-      action: "create", session_ref: ownerRef, request_key: normalized.requestKey, rule,
+    const result = projection(await this.client.call("automation_create", {
+      session_ref: ownerRef, request_key: normalized.requestKey, rule,
     }), this.client.epoch);
     if (result.raw.session_ref !== ownerRef || result.raw.request_key !== normalized.requestKey
       || !isDeepStrictEqual(result.rule, rule) || !this.ownerMatches(result, normalized.owner)) {
@@ -201,7 +201,7 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
 
   async list(): Promise<ResumeAfterWait[]> {
     const [retained, listed] = await Promise.all([
-      readRetainedResumeAfter(this.client), this.client.call("automation", { action: "list" }),
+      readRetainedResumeAfter(this.client), this.client.call("automation_list", {}),
     ]);
     if (listed.complete !== true || !Array.isArray(listed.rules)) throw new Error("canonical_wait_list_incomplete");
     const waits: ResumeAfterWait[] = [...retained.waits];
@@ -229,8 +229,8 @@ export class CanonicalResumeAfterService implements ResumeAfterBackend {
     if (before.wait.id !== id || !this.ownerMatches(before, owner)) throw new Error("Only the waiting session may cancel this wait");
     const resolved = await this.resolveOwner(owner);
     if (resolved !== before.raw.session_ref) throw new Error("canonical_wait_owner_changed");
-    const after = projection(await this.client.call("automation", {
-      action: "delete", rule_ref: id, revision: before.raw.revision,
+    const after = projection(await this.client.call("automation_delete", {
+      rule_ref: id, revision: before.raw.revision,
     }), this.client.epoch);
     if (after.wait.id !== id || after.raw.session_ref !== before.raw.session_ref) throw new Error("canonical_wait_cancel_identity_mismatch");
     return after.wait;
