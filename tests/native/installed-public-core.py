@@ -70,7 +70,7 @@ def main():
         method, params = message['method'], message['params']
         if method not in ('tools/call', 'tasks/get', 'tasks/result'):
             raise ValueError('unsupported_private_operation')
-        if method == 'tools/call' and params.get('name') not in ('discover', 'create', 'deliver', 'sessions', 'session', 'stop'):
+        if method == 'tools/call' and params.get('name') not in ('discover_instances', 'session_create', 'deliver_message', 'deliver_envelope', 'session_list', 'session_messages', 'session_archive', 'session_stop'):
             raise ValueError('unsupported_public_tool')
         last.clear()
         try:

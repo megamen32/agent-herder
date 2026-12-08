@@ -241,8 +241,8 @@ experimental_bearer_token = "fixture-only"
                    if row.get("sessionId") == session)
         assert row["executor"] == "rust" and not row["enabled"]
         assert owner.process.poll() is None and not (root / "unexpected-writer").exists()
-        assert {("session","resolve"), ("session","register"), ("automation","list"), ("automation","get"),
-                ("automation","create"), ("automation","update"), ("automation","pause")}.issubset(calls)
+        assert {("session_resolve","session_resolve"), ("session_register","session_register"), ("automation_list","automation_list"), ("automation_get","automation_get"),
+                ("automation_create","automation_create"), ("automation_update","automation_update"), ("automation_pause","automation_pause")}.issubset(calls)
         assert foreign in json.loads((state / "sessions.json").read_text())["sessions"]
         assert [t["id"] for t in stand.turns(read, session)] == [turn]
         with closing(sqlite3.connect(db)) as conn:

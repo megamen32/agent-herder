@@ -332,8 +332,8 @@ def exercise(root, owner, native, home, cwd, endpoint, env, read, wait, module, 
         assert len(ledger(db)) == 1
 
         delayed()
-        stopped = client.request("tools/call", {"_meta":stand.MCP_META, "name":"stop",
-                                 "arguments":{"action":"stop","session_ref":ref,"request_key":"manual-stop"}})
+        stopped = client.request("tools/call", {"_meta":stand.MCP_META, "name":"session_stop",
+                                 "arguments":{"session_ref":ref,"request_key":"manual-stop"}})
         assert not stopped.get("isError"), stopped
         Judge.release.set()
         phase("held")

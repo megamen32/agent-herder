@@ -24,12 +24,12 @@ with tempfile.TemporaryDirectory() as directory:
             result = json.loads(p.stdout.readline())
             assert result["id"] == i, result
             return result["result"]
-        nodes = call(1, "discover", {"action": "nodes"})
+        nodes = call(1, "discover_nodes", {})
         assert nodes["isError"] and nodes["structuredContent"]["code"] == "unauthorized", nodes
         assert all(value not in json.dumps(nodes) for value in ('"id": "one"', '"id": "two"', "one.invalid", "two.invalid", "secret-")), nodes
-        result = call(2, "deliver", {"action": "session", "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"})
+        result = call(2, "deliver_message", {"session_ref": "s", "message": "m", "mode": "current", "request_key": "k"})
         assert result["isError"] and result["structuredContent"]["code"] == "unsupported" and result["structuredContent"]["effect"] == "none", result
-        result = call(3, "discover", {"action": "instances"})
+        result = call(3, "discover_instances", {})
         assert result["isError"] and result["structuredContent"]["code"] == "unsupported" and result["structuredContent"]["effect"] == "none", result
         p.stdin.close()
         assert p.wait(timeout=10) == 0

@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let requests = [
         json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":meta}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"fixture-only","message":"fixture-only","mode":"current","request_key":"fixture-only"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"fixture-only","message":"fixture-only","mode":"current","request_key":"fixture-only"}}}),
     ];
     for (i, request) in requests.iter().enumerate() {
         writeln!(input, "{request}")?;
@@ -88,7 +88,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             0 if value["result"]["supportedVersions"] == json!(["2026-07-28"]) => (),
             1 if value["result"]["tools"]
                 .as_array()
-                .is_some_and(|t| t.iter().any(|tool| tool["name"] == "deliver")) =>
+                .is_some_and(|t| t.iter().any(|tool| tool["name"] == "deliver_message")) =>
             {
                 ()
             }
@@ -107,7 +107,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err(format!("MCP server exited: {status}").into());
     }
     println!(
-        "fixture model=herder-test; public Rust MCP discovery/tools=ok; deliver=unsupported effect=none; E001/E002 not executed"
+        "fixture model=herder-test; public Rust MCP discovery/tools=ok; deliver_message=unsupported effect=none; E001/E002 not executed"
     );
     Ok(())
 }

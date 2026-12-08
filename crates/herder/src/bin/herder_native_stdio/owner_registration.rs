@@ -75,8 +75,7 @@ pub fn call<P: BoundedSessionProbe>(
                 value["is_self"] = json!(identity.require_self(Some(&session)).is_ok());
                 value["identity_source"] = json!("authorized_native_registration");
                 value["workspace_source"] = json!("session_declaration");
-                value["message_target"] =
-                    json!({"tool":"deliver","action":"session","session_ref":session.0});
+                value["message_target"] = json!({"tool":"deliver_message","session_ref":session.0});
                 Ok(value)
             }
             Request::Session(Session::Workspace {

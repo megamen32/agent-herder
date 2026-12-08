@@ -588,6 +588,7 @@ fn codex_kind() -> String {
     "codex".into()
 }
 
+#[derive(Clone)]
 pub struct OpenedOwner {
     pub authority: ScopedAuthority,
     pub owner: OwnerProfile,

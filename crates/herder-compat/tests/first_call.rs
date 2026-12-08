@@ -25,7 +25,7 @@ impl ServerHandler for Native {
     }
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
         self.lists.fetch_add(1, Ordering::SeqCst);
-        Ok(ListToolsResult::with_all_items(vec![Tool::new("discover", "read fixture", json!({"type":"object"}).as_object().unwrap().clone())]))
+        Ok(ListToolsResult::with_all_items(vec![Tool::new("discover_instances", "read fixture", json!({"type":"object"}).as_object().unwrap().clone())]))
     }
     async fn call_tool(&self, request: CallToolRequestParams, ctx: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -34,7 +34,7 @@ impl ServerHandler for Native {
             self.cancelled.notify_one();
             return Err(ErrorData::internal_error("fixture cancelled", None));
         }
-        if request.name != "discover" {
+        if request.name != "discover_instances" {
             return Err(ErrorData::invalid_params("native unknown tool", None));
         }
         Ok(CallToolResult::structured(json!({"discovered":true,"args":request.arguments})).into())
@@ -63,12 +63,12 @@ async fn cached_client_calls_native_tool_after_reconnect_without_listing() {
         let client = ClientConfig::new(ClientCapabilities::default(), Implementation::new("cached-client", "1"))
             .with_protocol_version(ProtocolVersion::V_2025_06_18).serve(down_client).await.unwrap();
         // Cached clients legitimately skip tools/list on a new connection.
-        let response = client.peer().call_tool_once(CallToolRequestParams::new("discover")
-            .with_arguments(json!({"action":"instances"}).as_object().unwrap().clone())).await.unwrap();
+        let response = client.peer().call_tool_once(CallToolRequestParams::new("discover_instances")
+            .with_arguments(json!({}).as_object().unwrap().clone())).await.unwrap();
         let CallToolResponse::Complete(done) = response else { panic!("expected complete native read"); };
         let wire = serde_json::to_value(done).unwrap();
         assert_eq!(wire["structuredContent"]["discovered"], true);
-        assert_eq!(wire["structuredContent"]["args"]["action"], "instances");
+        assert_eq!(wire["structuredContent"]["args"], json!({}));
         assert_eq!(counters.calls.load(Ordering::SeqCst), 1);
         // Unknown native names are rejected by the native endpoint, not a
         // stale compatibility catalog; never retried by the edge.

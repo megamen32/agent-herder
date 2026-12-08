@@ -44,7 +44,7 @@ impl Panel {
         Ok(value)
     }
     async fn registered(&self, id: &str) -> Result<Value, Error> {
-        let listing = self.call("sessions", json!({"action":"list"})).await?;
+        let listing = self.call("session_list", json!({})).await?;
         let rows = listing["sessions"]
             .as_array()
             .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid sessions"))?;
@@ -103,7 +103,7 @@ async fn list(
     State(panel): State<Panel>,
     Query(filter): Query<Filter>,
 ) -> Result<Json<Value>, Error> {
-    let value = panel.call("sessions", json!({"action":"list"})).await?;
+    let value = panel.call("session_list", json!({})).await?;
     let mut rows = Vec::new();
     for item in value["sessions"]
         .as_array()
@@ -139,10 +139,7 @@ async fn models(
         return Err(error(StatusCode::NOT_FOUND, "unknown harness"));
     }
     let instances = panel
-        .call(
-            "discover",
-            json!({"action":"instances","node_ref":panel.host}),
-        )
+        .call("discover_instances", json!({"node_ref":panel.host}))
         .await?;
     let mut matching = instances["instances"]
         .as_array()
@@ -158,10 +155,7 @@ async fn models(
     }
     Ok(Json(
         panel
-            .call(
-                "discover",
-                json!({"action":"models","instance_ref":instance}),
-            )
+            .call("discover_models", json!({"instance_ref":instance}))
             .await?,
     ))
 }
@@ -189,8 +183,8 @@ async fn details(
     let session = panel.row(&context)?;
     let result = panel
         .call(
-            "session",
-            json!({"action":"messages","session_ref":context["session_ref"]}),
+            "session_messages",
+            json!({"session_ref":context["session_ref"]}),
         )
         .await?;
     let messages = result
@@ -235,13 +229,12 @@ async fn message(
     };
     let target = panel.registered(&id).await?;
     let args = json!({
-        "action": "session",
         "session_ref": target["session_ref"],
         "message": input.message,
         "request_key": input.input_id,
         "mode": mode
     });
-    let result = panel.call("deliver", args).await?;
+    let result = panel.call("deliver_message", args).await?;
     if result["outcome"] == "confirmed" {
         events.changed("herder://sessions");
     }
@@ -264,11 +257,10 @@ async fn message_status(
     panel.target(&harness, query.host_id.as_deref())?;
     let target = panel.registered(&id).await?;
     let args = json!({
-        "action": "receipt",
         "session_ref": target["session_ref"],
         "request_key": query.input_id
     });
-    let receipt = panel.call("deliver", args).await?;
+    let receipt = panel.call("deliver_receipt", args).await?;
     let mut result = json!({"inputId":query.input_id});
     match receipt["state"].as_str() {
         Some("confirmed") => result["admitted"] = json!(true),

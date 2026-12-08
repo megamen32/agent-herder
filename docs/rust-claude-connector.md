@@ -18,8 +18,9 @@ sent notifications/initialized and requested tools/list over stdio.
 The command reported Connected. The black-box test replays this negotiation
 and drives business calls. Remote claude.ai uses the HTTP connector; its
 production handshake and tool selection were outside this run.
-Native names and arguments differ from the legacy TS catalog.
-For example, a caller hard-coding list_agents must adopt sessions.list.
+The Rust catalog exposes one flat tool per verb; legacy multiplexed names remain
+compatibility aliases until 2027-01-07 and are absent from tools/list. A caller
+must use the advertised flat name, such as session_list.
 
 ## Local wire sequence
 
@@ -29,18 +30,21 @@ For example, a caller hard-coding list_agents must adopt sessions.list.
    requires 2026-07-28 and advertises Tasks. See crates/herder-compat/src/export_mesh.rs:23
    and crates/herder-compat/src/edge.rs:87.
 2. Follow tools/list until nextCursor is absent. Each inputSchema has an
-   object root. Native action branches retain oneOf and reject extra fields.
-   The native names are discover, sessions, session, create, deliver, resume,
-   stop, search, export, watch, automation, resource, configure, permission and
-   human_request. The last page adds compat_task for Tasks, compat_skill for
-   Skills and compat_changes for Resources according to upstream capabilities.
+   object root. Flat schemas contain only the fields for one verb and reject
+   extra fields; the legacy multiplexed names are not listed. Typical native
+   names are discover_nodes, session_list, session_status, session_create,
+   deliver_message, session_resume, session_stop, search_sessions,
+   session_export, watch_list, automation_list, resource_list, config_get,
+   permission_get and human_request_get. The last page adds compat_task for
+   Tasks, compat_skill for Skills and compat_changes for Resources according to
+   upstream capabilities.
    The tested owner advertises only compat_task. See crates/herder-compat/src/edge.rs:40
    and crates/herder-compat/src/edge.rs:100.
 3. Call tools/call with name and arguments. A cached client can call before
    listing. Read typed values from structuredContent and text from content.
-   sessions.inventory reads opt-in native thread metadata and cannot register
-   a session. sessions.list enumerates registered bindings. Read the returned
-   session_ref with session.messages. See crates/herder/src/mcp/catalog.rs:116
+   session_inventory reads opt-in native thread metadata and cannot register
+   a session. session_list enumerates registered bindings. Read the returned
+   session_ref with session_messages. See crates/herder/src/mcp/catalog.rs:116
    and crates/herder/src/bin/herder_native_stdio/owner_launch.rs:342.
 4. A domain refusal is a successful RPC carrying isError=true and a code
    and effect in structuredContent. An unknown delivery target returns
@@ -98,17 +102,17 @@ References: [MCP authorization](https://modelcontextprotocol.io/specification/20
 
 ## Existing Codex sessions
 
-Call configure with a registered session_ref, action=set_session and settings.
+Call session_set_settings with a registered session_ref and settings.
 Any combination of model, reasoningEffort and serviceTier is accepted. Example:
 
-    {"action":"set_session","session_ref":"<ref>","settings":{"reasoningEffort":"low"}}
+    {"session_ref":"<ref>","settings":{"reasoningEffort":"low"}}
 
 The owner reads the exact thread, pages through its app-server model/list,
 then uses thread/settings/update. Unsupported effort returns unsupported_effort
 and the model's allowed values. A successful response says “applies from the
 next turn” and returns observed settings from thread/settings/updated. This operation sends no input and does not interrupt active work.
 
-Pass the same settings object on create, deliver.session or an addressed
+Pass the same settings object on session_create, deliver_message or an addressed
 delivery. Each field uses its explicit caller value first, then the effective value on
 the exact native session. Only a missing field uses the task policy. Thus a
 thread at low remains at low on a classified edit, including after an external
@@ -127,7 +131,7 @@ binary. Set HERDER_CONNECTOR_TRANSCRIPT to save the synthetic exchange.
 
 ## Transcript export
 
-Call export with sessionId. Optional hostId narrows owner selection. The launcher
+Call session_export with session_ref. Optional hostId narrows owner selection. The launcher
 can set HERDER_EXPORT_PEERS to a JSON map of host names to native stdio command
 argument arrays (e.g. an operator-pinned SSH command per same-principal peer).
 The edge discovers instances and resolves exact grants before exporting once.

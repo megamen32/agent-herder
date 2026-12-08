@@ -88,9 +88,9 @@ async fn observe(
     if !owner.adapter_available {
         return Err("owner_unreachable".into());
     }
-    let args = json!({"action":"watch_snapshot","session_ref":canonical});
-    let request =
-        CallToolRequestParams::new("session").with_arguments(args.as_object().unwrap().clone());
+    let args = json!({"session_ref":canonical});
+    let request = CallToolRequestParams::new("session_watch_snapshot")
+        .with_arguments(args.as_object().unwrap().clone());
     let CallToolResponse::Complete(result) = owner
         .server
         .call_tool(request, ctx)
@@ -114,8 +114,9 @@ pub(super) async fn call(
     ctx: RequestContext<RoleServer>,
 ) -> CallToolResponse {
     let result = async {
+        let tool = request.name.to_string();
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let catalog::Request::Watch(action) = catalog::dispatch("watch", args)
+        let catalog::Request::Watch(action) = catalog::dispatch(&tool, args)
             .map_err(|_| "invalid_watch_request")?
             .request
         else {

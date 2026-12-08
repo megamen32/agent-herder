@@ -461,7 +461,7 @@ async fn live_opencode_reader_sqlite_writer_and_mcp_share_the_same_binding() {
     });
     let (read, mut write) = tokio::io::split(client_io);
     let mut lines = BufReader::new(read).lines();
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"sessions","arguments":{"action":"list"}}});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"session_list","arguments":{}}});
     write
         .write_all(format!("{request}\n").as_bytes())
         .await

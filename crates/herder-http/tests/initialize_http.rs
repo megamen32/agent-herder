@@ -170,14 +170,19 @@ async fn standard_initialize_clients_enter_the_sessionless_door() {
     let names = tool_names(&listing);
     assert_eq!(names.len(), catalog::discovery().len(), "{listing}");
     assert!(
-        ["discover", "sessions", "create", "deliver"]
-            .iter()
-            .all(|name| names.contains(name)),
+        [
+            "discover_instances",
+            "session_list",
+            "session_create",
+            "deliver_message"
+        ]
+        .iter()
+        .all(|name| names.contains(name)),
         "{listing}"
     );
     let call = rpc(
         "tools/call",
-        json!({"name":"discover","arguments":{"action":"instances"}}),
+        json!({"name":"discover_instances","arguments":{}}),
     );
     let (status, reply) = post(&client, &door.url, &legacy, call).await;
     assert_eq!(status, reqwest::StatusCode::OK, "{reply}");

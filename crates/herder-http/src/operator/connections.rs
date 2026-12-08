@@ -49,8 +49,8 @@ struct Owner {
     runtime: PathBuf,
 }
 impl Owner {
-    async fn discover(&self, args: Value) -> Result<Value, Error> {
-        let req = catalog::dispatch("discover", args)
+    async fn discover(&self, tool: &str, args: Value) -> Result<Value, Error> {
+        let req = catalog::dispatch(tool, args)
             .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_scope"))?;
         self.server
             .panel_call(req)
@@ -61,7 +61,7 @@ impl Owner {
     }
     async fn instances(&self) -> Result<Vec<Value>, Error> {
         let value = self
-            .discover(json!({"action":"instances","node_ref":self.host}))
+            .discover("discover_instances", json!({"node_ref":self.host}))
             .await?;
         Ok(value["instances"]
             .as_array()
@@ -101,7 +101,7 @@ async fn projects(
         .as_str()
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing_instance"))?;
     let v = owner
-        .discover(json!({"action":"projects","instance_ref":id}))
+        .discover("discover_projects", json!({"instance_ref":id}))
         .await?;
     let rows = v["projects"]
         .as_array()

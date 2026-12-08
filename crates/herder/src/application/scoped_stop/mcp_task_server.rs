@@ -39,6 +39,10 @@ pub struct ScopedCreateResolver {
     reconciler: Option<Arc<dyn super::task_reconcile::TaskReconciler>>,
 }
 
+fn task_eligible(tool: &str) -> bool {
+    matches!(catalog::routed_tool(tool), "create" | "deliver")
+}
+
 impl ScopedCreateResolver {
     pub fn new(
         identity: ConnectionIdentity,
@@ -338,7 +342,7 @@ impl ScopedTaskServer {
         } else {
             Self::ordinary_result(task, id)
         };
-        // A create that still waits for its turn already knows what will
+        // A session_create that still waits for its turn already knows what will
         // happen to the notification, or why nothing will be sent.
         if is_create
             && let (Some(callback), Some(content)) = (
@@ -355,10 +359,10 @@ impl ScopedTaskServer {
     fn ordinary_result(task: Option<GetTaskResult>, task_id: &str) -> CallToolResult {
         if let Some(task) = task
             && let TaskPayload::Completed { result } = task.task.payload
-                && let Ok(result) = serde_json::from_value::<CallToolResult>(Value::Object(result))
-                {
-                    return result;
-                }
+            && let Ok(result) = serde_json::from_value::<CallToolResult>(Value::Object(result))
+        {
+            return result;
+        }
         let mut diagnostic = serde_json::to_value(crate::error::Diagnostic::outcome_unknown(None))
             .expect("static diagnostic");
         diagnostic["task_ref"] = json!(task_id);
@@ -368,10 +372,10 @@ impl ScopedTaskServer {
         CallToolResult::structured_error(diagnostic)
     }
 }
-/// The answer to a create whose task is still working. Once the child session
+/// The answer to a session_create whose task is still working. Once the child session
 /// exists the create itself is done: the caller gets the session and reads the
-/// first turn through `session` status, `wait` or the parent callback. Before
-/// that, the same create with the same request_key returns this same task,
+/// first turn through `session_status`, `wait_await` or the parent callback. Before
+/// that, the same session_create with the same request_key returns this same task,
 /// because the intent is derived from the key.
 pub fn working_create_result(task_id: &str, session_ref: Option<&str>) -> CallToolResult {
     match session_ref {
@@ -385,7 +389,7 @@ pub fn working_create_result(task_id: &str, session_ref: Option<&str>) -> CallTo
             "effect": "unknown",
             "retry": "safe_same_key",
             "task_ref": task_id,
-            "message": "the create is admitted and still starting; repeat the same create with the same request_key to read its result",
+            "message": "the session_create is admitted and still starting; repeat the same session_create with the same request_key to read its result",
         })),
     }
 }
@@ -421,10 +425,14 @@ impl ServerHandler for ScopedTaskServer {
         // A one-shot continuation uses the same durable admission and HumanStop
         // gate as a human message. Replaying the key cannot enqueue it twice.
         let mut request = request;
-        if request.name.as_ref() == "accounts" {
-            let args = Value::Object(request.arguments.clone().unwrap_or_default());
+        let route_name = crate::mcp::catalog::routed_tool(request.name.as_ref());
+        if route_name == "accounts" {
+            let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
+            args.as_object_mut()
+                .expect("object arguments")
+                .remove("action");
             if !matches!(
-                crate::mcp::catalog::dispatch("accounts", args),
+                crate::mcp::catalog::dispatch("account_list", args),
                 Ok(crate::mcp::catalog::Dispatched {
                     request: crate::mcp::catalog::Request::Accounts(_),
                     ..
@@ -437,26 +445,33 @@ impl ServerHandler for ScopedTaskServer {
             }
             return Ok(super::codex_cloud::list().await.into());
         }
-        if request.name.as_ref() == "create" {
-            let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
-            if let Ok(crate::mcp::catalog::Dispatched {
-                request:
-                    crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud { .. }),
-                ..
-            }) = crate::mcp::catalog::dispatch("create", args.clone())
-            {
-                args.as_object_mut()
-                    .expect("object arguments")
-                    .remove("action");
-                return Ok(super::codex_cloud::launch(&self.authority, args)
-                    .await
-                    .into());
-            }
+        let original_args = Value::Object(request.arguments.clone().unwrap_or_default());
+        if route_name == "create"
+            && matches!(
+                crate::mcp::catalog::dispatch(request.name.as_ref(), original_args.clone()),
+                Ok(crate::mcp::catalog::Dispatched {
+                    request: crate::mcp::catalog::Request::Create(
+                        crate::mcp::catalog::Create::Cloud { .. }
+                    ),
+                    ..
+                })
+            )
+        {
+            let mut args = original_args;
+            args.as_object_mut()
+                .expect("object arguments")
+                .remove("action");
+            return Ok(super::codex_cloud::launch(&self.authority, args)
+                .await
+                .into());
         }
-        if request.name.as_ref() == "resume" {
+        if route_name == "resume" {
             use crate::mcp::catalog::{self, Request, Resume};
-            let args = Value::Object(request.arguments.take().unwrap_or_default());
-            let parsed = catalog::dispatch("resume", args)
+            let mut args = Value::Object(request.arguments.take().unwrap_or_default());
+            args.as_object_mut()
+                .expect("object arguments")
+                .remove("action");
+            let parsed = catalog::dispatch("session_resume", args)
                 .map_err(|_| ErrorData::invalid_params("invalid resume arguments", None))?;
             let Request::Resume(Resume::Resume {
                 session_ref,
@@ -465,13 +480,13 @@ impl ServerHandler for ScopedTaskServer {
             else {
                 return Err(ErrorData::invalid_params("invalid resume action", None));
             };
-            request.name = "deliver".into();
+            request.name = "deliver_message".into();
             request.arguments = json!({
-                "action":"session", "session_ref":session_ref, "request_key":request_key,
+                "session_ref":session_ref, "request_key":request_key,
                 "mode":"queue", "message":"Продолжи текущую задачу в этой же сессии. Если задача уже завершена, кратко сообщи результат."
             }).as_object().cloned();
         }
-        let task_eligible = matches!(request.name.as_ref(), "create" | "deliver");
+        let task_eligible = task_eligible(request.name.as_ref());
         let task_capable = ctx
             .client_capabilities()
             .is_some_and(|capabilities| capabilities.supports_tasks());
@@ -563,5 +578,18 @@ mod working_create_tests {
         let content = result.structured_content.unwrap();
         assert_eq!(content["code"], "create_pending");
         assert_eq!(content["retry"], "safe_same_key");
+    }
+}
+
+#[cfg(test)]
+mod task_route_tests {
+    use super::task_eligible;
+
+    #[test]
+    fn legacy_and_flat_mutations_share_task_handling() {
+        for tool in ["create", "session_create", "deliver", "deliver_message"] {
+            assert!(task_eligible(tool), "{tool}");
+        }
+        assert!(!task_eligible("session_list"));
     }
 }

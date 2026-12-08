@@ -8,7 +8,8 @@ from codex_recovery_stand import MCP_META, owner_client, session_tool
 
 
 def automation(client, **arguments):
-    result = client.request("tools/call", {"_meta": MCP_META, "name": "automation",
+    action = arguments.pop("action")
+    result = client.request("tools/call", {"_meta": MCP_META, "name": f"automation_{action}",
                                          "arguments": arguments})
     return result["structuredContent"]
 

@@ -80,8 +80,8 @@ print(json.dumps({"ok": True, "session_id": flags[2]}))
         child, failed = seed(CHILD)
         with stand.owner_client(owner, profile, env) as provision:
             def register():
-                result = provision.request("tools/call", {"_meta": stand.MCP_META, "name": "session",
-                    "arguments": dict(action="register", instance_ref=stand.INSTANCE,
+                result = provision.request("tools/call", {"_meta": stand.MCP_META, "name": "session_register",
+                    "arguments": dict(instance_ref=stand.INSTANCE,
                                       native_session_id=child, request_key=f"register-{child}")})
                 value = result["structuredContent"]
                 if value.get("code") == "authority_busy" and value.get("effect") == "none":

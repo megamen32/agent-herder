@@ -132,7 +132,7 @@ export async function executeInstalledBrowserSmoke(
   const receipt = (prefix: string, raw: unknown) => persist(String(++sequence).padStart(4, '0') + '-' + prefix + '.json', raw);
   async function effect(harness: Harness, tool: string, args: Json) {
     const lane = report.lanes[harness];
-    if (tool === 'create' || tool === 'deliver') report.model_effects = 'SUBMITTED_OR_UNKNOWN';
+    if (tool === 'session_create' || tool === 'deliver_message') report.model_effects = 'SUBMITTED_OR_UNKNOWN';
     const item: Json = {tool, request_key: args.request_key, arguments_sha256: sha(JSON.stringify(args)), outcome: 'UNKNOWN'};
     lane.effects.push(item); await save();
     try {
@@ -174,7 +174,7 @@ export async function executeInstalledBrowserSmoke(
   async function readTurns(harness: Harness, pairs: Array<{prompt: string; token: string}>) {
     const lane = report.lanes[harness], end = now() + deadlineMs;
     while (now() < end) {
-      const raw = await bindings.core.callTool('session', {action: 'messages', session_ref: lane.core_session_ref});
+      const raw = await bindings.core.callTool('session_messages', {session_ref: lane.core_session_ref});
       const rows = messages(raw);
       if (pairs.every(p => rows.some(([role, text]) => role === 'user' && text === p.prompt)
           && rows.some(([role, text]) => role === 'assistant' && text === p.token))) {
@@ -188,7 +188,7 @@ export async function executeInstalledBrowserSmoke(
     const lane = report.lanes[harness], config = fixture.lanes[harness], seen = new Set<string>();
     let cursor: string | undefined;
     for (let page = 0; page < 50; page++) {
-      const value = content(await bindings.core.callTool('sessions', {action: 'list', instance_ref: config.instance_ref, ...(cursor ? {cursor} : {})}));
+      const value = content(await bindings.core.callTool('session_list', {instance_ref: config.instance_ref, ...(cursor ? {cursor} : {})}));
       if (value.scope !== 'authorized_registered_sessions' || value.complete !== true || !Array.isArray(value.sessions)) fail('registered_session_read_incomplete');
       const rows = value.sessions.filter((s: any) => s?.session_ref === lane.core_session_ref);
       if (rows.length > 1) fail('duplicate_native_binding');
@@ -397,9 +397,9 @@ export async function executeInstalledBrowserSmoke(
           const prompt = 'Reply with exactly this token and nothing else: ' + token;
           pairs.push({prompt, token}); lane.canary_turns = pairs; await save();
           const args = turn === 0
-            ? {action: 'create', instance_ref: config.instance_ref, ...(config.project_ref ? {project_ref: config.project_ref} : {}), prompt, request_key: request.run_id + '-' + harness + '-create'}
-            : {action: 'session', session_ref: lane.core_session_ref, message: prompt, mode: 'queue', request_key: request.run_id + '-' + harness + '-continue'};
-          await waitTask(harness, await effect(harness, turn === 0 ? 'create' : 'deliver', args));
+            ? {instance_ref: config.instance_ref, ...(config.project_ref ? {project_ref: config.project_ref} : {}), prompt, request_key: request.run_id + '-' + harness + '-create'}
+            : {session_ref: lane.core_session_ref, message: prompt, mode: 'queue', request_key: request.run_id + '-' + harness + '-continue'};
+          await waitTask(harness, await effect(harness, turn === 0 ? 'session_create' : 'deliver_message', args));
           if (!lane.core_session_ref) fail('created_session_reference_missing');
           await readTurns(harness, pairs); await findNative(harness);
           if (turn === 0) lane.checks.create = lane.checks.reply = 'PASS';
@@ -420,13 +420,13 @@ export async function executeInstalledBrowserSmoke(
             await cleanupOwnedCanary(binding, {
               read: () => provider.readOwnedState(binding, {pairs}),
               hold: async () => {
-                const held = content(await effect(harness, 'stop', {action: 'stop', session_ref: lane.core_session_ref,
+                const held = content(await effect(harness, 'session_stop', {session_ref: lane.core_session_ref,
                   request_key: request.run_id + '-' + harness + '-cleanup-hold'}));
                 if (held.session_ref !== lane.core_session_ref || held.hold !== 'active') fail('owned_cleanup_hold_unconfirmed');
               },
               cancel: guard => provider.cancelOwned(binding, guard, {pairs}),
               archive: async () => {
-                const archive = await effect(harness, 'session', {action: 'archive', session_ref: lane.core_session_ref,
+                const archive = await effect(harness, 'session_archive', {session_ref: lane.core_session_ref,
                   request_key: request.run_id + '-' + harness + '-archive'});
                 if (content(archive).archived !== true) fail('owned_cleanup_unconfirmed');
               },

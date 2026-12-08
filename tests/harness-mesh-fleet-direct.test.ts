@@ -447,6 +447,14 @@ exec(compile(source,'fleet-direct-bridge','exec'))`;
   expect(state.spawns).toHaveLength(0);
  });
 
+ it('allows legacy ordinary delivery without sender attribution', async () => {
+  const t = transport();
+  const args = {hostId:peer.hostId,sessionId:'native-session',harness:'codex',inputId:'input-once',message:'fixture',activation:'always',serviceTier:'fast'};
+  await t.call(target,'deliver',args);
+  expect(state.spawns.some(call => call.body.params?.name === 'deliver')).toBe(true);
+  await expect(t.call(target,'deliver',{...args,sender:{hostId:'forged'}})).rejects.toThrow('direct_sender_host_mismatch');
+ });
+
  it('keeps the 16 KiB limit for ordinary and compatibility calls on both ends', async () => {
   const t = transport();
   const args = {label:''};

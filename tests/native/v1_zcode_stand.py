@@ -226,8 +226,8 @@ def run_public(args, manifest, protected, project, home, runtime, server_root, p
     client = RpcProcess(manifest['core'], profile, dict(os.environ))
     try:
         tools = client.preflight()
-        models = rpc_tool(client, 'discover', {'action':'models', 'instance_ref':instance})
-        projects = rpc_tool(client, 'discover', {'action':'projects', 'instance_ref':instance})
+        models = rpc_tool(client, 'discover_models', {'instance_ref':instance})
+        projects = rpc_tool(client, 'discover_projects', {'instance_ref':instance})
         persist_evidence(protected / 'zcode-v1-receipt.json', {'phase':'read_only', 'models':models,
                             'projects':projects, 'session_mutations':0, 'project_saves':1, 'manifest_sha256':args.manifest_sha256})
         print(json.dumps({'models':models, 'projects':projects}, ensure_ascii=False), flush=True)
@@ -326,7 +326,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
                 'model_before':stats(), 'manifest_sha256':manifest_sha256, 'tools':tools}
     persist_evidence(evidence_path, evidence)
     try:
-        created = rpc_tool(client, 'create', {'action':'create', 'instance_ref':instance,
+        created = rpc_tool(client, 'session_create', {'instance_ref':instance,
                            'prompt':marker, 'request_key':request_key})
         evidence.update(phase='create_response', create_response=created)
         persist_evidence(evidence_path, evidence)
@@ -360,7 +360,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
         persist_evidence(evidence_path, evidence)
         deadline = time.monotonic()+45
         while time.monotonic() < deadline:
-            messages = rpc_tool(client, 'session', {'action':'messages', 'session_ref':session})
+            messages = rpc_tool(client, 'session_messages', {'session_ref':session})
             if ('user', marker) in message_texts(messages) and ('assistant', 'HERDER_TEST_MODEL_OK') in message_texts(messages):
                 break
             time.sleep(.5)
@@ -374,7 +374,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
         second_key = 'zcode-v1-second-' + tag
         evidence.update(phase='before_second_send', second_marker=second_marker, second_key=second_key, result='UNKNOWN')
         persist_evidence(evidence_path, evidence)
-        second = rpc_tool(client, 'deliver', {'action':'session', 'session_ref':session,
+        second = rpc_tool(client, 'deliver_message', {'session_ref':session,
                           'message':second_marker, 'mode':'queue', 'request_key':second_key})
         evidence.update(phase='second_response', second_response=second)
         persist_evidence(evidence_path, evidence)
@@ -388,7 +388,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
             raise RuntimeError('second delivery not confirmed; do not replay')
         deadline=time.monotonic()+45
         while time.monotonic()<deadline:
-            messages=rpc_tool(client,'session',{'action':'messages','session_ref':session})
+            messages=rpc_tool(client,'session_messages',{'session_ref':session})
             records=messages.get('structuredContent',{}).get('page',{}).get('messages',[])
             if (any(r.get('role')=='user' and r.get('text')==marker for r in records)
                 and any(r.get('role')=='user' and r.get('text')==second_marker for r in records)
@@ -399,11 +399,11 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
             raise RuntimeError('second native answer not confirmed; do not replay')
         evidence.update(phase='both_read', messages=messages, second_outcome=outcome, model_after=stats())
         persist_evidence(evidence_path,evidence)
-        for name,arguments in [('export',{'action':'export','session_ref':session,'format':'native','inline':True}),
-                               ('search',{'action':'search','query':marker}),
-                               ('discover',{'action':'projects','instance_ref':instance})]:
+        for name,report_key,arguments in [('session_export','export',{'session_ref':session,'format':'native','inline':True}),
+                                          ('search_sessions','search',{'query':marker}),
+                                          ('discover_projects','discover',{'instance_ref':instance})]:
             result=rpc_tool(client,name,arguments)
-            evidence[name]=result
+            evidence[report_key]=result
             persist_evidence(evidence_path,evidence)
         exported=evidence['export'].get('structuredContent', {})
         decoded=base64.b64decode(exported.get('bytes_base64',''), validate=True).decode()
@@ -421,7 +421,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
         reopened=RpcProcess(core, profile, dict(os.environ))
         try:
             reopened.preflight()
-            after=rpc_tool(reopened,'session',{'action':'messages','session_ref':session})
+            after=rpc_tool(reopened,'session_messages',{'session_ref':session})
             rows=after.get('structuredContent',{}).get('page',{}).get('messages',[])
             if (not any(r.get('role')=='user' and r.get('text')==marker for r in rows)
                     or not any(r.get('role')=='user' and r.get('text')==second_marker for r in rows)
@@ -431,7 +431,7 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
                             archive_attempted=True,archive_key=request_key+'-archive',
                             archive={'effect':'unknown'})
             persist_evidence(evidence_path,evidence)
-            cleanup=rpc_tool(reopened,'session',{'action':'archive','session_ref':session,
+            cleanup=rpc_tool(reopened,'session_archive',{'session_ref':session,
                              'request_key':evidence['archive_key']})
             evidence['archive']=cleanup
             persist_evidence(evidence_path,evidence)

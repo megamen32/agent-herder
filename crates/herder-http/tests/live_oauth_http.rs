@@ -248,14 +248,14 @@ async fn real_store_http_recent_and_revoke_same_http_connection() {
     });
     let http_client = reqwest::Client::builder().http1_only().build().unwrap();
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"test","version":"1"},"caller":"forged"});
-    let recent = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"recent","session_ref":"target-a"}}});
+    let recent = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"session_recent","arguments":{"session_ref":"target-a"}}});
     let response = http_client
         .post(&url)
         .bearer_auth(&token)
         .header("accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "session")
+        .header("Mcp-Name", "session_recent")
         .json(&recent)
         .send()
         .await
@@ -280,14 +280,14 @@ async fn real_store_http_recent_and_revoke_same_http_connection() {
         "{body}"
     );
     assert_eq!(body["result"]["structuredContent"]["user"], Value::Null);
-    let foreign = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"recent","session_ref":"other-target"}}});
+    let foreign = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_recent","arguments":{"session_ref":"other-target"}}});
     let denied = http_client
         .post(&url)
         .bearer_auth(&token)
         .header("accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "session")
+        .header("Mcp-Name", "session_recent")
         .json(&foreign)
         .send()
         .await
@@ -311,7 +311,7 @@ async fn real_store_http_recent_and_revoke_same_http_connection() {
         .header("accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "session")
+        .header("Mcp-Name", "session_recent")
         .json(&recent)
         .send()
         .await
@@ -333,7 +333,7 @@ async fn real_store_http_recent_and_revoke_same_http_connection() {
         .header("accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "session")
+        .header("Mcp-Name", "session_recent")
         .json(&recent)
         .send()
         .await;
@@ -361,7 +361,7 @@ async fn real_store_http_recent_and_revoke_same_http_connection() {
         .header("accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "session")
+        .header("Mcp-Name", "session_recent")
         .json(&recent)
         .send()
         .await

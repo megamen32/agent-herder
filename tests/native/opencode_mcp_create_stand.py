@@ -319,12 +319,12 @@ def main(argv=None):
 
         core = RpcProcess(args.core, profile_path, env)
         core.preflight()
-        read = rpc_tool(core, "session", {"action": "messages", "session_ref": receipt["session_ref"]})
+        read = rpc_tool(core, "session_messages", {"session_ref": receipt["session_ref"]})
         read_text = json.dumps(read)
         if CREATE_PROMPT not in read_text or ANSWER not in read_text:
             raise RuntimeError("readback after OpenCode restart lacks exact prompt/answer")
-        native_read = rpc_tool(core, "session", {
-            "action": "messages", "session_ref": receipt["native_session_id"]
+        native_read = rpc_tool(core, "session_messages", {
+            "session_ref": receipt["native_session_id"]
         })
         native_payload = (native_read.get("structuredContent", native_read)
                           if isinstance(native_read, dict) else native_read)
@@ -338,7 +338,7 @@ def main(argv=None):
         counts_before = receipt["counts"]
         if database_receipt(Path(seed["database"]))["counts"] != counts_before:
             raise RuntimeError("native session readback changed durable rows")
-        replay = rpc_tool(core, "create", {"action": "create", "instance_ref": INSTANCE,
+        replay = rpc_tool(core, "session_create", {"instance_ref": INSTANCE,
                                              "prompt": CREATE_PROMPT,
                                              "request_key": CREATE_REQUEST_KEY})
         replay_text = json.dumps(replay)
@@ -347,7 +347,7 @@ def main(argv=None):
         counts_replay = database_receipt(Path(seed["database"]))["counts"]
         if counts_replay != counts_before:
             raise RuntimeError(f"same-key replay created new durable rows: {counts_before} -> {counts_replay}")
-        conflict = rpc_tool(core, "create", {"action": "create", "instance_ref": INSTANCE,
+        conflict = rpc_tool(core, "session_create", {"instance_ref": INSTANCE,
                                                "prompt": CREATE_PROMPT + "-changed",
                                                "request_key": CREATE_REQUEST_KEY})
         conflict_task = conflict.get("taskId") if isinstance(conflict, dict) else None

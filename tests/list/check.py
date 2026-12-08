@@ -36,12 +36,12 @@ print('production list API: same names isolated; offline != empty != missing; ev
 
 if len(sys.argv) > 2:
     # Check the actual public boundary independently; never substitute this
-    # unsupported response for successful list consumption.
+    # disconnected response for successful list consumption.
     meta = {'io.modelcontextprotocol/protocolVersion': '2026-07-28',
             'io.modelcontextprotocol/clientCapabilities': {},
             'io.modelcontextprotocol/clientInfo': {'name': 'list-coverage-check', 'version': '1'}}
     request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
-        '_meta': meta, 'name': 'sessions', 'arguments': {'action': 'list'}}}
+        '_meta': meta, 'name': 'session_list', 'arguments': {}}}
     with subprocess.Popen([sys.argv[2]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True) as server:
         server.stdin.write(json.dumps(request) + '\n')
@@ -54,4 +54,4 @@ if len(sys.argv) > 2:
         assert response['result']['structuredContent']['effect'] == 'none'
         server.stdin.close()
         assert server.wait(timeout=10) == 0
-    print('public MCP sessions/list: unsupported, effect=none; no native consumer proof')
+    print('public MCP session_list: unsupported, effect=none; no native consumer proof')
