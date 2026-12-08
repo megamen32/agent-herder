@@ -213,6 +213,8 @@ async fn serve_http<H: ServerHandler + 'static>(
     let middleware_origin = origin.clone();
     let harness = owner.kind.clone();
     let node = owner.node.clone();
+    let caller_harness = harness.clone();
+    let caller_node = node.clone();
     let sender = owner.caller_session.clone();
     let principal = owner.principal.clone();
     let instance = owner.instance.clone();
@@ -288,8 +290,31 @@ async fn serve_http<H: ServerHandler + 'static>(
                     .get_all(header::ORIGIN)
                     .iter()
                     .all(|s| s == middleware_origin.as_str());
+            let caller_harness = caller_harness.clone();
+            let caller_node = caller_node.clone();
             async move {
                 if allowed {
+                    let mut request = request;
+                    if caller_harness == "opencode"
+                        && let Some(session) = request
+                            .headers()
+                            .get("x-opencode-session")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned)
+                        && !session.is_empty()
+                        && session.len() <= 128
+                        && !session.chars().any(char::is_control)
+                    {
+                        request.extensions_mut().insert(
+                            herder::mcp::transport::OpenCodeCallerSession(
+                                herder::mcp::catalog::DeliveryPeer {
+                                    host_id: caller_node.clone(),
+                                    harness: "opencode".into(),
+                                    native_session_id: session,
+                                },
+                            ),
+                        );
+                    }
                     next.run(request).await
                 } else {
                     StatusCode::FORBIDDEN.into_response()
