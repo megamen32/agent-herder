@@ -23,7 +23,8 @@ class ResourceLease:
         request = {"resource": self.resource, "action": action, "session": self.session,
                    "ttl": self.ttl, "now": int(time.time()), "id": self.queue_id}
         result = subprocess.run([self.bridge, "--advisory-queue"], input=json.dumps(request),
-                                text=True, capture_output=True, check=False)
+                                text=True, capture_output=True, check=False,
+                                timeout=max(1, self.ttl // 2))
         if result.returncode or not result.stdout.strip():
             raise RuntimeError("resource_lease_unavailable")
         value = json.loads(result.stdout)
@@ -51,6 +52,6 @@ class ResourceLease:
         while not self._stop.wait(interval):
             try:
                 self._call("renew")
-            except RuntimeError as error:
-                self._failure = error
+            except Exception as error:
+                self._failure = RuntimeError(f"resource_lease_renewal_failed: {error}")
                 return

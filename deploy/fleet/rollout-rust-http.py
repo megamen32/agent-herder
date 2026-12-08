@@ -339,12 +339,14 @@ def main() -> int:
     parser.add_argument("--public-origin")
     parser.add_argument("--auth-config", type=Path,
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
-    parser.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
+    parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
     parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.restart_cmd is None:
+        args.restart_cmd = f"systemctl --user restart {args.unit}"
     if args.resource != args.unit:
         raise ValueError("resource_unit_mismatch")
     if not args.apply:
