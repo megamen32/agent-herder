@@ -4,7 +4,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
+import uuid
 
 
 class ResourceLease:
@@ -12,8 +14,10 @@ class ResourceLease:
         self.resource = resource
         self.bridge = bridge
         self.ttl = ttl
-        self.session = f"agent-herder-rollout:{os.getpid()}"
-        self.queue_id = f"rollout-{os.getpid()}-{time.time_ns()}"
+        self.session = f"agent-herder-rollout:{uuid.uuid4().hex}"
+        self.queue_id = f"rollout-{uuid.uuid4().hex}"
+        self._stop = threading.Event()
+        self._failure: RuntimeError | None = None
 
     def _call(self, action: str) -> dict:
         request = {"resource": self.resource, "action": action, "session": self.session,
@@ -23,14 +27,30 @@ class ResourceLease:
         if result.returncode or not result.stdout.strip():
             raise RuntimeError("resource_lease_unavailable")
         value = json.loads(result.stdout)
-        if value.get("status") != "granted" and action == "acquire":
+        if value.get("status") != "granted" and action in {"acquire", "heartbeat"}:
             raise RuntimeError("resource_busy")
         return value
 
     def __enter__(self):
         self.evidence = self._call("acquire")
+        self._heartbeat = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._heartbeat.start()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None:
-            self._call("release")
+        self._stop.set()
+        self._heartbeat.join(timeout=2)
+        self._call("release")
+
+    def assert_healthy(self) -> None:
+        if self._failure is not None:
+            raise self._failure
+
+    def _heartbeat_loop(self) -> None:
+        interval = max(1, self.ttl // 3)
+        while not self._stop.wait(interval):
+            try:
+                self._call("heartbeat")
+            except RuntimeError as error:
+                self._failure = error
+                return

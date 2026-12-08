@@ -209,6 +209,7 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
 
 
 def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
+    lease.assert_healthy()
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     state = paths(catalog, args.unit)
     old_config = state["config"].read_bytes()
@@ -270,6 +271,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
     if state["config"].read_bytes() != old_config:
         raise ValueError("current_release_changed")
     try:
+        lease.assert_healthy()
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
@@ -279,6 +281,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         subprocess.run(shlex.split(args.restart_cmd), check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
+            lease.assert_healthy()
             generation = active_generation(args.unit, binary)
             if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())), manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
@@ -342,6 +345,8 @@ def main() -> int:
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.resource != args.unit:
+        raise ValueError("resource_unit_mismatch")
     if not args.apply:
         print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
         return 0
