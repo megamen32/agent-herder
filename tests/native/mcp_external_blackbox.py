@@ -441,6 +441,7 @@ class Harness:
         self.sso = FakeSso()
         self.owners = []
         self._protected_parent = None
+        self._protected_holders = []
 
     def protected_root(self, name):
         if self._protected_parent is None:
@@ -449,6 +450,7 @@ class Harness:
             self._protected_parent = parent.resolve()
         holder = self._protected_parent / f"herder-mcp-blackbox-{os.getpid()}-{name}"
         holder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._protected_holders.append(holder)
         protected = holder / "herder-owner-home"
         protected.mkdir(mode=0o700, exist_ok=True)
         return protected
@@ -465,6 +467,8 @@ class Harness:
         self.sso.close()
         if not self.args.keep:
             shutil.rmtree(self.run, ignore_errors=True)
+            for holder in self._protected_holders:
+                shutil.rmtree(holder, ignore_errors=True)
 
 
 # ----------------------------------------------------------------- MCP client
