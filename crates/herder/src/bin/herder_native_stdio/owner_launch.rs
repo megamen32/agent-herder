@@ -573,6 +573,18 @@ struct CodexWorkflowReader {
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
+    fn mutation_finished(&self, native_session_id: &str, request_key: &str) -> bool {
+        if matches!(self.completion(native_session_id, None), Ok(Some(_))) {
+            return true;
+        }
+        let native = self.control.create.native_control();
+        let target = SessionAddress {
+            instance: native.instance().clone(),
+            native_session_id: native_session_id.to_owned(),
+        };
+        native.request_finished(&target, &RequestKey(request_key.to_owned()))
+    }
+
     fn completion(
         &self,
         native_session_id: &str,

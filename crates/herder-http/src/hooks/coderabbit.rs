@@ -12,6 +12,7 @@ const BOT_LOGIN: &str = "coderabbitai[bot]";
 struct Config {
     repo: String,
     repository_id: u64,
+    reply_author_id: u64,
     worktree: PathBuf,
     gate: String,
     token_file: PathBuf,
@@ -41,11 +42,15 @@ impl CodeRabbit {
             .split_once('/')
             .is_some_and(|(owner, repo)| safe_segment(owner) && safe_segment(repo))
             || config.repository_id == 0
+            || !(1..(1 << 53)).contains(&config.reply_author_id)
             || !config.worktree.is_absolute()
+            || !config.worktree.is_dir()
             || !config.token_file.is_absolute()
             || config.gate.trim().is_empty()
         {
-            return Err("invalid CodeRabbit repository, worktree, gate or token file".into());
+            return Err(
+                "invalid CodeRabbit repository, reply author, worktree, gate or token file".into(),
+            );
         }
         let api = "https://api.github.com".to_owned();
         #[cfg(debug_assertions)]
@@ -207,14 +212,8 @@ impl CodeRabbit {
             let comments: Vec<Value> = response.error_for_status()?.json().await?;
             for comment in &comments {
                 let body = comment["body"].as_str().unwrap_or_default();
-                if comment["in_reply_to_id"].as_u64() == Some(comment_id) {
-                    let body = body.trim().to_ascii_lowercase();
-                    if body.starts_with("fixed in ")
-                        || body.starts_with("not fixed:")
-                        || body.contains("addressed in commit")
-                    {
-                        return Ok(None);
-                    }
+                if disposes_finding(comment, comment_id, self.config.reply_author_id) {
+                    return Ok(None);
                 }
                 if comment["id"].as_u64() == Some(comment_id) {
                     outstanding = is_bot(&comment["user"])
@@ -228,6 +227,7 @@ impl CodeRabbit {
                     json!({
                         "repo": self.config.repo, "pr": pr, "branch": branch,
                         "worktree": self.config.worktree, "gate": self.config.gate,
+                        "reply_author_id": self.config.reply_author_id,
                     })
                 }));
             }
@@ -238,6 +238,23 @@ impl CodeRabbit {
 
 fn is_bot(user: &Value) -> bool {
     user["id"].as_u64() == Some(BOT_ID) && user["login"] == BOT_LOGIN && user["type"] == "Bot"
+}
+
+fn disposes_finding(reply: &Value, comment_id: u64, reply_author_id: u64) -> bool {
+    let user = &reply["user"];
+    if reply["in_reply_to_id"].as_u64() != Some(comment_id)
+        || !(is_bot(user) || user["id"].as_u64() == Some(reply_author_id))
+    {
+        return false;
+    }
+    let body = reply["body"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    body.starts_with("fixed in ")
+        || body.starts_with("not fixed:")
+        || body.contains("addressed in commit")
 }
 
 fn safe_branch(branch: &str) -> bool {
@@ -253,4 +270,23 @@ fn safe_branch(branch: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disposition_requires_the_exact_parent_and_a_trusted_author() {
+        let reply =
+            |parent, user| json!({"in_reply_to_id":parent,"user":user,"body":"Fixed in abc"});
+        assert!(!disposes_finding(&reply(31, json!({"id":99})), 31, 53));
+        assert!(!disposes_finding(&reply(32, json!({"id":53})), 31, 53));
+        assert!(disposes_finding(&reply(31, json!({"id":53})), 31, 53));
+        assert!(disposes_finding(
+            &reply(31, json!({"id":BOT_ID,"type":"Bot","login":BOT_LOGIN})),
+            31,
+            53
+        ));
+    }
 }

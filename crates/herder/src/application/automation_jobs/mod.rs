@@ -267,6 +267,25 @@ impl JobRegistry {
         Ok(store.jobs.clone())
     }
 
+    /// Record external completion evidence without reopening the job or changing its terminal time.
+    pub(crate) fn reconcile_metadata(
+        &self,
+        id: &str,
+        reconcile: impl FnOnce(&mut serde_json::Value) -> bool,
+    ) -> io::Result<()> {
+        let (_guard, mut store) = self.load()?;
+        if let Some(metadata) = store
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == id)
+            .and_then(|job| job.metadata.as_mut())
+            && reconcile(metadata)
+        {
+            self.persist(&store)?;
+        }
+        Ok(())
+    }
+
     pub fn cancel(&self, id: &str) -> io::Result<Option<JobRecord>> {
         self.update(id, |job| {
             if !job.state.terminal() {

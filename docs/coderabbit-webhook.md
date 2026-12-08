@@ -34,11 +34,16 @@ webhook dispatch.
    {
      "repo": "megamen32/agent-herder",
      "repository_id": 1298752097,
+     "reply_author_id": 123456789,
      "worktree": "/absolute/path/to/dedicated-repair-worktree",
      "gate": "the reviewed Agent Herder branch validation commands",
      "token_file": "/absolute/path/to/github-pull-requests-read-token"
    }
    ```
+
+   Replace `reply_author_id` with the numeric GitHub ID of the account the
+   workflow uses to post replies (`gh api user --jq .id` as that account).
+   Only that author or the verified CodeRabbit bot can close a finding by reply.
 
 4. In the existing `agent-herder.service` user unit, set
    `AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE` to the webhook secret file and
@@ -47,7 +52,8 @@ webhook dispatch.
    and both environment settings together with the existing
    [server-100 service cutover and rollback procedure](handoff-20261206/RUNBOOK-1.md).
    Record the active binary and previous service drop-in before the cutover;
-   use the existing single `agent-herder.service` restart. Preserve the owner
+   use the existing single `agent-herder.service` restart. Before cutover,
+   drain older manual repair workers on the configured worktree. Preserve the owner
    profiles, loopback listener and MCP OAuth settings. Skip the optional
    `fixture_api` setting: it is only available to debug builds.
 5. In managed HTTPS ingress, route only `POST /hooks/github` on
@@ -60,23 +66,28 @@ webhook dispatch.
    response and the durable `workflow_status` receipt, then check the normal
    gate, review verdict and reply. Do not post a live test comment.
 
-An active repair holds both the PR and configured worktree against competing
+An active repair holds both the PR and configured worktree identity against competing
 `coderabbit-fix` runs. A distinct eligible delivery returns `202` with a
 persistent queued run; it starts after the active repair without redelivery,
 including after a service restart. The workflow rechecks the exact finding
 when it starts and skips it if it is no longer outstanding. A replay returns
 the existing run without repeating its effects. Stopping an activated repair
-cancels automatic runs queued behind it because cancellation does not stop an
-already-started agent. Check the child before explicitly authorizing further
-manual repair.
+cancels automatic runs already queued behind it. A write step is dispatched
+once to one local Codex worker. Stop or workflow failure does not release its
+PR or worktree until the native reader confirms completion or a terminal
+turn for that exact delivery; future findings
+remain queued while that effect is uncertain. Check the worker and delivery
+evidence when completion cannot be confirmed.
 
 ## Roll back
 
 1. Disable the GitHub webhook first and remove the public `/hooks/github`
    forwarding rule added for it. Inspect already-admitted runs and native child
    sessions separately; use `workflow_cancel` on queued automatic runs you do
-   not want to start. Before rolling back the binary, drain or cancel the queue.
-   Removing ingress alone does not cancel queued or active work.
+   not want to start. Before rolling back the binary, use `workflow_status` to
+   verify each requested cancellation is terminal `cancelled`, and verify any
+   already-started write worker has stopped. Removing ingress alone does not
+   cancel work. Never let a previous binary open a store with pending `cancelling`.
 2. Remove `AGENT_HERDER_CODERABBIT_CONFIG_FILE` from the service settings and
    restore the previous secret-file settings. Apply this through the same single
    service cutover; if reverting the binary, restore the previous release and
