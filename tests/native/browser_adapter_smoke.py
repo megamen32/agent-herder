@@ -740,7 +740,8 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
     def start():
         rpc = RpcProcess(bins["herder_native_stdio"], profile_path, private_env(home))
         stack.callback(rpc.close)
-        check({"session", "sessions", "create", "deliver", "stop"} <= set(rpc.preflight()), "owner tools missing")
+        check({"session_register", "session_list", "session_create", "deliver_message", "session_stop"} <=
+              set(rpc.preflight()), "owner tools missing")
         if setup["extension"]:
             check(fixture.call("waitExtension"), "extension did not connect directly to the Rust owner")
         record.setdefault("pids", []).append(rpc.process.pid)
