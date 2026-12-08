@@ -155,8 +155,7 @@ impl ServerHandler for HttpServer {
         if request.and_then(|p| p.cursor).is_some() {
             return Err(ErrorData::invalid_params("unknown cursor", None));
         }
-        let mut result = ListToolsResult::default();
-        result.tools = catalog::discovery()
+        let tools = catalog::discovery()
             .into_iter()
             .map(|d| {
                 let mut tool = Tool::new(
@@ -168,7 +167,7 @@ impl ServerHandler for HttpServer {
                 tool
             })
             .collect();
-        Ok(result)
+        Ok(ListToolsResult::with_all_items(tools))
     }
     async fn call_tool(
         &self,

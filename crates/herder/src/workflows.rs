@@ -24,7 +24,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock, Weak},
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -622,7 +622,7 @@ interface AskStep {
 declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number; effort?: string; schema?: object; schemaRetries?: number }): Promise<T>;
 declare const REVIEW_SCHEMA: object;
 declare function review(options: { path: string; base: string; head: string; files?: string[]; focus: string; acceptance: string; route?: AskStep[]; schema?: object; mode?: "bounded" | "full" }): Promise<{ verdict: "approve" | "request_changes"; findings: Array<{ file: string; line: number; severity: "blocker" | "major" | "minor"; message: string; fix: string }> }>;
-interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
+interface GitDiffFile { path: string; old_path?: string; status: string; additions: number; deletions: number; }
 interface GitDiff { files: GitDiffFile[]; diff: string; truncated: boolean; omitted: string[]; }
 /** Read-only git for one repository on this host. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
@@ -854,6 +854,7 @@ pub struct WorkflowApplication {
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    correction_admissions: Arc<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
@@ -1094,6 +1095,7 @@ impl WorkflowApplication {
             jobs,
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            correction_admissions: Arc::default(),
         })
     }
 
@@ -1119,6 +1121,7 @@ impl WorkflowApplication {
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
+            correction_admissions: Arc::clone(&self.correction_admissions),
         })
     }
 
@@ -1420,6 +1423,21 @@ impl WorkflowApplication {
                 .advance_with_cursor(id, source, journal, completion_cursor)
                 .await;
         });
+    }
+
+    // Serialize correction delivery with STOP for this run, across task clones.
+    fn correction_admission(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut admissions = self
+            .correction_admissions
+            .lock()
+            .expect("workflow admission map is not poisoned");
+        if let Some(lock) = admissions.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        admissions.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        admissions.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     fn is_cancelling(&self, id: &str) -> bool {
@@ -1967,6 +1985,8 @@ impl WorkflowApplication {
                         request_key: ask_delivery_key(id, &call.key, next_attempt),
                         sender: None,
                     });
+                    let admission = self.correction_admission(id);
+                    let _admitted = admission.lock().await;
                     let active = |job: &JobRecord| {
                         job.state == JobState::Waiting
                             && job.result.as_ref().is_some_and(|result| {
@@ -2071,7 +2091,9 @@ impl WorkflowApplication {
                 )
                 .await
                 .unwrap_or(Ok(None)),
-                None => Err("timeout: no answer matched the remote delivery receipt".into()),
+                None => Err(format!(
+                    "outcome_unknown: no answer matched the delivery receipt for session {session_ref:?}, request_key {request_key:?}"
+                )),
             };
             match outcome {
                 Ok(Some(completion)) => {
@@ -2596,18 +2618,17 @@ async fn git_diff_output(
     Ok((stdout, truncated))
 }
 
-fn parse_name_status_z(names: &str) -> Vec<(String, String)> {
+fn parse_name_status_z(names: &str) -> Vec<(&str, &str, Option<&str>)> {
     let mut parts = names.split('\0').filter(|part| !part.is_empty());
     let mut rows = Vec::new();
     while let Some(status) = parts.next() {
-        let path = if status.starts_with(['R', 'C']) {
-            parts.next();
+        let old_path = if status.starts_with(['R', 'C']) {
             parts.next()
         } else {
-            parts.next()
+            None
         };
-        if let Some(path) = path {
-            rows.push((status.to_owned(), path.to_owned()));
+        if let Some(path) = parts.next() {
+            rows.push((status, path, old_path));
         }
     }
     rows
@@ -2781,7 +2802,10 @@ async fn git_diff(
         }
     }
     let name_rows = parse_name_status_z(&names);
-    let files_for_omission: Vec<String> = name_rows.iter().map(|(_, path)| path.clone()).collect();
+    let files_for_omission: Vec<String> = name_rows
+        .iter()
+        .map(|&(_, path, _)| path.to_owned())
+        .collect();
     let truncated = raw_truncated || full_diff.len() > max_bytes;
     let end = if truncated {
         let mut end = max_bytes.min(full_diff.len());
@@ -2794,7 +2818,7 @@ async fn git_diff(
     };
     let diff = &full_diff[..end];
     let mut rows = Vec::new();
-    for ((status, path), stat_line) in name_rows.iter().zip(stats.lines()) {
+    for ((status, path, old_path), stat_line) in name_rows.into_iter().zip(stats.lines()) {
         let stat_parts: Vec<&str> = stat_line.split('\t').collect();
         let additions = stat_parts
             .first()
@@ -2804,12 +2828,16 @@ async fn git_diff(
             .get(1)
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        rows.push(json!({
+        let mut row = json!({
             "path": path,
             "status": status,
             "additions": additions,
             "deletions": deletions,
-        }));
+        });
+        if let Some(old_path) = old_path {
+            row["old_path"] = json!(old_path);
+        }
+        rows.push(row);
     }
     Ok(json!({
         "base_commit": base_commit,
@@ -3248,13 +3276,16 @@ impl ApplicationPort for WorkflowApplication {
                     .flatten()
                     .map(|job| CallToolResult::structured(json!({"run": job})))
                     .or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => self
-                    .jobs
-                    .cancel(&run_id)
-                    .ok()
-                    .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": job})))
-                    .or(Some(Self::error("workflow_run_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
+                    let admission = self.correction_admission(&run_id);
+                    let _admitted = admission.lock().await;
+                    self.jobs
+                        .cancel(&run_id)
+                        .ok()
+                        .flatten()
+                        .map(|job| CallToolResult::structured(json!({"run": job})))
+                        .or(Some(Self::error("workflow_run_not_found")))
+                }
                 catalog::Request::Workflow(catalog::Workflow::Trigger { event, .. }) => {
                     match self.trigger_event(&event) {
                         Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))),
@@ -3346,6 +3377,7 @@ const ask = async (prompt, options = {}, validate) => {
         if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
         return value;
       } catch (error) {
+        if (typeof error === "string" && error.startsWith("outcome_unknown:")) throw new Error(error);
         errors.push(`${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}#${attempt}: ${error && error.message ? error.message : String(error)}`);
         if (attempt < tries && backoffMs > 0) await sleep(backoffMs * attempt);
       }
@@ -3449,7 +3481,8 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
   if (!diff.base_commit || !diff.head_commit) throw new Error("split review requires resolved commit IDs");
   const parts = [];
   for (const file of diff.files) {
-    const part = await git({ op: "diff", path, base: diff.base_commit, head: diff.head_commit, files: [file.path], max_bytes: 120000, full: mode === "full" });
+    const paths = file.old_path ? [file.old_path, file.path] : [file.path];
+    const part = await git({ op: "diff", path, base: diff.base_commit, head: diff.head_commit, files: paths, max_bytes: 120000, full: mode === "full" });
     parts.push({ files: [file], diff: part.diff, truncated: part.truncated });
   }
   return mergeReviews(await Promise.all(parts.map(askOne)));
@@ -4532,27 +4565,9 @@ mod tests {
         assert_eq!(creates, vec![json!("gpt-6.1-terra"), json!("gpt-6.2-sol")]);
     }
 
-    #[tokio::test]
-    async fn schema_correction_does_not_reopen_a_cancelling_workflow() {
-        let directory = tempfile::tempdir().unwrap();
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
-        let application = Arc::new(
-            WorkflowApplication::open(&directory.path().join("owner.db"))
-                .unwrap()
-                .with_host(WorkflowHost {
-                    identity: principal(),
-                    create: child.clone(),
-                    create_resolver: None,
-                    deliver: child,
-                    mcp: None,
-                    callback: None,
-                    reader: Arc::new(NoCompletion),
-                    instance_ref: "test-instance".into(),
-                    cwd: directory.path().to_string_lossy().into_owned(),
-                    reads: OnceLock::new(),
-                }),
-        );
+    fn waiting_for_schema_correction(
+        application: &WorkflowApplication,
+    ) -> (JobRecord, PendingCall, Value) {
         let call = PendingCall {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
@@ -4578,7 +4593,28 @@ mod tests {
                 job.state = JobState::Waiting;
             })
             .unwrap();
-        application.jobs.cancel(&job.id).unwrap();
+        (job, call, dispatch)
+    }
+
+    #[tokio::test]
+    async fn schema_correction_does_not_reopen_a_cancelling_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let application = hosted(
+            directory.path(),
+            Arc::new(RecordingChild(Arc::clone(&requests))),
+        );
+        let (job, call, dispatch) = waiting_for_schema_correction(&application);
+        application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Cancel {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
         application
             .settle_agent_answer(
                 &job.id,
@@ -4594,6 +4630,68 @@ mod tests {
             )
             .await;
         assert!(requests.lock().unwrap().is_empty());
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+    }
+
+    #[tokio::test]
+    async fn review_fix_stop_waits_for_correction_delivery_admission() {
+        struct PausedDelivery(tokio::sync::Notify, AtomicUsize);
+        impl ApplicationPort for PausedDelivery {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                _: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    self.0.notified().await;
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                    Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(PausedDelivery(
+            tokio::sync::Notify::new(),
+            AtomicUsize::new(0),
+        ));
+        let application = hosted(directory.path(), child.clone());
+        let (job, call, dispatch) = waiting_for_schema_correction(&application);
+        let journal = Journal::new();
+        let completion = WorkflowCompletion {
+            message_id: "answer-1".into(),
+            text: r#"{"wrong":true}"#.into(),
+        };
+        let correction_task = application.clone_for_task();
+        let mut correction = std::pin::pin!(correction_task.settle_agent_answer(
+            &job.id,
+            "source",
+            &journal,
+            &call,
+            &dispatch,
+            &completion,
+            application.host.as_ref().unwrap().clone(),
+        ));
+        assert!(futures_util::poll!(&mut correction).is_pending());
+        assert_eq!(child.1.load(Ordering::SeqCst), 0);
+        let identity = principal();
+        let mut stop = application.call(
+            &identity,
+            catalog::Request::Workflow(catalog::Workflow::Cancel {
+                instance_ref: None,
+                run_id: job.id.clone(),
+            }),
+        );
+        assert!(
+            futures_util::poll!(&mut stop).is_pending(),
+            "STOP passed a correction still being admitted"
+        );
+        child.0.notify_one();
+        correction.await;
+        assert!(stop.await.is_some());
+        assert_eq!(child.1.load(Ordering::SeqCst), 1);
         assert_eq!(
             application.jobs.get(&job.id).unwrap().unwrap().state,
             JobState::Cancelling
@@ -6100,6 +6198,77 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn review_fix_split_rename_only_includes_the_edited_line() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .current_dir(repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "git {args:?}: {result:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let lines = (1..=20)
+            .map(|line| format!("unchanged line {line}\n"))
+            .collect::<String>();
+        std::fs::write(repo.join("old.txt"), &lines).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        git(&["switch", "-qc", "feature"]);
+        git(&["mv", "old.txt", "new.txt"]);
+        std::fs::write(
+            repo.join("new.txt"),
+            lines.replace("line 10", "line edited"),
+        )
+        .unwrap();
+        git(&["commit", "-qam", "rename and edit"]);
+        let report = git_diff(repo.to_str().unwrap(), "main", "feature", None, 1, false)
+            .await
+            .unwrap();
+        assert_eq!(report["truncated"], true);
+        let journal = Journal::from([(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        )]);
+        let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'feature' }); }";
+        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
+            panic!("expected split diff");
+        };
+        let args = &pending[0].args;
+        let part = git_diff(
+            repo.to_str().unwrap(),
+            args["base"].as_str().unwrap(),
+            args["head"].as_str().unwrap(),
+            Some(serde_json::from_value(args["files"].clone()).unwrap()),
+            120000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(part["files"][0]["additions"], 1, "{part}");
+        assert_eq!(part["files"][0]["deletions"], 1, "{part}");
+        assert!(
+            part["diff"]
+                .as_str()
+                .unwrap()
+                .contains("+unchanged line edited")
+        );
+    }
+
     #[test]
     fn split_review_uses_the_initial_commits() {
         let journal = Journal::from([(
@@ -6359,6 +6528,77 @@ mod tests {
             read_remote_answer(&RemoteFixture(true), &principal(), "child", &key).await,
             Ok(Some(WorkflowCompletion { message_id: "second".into(), text: "fixed".into() }))
         );
+    }
+
+    #[tokio::test]
+    async fn review_fix_unresolved_remote_receipt_never_advances_ask_route() {
+        struct MissingReceipt(Mutex<Vec<String>>);
+        impl ApplicationPort for MissingReceipt {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let catalog::Request::Deliver(catalog::Deliver::Receipt {
+                        session_ref,
+                        request_key,
+                    }) = request
+                    else {
+                        panic!("only the existing receipt may be read");
+                    };
+                    assert_eq!(session_ref, "child");
+                    self.0.lock().unwrap().push(request_key);
+                    Some(CallToolResult::structured(json!({"found":false})))
+                })
+            }
+        }
+        let remote = Arc::new(MissingReceipt(Mutex::new(Vec::new())));
+        assert!(attach_fleet(remote.clone()));
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let source = "async function main() { return await ask('question', { retries: 1, route: [{ timeoutMs: 10000 }, {}] }); }";
+        let StepResult::Suspended(pending) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("expected ask");
+        };
+        let job = application
+            .jobs
+            .start("workflow", "remote-receipt", None)
+            .unwrap();
+        let key = ask_delivery_key(&job.id, &pending[0].key, 1);
+        let mut dispatch = json!({
+            "dispatched": true, "remote": true, "session_ref": "child", "schema_attempts": 1,
+            "dispatched_at": unix_ms(),
+        });
+        let store_waiting = |dispatch: &Value| {
+            application
+                .jobs
+                .update(&job.id, |job| {
+                    job.result = Some(json!({
+                        "source": source, "journal": {}, "pending": pending,
+                        "dispatch": {&pending[0].key: dispatch}
+                    }));
+                    job.state = JobState::Waiting;
+                })
+                .unwrap();
+        };
+        store_waiting(&dispatch);
+        application.tick();
+        tokio::task::yield_now().await;
+        assert_eq!(*remote.0.lock().unwrap(), vec![key.clone()]);
+        dispatch["dispatched_at"] = json!(unix_ms().saturating_sub(10000));
+        store_waiting(&dispatch);
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed, "{done:?}");
+        let error = done.error.as_deref().unwrap_or_default();
+        assert!(
+            error.contains("outcome_unknown") && error.contains(&key),
+            "{done:?}"
+        );
+        assert_eq!(*remote.0.lock().unwrap(), vec![key]);
     }
 
     #[test]
