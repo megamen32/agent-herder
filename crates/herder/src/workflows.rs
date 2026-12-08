@@ -1064,15 +1064,23 @@ impl WorkflowApplication {
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        if legacy_request_key != request_key
-            && let Some(job) = self
+        if legacy_request_key != request_key {
+            let jobs = self
                 .jobs
                 .list()
-                .map_err(|_| "workflow_store_unavailable")?
+                .map_err(|_| "workflow_store_unavailable")?;
+            if let Some(job) = jobs
+                .iter()
+                .find(|job| job.kind == "workflow" && job.request_key == request_key)
+            {
+                return Ok(job.clone());
+            }
+            if let Some(job) = jobs
                 .into_iter()
                 .find(|job| job.kind == "workflow" && job.request_key == legacy_request_key)
-        {
-            return Ok(job);
+            {
+                return Ok(job);
+            }
         }
         let (job, created) = self
             .jobs
@@ -5512,6 +5520,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(retry.id, legacy.id);
+    }
+
+    #[tokio::test]
+    async fn string_workflow_arguments_prefer_exact_run_over_normalized_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let raw = r#"{"first":"decoded"}"#;
+        let string_run = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        let object_run = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                json!({"first":"decoded"}),
+            )
+            .unwrap();
+        assert_ne!(string_run.id, object_run.id);
+        let retry = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(retry.id, string_run.id);
     }
 
     #[test]
