@@ -26,7 +26,8 @@ async function fixture(t, id = null) {
   const page = await context.newPage();
   const url = origin + (id ? '/c/' + id : '/');
   await context.route('**/*', route => route.request().url() === url
-    ? route.fulfill({contentType: 'text/html', body: '<form><textarea id="prompt-textarea"></textarea>' +
+    ? route.fulfill({contentType: 'text/html', body: '<button type="button" data-testid="mode-selector">Chat</button>' +
+        '<form><textarea id="prompt-textarea"></textarea>' +
         '<input type="file" hidden><button type="submit" data-testid="send-button">Send</button></form>'})
     : route.abort('blockedbyclient'));
   await page.goto(url);
@@ -108,6 +109,31 @@ test('first receipt rejects a scripted same-document navigation to an old exact 
   assert.equal(await page.evaluate(() => clicks), 1);
 });
 
+test('new chats pin regular Chat mode before the first send', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => {
+    const mode = document.querySelector('[data-testid="mode-selector"]');
+    mode.textContent = 'Work';
+    mode.onclick = () => {
+      const chat = document.createElement('button');
+      chat.textContent = 'Chat';
+      chat.onclick = () => { mode.textContent = 'Chat'; chat.remove(); };
+      document.body.append(chat);
+    };
+  });
+  assert.deepEqual((await call('baseline')).value, []);
+  assert.equal(await page.locator('[data-testid="mode-selector"]').innerText(), 'Chat');
+});
+
+test('a mode change after baseline refuses the send before click', async t => {
+  const {page, call} = await fixture(t, 'old');
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  await page.locator('[data-testid="mode-selector"]').evaluate(mode => { mode.textContent = 'Work'; });
+  assert.equal((await call('click')).value, false);
+  assert.equal(await page.evaluate(() => clicks), 0);
+});
+
 test('a newly published conversation confirms its own native user ID', async t => {
   const {page, call} = await fixture(t);
   const before = (await call('baseline')).value;
@@ -124,6 +150,25 @@ test('a newly published conversation confirms its own native user ID', async t =
   assert.equal((await call('click')).value, true);
   assert.deepEqual((await call('receipt', {before})).value, {id: 'fresh', messageId: 'new-user'});
   assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('a first-send witness is bound to the same attempt ticket', async t => {
+  const {page, call} = await fixture(t);
+  const args = {ticket: 'attempt-1'};
+  assert.deepEqual((await call('baseline', args)).value, []);
+  assert.equal((await call('fill', {...args, text})).value, true);
+  await page.evaluate(() => {
+    document.querySelector('form').addEventListener('submit', () => {
+      chats.fresh = {conversation_id: 'fresh', messages: [
+        {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}},
+      ]};
+      inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+      history.replaceState({}, '', '/c/fresh');
+    });
+  });
+  assert.equal((await call('click', args)).value, true);
+  assert.equal((await call('witness', {ticket: 'other-attempt'})).value, null);
+  assert.deepEqual((await call('witness', args)).value, {route: 'fresh'});
 });
 
 test('native async status is scoped to the requested chat and a busy signal survives an idle-looking editor', async t => {

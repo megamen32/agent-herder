@@ -78,3 +78,15 @@ it (a child's completion is typed into the ChatGPT chat).
 ## Out of scope here
 - Fast install / enable / disable of Chrome extensions in any profile (owner wants it;
   bezbrowser already has `browser_extensions` + `browser_profiles`) — separate task.
+
+## PR #219 follow-up — 2026-12-08
+
+- Owner: Codex. Proof: commit `172ca899`, focused Rust and Node tests, the local
+  Codex/OpenCode recovery harnesses, and the PR `FIX-219c` comment.
+- Fixed: token permissions, stdio polling errors and session reset, normalized
+  ChatGPT readback, late witness-route recovery, idempotent ChatGPT binding,
+  Zai Unknown-tab retention, and attempt-bound witness tickets.
+- B was not reproduced after comparing the changed recovery paths with
+  `origin/main`; the exact Codex and OpenCode fixtures passed without a behavior
+  change in that path. Mac M1 live smoke stayed skipped because the browser host
+  was offline.

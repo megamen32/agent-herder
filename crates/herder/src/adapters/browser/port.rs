@@ -284,6 +284,16 @@ impl Page {
         }
     }
 
+    pub(super) async fn first_send_route(
+        &mut self,
+        ticket: &str,
+    ) -> Result<Option<String>, RpcError> {
+        match self {
+            Self::ChatGpt(page) => page.first_send_route(ticket).await.map_err(RpcError::from),
+            Self::Zai(_) => Ok(None),
+        }
+    }
+
     pub(super) async fn messages(
         &mut self,
         remote: &str,
@@ -348,6 +358,33 @@ impl Page {
             }
             Self::Zai(_) if recovery.is_some() => Err(BrowserSubmitError::BeforeSend),
             Self::Zai(page) => page.submit_with_attachments(remote, text, files).await,
+        }
+    }
+
+    pub(super) async fn submit_first<F>(
+        &mut self,
+        text: &str,
+        files: &[BrowserAttachment],
+        input: &str,
+        arm_attempt: F,
+    ) -> Result<(String, String), BrowserSubmitError>
+    where
+        F: FnMut(&[String], &str) -> Result<(), BrowserSubmitError>,
+    {
+        match self {
+            Self::ChatGpt(page) => {
+                let mut arm_attempt = arm_attempt;
+                page.submit_guarded_with_attempt(
+                    None,
+                    text,
+                    files,
+                    None,
+                    Some(input),
+                    Some(&mut arm_attempt),
+                )
+                .await
+            }
+            Self::Zai(_) => Err(BrowserSubmitError::BeforeSend),
         }
     }
 
