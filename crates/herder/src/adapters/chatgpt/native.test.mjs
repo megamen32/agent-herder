@@ -125,6 +125,20 @@ test('new chats pin regular Chat mode before the first send', async t => {
   assert.equal(await page.locator('[data-testid="mode-selector"]').innerText(), 'Chat');
 });
 
+test('new chats wait for a delayed mode control before the first send', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').remove();
+    setTimeout(() => {
+      const mode = document.createElement('button');
+      mode.dataset.testid = 'mode-selector';
+      mode.textContent = 'Chat';
+      document.body.prepend(mode);
+    }, 50);
+  });
+  assert.deepEqual((await call('baseline')).value, []);
+});
+
 test('a mode change after baseline refuses the send before click', async t => {
   const {page, call} = await fixture(t, 'old');
   assert.deepEqual((await call('baseline')).value, ['old-user']);

@@ -208,6 +208,17 @@ mod tests {
             "self.release_writer().await;\n                    self.writer = Some((remote, fresh));"
         ));
     }
+
+    #[test]
+    fn message_reads_follow_the_bound_writer_route() {
+        assert!(writer_owns_route(Some("chat"), "chat"));
+        assert!(!writer_owns_route(Some("other"), "chat"));
+        assert!(!writer_owns_route(None, "chat"));
+    }
+}
+
+fn writer_owns_route(writer_route: Option<&str>, remote: &str) -> bool {
+    writer_route == Some(remote)
 }
 
 fn session(
@@ -422,11 +433,11 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         match config.provider.parse_id(id)? {
-            SessionId::Remote(remote) => self.anchor.messages(remote, id, limit).await,
+            SessionId::Remote(remote) => self.messages_for_remote(remote, id, limit).await,
             SessionId::Draft(key) => {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 if let Some(remote) = &draft.remote_id {
-                    return self.anchor.messages(remote, id, limit).await;
+                    return self.messages_for_remote(remote, id, limit).await;
                 }
                 self.anchor.verify_scope(config).await?;
                 match draft.state {
@@ -434,6 +445,20 @@ impl Sessions {
                     _ => Err(RpcError::Unavailable),
                 }
             }
+        }
+    }
+
+    async fn messages_for_remote(
+        &mut self,
+        remote: &str,
+        session: &str,
+        limit: usize,
+    ) -> Result<Value, RpcError> {
+        if writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote) {
+            let (_, page) = self.writer.as_mut().ok_or(RpcError::Unavailable)?;
+            page.messages(remote, session, limit).await
+        } else {
+            self.anchor.messages(remote, session, limit).await
         }
     }
 
