@@ -1057,12 +1057,23 @@ impl WorkflowApplication {
         // Keep retries compatible with runs admitted before string arguments were normalized.
         let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let args = normalize_workflow_args(args);
+        let legacy_request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let blocks = self
             .blocks
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
+        if legacy_request_key != request_key
+            && let Some(job) = self
+                .jobs
+                .list()
+                .map_err(|_| "workflow_store_unavailable")?
+                .into_iter()
+                .find(|job| job.kind == "workflow" && job.request_key == legacy_request_key)
+        {
+            return Ok(job);
+        }
         let (job, created) = self
             .jobs
             .start_new("workflow", request_key, None)
@@ -5473,6 +5484,34 @@ mod tests {
                 digest(Value::String(raw.into()).to_string().as_bytes())
             )
         );
+        let retry = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(retry.id, job.id);
+    }
+
+    #[test]
+    fn string_workflow_arguments_reuse_a_legacy_normalized_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let raw = r#"{"first":"decoded"}"#;
+        let legacy_key = format!(
+            "workflow-name:{}",
+            digest(json!({"first":"decoded"}).to_string().as_bytes())
+        );
+        let legacy = application.jobs.start("workflow", legacy_key, None).unwrap();
+        let retry = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(retry.id, legacy.id);
     }
 
     #[test]
