@@ -121,7 +121,11 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return null;
   };
   const ensureChatMode = async pin => {
-    const current = modeName();
+    let current = null;
+    for (let i = 0; i < 120 && !current; ++i) {
+      current = modeName();
+      if (!current) await pause(100);
+    }
     if (current === 'chat') return true;
     if (current !== 'work' || !pin) return false;
     const control = modeControl();

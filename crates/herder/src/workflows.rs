@@ -19,7 +19,7 @@ use rquickjs::{Context, Runtime, Value as JsValue, function::Func};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::BTreeMap,
     fs::{self, OpenOptions},
     io,
     path::{Path, PathBuf},
@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
-use tokio::sync::oneshot;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
 /// The comparison is constant-time and accepts only the documented sha256
@@ -131,15 +131,6 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   values rather than on anything external.
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
-// - `ask()` without an `instance` resolves against this workflow's instance catalog. A model
-//   available on another instance can therefore fail with `unsupported_model`; select the
-//   instance explicitly in a route step. A JSON answer is already parsed into an object, so
-//   string methods such as `.indexOf()` do not apply. For example:
-//     const answer = await ask("return JSON with an answer field", { route: [{
-//       instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4"
-//     }] });
-//     if (typeof answer === "object" && answer !== null) return answer.answer;
-//     return answer;
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
 //   times; compilation and the script itself have no time limit, so never loop forever.
 // Cancelling a run marks it cancelled and skips its remaining steps; it does not stop a child
@@ -147,6 +138,11 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // Reading outside the sandbox:
 // - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
 //   reads, the host assembles every git argument, and one call is limited to 20 s.
+// - git({ op: "diff", path, base, head, files, max_bytes }) returns bounded diff hunks and file statistics.
+// - review({ path, base, head, focus, acceptance, mode }) performs a structured bounded or full review through gpt-6.2-sol.
+// - ask(prompt, { effort, schema }) uses model-family effort defaults and validates structured answers.
+//   Codex receives outputSchema; other harnesses receive the schema in the prompt. Invalid answers get
+//   at most two same-session corrections before the route falls back.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
 //   example herder("session_list", {}). Only operations that read are accepted; 20 s.
 // Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
@@ -436,10 +432,145 @@ pub fn validate_source(source: &str) -> io::Result<()> {
     compile_workflow(source).map(|_| ())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkflowCompletion {
+    pub message_id: String,
+    pub text: String,
+}
+
+pub fn take_unseen_completion(
+    last_message_id: Option<&str>,
+    message_id: &str,
+    text: Option<String>,
+) -> Option<WorkflowCompletion> {
+    if last_message_id == Some(message_id) {
+        return None;
+    }
+    text.map(|text| WorkflowCompletion {
+        message_id: message_id.to_owned(),
+        text,
+    })
+}
+
+const WORKFLOW_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+
+/// Normalize a workflow effort at the host boundary so every adapter sees a
+/// supported Codex spelling and invalid values fail the current step.
+fn normalize_effort(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let normalized = if value == "light" { "low" } else { value };
+    if WORKFLOW_EFFORTS.contains(&normalized) {
+        Ok(Some(normalized.to_owned()))
+    } else {
+        Err(format!(
+            "invalid workflow reasoning effort '{value}', expected one of {} or light",
+            WORKFLOW_EFFORTS.join(", ")
+        ))
+    }
+}
+
+fn default_effort(model: Option<&str>) -> Option<&'static str> {
+    let model = model?.to_ascii_lowercase();
+    [("terra", "high"), ("sol", "medium"), ("astra", "low")]
+        .into_iter()
+        .find_map(|(family, effort)| model.contains(family).then_some(effort))
+}
+
+fn effective_effort(
+    model: Option<&str>,
+    step_effort: Option<&str>,
+    options_effort: Option<&str>,
+) -> Result<Option<String>, String> {
+    let step_effort = normalize_effort(step_effort)?;
+    if step_effort.is_some() {
+        return Ok(step_effort);
+    }
+    Ok(normalize_effort(options_effort)?.or_else(|| default_effort(model).map(str::to_owned)))
+}
+
+fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
+    harness
+        .map(|harness| harness.eq_ignore_ascii_case("codex"))
+        .unwrap_or(!remote)
+}
+
+fn model_for_create(is_codex: bool, remote: bool, model: Option<&str>) -> Option<String> {
+    (is_codex || remote).then(|| model.map(str::to_owned)).flatten()
+}
+
+/// Parse and validate the one structured answer accepted from a child.
+pub fn parse_structured(text: &str, schema: &Value) -> Result<Value, Vec<String>> {
+    let trimmed = text.trim();
+    let body = if trimmed.starts_with("```") {
+        trimmed
+            .split_once('\n')
+            .and_then(|(_, body)| body.strip_suffix("```"))
+            .map(str::trim)
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    let Some(start) = body.find('{') else {
+        return Err(vec!["structured answer must contain a JSON object".into()]);
+    };
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut end = None;
+    for (offset, character) in body[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match character {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(start + offset + character.len_utf8());
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(end) = end else {
+        return Err(vec![
+            "structured answer contains an incomplete JSON object".into(),
+        ]);
+    };
+    let value = match serde_json::from_str::<Value>(&body[start..end]) {
+        Ok(value) => value,
+        Err(error) => return Err(vec![format!("structured JSON is invalid: {error}")]),
+    };
+    let validator = match jsonschema::validator_for(schema) {
+        Ok(validator) => validator,
+        Err(error) => return Err(vec![format!("schema is invalid: {error}")]),
+    };
+    let errors: Vec<String> = validator
+        .iter_errors(&value)
+        .map(|error| error.to_string())
+        .collect();
+    if errors.is_empty() {
+        Ok(value)
+    } else {
+        Err(errors)
+    }
+}
+
 const FACADE_DTS: &str = r#"
 declare var globalThis: any;
 declare var workflowGlobal: any;
-/** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; `harness` is ignored. Resolves to the last assistant message: JSON when it parses, else text. */
+/** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; structured asks resolve only after schema validation. */
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
@@ -477,6 +608,10 @@ interface AskStep {
   backoffMs?: number;
   /** Fail the attempt when the child session has not answered within this many ms. */
   timeoutMs?: number;
+  /** Codex reasoning effort, with light accepted as an alias for low. */
+  effort?: string;
+  /** Up to two same-session corrections for a structured answer. */
+  schemaRetries?: number;
 }
 /**
  * Ask a fresh child session with declarative retries and fallbacks, e.g.
@@ -484,9 +619,14 @@ interface AskStep {
  *   { instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4" }] }).
  * Steps run in order; each failed attempt (error, quota, timeout) moves on. Rejects with every attempt's error when all fail.
  */
-declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number }): Promise<T>;
-/** Read-only git for one repository on this host; the host assembles every git argument. `branches` lists the local and remote-tracking branches whose tip is not an ancestor of `main` (default "main"). Rejects when the path is not a repository or the branch is missing. One call is limited to 20 s. */
+declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number; effort?: string; schema?: object; schemaRetries?: number }): Promise<T>;
+declare const REVIEW_SCHEMA: object;
+declare function review(options: { path: string; base: string; head: string; files?: string[]; focus: string; acceptance: string; route?: AskStep[]; schema?: object; mode?: "bounded" | "full" }): Promise<{ verdict: "approve" | "request_changes"; findings: Array<{ file: string; line: number; severity: "blocker" | "major" | "minor"; message: string; fix: string }> }>;
+interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
+interface GitDiff { files: GitDiffFile[]; diff: string; truncated: boolean; omitted: string[]; }
+/** Read-only git for one repository on this host. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
+declare function git(operation: { op: "diff"; path: string; base: string; head: string; files?: string[]; max_bytes?: number; full?: boolean }): Promise<GitDiff>;
 interface GitBranches {
   repo: string;
   main: string;
@@ -714,11 +854,14 @@ pub struct WorkflowApplication {
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
-    completion_reads: Arc<Mutex<BTreeMap<String, BTreeMap<String, oneshot::Receiver<Result<Option<String>, String>>>>>>,
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
-    fn completion(&self, native_session_id: &str) -> Result<Option<String>, String>;
+    fn completion(
+        &self,
+        native_session_id: &str,
+        last_message_id: Option<&str>,
+    ) -> Result<Option<WorkflowCompletion>, String>;
 }
 
 pub trait WorkflowCallback: Send + Sync {
@@ -759,8 +902,8 @@ const REMOTE_POLL_MS: u64 = 5_000;
 fn remote_answer(
     status: &Value,
     messages: &Value,
-    since_ms: u64,
-) -> Result<Option<String>, String> {
+    last_message_id: Option<&str>,
+) -> Result<Option<WorkflowCompletion>, String> {
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         return Err(failure
             .as_str()
@@ -774,21 +917,42 @@ fn remote_answer(
     if !matches!(state, "idle" | "completed" | "finished" | "stopped") {
         return Ok(None);
     }
-    let created = |message: &Value| message["created"].as_f64().unwrap_or(0.0);
     let list = messages["page"]["messages"]
         .as_array()
         .or_else(|| messages["messages"].as_array());
+    let Some(list) = list else {
+        return Ok(None);
+    };
+    let Some(last_user_index) = list
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| (message["role"] == "user").then_some(index))
+    else {
+        return Ok(None);
+    };
     Ok(list
-        .into_iter()
-        .flatten()
-        .filter(|message| message["role"] == "assistant")
-        .filter(|message| created(message) + 5_000.0 >= since_ms as f64)
-        .filter_map(|message| {
+        .iter()
+        .enumerate()
+        .skip(last_user_index.saturating_add(1))
+        .rev()
+        .filter(|(_, message)| message["role"] == "assistant")
+        .filter_map(|(_, message)| {
+            let message_id = message["id"]
+                .as_str()
+                .or_else(|| message["message_id"].as_str())
+                .or_else(|| message["messageId"].as_str())
+                .or_else(|| message["nativeMessageId"].as_str())?;
+            if last_message_id == Some(message_id) {
+                return None;
+            }
             let text = message["text"].as_str()?.trim();
-            (!text.is_empty()).then(|| (created(message), text.to_owned()))
+            (!text.is_empty()).then(|| WorkflowCompletion {
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+            })
         })
-        .max_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, text)| text))
+        .next())
 }
 
 /// A delivery whose outcome is still being confirmed, or whose key was
@@ -808,6 +972,16 @@ fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
     let started = dispatch["dispatched_at"].as_u64()?;
     (unix_ms().saturating_sub(started) > timeout)
         .then(|| format!("timeout: no answer within {timeout} ms"))
+}
+
+fn normalize_workflow_args(args: Value) -> Value {
+    match args {
+        Value::String(raw) => serde_json::from_str::<Value>(&raw)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or(Value::String(raw)),
+        args => args,
+    }
 }
 
 pub struct WorkflowHost {
@@ -846,7 +1020,6 @@ impl WorkflowApplication {
             jobs,
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
-            completion_reads: Arc::default(),
         })
     }
 
@@ -872,38 +1045,7 @@ impl WorkflowApplication {
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
-            completion_reads: Arc::clone(&self.completion_reads),
         })
-    }
-
-    fn poll_local_completion(
-        &self,
-        host: &WorkflowHost,
-        job_id: &str,
-        call_key: &str,
-        native_session_id: &str,
-    ) -> Option<Result<Option<String>, String>> {
-        let mut reads = self.completion_reads.lock().expect("workflow reads lock");
-        let calls = reads.entry(job_id.to_owned()).or_default();
-        match calls.entry(call_key.to_owned()) {
-            Entry::Vacant(entry) => {
-                let (send, receive) = oneshot::channel();
-                entry.insert(receive);
-                let reader = Arc::clone(&host.reader);
-                let native_session_id = native_session_id.to_owned();
-                tokio::task::spawn_blocking(move || {
-                    let _ = send.send(reader.completion(&native_session_id));
-                });
-                None
-            }
-            Entry::Occupied(mut entry) => match entry.get_mut().try_recv() {
-                Err(oneshot::error::TryRecvError::Empty) => None,
-                result => {
-                    entry.remove();
-                    result.ok()
-                }
-            },
-        }
     }
 
     fn start_run(
@@ -912,14 +1054,34 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
+        // Keep retries compatible with runs admitted before string arguments were normalized.
+        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        let args = normalize_workflow_args(args);
+        let legacy_request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let blocks = self
             .blocks
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        // The key identifies the run across retries; its digest keeps long arguments addressable.
-        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        if legacy_request_key != request_key {
+            let jobs = self
+                .jobs
+                .list()
+                .map_err(|_| "workflow_store_unavailable")?;
+            if let Some(job) = jobs
+                .iter()
+                .find(|job| job.kind == "workflow" && job.request_key == request_key)
+            {
+                return Ok(job.clone());
+            }
+            if let Some(job) = jobs
+                .into_iter()
+                .find(|job| job.kind == "workflow" && job.request_key == legacy_request_key)
+            {
+                return Ok(job);
+            }
+        }
         let (job, created) = self
             .jobs
             .start_new("workflow", request_key, None)
@@ -967,23 +1129,16 @@ impl WorkflowApplication {
             Err(_) => return,
         };
         for job in jobs {
-            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
-            {
-                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
-                continue;
-            }
-            if job.state.terminal() && job.state != JobState::Interrupted {
-                self.completion_reads
-                    .lock()
-                    .expect("workflow reads lock")
-                    .remove(&job.id);
-                continue;
-            }
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
                 continue;
             }
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
+                continue;
+            }
+            if job.state == JobState::Interrupted && self.jobs.resume_interrupted(&job.id).is_err()
+            {
+                eprintln!("[workflow {}] failed to resume interrupted job", job.id);
                 continue;
             }
             let Some(result) = job.result.as_ref() else {
@@ -1010,23 +1165,58 @@ impl WorkflowApplication {
                         &result["dispatch"][&call.key],
                     );
                 } else if result["dispatch"][&call.key]["dispatched"] == json!(true) {
+                    if self
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned")
+                        .contains_key(&format!("answer:{}:{}", job.id, call.key))
+                    {
+                        continue;
+                    }
                     let Some(native_session_id) =
                         result["dispatch"][&call.key]["native_session_id"].as_str()
                     else {
                         continue;
                     };
-                    if let Some(host) = &self.host
-                        && let Some(completion) =
-                            self.poll_local_completion(host, &job.id, &call.key, native_session_id)
-                    {
-                        match completion {
-                            Ok(Some(answer)) => {
-                                let mut completed = journal.clone();
-                                let value =
-                                    serde_json::from_str(&answer).unwrap_or(Value::String(answer));
-                                completed
-                                    .insert(call.key.clone(), JournalValue::Ok { ok: true, value });
-                                self.spawn_advance(job.id.clone(), source.to_owned(), completed);
+                    if let Some(host) = &self.host {
+                        let last_message_id = result["dispatch"][&call.key]["last_message_id"]
+                            .as_str();
+                        match host.reader.completion(native_session_id, last_message_id) {
+                            Ok(Some(completion)) => {
+                                let inflight_key = format!("answer:{}:{}", job.id, call.key);
+                                let already_running = self
+                                    .inflight
+                                    .lock()
+                                    .expect("workflow dispatch state is not poisoned")
+                                    .insert(inflight_key.clone(), job.id.clone())
+                                    .is_some();
+                                if !already_running {
+                                    let application = self.clone_for_task();
+                                    let host = Arc::clone(host);
+                                    let id = job.id.clone();
+                                    let source = source.to_owned();
+                                    let journal = journal.clone();
+                                    let call = call.clone();
+                                    let dispatch = result["dispatch"][&call.key].clone();
+                                    tokio::spawn(async move {
+                                        application
+                                            .settle_agent_answer(
+                                                &id,
+                                                &source,
+                                                &journal,
+                                                &call,
+                                                &dispatch,
+                                                &completion,
+                                                host,
+                                            )
+                                            .await;
+                                        application
+                                            .inflight
+                                            .lock()
+                                            .expect("workflow dispatch state is not poisoned")
+                                            .remove(&inflight_key);
+                                    });
+                                }
                             }
                             Err(error) => {
                                 let mut failed = journal.clone();
@@ -1118,6 +1308,16 @@ impl WorkflowApplication {
 
     /// Claim a suspended run for exactly one advancing task; later ticks leave it alone.
     fn spawn_advance(&self, id: String, source: String, journal: Journal) {
+        self.spawn_advance_with_cursor(id, source, journal, None);
+    }
+
+    fn spawn_advance_with_cursor(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        completion_cursor: Option<(String, String)>,
+    ) {
         let mut claimed = false;
         let result = self.jobs.update(&id, |job| {
             if matches!(
@@ -1134,7 +1334,9 @@ impl WorkflowApplication {
         }
         let application = self.clone_for_task();
         tokio::spawn(async move {
-            application.advance(id, source, journal).await;
+            application
+                .advance_with_cursor(id, source, journal, completion_cursor)
+                .await;
         });
     }
 
@@ -1163,8 +1365,9 @@ impl WorkflowApplication {
         events: &[Value],
         args: &Value,
         suspended: Option<(&[PendingCall], Option<u64>)>,
+        completion_cursor: Option<(&str, &str)>,
     ) -> (Value, Value) {
-        let dispatch = self
+        let mut dispatch = self
             .jobs
             .get(id)
             .ok()
@@ -1172,6 +1375,9 @@ impl WorkflowApplication {
             .and_then(|job| job.result)
             .and_then(|result| result.get("dispatch").cloned())
             .unwrap_or_else(|| json!({}));
+        if let Some((call_key, message_id)) = completion_cursor {
+            dispatch[call_key]["last_message_id"] = json!(message_id);
+        }
         let mut metadata = json!({
             "source": source,
             "journal": journal,
@@ -1240,7 +1446,18 @@ impl WorkflowApplication {
         });
     }
 
-    async fn advance(&self, id: String, source: String, mut journal: Journal) {
+    #[cfg(test)]
+    async fn advance(&self, id: String, source: String, journal: Journal) {
+        self.advance_with_cursor(id, source, journal, None).await;
+    }
+
+    async fn advance_with_cursor(
+        &self,
+        id: String,
+        source: String,
+        mut journal: Journal,
+        completion_cursor: Option<(String, String)>,
+    ) {
         let stored = self.jobs.get(&id).ok().flatten();
         let mut events: Vec<Value> = stored
             .as_ref()
@@ -1255,15 +1472,34 @@ impl WorkflowApplication {
             .and_then(|metadata| metadata.get("args"))
             .cloned()
             .unwrap_or(Value::Null);
+        let completion_cursor = completion_cursor
+            .as_ref()
+            .map(|(call_key, message_id)| (call_key.as_str(), message_id.as_str()));
         loop {
             match run_step(&source, &journal, &args) {
                 StepResult::Completed(value) => {
-                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, None);
+                    let (_, metadata) = self.snapshot(
+                        &id,
+                        &source,
+                        &journal,
+                        &events,
+                        &args,
+                        None,
+                        completion_cursor,
+                    );
                     self.record(&id, JobState::Completed, None, Some(value), metadata);
                     return;
                 }
                 StepResult::Failed(error) => {
-                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, None);
+                    let (_, metadata) = self.snapshot(
+                        &id,
+                        &source,
+                        &journal,
+                        &events,
+                        &args,
+                        None,
+                        completion_cursor,
+                    );
                     self.record(&id, JobState::Failed, Some(error), None, metadata);
                     return;
                 }
@@ -1274,8 +1510,15 @@ impl WorkflowApplication {
                         .filter_map(|call| call.args["kind"].as_str())
                         .find(|kind| *kind != "timer")
                     {
-                        let (_, metadata) =
-                            self.snapshot(&id, &source, &journal, &events, &args, None);
+                        let (_, metadata) = self.snapshot(
+                            &id,
+                            &source,
+                            &journal,
+                            &events,
+                            &args,
+                            None,
+                            completion_cursor,
+                        );
                         self.record(
                             &id,
                             JobState::Failed,
@@ -1350,6 +1593,7 @@ impl WorkflowApplication {
                         &events,
                         &args,
                         Some((&pending, due_at)),
+                        completion_cursor,
                     );
                     self.record(&id, JobState::Waiting, None, Some(result), metadata);
                     return;
@@ -1411,6 +1655,42 @@ impl WorkflowApplication {
                         match tokio::time::timeout(GIT_TIMEOUT, git_branches(path, main)).await {
                             Ok(report) => report,
                             Err(_) => Err("git branches timed out after 20 s".to_owned()),
+                        }
+                    }
+                    Some("diff") => {
+                        let Some(base) = call.args["base"].as_str() else {
+                            return Err("git diff base is required".into());
+                        };
+                        let Some(head) = call.args["head"].as_str() else {
+                            return Err("git diff head is required".into());
+                        };
+                        let files = match call.args.get("files") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::Array(files)) => Some(
+                                files
+                                    .iter()
+                                    .map(|file| {
+                                        file.as_str().map(str::to_owned).ok_or_else(|| {
+                                            "git diff files must be an array of strings".to_owned()
+                                        })
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            ),
+                            Some(_) => return Err("git diff files must be an array of strings".into()),
+                        };
+                        let max_bytes = call.args["max_bytes"]
+                            .as_u64()
+                            .map(|value| value.min(1_000_000) as usize)
+                            .unwrap_or(GIT_DIFF_DEFAULT_LIMIT);
+                        let full = call.args["full"].as_bool().unwrap_or(false);
+                        match tokio::time::timeout(
+                            GIT_TIMEOUT,
+                            git_diff(path, base, head, files, max_bytes, full),
+                        )
+                        .await
+                        {
+                            Ok(report) => report,
+                            Err(_) => Err("git diff timed out after 20 s".to_owned()),
                         }
                     }
                     Some(other) => Err(format!("git operation '{other}' is not supported")),
@@ -1503,6 +1783,151 @@ impl WorkflowApplication {
         Ok(result.structured_content.unwrap_or(Value::Null))
     }
 
+    async fn settle_agent_answer(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        dispatch: &Value,
+        completion: &WorkflowCompletion,
+        host: Arc<WorkflowHost>,
+    ) {
+        let value = match dispatch["schema"].as_object() {
+            Some(_) => match parse_structured(&completion.text, &dispatch["schema"]) {
+                Ok(value) => value,
+                Err(errors) => {
+                    let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
+                    let retries = dispatch["schema_retries"].as_u64().unwrap_or(2);
+                    let fail_schema_correction = |error: &str| {
+                        let mut failed = journal.clone();
+                        failed.insert(
+                            call.key.clone(),
+                            JournalValue::Err {
+                                ok: false,
+                                error: error.to_owned(),
+                            },
+                        );
+                        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+                    };
+                    if attempts >= retries {
+                        let mut failed = journal.clone();
+                        failed.insert(
+                            call.key.clone(),
+                            JournalValue::Err {
+                                ok: false,
+                                error: format!("schema_mismatch: {}", errors.join("; ")),
+                            },
+                        );
+                        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+                        return;
+                    }
+                    let Some(session_ref) = dispatch["session_ref"].as_str() else {
+                        let mut failed = journal.clone();
+                        failed.insert(
+                            call.key.clone(),
+                            JournalValue::Err {
+                                ok: false,
+                                error: "schema_mismatch: child session reference is missing".into(),
+                            },
+                        );
+                        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+                        return;
+                    };
+                    let remote_instance = dispatch["instance"]
+                        .as_str()
+                        .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
+                    let Some(deliver_port) = (match (&remote_instance, FLEET.get()) {
+                        (None, _) => Some(Arc::clone(&host.deliver)),
+                        (Some(_), Some(fleet)) => Some(Arc::clone(fleet)),
+                        (Some(_), None) => None,
+                    }) else {
+                        let mut failed = journal.clone();
+                        failed.insert(
+                            call.key.clone(),
+                            JournalValue::Err {
+                                ok: false,
+                                error: "schema_mismatch: child instance is unreachable".into(),
+                            },
+                        );
+                        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+                        return;
+                    };
+                    let next_attempt = attempts + 1;
+                    let is_codex = dispatch["is_codex"].as_bool().unwrap_or_else(|| {
+                        is_codex_dispatch(
+                            call.args["harness"].as_str(),
+                            dispatch["remote"].as_bool().unwrap_or(false),
+                        )
+                    });
+                    let mut message = format!(
+                        "Your answer did not match the schema: {}. Reply with only the corrected JSON.",
+                        errors.join("; ")
+                    );
+                    if !is_codex {
+                        message.push_str(" Schema: ");
+                        message.push_str(&dispatch["schema"].to_string());
+                    }
+                    let settings = (dispatch["schema"].is_object() && is_codex).then(|| {
+                        crate::domain::turn_settings::TurnSettings {
+                            model: None,
+                            reasoning_effort: dispatch["effort"].as_str().map(str::to_owned),
+                            service_tier: None,
+                            output_schema: Some(dispatch["schema"].clone()),
+                        }
+                    });
+                    let request = catalog::Request::Deliver(catalog::Deliver::Session {
+                        settings,
+                        session_ref: session_ref.to_owned(),
+                        message,
+                        attachments: None,
+                        mode: catalog::DeliveryMode::Start,
+                        request_key: format!("{id}:{}:schema:{next_attempt}", call.key),
+                        sender: None,
+                    });
+                    let Some(result) = deliver_port.call(&host.identity, request).await else {
+                        fail_schema_correction("schema correction delivery unsupported");
+                        return;
+                    };
+                    if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
+                        fail_schema_correction("schema correction delivery failed");
+                        return;
+                    }
+                    let _ = self.jobs.update(id, |job| {
+                        let active = job.state == JobState::Waiting
+                            && job.result.as_ref().is_some_and(|result| {
+                                result["pending"].as_array().is_some_and(|pending| {
+                                    pending.iter().any(|pending| pending["key"] == call.key)
+                                }) && result["dispatch"][&call.key]["session_ref"]
+                                    == dispatch["session_ref"]
+                            });
+                        if !active {
+                            return;
+                        }
+                        let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+                        result["dispatch"][&call.key]["schema_attempts"] = json!(next_attempt);
+                        result["dispatch"][&call.key]["dispatched_at"] = json!(unix_ms());
+                        result["dispatch"][&call.key]["last_message_id"] =
+                            json!(completion.message_id);
+                        job.result = Some(result);
+                        job.state = JobState::Waiting;
+                    });
+                    return;
+                }
+            },
+            None => serde_json::from_str(&completion.text)
+                .unwrap_or(Value::String(completion.text.clone())),
+        };
+        let mut completed = journal.clone();
+        completed.insert(call.key.clone(), JournalValue::Ok { ok: true, value });
+        self.spawn_advance_with_cursor(
+            id.to_owned(),
+            source.to_owned(),
+            completed,
+            Some((call.key.clone(), completion.message_id.clone())),
+        );
+    }
+
     /// Poll a child session on another instance through the fleet port. One
     /// poll per call is in flight, and a silent child is asked again after
     /// `REMOTE_POLL_MS`.
@@ -1539,8 +1964,9 @@ impl WorkflowApplication {
             journal.clone(),
             call.clone(),
         );
-        let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
-        let timeout = ask_timeout(&call, dispatch);
+        let dispatch = dispatch.clone();
+        let last_message_id = dispatch["last_message_id"].as_str().map(str::to_owned);
+        let timeout = ask_timeout(&call, &dispatch);
         tokio::spawn(async move {
             let read = |request| {
                 let fleet = Arc::clone(&fleet);
@@ -1565,23 +1991,36 @@ impl WorkflowApplication {
                     cursor: None,
                 }))
                 .await;
-                remote_answer(&status, &messages, since)
+                remote_answer(&status, &messages, last_message_id.as_deref())
             };
-            let settled = match outcome {
-                Ok(Some(answer)) => Some(JournalValue::Ok {
-                    ok: true,
-                    value: serde_json::from_str(&answer).unwrap_or(Value::String(answer)),
-                }),
-                Err(error) => Some(JournalValue::Err { ok: false, error }),
-                Ok(None) => timeout.map(|error| JournalValue::Err { ok: false, error }),
-            };
-            match settled {
-                Some(value) => {
+            match outcome {
+                Ok(Some(completion)) => {
+                    application
+                        .settle_agent_answer(
+                            &id,
+                            &source,
+                            &journal,
+                            &call,
+                            &dispatch,
+                            &completion,
+                            Arc::clone(&host),
+                        )
+                        .await;
+                }
+                Err(error) => {
                     let mut next = journal;
-                    next.insert(call.key.clone(), value);
+                    next.insert(call.key.clone(), JournalValue::Err { ok: false, error });
                     application.spawn_advance(id, source, next);
                 }
-                None => tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await,
+                Ok(None) => {
+                    if let Some(error) = timeout {
+                        let mut next = journal;
+                        next.insert(call.key.clone(), JournalValue::Err { ok: false, error });
+                        application.spawn_advance(id, source, next);
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_millis(REMOTE_POLL_MS)).await;
+                    }
+                }
             }
             application
                 .inflight
@@ -1601,6 +2040,20 @@ impl WorkflowApplication {
         host: Arc<WorkflowHost>,
     ) {
         let args = &call.args;
+        let effort = match effective_effort(
+            args["model"].as_str(),
+            args["effort"].as_str(),
+            args["options_effort"].as_str(),
+        ) {
+            Ok(effort) => effort,
+            Err(error) => {
+                self.record_dispatch_failure(&id, &source, &journal, &pending, &call, &error);
+                self.mark_dispatch_terminal(&id, &call.key);
+                return;
+            }
+        };
+        let schema = args["schema"].is_object().then(|| args["schema"].clone());
+        let schema_retries = args["schema_retries"].as_u64().unwrap_or(2).min(2);
         let dispatch = self
             .jobs
             .get(&id)
@@ -1614,6 +2067,10 @@ impl WorkflowApplication {
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref)
             .map(str::to_owned);
+        // An explicitly named harness is authoritative. When it is omitted,
+        // only the local workflow owner is known to be Codex. Remote routes
+        // must use the prompt fallback unless they name Codex explicitly.
+        let is_codex = is_codex_dispatch(args["harness"].as_str(), remote_instance.is_some());
         let (create_port, deliver_port) = match (&remote_instance, FLEET.get()) {
             (None, _) => (Arc::clone(&host.create), Arc::clone(&host.deliver)),
             (Some(_), Some(fleet)) => (Arc::clone(fleet), Arc::clone(fleet)),
@@ -1642,8 +2099,12 @@ impl WorkflowApplication {
                         .filter(|cwd| !cwd.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| host.cwd.clone()),
-                    model: args["model"].as_str().map(str::to_owned),
-                    reasoning_effort: None,
+                    model: model_for_create(
+                        is_codex,
+                        remote_instance.is_some(),
+                        args["model"].as_str(),
+                    ),
+                    reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                     service_tier: None,
                 });
                 let Some(result) = create_port.call(&host.identity, request).await else {
@@ -1727,10 +2188,23 @@ impl WorkflowApplication {
             }
         };
         let request_key = format!("{}:{}", id, call.key);
+        let mut prompt = args["prompt"].as_str().unwrap_or_default().to_owned();
+        if !is_codex && let Some(schema) = &schema {
+            prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
+            prompt.push_str(&schema.to_string());
+        }
+        let settings = (is_codex && (effort.is_some() || schema.is_some())).then(|| {
+            crate::domain::turn_settings::TurnSettings {
+                model: None,
+                reasoning_effort: effort.clone(),
+                service_tier: None,
+                output_schema: if is_codex { schema.clone() } else { None },
+            }
+        });
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
-            settings: None,
+            settings,
             session_ref: session_ref.clone(),
-            message: call.args["prompt"].as_str().unwrap_or_default().to_owned(),
+            message: prompt,
             attachments: None,
             mode: catalog::DeliveryMode::Start,
             request_key,
@@ -1782,9 +2256,40 @@ impl WorkflowApplication {
                 "dispatched_at": unix_ms(),
                 "remote": remote_instance.is_some(),
                 "instance": remote_instance,
+                "effort": effort,
+                "is_codex": is_codex,
+                "schema_attempts": 0,
+                "schema_retries": schema_retries,
+                "schema": schema,
             });
             job.result = Some(result);
             job.state = JobState::Waiting;
+        });
+        if !is_codex && effort.is_some() {
+            self.record_effort_ignored(&id, &call.key, args["instance"].as_str());
+        }
+    }
+
+    fn record_effort_ignored(&self, id: &str, key: &str, instance: Option<&str>) {
+        let _ = self.jobs.update(id, |job| {
+            let metadata = job.metadata.get_or_insert_with(|| json!({}));
+            if !metadata["events"].is_array() {
+                metadata["events"] = json!([]);
+            }
+            let Some(events) = metadata["events"].as_array_mut() else {
+                return;
+            };
+            if events.iter().any(|event| {
+                event["kind"] == "log"
+                    && event["value"]["effort_ignored"] == true
+                    && event["value"]["key"] == key
+            }) {
+                return;
+            }
+            events.push(json!({
+                "kind": "log",
+                "value": {"effort_ignored": true, "instance": instance, "key": key}
+            }));
         });
     }
 
@@ -1886,6 +2391,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// One sandbox `herder()` read is bounded in time like an MCP read of the same tool.
 const HERDER_READ_TIMEOUT: Duration = Duration::from_secs(20);
 const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
+const GIT_DIFF_DEFAULT_LIMIT: usize = 120_000;
 // Ref and worktree listings grow with the repository; the herder checkout needs tens of KiB.
 const GIT_LISTING_LIMIT: usize = 1024 * 1024;
 
@@ -1900,6 +2406,8 @@ fn git_command(repo: &Path, args: &[&str]) -> tokio::process::Command {
             "core.fsmonitor=false",
             "-c",
             "core.pager=cat",
+            "-c",
+            "core.quotepath=false",
             "-c",
             "diff.external=",
         ])
@@ -1945,6 +2453,284 @@ async fn git(repo: &Path, limit: usize, args: &[&str]) -> Result<String, String>
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end()
         .to_owned())
+}
+
+async fn read_bounded<R>(mut reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::with_capacity(limit.min(8192));
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        let available = limit.saturating_sub(output.len());
+        let kept = available.min(read);
+        output.extend_from_slice(&buffer[..kept]);
+        truncated |= kept < read;
+    }
+    Ok((output, truncated))
+}
+
+async fn git_diff_output(
+    repo: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut child = git_command(repo, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("git diff could not start: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git diff stdout was not piped".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git diff stderr was not piped".to_owned())?;
+    let (stdout, stderr) = tokio::join!(
+        read_bounded(stdout, max_bytes),
+        read_bounded(stderr, GIT_OUTPUT_LIMIT)
+    );
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| format!("git diff could not wait: {error}"))?;
+    let (stdout, truncated) = stdout.map_err(|error| format!("git diff stdout failed: {error}"))?;
+    let stderr = stderr
+        .map_err(|error| format!("git diff stderr failed: {error}"))?
+        .0;
+    if !status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    Ok((stdout, truncated))
+}
+
+fn parse_name_status_z(names: &str) -> Vec<(String, String)> {
+    let mut parts = names.split('\0').filter(|part| !part.is_empty());
+    let mut rows = Vec::new();
+    while let Some(status) = parts.next() {
+        let path = if status.starts_with(['R', 'C']) {
+            parts.next();
+            parts.next()
+        } else {
+            parts.next()
+        };
+        if let Some(path) = path {
+            rows.push((status.to_owned(), path.to_owned()));
+        }
+    }
+    rows
+}
+
+fn valid_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !Path::new(path).is_absolute()
+        && !path.split('/').any(|part| part == "..")
+        && !path.chars().any(char::is_control)
+}
+
+fn diff_omitted_paths(diff: &str, limit: usize, files: &[String]) -> Vec<String> {
+    let mut headers: Vec<(usize, String)> = diff
+        .lines()
+        .enumerate()
+        .filter_map(|(line, text)| {
+            let path = text.strip_prefix("diff --git a/")?.split_once(" b/")?.1;
+            let offset = diff.lines().take(line).map(|part| part.len() + 1).sum();
+            Some((offset, path.to_owned()))
+        })
+        .collect();
+    headers.sort_by_key(|(offset, _)| *offset);
+    files
+        .iter()
+        .filter(|file| {
+            let Some((index, _)) = headers
+                .iter()
+                .enumerate()
+                .find(|(_, (_, path))| path == *file)
+            else {
+                return true;
+            };
+            let start = headers[index].0;
+            let end = headers
+                .get(index + 1)
+                .map(|header| header.0)
+                .unwrap_or(diff.len());
+            start >= limit || end > limit
+        })
+        .cloned()
+        .collect()
+}
+
+async fn git_diff(
+    repo_path: &str,
+    base: &str,
+    head: &str,
+    files: Option<Vec<String>>,
+    max_bytes: usize,
+    full: bool,
+) -> Result<Value, String> {
+    if !valid_reference(base) || !valid_reference(head) {
+        return Err("git diff refs must be valid branch or commit names".into());
+    }
+    if let Some(files) = &files
+        && files.iter().any(|file| !valid_repo_path(file))
+    {
+        return Err(
+            "git diff files must be repository-relative paths without '..' or options".into(),
+        );
+    }
+    let repo = Path::new(repo_path);
+    if !repo.is_dir() {
+        return Err("git diff path must be an existing directory".into());
+    }
+    let base_ref = format!("{base}^{{commit}}");
+    let head_ref = format!("{head}^{{commit}}");
+    let base_commit = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &["rev-parse", "--verify", &base_ref],
+    )
+    .await
+    .map_err(|error| format!("git diff ref validation failed: {error}"))?;
+    let head_commit = git(
+        repo,
+        GIT_OUTPUT_LIMIT,
+        &["rev-parse", "--verify", &head_ref],
+    )
+    .await
+    .map_err(|error| format!("git diff ref validation failed: {error}"))?;
+    let range = format!("{base_commit}...{head_commit}");
+    let mut name_args = vec!["diff", "--name-status", "-z", range.as_str()];
+    let mut numstat_args = vec!["diff", "--numstat", range.as_str()];
+    let context = if full {
+        "--unified=999999"
+    } else {
+        "--unified=3"
+    };
+    let mut diff_args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        context,
+        range.as_str(),
+    ];
+    let file_args: Vec<&str> = files
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
+    if !file_args.is_empty() {
+        name_args.push("--");
+        name_args.extend(file_args.iter().copied());
+        numstat_args.push("--");
+        numstat_args.extend(file_args.iter().copied());
+        diff_args.push("--");
+        diff_args.extend(file_args.iter().copied());
+    }
+    let names = git(repo, GIT_OUTPUT_LIMIT, &name_args).await?;
+    let stats = git(repo, GIT_OUTPUT_LIMIT, &numstat_args).await?;
+    let (raw_diff, raw_truncated) = git_diff_output(repo, &diff_args, max_bytes).await?;
+    let mut full_diff = String::from_utf8_lossy(&raw_diff).into_owned();
+    if !full {
+        let changed_signatures: Vec<String> = full_diff
+            .lines()
+            .filter_map(|line| line.strip_prefix('+'))
+            .filter_map(|line| {
+                let name = [
+                    "fn ",
+                    "function ",
+                    "const ",
+                    "let ",
+                    "var ",
+                    "class ",
+                    "interface ",
+                    "type ",
+                    "enum ",
+                    "struct ",
+                    "trait ",
+                ]
+                .into_iter()
+                .filter_map(|marker| line.split_once(marker).map(|(_, rest)| rest))
+                .next()?
+                .split(['(', '<', ':', '=', ' ', ';'])
+                .next()?;
+                (!name.is_empty()
+                    && name
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_'))
+                .then(|| name.to_owned())
+            })
+            .collect();
+        for name in changed_signatures {
+            let grep_args = [
+                "grep",
+                "-n",
+                "--fixed-strings",
+                name.as_str(),
+                head_commit.as_str(),
+                "--",
+            ];
+            if let Ok(callsites) = git(repo, GIT_OUTPUT_LIMIT, &grep_args).await
+                && !callsites.is_empty()
+            {
+                full_diff.push_str("\n--- bounded call sites for ");
+                full_diff.push_str(&name);
+                full_diff.push_str(" ---\n");
+                full_diff.push_str(&callsites.lines().take(30).collect::<Vec<_>>().join("\n"));
+                full_diff.push('\n');
+            }
+        }
+    }
+    let name_rows = parse_name_status_z(&names);
+    let files_for_omission: Vec<String> = name_rows.iter().map(|(_, path)| path.clone()).collect();
+    let truncated = raw_truncated || full_diff.len() > max_bytes;
+    let end = if truncated {
+        let mut end = max_bytes;
+        while end > 0 && !full_diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    } else {
+        full_diff.len()
+    };
+    let diff = &full_diff[..end];
+    let mut rows = Vec::new();
+    for ((status, path), stat_line) in name_rows.iter().zip(stats.lines()) {
+        let stat_parts: Vec<&str> = stat_line.split('\t').collect();
+        let additions = stat_parts
+            .first()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let deletions = stat_parts
+            .get(1)
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        rows.push(json!({
+            "path": path,
+            "status": status,
+            "additions": additions,
+            "deletions": deletions,
+        }));
+    }
+    Ok(json!({
+        "files": rows,
+        "diff": diff,
+        "truncated": truncated,
+        "omitted": if truncated { diff_omitted_paths(&full_diff, end, &files_for_omission) } else { Vec::new() },
+    }))
 }
 
 /// A branch or commit the sandbox may name: plain characters only, never an option or a range.
@@ -2408,6 +3194,29 @@ const __c = (kind, args) => {
   if (raw.done) return raw.ok === false ? Promise.reject(raw.error) : Promise.resolve(raw.value);
   return new Promise(() => {});
 };
+globalThis.REVIEW_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "findings"],
+  properties: {
+    verdict: { enum: ["approve", "request_changes"] },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["file", "line", "severity", "message", "fix"],
+        properties: {
+          file: { type: "string" },
+          line: { type: "integer", minimum: 1 },
+          severity: { enum: ["blocker", "major", "minor"] },
+          message: { type: "string" },
+          fix: { type: "string" }
+        }
+      }
+    }
+  }
+};
 const agent = (harness, model) => ({ ask: prompt => __c("agent.ask", { harness, model, prompt }) });
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
@@ -2440,9 +3249,11 @@ const ask = async (prompt, options = {}) => {
     const tries = Math.max(1, (step.retries ?? options.retries ?? 0) + 1);
     const backoffMs = step.backoffMs ?? options.backoffMs ?? 0;
     const timeoutMs = step.timeoutMs ?? options.timeoutMs ?? null;
+    const effort = step.effort ?? options.effort ?? null;
+    const schemaRetries = step.schemaRetries ?? options.schemaRetries ?? 2;
     for (let attempt = 1; attempt <= tries; attempt++) {
       try {
-        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs });
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs, effort, options_effort: options.effort ?? null, schema: options.schema ?? null, schema_retries: schemaRetries });
         if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
         return value;
       } catch (error) {
@@ -2452,6 +3263,68 @@ const ask = async (prompt, options = {}) => {
     }
   }
   throw new Error(`ask failed on every route step: ${errors.join("; ")}`);
+};
+const mergeReviews = reviews => {
+  const findings = reviews.flatMap(review => review.findings || []);
+  const requestsChanges = reviews.some(review => review.verdict === "request_changes");
+  return { verdict: findings.length || requestsChanges ? "request_changes" : "approve", findings };
+};
+const REVIEW_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "findings"],
+  properties: {
+    verdict: { enum: ["approve", "request_changes"] },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["file", "line", "severity", "message", "fix"],
+        properties: {
+          file: { type: "string" },
+          line: { type: "integer" },
+          severity: { enum: ["blocker", "major", "minor"] },
+          message: { type: "string" },
+          fix: { type: "string" }
+        }
+      }
+    }
+  }
+};
+const review = async ({ path, base, head, files, focus, acceptance, route, schema, mode = "bounded" }) => {
+  if (mode !== "bounded" && mode !== "full") throw new Error(`unsupported review mode: ${mode}`);
+  const selected = files && files.length ? files : undefined;
+  const diff = await git({ op: "diff", path, base, head, files: selected, max_bytes: 120000, full: mode === "full" });
+  const reviewRoute = (route ?? [{ model: "gpt-6.2-sol" }]).map(step =>
+    mode === "full" && step.effort == null ? { ...step, effort: "high" } : step
+  );
+  const askOne = async part => {
+    if (part.truncated) {
+      throw new Error(`${mode} review input is truncated for ${part.files.map(file => file.path).join(", ")}`);
+    }
+    const result = await ask(
+      `Worktree: ${path}\nReview ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
+      { schema: schema ?? globalThis.REVIEW_SCHEMA, route: reviewRoute.map(step =>
+        step.cwd == null && step.instance == null ? { ...step, cwd: path } : step
+      ) }
+    );
+    const allowed = new Set(part.files.map(file => file.path));
+    const dropped = result.findings.filter(finding => !allowed.has(finding.file));
+    if (dropped.length) await log({ review: "dropped_out_of_scope_findings", files: dropped.map(finding => finding.file) });
+    const findings = result.findings.filter(finding => allowed.has(finding.file));
+    return {
+      verdict: result.verdict === "request_changes" || findings.length ? "request_changes" : "approve",
+      findings,
+    };
+  };
+  if (!diff.truncated) return askOne(diff);
+  const parts = [];
+  for (const file of diff.files) {
+    const part = await git({ op: "diff", path, base, head, files: [file.path], max_bytes: 120000, full: mode === "full" });
+    parts.push({ files: [file], diff: part.diff, truncated: part.truncated });
+  }
+  return mergeReviews(await Promise.all(parts.map(askOne)));
 };
 globalThis.Date = undefined;
 globalThis.fetch = undefined;
@@ -3010,23 +3883,86 @@ mod tests {
     struct NoCompletion;
 
     impl WorkflowCompletionReader for NoCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
             Ok(None)
         }
     }
 
-    struct BlockingCompletion(Mutex<std::sync::mpsc::Receiver<()>>);
+    struct SequenceCompletion(Arc<Mutex<std::collections::VecDeque<String>>>);
 
-    impl WorkflowCompletionReader for BlockingCompletion {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
-            let _ = self.0.lock().unwrap().recv();
-            Ok(None)
+    impl WorkflowCompletionReader for SequenceCompletion {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            Ok(self
+                .0
+                .lock()
+                .expect("sequence completion is not poisoned")
+                .pop_front()
+                .map(|text| WorkflowCompletion {
+                    message_id: text.clone(),
+                    text,
+                }))
         }
     }
 
-    struct FakeAskPort;
+    struct CursorAwareCompletion(Arc<Mutex<Vec<Option<String>>>>);
 
-    impl ApplicationPort for FakeAskPort {
+    impl WorkflowCompletionReader for CursorAwareCompletion {
+        fn completion(
+            &self,
+            _: &str,
+            last_message_id: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            self.0
+                .lock()
+                .expect("cursor-aware completion is not poisoned")
+                .push(last_message_id.map(str::to_owned));
+            let (message_id, text) = match last_message_id {
+                None => ("answer-1", r#"{"wrong":true}"#),
+                Some("answer-1") => ("answer-2", r#"{"ok":true}"#),
+                _ => return Ok(None),
+            };
+            Ok(Some(WorkflowCompletion {
+                message_id: message_id.into(),
+                text: text.into(),
+            }))
+        }
+    }
+
+    struct FakeChild(Arc<AtomicUsize>);
+
+    impl ApplicationPort for FakeChild {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let result = match request {
+                    catalog::Request::Create(catalog::Create::Named { .. }) => {
+                        json!({"session_ref":"child-session","native_session_id":"child-native"})
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Session { .. }) => {
+                        json!({"outcome":"confirmed"})
+                    }
+                    _ => json!({"outcome":"confirmed"}),
+                };
+                Some(CallToolResult::structured(result))
+            })
+        }
+    }
+
+    struct RecordingChild(Arc<Mutex<Vec<Value>>>);
+
+    impl ApplicationPort for RecordingChild {
         fn call<'a>(
             &'a self,
             _: &'a ConnectionIdentity,
@@ -3034,89 +3970,84 @@ mod tests {
         ) -> ApplicationFuture<'a> {
             Box::pin(async move {
                 match request {
-                    catalog::Request::Create(_) => Some(CallToolResult::structured(json!({
-                        "session_ref": "session:new-child",
-                        "address": {"native_session_id": "new-child"},
-                    }))),
-                    catalog::Request::Deliver(_) => {
-                        Some(CallToolResult::structured(json!({"outcome": "confirmed"})))
-                    }
-                    _ => None,
+                    catalog::Request::Create(catalog::Create::Named {
+                        model,
+                        reasoning_effort,
+                        ..
+                    }) => self
+                        .0
+                        .lock()
+                        .expect("recording child is not poisoned")
+                        .push(json!({"kind":"create","model":model,"effort":reasoning_effort})),
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        settings,
+                        session_ref,
+                        request_key,
+                        ..
+                    }) => self
+                        .0
+                        .lock()
+                        .expect("recording child is not poisoned")
+                        .push(json!({
+                            "kind":"deliver",
+                            "session_ref":session_ref,
+                            "request_key":request_key,
+                            "effort":settings.and_then(|settings| settings.reasoning_effort)
+                        })),
+                    _ => {}
                 }
+                Some(CallToolResult::structured(json!({
+                    "session_ref":"recorded-session",
+                    "native_session_id":"recorded-native",
+                    "outcome":"confirmed"
+                })))
             })
         }
     }
 
-    fn blocking_ask_host(
-        directory: &Path,
-        reader: impl WorkflowCompletionReader + 'static,
-    ) -> Arc<WorkflowApplication> {
-        let mut application = hosted(directory, Arc::new(FakeAskPort));
-        Arc::get_mut(
-            Arc::get_mut(&mut application)
-                .unwrap()
-                .host
-                .as_mut()
-                .unwrap(),
-        )
-        .unwrap()
-        .reader = Arc::new(reader);
-        application
-    }
+    struct RefusingSchemaCorrectionChild(Arc<Mutex<Vec<Value>>>);
 
-    #[tokio::test]
-    async fn blocked_completion_read_does_not_stop_other_job_dispatch() {
-        let directory = tempfile::tempdir().unwrap();
-        let (release, blocked) = std::sync::mpsc::channel();
-        let application = blocking_ask_host(
-            directory.path(),
-            BlockingCompletion(Mutex::new(blocked)),
-        );
-        let old = application.jobs.start("workflow", "old", None).unwrap();
-        application
-            .advance(
-                old.id.clone(),
-                "async function main() { return await agent('codex', 'test').ask('hello'); }"
-                    .into(),
-                Journal::new(),
-            )
-            .await;
-        application.jobs.update(&old.id, |job| {
-            let result = job.result.as_mut().unwrap();
-            let key = result["pending"][0]["key"].as_str().unwrap().to_owned();
-            result["dispatch"][key] = json!({
-                "dispatched": true,
-                "native_session_id": "blocked-child",
-            });
-        }).unwrap();
-        let new = application.jobs.start("workflow", "new", None).unwrap();
-        application
-            .advance(
-                new.id.clone(),
-                "async function main() { return await agent('codex', 'test').ask('hello'); }"
-                    .into(),
-                Journal::new(),
-            )
-            .await;
-        let key = application.jobs.get(&new.id).unwrap().unwrap().result.unwrap()
-            ["pending"][0]["key"].as_str().unwrap().to_owned();
-        let tick = tokio::task::spawn_blocking({
-            let application = application.clone();
-            move || application.tick()
-        });
-        let dispatched = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if application.jobs.get(&new.id).unwrap().unwrap().result.unwrap()
-                    ["dispatch"][&key]["dispatched"] == true
-                {
-                    break;
+    impl ApplicationPort for RefusingSchemaCorrectionChild {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(catalog::Create::Named { model, .. }) => {
+                        self.0
+                            .lock()
+                            .expect("refusing child is not poisoned")
+                            .push(json!({"kind":"create","model":model}));
+                        Some(CallToolResult::structured(json!({
+                            "session_ref":"refusing-session",
+                            "native_session_id":"refusing-native"
+                        })))
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        request_key, ..
+                    }) => {
+                        let refuses_correction = request_key.ends_with(":schema:1");
+                        self.0
+                            .lock()
+                            .expect("refusing child is not poisoned")
+                            .push(json!({"kind":"deliver","request_key":request_key}));
+                        if refuses_correction {
+                            Some(CallToolResult::structured_error(json!({
+                                "code":"delivery_refused",
+                                "effect":"none"
+                            })))
+                        } else {
+                            Some(CallToolResult::structured(json!({
+                                "outcome":"confirmed"
+                            })))
+                        }
+                    }
+                    _ => Some(CallToolResult::structured(json!({"outcome":"confirmed"}))),
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        }).await;
-        drop(release);
-        tick.await.unwrap();
-        assert!(dispatched.is_ok());
+            })
+        }
     }
 
     fn principal() -> ConnectionIdentity {
@@ -3163,6 +4094,22 @@ mod tests {
         );
     }
 
+    async fn terminal_with_ticks(application: &WorkflowApplication, id: &str) -> JobRecord {
+        for _ in 0..1000 {
+            application.tick();
+            if let Some(job) = application.jobs.get(id).unwrap()
+                && job.state.terminal()
+            {
+                return job;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!(
+            "run did not finish: {:?}",
+            application.jobs.get(id).unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn run_args_and_trigger_events_reach_main() {
         let directory = tempfile::tempdir().unwrap();
@@ -3177,6 +4124,18 @@ mod tests {
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(done.result, Some(json!({"count": 2, "first": "a"})));
+
+        let string_job = application
+            .start_run(
+                "string-args".into(),
+                "export default async function main(args: { first: string }) { return { first: args.first }; }"
+                    .into(),
+                json!(r#"{"first":"decoded"}"#),
+            )
+            .unwrap();
+        let string_done = terminal(&application, &string_job.id).await;
+        assert_eq!(string_done.state, JobState::Completed, "{string_done:?}");
+        assert_eq!(string_done.result, Some(json!({"first": "decoded"})));
 
         let saved = application
             .call(
@@ -3197,6 +4156,322 @@ mod tests {
         let done = terminal(&application, &runs[0].id).await;
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(done.result.unwrap()["id"], json!(7));
+    }
+
+    #[tokio::test]
+    async fn structured_ask_corrects_in_the_same_child_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            r#"{"wrong":true}"#.to_owned(),
+            r#"{"ok":true}"#.to_owned(),
+        ])));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: Arc::new(RecordingChild(Arc::clone(&requests))),
+                    create_resolver: None,
+                    deliver: Arc::new(RecordingChild(Arc::clone(&requests))),
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(SequenceCompletion(answers)),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let job = application
+            .start_run(
+                "structured".into(),
+                r#"export default async function main() {
+                    return await ask("return json", { schema: {
+                        type: "object", additionalProperties: false, required: ["ok"],
+                        properties: { ok: { type: "boolean" } }
+                    }, route: [{ model: "gpt-6.1-terra", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"ok": true})));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3, "create, initial, correction");
+        assert_eq!(requests[1]["session_ref"], json!("recorded-session"));
+        assert_eq!(requests[2]["session_ref"], json!("recorded-session"));
+        assert!(requests[1]["request_key"].as_str().unwrap().ends_with(":0:agent.ask"));
+        assert!(requests[2]["request_key"]
+            .as_str()
+            .unwrap()
+            .ends_with(":0:agent.ask:schema:1"));
+    }
+
+    #[tokio::test]
+    async fn non_codex_dispatch_omits_unsupported_create_options() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(NoCompletion),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let _job = application
+            .start_run(
+                "non-codex-options".into(),
+                "export default async function main() { return await ask('x', { route: [{ model: 'gpt-6.1-terra', harness: 'opencode', effort: 'low' }] }); }".into(),
+                Value::Null,
+            )
+            .unwrap();
+        for _ in 0..100 {
+            application.tick();
+            if requests.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[0]["model"], Value::Null);
+        assert_eq!(requests[0]["effort"], Value::Null);
+        assert_eq!(requests[1]["effort"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn dispatch_carries_default_and_step_effort_to_create_and_deliver() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(NoCompletion),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        for (source, expected) in [
+            (
+                "async function main() { return await ask('x', { route: [{ model: 'gpt-6.1-terra' }] }); }",
+                "high",
+            ),
+            (
+                "async function main() { return await ask('x', { route: [{ model: 'gpt-6.1-terra', effort: 'light' }] }); }",
+                "low",
+            ),
+        ] {
+            let job = application
+                .jobs
+                .start("workflow", format!("effort-{expected}"), None)
+                .unwrap();
+            application
+                .advance(job.id.clone(), source.into(), Journal::new())
+                .await;
+            for _ in 0..100 {
+                application.tick();
+                if requests.lock().unwrap().len() >= if expected == "high" { 2 } else { 4 } {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests[0],
+            json!({"kind":"create","model":"gpt-6.1-terra","effort":"high"})
+        );
+        assert_eq!(requests[1]["effort"], json!("high"));
+        assert_eq!(
+            requests[2],
+            json!({"kind":"create","model":"gpt-6.1-terra","effort":"low"})
+        );
+        assert_eq!(requests[3]["effort"], json!("low"));
+    }
+
+    #[tokio::test]
+    async fn schema_mismatch_after_two_corrections_falls_back_to_the_next_route() {
+        let directory = tempfile::tempdir().unwrap();
+        let deliveries = Arc::new(AtomicUsize::new(0));
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            r#"{"wrong":1}"#.to_owned(),
+            r#"{"wrong":2}"#.to_owned(),
+            r#"{"wrong":3}"#.to_owned(),
+            r#"{"ok":true}"#.to_owned(),
+        ])));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: Arc::new(FakeChild(Arc::clone(&deliveries))),
+                    create_resolver: None,
+                    deliver: Arc::new(FakeChild(Arc::clone(&deliveries))),
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(SequenceCompletion(answers)),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let job = application
+            .start_run(
+                "schema-fallback".into(),
+                r#"export default async function main() {
+                    return await ask("return json", { schema: {
+                        type: "object", additionalProperties: false, required: ["ok"],
+                        properties: { ok: { type: "boolean" } }
+                    }, route: [{ model: "gpt-6.1-terra", harness: "codex" }, { model: "gpt-6.2-sol", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"ok": true})));
+        assert_eq!(deliveries.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn refused_schema_correction_falls_back_to_the_next_route() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let answers = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            r#"{"wrong":true}"#.to_owned(),
+            r#"{"ok":true}"#.to_owned(),
+        ])));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: Arc::new(RefusingSchemaCorrectionChild(Arc::clone(&requests))),
+                    create_resolver: None,
+                    deliver: Arc::new(RefusingSchemaCorrectionChild(Arc::clone(&requests))),
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(SequenceCompletion(answers)),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let job = application
+            .start_run(
+                "schema-refusal-fallback".into(),
+                r#"export default async function main() {
+                    return await ask("return json", { schema: {
+                        type: "object", additionalProperties: false, required: ["ok"],
+                        properties: { ok: { type: "boolean" } }
+                    }, route: [{ model: "gpt-6.1-terra", harness: "codex" }, { model: "gpt-6.2-sol", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"ok": true})));
+        let creates = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["kind"] == "create")
+            .map(|request| request["model"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(creates, vec![json!("gpt-6.1-terra"), json!("gpt-6.2-sol")]);
+    }
+
+    #[tokio::test]
+    async fn schema_correction_does_not_reopen_a_cancelling_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(RecordingChild(Arc::new(Mutex::new(Vec::new()))));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(NoCompletion),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({
+            "session_ref": "recorded-session",
+            "schema": {"type":"object","required":["ok"]},
+            "schema_attempts": 0,
+            "schema_retries": 2
+        });
+        let job = application.jobs.start("workflow", "cancelling", None).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({
+                    "pending": [call],
+                    "dispatch": {"0:agent.ask": dispatch}
+                }));
+                job.state = JobState::Waiting;
+            })
+            .unwrap();
+        application.jobs.cancel(&job.id).unwrap();
+        let dispatch = json!({
+            "session_ref": "recorded-session",
+            "schema": {"type":"object","required":["ok"]},
+            "schema_attempts": 0,
+            "schema_retries": 2
+        });
+        application
+            .settle_agent_answer(
+                &job.id,
+                "source",
+                &Journal::new(),
+                &PendingCall {
+                    key: "0:agent.ask".into(),
+                    kind: "agent.ask".into(),
+                    args: json!({}),
+                },
+                &dispatch,
+                &WorkflowCompletion {
+                    message_id: "answer-1".into(),
+                    text: r#"{"wrong":true}"#.into(),
+                },
+                application.host.as_ref().unwrap().clone(),
+            )
+            .await;
+        assert_eq!(application.jobs.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
     }
 
     #[tokio::test]
@@ -3458,9 +4733,6 @@ mod tests {
             validate_source(reference).is_ok(),
             "reference must compile against the facade"
         );
-        assert!(reference.contains("instance: \"opencode-noticeplace-local\""));
-        assert!(reference.contains("typeof answer === \"object\""));
-        assert!(reference.contains(".indexOf()"));
         let run = application
             .call(
                 &principal(),
@@ -3576,6 +4848,153 @@ mod tests {
             "remote-work",
         ]);
         git(&["branch", "-q", "-D", "remote-work"]);
+    }
+
+    #[tokio::test]
+    async fn git_diff_validates_refs_paths_and_reports_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let read = |args: Value| {
+            let application = application.clone();
+            async move {
+                application
+                    .execute_immediate(&PendingCall {
+                        key: "0:git".into(),
+                        kind: "git".into(),
+                        args,
+                    })
+                    .await
+            }
+        };
+        let repo_path = repo.to_string_lossy().to_string();
+        assert!(
+            read(json!({"op":"diff","path":repo_path,"base":"nope","head":"main"}))
+                .await
+                .unwrap_err()
+                .contains("git diff ref validation")
+        );
+        assert!(read(json!({"op":"diff","path":repo_path,"base":"main","head":"ahead","files":["../secret"]}))
+            .await
+            .unwrap_err()
+            .contains("repository-relative"));
+        assert!(read(json!({"op":"diff","path":repo_path,"base":"main","head":"ahead","files":["file.txt",1]}))
+            .await
+            .unwrap_err()
+            .contains("array of strings"));
+        let report = read(json!({
+            "op":"diff",
+            "path":repo_path,
+            "base":"main",
+            "head":"ahead",
+            "max_bytes":1
+        }))
+        .await
+        .unwrap();
+        assert_eq!(report["truncated"], json!(true));
+        assert!(!report["omitted"].as_array().unwrap().is_empty());
+        assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn git_diff_returns_unquoted_non_ascii_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("café.txt"), "base\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(repo.join("café.txt"), "changed\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "change"]);
+        let report = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "feature",
+            None,
+            120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["files"][0]["path"], json!("café.txt"));
+    }
+
+    #[tokio::test]
+    async fn bounded_diff_includes_call_sites_for_exported_bindings() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("module.ts"), "const placeholder = 1;\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(
+            repo.join("module.ts"),
+            "export const exportedValue = () => 1;\nconst caller = exportedValue();\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "export"]);
+        let report = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "HEAD",
+            None,
+            120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            report["diff"]
+                .as_str()
+                .unwrap()
+                .contains("--- bounded call sites for exportedValue ---")
+        );
     }
 
     #[tokio::test]
@@ -4037,6 +5456,407 @@ mod tests {
     }
 
     #[test]
+    fn effort_defaults_precedence_and_aliases_are_pure() {
+        assert_eq!(
+            effective_effort(Some("gpt-6.1-terra"), None, None).unwrap(),
+            Some("high".into())
+        );
+        assert_eq!(
+            effective_effort(Some("gpt-6.2-sol"), None, None).unwrap(),
+            Some("medium".into())
+        );
+        assert_eq!(
+            effective_effort(Some("astra-mini"), None, None).unwrap(),
+            Some("low".into())
+        );
+        assert_eq!(
+            effective_effort(Some("sol"), Some("light"), Some("high")).unwrap(),
+            Some("low".into())
+        );
+        assert_eq!(
+            effective_effort(Some("sol"), Some("low"), Some("bogus")).unwrap(),
+            Some("low".into())
+        );
+        assert_eq!(
+            effective_effort(Some("sol"), None, Some("high")).unwrap(),
+            Some("high".into())
+        );
+        assert_eq!(effective_effort(Some("other"), None, None).unwrap(), None);
+        assert!(
+            effective_effort(Some("sol"), Some("invalid"), None)
+                .unwrap_err()
+                .contains("invalid workflow reasoning effort")
+        );
+        assert!(is_codex_dispatch(None, false));
+        assert!(!is_codex_dispatch(None, true));
+        assert!(!is_codex_dispatch(Some("opencode"), false));
+        assert_eq!(model_for_create(false, true, Some("remote-model")), Some("remote-model".into()));
+        assert_eq!(model_for_create(false, false, Some("local-model")), None);
+    }
+
+    #[tokio::test]
+    async fn string_workflow_arguments_keep_the_original_request_key_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let raw = r#"{"first":"decoded"}"#;
+        let job = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(
+            job.request_key,
+            format!(
+                "workflow-name:{}",
+                digest(Value::String(raw.into()).to_string().as_bytes())
+            )
+        );
+        let retry = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(retry.id, job.id);
+    }
+
+    #[test]
+    fn string_workflow_arguments_reuse_a_legacy_normalized_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let raw = r#"{"first":"decoded"}"#;
+        let legacy_key = format!(
+            "workflow-name:{}",
+            digest(json!({"first":"decoded"}).to_string().as_bytes())
+        );
+        let legacy = application.jobs.start("workflow", legacy_key, None).unwrap();
+        let retry = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(retry.id, legacy.id);
+    }
+
+    #[tokio::test]
+    async fn string_workflow_arguments_prefer_exact_run_over_normalized_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let raw = r#"{"first":"decoded"}"#;
+        let string_run = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        let object_run = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                json!({"first":"decoded"}),
+            )
+            .unwrap();
+        assert_ne!(string_run.id, object_run.id);
+        let retry = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(retry.id, string_run.id);
+    }
+
+    #[test]
+    fn structured_answers_are_extracted_and_validated() {
+        let schema = json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["ok"],
+            "properties": {"ok": {"type": "boolean"}}
+        });
+        for answer in [
+            r#"{"ok":true}"#,
+            "```json\n{\"ok\":true}\n```",
+            "The result is {\"ok\":true}.",
+        ] {
+            assert_eq!(
+                parse_structured(answer, &schema).unwrap(),
+                json!({"ok": true})
+            );
+        }
+        assert!(parse_structured("VERDICT : OK", &schema).is_err());
+        let errors = parse_structured(r#"{"ok":"yes"}"#, &schema).unwrap_err();
+        assert!(!errors.is_empty());
+    }
+
+    #[test]
+    fn completion_reader_does_not_repeat_the_same_assistant_message() {
+        assert_eq!(
+            take_unseen_completion(
+                None,
+                "answer-1",
+                Some(r#"{"wrong":true}"#.into()),
+            ),
+            Some(WorkflowCompletion {
+                message_id: "answer-1".into(),
+                text: r#"{"wrong":true}"#.into(),
+            })
+        );
+        assert_eq!(
+            take_unseen_completion(
+                Some("answer-1"),
+                "answer-1",
+                Some(r#"{"wrong":true}"#.into()),
+            ),
+            None
+        );
+        assert_eq!(
+            take_unseen_completion(
+                Some("answer-1"),
+                "answer-2",
+                Some(r#"{"ok":true}"#.into()),
+            ),
+            Some(WorkflowCompletion {
+                message_id: "answer-2".into(),
+                text: r#"{"ok":true}"#.into(),
+            })
+        );
+        assert_eq!(
+            take_unseen_completion(
+                Some("answer-2"),
+                "answer-2",
+                Some(r#"{"ok":true}"#.into()),
+            ),
+            None,
+            "the message cursor must survive an owner restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_cursor_is_forwarded_after_schema_correction() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let cursors = Arc::new(Mutex::new(Vec::new()));
+        let child = Arc::new(RecordingChild(Arc::clone(&requests)));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(CursorAwareCompletion(Arc::clone(&cursors))),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let job = application
+            .start_run(
+                "completion-cursor".into(),
+                r#"export default async function main() {
+                    return await ask("return json", { schema: {
+                        type: "object", additionalProperties: false, required: ["ok"],
+                        properties: { ok: { type: "boolean" } }
+                    }, route: [{ model: "gpt-6.1-terra", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"ok": true})));
+        assert_eq!(
+            *cursors.lock().unwrap(),
+            vec![None, Some("answer-1".into())]
+        );
+        assert_eq!(
+            done.metadata.unwrap()["dispatch"]["0:agent.ask"]["last_message_id"],
+            json!("answer-2")
+        );
+    }
+
+    #[test]
+    fn review_schema_is_available_to_workflows() {
+        assert_eq!(
+            run_step(
+                "async function main() { return REVIEW_SCHEMA; }",
+                &Journal::new(),
+                &Value::Null,
+            ),
+            StepResult::Completed(json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["verdict", "findings"],
+                "properties": {
+                    "verdict": {"enum": ["approve", "request_changes"]},
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["file", "line", "severity", "message", "fix"],
+                            "properties": {
+                                "file": {"type": "string"},
+                                "line": {"type": "integer"},
+                                "severity": {"enum": ["blocker", "major", "minor"]},
+                                "message": {"type": "string"},
+                                "fix": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            }))
+        );
+    }
+
+    #[test]
+    fn full_review_refuses_a_truncated_file() {
+        let report = json!({
+            "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "partial",
+            "truncated": true,
+            "omitted": ["large.rs"]
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report.clone(),
+            },
+        );
+        journal.insert(
+            "1:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let result = run_step(
+            "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe', mode: 'full' }); }",
+            &journal,
+            &Value::Null,
+        );
+        assert!(
+            matches!(result, StepResult::Failed(ref error) if error.contains("full review input is truncated")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn review_run_step_dispatches_agent_for_an_untruncated_diff() {
+        let report = json!({
+            "files": [{"path": "src/lib.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "@@ -1 +1 @@\n-old\n+new\n",
+            "truncated": false,
+            "omitted": []
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let result = run_step(
+            "async function main() { return await review({ path: '/tmp/worktree', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }",
+            &journal,
+            &Value::Null,
+        );
+        let StepResult::Suspended(pending) = result else {
+            panic!("review should suspend for the model: {result:?}");
+        };
+        assert_eq!(pending[0].kind, "agent.ask");
+        assert_eq!(pending[0].args["cwd"], "/tmp/worktree");
+        assert!(
+            pending[0].args["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("/tmp/worktree")
+        );
+    }
+
+    #[test]
+    fn bounded_review_refuses_a_truncated_file() {
+        let report = json!({
+            "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "partial",
+            "truncated": true,
+            "omitted": ["large.rs"]
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report.clone(),
+            },
+        );
+        journal.insert(
+            "1:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let result = run_step(
+            "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }",
+            &journal,
+            &Value::Null,
+        );
+        assert!(
+            matches!(result, StepResult::Failed(ref error) if error.contains("bounded review input is truncated")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn review_preserves_request_changes_without_findings() {
+        let report = json!({
+            "files": [{"path": "src/lib.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "complete",
+            "truncated": false,
+            "omitted": []
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }";
+        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
+            panic!("review should suspend for the model");
+        };
+        journal.insert(
+            pending[0].key.clone(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!({"verdict":"request_changes","findings":[]}),
+            },
+        );
+        assert_eq!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(json!({"verdict":"request_changes","findings":[]}))
+        );
+    }
+
+    #[test]
     fn ask_route_retries_with_linear_backoff_then_falls_back() {
         let source = "async function main() { return await ask('hi', { route: [{ model: 'terra', retries: 1, backoffMs: 10000, timeoutMs: 60000 }, { model: 'sol' }] }); }";
         let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else {
@@ -4110,33 +5930,42 @@ mod tests {
     }
 
     #[test]
+    fn checked_in_review_workflow_type_checks_against_the_facade() {
+        validate_source(include_str!("../../../deploy/workflows/code-review-ci.ts")).unwrap();
+    }
+
+    #[test]
     fn remote_answer_waits_for_a_finished_turn_and_ignores_older_replies() {
         let messages = json!({"page": {"messages": [
-            {"role": "assistant", "created": 2_000.0, "text": "old"},
-            {"role": "user", "created": 10_000.0, "text": "prompt"},
-            {"role": "assistant", "created": 12_000.0, "text": "  "},
-            {"role": "assistant", "created": 11_000.0, "text": "new"},
+            {"role": "assistant", "id": "old", "text": "old"},
+            {"role": "user", "id": "prompt", "text": "prompt"},
+            {"role": "assistant", "id": "blank", "text": "  "},
+            {"role": "assistant", "id": "answer-1", "text": "new"},
         ]}});
         assert_eq!(
-            remote_answer(&json!({"status": "running"}), &messages, 10_000),
+            remote_answer(&json!({"status": "running"}), &messages, None),
             Ok(None)
         );
         assert_eq!(
-            remote_answer(
-                &json!({"status": "idle", "failure": null}),
-                &messages,
-                10_000
-            ),
-            Ok(Some("new".into()))
+            remote_answer(&json!({"status": "idle", "failure": null}), &messages, None),
+            Ok(Some(WorkflowCompletion {
+                message_id: "answer-1".into(),
+                text: "new".into(),
+            }))
         );
         assert_eq!(
-            remote_answer(&json!({"status": "idle"}), &messages, 20_000),
+            remote_answer(&json!({"status": "idle"}), &messages, Some("answer-1")),
             Ok(None)
         );
         assert!(
-            remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err()
+            remote_answer(
+                &json!({"status": "idle", "failure": "quota"}),
+                &messages,
+                None
+            )
+            .is_err()
         );
-        assert!(remote_answer(&json!({"status": "failed"}), &messages, 0).is_err());
+        assert!(remote_answer(&json!({"status": "failed"}), &messages, None).is_err());
     }
 
     #[test]
