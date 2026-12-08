@@ -1,33 +1,12 @@
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use herder::pr_patch::oid;
+pub(super) use herder::pr_patch::{Change, Policy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Policy {
-    pub repository: String,
-    pub repository_node_id: String,
-    pub pr: u64,
-    pub head_ref: String,
-    pub expected_head_oid: String,
-    pub allowed_paths: Vec<String>,
-    pub token_file: PathBuf,
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Change {
-    pub path: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub contents_base64: Option<String>,
-}
 
 #[derive(Serialize)]
 pub(super) struct Receipt {
@@ -60,19 +39,7 @@ pub(super) struct Publisher {
 
 impl Publisher {
     pub fn new(policy: Policy, token: String, api: String) -> Result<Self> {
-        if !policy
-            .repository
-            .split_once('/')
-            .is_some_and(|(owner, repo)| safe_segment(owner) && safe_segment(repo))
-            || policy.repository_node_id.is_empty()
-            || !(1..=i32::MAX as u64).contains(&policy.pr)
-            || !safe_path(&policy.head_ref)
-            || !oid(&policy.expected_head_oid)
-            || policy.allowed_paths.is_empty()
-            || !policy.allowed_paths.iter().all(|path| safe_path(path))
-            || !policy.token_file.is_absolute()
-            || token.is_empty()
-        {
+        if !policy.valid() || token.is_empty() {
             return Err("invalid owner publication policy or credential".into());
         }
         let client = reqwest::Client::builder()
@@ -90,27 +57,19 @@ impl Publisher {
         })
     }
 
-    pub async fn publish(&self, mut changes: Vec<Change>) -> Result<Receipt> {
+    #[cfg(test)]
+    pub async fn publish(&self, changes: Vec<Change>) -> Result<Receipt> {
+        self.publish_with_permit(changes, std::future::ready(Ok(())))
+            .await
+    }
+
+    pub async fn publish_with_permit(
+        &self,
+        mut changes: Vec<Change>,
+        permit: impl Future<Output = Result<()>>,
+    ) -> Result<Receipt> {
         changes.sort_by(|left, right| left.path.cmp(&right.path));
-        if changes.is_empty()
-            || changes.len() > 64
-            || changes.iter().any(|change| {
-                !safe_path(&change.path)
-                    || !self.policy.allowed_paths.contains(&change.path)
-                    || change
-                        .contents_base64
-                        .as_ref()
-                        .is_some_and(|data| STANDARD.decode(data).is_err())
-            })
-            || changes.windows(2).any(|pair| pair[0].path == pair[1].path)
-            || changes.iter().any(|change| {
-                change.path.match_indices('/').any(|(index, _)| {
-                    changes
-                        .binary_search_by(|peer| peer.path.as_str().cmp(&change.path[..index]))
-                        .is_ok()
-                })
-            })
-        {
+        if changes.is_empty() || !self.policy.accepts(&changes) {
             return Err("invalid or disallowed patch paths or contents".into());
         }
 
@@ -177,6 +136,8 @@ impl Publisher {
                     "PR head advanced before publication; no publication attempted".into()
                 });
         }
+        // Ask the owner only after all read-only target and path checks.
+        permit.await?;
         let response = self.graphql(
             "mutation Publish($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }",
             json!({"input":{"branch":{"id":fresh.ref_id}, "expectedHeadOid":base,
@@ -224,12 +185,12 @@ impl Publisher {
             || pull["headRepository"]["id"] != self.policy.repository_node_id
             || pull["headRefName"] != self.policy.head_ref
             || pull["headRefOid"] != head
-            || !repo["defaultBranchRef"]["name"]
+            || repo["defaultBranchRef"]["name"]
                 .as_str()
-                .is_some_and(|name| name != self.policy.head_ref)
-            || !pull["baseRefName"]
+                .is_none_or(|name| name == self.policy.head_ref)
+            || pull["baseRefName"]
                 .as_str()
-                .is_some_and(|name| name != self.policy.head_ref)
+                .is_none_or(|name| name == self.policy.head_ref)
         {
             return Err("GitHub repository, PR or head identity mismatch".into());
         }
@@ -345,25 +306,4 @@ impl Publisher {
         }
         Ok(response["data"].clone())
     }
-}
-
-fn oid(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn safe_path(path: &str) -> bool {
-    path.len() <= 240 && path.split('/').all(safe_segment)
-}
-
-fn safe_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && !segment.ends_with('.')
-        && !segment.contains("..")
-        && !segment.eq_ignore_ascii_case(".git")
-        && segment
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }

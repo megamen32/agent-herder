@@ -5,8 +5,9 @@
 //! owner Codex profile and sockets are not used in this path.
 
 use super::connection::{CodexConnection, CodexInstance};
+use crate::pr_patch::MAX_PATCH_BYTES;
 use base64::{Engine as _, prelude::BASE64_STANDARD};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,27 +25,54 @@ const SCRATCH: &str = "/scratch";
 const CODEX_HOME: &str = "/state/codex";
 const EXECUTABLE: &str = "/runner/codex";
 const PROFILE: &str = "herder_worker";
-const MAX_TREE_ENTRIES: usize = 32_768;
-const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_TREE_ENTRIES: usize = 32_768;
+pub(crate) const MAX_TREE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PATCH_FILES: usize = 128;
-const MAX_PATCH_BYTES: usize = 1024 * 1024;
 
 type WorkerResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 /// A regular file from the owner's trusted, verified base. Paths are workspace-relative.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BaseFile {
     pub path: String,
+    #[serde(with = "base64_bytes")]
     pub contents: Vec<u8>,
     pub executable: bool,
 }
 
-/// A regular-file addition or replacement contains standard base64; `None`
-/// represents a deletion. This is data for the owner-side publisher.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct FileChange {
-    pub path: String,
-    pub contents_base64: Option<String>,
+mod base64_bytes {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&base64::display::Base64Display::new(
+            bytes,
+            &BASE64_STANDARD,
+        ))
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<u8>, D::Error> {
+        BASE64_STANDARD
+            .decode(String::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
+    }
 }
+
+pub use crate::pr_patch::Change as FileChange;
+
+/// Only a pinned tree and task data cross into the trusted launcher on stdin.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftRequest {
+    pub parent_network: String,
+    pub prompt: String,
+    pub gate: Vec<String>,
+    pub files: Vec<BaseFile>,
+}
+
+pub const MAX_DRAFT_INPUT_BYTES: u64 = 224 * 1024 * 1024;
 
 type Tree = BTreeMap<String, (Vec<u8>, bool)>;
 
@@ -282,7 +310,28 @@ impl IsolatedWorker {
 
     /// Run one native turn. On refusal, timeout, or unknown outcome, the
     /// disposable worker is terminated and no patch is returned.
-    pub fn draft(mut self, prompt: &str, timeout: Duration) -> WorkerResult<Vec<FileChange>> {
+    pub fn draft(self, prompt: &str, timeout: Duration) -> WorkerResult<Vec<FileChange>> {
+        self.finish_turn(prompt, timeout, None)
+    }
+
+    pub fn draft_with_gate(
+        self,
+        prompt: &str,
+        timeout: Duration,
+        gate: &[String],
+    ) -> WorkerResult<Vec<FileChange>> {
+        if !valid_gate(gate) {
+            return Err("invalid owner gate command".into());
+        }
+        self.finish_turn(prompt, timeout, Some(gate))
+    }
+
+    fn finish_turn(
+        mut self,
+        prompt: &str,
+        timeout: Duration,
+        gate: Option<&[String]>,
+    ) -> WorkerResult<Vec<FileChange>> {
         if prompt.is_empty()
             || prompt.len() > 32 * 1024
             || timeout.is_zero()
@@ -321,6 +370,29 @@ impl IsolatedWorker {
         if completion["params"]["turn"]["status"] != "completed" {
             return Err("isolated native worker turn failed".into());
         }
+        let candidate = gate
+            .map(|_| workspace_patch(self.task.path(), &self.base))
+            .transpose()?;
+        if candidate.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
+        }
+        if let Some(gate) = gate {
+            let timeout = remaining()
+                .checked_sub(Duration::from_secs(2))
+                .filter(|time| !time.is_zero())
+                .ok_or("isolated turn exhausted the gate deadline")?;
+            let result = self.connection.request(
+                "command/exec",
+                json!({
+                    "command":gate, "cwd":WORKSPACE, "permissionProfile":PROFILE,
+                    "timeoutMs":timeout.as_millis() as u64, "outputBytesCap":32768,
+                }),
+                remaining(),
+            )?;
+            if result["exitCode"] != 0 {
+                return Err("isolated owner gate failed".into());
+            }
+        }
         let Self {
             connection,
             task,
@@ -328,13 +400,28 @@ impl IsolatedWorker {
             ..
         } = self;
         drop(connection);
-        let mut tree = Tree::new();
-        let mut entries = 0;
-        let mut bytes = 0;
-        let workspace = task.path().join("workspace");
-        snapshot(&workspace, &workspace, &mut tree, &mut entries, &mut bytes)?;
-        changes(&base, tree)
+        let patch = workspace_patch(task.path(), &base)?;
+        if candidate.is_some_and(|candidate| candidate != patch) {
+            return Err("isolated owner gate changed the candidate patch".into());
+        }
+        Ok(patch)
     }
+}
+
+fn workspace_patch(task: &Path, base: &Tree) -> WorkerResult<Vec<FileChange>> {
+    let workspace = task.join("workspace");
+    let mut tree = Tree::new();
+    snapshot(&workspace, &workspace, &mut tree, &mut 0, &mut 0)?;
+    changes(base, tree)
+}
+
+pub fn valid_gate(gate: &[String]) -> bool {
+    gate.first()
+        .is_some_and(|program| Path::new(program).is_absolute())
+        && gate.len() <= 32
+        && gate
+            .iter()
+            .all(|arg| arg.len() <= 1024 && !arg.contains('\0'))
 }
 
 fn require_private_network(parent: &str) -> WorkerResult<()> {

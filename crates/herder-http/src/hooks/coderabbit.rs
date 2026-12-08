@@ -201,7 +201,16 @@ impl CodeRabbit {
         {
             return Ok(None);
         }
-        let mut outstanding = false;
+        let Some(node) = pull["head"]["repo"]["node_id"].as_str().filter(|node| !node.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(head) = pull["head"]["sha"].as_str().filter(|sha| herder::pr_patch::oid(sha)) else {
+            return Ok(None);
+        };
+        if pull["base"]["repo"]["node_id"] != node {
+            return Ok(None);
+        }
+        let mut outstanding = None;
         for page in 1..=100 {
             let response = get(format!("{pull_url}/comments?per_page=100&page={page}"))
                 .send()
@@ -216,18 +225,20 @@ impl CodeRabbit {
                     return Ok(None);
                 }
                 if comment["id"].as_u64() == Some(comment_id) {
-                    outstanding = is_bot(&comment["user"])
+                    outstanding = (is_bot(&comment["user"])
                         && comment["in_reply_to_id"].is_null()
+                        && body.len() <= 16 * 1024
                         && body.starts_with("<!-- coderabbit-ai-generated:v1 -->")
-                        && !body.to_ascii_lowercase().contains("addressed in commit");
+                        && !body.to_ascii_lowercase().contains("addressed in commit"))
+                        .then(|| json!({"path": comment["path"], "line": comment["line"], "body": body}));
                 }
             }
             if comments.len() < 100 {
-                return Ok(outstanding.then(|| {
+                return Ok(outstanding.map(|finding| {
                     json!({
                         "repo": self.config.repo, "pr": pr, "branch": branch,
-                        "worktree": self.config.worktree, "gate": self.config.gate,
-                        "reply_author_id": self.config.reply_author_id,
+                        "worktree": self.config.worktree, "repository_node_id": node,
+                        "head_oid": head, "finding": finding,
                     })
                 }));
             }

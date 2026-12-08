@@ -278,3 +278,22 @@ async fn ref_race_and_lost_response_are_reconciled_without_another_write() {
         assert_eq!(state.lock().unwrap().attempts, 1);
     }
 }
+/// Subprocess entry for the signed HTTP fixture. It runs the CLI's actual
+/// stdin, policy and permit path with a loopback GitHub fixture instead.
+#[tokio::test]
+#[ignore = "subprocess for tests/native/coderabbit_isolated.py"]
+async fn fixture_owner_publisher_cli() {
+    let api = std::env::var("FIXTURE_GITHUB_API").unwrap();
+    let url = reqwest::Url::parse(&api).unwrap();
+    assert_eq!(url.host_str(), Some("127.0.0.1"));
+    assert_eq!(url.scheme(), "http");
+    let policy = std::path::PathBuf::from(std::env::var_os("FIXTURE_OWNER_POLICY").unwrap());
+    let permit = std::path::PathBuf::from(std::env::var_os("FIXTURE_OWNER_PERMIT").unwrap());
+    let receipt = super::publish_from_stdin(&policy, api, Some(&permit))
+        .await
+        .unwrap();
+    println!(
+        "FIXTURE_RECEIPT {}",
+        serde_json::to_string(&receipt).unwrap()
+    );
+}

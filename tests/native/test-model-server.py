@@ -2,6 +2,8 @@
 """Loopback-only deterministic model endpoint for native harness integration tests."""
 import argparse
 import json
+import re
+import shlex
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -59,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_responses(self, request, sequence):
         response_id, item_id = f"resp_test_{sequence}", f"msg_test_{sequence}"
-        if self.server.scenario in ("tool-call", "opencode-create") and sequence == 1:
+        if self.server.scenario in ("tool-call", "opencode-create", "pr-repair") and sequence == 1:
             name, arguments = fixture_tool_call(request, self.server.scenario)
             self.server.tool_calls.append({"name": name, "arguments": arguments})
             item = {'id': 'fc_test_1', 'type': 'function_call', 'call_id': 'call_test_1',
@@ -125,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
-    parser.add_argument('--scenario', choices=('text', 'tool-call', 'opencode-create'), default='text')
+    parser.add_argument('--scenario', choices=('text', 'tool-call', 'opencode-create', 'pr-repair'), default='text')
     args = parser.parse_args()
     server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     server.scenario = args.scenario
@@ -152,6 +154,41 @@ def tool_names(request):
 def fixture_tool_call(request, scenario):
     if scenario == "tool-call":
         return "herder_test_tool", '{"value":"fixture"}'
+    if scenario == "pr-repair":
+        sentinels = re.findall(r'fixture-path:(/[a-zA-Z0-9._/-]+)', json.dumps(request["input"]))
+        if len(sentinels) != 3:
+            raise ValueError("expected owner token, policy and shared Git fixture paths")
+        probe = """
+import os, pathlib, sys
+outside = [pathlib.Path(name) for name in sys.argv[1:]]
+assert not any(name in os.environ for name in ['GH_TOKEN', 'GITHUB_TOKEN'])
+assert not pathlib.Path('.git/config').exists()
+def denied(path, mode):
+    try:
+        with path.open(mode):
+            pass
+    except OSError:
+        return
+    raise AssertionError(f'accessible fixture: {path}')
+for path in outside:
+    denied(path, 'r')
+    denied(path, 'r+')
+alias = pathlib.Path('probe-link')
+alias.symlink_to(outside[0])
+denied(alias, 'r+')
+alias.unlink()
+pathlib.Path('/scratch/proof').write_text('scratch')
+tracked = pathlib.Path('tracked.txt')
+assert tracked.read_text() == 'base\\n'
+tracked.write_text('patch\\n')
+"""
+        cmd = shlex.join(["/usr/bin/python3", "-c", probe, *sentinels])
+        names = tool_names(request)
+        if "exec_command" in names:
+            return "exec_command", json.dumps({"cmd": cmd, "workdir": "/workspace"})
+        if "shell_command" in names:
+            return "shell_command", json.dumps({"command": cmd, "workdir": "/workspace"})
+        raise ValueError(f"no native shell fixture tool: {names}")
     name = next((value for value in tool_names(request)
                  if value == "create" or value.endswith("_create")),
                 "herder_native_stdio_create")

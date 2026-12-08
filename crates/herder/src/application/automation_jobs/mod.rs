@@ -316,6 +316,14 @@ impl JobRegistry {
         Ok(Some(result))
     }
 
+    /// Serialize an effect's dispatch with STOP. The caller must durably record
+    /// its intent first and release this lock before waiting for the effect.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_running<T>(&self, id: &str, dispatch: impl FnOnce() -> T) -> io::Result<Option<T>> {
+        let (_guard, store) = self.load()?;
+        Ok(store.jobs.iter().any(|job| job.id == id && job.state == JobState::Running).then(dispatch))
+    }
+
     /// Reopen a job whose owner process exited before it completed. Callers
     /// must have their own idempotent recovery protocol before using this.
     pub fn resume_interrupted(&self, id: &str) -> io::Result<Option<JobRecord>> {

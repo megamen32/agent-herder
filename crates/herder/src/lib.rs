@@ -1,4 +1,5 @@
 //! Shared building blocks for the Herder daemon.
+pub mod pr_patch;
 pub mod adapters {
     pub mod ahap;
     pub mod ahap_opencode;

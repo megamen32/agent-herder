@@ -68,6 +68,26 @@ branch, expected head and path policy outside the worker. The output is at most
 that publisher outside the worker and check the paths against its trusted
 policy before committing anything.
 
+### Signed HTTP through the isolated publisher
+
+Build the debug `herder-http` and `herder-pr-worker` binaries with `cargo build
+--locked --manifest-path crates/herder-http/Cargo.toml --bins`. Use the
+`herder-pr-publish` test executable from `cargo test --locked --manifest-path
+crates/herder-http/Cargo.toml --bin herder-pr-publish --no-run`, the native
+Codex ELF, and `ahap-owner-bootstrap` from `deploy/fleet/owner-bootstrap`:
+
+```sh
+python3 tests/native/coderabbit_isolated.py "$HERDER_HTTP" "$HERDER_PR_WORKER" \
+  "$PUBLISHER_TEST_BIN" "$OWNER_BOOTSTRAP" "$CODEX_ELF"
+```
+
+The model issues a native shell call that proves the isolation boundary
+before it creates a patch. The HTTP fixture uses separate lookup and
+publisher credentials, and runs the publisher CLI implementation against
+loopback GitHub. It covers disabled startup, signature and target denial,
+STOP before the write permit, delivery deduplication, and a concurrent head
+change. It does not write to GitHub or start the production webhook.
+
 ## Candidate runtime
 
 `candidate_driver.py` combines the Herder HTTP journey, paginated transcript
