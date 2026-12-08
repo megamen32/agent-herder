@@ -931,28 +931,33 @@ fn remote_answer(
     else {
         return Ok(None);
     };
-    Ok(list
+    fn message_id(message: &Value) -> Option<&str> {
+        message["id"]
+            .as_str()
+            .or_else(|| message["message_id"].as_str())
+            .or_else(|| message["messageId"].as_str())
+            .or_else(|| message["nativeMessageId"].as_str())
+    }
+    let messages = &list[last_user_index + 1..];
+    let start = last_message_id
+        .and_then(|last| {
+            messages
+                .iter()
+                .rposition(|message| message_id(message) == Some(last))
+        })
+        .map_or(0, |index| index + 1);
+    Ok(messages[start..]
         .iter()
-        .enumerate()
-        .skip(last_user_index.saturating_add(1))
         .rev()
-        .filter(|(_, message)| message["role"] == "assistant")
-        .filter_map(|(_, message)| {
-            let message_id = message["id"]
-                .as_str()
-                .or_else(|| message["message_id"].as_str())
-                .or_else(|| message["messageId"].as_str())
-                .or_else(|| message["nativeMessageId"].as_str())?;
-            if last_message_id == Some(message_id) {
-                return None;
-            }
+        .filter(|message| message["role"] == "assistant")
+        .find_map(|message| {
+            let message_id = message_id(message)?;
             let text = message["text"].as_str()?.trim();
             (!text.is_empty()).then(|| WorkflowCompletion {
                 message_id: message_id.to_owned(),
                 text: text.to_owned(),
             })
-        })
-        .next())
+        }))
 }
 
 /// A delivery whose outcome is still being confirmed, or whose key was
@@ -2398,20 +2403,26 @@ const GIT_LISTING_LIMIT: usize = 1024 * 1024;
 fn git_command(repo: &Path, args: &[&str]) -> tokio::process::Command {
     let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
     let mut command = tokio::process::Command::new("git");
+    command.args([
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.external=",
+    ]);
+    if let Some((subcommand, options)) = args.split_first() {
+        command.arg(subcommand);
+        if *subcommand == "diff" {
+            command.args(["--no-ext-diff", "--no-textconv"]);
+        }
+        command.args(options);
+    }
     command
-        .args([
-            "--no-pager",
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "core.quotepath=false",
-            "-c",
-            "diff.external=",
-        ])
-        .args(args)
         .current_dir(repo)
         .env_clear()
         .env("PATH", path)
@@ -2541,7 +2552,12 @@ fn valid_repo_path(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-fn diff_omitted_paths(diff: &str, limit: usize, files: &[String]) -> Vec<String> {
+fn diff_omitted_paths(
+    diff: &str,
+    limit: usize,
+    files: &[String],
+    raw_truncated: bool,
+) -> Vec<String> {
     let mut headers: Vec<(usize, String)> = diff
         .lines()
         .enumerate()
@@ -2563,11 +2579,8 @@ fn diff_omitted_paths(diff: &str, limit: usize, files: &[String]) -> Vec<String>
                 return true;
             };
             let start = headers[index].0;
-            let end = headers
-                .get(index + 1)
-                .map(|header| header.0)
-                .unwrap_or(diff.len());
-            start >= limit || end > limit
+            let end = headers.get(index + 1).map(|header| header.0);
+            start >= limit || end.map_or(raw_truncated || diff.len() > limit, |end| end > limit)
         })
         .cloned()
         .collect()
@@ -2619,32 +2632,24 @@ async fn git_diff(
     } else {
         "--unified=3"
     };
-    let mut diff_args = vec![
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        context,
-        range.as_str(),
-    ];
-    let file_args: Vec<&str> = files
+    let mut diff_args = vec!["diff", context, range.as_str()];
+    let file_args: Vec<String> = files
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(String::as_str)
+        .map(|path| format!(":(literal){path}"))
         .collect();
-    if !file_args.is_empty() {
-        name_args.push("--");
-        name_args.extend(file_args.iter().copied());
-        numstat_args.push("--");
-        numstat_args.extend(file_args.iter().copied());
-        diff_args.push("--");
-        diff_args.extend(file_args.iter().copied());
+    for args in [&mut name_args, &mut numstat_args, &mut diff_args] {
+        if !file_args.is_empty() {
+            args.push("--");
+            args.extend(file_args.iter().map(String::as_str));
+        }
     }
     let names = git(repo, GIT_OUTPUT_LIMIT, &name_args).await?;
     let stats = git(repo, GIT_OUTPUT_LIMIT, &numstat_args).await?;
     let (raw_diff, raw_truncated) = git_diff_output(repo, &diff_args, max_bytes).await?;
     let mut full_diff = String::from_utf8_lossy(&raw_diff).into_owned();
-    if !full {
+    if !full && !raw_truncated {
         let changed_signatures: Vec<String> = full_diff
             .lines()
             .filter_map(|line| line.strip_prefix('+'))
@@ -2675,6 +2680,9 @@ async fn git_diff(
             })
             .collect();
         for name in changed_signatures {
+            if full_diff.len() > max_bytes {
+                break;
+            }
             let grep_args = [
                 "grep",
                 "-n",
@@ -2698,7 +2706,7 @@ async fn git_diff(
     let files_for_omission: Vec<String> = name_rows.iter().map(|(_, path)| path.clone()).collect();
     let truncated = raw_truncated || full_diff.len() > max_bytes;
     let end = if truncated {
-        let mut end = max_bytes;
+        let mut end = max_bytes.min(full_diff.len());
         while end > 0 && !full_diff.is_char_boundary(end) {
             end -= 1;
         }
@@ -2729,7 +2737,7 @@ async fn git_diff(
         "files": rows,
         "diff": diff,
         "truncated": truncated,
-        "omitted": if truncated { diff_omitted_paths(&full_diff, end, &files_for_omission) } else { Vec::new() },
+        "omitted": if truncated { diff_omitted_paths(&full_diff, end, &files_for_omission, raw_truncated) } else { Vec::new() },
     }))
 }
 
@@ -4850,6 +4858,29 @@ mod tests {
         git(&["branch", "-q", "-D", "remote-work"]);
     }
 
+    #[test]
+    fn all_diff_commands_disable_external_drivers_and_text_conversion() {
+        for options in [vec!["--name-status"], vec!["--numstat"], vec![]] {
+            let args = ["diff"].into_iter().chain(options).collect::<Vec<_>>();
+            let command = git_command(Path::new("."), &args);
+            let args = command.as_std().get_args().collect::<Vec<_>>();
+            assert!(args.contains(&std::ffi::OsStr::new("--no-ext-diff")));
+            assert!(args.contains(&std::ffi::OsStr::new("--no-textconv")));
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_git_reader_keeps_only_the_requested_prefix() {
+        let bytes = vec![b'x'; 32_000];
+        let (output, truncated) = read_bounded(bytes.as_slice(), 5).await.unwrap();
+        assert_eq!(output, b"xxxxx");
+        assert!(truncated);
+
+        let (output, truncated) = read_bounded(bytes.as_slice(), bytes.len()).await.unwrap();
+        assert_eq!(output, bytes);
+        assert!(!truncated);
+    }
+
     #[tokio::test]
     async fn git_diff_validates_refs_paths_and_reports_truncation() {
         let directory = tempfile::tempdir().unwrap();
@@ -4924,11 +4955,13 @@ mod tests {
             assert!(output.status.success(), "git {args:?}");
         };
         git(&["init", "-q", "-b", "main"]);
-        std::fs::write(repo.join("café.txt"), "base\n").unwrap();
+        std::fs::write(repo.join("café[1z].txt"), "base\n").unwrap();
+        std::fs::write(repo.join("caféz.txt"), "decoy base\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "base"]);
         git(&["switch", "-q", "-c", "feature"]);
-        std::fs::write(repo.join("café.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("café[1z].txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("caféz.txt"), "decoy change\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "change"]);
         let report = git_diff(
@@ -4941,7 +4974,34 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report["files"][0]["path"], json!("café.txt"));
+        assert_eq!(report["files"][0]["path"], json!("café[1z].txt"));
+        let filtered = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "feature",
+            Some(vec![report["files"][0]["path"].as_str().unwrap().to_owned()]),
+            120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered["files"], json!([report["files"][0]]));
+        assert!(!filtered["diff"].as_str().unwrap().contains("decoy"));
+
+        let prefix_limit = report["diff"].as_str().unwrap().find("+changed").unwrap();
+        let partial = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "feature",
+            None,
+            prefix_limit,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial["truncated"], true);
+        assert_eq!(partial["diff"].as_str().unwrap().len(), prefix_limit);
+        assert_eq!(partial["omitted"], json!(["café[1z].txt", "caféz.txt"]));
     }
 
     #[tokio::test]
@@ -4989,12 +5049,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(
-            report["diff"]
-                .as_str()
-                .unwrap()
-                .contains("--- bounded call sites for exportedValue ---")
-        );
+        let head_commit = super::git(&repo, GIT_OUTPUT_LIMIT, &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let patch = report["diff"].as_str().unwrap();
+        assert!(patch.contains("--- bounded call sites for exportedValue ---"));
+        assert!(patch.contains(&format!("{head_commit}:module.ts:2:")));
     }
 
     #[tokio::test]
@@ -5939,6 +5999,7 @@ mod tests {
         let messages = json!({"page": {"messages": [
             {"role": "assistant", "id": "old", "text": "old"},
             {"role": "user", "id": "prompt", "text": "prompt"},
+            {"role": "assistant", "id": "earlier-chunk", "text": "older chunk"},
             {"role": "assistant", "id": "blank", "text": "  "},
             {"role": "assistant", "id": "answer-1", "text": "new"},
         ]}});
