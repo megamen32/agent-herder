@@ -4711,14 +4711,16 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
         "default\ndefault\n"
     );
 
-    let refused = launch(6, "session_create", launch_args.clone());
+    let mut invalid = launch_args.clone();
+    invalid["action"] = json!("cloud");
+    let refused = launch(6, "session_create", invalid);
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert_eq!(
         fs::read_to_string(fixture.root.join("submissions")).unwrap(),
         "default\ndefault\n"
     );
 
-    let launched = launch(5, "session_create_cloud", launch_args);
+    let launched = launch(5, "session_create", launch_args);
     assert_eq!(
         launched["result"]["structuredContent"]["taskId"], "task_fixture",
         "{launched}"

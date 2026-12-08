@@ -445,25 +445,32 @@ impl ServerHandler for ScopedTaskServer {
             }
             return Ok(super::codex_cloud::list().await.into());
         }
-        let original_args = Value::Object(request.arguments.clone().unwrap_or_default());
-        if route_name == "create"
-            && matches!(
-                crate::mcp::catalog::dispatch(request.name.as_ref(), original_args.clone()),
+        if route_name == "create" {
+            let name = request.name.as_ref();
+            let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
+            let validation_name = if name == "session_create" && args.get("name").is_some() {
+                "session_create_cloud"
+            } else {
+                name
+            };
+            if matches!(
+                crate::mcp::catalog::dispatch(validation_name, args.clone()),
                 Ok(crate::mcp::catalog::Dispatched {
                     request: crate::mcp::catalog::Request::Create(
                         crate::mcp::catalog::Create::Cloud { .. }
                     ),
                     ..
                 })
-            )
-        {
-            let mut args = original_args;
-            args.as_object_mut()
-                .expect("object arguments")
-                .remove("action");
-            return Ok(super::codex_cloud::launch(&self.authority, args)
-                .await
-                .into());
+            ) {
+                if name == "create" {
+                    args.as_object_mut()
+                        .expect("validated legacy arguments")
+                        .remove("action");
+                }
+                return Ok(super::codex_cloud::launch(&self.authority, args)
+                    .await
+                    .into());
+            }
         }
         if route_name == "resume" {
             use crate::mcp::catalog::{self, Request, Resume};
