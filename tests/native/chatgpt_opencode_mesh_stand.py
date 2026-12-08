@@ -90,7 +90,8 @@ def relay(stack, nodes, rust, trace):
         trace.append({"target": target, "tool": name, "action": arguments.get("action"),
                       "input_id": arguments.get("inputId", arguments.get("request_key"))})
         if target == NATIVE:
-            check(name in ("session_register", "deliver_envelope"), "unexpected Rust owner tool")
+            check(name in ("session_register", "session_resolve", "deliver_receipt", "deliver_envelope"),
+                  "unexpected Rust owner tool")
             return rpc_tool(rust, name, arguments, tasks=False)
         check(name in ("fleet_node_info", "agent_info", "deliver"), "unexpected fleet tool")
         return nodes[FLEET[target]].tool(name, **arguments)

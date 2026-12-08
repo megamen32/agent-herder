@@ -85,7 +85,7 @@ export class FleetGptAdminTransport implements GptAdminTransport {
   // and mutation idempotency stays with the native inputId admission.
   const deadline=Date.now()+(tool==='create_session'?this.options.createDeadlineMs??30000:this.options.readDeadlineMs??10000);
   const code=`return await mcp.call(${JSON.stringify(target)},${JSON.stringify(tool)},${JSON.stringify(args)});`;
-  if((tool==='deliver_message'||tool==='deliver_envelope')&&Array.isArray(args.attachments)&&args.attachments.length&&Buffer.byteLength(code)>65_536){
+  if((tool==='deliver'||tool==='deliver_message'||tool==='deliver_envelope')&&Array.isArray(args.attachments)&&args.attachments.length&&Buffer.byteLength(code)>65_536){
    throw new FleetAttachmentFrameTooLarge();
   }
   return this.facade('exec',{code,timeout_ms:Math.min(60000,Math.max(1,deadline-Date.now())),max_output_bytes:65536},deadline);

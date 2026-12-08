@@ -14,6 +14,7 @@ import {FleetGptAdminTransport} from './fleet-gptadmin-transport.js';
 import {meshFleetTarget,meshNodeOf,readFleetMeshBinding} from './fleet-mesh-binding.js';
 /** Reuses owner-authorized fleet SSH, transporting HTTP to each existing singleton. Never starts MCP stdio or a native controller. */
 export type DirectPeer={hostId:string;sshHost:string;sshPort?:number;nativeUser:string;port:number;python:string};
+export class FleetDirectPreflightError extends Error {}
 export const directFleetPeers:readonly DirectPeer[]=[
  {hostId:'roomhacker-server-100',sshHost:'192.168.2.100',nativeUser:'roomhacker',port:18787,python:'/usr/bin/python3'},
  {hostId:'server-44',sshHost:'192.168.2.5',nativeUser:'roomhacker',port:18791,python:'/usr/bin/python3'},
@@ -336,7 +337,7 @@ export class FleetDirectTransport implements GptAdminTransport {
  private rpc(peer:DirectPeer,method:string,params:Record<string,unknown>,timeoutMs:number,inlineDelivery=false):Promise<unknown>{
   const request=JSON.stringify({...peer,method,params,timeoutMs});
   const bytes=Buffer.byteLength(request);
-  if(bytes>(inlineDelivery?inlineDeliveryFrameBytes:directRequestBytes))throw new Error('direct_request_limit');
+  if(bytes>(inlineDelivery?inlineDeliveryFrameBytes:directRequestBytes))throw new FleetDirectPreflightError('direct_request_limit');
   const local=peer.hostId===hostname()&&peer.nativeUser===userInfo().username;
   const executable=local?peer.python:'/usr/bin/ssh';
   const reverseVia100=peer.hostId==='MacBook-Pro-User.local'&&peer.sshHost==='127.0.0.1'&&hostname()!=='roomhacker-server-100';
@@ -420,7 +421,7 @@ export class FleetDirectTransport implements GptAdminTransport {
  async call(target:string,tool:string,args:Record<string,unknown>,idempotencyKey?:string):Promise<unknown>{
   if(!FLEET_DIRECT_TOOLS.includes(tool))throw new Error('direct_tool_not_authorized');
   if((tool==='mesh_deliver' || tool==='deliver' && args.sender !== undefined)
-    && (args.sender as any)?.hostId!==hostname())throw new Error('direct_sender_host_mismatch');
+    && (args.sender as any)?.hostId!==hostname())throw new FleetDirectPreflightError('direct_sender_host_mismatch');
   if(tool==='workspace_reserve' && (args.owner as any)?.hostId!==hostname())throw new Error('direct_sender_host_mismatch');
   // A stop writes the state of one native session of the peer itself, so an
   // explicit owning machine must be the machine the call really reaches.

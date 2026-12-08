@@ -293,7 +293,7 @@ impl MultiOwner {
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
         let route_action = routed_action_for(request.name.as_ref(), Some(&args));
         if route_name == "discover" && route_action.as_deref() == Some("model_quotas") {
-            if herder::mcp::catalog::dispatch("discover_model_quotas", json!({})).is_err() {
+            if herder::mcp::catalog::dispatch(request.name.as_ref(), Value::Object(args)).is_err() {
                 return Ok(denied("invalid_request"));
             }
             return Ok(

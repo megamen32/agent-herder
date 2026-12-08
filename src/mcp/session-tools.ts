@@ -64,14 +64,15 @@ import {
   handleListModels,
   handleAuditWorktrees,
 } from "../mcp-tools/handlers.js";
-import { startJobResult } from "./results.js";
+import { startJobResult, structuredResult } from "./results.js";
+import { CodexQuotaBlockedError } from "../codex-quota-guard.js";
 import { readModelQuotas } from "../model-quota.js";
 import type { IntegratorFleetRuntime } from "../integrator-fleet-runtime.js";
 import { coordinationNotes, normalizeHostId, type CoordinationNoteStore } from "../coordination-notes.js";
 import { canonicalMeshHostId, GptAdminMesh, type GptAdminTransport, type MeshDelivery } from "../mesh/gptadmin.js";
 import { LocalHarnessMesh } from "../mesh/local.js";
 import { unwrapResult, type MeshAddress } from "../mesh/protocol.js";
-import { FleetDirectTransport, fleetPeers, type DirectPeer } from "../mesh/fleet-direct-transport.js";
+import { FleetDirectPreflightError, FleetDirectTransport, fleetPeers, type DirectPeer } from "../mesh/fleet-direct-transport.js";
 import { composeSessionTitle, mergeSessionLabel, writeSessionLabel } from "../session-labels.js";
 import { assertModelAllowedForDirectory, assertModelAllowedForDirectoryWithPolicy, policyRestrictsModels, type ProjectModelPolicyProvider } from "../project-model-gate.js";
 import { checkDeliveryModel, resolveSessionWorkDirectory, type ProjectModelPolicyStateProvider } from "../project-model-delivery-gate.js";
@@ -974,12 +975,23 @@ export function registerSessionTools(server: McpServer, deps: {
       if (scope?.kind === "deny") throw new Error("project_session_scope_unavailable");
       if (scope && scope.kind !== "ordinary") throw new Error("remote_project_delivery_unsupported");
       try {
-        if (Object.keys(taskOptions(args)).length) {
-          return await (peerTransport ?? new FleetDirectTransport([peer])).call(`mcp:shell:${peer.hostId}:AgentHerder`, "deliver", { ...args, hostId: peer.hostId }) as {content:Array<{type:"text";text:string}>};
+        const transport = peerTransport ?? new FleetDirectTransport([peer]);
+        const target = `mcp:shell:${peer.hostId}:AgentHerder`;
+        const result = Object.keys(taskOptions(args)).length
+          ? await transport.call(target, "deliver", { ...args, hostId: peer.hostId })
+          : await transport.call(target, "send_message", { sessionId: args.sessionId, harness: args.harness, inputId: args.inputId, message: args.message, mode: "queue" });
+        if (!result || typeof result !== "object" || Array.isArray(result)) throw new Error("remote_delivery_receipt_unavailable");
+        if ("content" in result && Array.isArray(result.content)) {
+          return result as { content: Array<{ type: "text"; text: string }> };
         }
-        return await (peerTransport ?? new FleetDirectTransport([peer])).call(`mcp:shell:${peer.hostId}:AgentHerder`, "send_message", {sessionId:args.sessionId,harness:args.harness,inputId:args.inputId,message:args.message,mode:"queue"}) as {content:Array<{type:"text";text:string}>};
-      } catch {
-        return {content:[{type:"text" as const,text:JSON.stringify({ok:false,delivery:"unknown",inputId:args.inputId,admissionUnknown:true,nonRetryable:true,error:"remote_delivery_outcome_unknown"})}]};
+        return structuredResult(result as Record<string, unknown>);
+      } catch (error) {
+        if (error instanceof FleetDirectPreflightError || error instanceof CodexQuotaBlockedError) {
+          return structuredResult({ ok: false, delivery: "not_attempted", inputId: args.inputId,
+            notSubmitted: true, nonRetryable: true, error: error.message });
+        }
+        return structuredResult({ ok: false, delivery: "unknown", inputId: args.inputId,
+          admissionUnknown: true, nonRetryable: true, error: "remote_delivery_outcome_unknown" });
       }
     }
     if (args.project && (!args.name || !args.harness)) throw new Error("Project tracking requires a named target");

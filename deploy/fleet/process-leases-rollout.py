@@ -442,7 +442,7 @@ def failed_reconciliation_evidence_valid(state, receipt, evidence, paired, nativ
         return (decided == evidence["validated_at_unix_ms"]
                 and all(decided - 60000 <= row["observed_at_unix_ms"] <= decided + 5000
                         for row in (consumer, preflight))
-                and validate_consumer(state, consumer, decided - 60000, require_process=False, flat_catalog=False) == recovery["consumer"]
+                and validate_consumer(state, consumer, decided - 60000, require_process=False) == recovery["consumer"]
                 and preflight.get("stage") == "preflight"
                 and preflight["provider_operation_id"] == recovery["scheduler"]["provider_operation_id"]
                 and preflight["request"]["challenge"] == preflight["response"]["challenge"] == state["challenge"]
@@ -594,7 +594,8 @@ def validate_restart(state, receipt):
 
 def schema_has_value(schema, wanted):
     if isinstance(schema, dict):
-        if schema.get("const") == wanted or wanted in schema.get("enum", []):
+        options = schema.get("enum")
+        if schema.get("const") == wanted or (isinstance(options, list) and wanted in options):
             return True
         return any(schema_has_value(value, wanted) for value in schema.values())
     if isinstance(schema, list):
@@ -613,7 +614,7 @@ def schema_has_property(schema, wanted):
     return False
 
 
-def validate_consumer(state, receipt, minimum, require_process=True, *, flat_catalog=True):
+def validate_consumer(state, receipt, minimum, require_process=True):
     receipt_common(state, receipt, "consumer", minimum)
     if receipt.get("method") != "mcp_tools":
         raise ValueError("consumer receipt is not a typed tools/list result")
@@ -624,12 +625,15 @@ def validate_consumer(state, receipt, minimum, require_process=True, *, flat_cat
     if len(names) != len(tools) or len(set(names)) != len(names):
         raise ValueError("consumer tool schemas are malformed or ambiguous")
     indexed = {tool["name"]: tool for tool in tools}
-    required_catalog = (("automation_create", "resource_bind", "session_resolve", "deliver_receipt")
-                        if flat_catalog else ("automation", "resource"))
-    if not all(isinstance(indexed.get(name, {}).get("inputSchema"), dict)
-               for name in required_catalog):
-        raise ValueError("consumer is missing the public " + required_catalog[0] + " schema")
-    if require_process and flat_catalog:
+    flat_names = ("automation_create", "resource_bind", "session_resolve", "deliver_receipt")
+    has_flat = all(isinstance(indexed.get(name, {}).get("inputSchema"), dict) for name in flat_names)
+    if not has_flat:
+        if require_process:
+            raise ValueError("consumer is missing the public automation_create schema")
+        if not all(isinstance(indexed.get(name, {}).get("inputSchema"), dict)
+                   for name in ("automation", "resource")):
+            raise ValueError("consumer is missing the public automation schema")
+    if require_process:
         for name, value in (("automation_create", "process_completion"), ("automation_reconcile_process", "rule_ref"), ("automation_cancel_execution", "request_key"), ("automation_wait_status", "native_session_id")):
             if not isinstance(indexed.get(name, {}).get("inputSchema"), dict):
                 raise ValueError("running automation schema lacks " + name)
@@ -662,7 +666,7 @@ def baseline_receipt(state, kind, receipt):
         if receipt["provider_operation_id"] == state["restart_operation_id"]:
             raise ValueError("baseline restart requires a distinct operation")
     elif kind == "rollback-consumer":
-        return validate_consumer(state, receipt, minimum, require_process=False, flat_catalog=False)
+        return validate_consumer(state, receipt, minimum, require_process=False)
     else:
         return scheduler.validate_receipt(receipt, state["scheduler_identity"]["runtime"]["source_commit"],
             stage="preflight", expected=state["scheduler_identity"], challenge=state["challenge"], minimum=minimum)
@@ -737,7 +741,7 @@ def await_acceptance(state, gate, *, readiness_failed=False):
                         or pair[key]["exe_sha256"] != state["baseline_runtime"][key]["exe_sha256"]):
                     raise ValueError("baseline process restoration is unproved")
             minimum = max(state["rollback_at_unix_ms"], restart["observed_at_unix_ms"])
-            evidence = validate_consumer(state, consumer, minimum, require_process=False, flat_catalog=False)
+            evidence = validate_consumer(state, consumer, minimum, require_process=False)
             schedule = baseline_receipt({**state, "rollback_at_unix_ms": minimum}, kinds[2], proof)
             gate.check()
             if (current_pair(restart["compat_pid"], restart["core_pid"]) != pair
@@ -765,8 +769,7 @@ def record_receipt(args):
             state.get("awaiting_restart_at_unix_ms", state["created_at_unix_ms"]))
     else:
         validate_consumer(state, receipt, state.get("awaiting_restart_at_unix_ms", state["created_at_unix_ms"]),
-                          require_process=args.kind != "baseline-consumer",
-                          flat_catalog=args.kind != "baseline-consumer")
+                          require_process=args.kind != "baseline-consumer")
     name = args.kind + ".json" if args.kind.startswith("rollback-") else {"restart": "restart-ack.json", "consumer": "consumer-receipt.json",
             "scheduler": "scheduler-consumer.json",
             "baseline-consumer": "baseline-consumer-receipt.json"}[args.kind]
@@ -1328,7 +1331,7 @@ def recover(args):
                         expected_cwd=state["baseline_runtime"]["core"]["cwd"])
     receipt = candidate.read_json(args.consumer_receipt)
     consumer = validate_consumer(state, receipt, max(state["updated_at_unix_ms"], now_ms() - 60000),
-                                 require_process=is_candidate, flat_catalog=is_candidate)
+                                 require_process=is_candidate)
     # Recovery cannot erase the paired-runtime requirement. A candidate needs
     # another actual gate query; a settled old core may lack that API, so its
     # canonical TS service is proved without a probe and remains fail closed.

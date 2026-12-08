@@ -3177,7 +3177,9 @@ for line in sys.stdin:
             let _ = fs::remove_file(f.root.join("parent-pid"));
         }
         let mut child = Command::new(&binary)
-            .env_remove("CODEX_THREAD_ID")
+            .env_clear()
+            .env("HOME", &a.root)
+            .env("PATH", "/usr/bin:/bin")
             .arg("--trusted-owner-profile")
             .arg(&a.profile)
             .arg("--trusted-owner-profile")
@@ -3217,6 +3219,33 @@ for line in sys.stdin:
             2,
             "{discover}"
         );
+        if !restart {
+            use serde_json::json;
+            for params in [
+                json!({"name":"discover_model_quotas"}),
+                json!({"name":"discover_model_quotas","arguments":{}}),
+            ] {
+                let quotas = call("tools/call", params);
+                assert!(
+                    quotas["result"]["structuredContent"]["providers"].is_array(),
+                    "{quotas}"
+                );
+            }
+            // Exercise the compatibility alias alongside the advertised tool.
+            for (name, arguments) in [
+                ("discover_model_quotas", json!({"node_ref":"node"})),
+                (
+                    "discover",
+                    json!({"action":"model_quotas","node_ref":"node"}),
+                ),
+            ] {
+                let refused = call("tools/call", json!({"name":name,"arguments":arguments}));
+                assert_eq!(
+                    refused["result"]["structuredContent"]["code"], "invalid_request",
+                    "{refused}"
+                );
+            }
+        }
         let implicit = call(
             "tools/call",
             serde_json::json!({"name":"session_context","arguments":{}}),

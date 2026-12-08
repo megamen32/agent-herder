@@ -666,16 +666,27 @@ class CoordinatorContracts(unittest.TestCase):
         state = rollout.read_state(self.args.job_dir)
         flat = self.receipt(state, process=False)
         legacy = self.receipt(state, process=False, legacy=True)
-        self.assertEqual(rollout.validate_consumer(
-            state, flat, state["created_at_unix_ms"], require_process=False, flat_catalog=True
-        )["method"], "mcp_tools")
-        self.assertEqual(rollout.validate_consumer(
-            state, legacy, state["created_at_unix_ms"], require_process=False, flat_catalog=False
-        )["method"], "mcp_tools")
+        rollback_state = {**state, "phase": "awaiting_baseline_restart",
+                          "rollback_at_unix_ms": state["created_at_unix_ms"]}
+        for catalog, receipt in (("flat", flat), ("legacy", legacy)):
+            with self.subTest(baseline_catalog=catalog):
+                evidence = rollout.baseline_receipt(rollback_state, "rollback-consumer", receipt)
+                self.assertEqual(evidence["schema_sha256"], receipt["schema_sha256"])
+                self.assertEqual(rollout.validate_consumer(
+                    state, receipt, state["created_at_unix_ms"], require_process=False
+                ), evidence)
         with self.assertRaisesRegex(ValueError, "missing the public automation_create schema"):
-            rollout.validate_consumer(
-                state, legacy, state["created_at_unix_ms"], require_process=False, flat_catalog=True
-            )
+            rollout.validate_consumer(state, legacy, state["created_at_unix_ms"])
+
+    def test_candidate_rejects_non_array_process_enum(self):
+        self.prepare_recovery()
+        state = rollout.read_state(self.args.job_dir)
+        receipt = self.receipt(state)
+        create = next(tool for tool in receipt["tools"] if tool["name"] == "automation_create")
+        create["inputSchema"]["properties"]["kind"] = {"enum": "prefix_process_completion_suffix"}
+        receipt["schema_sha256"] = rollout.json_hash(receipt["tools"])
+        with self.assertRaisesRegex(ValueError, "automation_create"):
+            rollout.validate_consumer(state, receipt, state["created_at_unix_ms"])
 
     def test_live_coordinator_cannot_be_recovered(self):
         self.args.deadline_seconds = 0.01
