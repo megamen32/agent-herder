@@ -898,7 +898,21 @@ mod tests {
         let token_path =
             std::env::temp_dir().join(format!("herder-extension-token-{}", std::process::id()));
         let _ = std::fs::remove_file(&token_path);
-        std::fs::write(&token_path, &token).unwrap();
+        use std::{
+            io::Write,
+            os::unix::fs::{OpenOptionsExt, PermissionsExt},
+        };
+        let mut token_file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&token_path)
+            .unwrap();
+        token_file.write_all(token.as_bytes()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let extension_address = TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap()

@@ -284,9 +284,12 @@ impl Page {
         }
     }
 
-    pub(super) async fn first_send_route(&mut self) -> Result<Option<String>, RpcError> {
+    pub(super) async fn first_send_route(
+        &mut self,
+        ticket: &str,
+    ) -> Result<Option<String>, RpcError> {
         match self {
-            Self::ChatGpt(page) => page.first_send_route().await.map_err(RpcError::from),
+            Self::ChatGpt(page) => page.first_send_route(ticket).await.map_err(RpcError::from),
             Self::Zai(_) => Ok(None),
         }
     }
@@ -366,7 +369,7 @@ impl Page {
         arm_attempt: F,
     ) -> Result<(String, String), BrowserSubmitError>
     where
-        F: FnMut(&[String]) -> Result<(), BrowserSubmitError>,
+        F: FnMut(&[String], &str) -> Result<(), BrowserSubmitError>,
     {
         match self {
             Self::ChatGpt(page) => {

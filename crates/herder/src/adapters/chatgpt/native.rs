@@ -214,8 +214,11 @@ impl ChatGptReader {
 
     pub(crate) async fn first_send_route(
         &mut self,
+        ticket: &str,
     ) -> Result<Option<String>, ChatGptReadError> {
-        let value = self.native("witness", json!({"id": Value::Null})).await?;
+        let value = self
+            .native("witness", json!({"id": Value::Null, "ticket": ticket}))
+            .await?;
         match value {
             Value::Null => Ok(None),
             Value::Object(object) => object
@@ -339,7 +342,7 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
-        mut arm_attempt: Option<&mut dyn FnMut(&[String]) -> Result<(), BrowserSubmitError>>,
+        mut arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
         if (text.trim().is_empty() && attachments.is_empty())
@@ -393,7 +396,7 @@ impl ChatGptReader {
             return Err(BeforeSend);
         }
         if let Some(arm_attempt) = arm_attempt.as_deref_mut() {
-            arm_attempt(&before)?;
+            arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();
         fill["attachments"] = json!(attachments);
@@ -478,6 +481,7 @@ mod tests {
     #[test]
     fn uncertain_first_send_route_requires_a_new_complete_inventory_witness() {
         assert!(COMPOSER.contains("request.op === 'witness'"));
+        assert!(COMPOSER.contains("witness.ticket !== request.ticket"));
         assert!(COMPOSER.contains("witness.complete"));
         assert!(COMPOSER.contains("witness.known.has(witness.route)"));
         assert!(COMPOSER.contains("location.pathname !== '/c/' + witness.route"));

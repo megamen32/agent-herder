@@ -104,6 +104,7 @@ mod tests {
             chatgpt_attempt: Some(ChatGptAttempt {
                 input: "input-1".into(),
                 text: "same text".into(),
+                ticket: Some("ticket-1".into()),
                 remote: Some("11111111-1111-4111-8111-111111111111".into()),
                 target: "bezbrowser-tab-1".into(),
                 boundary: vec!["before-message".into()],
@@ -112,6 +113,32 @@ mod tests {
         };
         assert!(Sessions::recovery_attempt(&draft, "input-1").is_some());
         assert!(Sessions::recovery_attempt(&draft, "input-2").is_none());
+    }
+
+    #[test]
+    fn chatgpt_recovery_keeps_target_and_witness_ticket_without_a_route() {
+        let draft = Draft {
+            id: "draft:11111111-1111-4111-8111-111111111111".into(),
+            title: "late route".into(),
+            state: DraftState::Uncertain,
+            remote_id: None,
+            target_id: None,
+            first_message: None,
+            zai_attempt: None,
+            chatgpt_attempt: Some(ChatGptAttempt {
+                input: "input-1".into(),
+                text: "same text".into(),
+                ticket: Some("ticket-1".into()),
+                remote: None,
+                target: "bezbrowser-tab-1".into(),
+                boundary: vec![],
+                binding: "a".repeat(64),
+            }),
+        };
+        let attempt = Sessions::recovery_attempt(&draft, "input-1").unwrap();
+        assert_eq!(attempt.target, "bezbrowser-tab-1");
+        assert_eq!(attempt.ticket.as_deref(), Some("ticket-1"));
+        assert_eq!(attempt.remote, None);
     }
 
     #[test]
@@ -148,6 +175,30 @@ mod tests {
             Sessions::exact_chatgpt_row(&present, "same", &boundary).unwrap()["id"],
             "new"
         );
+    }
+
+    #[test]
+    fn chatgpt_recovery_normalizes_readback_and_accepts_image_only_rows() {
+        let boundary = Vec::new();
+        let rows = json!([
+            {"id":"text","role":"user","text":"  same  "},
+            {"id":"image","role":"user","text":"[Изображение]",
+             "attachments":[{"id":"file","image":true}]}
+        ]);
+        assert_eq!(
+            Sessions::exact_chatgpt_row(&rows, "same\n", &boundary).unwrap()["id"],
+            "text"
+        );
+        assert_eq!(
+            Sessions::exact_chatgpt_row(&rows, "", &boundary).unwrap()["id"],
+            "image"
+        );
+    }
+
+    #[test]
+    fn unknown_cleanup_closes_chatgpt_but_keeps_zai_target() {
+        assert!(should_close_unknown_target(Provider::ChatGpt));
+        assert!(!should_close_unknown_target(Provider::Zai));
     }
 
     #[test]
@@ -508,31 +559,58 @@ impl Sessions {
             return Ok(json!([]));
         };
         let draft = self.drafts.get(&key).map_err(stored_error)?;
+        if draft.state == DraftState::Admitted
+            && draft
+                .chatgpt_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.input == input)
+            && let (Some(_remote), Some(message), Some(_target)) = (
+                draft.remote_id.as_deref(),
+                draft.first_message.as_deref(),
+                draft.target_id.as_deref(),
+            )
+        {
+            return Ok(
+                json!([{"id":message,"nativeMessageId":message,"role":"user",
+                "sessionId":id,"inputId":input}]),
+            );
+        }
         if draft.state != DraftState::Uncertain {
             return Ok(json!([]));
         }
-        let Some(attempt) = Self::recovery_attempt(&draft, input) else {
-            return Ok(json!([]));
-        };
-        let Some(remote) = attempt.remote.as_deref() else {
+        let Some(attempt) = Self::recovery_attempt(&draft, input).cloned() else {
             return Ok(json!([]));
         };
         let target = attempt.target.clone();
+        let mut remote = attempt.remote.clone();
         for _ in 0..60 {
-            if let Ok(rows) = self
-                .chatgpt_attempt_messages(config, remote, id, &target)
-                .await
+            if remote.is_none()
+                && let Some(ticket) = attempt.ticket.as_deref()
+                && let Ok(mut page) = Page::attach(config, &target).await
             {
-                if let Some(mut row) =
-                    Self::exact_chatgpt_row(&rows, &attempt.text, &attempt.boundary)
+                if let Ok(Some(route)) = page.first_send_route(ticket).await
+                    && valid_route(&route)
                 {
-                    let message = row["id"].as_str().ok_or(RpcError::Unavailable)?;
                     self.drafts
-                        .bind(&key, remote, message, &target)
+                        .uncertain_chatgpt(&key, &route)
                         .map_err(stored_error)?;
-                    row["inputId"] = json!(input);
-                    return Ok(json!([row]));
+                    remote = Some(route);
                 }
+                page.release().await;
+            }
+            if let Some(route) = remote.as_deref()
+                && let Ok(rows) = self
+                    .chatgpt_attempt_messages(config, route, id, &target)
+                    .await
+                && let Some(mut row) =
+                    Self::exact_chatgpt_row(&rows, &attempt.text, &attempt.boundary)
+            {
+                let message = row["id"].as_str().ok_or(RpcError::Unavailable)?;
+                self.drafts
+                    .bind(&key, route, message, &target)
+                    .map_err(stored_error)?;
+                row["inputId"] = json!(input);
+                return Ok(json!([row]));
             }
             sleep(Duration::from_millis(500)).await;
         }
@@ -547,17 +625,30 @@ impl Sessions {
     }
 
     fn exact_chatgpt_row(rows: &Value, text: &str, boundary: &[String]) -> Option<Value> {
+        let expected = text.trim();
         rows.as_array()?
             .iter()
             .rev()
             .find(|row| {
                 row["role"] == "user"
-                    && row["text"] == text
+                    && Self::chatgpt_text_matches(row, expected)
                     && row["id"]
                         .as_str()
                         .is_some_and(|id| !boundary.iter().any(|before| before == id))
             })
             .cloned()
+    }
+
+    fn chatgpt_text_matches(row: &Value, expected: &str) -> bool {
+        let Some(observed) = row["text"].as_str().map(str::trim) else {
+            return false;
+        };
+        observed == expected
+            || (expected.is_empty()
+                && observed == "[Изображение]"
+                && row["attachments"]
+                    .as_array()
+                    .is_some_and(|files| files.iter().any(|file| file["image"] == true)))
     }
 
     async fn chatgpt_attempt_messages(
@@ -747,9 +838,9 @@ impl Sessions {
                 .await
             }
             page @ Page::ChatGpt(_) => {
-                page.submit_first(text, files, input, |boundary| {
+                page.submit_first(text, files, input, |boundary, ticket| {
                     self.drafts
-                        .arm_chatgpt(key, input, text, &target, boundary.to_vec())
+                        .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
                         .map_err(|_| BeforeSend)
                 })
                 .await
@@ -771,7 +862,11 @@ impl Sessions {
             }
             _ => {
                 if config.provider == Provider::ChatGpt
-                    && let Ok(Some(remote)) = fresh.first_send_route().await
+                    && let Some(ticket) =
+                        self.drafts.get(key).ok().and_then(|draft| {
+                            draft.chatgpt_attempt.and_then(|attempt| attempt.ticket)
+                        })
+                    && let Ok(Some(remote)) = fresh.first_send_route(&ticket).await
                     && valid_route(&remote)
                 {
                     let _ = self.drafts.uncertain_chatgpt(key, &remote);
@@ -779,7 +874,9 @@ impl Sessions {
                     self.writer = Some((remote, fresh));
                     return Err(Unknown);
                 }
-                fresh.close_created().await;
+                if should_close_unknown_target(config.provider) {
+                    fresh.close_created().await;
+                }
                 let _ = self.drafts.uncertain(key);
                 Err(Unknown)
             }
@@ -831,4 +928,8 @@ impl Sessions {
         }
         Ok(message)
     }
+}
+
+fn should_close_unknown_target(provider: Provider) -> bool {
+    provider == Provider::ChatGpt
 }

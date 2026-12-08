@@ -62,4 +62,10 @@ mod tests {
             true
         ));
     }
+
+    #[test]
+    fn ordinary_codex_and_opencode_recovery_stays_on_the_existing_read_path() {
+        assert!(!uses_receipt_recovery("codex", &json!("direct"), false));
+        assert!(!uses_receipt_recovery("opencode", &json!("direct"), false));
+    }
 }

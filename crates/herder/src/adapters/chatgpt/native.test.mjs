@@ -152,6 +152,25 @@ test('a newly published conversation confirms its own native user ID', async t =
   assert.equal(await page.evaluate(() => clicks), 1);
 });
 
+test('a first-send witness is bound to the same attempt ticket', async t => {
+  const {page, call} = await fixture(t);
+  const args = {ticket: 'attempt-1'};
+  assert.deepEqual((await call('baseline', args)).value, []);
+  assert.equal((await call('fill', {...args, text})).value, true);
+  await page.evaluate(() => {
+    document.querySelector('form').addEventListener('submit', () => {
+      chats.fresh = {conversation_id: 'fresh', messages: [
+        {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}},
+      ]};
+      inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+      history.replaceState({}, '', '/c/fresh');
+    });
+  });
+  assert.equal((await call('click', args)).value, true);
+  assert.equal((await call('witness', {ticket: 'other-attempt'})).value, null);
+  assert.deepEqual((await call('witness', args)).value, {route: 'fresh'});
+});
+
 test('native async status is scoped to the requested chat and a busy signal survives an idle-looking editor', async t => {
   const {page, call} = await fixture(t, 'old');
   for (const [status, expected] of [[-1, 'busy'], [3, 'busy'], ['running', 'busy'], [0, 'idle']]) {

@@ -350,8 +350,16 @@ impl BrowserMcp for PersistentStdioBrowserMcp {
                 return Err(error);
             }
         };
-        resolve_stdio_task(session, response, deadline)
+        let result = resolve_stdio_task(session, response, deadline);
+        if result.as_ref().is_err_and(should_drop_stdio_session) {
+            guard.take();
+        }
+        result
     }
+}
+
+fn should_drop_stdio_session(error: &ParentSinkError) -> bool {
+    error.code == "browser_chat_transport_unknown"
 }
 
 fn resolve_stdio_task(
@@ -378,6 +386,9 @@ fn resolve_stdio_task(
             deadline,
         )?;
         let poll = receive_response(&session.responses, id, deadline)?;
+        if poll.get("error").is_some() {
+            return parse_tool_response(&poll.to_string());
+        }
         match poll["result"]["status"].as_str() {
             Some("completed") => {
                 let result = poll["result"]["result"].clone();
@@ -539,6 +550,48 @@ for line in sys.stdin:
         );
         assert_eq!(mcp.call("task-tool", json!({})).unwrap()["ok"], true);
         let _ = std::fs::remove_file(script);
+    }
+
+    #[test]
+    fn persistent_stdio_returns_task_rpc_errors_without_dropping_the_session() {
+        let source = r#"import json, sys
+failed = False
+for line in sys.stdin:
+    value = json.loads(line)
+    method = value.get("method")
+    if method == "initialize":
+        response = {"jsonrpc":"2.0", "id":value["id"], "result":{"protocolVersion":"2025-06-18"}}
+    elif method == "tools/call":
+        response = {"jsonrpc":"2.0", "id":value["id"], "result":{"taskId":"task-1"}}
+    elif method == "tasks/get" and not failed:
+        failed = True
+        response = {"jsonrpc":"2.0", "id":value["id"], "error":{"code":-32000,"message":"unsupported tasks"}}
+    elif method == "tasks/get":
+        response = {"jsonrpc":"2.0", "id":value["id"], "result":{"status":"completed","result":{"structuredContent":{"ok":True}}}}
+    else:
+        continue
+    print(json.dumps(response), flush=True)
+"#;
+        let mcp = PersistentStdioBrowserMcp::new(
+            vec!["python3".into(), "-c".into(), source.into()],
+            "test-client".into(),
+        );
+
+        let error = mcp.call("task-tool", json!({})).unwrap_err();
+        assert_eq!(error.code, "browser_chat_rpc_error");
+        assert_eq!(error.message, "unsupported tasks");
+        assert_eq!(mcp.call("task-tool", json!({})).unwrap()["ok"], true);
+        assert!(!should_drop_stdio_session(&error));
+    }
+
+    #[test]
+    fn polling_transport_errors_mark_the_stdio_session_for_drop() {
+        assert!(should_drop_stdio_session(&ParentSinkError::unknown(
+            "browser_chat_transport_unknown"
+        )));
+        assert!(!should_drop_stdio_session(&ParentSinkError::unknown(
+            "browser_chat_rpc_error"
+        )));
     }
 
     #[test]

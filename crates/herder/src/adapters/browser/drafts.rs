@@ -68,6 +68,8 @@ impl ZaiAttempt {
 pub(super) struct ChatGptAttempt {
     pub(super) input: String,
     pub(super) text: String,
+    #[serde(default)]
+    pub(super) ticket: Option<String>,
     pub(super) remote: Option<String>,
     pub(super) target: String,
     pub(super) boundary: Vec<String>,
@@ -240,7 +242,7 @@ impl Record {
                     ..self
                 })
             }
-            (Sending, Transition::MarkChatGptUncertain(remote))
+            (Sending | Uncertain, Transition::MarkChatGptUncertain(remote))
                 if provider == Provider::ChatGpt
                     && valid_route(remote)
                     && self
@@ -286,10 +288,16 @@ impl Record {
                 if !valid_remote(provider, remote)
                     || !valid_message(message)
                     || !valid_route(target)
-                    || self
-                        .zai_attempt
-                        .as_ref()
-                        .is_some_and(|a| a.target != target || a.binding != binding)
+                    || match provider {
+                        Provider::ChatGpt => self
+                            .chatgpt_attempt
+                            .as_ref()
+                            .is_some_and(|a| a.target != target || a.binding != binding),
+                        Provider::Zai => self
+                            .zai_attempt
+                            .as_ref()
+                            .is_some_and(|a| a.target != target || a.binding != binding),
+                    }
                 {
                     return Err(io::Error::new(
                         ErrorKind::InvalidInput,
@@ -353,6 +361,9 @@ impl Record {
                     || !valid_message(&a.input)
                     || a.text.len() > 16_000
                     || a.text.contains('\0')
+                    || a.ticket
+                        .as_deref()
+                        .is_some_and(|ticket| !valid_route(ticket))
                     || !valid_route(&a.target)
                     || a.remote
                         .as_deref()
@@ -765,6 +776,7 @@ impl DraftStore {
         draft: &str,
         input: &str,
         text: &str,
+        ticket: &str,
         target: &str,
         boundary: Vec<String>,
     ) -> io::Result<()> {
@@ -772,6 +784,7 @@ impl DraftStore {
         if !valid_message(input)
             || text.len() > 16_000
             || text.contains('\0')
+            || !valid_route(ticket)
             || !valid_route(target)
             || boundary.len() > 180
             || boundary.iter().any(|id| !valid_route(id))
@@ -785,6 +798,7 @@ impl DraftStore {
                 ChatGptAttempt {
                     input: input.into(),
                     text: text.into(),
+                    ticket: Some(ticket.into()),
                     remote: None,
                     target: target.into(),
                     boundary,
@@ -812,18 +826,35 @@ impl DraftStore {
         let (provider, dir, guard) = self.directory(false)?;
         guard.lock()?;
         let record = read_record(&dir, provider, id)?;
-        let binding = record
-            .zai_attempt
-            .as_ref()
-            .map(|attempt| attempt.binding.as_str())
+        let attempt_binding = match provider {
+            Provider::ChatGpt => record
+                .chatgpt_attempt
+                .as_ref()
+                .map(|attempt| attempt.binding.as_str()),
+            Provider::Zai => record
+                .zai_attempt
+                .as_ref()
+                .map(|attempt| attempt.binding.as_str()),
+        };
+        let binding = attempt_binding
             .filter(|binding| {
                 *binding == self.target_binding
                     || self.legacy_target_binding.as_deref() == Some(*binding)
             })
             .unwrap_or(&self.target_binding)
             .to_owned();
+        let attempt_matches = match provider {
+            Provider::ChatGpt => record
+                .chatgpt_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.binding == binding),
+            Provider::Zai => record
+                .zai_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.binding == binding),
+        };
         if record.state == DraftState::Admitted
-            && record.zai_attempt.is_some()
+            && attempt_matches
             && record.raw_remote(provider) == Some(remote)
             && record
                 .native_input_message_id
@@ -1112,6 +1143,7 @@ mod tests {
                 &id,
                 "input-1",
                 "same text",
+                "ticket-1",
                 "tab-1",
                 vec!["before-message".into()],
             )
@@ -1129,6 +1161,26 @@ mod tests {
         assert_eq!(
             home.disk("chatgpt", &id)["chatgptAttempt"]["remote"],
             REMOTE
+        );
+    }
+
+    #[test]
+    fn chatgpt_bind_is_idempotent_after_reconciliation() {
+        let home = Home::new();
+        let store = home.store("chatgpt");
+        let id = store.create("repeat receipt").unwrap().id;
+        store.begin(&id).unwrap();
+        store
+            .arm_chatgpt(&id, "input-1", "same text", "ticket-1", "tab-1", vec![])
+            .unwrap();
+        store.uncertain(&id).unwrap();
+        store.uncertain_chatgpt(&id, REMOTE).unwrap();
+        store.bind(&id, REMOTE, "chatgpt-message", "tab-1").unwrap();
+        store.bind(&id, REMOTE, "chatgpt-message", "tab-1").unwrap();
+        assert_eq!(store.get(&id).unwrap().state, DraftState::Admitted);
+        assert_eq!(
+            home.disk("chatgpt", &id)["nativeMessageId"],
+            "chatgpt-message"
         );
     }
 

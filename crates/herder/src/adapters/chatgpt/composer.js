@@ -297,7 +297,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return true;
   }
   if (request.op === 'witness') {
-    if (!witness?.clicked || witness.target !== id || witness.scope !== request.scope ||
+    if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
         witness.interrupted || id !== null || !witness.route || !witness.complete ||
         witness.known.has(witness.route) || location.pathname !== '/c/' + witness.route) return null;
     return {route: witness.route};
