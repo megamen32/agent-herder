@@ -7,6 +7,8 @@ pub mod adapters {
     pub mod cdp;
     pub mod codex {
         pub mod connection;
+        #[cfg(target_os = "linux")]
+        pub mod isolated_worker;
         pub mod inventory;
         pub mod control;
         pub mod create;
