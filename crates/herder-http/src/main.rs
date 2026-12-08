@@ -290,6 +290,8 @@ async fn serve_http<H: ServerHandler + 'static>(
                     .get_all(header::ORIGIN)
                     .iter()
                     .all(|s| s == middleware_origin.as_str());
+            let caller_harness = caller_harness.clone();
+            let caller_node = caller_node.clone();
             async move {
                 if allowed {
                     let mut request = request;
