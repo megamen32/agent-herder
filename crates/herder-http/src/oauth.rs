@@ -808,7 +808,10 @@ fn same_redirect(registered: &str, requested: &str) -> bool {
 
 fn basic_client_id(headers: &HeaderMap) -> Option<String> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let encoded = value.strip_prefix("Basic ").or_else(|| value.strip_prefix("basic "))?;
+    let (scheme, encoded) = value.split_once(char::is_whitespace)?;
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return None;
+    }
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
         .ok()?;
@@ -1091,5 +1094,14 @@ mod tests {
         assert!(same_redirect("http://127.0.0.1/callback", "http://127.0.0.1:9/callback"));
         assert!(!same_redirect("http://localhost:1/callback", "http://localhost:1/other"));
         assert!(!same_redirect("https://a.example:1/cb", "https://a.example:2/cb"));
+    }
+
+    #[test]
+    fn basic_client_id_accepts_case_insensitive_auth_scheme() {
+        let mut headers = HeaderMap::new();
+        let encoded = base64::engine::general_purpose::STANDARD.encode("registered-client:");
+        headers.insert(header::AUTHORIZATION, format!("BASIC {encoded}").parse().unwrap());
+
+        assert_eq!(basic_client_id(&headers).as_deref(), Some("registered-client"));
     }
 }
