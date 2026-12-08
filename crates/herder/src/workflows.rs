@@ -27,6 +27,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Verify a GitHub webhook signature without retaining the webhook secret.
 /// The comparison is constant-time and accepts only the documented sha256
@@ -482,15 +483,21 @@ fn effective_effort(
     step_effort: Option<&str>,
     options_effort: Option<&str>,
 ) -> Result<Option<String>, String> {
-    Ok(normalize_effort(step_effort)?
-        .or(normalize_effort(options_effort)?)
-        .or_else(|| default_effort(model).map(str::to_owned)))
+    let step_effort = normalize_effort(step_effort)?;
+    if step_effort.is_some() {
+        return Ok(step_effort);
+    }
+    Ok(normalize_effort(options_effort)?.or_else(|| default_effort(model).map(str::to_owned)))
 }
 
 fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
     harness
         .map(|harness| harness.eq_ignore_ascii_case("codex"))
         .unwrap_or(!remote)
+}
+
+fn model_for_create(is_codex: bool, remote: bool, model: Option<&str>) -> Option<String> {
+    (is_codex || remote).then(|| model.map(str::to_owned)).flatten()
 }
 
 /// Parse and validate the one structured answer accepted from a child.
@@ -895,8 +902,8 @@ const REMOTE_POLL_MS: u64 = 5_000;
 fn remote_answer(
     status: &Value,
     messages: &Value,
-    since_ms: u64,
-) -> Result<Option<String>, String> {
+    last_message_id: Option<&str>,
+) -> Result<Option<WorkflowCompletion>, String> {
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         return Err(failure
             .as_str()
@@ -910,21 +917,42 @@ fn remote_answer(
     if !matches!(state, "idle" | "completed" | "finished" | "stopped") {
         return Ok(None);
     }
-    let created = |message: &Value| message["created"].as_f64().unwrap_or(0.0);
     let list = messages["page"]["messages"]
         .as_array()
         .or_else(|| messages["messages"].as_array());
+    let Some(list) = list else {
+        return Ok(None);
+    };
+    let Some(last_user_index) = list
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| (message["role"] == "user").then_some(index))
+    else {
+        return Ok(None);
+    };
     Ok(list
-        .into_iter()
-        .flatten()
-        .filter(|message| message["role"] == "assistant")
-        .filter(|message| created(message) + 5_000.0 >= since_ms as f64)
-        .filter_map(|message| {
+        .iter()
+        .enumerate()
+        .skip(last_user_index.saturating_add(1))
+        .rev()
+        .filter(|(_, message)| message["role"] == "assistant")
+        .filter_map(|(_, message)| {
+            let message_id = message["id"]
+                .as_str()
+                .or_else(|| message["message_id"].as_str())
+                .or_else(|| message["messageId"].as_str())
+                .or_else(|| message["nativeMessageId"].as_str())?;
+            if last_message_id == Some(message_id) {
+                return None;
+            }
             let text = message["text"].as_str()?.trim();
-            (!text.is_empty()).then(|| (created(message), text.to_owned()))
+            (!text.is_empty()).then(|| WorkflowCompletion {
+                message_id: message_id.to_owned(),
+                text: text.to_owned(),
+            })
         })
-        .max_by(|left, right| left.0.total_cmp(&right.0))
-        .map(|(_, text)| text))
+        .next())
 }
 
 /// A delivery whose outcome is still being confirmed, or whose key was
@@ -1026,6 +1054,8 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
+        // Keep retries compatible with runs admitted before string arguments were normalized.
+        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let args = normalize_workflow_args(args);
         let blocks = self
             .blocks
@@ -1033,8 +1063,6 @@ impl WorkflowApplication {
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        // The key identifies the run across retries; its digest keeps long arguments addressable.
-        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
         let (job, created) = self
             .jobs
             .start_new("workflow", request_key, None)
@@ -1836,6 +1864,16 @@ impl WorkflowApplication {
                         return;
                     }
                     let _ = self.jobs.update(id, |job| {
+                        let active = job.state == JobState::Waiting
+                            && job.result.as_ref().is_some_and(|result| {
+                                result["pending"].as_array().is_some_and(|pending| {
+                                    pending.iter().any(|pending| pending["key"] == call.key)
+                                }) && result["dispatch"][&call.key]["session_ref"]
+                                    == dispatch["session_ref"]
+                            });
+                        if !active {
+                            return;
+                        }
                         let mut result = job.result.clone().unwrap_or_else(|| json!({}));
                         result["dispatch"][&call.key]["schema_attempts"] = json!(next_attempt);
                         result["dispatch"][&call.key]["dispatched_at"] = json!(unix_ms());
@@ -1897,7 +1935,7 @@ impl WorkflowApplication {
             call.clone(),
         );
         let dispatch = dispatch.clone();
-        let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
+        let last_message_id = dispatch["last_message_id"].as_str().map(str::to_owned);
         let timeout = ask_timeout(&call, &dispatch);
         tokio::spawn(async move {
             let read = |request| {
@@ -1923,17 +1961,10 @@ impl WorkflowApplication {
                     cursor: None,
                 }))
                 .await;
-                remote_answer(&status, &messages, since)
+                remote_answer(&status, &messages, last_message_id.as_deref())
             };
             match outcome {
-                Ok(Some(answer)) => {
-                    let completion = WorkflowCompletion {
-                        message_id: format!(
-                            "remote:{}",
-                            dispatch["dispatched_at"].as_u64().unwrap_or_default()
-                        ),
-                        text: answer,
-                    };
+                Ok(Some(completion)) => {
                     application
                         .settle_agent_answer(
                             &id,
@@ -2038,7 +2069,11 @@ impl WorkflowApplication {
                         .filter(|cwd| !cwd.is_empty())
                         .map(str::to_owned)
                         .unwrap_or_else(|| host.cwd.clone()),
-                    model: is_codex.then(|| args["model"].as_str().map(str::to_owned)).flatten(),
+                    model: model_for_create(
+                        is_codex,
+                        remote_instance.is_some(),
+                        args["model"].as_str(),
+                    ),
                     reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                     service_tier: None,
                 });
@@ -2342,6 +2377,8 @@ fn git_command(repo: &Path, args: &[&str]) -> tokio::process::Command {
             "-c",
             "core.pager=cat",
             "-c",
+            "core.quotepath=false",
+            "-c",
             "diff.external=",
         ])
         .args(args)
@@ -2386,6 +2423,84 @@ async fn git(repo: &Path, limit: usize, args: &[&str]) -> Result<String, String>
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end()
         .to_owned())
+}
+
+async fn read_bounded<R>(mut reader: R, limit: usize) -> io::Result<(Vec<u8>, bool)>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = Vec::with_capacity(limit.min(8192));
+    let mut buffer = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        let available = limit.saturating_sub(output.len());
+        let kept = available.min(read);
+        output.extend_from_slice(&buffer[..kept]);
+        truncated |= kept < read;
+    }
+    Ok((output, truncated))
+}
+
+async fn git_diff_output(
+    repo: &Path,
+    args: &[&str],
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut child = git_command(repo, args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| format!("git diff could not start: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "git diff stdout was not piped".to_owned())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git diff stderr was not piped".to_owned())?;
+    let (stdout, stderr) = tokio::join!(
+        read_bounded(stdout, max_bytes),
+        read_bounded(stderr, GIT_OUTPUT_LIMIT)
+    );
+    let status = child
+        .wait()
+        .await
+        .map_err(|error| format!("git diff could not wait: {error}"))?;
+    let (stdout, truncated) = stdout.map_err(|error| format!("git diff stdout failed: {error}"))?;
+    let stderr = stderr
+        .map_err(|error| format!("git diff stderr failed: {error}"))?
+        .0;
+    if !status.success() {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    Ok((stdout, truncated))
+}
+
+fn parse_name_status_z(names: &str) -> Vec<(String, String)> {
+    let mut parts = names.split('\0').filter(|part| !part.is_empty());
+    let mut rows = Vec::new();
+    while let Some(status) = parts.next() {
+        let path = if status.starts_with(['R', 'C']) {
+            parts.next();
+            parts.next()
+        } else {
+            parts.next()
+        };
+        if let Some(path) = path {
+            rows.push((status.to_owned(), path.to_owned()));
+        }
+    }
+    rows
 }
 
 fn valid_repo_path(path: &str) -> bool {
@@ -2452,29 +2567,35 @@ async fn git_diff(
     }
     let base_ref = format!("{base}^{{commit}}");
     let head_ref = format!("{head}^{{commit}}");
-    git(
+    let base_commit = git(
         repo,
         GIT_OUTPUT_LIMIT,
         &["rev-parse", "--verify", &base_ref],
     )
     .await
     .map_err(|error| format!("git diff ref validation failed: {error}"))?;
-    git(
+    let head_commit = git(
         repo,
         GIT_OUTPUT_LIMIT,
         &["rev-parse", "--verify", &head_ref],
     )
     .await
     .map_err(|error| format!("git diff ref validation failed: {error}"))?;
-    let range = format!("{base}...{head}");
-    let mut name_args = vec!["diff", "--name-status", range.as_str()];
+    let range = format!("{base_commit}...{head_commit}");
+    let mut name_args = vec!["diff", "--name-status", "-z", range.as_str()];
     let mut numstat_args = vec!["diff", "--numstat", range.as_str()];
     let context = if full {
         "--unified=999999"
     } else {
         "--unified=3"
     };
-    let mut diff_args = vec!["diff", "--no-ext-diff", context, range.as_str()];
+    let mut diff_args = vec![
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        context,
+        range.as_str(),
+    ];
     let file_args: Vec<&str> = files
         .as_deref()
         .unwrap_or_default()
@@ -2491,19 +2612,8 @@ async fn git_diff(
     }
     let names = git(repo, GIT_OUTPUT_LIMIT, &name_args).await?;
     let stats = git(repo, GIT_OUTPUT_LIMIT, &numstat_args).await?;
-    let raw_diff = git_command(repo, &diff_args)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| format!("git diff could not start: {error}"))?;
-    if !raw_diff.status.success() {
-        return Err(format!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&raw_diff.stderr).trim()
-        ));
-    }
-    let mut full_diff = String::from_utf8_lossy(&raw_diff.stdout).into_owned();
+    let (raw_diff, raw_truncated) = git_diff_output(repo, &diff_args, max_bytes).await?;
+    let mut full_diff = String::from_utf8_lossy(&raw_diff).into_owned();
     if !full {
         let changed_signatures: Vec<String> = full_diff
             .lines()
@@ -2535,7 +2645,14 @@ async fn git_diff(
             })
             .collect();
         for name in changed_signatures {
-            let grep_args = ["grep", "-n", "--fixed-strings", name.as_str(), head, "--"];
+            let grep_args = [
+                "grep",
+                "-n",
+                "--fixed-strings",
+                name.as_str(),
+                head_commit.as_str(),
+                "--",
+            ];
             if let Ok(callsites) = git(repo, GIT_OUTPUT_LIMIT, &grep_args).await
                 && !callsites.is_empty()
             {
@@ -2547,11 +2664,9 @@ async fn git_diff(
             }
         }
     }
-    let files_for_omission: Vec<String> = names
-        .lines()
-        .filter_map(|line| line.split('\t').next_back().map(str::to_owned))
-        .collect();
-    let truncated = full_diff.len() > max_bytes;
+    let name_rows = parse_name_status_z(&names);
+    let files_for_omission: Vec<String> = name_rows.iter().map(|(_, path)| path.clone()).collect();
+    let truncated = raw_truncated || full_diff.len() > max_bytes;
     let end = if truncated {
         let mut end = max_bytes;
         while end > 0 && !full_diff.is_char_boundary(end) {
@@ -2563,12 +2678,8 @@ async fn git_diff(
     };
     let diff = &full_diff[..end];
     let mut rows = Vec::new();
-    for (name_line, stat_line) in names.lines().zip(stats.lines()) {
-        let name_parts: Vec<&str> = name_line.split('\t').collect();
+    for ((status, path), stat_line) in name_rows.iter().zip(stats.lines()) {
         let stat_parts: Vec<&str> = stat_line.split('\t').collect();
-        let Some(path) = name_parts.last() else {
-            continue;
-        };
         let additions = stat_parts
             .first()
             .and_then(|value| value.parse::<u64>().ok())
@@ -2579,7 +2690,7 @@ async fn git_diff(
             .unwrap_or(0);
         rows.push(json!({
             "path": path,
-            "status": name_parts.first().copied().unwrap_or("M"),
+            "status": status,
             "additions": additions,
             "deletions": deletions,
         }));
@@ -3159,18 +3270,23 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
     mode === "full" && step.effort == null ? { ...step, effort: "high" } : step
   );
   const askOne = async part => {
-    if (mode === "full" && part.truncated) {
-      throw new Error(`full review input is truncated for ${part.files.map(file => file.path).join(", ")}`);
+    if (part.truncated) {
+      throw new Error(`${mode} review input is truncated for ${part.files.map(file => file.path).join(", ")}`);
     }
-    const result = await ask<any>(
-      `Review ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
-      { schema: schema ?? globalThis.REVIEW_SCHEMA, route: reviewRoute }
+    const result = await ask(
+      `Worktree: ${path}\nReview ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
+      { schema: schema ?? globalThis.REVIEW_SCHEMA, route: reviewRoute.map(step =>
+        step.cwd == null && step.instance == null ? { ...step, cwd: path } : step
+      ) }
     );
     const allowed = new Set(part.files.map(file => file.path));
     const dropped = result.findings.filter(finding => !allowed.has(finding.file));
     if (dropped.length) await log({ review: "dropped_out_of_scope_findings", files: dropped.map(finding => finding.file) });
     const findings = result.findings.filter(finding => allowed.has(finding.file));
-    return { verdict: findings.length ? "request_changes" : "approve", findings };
+    return {
+      verdict: result.verdict === "request_changes" || findings.length ? "request_changes" : "approve",
+      findings,
+    };
   };
   if (!diff.truncated) return askOne(diff);
   const parts = [];
@@ -4259,6 +4375,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn schema_correction_does_not_reopen_a_cancelling_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(RecordingChild(Arc::new(Mutex::new(Vec::new()))));
+        let application = Arc::new(
+            WorkflowApplication::open(&directory.path().join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: child.clone(),
+                    create_resolver: None,
+                    deliver: child,
+                    mcp: None,
+                    callback: None,
+                    reader: Arc::new(NoCompletion),
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.path().to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        );
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({
+            "session_ref": "recorded-session",
+            "schema": {"type":"object","required":["ok"]},
+            "schema_attempts": 0,
+            "schema_retries": 2
+        });
+        let job = application.jobs.start("workflow", "cancelling", None).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({
+                    "pending": [call],
+                    "dispatch": {"0:agent.ask": dispatch}
+                }));
+                job.state = JobState::Waiting;
+            })
+            .unwrap();
+        application.jobs.cancel(&job.id).unwrap();
+        let dispatch = json!({
+            "session_ref": "recorded-session",
+            "schema": {"type":"object","required":["ok"]},
+            "schema_attempts": 0,
+            "schema_retries": 2
+        });
+        application
+            .settle_agent_answer(
+                &job.id,
+                "source",
+                &Journal::new(),
+                &PendingCall {
+                    key: "0:agent.ask".into(),
+                    kind: "agent.ask".into(),
+                    args: json!({}),
+                },
+                &dispatch,
+                &WorkflowCompletion {
+                    message_id: "answer-1".into(),
+                    text: r#"{"wrong":true}"#.into(),
+                },
+                application.host.as_ref().unwrap().clone(),
+            )
+            .await;
+        assert_eq!(application.jobs.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+    }
+
+    #[tokio::test]
     async fn main_without_return_completes_with_null() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
@@ -4682,6 +4868,50 @@ mod tests {
         assert_eq!(report["truncated"], json!(true));
         assert!(!report["omitted"].as_array().unwrap().is_empty());
         assert_eq!(report["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn git_diff_returns_unquoted_non_ascii_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("café.txt"), "base\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "base"]);
+        git(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(repo.join("café.txt"), "changed\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "change"]);
+        let report = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "feature",
+            None,
+            120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(report["files"][0]["path"], json!("café.txt"));
     }
 
     #[tokio::test]
@@ -5204,6 +5434,10 @@ mod tests {
             Some("low".into())
         );
         assert_eq!(
+            effective_effort(Some("sol"), Some("low"), Some("bogus")).unwrap(),
+            Some("low".into())
+        );
+        assert_eq!(
             effective_effort(Some("sol"), None, Some("high")).unwrap(),
             Some("high".into())
         );
@@ -5216,6 +5450,29 @@ mod tests {
         assert!(is_codex_dispatch(None, false));
         assert!(!is_codex_dispatch(None, true));
         assert!(!is_codex_dispatch(Some("opencode"), false));
+        assert_eq!(model_for_create(false, true, Some("remote-model")), Some("remote-model".into()));
+        assert_eq!(model_for_create(false, false, Some("local-model")), None);
+    }
+
+    #[tokio::test]
+    async fn string_workflow_arguments_keep_the_original_request_key_digest() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let raw = r#"{"first":"decoded"}"#;
+        let job = application
+            .start_run(
+                "workflow-name".into(),
+                "export default async function main() { return 1; }".into(),
+                Value::String(raw.into()),
+            )
+            .unwrap();
+        assert_eq!(
+            job.request_key,
+            format!(
+                "workflow-name:{}",
+                digest(Value::String(raw.into()).to_string().as_bytes())
+            )
+        );
     }
 
     #[test]
@@ -5401,6 +5658,107 @@ mod tests {
     }
 
     #[test]
+    fn review_run_step_dispatches_agent_for_an_untruncated_diff() {
+        let report = json!({
+            "files": [{"path": "src/lib.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "@@ -1 +1 @@\n-old\n+new\n",
+            "truncated": false,
+            "omitted": []
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let result = run_step(
+            "async function main() { return await review({ path: '/tmp/worktree', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }",
+            &journal,
+            &Value::Null,
+        );
+        let StepResult::Suspended(pending) = result else {
+            panic!("review should suspend for the model: {result:?}");
+        };
+        assert_eq!(pending[0].kind, "agent.ask");
+        assert_eq!(pending[0].args["cwd"], "/tmp/worktree");
+        assert!(
+            pending[0].args["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("/tmp/worktree")
+        );
+    }
+
+    #[test]
+    fn bounded_review_refuses_a_truncated_file() {
+        let report = json!({
+            "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "partial",
+            "truncated": true,
+            "omitted": ["large.rs"]
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report.clone(),
+            },
+        );
+        journal.insert(
+            "1:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let result = run_step(
+            "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }",
+            &journal,
+            &Value::Null,
+        );
+        assert!(
+            matches!(result, StepResult::Failed(ref error) if error.contains("bounded review input is truncated")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn review_preserves_request_changes_without_findings() {
+        let report = json!({
+            "files": [{"path": "src/lib.rs", "status": "M", "additions": 1, "deletions": 0}],
+            "diff": "complete",
+            "truncated": false,
+            "omitted": []
+        });
+        let mut journal = Journal::new();
+        journal.insert(
+            "0:git".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: report,
+            },
+        );
+        let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }";
+        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
+            panic!("review should suspend for the model");
+        };
+        journal.insert(
+            pending[0].key.clone(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!({"verdict":"request_changes","findings":[]}),
+            },
+        );
+        assert_eq!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(json!({"verdict":"request_changes","findings":[]}))
+        );
+    }
+
+    #[test]
     fn ask_route_retries_with_linear_backoff_then_falls_back() {
         let source = "async function main() { return await ask('hi', { route: [{ model: 'terra', retries: 1, backoffMs: 10000, timeoutMs: 60000 }, { model: 'sol' }] }); }";
         let StepResult::Suspended(first) = run_step(source, &Journal::new(), &Value::Null) else {
@@ -5481,31 +5839,35 @@ mod tests {
     #[test]
     fn remote_answer_waits_for_a_finished_turn_and_ignores_older_replies() {
         let messages = json!({"page": {"messages": [
-            {"role": "assistant", "created": 2_000.0, "text": "old"},
-            {"role": "user", "created": 10_000.0, "text": "prompt"},
-            {"role": "assistant", "created": 12_000.0, "text": "  "},
-            {"role": "assistant", "created": 11_000.0, "text": "new"},
+            {"role": "assistant", "id": "old", "text": "old"},
+            {"role": "user", "id": "prompt", "text": "prompt"},
+            {"role": "assistant", "id": "blank", "text": "  "},
+            {"role": "assistant", "id": "answer-1", "text": "new"},
         ]}});
         assert_eq!(
-            remote_answer(&json!({"status": "running"}), &messages, 10_000),
+            remote_answer(&json!({"status": "running"}), &messages, None),
             Ok(None)
         );
         assert_eq!(
-            remote_answer(
-                &json!({"status": "idle", "failure": null}),
-                &messages,
-                10_000
-            ),
-            Ok(Some("new".into()))
+            remote_answer(&json!({"status": "idle", "failure": null}), &messages, None),
+            Ok(Some(WorkflowCompletion {
+                message_id: "answer-1".into(),
+                text: "new".into(),
+            }))
         );
         assert_eq!(
-            remote_answer(&json!({"status": "idle"}), &messages, 20_000),
+            remote_answer(&json!({"status": "idle"}), &messages, Some("answer-1")),
             Ok(None)
         );
         assert!(
-            remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err()
+            remote_answer(
+                &json!({"status": "idle", "failure": "quota"}),
+                &messages,
+                None
+            )
+            .is_err()
         );
-        assert!(remote_answer(&json!({"status": "failed"}), &messages, 0).is_err());
+        assert!(remote_answer(&json!({"status": "failed"}), &messages, None).is_err());
     }
 
     #[test]
