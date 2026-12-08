@@ -121,9 +121,9 @@ it.each(["absent", "old", "current"])("uses one exact Rust rule across the CLI a
   expect(await inspector(true)).toMatchObject({ ...active, revision: 3 });
   expect(await cli("off")).toMatchObject({ ...paused, revision: 4 });
   const calls = (await readFile(join(root, "calls.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  expect(calls.filter(c => ["automation_create", "automation_pause", "automation_update"].includes(c.name)).map(c => c.name))
-    .toEqual(["automation_create", "automation_pause", "automation_update", "automation_pause"]);
-  expect(calls.filter(c => c.name === "automation_list").every(c => c.session_ref === "ses_exact")).toBe(true);
+  expect(calls.filter(c => ["create", "pause", "update"].includes(c.action)).map(c => c.action))
+    .toEqual(["create", "pause", "update", "pause"]);
+  expect(calls.filter(c => c.action === "list").every(c => c.session_ref === "ses_exact")).toBe(true);
 });
 
 it("prints the acknowledged state of a refused slash-command on", async () => {
@@ -185,7 +185,7 @@ it("returns the saved legacy status and refuses a human-stopped on from either s
   expect(await cli("on")).toMatchObject({ enabled: false, human_stop_held: true });
   expect(await inspector(true)).toMatchObject({ enabled: false, human_stop_held: true });
   const log = await readFile(join(root,"calls.jsonl"),"utf8").catch(() => "");
-  expect(log.trim().split("\n").filter(Boolean).every(line => JSON.parse(line).name === "session_resolve")).toBe(true);
+  expect(log.trim().split("\n").filter(Boolean).every(line => JSON.parse(line).action === "resolve")).toBe(true);
 });
 
 it("uses the exact registered instance when several Codex owners share the state directory", async () => {
@@ -251,16 +251,16 @@ it("rejects fields outside the registered autopilot protocol before contacting t
   const transport = new FleetGptAdminTransport({endpoint: "http://127.0.0.1/fixture-hub", headersProvider: () => ({}),
     nativeHerderAuthority: authority, fetch: send});
   const rule = {kind: "autopilot", instructions: "Check the last turn"};
-  const update = {revision: 2, rule_ref: "rule", rule};
+  const update = {action: "update", revision: 2, rule_ref: "rule", rule};
   for (const [tool, args] of [
-    ["discover_instances", {profiles: ["wrong"]}],
-    ["session_register", {native_session_id: id, instance_ref: "instance", request_key: "key", message: "extra"}],
-    ["automation_list", {session_ref: ""}],
-    ["automation_update", {...update, revision: 0}],
-    ["automation_update", {...update, rule: {...rule, kind: "timer"}}],
-    ["automation_update", {...update, rule: {...rule, instructions: " "}}],
-    ["automation_update", {...update, rule: {...rule, instructions: "я".repeat(2049)}}],
-    ["automation_create", {session_ref: "s", request_key: "key", rule: {...rule, target: "other"}}],
+    ["discover", {action: "instances", profiles: ["wrong"]}],
+    ["session", {action: "register", native_session_id: id, instance_ref: "instance", request_key: "key", message: "extra"}],
+    ["automation", {action: "list", session_ref: ""}],
+    ["automation", {...update, revision: 0}],
+    ["automation", {...update, rule: {...rule, kind: "timer"}}],
+    ["automation", {...update, rule: {...rule, instructions: " "}}],
+    ["automation", {...update, rule: {...rule, instructions: "я".repeat(2049)}}],
+    ["automation", {action: "create", session_ref: "s", request_key: "key", rule: {...rule, target: "other"}}],
   ] as const) await expect(transport.call(authority, tool, args)).rejects.toThrow("native_herder_call_not_allowed");
   expect(send).not.toHaveBeenCalled();
 });

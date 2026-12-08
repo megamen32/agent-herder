@@ -55,7 +55,7 @@ async function fixture(records: Record<string, unknown> = {}) {
       sessionRef: nativeSessionId === target.nativeSessionId ? target.sessionRef : "session:" + nativeSessionId }; },
     async call(tool, args) {
       calls.push({ tool, args });
-      if (tool === "deliver_receipt") {
+      if (tool === "deliver" && args.action === "receipt") {
         state.reads++;
         if (state.row && args.session_ref !== target.sessionRef) return unwrapCanonicalResult({
           isError: true, content: [], structuredContent: { code: "idempotency_conflict", effect: "none" },
@@ -64,7 +64,7 @@ async function fixture(records: Record<string, unknown> = {}) {
         if (state.corruptRead) row.target = { node_ref: "other", instance_ref: target.instanceRef, native_session_id: target.nativeSessionId };
         return row;
       }
-      if (tool === "deliver_message") {
+      if (tool === "deliver" && args.action === "session") {
         if (state.held) throw new Error("human_stop_active: effect none");
         if (!state.row) {
           state.nativeEffects++;
@@ -97,7 +97,7 @@ describe("canonical direct resume", () => {
     const first = await f.transport.resume(request); const replay = await f.transport.resume(request);
     expect(first).toMatchObject({ status: "accepted", receipt_ref: "mcp-delivery-task:qa", idempotency_key: request.idempotency_key });
     expect(replay).toEqual(first); expect(f.state.nativeEffects).toBe(1);
-    expect(f.calls.filter(c => c.tool === "deliver_message")).toHaveLength(1);
+    expect(f.calls.filter(c => c.args.action === "session")).toHaveLength(1);
     expect(await fs.readFile(f.ledger)).toEqual(before); expect(await fs.readdir(f.root)).not.toContain("receipts.json.lock");
   });
   it("preserves UNKNOWN after lost ACK, then reads exact native proof without another send", async () => {
@@ -106,7 +106,7 @@ describe("canonical direct resume", () => {
     await expect(f.transport.resume(request)).resolves.toMatchObject({ status: "ambiguous" });
     f.state.proofAvailable = true; f.state.held = true;
     await expect(f.transport.queryReceipt(request)).resolves.toMatchObject({ status: "accepted" });
-    expect(f.state.nativeEffects).toBe(1); expect(f.calls.filter(c => c.tool === "deliver_message")).toHaveLength(1);
+    expect(f.state.nativeEffects).toBe(1); expect(f.calls.filter(c => c.args.action === "session")).toHaveLength(1);
   });
   it.each(["prompt", "result_ref", "goal"] as const)("binds changed %s to an idempotency conflict", async field => {
     const f = await fixture(); await f.transport.resume(request);
@@ -123,7 +123,7 @@ describe("canonical direct resume", () => {
     const f = await fixture(); await f.transport.resume(request);
     const changed = { ...request, target: { agent: "codex" as const, session_id: "another-thread", cwd: "/qa" } };
     await expect(f.transport.resume(changed)).resolves.toMatchObject({ status: "rejected", reason: "idempotency_conflict" });
-    expect(f.state.nativeEffects).toBe(1); expect(f.calls.filter(c => c.tool === "deliver_message")).toHaveLength(1);
+    expect(f.state.nativeEffects).toBe(1); expect(f.calls.filter(c => c.args.action === "session")).toHaveLength(1);
   });
   it("does not turn a bare confirmed state into acceptance", async () => {
     const f = await fixture(); await f.transport.resume(request); f.state.row!.native_receipt = null;

@@ -1,7 +1,7 @@
 export interface NoticePlaceResumePort {
   /** Exact instance mode from protected runtime configuration; never inferred or retried. */
   deliveryMode: 'start' | 'queue';
-  call(tool: 'deliver_message' | 'compat_task', args: Record<string, unknown>, operationKey?: string): Promise<unknown>;
+  call(tool: 'deliver' | 'compat_task', args: Record<string, unknown>, operationKey?: string): Promise<unknown>;
 }
 const TASK_POLL_INTERVAL_MS=250;
 const TASK_POLL_DEADLINE_MS=12_000;
@@ -40,8 +40,8 @@ export async function resumeNoticePlaceSession(input:{
   let taskRef:string|undefined;
   let deliveryReceipt:Record<string,unknown>|undefined;
   try {
-    const rawDelivery=await input.port.call('deliver_message',{
-      session_ref:input.coreSessionRef,message:input.message,mode:deliveryMode,request_key:input.inputId,
+    const rawDelivery=await input.port.call('deliver',{
+      action:'session',session_ref:input.coreSessionRef,message:input.message,mode:deliveryMode,request_key:input.inputId,
     },input.inputId);
     const delivered=toolValue(rawDelivery);
     const immediateReceipt=object(delivered.structuredContent)??delivered;

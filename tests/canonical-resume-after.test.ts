@@ -61,7 +61,7 @@ describe("canonical transport envelopes", () => {
     const transport = new FleetGptAdminTransport({ endpoint: "https://test.gptadmin.bezrabotnyi.com/mcp", headersProvider: () => ({}),
       fetch: fetcher as typeof fetch, unwrapResponse: unwrapCanonicalResult,
       nativeHerderAuthority: "mcp:shell:roomhacker-server-100:AgentHerder" });
-    expect(await transport.call("mcp:shell:roomhacker-server-100:AgentHerder", "deliver_receipt", { session_ref: "session:parent", request_key: "test" })).toEqual(payload);
+    expect(await transport.call("mcp:shell:roomhacker-server-100:AgentHerder", "deliver", { action: "receipt", session_ref: "session:parent", request_key: "test" })).toEqual(payload);
     const execute = requests.find(row => row.method === "tools/call")!;
     expect(execute.params.name).toBe("exec");
     expect(execute.params.arguments.code).toContain("mcp:shell:roomhacker-server-100:AgentHerder");
@@ -90,15 +90,15 @@ describe("canonical transport envelopes", () => {
     const options = { endpoint: "https://test.gptadmin.bezrabotnyi.com/mcp", headersProvider: () => ({}), fetch: fetcher as typeof fetch };
     try {
       const native = new FleetGptAdminTransport({ ...options, unwrapResponse: unwrapCanonicalResult, nativeHerderAuthority: authority });
-      const send = { session_ref: "session:parent", request_key: "compat-resume:fixture", message: "Continue", mode: "start" };
-      await expect(native.call(authority, "deliver_message", send)).resolves.toMatchObject({ admitted: true });
+      const send = { action: "session", session_ref: "session:parent", request_key: "compat-resume:fixture", message: "Continue", mode: "start" };
+      await expect(native.call(authority, "deliver", send)).resolves.toMatchObject({ admitted: true });
       expect(calls).toHaveLength(1); expect(calls[0]).not.toContain("model_quotas");
-      await expect(native.call("mcp:shell:other:AgentHerder", "deliver_message", send)).rejects.toThrow("native_herder_authority_mismatch");
-      await expect(native.call(authority, "deliver_receipt", { ...send, message: undefined })).rejects.toThrow("native_herder_call_not_allowed");
+      await expect(native.call("mcp:shell:other:AgentHerder", "deliver", send)).rejects.toThrow("native_herder_authority_mismatch");
+      await expect(native.call(authority, "deliver", { ...send, action: "receipt" })).rejects.toThrow("native_herder_call_not_allowed");
       await expect(native.call(authority, "send_message", { harness: "codex", message: "Continue" })).rejects.toThrow("native_herder_call_not_allowed");
       expect(calls).toHaveLength(1);
       const legacy = new FleetGptAdminTransport(options);
-      await expect(legacy.call(authority, "deliver_envelope", { harness: "codex", message: "Continue", sessionId: "parent" })).rejects.toThrow("codex_quota_guard");
+      await expect(legacy.call(authority, "deliver", { harness: "codex", message: "Continue", sessionId: "parent" })).rejects.toThrow("codex_quota_guard");
       expect(calls).toHaveLength(2); expect(calls[1]).toContain("model_quotas");
     } finally { await fs.rm(directory, { recursive: true, force: true }); }
   });
@@ -117,7 +117,7 @@ describeLinux("canonical resume-after facade", () => {
     expect(first.core.admissions).toBe(1);
     expect(retried.id).toBe(saved.rule_ref);
     expect(retried.scheduledAt).toBe(saved.due_at);
-    const creates = first.core.calls.filter(call => call.tool === "automation_create");
+    const creates = first.core.calls.filter(call => call.args.action === "create");
     expect(creates[0]!.args).toEqual(creates[1]!.args);
     expect(creates[0]!.args.rule.trigger).toEqual({ kind: "delay", delay_ms: 60000 });
     expect(creates[0]!.args.request_key).not.toContain("migration");
@@ -142,7 +142,7 @@ describeLinux("canonical resume-after facade", () => {
     expect(wait.dependencies).toHaveLength(2);
     expect(Object.values(wait.dependencyTurns!)).toEqual(expect.arrayContaining(["native-turn:session:zcode:child-a", "native-turn:session:codex:child-b"]));
     expect(wait.completed).toEqual({});
-    const create = core.calls.find(call => call.tool === "automation_create")!;
+    const create = core.calls.find(call => call.args.action === "create")!;
     expect(create.args.rule).toMatchObject({ kind: "session_completion", dependencies: ["session:codex:child-b", "session:zcode:child-a"] });
     expect(core.calls.every(call => call.target === "mcp:shell:roomhacker-server-100:AgentHerder")).toBe(true);
   });
@@ -153,7 +153,7 @@ describeLinux("canonical resume-after facade", () => {
     expect(core.admissions).toBe(0);
     core.invalidTurnProof = true;
     await expect(service.register({ owner, requestId: "missing-proof", dependencies: [{ harness: "codex", sessionId: "child-b" }] })).rejects.toThrow("canonical_wait_dependency_invalid");
-    expect(core.calls.filter(call => call.tool === "automation_create")).toHaveLength(1);
+    expect(core.calls.filter(call => call.args.action === "create")).toHaveLength(1);
   });
 
   it("keeps receipt recovery and cancellation read-scoped, with exact CAS and retained tombstone", async () => {
@@ -164,7 +164,7 @@ describeLinux("canonical resume-after facade", () => {
     expect(core.admissions).toBe(1);
     const cancelled = await service.cancel(wait.id, owner);
     expect(cancelled?.state).toBe("cancelled");
-    const remove = core.calls.find(call => call.tool === "automation_delete")!;
+    const remove = core.calls.find(call => call.args.action === "delete")!;
     expect(remove.args.revision).toBe(1);
     expect((await service.register(request)).state).toBe("cancelled");
     expect(core.admissions).toBe(1);
@@ -286,8 +286,8 @@ describeLinux("canonical resume-after facade", () => {
     expect(await gate.blocks("codex", "parent")).toBe(true);
     expect(local).not.toHaveBeenCalled();
     expect(transport.call).toHaveBeenCalledTimes(3);
-    expect(transport.call.mock.calls[0]).toEqual([fixture.config.authority, "automation_wait_status", {
-      harness: "codex", native_session_id: "parent",
+    expect(transport.call.mock.calls[0]).toEqual([fixture.config.authority, "automation", {
+      action: "wait_status", harness: "codex", native_session_id: "parent",
     }]);
     const wrongAuthority = createProcessWaitGate({ env: fixture.env, authority: "mcp:shell:other:AgentHerder",
       transportFactory: async () => transport });

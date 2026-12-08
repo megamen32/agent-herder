@@ -107,7 +107,7 @@ export function createNoticePlaceNativeJudge(options: NoticePlaceNativeJudgeOpti
                   + "Return only the requested JSON; do not use tools or modify the workspace.\n"
                   + body.messages.map(message => `${message.role}: ${message.content}`).join("\n\n");
                 if (prompt.length > 24_000) throw new Error("native_judge_prompt_too_large");
-                const created = await call("session_create", { instance_ref: options.instanceRef, prompt, request_key: key });
+                const created = await call("create", { action: "create", instance_ref: options.instanceRef, prompt, request_key: key });
                 const task = taskRef(created);
                 let session = ownedSession(created);
                 receipt.task_ref = task;
@@ -135,7 +135,7 @@ export function createNoticePlaceNativeJudge(options: NoticePlaceNativeJudgeOpti
                   }
                   if (!session || session === original.hook.session_id) throw new Error("native_judge_owned_session_unavailable");
                   for (let reads = 0; reads < 400; reads++) {
-                    const reply = await call("session_messages", { session_ref: session });
+                    const reply = await call("session", { action: "messages", session_ref: session });
                     if (reply.session_ref !== session) throw new Error("native_judge_message_session_mismatch");
                     const messages = object(reply.page).messages;
                     if (!Array.isArray(messages)) throw new Error("native_judge_messages_unavailable");
@@ -144,7 +144,7 @@ export function createNoticePlaceNativeJudge(options: NoticePlaceNativeJudgeOpti
                     // contains thinking parts, so only a stopped assistant's text parts
                     // may become the verdict, after a fresh read confirms native idle.
                     if (assistant?.phase === "stop") {
-                      const listed = await call("session_list", { instance_ref: options.instanceRef });
+                      const listed = await call("sessions", { action: "list", instance_ref: options.instanceRef });
                       if (!Array.isArray(listed.sessions)) throw new Error("native_judge_sessions_unavailable");
                       const matches = listed.sessions.filter(row => row?.session_ref === session);
                       if (matches.length > 1) throw new Error("native_judge_session_ambiguous");
@@ -173,7 +173,7 @@ export function createNoticePlaceNativeJudge(options: NoticePlaceNativeJudgeOpti
                   // A completed create/prompt task does not permit archiving a running
                   // or UNKNOWN native turn. Retain its receipt for reconciliation.
                   if (session && session !== original.hook.session_id && nativeTerminal && !controller.signal.aborted) {
-                    const archived = await call("session_archive", { session_ref: session, request_key: `${key}:archive` });
+                    const archived = await call("session", { action: "archive", session_ref: session, request_key: `${key}:archive` });
                     if (archived.archived !== true) throw new Error("native_judge_archive_unconfirmed");
                   }
                 }

@@ -4,7 +4,7 @@ import type { V1NativeSessionReadPort, V1NativeSessionReadRequest } from './v1-n
 import type { V1UiReadResult } from './v1-noticeplace-ui-read.js';
 
 export const V1_UI_EXPECTED_HARNESSES = ['codex', 'opencode', 'chatgpt', 'zai', 'zcode'] as const;
-export type V1CoreUiReadPort = { call(tool: 'discover_instances' | 'session_list' | 'session_messages', args: Record<string, unknown>): Promise<unknown> };
+export type V1CoreUiReadPort = { call(tool: 'discover' | 'sessions' | 'session', args: Record<string, unknown>): Promise<unknown> };
 export type V1UiConfiguredInstance = { instanceRef: string; harness: string; hostId: string };
 export type V1RegisteredUiSource = {
   instanceRef?: string; harness: string; hostId?: string; source: string; scope: string;
@@ -55,7 +55,7 @@ export function createV1RegisteredUiRead(options: { port: V1CoreUiReadPort; expe
   const readDiscovery = () => {
     if (discoveryInFlight) return discoveryInFlight;
     const read = (async () => {
-    const payload = object(await options.port.call('discover_instances', {}));
+      const payload = object(await options.port.call('discover', { action: 'instances' }));
       if (!['configured_owner_instances', 'configured_owner_instance'].includes(String(payload.scope)) || !Array.isArray(payload.instances)
         || payload.instances.length > 64) throw new Error('configured_owner_discovery_invalid');
       const instances = payload.instances.map(value => {
@@ -97,7 +97,7 @@ export function createV1RegisteredUiRead(options: { port: V1CoreUiReadPort; expe
         const base: V1RegisteredUiSource = { ...owner, source: sourceName, scope: scopeName, state: 'unavailable', complete: false, observedAt: new Date().toISOString() };
         const bindings: Binding[] = [], unresolvedSessions: V1RegisteredUiCatalog['unresolvedSessions'] = [];
         try {
-    const payload = object(await options.port.call('session_list', { instance_ref: owner.instanceRef }));
+          const payload = object(await options.port.call('sessions', { action: 'list', instance_ref: owner.instanceRef }));
           if (payload.scope !== scopeName || !Array.isArray(payload.sessions)) throw new Error('registered_scope_unavailable');
           let invalid = false;
           for (const value of payload.sessions) {
@@ -143,7 +143,7 @@ export function createV1RegisteredUiRead(options: { port: V1CoreUiReadPort; expe
     const receipt = { instanceRef: binding.instanceRef, harness: binding.harness, hostId: binding.hostId };
     if (!binding.native) return fail(503, 'registered_native_metadata_unavailable', receipt);
     try {
-    const response = object(await options.port.call('session_messages', { session_ref: binding.coreRef }));
+      const response = object(await options.port.call('session', { action: 'messages', session_ref: binding.coreRef }));
       if (response.session_ref !== binding.coreRef) return fail(503, 'registered_history_binding_mismatch', receipt);
       const page = object(response.page);
       if (!Array.isArray(page.messages)) return fail(503, 'registered_history_unavailable', receipt);

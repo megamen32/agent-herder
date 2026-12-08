@@ -99,7 +99,6 @@ pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
         "coordination_note_get"
         | "coordination_note_list"
-        | "coordination_ownership_read"
         | "human_messages" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "project_memory" => args["action"] == "read",
@@ -796,7 +795,7 @@ pub const FLAT: &[Flat] = &[
         tool: "coordination_ownership_read",
         action: None,
         description: "Read open coordination ownership questions.",
-        read_only: true,
+        read_only: false,
     },
     Flat {
         name: "coordination_ownership_claim",
@@ -1182,7 +1181,9 @@ fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat> {
             "session_queue_resume"
         });
     }
-    if name == "search" && (input["scope"] == "indexed" || input["mode"].is_object()) {
+    if name == "search"
+        && (input["scope"] == "indexed" || input["mode"].is_string() || input["mode"].is_object())
+    {
         return flat("search_transcripts");
     }
     if name == "export" && input.get("action").is_none() {
@@ -2597,6 +2598,16 @@ mod tests {
             assert!(coordination_schema(name).is_some(), "{name}");
         }
         assert!(!flat("message_reaction").unwrap().read_only);
+        assert!(!flat("coordination_ownership_read").unwrap().read_only);
+        assert_eq!(
+            dispatch(
+                "coordination_ownership_read",
+                json!({"reader_session_id":"session:reader"})
+            )
+            .unwrap()
+            .access,
+            Access::Mutate
+        );
         assert!(coordination_is_read(
             "message_reaction",
             &json!({"project":"p","harness":"h","sessionId":"s","messageId":"m"})
@@ -2663,7 +2674,10 @@ mod tests {
         );
         let markers = ["dispatch(\"", "CallToolRequestParams::new(\"", "herder(\""];
         for path in files {
-            if path.ends_with("mcp/catalog.rs") {
+            if path.ends_with("mcp/catalog.rs")
+                // Rollback fixtures intentionally model the pre-flat catalog.
+                || path.ends_with("process-leases-rollout-test.py")
+            {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
@@ -2760,6 +2774,41 @@ mod tests {
                 assert_eq!(parsed.access, Access::Read);
             }
         }
+    }
+
+    #[test]
+    fn legacy_indexed_search_with_mode_uses_transcripts_and_maps_project() {
+        let input = json!({"action":"search","query":"q","mode":"hybrid","project_ref":"p"});
+        assert_eq!(
+            legacy_deprecation("search", &input).unwrap()["use"],
+            "search_transcripts"
+        );
+        let parsed = dispatch("search", input).unwrap();
+        match parsed.request {
+            Request::Search(Search::Indexed(filters)) => {
+                assert_eq!(filters.project.as_deref(), Some("p"));
+            }
+            other => panic!("unexpected search request: {other:?}"),
+        }
+        assert_eq!(
+            legacy_deprecation("search", &json!({"action":"search","query":"q"})).unwrap()["use"],
+            "search_sessions"
+        );
+    }
+
+    #[test]
+    fn cloud_fields_under_session_create_are_rejected_before_cloud_dispatch() {
+        let input = json!({
+            "name":"cloud-name",
+            "prompt":"cloud prompt",
+            "mode":"generic",
+            "sender":{"hostId":"host","harness":"claude","nativeSessionId":"native"}
+        });
+        assert!(dispatch("session_create", input.clone()).is_err());
+        assert!(matches!(
+            dispatch("session_create_cloud", input),
+            Ok(Dispatched { request: Request::Create(Create::Cloud { .. }), .. })
+        ));
     }
 
     #[test]

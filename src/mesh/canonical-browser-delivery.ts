@@ -27,7 +27,7 @@ export async function canonicalBrowserModelRefusal(request: MeshDelivery, policy
 export async function readCanonicalBrowserReceipt(client: CanonicalAutomationClient, target: CanonicalSessionRef, request: MeshDelivery): Promise<NativeReceipt | undefined> {
   const { inputId, sender } = request;
   const unknown: NativeReceipt = { state: "unknown", inputId, retryable: false };
-  const value = await client.call("deliver_receipt", { session_ref: target.sessionRef, request_key: inputId });
+  const value = await client.call("deliver", { action: "receipt", session_ref: target.sessionRef, request_key: inputId });
   const address = record(value.target);
   if (value.version !== 1 || value.complete !== true || typeof value.found !== "boolean"
     || value.request_key !== inputId || value.session_ref !== target.sessionRef
@@ -79,7 +79,7 @@ export async function deliverCanonicalBrowser(client: CanonicalAutomationClient,
     if (!disarm?.allowed) return { state: "not_attempted", inputId, retryable: false,
       reason: disarm ? "automation_disarmed" : "canonical_work_metadata_unavailable" };
     phase = "submit";
-    const result = await client.call("deliver_envelope", { ...request });
+    const result = await client.call("deliver", { ...request });
     if (result.effect === "unknown" || result.outcome === "unknown") return unknown;
     phase = "readback";
     const receipt = await readCanonicalBrowserReceipt(client, binding, request);

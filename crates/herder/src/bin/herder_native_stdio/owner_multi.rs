@@ -259,22 +259,41 @@ fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> 
         .map(str::to_owned)
 }
 
+fn routed_action_for(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
+    herder::mcp::catalog::routed_action(
+        tool,
+        &Value::Object(args.cloned().unwrap_or_default()),
+    )
+}
+
+#[cfg(test)]
+mod route_argument_tests {
+    use super::routed_action_for;
+
+    #[test]
+    fn omitted_arguments_route_like_an_empty_object() {
+        let empty = serde_json::Map::new();
+        for tool in ["session_list", "discover_instances", "discover_model_quotas"] {
+            assert_eq!(
+                routed_action_for(tool, None),
+                routed_action_for(tool, Some(&empty)),
+                "{tool}"
+            );
+        }
+    }
+}
+
 impl MultiOwner {
     async fn route_call(
         &self,
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let args = request.arguments.as_ref();
+        let args = request.arguments.clone().unwrap_or_default();
         let route_name = herder::mcp::catalog::routed_tool(request.name.as_ref());
-        let route_action = request.arguments.as_ref().and_then(|args| {
-            herder::mcp::catalog::routed_action(request.name.as_ref(), &Value::Object(args.clone()))
-        });
+        let route_action = routed_action_for(request.name.as_ref(), Some(&args));
         if route_name == "discover"
-            && request
-                .arguments
-                .as_ref()
-                .is_some_and(|_| route_action.as_deref() == Some("model_quotas"))
+            && route_action.as_deref() == Some("model_quotas")
         {
             if herder::mcp::catalog::dispatch("discover_model_quotas", json!({})).is_err() {
                 return Ok(denied("invalid_request"));
@@ -287,7 +306,7 @@ impl MultiOwner {
             return Ok(super::owner_watch::call(&self.bindings, request, ctx).await);
         }
         // `wait action=await` names its owner inside `target`, not at top level.
-        if let Some(route) = await_route(request.name.as_ref(), args) {
+        if let Some(route) = await_route(request.name.as_ref(), Some(&args)) {
             let binding = match route {
                 AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
                 AwaitRoute::Session(session) => self.by_session(&session).ok(),
@@ -300,7 +319,7 @@ impl MultiOwner {
                 None => Ok(denied("instance_or_session_required")),
             };
         }
-        if let Some(session) = register_route(request.name.as_ref(), args) {
+        if let Some(session) = register_route(request.name.as_ref(), Some(&args)) {
             return match self.by_session(&session) {
                 Ok(binding) => binding.server.call_tool(request, ctx).await,
                 Err(_) => Ok(denied("instance_or_session_required")),
@@ -314,12 +333,13 @@ impl MultiOwner {
             && matches!(route_action.as_deref(), Some("queue_get" | "queue_resume"));
         if queue || route_name == "export" {
             let Some(id) = args
-                .and_then(|a| a.get("sessionId").or_else(|| a.get("session_ref")))
+                .get("sessionId")
+                .or_else(|| args.get("session_ref"))
                 .and_then(Value::as_str)
             else {
                 return Ok(denied("invalid_request"));
             };
-            let host = args.and_then(|a| a.get("hostId")).and_then(Value::as_str);
+            let host = args.get("hostId").and_then(Value::as_str);
             let mut selected = None;
             for binding in self.bindings.iter() {
                 if queue && binding.harness != "zcode" {
@@ -364,7 +384,7 @@ impl MultiOwner {
         }
         if route_name == "deliver"
             && route_action.is_none()
-            && let Some(target) = args.and_then(|a| a.get("target"))
+            && let Some(target) = args.get("target")
         {
             let Some(host) = target.get("hostId").and_then(Value::as_str) else {
                 return Ok(denied("invalid_target"));
@@ -423,18 +443,14 @@ impl MultiOwner {
             // The shared registry resolves exact canonical metadata with fresh ACLs.
             return self.primary().server.call_tool(request, ctx).await;
         }
-        if let Some(instance) = args
-            .and_then(|a| a.get("instance_ref"))
-            .and_then(Value::as_str)
+        if let Some(instance) = args.get("instance_ref").and_then(Value::as_str)
         {
             let Ok(binding) = self.by_instance(instance) else {
                 return Ok(denied("invalid_instance"));
             };
             return binding.server.call_tool(request, ctx).await;
         }
-        if let Some(session) = args
-            .and_then(|a| a.get("session_ref"))
-            .and_then(Value::as_str)
+        if let Some(session) = args.get("session_ref").and_then(Value::as_str)
         {
             if route_name == "session" && route_action.as_deref() == Some("status") {
                 return self.route_native_reference(request, ctx).await;
@@ -477,10 +493,7 @@ impl MultiOwner {
             return binding.server.call_tool(request, ctx).await;
         }
         if route_name == "automation" && route_action.as_deref() == Some("wait_status") {
-            let Some(arguments) = args else {
-                return Ok(denied("invalid_request"));
-            };
-            let mut routed = Value::Object(arguments.clone());
+            let mut routed = Value::Object(args.clone());
             routed
                 .as_object_mut()
                 .expect("object arguments")
@@ -571,7 +584,7 @@ impl MultiOwner {
         // Process rule refs are located in the exact owner authority. No
         // adapter request or native session probe is used for this routing.
         if route_name == "automation"
-            && let Some(rule_ref) = args.and_then(|a| a.get("rule_ref")).and_then(Value::as_str)
+            && let Some(rule_ref) = args.get("rule_ref").and_then(Value::as_str)
             && (rule_ref.starts_with("process-rule:")
                 || rule_ref.starts_with("wait-rule:")
                 || rule_ref.starts_with("autopilot-rule:"))
@@ -615,9 +628,7 @@ impl MultiOwner {
         }
         if route_name == "resource" {
             if route_action.as_deref() == Some("bind") {
-                let Some(execution) = args
-                    .and_then(|a| a.get("execution_ref"))
-                    .and_then(Value::as_str)
+                let Some(execution) = args.get("execution_ref").and_then(Value::as_str)
                 else {
                     return Ok(denied("execution_ref_required"));
                 };
@@ -642,9 +653,7 @@ impl MultiOwner {
         // A completion callback routes only through its exact registered child.
         // The selected authority verifies the rule's parent/child binding.
         if route_name == "automation" && route_action.as_deref() == Some("reconcile") {
-            let Some(child) = args
-                .and_then(|a| a.get("child_ref"))
-                .and_then(Value::as_str)
+            let Some(child) = args.get("child_ref").and_then(Value::as_str)
             else {
                 return Ok(denied("child_binding_required"));
             };
@@ -670,9 +679,7 @@ impl MultiOwner {
         }
         let indexed = route_name == "search"
             && (action == "indexed"
-                || args.is_some_and(|a| {
-                    a.contains_key("mode") || a.get("scope") == Some(&json!("indexed"))
-                }));
+                || args.contains_key("mode") || args.get("scope") == Some(&json!("indexed")));
         // Instance-scoped listings without instance_ref go to the bindings that
         // serve the tool. One candidate answers; several stay an explicit error.
         if is_instance_scoped_listing(route_name) {
@@ -706,7 +713,7 @@ impl MultiOwner {
             ("automation", "list") => "rules",
             _ => return Ok(denied("instance_or_session_required")),
         };
-        let node = args.and_then(|a| a.get("node_ref")).and_then(Value::as_str);
+        let node = args.get("node_ref").and_then(Value::as_str);
         let mut rows = Vec::new();
         let mut sources = Vec::new();
         let mut complete = true;
@@ -797,10 +804,7 @@ impl MultiOwner {
         }
         value[field] = json!(rows);
         if indexed {
-            let limit = args
-                .and_then(|a| a.get("limit"))
-                .and_then(Value::as_u64)
-                .unwrap_or(12) as usize;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(12) as usize;
             let all = value["results"].as_array().unwrap();
             let mut results = Vec::new();
             for source in ["exact", "semantic"] {
@@ -821,10 +825,7 @@ impl MultiOwner {
                 }
                 results.extend(stage.into_iter().take(limit));
             }
-            value["mode"] = args
-                .and_then(|a| a.get("mode"))
-                .cloned()
-                .unwrap_or(json!("hybrid"));
+            value["mode"] = args.get("mode").cloned().unwrap_or(json!("hybrid"));
             if value["mode"] != "exact" {
                 value["semantic"] = json!(if sources
                     .iter()

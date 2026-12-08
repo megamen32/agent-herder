@@ -312,7 +312,11 @@ impl Mesh {
         let Some(args) = request.arguments.as_ref() else {
             return refused("invalid_request", "local");
         };
-        let Some(id) = args.get("sessionId").and_then(Value::as_str) else {
+        let Some(id) = args
+            .get("sessionId")
+            .or_else(|| args.get("session_ref"))
+            .and_then(Value::as_str)
+        else {
             return refused("invalid_request", "local");
         };
         let hint = args.get("hostId").and_then(Value::as_str);

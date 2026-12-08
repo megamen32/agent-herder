@@ -602,6 +602,17 @@ def schema_has_value(schema, wanted):
     return False
 
 
+def schema_has_property(schema, wanted):
+    if isinstance(schema, dict):
+        properties = schema.get("properties")
+        if isinstance(properties, dict) and wanted in properties:
+            return True
+        return any(schema_has_property(value, wanted) for value in schema.values())
+    if isinstance(schema, list):
+        return any(schema_has_property(value, wanted) for value in schema)
+    return False
+
+
 def validate_consumer(state, receipt, minimum, require_process=True):
     receipt_common(state, receipt, "consumer", minimum)
     if receipt.get("method") != "mcp_tools":
@@ -613,18 +624,27 @@ def validate_consumer(state, receipt, minimum, require_process=True):
     if len(names) != len(tools) or len(set(names)) != len(names):
         raise ValueError("consumer tool schemas are malformed or ambiguous")
     indexed = {tool["name"]: tool for tool in tools}
-    for name in (("automation_create", "resource_bind", "session_resolve", "deliver_receipt") if require_process else ("automation_create", "resource_bind")):
-        if not isinstance(indexed.get(name, {}).get("inputSchema"), dict):
-            raise ValueError("consumer is missing the public " + name + " schema")
+    required_catalogs = (("automation_create", "resource_bind", "session_resolve", "deliver_receipt"),
+                         ("automation", "resource")) if not require_process else (("automation_create", "resource_bind", "session_resolve", "deliver_receipt"),)
+    selected = None
+    for catalog_names in required_catalogs:
+        if all(isinstance(indexed.get(name, {}).get("inputSchema"), dict) for name in catalog_names):
+            selected = catalog_names
+            break
+    if selected is None:
+        raise ValueError("consumer is missing the public " + required_catalogs[0][0] + " schema")
     if require_process:
         for name, value in (("automation_create", "process_completion"), ("automation_reconcile_process", "rule_ref"), ("automation_cancel_execution", "request_key"), ("automation_wait_status", "native_session_id")):
-            if not schema_has_value(indexed[name]["inputSchema"], value):
+            if not isinstance(indexed.get(name, {}).get("inputSchema"), dict):
                 raise ValueError("running automation schema lacks " + name)
-        if not schema_has_value(indexed["resource_bind"]["inputSchema"], "execution_ref"):
+            valid = schema_has_value(indexed[name]["inputSchema"], value) if name == "automation_create" else schema_has_property(indexed[name]["inputSchema"], value)
+            if not valid:
+                raise ValueError("running automation schema lacks " + name)
+        if not schema_has_property(indexed["resource_bind"]["inputSchema"], "execution_ref"):
             raise ValueError("running resource schema lacks bind")
-        if not schema_has_value(indexed["session_resolve"]["inputSchema"], "native_session_id"):
+        if not schema_has_property(indexed["session_resolve"]["inputSchema"], "native_session_id"):
             raise ValueError("running session schema lacks resolve")
-        if not schema_has_value(indexed["deliver_receipt"]["inputSchema"], "request_key"):
+        if not schema_has_property(indexed["deliver_receipt"]["inputSchema"], "request_key"):
             raise ValueError("running deliver schema lacks receipt")
     return {"target": CONTROLLER, "ref": CHILD, "method": "mcp_tools",
             "provider_operation_id": receipt["provider_operation_id"],

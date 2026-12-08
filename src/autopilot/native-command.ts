@@ -33,13 +33,13 @@ async function sessionRef(client: CanonicalAutomationClient, id: string, registe
     if (!register) return;
   }
   const node = client.config.node_ref;
-  const inventory = await readOwner(() => client.call("discover_instances", { ...(node && { node_ref: node }) }));
+  const inventory = await readOwner(() => client.call("discover", { action: "instances", ...(node && { node_ref: node }) }));
   if (inventory.complete !== true || !Array.isArray(inventory.instances)) throw new Error("Incomplete registered owner inventory");
   const matches = inventory.instances.filter(owner => owner?.harness === "codex" && (!node || owner.node_ref === node));
   const owner = matches[0];
   if (matches.length !== 1 || !owner.node_ref || typeof owner.node_ref !== "string"
     || !owner.instance_ref || typeof owner.instance_ref !== "string") throw new Error("Exact Codex instance required to register this session");
-  await client.call("session_register", { native_session_id: id, instance_ref: owner.instance_ref,
+  await client.call("session", { action: "register", native_session_id: id, instance_ref: owner.instance_ref,
     request_key: "autopilot-register-" + createHash("sha256").update(id).digest("hex") });
   const bound = await lookup();
   if (bound.nodeRef !== owner.node_ref || bound.instanceRef !== owner.instance_ref) throw new Error("Codex autopilot session binding mismatch");
@@ -58,26 +58,26 @@ function ruleReceipt(raw: Record<string, unknown>, session: string, ref?: string
 }
 
 async function currentRule(call: Call, session: string): Promise<Rule | undefined> {
-  const list = await readOwner(() => call("automation_list", { session_ref: session }));
+  const list = await readOwner(() => call("automation", { action: "list", session_ref: session }));
   if (list.complete !== true || !Array.isArray(list.rules)) throw new Error("Incomplete Codex autopilot rule list");
   const matches = list.rules.filter(r => r.kind === "autopilot");
   if (!matches.length) return;
   if (matches.length !== 1) throw new Error("Ambiguous Codex autopilot rule");
   const { rule_ref } = ruleReceipt(matches[0], session);
-  return ruleReceipt(await readOwner(() => call("automation_get", { rule_ref })), session, rule_ref);
+  return ruleReceipt(await readOwner(() => call("automation", { action: "get", rule_ref })), session, rule_ref);
 }
 
 async function changeRule(call: Call, session: string, current: Rule, enabled: boolean) {
   const { rule_ref, revision } = current;
   try {
-    const result = await call(enabled ? "automation_update" : "automation_pause", { rule_ref, revision,
+    const result = await call("automation", { action: enabled ? "update" : "pause", rule_ref, revision,
       ...(enabled && { rule: current.rule }) });
     const next = ruleReceipt(result, session, rule_ref);
     if (next.enabled !== enabled || next.revision !== revision + 1) throw new Error("Unconfirmed Codex autopilot revision");
     return next;
   } catch (error) {
     if (error instanceof CanonicalHerderError && error.code === "revision_conflict" && error.effect === "none") {
-      const observed = ruleReceipt(await readOwner(() => call("automation_get", { rule_ref })), session, rule_ref);
+      const observed = ruleReceipt(await readOwner(() => call("automation", { action: "get", rule_ref })), session, rule_ref);
       if (observed.enabled === enabled && (!enabled || observed.rule.instructions === current.rule.instructions)) return observed;
     }
     throw error;
@@ -116,7 +116,7 @@ export async function nativeAutopilotCommand(client: CanonicalAutomationClient |
     if (command === "on" && session) {
       if (row?.executor !== "rust" || row.enabled !== true) await store.set({ ...identity, executor: "rust" }, true);
       if (!rule) {
-        rule = ruleReceipt(await call("automation_create", { session_ref: session,
+        rule = ruleReceipt(await call("automation", { action: "create", session_ref: session,
           request_key: "autopilot-" + createHash("sha256").update(session).digest("hex"),
           rule: { kind: "autopilot", instructions } }), session);
       } else if (!rule.enabled || row?.executor !== "rust" || row.enabled !== true) {

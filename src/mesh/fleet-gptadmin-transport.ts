@@ -85,7 +85,7 @@ export class FleetGptAdminTransport implements GptAdminTransport {
   // and mutation idempotency stays with the native inputId admission.
   const deadline=Date.now()+(tool==='create_session'?this.options.createDeadlineMs??30000:this.options.readDeadlineMs??10000);
   const code=`return await mcp.call(${JSON.stringify(target)},${JSON.stringify(tool)},${JSON.stringify(args)});`;
-  if((tool==='deliver_message'||tool==='deliver_envelope')&&Array.isArray(args.attachments)&&args.attachments.length&&Buffer.byteLength(code)>65_536){
+  if(tool==='deliver'&&Array.isArray(args.attachments)&&args.attachments.length&&Buffer.byteLength(code)>65_536){
    throw new FleetAttachmentFrameTooLarge();
   }
   return this.facade('exec',{code,timeout_ms:Math.min(60000,Math.max(1,deadline-Date.now())),max_output_bytes:65536},deadline);
@@ -110,11 +110,11 @@ function assertNativeHerderCall(tool:string,args:Record<string,unknown>):void{
    && rule.instructions.trim().length > 0 && !rule.instructions.includes('\0') && Buffer.byteLength(rule.instructions) <= 4096;
  };
  let valid=false;
- if(tool==='discover_instances')valid=keys([],['node_ref'])&&(args.node_ref===undefined||exact(args.node_ref));
- if(tool==='session_register'){
+ if(tool==='discover' && args.action==='instances')valid=keys(['action'],['node_ref'])&&(args.node_ref===undefined||exact(args.node_ref));
+ if(tool==='session' && args.action==='register'){
   const callback=args.cloud_completion as Record<string,unknown>|undefined;
   const sender=callback?.sender;
-  valid=keys(['instance_ref','native_session_id','request_key'],['cloud_completion'])
+  valid=keys(['action','instance_ref','native_session_id','request_key'],['cloud_completion'])
    &&exact(args.instance_ref)&&exact(args.native_session_id)&&exact(args.request_key)
    &&(callback===undefined||Boolean(callback&&typeof callback==='object'&&!Array.isArray(callback)
     &&Object.keys(callback).every(key=>['sender','turn_id','name'].includes(key))
@@ -123,30 +123,32 @@ function assertNativeHerderCall(tool:string,args:Record<string,unknown>):void{
     &&exact(callback.turn_id)&&callback.turn_id.length<=512
     &&(callback.name===undefined||exact(callback.name)&&callback.name.length<=128)));
  }
- if(tool==='session_resolve')valid=keys(['harness','native_session_id'],['node_ref'])&&exact(args.harness)&&exact(args.native_session_id)&&(args.node_ref===undefined||exact(args.node_ref));
- if(tool==='deliver_receipt')valid=keys(['session_ref','request_key'])&&exact(args.session_ref)&&exact(args.request_key);
- if(tool==='deliver_message'){
+ if(tool==='session'&&args.action==='resolve')valid=keys(['action','harness','native_session_id'],['node_ref'])&&exact(args.harness)&&exact(args.native_session_id)&&(args.node_ref===undefined||exact(args.node_ref));
+ if(tool==='deliver'&&args.action==='receipt')valid=keys(['action','session_ref','request_key'])&&exact(args.session_ref)&&exact(args.request_key);
+ if(tool==='deliver'&&args.action==='session'){
   const files=args.attachments;
-  valid=keys(['session_ref','request_key','message','mode'],['attachments'])
+  valid=keys(['action','session_ref','request_key','message','mode'],['attachments'])
    &&exact(args.session_ref)&&exact(args.request_key)&&(args.mode==='queue'||args.mode==='start')
    &&typeof args.message==='string'&&args.message.length<=1024*1024&&(args.message.length>0||Array.isArray(files)&&files.length>0)
    &&(files===undefined||meshAttachmentsSchema.safeParse(files).success);
  }
- if(tool==='session_stop')valid=keys(['session_ref','request_key'])&&exact(args.session_ref)&&exact(args.request_key);
- if(tool==='deliver_envelope'&&keys(['target','sender','inputId','message'],['attachments'])){
+ if(tool==='stop'&&args.action==='stop')valid=keys(['action','session_ref','request_key'])&&exact(args.session_ref)&&exact(args.request_key);
+ if(tool==='deliver'&&keys(['target','sender','inputId','message'],['attachments'])){
   valid=peer(args.target)&&isBrowserMeshHarness(args.target.harness)&&peer(args.sender)
    &&exact(args.inputId)&&meshDeliverySchema.safeParse(args).success;
  }
  if(tool==='compat_task'&&args.action==='get')valid=keys(['action','task_ref'])&&exact(args.task_ref);
- if(tool==='automation_list')valid=keys([],['session_ref'])&&(args.session_ref===undefined||exact(args.session_ref));
- if(tool==='automation_get')valid=keys(['rule_ref'])&&exact(args.rule_ref);
- if(tool==='automation_delete'||tool==='automation_pause')valid=keys(['rule_ref','revision'])&&exact(args.rule_ref)&&revision();
- if(tool==='automation_wait_status')valid=keys(['harness','native_session_id'],['node_ref'])&&exact(args.harness)&&exact(args.native_session_id)&&(args.node_ref===undefined||exact(args.node_ref));
- if(tool==='automation_update')valid=keys(['rule_ref','revision','rule'])&&exact(args.rule_ref)&&revision()&&autopilotRule(args.rule);
- if(tool==='automation_create'){
+ if(tool==='automation'){
+  if(args.action==='list')valid=keys(['action'],['session_ref'])&&(args.session_ref===undefined||exact(args.session_ref));
+  if(args.action==='get')valid=keys(['action','rule_ref'])&&exact(args.rule_ref);
+  if(args.action==='delete'||args.action==='pause')valid=keys(['action','rule_ref','revision'])&&exact(args.rule_ref)&&revision();
+  if(args.action==='wait_status')valid=keys(['action','harness','native_session_id'],['node_ref'])&&exact(args.harness)&&exact(args.native_session_id)&&(args.node_ref===undefined||exact(args.node_ref));
+  if(args.action==='update')valid=keys(['action','rule_ref','revision','rule'])&&exact(args.rule_ref)&&revision()&&autopilotRule(args.rule);
+  if(args.action==='create'){
    const rule=args.rule&&typeof args.rule==='object'&&!Array.isArray(args.rule)?args.rule as Record<string,unknown>:undefined;
-   valid=keys(['session_ref','request_key','rule'])&&exact(args.session_ref)&&exact(args.request_key)&&!!rule&&(['timer','session_completion'].includes(String(rule.kind))||autopilotRule(rule));
+   valid=keys(['action','session_ref','request_key','rule'])&&exact(args.session_ref)&&exact(args.request_key)&&!!rule&&(['timer','session_completion'].includes(String(rule.kind))||autopilotRule(rule));
   }
+ }
  if(!valid)throw new Error('native_herder_call_not_allowed');
 }
 

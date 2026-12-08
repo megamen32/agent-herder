@@ -32,7 +32,7 @@ export interface MeshDelivery {target:MeshAddress;sender:MeshAddress;inputId:str
 export interface MeshHostReceipt {hostId:string;target?:string;state:"available"|"unavailable";reason?:string;complete?:boolean;harnesses?:unknown[]}
 export interface MeshDiscovery {sessions:MeshSession[];hosts:MeshHostReceipt[];complete:boolean;limited:boolean}
 type DeliveryReceipt=NativeReceipt & {reason?:string};
-type Route={target:string;tool:"deliver_envelope"|"send_message"|"mesh_deliver";nativeIds:Set<string>;projects:Map<string,string|null>;browserBinding?:CanonicalSessionRef;browserInlineAttachments?:boolean};
+type Route={target:string;tool:"deliver"|"send_message"|"mesh_deliver";nativeIds:Set<string>;projects:Map<string,string|null>;browserBinding?:CanonicalSessionRef;browserInlineAttachments?:boolean};
 export function canonicalMeshHostId(value:string):string{
   const raw=value.trim(),lower=raw.toLowerCase();
   if(lower==="localhost"||lower==="127.0.0.1"||lower==="::1"||lower==="[::1]"
@@ -123,7 +123,7 @@ export class GptAdminMesh {
           projects.set(key,s.project.currentCwd??s.project.launchCwd??null);
         }
         sessions.push(...projected);
-        const deliveryTool=tools.some(t=>t.name==="deliver_envelope")?"deliver_envelope":tools.some(t=>t.name==="send_message")?"send_message":tools.some(t=>t.name==="mesh_deliver")?"mesh_deliver":undefined;
+        const deliveryTool=tools.some(t=>t.name==="deliver")?"deliver":tools.some(t=>t.name==="send_message")?"send_message":tools.some(t=>t.name==="mesh_deliver")?"mesh_deliver":undefined;
         if(deliveryTool)freshRoutes.set(hostId,{target:peer.server_id,tool:deliveryTool,nativeIds,projects});
         const capabilities=compactHarnesses(snapshot.harnesses);
         receipt={hostId,target:peer.server_id,state:"available",complete:snapshot.complete===true&&!invalidSession&&!capabilities.partial&&!truncated,harnesses:capabilities.rows,...(invalidSession?{reason:"invalid_peer_session"}:capabilities.partial?{reason:"peer_capabilities_incomplete"}:{})};
@@ -181,7 +181,7 @@ export class GptAdminMesh {
       }
     }else if(!route){try{await this.discover(12);route=this.routes.get(request.target.hostId);}catch{/* unavailable remains explicit */}}
     if(!route)return {state:"not_attempted",inputId:request.inputId,retryable:true,reason:"mesh_route_unavailable"};
-    if(hasFiles&&(route.tool!=="deliver_envelope"||!route.browserInlineAttachments)){
+    if(hasFiles&&(route.tool!=="deliver"||!route.browserInlineAttachments)){
       return {state:"not_attempted",inputId:request.inputId,retryable:false,reason:"attachments_unsupported"};
     }
     if(browser&&(!route.nativeIds.has(targetKey)||route.tool==="send_message")){
@@ -195,7 +195,7 @@ export class GptAdminMesh {
       try{
         // One call only: a timeout or lost admission response is UNKNOWN, never replayed.
         const message=await this.prepareMessage(request,route);
-        const wireArgs=route.tool==="deliver_envelope"
+        const wireArgs=route.tool==="deliver"
           ? {...request,message}
           : route.tool==="send_message"
           ? {sessionId:request.target.nativeSessionId,harness:request.target.harness,hostId:request.target.hostId,inputId:request.inputId,message,mode:"queue",meshSender:request.sender}
@@ -240,7 +240,7 @@ export class GptAdminMesh {
     if(peers.length!==1)throw new Error("mesh_route_owner_ambiguous");
     const target=peers[0].server_id,schema=unwrapResult(await this.bounded(this.hub.schema(target)));
     const tools=Array.isArray(schema.tools)?schema.tools as Array<{name:string}>:[];
-    const deliveryTool=tools.some(t=>t.name==="deliver_envelope")?"deliver_envelope":tools.some(t=>t.name==="send_message")?"send_message":tools.some(t=>t.name==="mesh_deliver")?"mesh_deliver":undefined;
+    const deliveryTool=tools.some(t=>t.name==="deliver")?"deliver":tools.some(t=>t.name==="send_message")?"send_message":tools.some(t=>t.name==="mesh_deliver")?"mesh_deliver":undefined;
     if(!deliveryTool||!tools.some(t=>t.name==="fleet_node_info"))throw new Error("mesh_route_capability_missing");
     const owner=unwrapResult(await this.bounded(this.hub.call(target,"fleet_node_info",{})));
     if(owner.hostId!==address.hostId)throw new Error("native_host_identity_mismatch");

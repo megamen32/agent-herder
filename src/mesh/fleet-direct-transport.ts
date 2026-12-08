@@ -84,7 +84,7 @@ if inline_delivery:
  arguments=params.get('arguments',{})
  target=arguments.get('target',{})
  files=arguments.get('attachments')
- if (r['method']!='tools/call' or params.get('name')!='deliver_envelope' or target.get('hostId')!=r['hostId']
+ if (r['method']!='tools/call' or params.get('name')!='deliver' or target.get('hostId')!=r['hostId']
      or target.get('harness') not in ('chatgpt','zai') or not isinstance(files,list) or not 1<=len(files)<=16):
   raise RuntimeError('direct_request_limit')
 deadline=time.monotonic()+r['timeoutMs']/1000
@@ -419,7 +419,7 @@ export class FleetDirectTransport implements GptAdminTransport {
  }
  async call(target:string,tool:string,args:Record<string,unknown>,idempotencyKey?:string):Promise<unknown>{
   if(!FLEET_DIRECT_TOOLS.includes(tool))throw new Error('direct_tool_not_authorized');
-  if((tool==='deliver_envelope'||tool==='mesh_deliver') && (args.sender as any)?.hostId!==hostname())throw new Error('direct_sender_host_mismatch');
+  if((tool==='deliver'||tool==='mesh_deliver') && (args.sender as any)?.hostId!==hostname())throw new Error('direct_sender_host_mismatch');
   if(tool==='workspace_reserve' && (args.owner as any)?.hostId!==hostname())throw new Error('direct_sender_host_mismatch');
   // A stop writes the state of one native session of the peer itself, so an
   // explicit owning machine must be the machine the call really reaches.
@@ -439,7 +439,7 @@ export class FleetDirectTransport implements GptAdminTransport {
   }
   const mesh=await this.meshFor(peer).catch(()=>undefined);
   let inlineDelivery=false;
-  if(!mesh&&tool==='deliver_envelope'&&Object.hasOwn(args,'attachments')){
+  if(!mesh&&tool==='deliver'&&Object.hasOwn(args,'attachments')){
    // A local refusal precedes SSH and can be bound to the caller's inputId.
    const parsed=meshDeliverySchema.safeParse(args);
    if(!parsed.success||parsed.data.sender.hostId!==hostname()||parsed.data.target.hostId!==peer.hostId

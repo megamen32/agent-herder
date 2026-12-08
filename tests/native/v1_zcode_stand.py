@@ -399,20 +399,20 @@ def exercise(client, protected, seed, tools, instance, home, manifest_sha256, co
             raise RuntimeError('second native answer not confirmed; do not replay')
         evidence.update(phase='both_read', messages=messages, second_outcome=outcome, model_after=stats())
         persist_evidence(evidence_path,evidence)
-        for name,arguments in [('session_export',{'session_ref':session,'format':'native','inline':True}),
-                               ('search_sessions',{'query':marker}),
-                               ('discover_projects',{'instance_ref':instance})]:
+        for name,report_key,arguments in [('session_export','export',{'session_ref':session,'format':'native','inline':True}),
+                                          ('search_sessions','search',{'query':marker}),
+                                          ('discover_projects','discover',{'instance_ref':instance})]:
             result=rpc_tool(client,name,arguments)
-            evidence[name]=result
+            evidence[report_key]=result
             persist_evidence(evidence_path,evidence)
-        exported=evidence['session_export'].get('structuredContent', {})
+        exported=evidence['export'].get('structuredContent', {})
         decoded=base64.b64decode(exported.get('bytes_base64',''), validate=True).decode()
         if exported.get('complete') is not True or marker not in decoded or second_marker not in decoded:
             raise RuntimeError('native export incomplete or missing exact messages')
-        search=evidence['search_sessions'].get('structuredContent', {})
+        search=evidence['search'].get('structuredContent', {})
         if search.get('complete') is not True or not any(hit.get('session_ref') == session for hit in search.get('hits', [])):
             raise RuntimeError('search coverage or session hit missing')
-        project_view=evidence['discover_projects'].get('structuredContent', {})
+        project_view=evidence['discover'].get('structuredContent', {})
         if not any(row.get('project_ref') == '/herder-owner-home/work' and row.get('source') == 'authorized_native_session' for row in project_view.get('projects', [])):
             raise RuntimeError('authorized project provenance missing')
         evidence.update(phase='read_checks_completed', result='PARTIAL')

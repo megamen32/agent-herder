@@ -157,8 +157,8 @@ export function createProcessWaitGate(options: Options = {}): ProcessWaitSource 
     const started = clock();
     const transport = await boundedRead(getTransport());
     if (!transport) return unavailable("process_wait_authority_unavailable");
-    const result = await boundedRead(transport.call(authority, "automation_wait_status", {
-      harness: target.harness, native_session_id: target.nativeSessionId,
+    const result = await boundedRead(transport.call(authority, "automation", {
+      action: "wait_status", harness: target.harness, native_session_id: target.nativeSessionId,
       ...(target.nodeRef ? { node_ref: target.nodeRef } : {}),
     }));
     return authoritativeDecision(result, started, clock());
@@ -216,7 +216,7 @@ export function createProcessWaitGate(options: Options = {}): ProcessWaitSource 
     const request = { harness: target.harness, native_session_id: target.nativeSessionId,
       ...(ownerNode ? { node_ref: ownerNode } : {}) };
     const started = clock();
-    const result = await boundedRead(canonicalClient.call("automation_wait_status", request));
+    const result = await boundedRead(canonicalClient.call("automation", { action: "wait_status", ...request }));
     await canonicalClient.assertCurrent();
     const gateBlocked = authoritativeDecision(result, started, clock()).blocked;
     const value = unwrapResult(result);

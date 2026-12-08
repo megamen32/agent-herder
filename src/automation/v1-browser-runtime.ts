@@ -201,7 +201,7 @@ export function createV1BrowserNativePorts(config: V1BrowserAutopilotConfig, por
       const result:Record<string,unknown>[]=[];let cursor:string|undefined;
       const visited=new Set<string>();
       for(let page=0;page<16;page++){
-        const read=value(await port.call("session_list",{instance_ref:instanceRef,...(cursor?{cursor}:{})}));
+        const read=value(await port.call("sessions",{action:"list",instance_ref:instanceRef,...(cursor?{cursor}:{})}));
         if (!Array.isArray(read.sessions)) throw new Error("browser_autopilot_native_inventory_unavailable");
         result.push(...read.sessions.map(object));
         if (read.next_cursor==null) return result;
@@ -229,7 +229,7 @@ export function createV1BrowserNativePorts(config: V1BrowserAutopilotConfig, por
         || native.harness!==(bound.harness??"chatgpt") || native.cwd!==bound.cwd || typeof hold.held!=="boolean" || typeof native.needsPermission!=="boolean"
         || !["idle","running","needs_input","stopped","error"].includes(String(native.status)))
         throw new Error("browser_autopilot_native_binding_mismatch");
-      const response=value(await port.call("session_messages",{session_ref:target.sessionRef}));
+      const response=value(await port.call("session",{action:"messages",session_ref:target.sessionRef}));
       if(response.session_ref!==target.sessionRef)throw new Error("browser_autopilot_native_messages_mismatch");
       const page=object(response.page);
       if(!Array.isArray(page.messages))throw new Error("browser_autopilot_native_messages_unavailable");
@@ -264,7 +264,7 @@ export function createV1BrowserNativePorts(config: V1BrowserAutopilotConfig, por
       if(!config.enabled || fresh.revision!==input.expectedRevision || fresh.nativeSessionId!==input.nativeSessionId || fresh.status!=="idle" || fresh.humanStopHeld || input.signal?.aborted)
         return {status:"rejected",reason:"native_fence_changed"} as Receipt;
       let raw:Record<string,unknown>;
-      try {raw=object(await port.call("deliver_message",{session_ref:input.target.sessionRef,message:input.message,mode:"queue",request_key:input.requestKey}));}
+      try {raw=object(await port.call("deliver",{action:"session",session_ref:input.target.sessionRef,message:input.message,mode:"queue",request_key:input.requestKey}));}
       catch {return {status:"unknown",reason:"native_delivery_receipt_unavailable"} as Receipt;}
       if(raw.isError===true)return receipt(raw);
       if(raw.structuredContent)raw=object(raw.structuredContent);

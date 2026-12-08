@@ -10,7 +10,7 @@ const owner = { job_id: "job-1", owner_endpoint: "https://owner.example", owner_
 const fullJob = { job_id: owner.job_id, task_id: owner.job_id, server_id: owner.owner_target, trace_id: "trace-1" };
 const mcp = (structuredContent: unknown, isError = false) => ({ content: [], isError, structuredContent });
 function fullShellJob(payload: unknown) {
-  const child = mcp({ ref: "AgentHerder", name: "automation_wait_status", result: payload });
+  const child = mcp({ ref: "AgentHerder", name: "automation", result: payload });
   return { ...fullJob, status: "completed", response: mcp({ server: "server-100", result: child }) };
 }
 
@@ -63,7 +63,7 @@ async function fixture() {
   const client = async () => (await createCanonicalAutomationClient({ env: f.env, transportFactory: async () => ({
     call: async (_target, tool, args) => {
       state.calls.push({ tool, args });
-      if (tool !== "automation_wait_status") throw new Error("unexpected mutation");
+      if (tool !== "automation" || (args as any).action !== "wait_status") throw new Error("unexpected mutation");
       return { ...owner, status: "completed", result: mcp(waitStatus()) };
     },
   }) }))!;
@@ -121,7 +121,7 @@ describe("GPTAdmin canonical job envelopes", () => {
         const native = mcp(f.waitStatus());
         let receipt;
         if (params.name === "exec") {
-          expect(params.arguments.code).toContain('"automation_wait_status"');
+          expect(params.arguments.code).toContain('"action":"wait_status"');
           receipt = { status: "completed", calls: 1, result: route === "immediate"
             ? { ...owner, status: "completed", result: native } : { ...owner, status: "running", result: native } };
         } else {

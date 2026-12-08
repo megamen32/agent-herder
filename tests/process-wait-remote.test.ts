@@ -45,8 +45,8 @@ describe("canonical remote process wait authority", () => {
     expect(await gate.blocks("codex", "native-session")).toBe(true);
     expect(await gate.blocks("codex", "native-session")).toBe(false);
     expect(call).toHaveBeenCalledTimes(3);
-    expect(call).toHaveBeenLastCalledWith(authority, "automation_wait_status", {
-      harness: "codex", native_session_id: "native-session",
+    expect(call).toHaveBeenLastCalledWith(authority, "automation", {
+      action: "wait_status", harness: "codex", native_session_id: "native-session",
     });
     expect(call.mock.calls.every(args => args[0] === authority)).toBe(true);
   });
@@ -58,8 +58,8 @@ describe("canonical remote process wait authority", () => {
       transportFactory: async () => ({ call }),
     });
     expect(await gate.blocks("codex", "remote-session")).toBe(false);
-    expect(call).toHaveBeenCalledWith(authority, "automation_wait_status", {
-      harness: "codex", native_session_id: "remote-session", node_ref: "server-44",
+    expect(call).toHaveBeenCalledWith(authority, "automation", {
+      action: "wait_status", harness: "codex", native_session_id: "remote-session", node_ref: "server-44",
     });
   });
 
@@ -149,7 +149,7 @@ describe("canonical remote process wait authority", () => {
     const exec = operations.filter(item => item.method === "tools/call");
     expect(exec.every(item => item.params.name === "exec")).toBe(true);
     expect(exec[0]!.params.arguments.code).toBe(
-      'return await mcp.call("mcp:shell:roomhacker-server-100:AgentHerder","automation_wait_status",{"harness":"codex","native_session_id":"native-session"});',
+      'return await mcp.call("mcp:shell:roomhacker-server-100:AgentHerder","automation",{"action":"wait_status","harness":"codex","native_session_id":"native-session"});',
     );
     // A credential file change without the approved generation must block.
     await fs.writeFile(config, JSON.stringify({ mcp: { servers: { gptadmin: { url,

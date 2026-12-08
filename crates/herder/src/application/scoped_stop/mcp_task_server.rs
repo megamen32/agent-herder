@@ -39,6 +39,10 @@ pub struct ScopedCreateResolver {
     reconciler: Option<Arc<dyn super::task_reconcile::TaskReconciler>>,
 }
 
+fn task_eligible(tool: &str) -> bool {
+    matches!(catalog::routed_tool(tool), "create" | "deliver")
+}
+
 impl ScopedCreateResolver {
     pub fn new(
         identity: ConnectionIdentity,
@@ -442,16 +446,18 @@ impl ServerHandler for ScopedTaskServer {
             return Ok(super::codex_cloud::list().await.into());
         }
         if route_name == "create" {
-            let mut args = Value::Object(request.arguments.clone().unwrap_or_default());
-            args.as_object_mut()
-                .expect("object arguments")
-                .remove("action");
-            if let Ok(crate::mcp::catalog::Dispatched {
-                request:
-                    crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud { .. }),
-                ..
-            }) = crate::mcp::catalog::dispatch("session_create_cloud", args.clone())
-            {
+            let original_args = Value::Object(request.arguments.clone().unwrap_or_default());
+            if matches!(
+                crate::mcp::catalog::dispatch(request.name.as_ref(), original_args.clone()),
+                Ok(crate::mcp::catalog::Dispatched {
+                    request:
+                        crate::mcp::catalog::Request::Create(crate::mcp::catalog::Create::Cloud {
+                            ..
+                        }),
+                    ..
+                })
+            ) {
+                let mut args = original_args;
                 args.as_object_mut()
                     .expect("object arguments")
                     .remove("action");
@@ -481,7 +487,7 @@ impl ServerHandler for ScopedTaskServer {
                 "mode":"queue", "message":"Продолжи текущую задачу в этой же сессии. Если задача уже завершена, кратко сообщи результат."
             }).as_object().cloned();
         }
-        let task_eligible = matches!(request.name.as_ref(), "session_create" | "deliver_message");
+        let task_eligible = task_eligible(request.name.as_ref());
         let task_capable = ctx
             .client_capabilities()
             .is_some_and(|capabilities| capabilities.supports_tasks());
@@ -573,5 +579,18 @@ mod working_create_tests {
         let content = result.structured_content.unwrap();
         assert_eq!(content["code"], "create_pending");
         assert_eq!(content["retry"], "safe_same_key");
+    }
+}
+
+#[cfg(test)]
+mod task_route_tests {
+    use super::task_eligible;
+
+    #[test]
+    fn legacy_and_flat_mutations_share_task_handling() {
+        for tool in ["create", "session_create", "deliver", "deliver_message"] {
+            assert!(task_eligible(tool), "{tool}");
+        }
+        assert!(!task_eligible("session_list"));
     }
 }

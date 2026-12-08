@@ -18,9 +18,9 @@ function fixture(){
  let delivery:unknown={resultType:"task",taskId:"delivery:one",status:"working"};
  let task:unknown={resultType:"complete",taskId:"delivery:one",status:"working"};
  const call=vi.fn(async(name:string,args:Record<string,unknown>)=>{
-  if(name==="session_list")return {sessions:[structuredClone(row)],next_cursor:null};
-  if(name==="session_messages")return {session_ref:target.sessionRef,page:{messages:structuredClone(messages)}};
-  if(name==="deliver_message")return delivery;
+  if(name==="sessions")return {sessions:[structuredClone(row)],next_cursor:null};
+  if(name==="session")return {session_ref:target.sessionRef,page:{messages:structuredClone(messages)}};
+  if(name==="deliver")return delivery;
   if(name==="compat_task")return task;
   throw new Error("unexpected tool "+name);
  });
@@ -84,11 +84,11 @@ describe("browser autopilot native boundary",()=>{
   const service=new V1BrowserAutopilot({...ports,statePath:join(dir,"state.json"),createJudge:()=>({decide})});
   await service.setEnabled(target,true); await service.tick(); await service.settle();
   expect(decide.mock.calls[0]![0].hook.harness).toBe("zai");
-  expect(f.call.mock.calls.filter(c=>c[0]==="deliver_message")).toHaveLength(1);
-  expect(f.call).toHaveBeenCalledWith("deliver_message",expect.objectContaining({session_ref:target.sessionRef,mode:"queue",message:"Продолжи проверку."}));
+  expect(f.call.mock.calls.filter(c=>c[0]==="deliver")).toHaveLength(1);
+  expect(f.call).toHaveBeenCalledWith("deliver",expect.objectContaining({action:"session",session_ref:target.sessionRef,mode:"queue",message:"Продолжи проверку."}));
   expect((await service.inspect()).turns[0]!.state).toBe("unknown");
   await service.tick(); await service.settle();
-  expect(f.call.mock.calls.filter(c=>c[0]==="deliver_message")).toHaveLength(1);
+  expect(f.call.mock.calls.filter(c=>c[0]==="deliver")).toHaveLength(1);
   service.stop();
  });
  it("rejects a ZAI target bound to the wrong native harness or held by HumanStop",async()=>{
@@ -101,41 +101,41 @@ describe("browser autopilot native boundary",()=>{
   const snapshot=await held.read(target);
   expect(snapshot.harness).toBe("zai");
   expect(await held.deliver(delivery(snapshot.revision))).toMatchObject({status:"rejected"});
-  expect(f.call.mock.calls.some(c=>c[0]==="deliver_message")).toBe(false);
+  expect(f.call.mock.calls.some(c=>c[0]==="deliver")).toBe(false);
  });
  it("reads exact account-scoped native identity and caches passive polling",async()=>{
   const f=fixture();const first=await f.ports.read(target);const second=await f.ports.read(target);
   expect(first).toEqual(second);
   expect(first).toMatchObject({...target,nativeSessionId:"native-chat",status:"idle",humanStopHeld:false});
   expect(first.messages[1]).toMatchObject({id:"a1",role:"assistant",text:"Нужна проверка",phase:"final"});
-  expect(f.call.mock.calls.map(c=>c[0])).toEqual(["session_list","session_messages"]);
+  expect(f.call.mock.calls.map(c=>c[0])).toEqual(["sessions","session"]);
   await expect(f.ports.read({...target,sessionRef:"other"})).rejects.toThrow("target_not_configured");
  });
  it("rejects a mismatched profile binding instead of reading another account",async()=>{
   const f=fixture();f.row.address.instance.instance_id="other-profile";
   await expect(f.ports.read(target)).rejects.toThrow("binding_mismatch");
-  expect(f.call.mock.calls.map(c=>c[0])).toEqual(["session_list"]);
+  expect(f.call.mock.calls.map(c=>c[0])).toEqual(["sessions"]);
  });
  it("requires a fresh unchanged snapshot and current HumanStop before delivery",async()=>{
   const f=fixture();const before=await f.ports.read(target);
   f.row.human_stop.held=true;
   expect(await f.ports.deliver(delivery(before.revision))).toMatchObject({status:"rejected",reason:"native_fence_changed"});
-  expect(f.call.mock.calls.some(c=>c[0]==="deliver_message")).toBe(false);
+  expect(f.call.mock.calls.some(c=>c[0]==="deliver")).toBe(false);
  });
  it("rejects delivery when the real user has written a newer message",async()=>{
   const f=fixture();const before=await f.ports.read(target);f.messages.push({id:"u2",role:"user",text:"Остановись и уточни"});
   expect(await f.ports.deliver(delivery(before.revision))).toMatchObject({status:"rejected"});
-  expect(f.call.mock.calls.some(c=>c[0]==="deliver_message")).toBe(false);
+  expect(f.call.mock.calls.some(c=>c[0]==="deliver")).toBe(false);
  });
  it("keeps asynchronous acceptance distinct from confirmed native delivery",async()=>{
   const f=fixture();const before=await f.ports.read(target);
   const accepted=await f.ports.deliver(delivery(before.revision));
   expect(accepted).toEqual({status:"accepted",receiptRef:"delivery:one"});
-  expect(f.call).toHaveBeenCalledWith("deliver_message",{session_ref:target.sessionRef,message:"Продолжи проверку.",mode:"queue",request_key:"stable-request"});
+  expect(f.call).toHaveBeenCalledWith("deliver",{action:"session",session_ref:target.sessionRef,message:"Продолжи проверку.",mode:"queue",request_key:"stable-request"});
   expect(await f.ports.reconcile({target,requestKey:"stable-request",receipt:accepted})).toEqual(accepted);
   f.setTask({taskId:"delivery:one",resultType:"complete",status:"completed",result:{structuredContent:{outcome:"confirmed",native_receipt_id:"r1",native_message_id:"native-generated-1"}}});
   expect(await f.ports.reconcile({target,requestKey:"stable-request",receipt:accepted})).toEqual({status:"confirmed",receiptRef:"delivery:one",messageId:"native-generated-1"});
-  expect(f.call.mock.calls.filter(c=>c[0]==="deliver_message")).toHaveLength(1);
+  expect(f.call.mock.calls.filter(c=>c[0]==="deliver")).toHaveLength(1);
  });
  it("never treats an error envelope or a different task as confirmed",async()=>{
   const f=fixture();const before=await f.ports.read(target);
@@ -159,7 +159,7 @@ describe("browser autopilot native boundary",()=>{
   f.messages.push({id:"generated-native-1",role:"user",text:"Продолжи проверку."});
   const evidence={message:"Продолжи проверку.",assistantMessageId:"a1",nativeSessionId:"native-chat"};
   expect(await f.ports.reconcile({target,requestKey:"lost-response",evidence})).toEqual({status:"confirmed",messageId:"generated-native-1"});
-  expect(f.call.mock.calls.some(c=>c[0]==="deliver_message")).toBe(false);
+  expect(f.call.mock.calls.some(c=>c[0]==="deliver")).toBe(false);
   f.messages.push({id:"duplicate",role:"user",text:"Продолжи проверку."});
   expect(await f.ports.reconcile({target,requestKey:"lost-response",evidence})).toMatchObject({status:"unknown"});
  });
@@ -169,7 +169,7 @@ describe("browser autopilot native boundary",()=>{
   expect(await f.ports.reconcile({target,requestKey:"lost-response",evidence})).toMatchObject({status:"unknown"});
   f.messages.push({id:"human-new",role:"user",text:"Новая задача"},{id:"later-match",role:"user",text:"Продолжи проверку."});
   expect(await f.ports.reconcile({target,requestKey:"lost-response",evidence})).toMatchObject({status:"unknown"});
-  expect(f.call.mock.calls.some(c=>c[0]==="deliver_message")).toBe(false);
+  expect(f.call.mock.calls.some(c=>c[0]==="deliver")).toBe(false);
  });
 
 });

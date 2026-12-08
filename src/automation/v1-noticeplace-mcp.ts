@@ -39,7 +39,7 @@ export class NoticePlaceMcpPort {
   }
 
   async call(tool: string, args: Record<string, unknown>): Promise<unknown> {
-    const timeout=tool==='session_create'||tool==='deliver_message'?60_000:tool==='compat_task'?5_000:15_000;
+    const timeout=tool==='create'||tool==='deliver'?60_000:tool==='compat_task'?5_000:15_000;
     const response = await (await this.connected()).callTool({ name: tool, arguments: args },{timeout});
     if (!response || typeof response !== 'object' || Array.isArray(response)) throw new Error('noticeplace_mcp_invalid_response');
     const result = response as Record<string, unknown>;

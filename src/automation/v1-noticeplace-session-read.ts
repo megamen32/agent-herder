@@ -3,7 +3,7 @@ import type { AgentSession, SessionDetails, SessionMessageView } from '../types/
 
 type ObjectValue = Record<string, unknown>;
 type Options = {
-  port: {call(name: 'session_list' | 'session_messages', args: Record<string, unknown>): Promise<unknown>};
+  port: {call(name: 'sessions' | 'session', args: Record<string, unknown>): Promise<unknown>};
   instanceRef: string;
   cwd: string;
 };
@@ -35,7 +35,7 @@ export function createNoticePlaceSessionRead({port, instanceRef, cwd}: Options) 
     let cursor: string | undefined;
     const visited = new Set<string>();
     for (let i=0; i<16; i++) {
-    const result = object(await port.call('session_list', {instance_ref:instanceRef, ...(cursor?{cursor}:{})}));
+      const result = object(await port.call('sessions', {action:'list', instance_ref:instanceRef, ...(cursor?{cursor}:{})}));
       if (!Array.isArray(result.sessions)) throw new Error('rust_sessions_unavailable');
       matches.push(...result.sessions.map(object).filter(row=>row.session_ref===sessionRef));
       if (result.next_cursor == null) {cursor=undefined;break;}
@@ -49,7 +49,7 @@ export function createNoticePlaceSessionRead({port, instanceRef, cwd}: Options) 
     if (native.id!==nativeId || native.harness!=='opencode' || native.cwd!==cwd
       || typeof hold.held!=='boolean' || typeof native.needsPermission!=='boolean'
       || !['idle','running','needs_input','stopped','error'].includes(String(native.status))) throw new Error('rust_session_binding_mismatch');
-    const response=object(await port.call('session_messages',{session_ref:sessionRef}));
+    const response=object(await port.call('session',{action:'messages',session_ref:sessionRef}));
     if (response.session_ref!==sessionRef) throw new Error('rust_messages_binding_mismatch');
     const page=object(response.page);
     if (!Array.isArray(page.messages)) throw new Error('rust_messages_unavailable');

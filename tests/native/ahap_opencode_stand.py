@@ -187,6 +187,12 @@ def validate_v1_public_contract(tools):
         schema_audit.setdefault("deliver_envelope", {})["envelope"] = sorted(advertised) if advertised else "not-advertised"
         if not required_envelope <= advertised:
             missing.append("deliver_envelope requires target/sender/inputId/message")
+    elif branches is None:
+        required_envelope = {"target", "sender", "inputId", "message"}
+        advertised = set(deliver_schema.get("required") or []) if isinstance(deliver_schema, dict) else set()
+        schema_audit.setdefault("deliver_envelope", {})["envelope"] = sorted(advertised) if advertised else "not-advertised"
+        if not required_envelope <= advertised:
+            missing.append("deliver_envelope requires target/sender/inputId/message")
     else:
         schema_audit.setdefault("deliver_envelope", {})["envelope"] = "not-enumerated"
     if missing:

@@ -133,7 +133,7 @@ export function createCanonicalResumeTransport(options: CanonicalResumeTransport
       const key = canonicalResumeKey(request.idempotency_key);
       const message = canonicalResumeMessage(request);
       const read = async (): Promise<ObjectValue> => {
-        const value = await authority.call("deliver_receipt", { session_ref: target.sessionRef, request_key: key });
+        const value = await authority.call("deliver", { action: "receipt", session_ref: target.sessionRef, request_key: key });
         canonicalDeliveryReceiptMode(value, target, key, message);
         return value;
       };
@@ -157,7 +157,7 @@ export function createCanonicalResumeTransport(options: CanonicalResumeTransport
       if (finalRetained.blockers.length && !authority.config.quarantine) return outcome(request, "rejected", "canonical_legacy_receipts_unresolved");
       attempted = true;
       try {
-      await authority.call("deliver_message", { session_ref: target.sessionRef,
+        await authority.call("deliver", { action: "session", session_ref: target.sessionRef,
           message, mode: projection.delivery_mode, request_key: key });
       } catch {
         // The server may have committed the original request. Only its receipt

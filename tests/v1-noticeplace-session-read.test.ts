@@ -6,7 +6,7 @@ function fixture() {
     native:{id:'ses_native',harness:'opencode',cwd:'/project',status:'idle',title:'Repair',hostId:'localhost',
       lastActivity:'2026-11-08T19:00:00Z',needsPermission:false,model:'minimax-coding-plan/MiniMax-M3.1-Flash'}};
   const page = {session_ref:'session:repair',page:{messages:[{id:'msg_1',role:'assistant',text:'{"status":"fixed"}'}],complete:false}};
-  const call = vi.fn(async (name:string,_args:Record<string,unknown>):Promise<unknown> => name==='session_list'?{sessions:[row]}:page);
+  const call = vi.fn(async (name:string,_args:Record<string,unknown>):Promise<unknown> => name==='sessions'?{sessions:[row]}:page);
   return {row,page,call,reader:createNoticePlaceSessionRead({port:{call},instanceRef:'opencode-noticeplace-local',cwd:'/project'})};
 }
 describe('NoticePlace ordinary session reads through Rust',()=>{
@@ -21,7 +21,7 @@ describe('NoticePlace ordinary session reads through Rust',()=>{
     expect(progress.session.status).toBe('idle');
     expect(progress.fingerprint).toMatch(/^progress:/);
     expect(await f.reader.read('session:repair','progress')).toEqual(progress);
-    expect(f.call.mock.calls.every(([name])=>name==='session_list'||name==='session_messages')).toBe(true);
+    expect(f.call.mock.calls.every(([name])=>name==='sessions'||name==='session')).toBe(true);
   });
   it.each(['native','cwd','harness','status','hold','ref'])('rejects contradictory or missing %s authority',async field=>{
     const f=fixture();

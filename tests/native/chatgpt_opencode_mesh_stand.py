@@ -90,9 +90,9 @@ def relay(stack, nodes, rust, trace):
         trace.append({"target": target, "tool": name, "action": arguments.get("action"),
                       "input_id": arguments.get("inputId", arguments.get("request_key"))})
         if target == NATIVE:
-            check(name in ("session_register", "deliver_envelope"), "unexpected Rust owner tool")
+            check(name in ("session", "deliver"), "unexpected Rust owner tool")
             return rpc_tool(rust, name, arguments, tasks=False)
-        check(name in ("fleet_node_info", "agent_info", "deliver_envelope"), "unexpected fleet tool")
+        check(name in ("fleet_node_info", "agent_info", "deliver"), "unexpected fleet tool")
         return nodes[FLEET[target]].tool(name, **arguments)
 
     class Handler(BaseHTTPRequestHandler):
@@ -282,7 +282,7 @@ class Pair:
         row = {"envelope": packet, "source_assistant_message_id": source_message_id}
         directions[target] = row
         self.save()
-        response = self.nodes[source].tool("deliver_envelope", **packet)
+        response = self.nodes[source].tool("deliver", **packet)
         row["receipt"] = response.get("structuredContent", response)
         self.save()
         receipt = browser.mcp_content(response)
@@ -364,7 +364,7 @@ class Pair:
               "fake provider/model observation missing")
         if receipt["state"] == "queued":
             def terminal_job():
-                job = browser.mcp_content(self.nodes[OPEN].tool("job_get", jobId=receipt["jobId"]))["job"]
+                job = browser.mcp_content(self.nodes[OPEN].tool("job", action="get", jobId=receipt["jobId"]))["job"]
                 return job if job and job["state"] == "completed" else None
             job = wait_for("durable queue completion", terminal_job)
             result = job["result"]
@@ -389,7 +389,7 @@ class Pair:
         self.verify_open(opencode)
         chat_input = chat["envelope"]["inputId"]
         writes = [(call["target"], call["input_id"]) for call in self.trace
-                  if call.get("tool") == "deliver_envelope" and call.get("action") is None]
+                  if call.get("tool") == "deliver" and call.get("action") is None]
         check(writes == [(f"mcp:shell:{CHAT}:HerderFleet", chat_input), (NATIVE, chat_input),
                          (f"mcp:shell:{OPEN}:HerderFleet", opencode["envelope"]["inputId"])],
               "unexpected relay writes or delivery keys")

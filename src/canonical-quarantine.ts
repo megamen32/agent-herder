@@ -188,7 +188,7 @@ export async function assertCanonicalQuarantineReady(client: CanonicalAutomation
   }
   for (const expected of groups.values()) {
     const p = expected[0]!;
-    const response = await client.call("automation_wait_status", { harness: p.harness,
+    const response = await client.call("automation", { action: "wait_status", harness: p.harness,
       native_session_id: "herder-migration-readiness:" + client.epoch, node_ref: p.node_ref });
     const proofs = Array.isArray(response.migration_authorities) ? response.migration_authorities
       : response.migration ? [response.migration] : [];

@@ -195,7 +195,9 @@ class AhapOpenCodeStandTest(unittest.TestCase):
             schema_properties = properties or {}
             return {"name": name, "inputSchema": {"properties": schema_properties}}
         catalog = [tool("discover_projects", [], {"instance_ref": {"type": "string"}}),
-                   tool("deliver_envelope", []), tool("search_sessions", [], {"query": {"type": "string"}}),
+                   {"name": "deliver_envelope", "inputSchema": {"type": "object",
+                    "required": ["target", "sender", "inputId", "message"]}},
+                   tool("search_sessions", [], {"query": {"type": "string"}}),
                    tool("session_export", [], {"format": {"enum": ["native", "common"]}})]
         validate_v1_public_contract(catalog)
         with self.assertRaisesRegex(RuntimeError, "V1 public MCP contract missing"):
@@ -209,6 +211,14 @@ class AhapOpenCodeStandTest(unittest.TestCase):
         nested = [{"name": "discover_projects", "inputSchema": {"oneOf": [
             {"properties": {"instance_ref": {"type": "string"}}}]}}]
         self.assertEqual(stand._schema_field_literals(nested[0]["inputSchema"], "action"), set())
+
+    def test_v1_public_contract_rejects_root_envelope_without_required_fields(self):
+        catalog = [{"name": name, "inputSchema": {"type": "object"}}
+                   for name in ("discover_projects", "search_sessions", "session_export")]
+        catalog.insert(1, {"name": "deliver_envelope", "inputSchema": {
+            "type": "object", "required": ["target", "sender", "inputId"]}})
+        with self.assertRaisesRegex(RuntimeError, "deliver_envelope requires"):
+            validate_v1_public_contract(catalog)
 
     def test_search_requires_marker_and_complete_coverage(self):
         self.assertEqual(search_marker_coverage({"structuredContent": {

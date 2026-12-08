@@ -93,8 +93,8 @@ export class HostLocalRecovery implements LocalRecoveryOwner {
     try {
       const client = await this.connected();
       const start = Date.now();
-      const reply = await client.callTool({ name: "automation_wait_status", arguments: {
-        harness: "codex", node_ref: this.nodeRef, native_session_id: nativeId,
+      const reply = await client.callTool({ name: "automation", arguments: {
+        action: "wait_status", harness: "codex", node_ref: this.nodeRef, native_session_id: nativeId,
       } }, { timeout: 5000 });
       return nativeHandoff(reply, start, Date.now(), this.scope);
     } catch { return recoveryUnavailable(); }

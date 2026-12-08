@@ -32,7 +32,7 @@ describe('NoticePlace scoped Rust MCP port', () => {
   it('uses one authenticated client connection for concurrent calls', async () => {
     const client: NoticePlaceMcpClient = { connect: vi.fn(async () => undefined), callTool: vi.fn(async () => ({ structuredContent: { ok: true } })), close: vi.fn(async () => undefined) };
     const port = new NoticePlaceMcpPort(async () => 'private', () => client, () => ({}));
-    await Promise.all([port.call('session_list', {}), port.call('session_list', {})]);
+    await Promise.all([port.call('sessions', { action: 'list' }), port.call('sessions', { action: 'list' })]);
     expect(client.connect).toHaveBeenCalledTimes(1);
     expect(client.callTool).toHaveBeenCalledTimes(2);
   });
@@ -43,5 +43,5 @@ it('preserves a definitive Rust no-effect refusal instead of losing it as a tran
  const refusal={isError:true,structuredContent:{code:'human_stop_active',effect:'none'}};
  const client:NoticePlaceMcpClient={connect:async()=>{},callTool:async()=>refusal,close:async()=>{}};
  const port=new NoticePlaceMcpPort(async()=> 'fixture-only',()=>client,()=>({}));
- expect(await port.call('deliver_message',{session_ref:'session:fixture',message:'fixture',mode:'queue',request_key:'fixture'})).toEqual(refusal);
+ expect(await port.call('deliver',{action:'session'})).toEqual(refusal);
 });

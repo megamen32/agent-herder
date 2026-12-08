@@ -243,7 +243,7 @@ def oidc():
                 ("valid RS256",200,token()),("expired",401,token(exp=10)),("future nbf",401,token(nbf=int(time.time())+90)),
                 ("wrong audience",401,token(aud="other")),("wrong issuer",401,token(iss="other")),("bad signature",401,token(bad=True)),("issuer array",401,token(iss=[issuer])),
                 ("other owner",403,token(sub="owner-b")),("wrong email",403,token(email="other")),("scope",403,token(scope="read")),("missing",401,[])]:
-            tool(base,"discover_nodes" if status==200 else "session_create",{} if status==200 else create,label,status,headers)
+                tool(base,"discover_nodes" if status==200 else "session_create",{} if status==200 else create,label,status,headers)
                 if status==401:assert 'resource_metadata="https://fixture.invalid/.well-known/oauth-protected-resource/mcp"' in (root/"headers").read_text()
             ref=tool(base,"session_create",create,"owner A creates",headers=token())["create"]["session_ref"]
             tool(base,"session_context",{"session_ref":ref},"owner B reads A",403,token(sub="owner-b"))

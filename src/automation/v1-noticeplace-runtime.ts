@@ -101,12 +101,12 @@ export function createNoticePlaceRustAutopilotPort(port:{call(tool:string,args:R
   if(deliveryMode!=='start'&&deliveryMode!=='queue')throw new Error('noticeplace_delivery_mode_required');
   const value=(value:unknown):Record<string,unknown>=>object(value);
   const listSessions=async()=>{
-    const payload=value(await port.call('session_list',{instance_ref:instanceRef}));
+    const payload=value(await port.call('sessions',{action:'list',instance_ref:instanceRef}));
     if(!Array.isArray(payload.sessions))throw new Error('rust_session_registry_unknown');
     return payload.sessions as Array<{session_ref:string;address:{native_session_id:string};native:{harness:string;cwd:string}|null;human_stop?:{held?:unknown}}>;
   };
   const snapshot=async(sessionRef:string)=>{
-    const [rows,messageValue]=await Promise.all([listSessions(),port.call('session_messages',{session_ref:sessionRef})]);
+    const [rows,messageValue]=await Promise.all([listSessions(),port.call('session',{action:'messages',session_ref:sessionRef})]);
     const matches=rows.filter(row=>row.session_ref===sessionRef);
     if(matches.length!==1||matches[0]!.native?.harness!=='opencode')throw new Error('exact_rust_session_unavailable');
     const messages=value(messageValue);
@@ -116,7 +116,7 @@ export function createNoticePlaceRustAutopilotPort(port:{call(tool:string,args:R
     const fresh=await snapshot(input.sessionRef);
     if(fresh.nativeSessionId!==input.nativeSessionId||fresh.revision!==input.expectedRevision||fresh.turnId!==input.turnId
       ||fresh.model!==input.model||fresh.humanStopHeld||fresh.status!=='idle')throw new Error('noticeplace_snapshot_changed');
-    return port.call('deliver_message',{session_ref:input.sessionRef,message:input.message,mode:deliveryMode,request_key:input.requestKey},input.requestKey);
+    return port.call('deliver',{action:'session',session_ref:input.sessionRef,message:input.message,mode:deliveryMode,request_key:input.requestKey},input.requestKey);
   }};
 }
 
@@ -169,7 +169,7 @@ export async function createNoticePlaceRuntime(config:Config) {
   const token=auth.replace(/^Bearer\s+/iu,'');
   if(!token||/\r|\n/u.test(token))throw new Error('noticeplace_protected_profile_incomplete');
   const mcp=new NoticePlaceMcpPort(async()=>token);
-  const port={call:(tool:'session_list'|'session_create'|'deliver_message'|'compat_task'|'session_stop'|'session_messages',args:Record<string,unknown>,_operationKey?:string)=>mcp.call(tool,args)};
+  const port={call:(tool:'sessions'|'create'|'deliver'|'compat_task'|'stop'|'session',args:Record<string,unknown>,_operationKey?:string)=>mcp.call(tool,args)};
   const stateDir=resolve(config.stateDirectory);
   const instance={instanceRef:config.instance.instanceRef,harness:'opencode' as const,model:NOTICEPLACE_V1_MODEL as typeof NOTICEPLACE_V1_MODEL,cwd:resolve(config.cwd),deliveryMode:config.instance.deliveryMode};
   const openCode=new OpenCodeAdapter({baseUrl:config.instance.baseUrl,password:config.instance.passwordEnv?process.env[config.instance.passwordEnv]:undefined});
