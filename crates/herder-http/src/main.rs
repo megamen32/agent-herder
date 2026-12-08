@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("public origin must have an empty path".into());
     }
     let origin = origin.origin().ascii_serialization();
-    let oauth = Arc::new(oauth::OAuthService::new(
+    let mut oauth = oauth::OAuthService::new(
         std::env::var_os("AGENT_HERDER_OAUTH_STATE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -122,7 +122,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         format!("{origin}"),
         format!("{origin}/mcp"),
-    ));
+    );
+    // The previous server's public registrations belong only to this issuer and owner store.
+    if origin == "https://agent.bezrabotnyi.com" && !auth_config_supplied
+        && std::env::var_os("AGENT_HERDER_OAUTH_STATE").is_none()
+    {
+        oauth.legacy_registry = std::env::home_dir().map(|home| {
+            home.join(".local/state/agent-herder/settings/mcp-oauth-tokens.json")
+        });
+    }
+    let oauth = Arc::new(oauth);
     if matches!(cfg, access::Config::None)
         && !auth_config_supplied
         && origin.starts_with("https://")
