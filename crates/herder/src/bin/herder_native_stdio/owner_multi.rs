@@ -323,7 +323,9 @@ impl MultiOwner {
                 Err(_) => Ok(denied("instance_or_session_required")),
             };
         }
-        let cloud_create = route_name == "create" && route_action.as_deref() == Some("cloud");
+        let cloud_create = route_name == "create"
+            && (route_action.as_deref() == Some("cloud")
+                || request.name == "session_create" && args.contains_key("name"));
         if self.bindings.len() == 1 || route_name == "accounts" || cloud_create {
             return self.primary().server.call_tool(request, ctx).await;
         }
