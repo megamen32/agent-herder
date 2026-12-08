@@ -1534,10 +1534,15 @@ async fn attachments_bind_the_canonical_key_and_replay_after_capability_is_withd
     .with_delivery_keys(keys.clone());
     let key = format!("compat-resume:v1:{}", "c".repeat(64));
     let request = |data: &str| {
-        catalog::dispatch("deliver", json!({
-        "action":"session","session_ref":"issued","request_key":key,"mode":"start","message":"",
-        "attachments":[{"name":"f","mime_type":"text/plain","data_base64":data}]
-    })).unwrap().request
+        catalog::dispatch(
+            "deliver_message",
+            json!({
+                "session_ref":"issued","request_key":key,"mode":"start","message":"",
+                "attachments":[{"name":"f","mime_type":"text/plain","data_base64":data}]
+            }),
+        )
+        .unwrap()
+        .request
     };
     let alice = identity("alice");
     let denied = app.call(&alice, request("YQ==")).await.unwrap();

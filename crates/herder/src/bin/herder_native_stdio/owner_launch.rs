@@ -1171,7 +1171,21 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     if !opened.owner.has_native_codex_binding() && opened.owner.has_ahap_runner() {
         return super::owner_opencode::serve(opened).await;
     }
-    let binding = build(opened, RecoveryRunner::Mcp)?;
+    let registry = Arc::new(DependencyRegistry::new());
+    let fallback = opened.clone();
+    let harness = opened.owner.kind.clone();
+    let instance = opened.owner.instance.clone();
+    let binding = match build_with_registry(opened, registry.clone()) {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!(
+                "owner adapter startup unavailable harness={harness} instance={instance} cause={reason}"
+            );
+            super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
+    };
+    registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await
 }
@@ -1512,6 +1526,7 @@ fn build_owner(
         policy,
         instance,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
     })
 }
 

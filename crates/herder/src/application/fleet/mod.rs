@@ -1,6 +1,43 @@
 //! Browser projections of registered sessions returned by protected owner profiles.
 pub mod owner_http;
 pub mod relay;
+
+pub const LEGACY_TOOL_REQUIRED: &str = "legacy_tool_required";
+
+pub fn is_unknown_tool_response(value: &serde_json::Value) -> bool {
+    if value.pointer("/error/code").and_then(serde_json::Value::as_i64) == Some(-32601) {
+        return true;
+    }
+    [
+        value.pointer("/error/message"),
+        value.pointer("/result/structuredContent/code"),
+        value.pointer("/result/structuredContent/message"),
+        value.pointer("/result/content/0/text"),
+        value.pointer("/structuredContent/code"),
+        value.pointer("/structuredContent/message"),
+    ]
+    .into_iter()
+    .filter_map(|value| value.and_then(serde_json::Value::as_str))
+    .map(str::to_ascii_lowercase)
+    .any(|value| {
+        matches!(value.as_str(), "unknown_tool" | "invalid_tool" | "invalid_tool_name")
+            || value.contains("unknown tool")
+            || value.contains("invalid tool name")
+            || value.contains("tool not found")
+    })
+}
+
+#[cfg(test)]
+mod unknown_tool_tests {
+    use super::is_unknown_tool_response;
+    use serde_json::json;
+
+    #[test]
+    fn only_unknown_tool_errors_request_legacy_retry() {
+        assert!(is_unknown_tool_response(&json!({"error":{"message":"unknown tool"}})));
+        assert!(!is_unknown_tool_response(&json!({"result":{"structuredContent":{"code":"invalid_arguments"}}})));
+    }
+}
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

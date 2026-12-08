@@ -377,7 +377,7 @@ pub(super) fn handle(
                 "workspace":workspace.workspace,"workspace_revision":workspace.revision,
                 "workspace_updated_at":workspace.updated_at,"workspace_source":"session_declaration",
                 "human_stop":{"held":held},
-                "message_target":{"tool":"deliver","action":"session","session_ref":session.0},
+                "message_target":{"tool":"deliver_message","session_ref":session.0},
                 "lineage":{"parent_ref":null,"source":source,
                     "native_ancestry_known":source=="verified_fresh_root_receipt",
                     "parent_verified":source=="verified_fresh_root_receipt"}}))
@@ -622,9 +622,10 @@ pub(super) fn handle(
             let mut paths = Vec::new();
             for path in observed.values().filter_map(project) {
                 if let Some(path) = registration::canonical_nested_workspace_path(path)
-                    && !paths.contains(&path) {
-                        paths.push(path);
-                    }
+                    && !paths.contains(&path)
+                {
+                    paths.push(path);
+                }
             }
             paths.sort();
             if paths.is_empty() {

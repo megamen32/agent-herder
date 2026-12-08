@@ -3,8 +3,12 @@ use super::BoundOwner;
 use serde_json::{Value, json};
 
 pub(super) fn unavailable_source(binding: &BoundOwner, reason: &str) -> Value {
+    let mut error = json!({"code":reason,"effect":"none"});
+    if let Some(startup_reason) = binding.startup_reason.as_deref() {
+        error["reason"] = json!(startup_reason);
+    }
     json!({"instance_ref":binding.instance.instance_id,"node_ref":binding.instance.node.0,
-        "harness":binding.harness,"error":{"code":reason,"effect":"none"}})
+        "harness":binding.harness,"error":error})
 }
 
 /// A read that failed on one instance must not discard the other instances'

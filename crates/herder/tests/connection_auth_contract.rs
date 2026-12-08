@@ -146,12 +146,12 @@ async fn wire_connections_enforce_target_acl_and_self_before_application() {
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}, "caller":"spoofed", "session_ref":foreign_target});
-        for (id, args) in [
-            (1, json!({"action":"recent","session_ref":expected_target})),
-            (2, json!({"action":"recent","session_ref":foreign_target})),
-            (3, json!({"action":"context"})),
+        for (id, name, args) in [
+            (1, "session_recent", json!({"session_ref":expected_target})),
+            (2, "session_recent", json!({"session_ref":foreign_target})),
+            (3, "session_context", json!({})),
         ] {
-            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":args}});
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":args}});
             write
                 .write_all(format!("{request}\n").as_bytes())
                 .await

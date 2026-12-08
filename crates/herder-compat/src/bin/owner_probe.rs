@@ -41,16 +41,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() == 4 && args[1] == "--preflight" {
         let client = connect(&args[2], &args[3]).await?;
         let tools = client.peer().list_tools(None).await?;
-        if !["create", "deliver", "session"]
+        if !["session_create", "deliver_message", "session_context"]
             .iter()
             .all(|name| tools.tools.iter().any(|t| &t.name == name))
         {
             return Err("required tools absent".into());
         }
-        let arguments = json!({"action":"context"}).as_object().unwrap().clone();
+        let arguments = json!({}).as_object().unwrap().clone();
         let result = client
             .peer()
-            .call_tool(CallToolRequestParams::new("session").with_arguments(arguments))
+            .call_tool(CallToolRequestParams::new("session_context").with_arguments(arguments))
             .await?;
         if result
             .structured_content
@@ -79,10 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     receipt.sync_all()?;
     let client = connect(&args[1], &args[2]).await?;
-    let arguments=json!({"action":"create","instance_ref":args[3],"prompt":args[4],"request_key":format!("owner-proof:{}",args[4])}).as_object().unwrap().clone();
+    let arguments=json!({"instance_ref":args[3],"prompt":args[4],"request_key":format!("owner-proof:{}",args[4])}).as_object().unwrap().clone();
     let result = client
         .peer()
-        .call_tool_once(CallToolRequestParams::new("create").with_arguments(arguments))
+        .call_tool_once(CallToolRequestParams::new("session_create").with_arguments(arguments))
         .await?;
     let task = match result {
         CallToolResponse::Task(t) => t.task.task_id,
@@ -125,13 +125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !matches!(reread.task.payload, TaskPayload::Completed { .. }) {
         return Err("reopened task not terminal".into());
     }
-    let arguments = json!({"action":"messages","session_ref":session})
-        .as_object()
-        .unwrap()
-        .clone();
+    let arguments = json!({"session_ref":session}).as_object().unwrap().clone();
     let messages = reopened
         .peer()
-        .call_tool(CallToolRequestParams::new("session").with_arguments(arguments))
+        .call_tool(CallToolRequestParams::new("session_messages").with_arguments(arguments))
         .await?;
     let body = messages
         .structured_content

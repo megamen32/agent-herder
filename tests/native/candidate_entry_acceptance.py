@@ -167,9 +167,9 @@ def main() -> int:
             assert hello.get("protocolVersion") == "2025-06-18", "unexpected MCP version"
             world.notify("notifications/initialized", {})
             tool_names = {t["name"] for t in world.rpc("tools/list", {})["tools"]}
-            assert {"discover", "session", "sessions"} <= tool_names
+            assert {"discover_instances", "session_register", "session_list"} <= tool_names
             phase = "discovery"
-            disc = world.call("discover", {"action": "instances"})
+            disc = world.call("discover_instances", {})
             found = sorted(x["instance_ref"] for x in disc["sources"])
             assert found == sorted(v["instance"] for v in observed.values()), found
             for kind in ("chatgpt", "zai"):
@@ -182,21 +182,21 @@ def main() -> int:
                 refs = []
                 for index, (key, history) in enumerate(zip(ids, histories)):
                     phase = f"{kind} local QA register {index}"
-                    ref = world.call("session", {
-                        "action": "register", "instance_ref": instance,
+                    ref = world.call("session_register", {
+                        "instance_ref": instance,
                         "native_session_id": key,
                         "request_key": f"entry-{kind}-fixture-{index}",
                     })["session_ref"]
                     refs.append(ref)
                     phase = f"{kind} verify native identity {index}"
-                    address = world.call("session", {"action": "context", "session_ref": ref})["address"]
+                    address = world.call("session_context", {"session_ref": ref})["address"]
                     assert address["native_session_id"] == key
                     phase = f"{kind} read fixture history {index}"
-                    rows = world.call("session", {"action": "messages", "session_ref": ref})["page"]["messages"]
+                    rows = world.call("session_messages", {"session_ref": ref})["page"]["messages"]
                     assert browser.projected(rows) == history, "fixture history mismatch"
                     row_counts.append(len(rows))
                 phase = f"{kind} native inventory"
-                listing = world.call("sessions", {"action": "list", "instance_ref": instance})
+                listing = world.call("session_list", {"instance_ref": instance})
                 assert {it["session_ref"] for it in listing["sessions"]} == set(refs)
                 assert listing["native_coverage_complete"] is True
                 interaction[kind] = {

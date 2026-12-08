@@ -47,13 +47,13 @@ with tempfile.TemporaryDirectory() as directory:
             (processes[0], "alice", "alice-session", "bob-session"),
             (processes[1], "bob", "bob-session", "alice-session"),
         )):
-            result = call(process, 10 + index, caller, own, "discover", {"action": "nodes"})
+            result = call(process, 10 + index, caller, own, "discover_nodes", {})
             assert "local.invalid" not in json.dumps(result)
             for n, target in enumerate((own, other)):
-                call(process, 20 + n, caller, own, "session", {"action": "recent", "session_ref": target})
-                call(process, 30 + n, caller, own, "deliver", {"action": "session", "session_ref": target, "message": "test", "mode": "current", "request_key": f"key-{index}-{n}"})
+                call(process, 20 + n, caller, own, "session_recent", {"session_ref": target})
+                call(process, 30 + n, caller, own, "deliver_message", {"session_ref": target, "message": "test", "mode": "current", "request_key": f"key-{index}-{n}"})
             # Changing a claim on an established connection does not create identity.
-            call(process, 40, "admin", other, "discover", {"action": "nodes"})
+            call(process, 40, "admin", other, "discover_nodes", {})
         for process in processes:
             process.stdin.close()
             assert process.wait(timeout=10) == 0

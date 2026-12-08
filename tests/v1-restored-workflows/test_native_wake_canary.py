@@ -10,21 +10,21 @@ class FakeMCP:
     def close(self): pass
     def call(self,name,args):
         self.calls.append((name,args.copy()))
-        if name=='discover': return {'instances':[{'node_ref':'server-44','instance_ref':'codex-44'}]}
-        if name=='create':
+        if name=='discover_instances': return {'instances':[{'node_ref':'server-44','instance_ref':'codex-44'}]}
+        if name=='session_create':
             self.counter+=1; ref='session:'+str(self.counter);marker=args['prompt'].split()[-1];self.sessions[ref]=[{'role':'assistant','text':marker}]
             task='task-'+str(self.counter);self.tasks[task]={'create':{'session_ref':ref},'prompt':{'outcome':'confirmed','native_receipt_id':'turn-'+str(self.counter)}}
             return {'taskId':task,'resultType':'task'}
         if name=='compat_task': return {'status':'completed','result':{'structuredContent':self.tasks[args['task_ref']]}}
-        if name=='automation': return {'rule_ref':'completion-rule:fake'}
-        if name=='deliver':
+        if name=='automation_create': return {'rule_ref':'completion-rule:fake'}
+        if name=='deliver_message':
             marker=args['message'].split()[-1];self.sessions[args['session_ref']].append({'role':'assistant','text':marker})
             run=marker.removeprefix('HERDER_WAKE_').removesuffix('_CHILD_FOLLOWUP')
             self.sessions['session:1'].append({'role':'assistant','text':'HERDER_WAKE_'+run+'_PARENT_WAKE'})
             self.tasks['task-deliver']={'outcome':'confirmed','native_receipt_id':'turn-followup'}
             return {'_herder_delivery_task':'task-deliver'}
-        if name=='session' and args['action']=='messages':return {'messages':self.sessions[args['session_ref']]}
-        if name=='session' and args['action']=='archive':return {'archived':True,'effect':'confirmed'}
+        if name=='session_messages':return {'messages':self.sessions[args['session_ref']]}
+        if name=='session_archive':return {'archived':True,'effect':'confirmed'}
         raise AssertionError((name,args))
 
 class Workflow(unittest.TestCase):
@@ -45,18 +45,18 @@ class Workflow(unittest.TestCase):
         self.run_mode('--prepare');state=json.loads(self.checkpoint.read_text());self.assertEqual(state['status'],'MAPPING_READY');mapping=json.loads(self.mapping.read_text());self.assertEqual(mapping['cwd'],'/actual/native');self.assertEqual(mapping['parent_ref'],state['parent_ref']);self.assertEqual(os.stat(self.mapping).st_mode&0o777,0o600)
         config={'endpoint':m.ENDPOINT,'bearer_file':'/private/ref','children':[mapping]}
         self.run_mode('--finish',config);state=json.loads(self.checkpoint.read_text());self.assertEqual(state['status'],'PASS')
-        self.assertEqual(sum(name=='deliver' for name,args in self.fake.calls),1);self.assertFalse(any(name=='automation' and args.get('action')=='reconcile' for name,args in self.fake.calls))
-        self.assertEqual(sum(name=='session' and args.get('action')=='archive' for name,args in self.fake.calls),2)
+        self.assertEqual(sum(name=='deliver_message' for name,args in self.fake.calls),1);self.assertFalse(any(name=='automation_reconcile' for name,args in self.fake.calls))
+        self.assertEqual(sum(name=='session_archive' for name,args in self.fake.calls),2)
         with self.assertRaises(SystemExit):self.run_mode('--finish',config)
     def test_mapping_rejected_before_effect(self):
         self.run_mode('--prepare');mapping=json.loads(self.mapping.read_text());mapping['child_ref']='wrong'
         with self.assertRaisesRegex(RuntimeError,'mapping missing'):self.run_mode('--finish',{'endpoint':m.ENDPOINT,'bearer_file':'/private/ref','children':[mapping]})
-        self.assertEqual(json.loads(self.checkpoint.read_text())['status'],'MAPPING_READY');self.assertFalse(any(n=='deliver' for n,_ in self.fake.calls))
+        self.assertEqual(json.loads(self.checkpoint.read_text())['status'],'MAPPING_READY');self.assertFalse(any(n=='deliver_message' for n,_ in self.fake.calls))
     def test_unknown_never_reissued(self):
         self.run_mode('--prepare');mapping=json.loads(self.mapping.read_text());cfg={'endpoint':m.ENDPOINT,'bearer_file':'/private/ref','children':[mapping]}
         original=self.fake.call
         def fail(n,a):
-            if n=='deliver':raise TimeoutError('unknown')
+            if n=='deliver_message':raise TimeoutError('unknown')
             return original(n,a)
         self.fake.call=fail
         with self.assertRaises(TimeoutError):self.run_mode('--finish',cfg)

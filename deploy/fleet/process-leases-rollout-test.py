@@ -31,16 +31,28 @@ fixture_module = load("process_leases_fixture", "process-leases-test.py")
 candidate = rollout.candidate
 
 
-def tools_schema(process=True):
-    values = ["create"]
-    if process:
-        values += ["process_completion", "reconcile_process", "cancel_execution", "timer", "session_completion", "wait_status"]
-    return [
-        {"name": "automation", "inputSchema": {"oneOf": [{"const": value} for value in values]}},
-        {"name": "resource", "inputSchema": {"properties": {"action": {"enum": ["claim", "bind"] if process else ["claim"]}}}},
-        {"name": "session", "inputSchema": {"properties": {"action": {"enum": ["resolve"] if process else ["list"]}}}},
-        {"name": "deliver", "inputSchema": {"properties": {"action": {"enum": ["receipt"] if process else ["session"]}}}},
+def tools_schema(process=True, legacy=False):
+    if legacy:
+        return [{"name": "automation", "inputSchema": {"type": "object"}},
+                {"name": "resource", "inputSchema": {"type": "object"}}]
+    tools = [
+        {"name": "automation_create", "inputSchema": {"properties": {"kind": {"const": "process_completion"}}}},
+        {"name": "resource_bind", "inputSchema": {"properties": {"execution_ref": {"type": "string"}}}},
     ]
+    if process:
+        tools.extend([
+            {"name": "automation_reconcile_process", "inputSchema": {"properties": {"rule_ref": {"type": "string"}}}},
+            {"name": "automation_cancel_execution", "inputSchema": {"properties": {"request_key": {"type": "string"}}}},
+            {"name": "automation_wait_status", "inputSchema": {"properties": {"native_session_id": {"type": "string"}}}},
+            {"name": "session_resolve", "inputSchema": {"properties": {"native_session_id": {"type": "string"}}}},
+            {"name": "deliver_receipt", "inputSchema": {"properties": {"request_key": {"type": "string"}}}},
+        ])
+    else:
+        tools.extend([
+            {"name": "session_resolve", "inputSchema": {"properties": {"native_session_id": {"type": "string"}}}},
+            {"name": "deliver_receipt", "inputSchema": {"properties": {"request_key": {"type": "string"}}}},
+        ])
+    return tools
 
 
 class CoordinatorContracts(unittest.TestCase):
@@ -108,13 +120,13 @@ class CoordinatorContracts(unittest.TestCase):
                       "cwd": str(self.root), "exe": key, "exe_sha256": key + "-digest"}
                 for key, pid in (("compat", compat_pid), ("core", core_pid))}
 
-    def receipt(self, state, kind="consumer", process=True):
+    def receipt(self, state, kind="consumer", process=True, legacy=False):
         base = {"schema": 1, "kind": kind, "job_id": state["job_id"], "challenge": state["challenge"],
                 "observed_at_unix_ms": rollout.now_ms(), "provider_operation_id": "gptadmin-task-fixture-" + kind,
                 "target": rollout.CONTROLLER, "ref": rollout.CHILD}
         if kind == "restart":
             return {**base, "method": "mcp_manage", "action": "restart", "compat_pid": 201, "core_pid": 202}
-        tools = tools_schema(process)
+        tools = tools_schema(process, legacy)
         return {**base, "method": "mcp_tools", "tools": tools, "schema_sha256": rollout.json_hash(tools)}
 
     def test_scheduler_proof_refresh_runs_before_validation_input_is_read(self):
@@ -290,7 +302,7 @@ class CoordinatorContracts(unittest.TestCase):
 
     def test_old_schema_names_do_not_prove_new_core_ready(self):
         with patch.object(rollout.time, "sleep", side_effect=lambda _: self.publish_receipts(process=False)):
-            with self.assertRaisesRegex(ValueError, "lacks process_completion"):
+            with self.assertRaisesRegex(ValueError, "lacks automation_reconcile_process"):
                 rollout.run(self.args)
         state = rollout.read_state(self.args.job_dir)
         self.assertEqual(state["phase"], "unknown")
@@ -489,7 +501,7 @@ class CoordinatorContracts(unittest.TestCase):
                 restart = dict(self.receipt(state, "restart"), compat_pid=401, core_pid=402,
                                provider_operation_id="baseline-restart-fixture")
                 for kind, receipt in (("rollback-restart", restart),
-                        ("rollback-consumer", dict(self.receipt(state), provider_operation_id="baseline-tools-fixture")),
+                        ("rollback-consumer", dict(self.receipt(state, legacy=True), provider_operation_id="baseline-tools-fixture")),
                         ("rollback-scheduler", {"fixture": "baseline-preflight"})):
                     path = self.root / (kind + ".json")
                     candidate.create(path, candidate.encoded(receipt))
@@ -648,6 +660,22 @@ class CoordinatorContracts(unittest.TestCase):
         result = rollout.record_receipt(args)
         self.assertEqual(result["status"], "receipt_recorded")
         self.assertEqual(rollout.record_receipt(args), result)
+
+    def test_consumer_catalog_is_selected_for_the_target_release(self):
+        args = self.prepare_recovery()
+        state = rollout.read_state(self.args.job_dir)
+        flat = self.receipt(state, process=False)
+        legacy = self.receipt(state, process=False, legacy=True)
+        self.assertEqual(rollout.validate_consumer(
+            state, flat, state["created_at_unix_ms"], require_process=False, flat_catalog=True
+        )["method"], "mcp_tools")
+        self.assertEqual(rollout.validate_consumer(
+            state, legacy, state["created_at_unix_ms"], require_process=False, flat_catalog=False
+        )["method"], "mcp_tools")
+        with self.assertRaisesRegex(ValueError, "missing the public automation_create schema"):
+            rollout.validate_consumer(
+                state, legacy, state["created_at_unix_ms"], require_process=False, flat_catalog=True
+            )
 
     def test_live_coordinator_cannot_be_recovered(self):
         self.args.deadline_seconds = 0.01

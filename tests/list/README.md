@@ -10,8 +10,8 @@ python3 tests/list/check.py "$PWD/crates/herder/target/debug/herder-list-consume
 
 The first process consumes `SessionListSnapshot` from the production Rust
 application with synthetic cache and source observations. The second process
-checks its JSON pages and exercises the public MCP `sessions/list` boundary.
-The MCP currently returns `unsupported`; this check does not demonstrate a
+checks its JSON pages and exercises the public MCP `session_list` boundary.
+The disconnected MCP owner currently returns `unsupported`; this check does not demonstrate a
 live native list or an MCP consumer seeing the fixture data. The fixtures cover
 equal project basenames and native IDs across node-scoped instances, an offline
 source with cached data, an available empty source, a missing source, filtering,

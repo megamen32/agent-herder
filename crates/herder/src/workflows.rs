@@ -118,12 +118,12 @@ pub struct WorkflowDefinition {
 /// Built-in definitions own this prefix; saved definitions never use it.
 const BUILTIN_PREFIX: &str = "example.";
 
-const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow get` with name example.api returns this text.
+const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow_get` with name example.api returns this text.
 //
 // A workflow is TypeScript and its default export is the entry point:
 //   export default async function main(args) { /* ... */ return result; }
-// - args is the `args` object of `workflow run`, or the webhook event of a triggered run.
-// - The return value is the run result, read with `workflow status`: run.result. A main without
+// - args is the `args` object of `workflow_run`, or the webhook event of a triggered run.
+// - The return value is the run result, read with `workflow_status`: run.result. A main without
 //   return completes with null; a thrown error fails the run and lands in run.error.
 // - Every call below is journaled by its position in the call order. After a restart the run replays
 //   the journal and only missing calls execute, so keep the call order stable and branch on journaled
@@ -138,8 +138,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
 //   reads, the host assembles every git argument, and one call is limited to 20 s.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
-//   example herder("sessions", { action: "list" }). Only operations that read are accepted; 20 s.
-// Built-in examples, source included in `workflow get`: example.lead-branch-debt and
+//   example herder("session_list", {}). Only operations that read are accepted; 20 s.
+// Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
 //   example.lead-sessions-stalled.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
 
@@ -502,8 +502,8 @@ interface GitBranch {
   /** Directory of the worktree holding the local branch, when there is one. */
   worktree_path: string | null;
 }
-/** Read herder's own data in the host process under the caller's rights. `tool` names a herder tool and `args` its arguments, for example "sessions" with { action: "list" }. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
-declare function herder(tool: string, args: { action: string; [key: string]: unknown }): Promise<any>;
+/** Read herder's own data in the host process under the caller's rights. `tool` is a flat herder tool name and `args` its arguments, for example "session_list" with {}. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
+declare function herder(tool: string, args: { [key: string]: unknown }): Promise<any>;
 "#;
 
 const TYPESCRIPT_DRIVER: &str = r#"
@@ -745,7 +745,11 @@ const REMOTE_POLL_MS: u64 = 5_000;
 /// The answer of a child session on another instance, read from the generic
 /// `session status` and `session messages` results. `since_ms` is when the
 /// prompt was delivered: an older assistant message never counts as the answer.
-fn remote_answer(status: &Value, messages: &Value, since_ms: u64) -> Result<Option<String>, String> {
+fn remote_answer(
+    status: &Value,
+    messages: &Value,
+    since_ms: u64,
+) -> Result<Option<String>, String> {
     if let Some(failure) = status.get("failure").filter(|failure| !failure.is_null()) {
         return Err(failure
             .as_str()
@@ -824,9 +828,7 @@ impl WorkflowApplication {
     pub fn open(database: &Path) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
-        let jobs = Arc::new(JobRegistry::open(
-            Self::workflow_jobs_path(database),
-        )?);
+        let jobs = Arc::new(JobRegistry::open(Self::workflow_jobs_path(database))?);
         Ok(Self {
             workflows,
             blocks,
@@ -950,7 +952,13 @@ impl WorkflowApplication {
                 if result["dispatch"][&call.key]["dispatched"] == json!(true)
                     && result["dispatch"][&call.key]["remote"] == json!(true)
                 {
-                    self.poll_remote(&job.id, source, &journal, call, &result["dispatch"][&call.key]);
+                    self.poll_remote(
+                        &job.id,
+                        source,
+                        &journal,
+                        call,
+                        &result["dispatch"][&call.key],
+                    );
                 } else if result["dispatch"][&call.key]["dispatched"] == json!(true) {
                     let Some(native_session_id) =
                         result["dispatch"][&call.key]["native_session_id"].as_str()
@@ -1363,9 +1371,14 @@ impl WorkflowApplication {
                 let Some(arguments) = call.args["args"].as_object() else {
                     return Err("herder args must be an object".to_owned());
                 };
-                let dispatched = match catalog::dispatch(tool, Value::Object(arguments.clone())) {
+                let input = Value::Object(arguments.clone());
+                let deprecated = catalog::legacy_deprecation(tool, &input);
+                let dispatched = match catalog::dispatch(tool, input) {
                     Ok(dispatched) => dispatched,
                     Err(catalog::DispatchError::InvalidInput(error)) => {
+                        return Err(format!("herder {tool} read is not valid: {error}"));
+                    }
+                    Err(catalog::DispatchError::InvalidArguments(error)) => {
                         return Err(format!("herder {tool} read is not valid: {error}"));
                     }
                     Err(_) => return Err(format!("herder {tool} is not a known read")),
@@ -1395,7 +1408,13 @@ impl WorkflowApplication {
                         .unwrap_or("refused");
                     return Err(format!("herder {tool} was refused: {code}"));
                 }
-                Ok(result.structured_content.unwrap_or(Value::Null))
+                let mut value = result.structured_content.unwrap_or(Value::Null);
+                if let Some(deprecated) = deprecated
+                    && let Some(object) = value.as_object_mut()
+                {
+                    object.insert("deprecated".into(), deprecated);
+                }
+                Ok(value)
             }
             _ => Err("unsupported immediate workflow call".into()),
         }
@@ -1461,8 +1480,12 @@ impl WorkflowApplication {
         }
         let application = self.clone_for_task();
         let (fleet, host) = (Arc::clone(fleet), Arc::clone(host));
-        let (id, source, journal, call) =
-            (id.to_owned(), source.to_owned(), journal.clone(), call.clone());
+        let (id, source, journal, call) = (
+            id.to_owned(),
+            source.to_owned(),
+            journal.clone(),
+            call.clone(),
+        );
         let since = dispatch["dispatched_at"].as_u64().unwrap_or(0);
         let timeout = ask_timeout(&call, dispatch);
         tokio::spawn(async move {
@@ -1640,12 +1663,7 @@ impl WorkflowApplication {
                         let error = create_error_text(&content)
                             .unwrap_or_else(|| "create session returned no session_ref".to_owned());
                         self.record_dispatch_failure(
-                            &id,
-                            &source,
-                            &journal,
-                            &pending,
-                            &call,
-                            &error,
+                            &id, &source, &journal, &pending, &call, &error,
                         );
                         if refused || create_effect_is_none(&content) {
                             self.mark_dispatch_terminal(&id, &call.key);
@@ -2140,9 +2158,11 @@ fn create_error_text(content: &Value) -> Option<String> {
         return None;
     }
     Some(
-        [code.map(|value| format!("code: {value}")),
+        [
+            code.map(|value| format!("code: {value}")),
             message.map(|value| format!("message: {value}")),
-            correction.map(|value| format!("correction: {value}"))]
+            correction.map(|value| format!("correction: {value}")),
+        ]
         .into_iter()
         .flatten()
         .collect::<Vec<_>>()
@@ -2710,11 +2730,12 @@ mod tests {
             .unwrap();
         for _ in 0..20 {
             if let Some(record) = application.jobs.get(&job.id).unwrap()
-                && record.state == JobState::Completed {
-                    assert_eq!(record.result, Some(json!(7)));
-                    assert_eq!(record.metadata.as_ref().unwrap()["journal"], json!({}));
-                    return;
-                }
+                && record.state == JobState::Completed
+            {
+                assert_eq!(record.result, Some(json!(7)));
+                assert_eq!(record.metadata.as_ref().unwrap()["journal"], json!({}));
+                return;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("workflow did not complete using the saved block");
@@ -3699,6 +3720,9 @@ mod tests {
                             other => panic!("unexpected status read {other}"),
                         }
                     }
+                    catalog::Request::Search(catalog::Search::Search { .. }) => {
+                        Some(CallToolResult::structured(json!({"hits":[]})))
+                    }
                     other => panic!("unexpected read {other:?}"),
                 }
             })
@@ -3787,7 +3811,7 @@ mod tests {
                     .await
             }
         };
-        let list = json!({"tool": "sessions", "args": {"action": "list"}});
+        let list = json!({"tool": "session_list", "args": {}});
         assert!(
             read(list.clone())
                 .await
@@ -3801,11 +3825,11 @@ mod tests {
         );
         for (args, expected) in [
             (
-                json!({"tool": "workflow", "args": {"action": "run", "name": "x", "args": {}}}),
+                json!({"tool": "workflow_run", "args": { "name": "x", "args": {}}}),
                 "only reads",
             ),
             (
-                json!({"tool": "deliver", "args": {"action": "session", "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}}),
+                json!({"tool": "deliver_message", "args": { "session_ref": "s", "message": "m", "mode": "current", "request_key": "k"}}),
                 "only reads",
             ),
             (
@@ -3813,11 +3837,11 @@ mod tests {
                 "not a known read",
             ),
             (
-                json!({"tool": "sessions", "args": {"action": "list", "bogus": 1}}),
+                json!({"tool": "session_list", "args": {"bogus": 1}}),
                 "is not valid: unknown field `bogus`",
             ),
             (
-                json!({"tool": "session", "args": {"action": "status", "session_ref": "session:closed"}}),
+                json!({"tool": "session_status", "args": { "session_ref": "session:closed"}}),
                 "was refused: unauthorized",
             ),
         ] {
@@ -3831,12 +3855,19 @@ mod tests {
                 .len(),
             7
         );
+        let legacy = read(json!({
+            "tool": "search",
+            "args": {"action":"search", "query":"q"}
+        }))
+        .await
+        .unwrap();
+        assert_eq!(legacy["deprecated"]["use"], "search_sessions");
 
         // A script cannot reach a mutation through herder() either.
         let job = application
             .start_run(
                 "mutation".into(),
-                "export default async function main() {\n  const t = await now();\n  return await herder(\"workflow\", { action: \"run\", name: \"x\", args: {} });\n}".into(),
+                "export default async function main() {\n  const t = await now();\n  return await herder(\"workflow_run\", { name: \"x\", args: {} });\n}".into(),
                 Value::Null,
             )
             .unwrap();
@@ -3855,29 +3886,62 @@ mod tests {
         assert_eq!(first[0].args["model"], "terra");
         assert_eq!(first[0].args["timeout_ms"], 60000);
         let mut journal = Journal::new();
-        journal.insert(first[0].key.clone(), JournalValue::Err { ok: false, error: "429".into() });
+        journal.insert(
+            first[0].key.clone(),
+            JournalValue::Err {
+                ok: false,
+                error: "429".into(),
+            },
+        );
         let StepResult::Suspended(pause) = run_step(source, &journal, &Value::Null) else {
             panic!("backoff must suspend");
         };
         assert_eq!(pause[0].kind, "sleep");
         assert_eq!(pause[0].args["value"], 10000);
-        journal.insert(pause[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
+        journal.insert(
+            pause[0].key.clone(),
+            JournalValue::Ok {
+                ok: true,
+                value: Value::Null,
+            },
+        );
         let StepResult::Suspended(second) = run_step(source, &journal, &Value::Null) else {
             panic!("retry must suspend");
         };
         assert_eq!(second[0].args["model"], "terra");
-        journal.insert(second[0].key.clone(), JournalValue::Err { ok: false, error: "timeout".into() });
+        journal.insert(
+            second[0].key.clone(),
+            JournalValue::Err {
+                ok: false,
+                error: "timeout".into(),
+            },
+        );
         let StepResult::Suspended(fallback) = run_step(source, &journal, &Value::Null) else {
             panic!("fallback must suspend");
         };
         assert_eq!(fallback[0].args["model"], "sol");
-        journal.insert(fallback[0].key.clone(), JournalValue::Ok { ok: true, value: json!("answer") });
+        journal.insert(
+            fallback[0].key.clone(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!("answer"),
+            },
+        );
         let StepResult::Suspended(logged) = run_step(source, &journal, &Value::Null) else {
             panic!("recovery is logged first");
         };
         assert_eq!(logged[0].kind, "log");
-        journal.insert(logged[0].key.clone(), JournalValue::Ok { ok: true, value: Value::Null });
-        assert_eq!(run_step(source, &journal, &Value::Null), StepResult::Completed(json!("answer")));
+        journal.insert(
+            logged[0].key.clone(),
+            JournalValue::Ok {
+                ok: true,
+                value: Value::Null,
+            },
+        );
+        assert_eq!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(json!("answer"))
+        );
     }
 
     #[test]
@@ -3893,13 +3957,25 @@ mod tests {
             {"role": "assistant", "created": 12_000.0, "text": "  "},
             {"role": "assistant", "created": 11_000.0, "text": "new"},
         ]}});
-        assert_eq!(remote_answer(&json!({"status": "running"}), &messages, 10_000), Ok(None));
         assert_eq!(
-            remote_answer(&json!({"status": "idle", "failure": null}), &messages, 10_000),
+            remote_answer(&json!({"status": "running"}), &messages, 10_000),
+            Ok(None)
+        );
+        assert_eq!(
+            remote_answer(
+                &json!({"status": "idle", "failure": null}),
+                &messages,
+                10_000
+            ),
             Ok(Some("new".into()))
         );
-        assert_eq!(remote_answer(&json!({"status": "idle"}), &messages, 20_000), Ok(None));
-        assert!(remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err());
+        assert_eq!(
+            remote_answer(&json!({"status": "idle"}), &messages, 20_000),
+            Ok(None)
+        );
+        assert!(
+            remote_answer(&json!({"status": "idle", "failure": "quota"}), &messages, 0).is_err()
+        );
         assert!(remote_answer(&json!({"status": "failed"}), &messages, 0).is_err());
     }
 

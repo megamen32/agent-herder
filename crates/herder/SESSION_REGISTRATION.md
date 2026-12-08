@@ -7,7 +7,7 @@ AHAP-адаптер. Регистрация возвращает стабиль�
 
 ## Настроенный экземпляр и идентификатор разговора
 
-Сначала выберите точный `instance_ref` из `discover` с `action: "instances"`.
+Сначала выберите точный `instance_ref` из `discover_instances`.
 Экземпляр задаёт узел, провайдера, браузерный профиль и проверяемую учётную запись.
 Для ChatGPT и ZAI этот маршрут берётся из защищённого owner profile и существующего
 browser AHAP runner. Регистрация не принимает URL подключения к браузеру, cookie,
@@ -25,11 +25,10 @@ native ID и harness. Несовпадение или отсутствие пр�
 
 ## Зарегистрироваться и объявить workspace
 
-Вызов инструмента `session`:
+Вызов инструмента `session_register`:
 
 ```json
 {
-  "action": "register",
   "instance_ref": "chatgpt-profile-a",
   "native_session_id": "existing-conversation-id",
   "workspace": {
@@ -43,7 +42,7 @@ native ID и harness. Несовпадение или отсутствие пр�
 ```
 
 `chatgpt-profile-a` — условное имя экземпляра. Для ZAI используйте ту же форму
-запроса, выбрав точный `instance_ref` его записи из `discover.instances`.
+запроса, выбрав точный `instance_ref` его записи из `discover_instances`.
 
 Сохраните `session_ref` из успешного результата. Используйте его в следующих
 вызовах, включая вызовы после переподключения. Та же проверенная нативная сессия
@@ -53,7 +52,7 @@ native ID и harness. Несовпадение или отсутствие пр�
 `project_ref` и `purpose` необязательны. Узел workspace может отличаться от узла,
 на котором открыт браузер. Это явное заявление о месте работы, а не доказательство
 доступности каталога, не блокировка, не exclusive claim и не выдача файловых прав.
-Отдельные `resource.claim` и `resource.release` сохраняют своё значение.
+Отдельные `resource_claim` и `resource_release` сохраняют своё значение.
 
 Повторите запрос с тем же `request_key` только с тем же содержимым. Изменение
 содержимого при повторном использовании ключа отклоняется. Для нового действия
@@ -62,11 +61,10 @@ native ID и harness. Несовпадение или отсутствие пр�
 
 ## Получить сведения о своей зарегистрированной сессии
 
-Вызов инструмента `session`:
+Вызов инструмента `session_context`:
 
 ```json
 {
-  "action": "context",
   "session_ref": "session:returned-by-registration"
 }
 ```
@@ -78,18 +76,17 @@ native ID и harness. Несовпадение или отсутствие пр�
 Явно переданный `session_ref` означает авторизованный запрос контекста указанной
 сессии. Сам по себе этот аргумент, metadata MCP-клиента или регистрация не создают
 `VerifiedSelfBinding`. Поэтому обычный owner-клиент может получить корректный
-контекст с `is_self: false`. Вызов `{"action":"context"}` без `session_ref`
+контекст с `is_self: false`. Вызов `session_context` без `session_ref`
 сохраняет прежнее требование доверенной self-binding и возвращает
 `self_binding_required`, когда такой привязки нет. Herder не угадывает текущую
 сессию по cwd, названию или первому элементу списка.
 
 ## Обновить или убрать workspace
 
-Вызов инструмента `session`:
+Вызов инструмента `session_set_workspace`:
 
 ```json
 {
-  "action": "workspace",
   "session_ref": "session:returned-by-registration",
   "workspace": {
     "node_ref": "worker-node",
@@ -107,21 +104,19 @@ native ID и harness. Несовпадение или отсутствие пр�
 
 ## Найти сессию и отправить сообщение
 
-Вызов инструмента `sessions` показывает разрешённые зарегистрированные сессии
+Вызов инструмента `session_list` показывает разрешённые зарегистрированные сессии
 с их адресами и workspace:
 
 ```json
 {
-  "action": "list",
   "instance_ref": "chatgpt-profile-a"
 }
 ```
 
-После выбора получателя вызовите `deliver`:
+После выбора получателя вызовите `deliver_message`:
 
 ```json
 {
-  "action": "session",
   "session_ref": "session:recipient-reference",
   "message": "Проверь, пожалуйста, изменения в своём workspace.",
   "mode": "queue",

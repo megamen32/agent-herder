@@ -160,17 +160,17 @@ impl LegacyEdge {
         &self,
         request: CallToolRequestParams,
     ) -> Result<CallToolResponse, ErrorData> {
-        if request.name.as_ref() == "watch"
+        if herder::mcp::catalog::routed_tool(request.name.as_ref()) == "watch"
             && let Some(mesh) = &self.mesh
             && let Some(result) = mesh.watch(&self.upstream, request.clone()).await
         {
             return Ok(result);
         }
-        if request.name.as_ref() == "export"
+        if herder::mcp::catalog::routed_tool(request.name.as_ref()) == "export"
             && request
                 .arguments
                 .as_ref()
-                .is_some_and(|a| a.contains_key("sessionId"))
+                .is_some_and(|a| a.contains_key("sessionId") || a.contains_key("session_ref"))
             && let Some(mesh) = &self.mesh
         {
             return Ok(mesh.export(&self.upstream, request).await);

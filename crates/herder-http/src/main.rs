@@ -239,7 +239,7 @@ async fn serve_http<H: ServerHandler + 'static>(
                 let request =
                     herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid_request")?;
                 let result = native.panel_call(request).await.ok_or("unsupported")?;
-                if result.is_error == Some(true) && name != "create" {
+                if result.is_error == Some(true) && name != "session_create" {
                     return Err("fleet_owner_refused");
                 }
                 result.structured_content.ok_or("fleet_invalid_response")

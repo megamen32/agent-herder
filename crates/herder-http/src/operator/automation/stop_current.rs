@@ -13,7 +13,7 @@ pub(super) async fn report(c: &Context, result: &mut Value) {
     let verified = selected.is_some();
     let selected = selected.unwrap_or_default();
     let listing = if selected.iter().any(|v| eligible(v, c)) {
-        call(c, "sessions", json!({"action":"list"})).await
+        call(c, "session_list", json!({})).await
     } else {
         None
     };
@@ -61,8 +61,8 @@ pub(super) async fn report(c: &Context, result: &mut Value) {
             );
             let receipt = call(
                 c,
-                "stop",
-                json!({"action":"stop","session_ref":reference,"request_key":key}),
+                "session_stop",
+                json!({"session_ref":reference,"request_key":key}),
             )
             .await;
             row["stopAttempted"] = json!(true);

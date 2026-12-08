@@ -439,7 +439,7 @@ fn scoped_stdio_rejects_spoofed_identity_and_mutation() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"spoof","version":"1"},"principal":"alice"},"name":"deliver","arguments":{"action":"session","session_ref":"imported","message":"test","mode":"current","request_key":"never-send"}}});
+    let request = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"spoof","version":"1"},"principal":"alice"},"name":"deliver_message","arguments":{"session_ref":"imported","message":"test","mode":"current","request_key":"never-send"}}});
     writeln!(process.stdin.take().unwrap(), "{request}").unwrap();
     let output = process.wait_with_output().unwrap();
     let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -625,7 +625,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let created = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"codex-test","prompt":"unique test prompt","request_key":"one"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"codex-test","prompt":"unique test prompt","request_key":"one"}}}),
     );
     assert_eq!(
         created["result"]["resultType"],
@@ -638,11 +638,21 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         "prompt must pass through actual bounded fake port: {created}"
     );
     let task_id = created["result"]["taskId"].as_str().unwrap();
-    let terminal = call(
-        &mut input,
-        &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tasks/get","params":{"_meta":meta,"taskId":task_id}}),
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let terminal = loop {
+        let terminal = call(
+            &mut input,
+            &mut out,
+            serde_json::json!({"jsonrpc":"2.0","id":8,"method":"tasks/get","params":{"_meta":meta,"taskId":task_id}}),
+        );
+        match terminal["result"]["status"].as_str() {
+            Some("completed") => break terminal,
+            Some("working") if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{terminal}"),
+        }
+    };
     assert_eq!(terminal["result"]["status"], "completed", "{terminal}");
     assert_eq!(
         terminal["result"]["result"]["structuredContent"]["prompt"]["outcome"], "confirmed",
@@ -652,7 +662,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let session: String = db
         .query_row("SELECT session_ref FROM session_bindings", [], |r| r.get(0))
         .unwrap();
-    let metadata_inventory = serde_json::json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"inventory","node_ref":"local","instance_ref":"codex-test","limit":1}}});
+    let metadata_inventory = serde_json::json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":meta,"name":"session_inventory","arguments":{"node_ref":"local","instance_ref":"codex-test","limit":1}}});
     let off = call(&mut input, &mut out, metadata_inventory.clone());
     assert_eq!(
         off["result"]["structuredContent"]["code"], "metadata_inventory_not_enabled",
@@ -661,7 +671,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let registered = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":92,"method":"tools/call","params":{"_meta":meta,"name":"session_list","arguments":{"node_ref":"local","instance_ref":"codex-test"}}}),
     );
     assert_eq!(
         registered["result"]["structuredContent"]["sessions"][0]["session_ref"], session,
@@ -674,7 +684,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let response = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":session}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session}}}),
     );
     assert_eq!(
         response["result"]["structuredContent"]["page"]["messages"][0]["text"],
@@ -684,7 +694,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let archived = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":93,"method":"tools/call","params":{"_meta":meta,"name":"session_archive","arguments":{"session_ref":session,"request_key":"archive-fixture"}}}),
     );
     assert_eq!(
         archived["result"]["structuredContent"]["archived"], true,
@@ -693,18 +703,17 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let repeat = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session,"request_key":"archive-fixture"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":94,"method":"tools/call","params":{"_meta":meta,"name":"session_archive","arguments":{"session_ref":session,"request_key":"archive-fixture"}}}),
     );
     assert_eq!(
         repeat["result"]["structuredContent"],
         archived["result"]["structuredContent"]
     );
-    let list_args =
-        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-test"});
+    let list_args = serde_json::json!({"node_ref":"local","instance_ref":"codex-test"});
     let listed = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":list_args}}),
+        serde_json::json!({"jsonrpc":"2.0","id":95,"method":"tools/call","params":{"_meta":meta,"name":"session_list","arguments":list_args}}),
     );
     assert_eq!(
         listed["result"]["structuredContent"]["sessions"],
@@ -714,7 +723,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let listed = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","node_ref":"local","instance_ref":"codex-test","archived":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":96,"method":"tools/call","params":{"_meta":meta,"name":"session_list","arguments":{"node_ref":"local","instance_ref":"codex-test","archived":true}}}),
     );
     assert_eq!(
         listed["result"]["structuredContent"]["sessions"][0]["session_ref"], session,
@@ -723,7 +732,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let restored = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"unarchive","session_ref":session,"request_key":"unarchive-fixture"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":97,"method":"tools/call","params":{"_meta":meta,"name":"session_unarchive","arguments":{"session_ref":session,"request_key":"unarchive-fixture"}}}),
     );
     assert_eq!(
         restored["result"]["structuredContent"]["archived"], false,
@@ -733,7 +742,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let resolved = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"resolve","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"_meta":meta,"name":"session_resolve","arguments":{"harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
     );
     assert_eq!(
         resolved["result"]["structuredContent"]["session_ref"], session,
@@ -744,7 +753,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         &mut out,
         serde_json::json!({
             "jsonrpc":"2.0","id":20,"method":"tools/call","params":{"_meta":meta,
-                "name":"discover","arguments":{"action":"instances","node_ref":"local"}}
+                "name":"discover_instances","arguments":{"node_ref":"local"}}
         }),
     );
     let instance = &instances["result"]["structuredContent"]["instances"][0];
@@ -754,7 +763,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     ordinary["io.modelcontextprotocol/clientCapabilities"] = serde_json::json!({});
     let sender =
         serde_json::json!({"hostId":"remote","harness":"opencode","nativeSessionId":"sender"});
-    let delivery = serde_json::json!({"_meta":ordinary,"name":"deliver","arguments":{
+    let delivery = serde_json::json!({"_meta":ordinary,"name":"deliver_envelope","arguments":{
         "target":{"hostId":"local","harness":"codex","nativeSessionId":"fake-thread"},
         "sender":sender,"inputId":"cross-host-followup","message":"Follow-up from OpenCode"
     }});
@@ -776,7 +785,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         &mut out,
         serde_json::json!({
             "jsonrpc":"2.0","id":23,"method":"tools/call","params":{"_meta":ordinary,
-                "name":"deliver","arguments":{"action":"receipt","session_ref":session,"request_key":"cross-host-followup"}}
+                "name":"deliver_receipt","arguments":{"session_ref":session,"request_key":"cross-host-followup"}}
         }),
     );
     assert_eq!(
@@ -792,7 +801,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
         2,
         "{trace}"
     );
-    let timer_request = serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"create","session_ref":session,"request_key":"owner-stdio-timer","rule":{"kind":"timer","trigger":{"kind":"delay","delay_ms":3600000},"wake_message":"resume after timer"}}}});
+    let timer_request = serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"_meta":meta,"name":"automation_create","arguments":{"session_ref":session,"request_key":"owner-stdio-timer","rule":{"kind":"timer","trigger":{"kind":"delay","delay_ms":3600000},"wake_message":"resume after timer"}}}});
     let timer = call(&mut input, &mut out, timer_request.clone());
     let timer = timer["result"]["structuredContent"].clone();
     assert_eq!(timer["status"], "armed", "{timer}");
@@ -800,7 +809,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let pending = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"wait_status","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"_meta":meta,"name":"automation_wait_status","arguments":{"harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
     );
     assert_eq!(
         pending["result"]["structuredContent"]["blocked"], true,
@@ -851,7 +860,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let after = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":session}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session}}}),
     );
     assert_eq!(
         after["result"]["structuredContent"]["page"]["messages"][0]["text"], "unique test prompt",
@@ -860,7 +869,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let restored = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"get","rule_ref":rule_ref}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"_meta":meta,"name":"automation_get","arguments":{"rule_ref":rule_ref}}}),
     );
     assert_eq!(restored["result"]["structuredContent"], timer, "{restored}");
     let retry = call(&mut input, &mut out, timer_request);
@@ -868,7 +877,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let cancelled = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"delete","rule_ref":rule_ref,"revision":timer["revision"]}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"_meta":meta,"name":"automation_delete","arguments":{"rule_ref":rule_ref,"revision":timer["revision"]}}}),
     );
     assert_eq!(
         cancelled["result"]["structuredContent"]["status"], "cancelled",
@@ -877,7 +886,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let settled = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"_meta":meta,"name":"automation","arguments":{"action":"wait_status","harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"_meta":meta,"name":"automation_wait_status","arguments":{"harness":"codex","native_session_id":"fake-thread","node_ref":"local"}}}),
     );
     assert_eq!(
         settled["result"]["structuredContent"]["blocked"], false,
@@ -886,7 +895,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let imported = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"imported"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"imported"}}}),
     );
     assert_eq!(imported["result"]["isError"], true, "{imported}");
     drop(input);
@@ -908,11 +917,75 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     let denied = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":session}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session}}}),
     );
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     drop(input);
     let _ = other.wait();
+}
+
+#[test]
+fn native_codex_startup_failure_keeps_core_available() {
+    use std::io::Write;
+
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    let fake = PathBuf::from(
+        profile["owner"]["ahap_env"]["AHAP_CODEX_BIN"]
+            .as_str()
+            .unwrap(),
+    );
+    fs::write(
+        &fake,
+        r#"#!/usr/bin/python3
+import json,sys
+for line in sys.stdin:
+ r=json.loads(line)
+ if r.get('method') == 'initialize':
+  print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'native remote startup failure'}}),flush=True)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&f.profile, profile.to_string()).unwrap();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let request = serde_json::json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"native-startup-test","version":"1"}},
+            "name":"discover_instances","arguments":{}
+        }
+    });
+    writeln!(input, "{request}").unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap()
+            .as_bytes(),
+    )
+    .unwrap();
+    assert!(
+        response["result"]["structuredContent"]["instances"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("native remote startup failure")
+    );
 }
 
 #[test]
@@ -977,7 +1050,8 @@ fn launch_recovery_owner_with_config(
     if let Some(config) = config {
         command.env("HERDER_PROCESS_CONFIG", config);
     }
-    let mut child = command.arg("--trusted-owner-profile")
+    let mut child = command
+        .arg("--trusted-owner-profile")
         .arg(&f.profile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1010,9 +1084,14 @@ fn recovery_wait_status(
 ) -> serde_json::Value {
     use std::io::{BufRead, BufReader, Write};
     let input = child.stdin.as_mut().unwrap();
-    writeln!(input, "{}", serde_json::json!({"jsonrpc":"2.0","id":target,"method":"tools/call",
-        "params":{"_meta":recovery_client_meta(),"name":"automation","arguments":{"action":"wait_status",
-                  "harness":harness,"native_session_id":target,"node_ref":"local"}}})).unwrap();
+    writeln!(
+        input,
+        "{}",
+        serde_json::json!({"jsonrpc":"2.0","id":target,"method":"tools/call",
+        "params":{"_meta":recovery_client_meta(),"name":"automation_wait_status","arguments":{
+                  "harness":harness,"native_session_id":target,"node_ref":"local"}}})
+    )
+    .unwrap();
     input.flush().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.as_mut().unwrap())
@@ -1057,10 +1136,17 @@ fn opencode_fixture_rpc(
             json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
     }
     let input = owner.stdin.as_mut().unwrap();
-    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})).unwrap();
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+    )
+    .unwrap();
     input.flush().unwrap();
     let mut line = String::new();
-    BufReader::new(owner.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+    BufReader::new(owner.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
     let response: Value = serde_json::from_str(&line).unwrap();
     assert!(response["result"].is_object(), "{response}");
     response["result"].clone()
@@ -1072,15 +1158,29 @@ fn call_opencode_fixture(
     args: serde_json::Value,
 ) -> serde_json::Value {
     use serde_json::json;
-    use std::{thread, time::{Duration, Instant}};
-    let deadline = Instant::now() + Duration::from_secs(8);
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+    let flat_name = name;
+    let flat_args = args;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
     loop {
-        let response = opencode_fixture_rpc(owner, "tools/call", json!({"name":name,"arguments":args}));
+        let response = opencode_fixture_rpc(
+            owner,
+            "tools/call",
+            json!({"name":flat_name,"arguments":flat_args.clone()}),
+        );
         let content = &response["structuredContent"];
         assert!(content.is_object(), "{response}");
         // The background sweep can briefly hold the scope gate.
-        if name != "wait" && name != "automation" && args["action"] != "receipt"
-            || !matches!(content["code"].as_str(), Some("scope_unavailable" | "scope_busy"))
+        if flat_name != "wait_await"
+            && !flat_name.starts_with("automation_")
+            && flat_name != "deliver_receipt"
+            || !matches!(
+                content["code"].as_str(),
+                Some("scope_unavailable" | "scope_busy")
+            )
             || Instant::now() >= deadline
         {
             return content.clone();
@@ -1116,6 +1216,7 @@ fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_jso
         "principal":"owner","node":"local","instance":"native-opencode","kind":"opencode",
         "executable":fs::canonicalize("/usr/bin/python3").unwrap(), "code_home":f.root, "cwd":f.root,
         "ahap_base_url":format!("http://127.0.0.1:{}", port.trim()),
+        "ahap_env":{"AHAP_OPENCODE_PASSWORD":"fixture-only"},
         "caller_session":{"hostId":"local","harness":"opencode","nativeSessionId":"ses_Interrupted"}
     }}).to_string()).unwrap();
 
@@ -1128,16 +1229,26 @@ fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_jso
         schema: "v1".into(),
         route: AuthorityRoute::Local,
     };
-    fs::write(resources.join("storage.json"), serde_json::to_vec(&StorageMarker {
-        schema: authority.schema.clone(), storage_id: authority.storage_id.clone(),
-    }).unwrap()).unwrap();
+    fs::write(
+        resources.join("storage.json"),
+        serde_json::to_vec(&StorageMarker {
+            schema: authority.schema.clone(),
+            storage_id: authority.storage_id.clone(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
     fs::write(&f.config, json!({"version":1,"node_ref":"local","resources":authority,
         "worker":env!("CARGO_BIN_EXE_herder_process_worker"),"execution_root":f.root.join("executions"),
         "administrators":["owner"]}).to_string()).unwrap();
 
     let mut owner = FixtureChild(launch_recovery_owner_with_config(f, Some(&f.config)));
-    let session = call_opencode_fixture(&mut owner.0, "session", json!({"action":"register","instance_ref":"native-opencode",
-        "native_session_id":"ses_Interrupted","request_key":"register-fixture"}));
+    let session = call_opencode_fixture(
+        &mut owner.0,
+        "session_register",
+        json!({"instance_ref":"native-opencode",
+        "native_session_id":"ses_Interrupted","request_key":"register-fixture"}),
+    );
     assert!(session["session_ref"].is_string(), "{session}");
     (server, owner, session["session_ref"].clone())
 }
@@ -1150,11 +1261,18 @@ fn stop_opencode_fixture_owner(mut owner: FixtureChild) {
 #[test]
 fn native_opencode_wait_and_resume_respect_synthetic_capability() {
     use serde_json::json;
-    use std::{thread, time::{Duration, Instant}};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
     let f = Fixture::new_in(&std::env::temp_dir());
     let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
-    let wait = call_opencode_fixture(&mut owner.0, "wait", json!({"action":"register","session_ref":session_ref,
-        "request_key":"wait-fixture","kind":{"kind":"timer","delay_ms":1500},"wake_message":"continue once"}));
+    let wait = call_opencode_fixture(
+        &mut owner.0,
+        "wait_register",
+        json!({"session_ref":session_ref,
+        "request_key":"wait-fixture","kind":{"kind":"timer","delay_ms":1500},"wake_message":"continue once"}),
+    );
     assert_eq!(wait["status"], "armed", "{wait}");
 
     let path = f.root.join("wake-submissions");
@@ -1168,56 +1286,78 @@ fn native_opencode_wait_and_resume_respect_synthetic_capability() {
     assert_eq!(submissions, "ses_Interrupted synthetic-queue\n");
 
     let resume_key = format!("compat-resume:v1:{}", "a".repeat(64));
-    let receipt_args = json!({"action":"receipt","session_ref":session_ref,"request_key":resume_key});
-    let send_args = json!({"action":"session","session_ref":session_ref,"request_key":resume_key,
+    let receipt_args = json!({"session_ref":session_ref,"request_key":resume_key});
+    let send_args = json!({"session_ref":session_ref,"request_key":resume_key,
         "mode":"queue","message":"resume after interruption"});
-    let projection = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+    let projection = call_opencode_fixture(&mut owner.0, "deliver_receipt", receipt_args.clone());
     let mut receipt = projection.clone();
     if projection["automatic_continuation"] == true {
-        call_opencode_fixture(&mut owner.0, "deliver", send_args.clone());
-        receipt = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+        call_opencode_fixture(&mut owner.0, "deliver_message", send_args.clone());
+        receipt = call_opencode_fixture(&mut owner.0, "deliver_receipt", receipt_args.clone());
         for _ in 0..3 {
             if receipt["state"] == "confirmed" {
                 break;
             }
-            opencode_fixture_rpc(&mut owner.0, "tasks/get", json!({"taskId":receipt["task_ref"]}));
-            receipt = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+            opencode_fixture_rpc(
+                &mut owner.0,
+                "tasks/get",
+                json!({"taskId":receipt["task_ref"]}),
+            );
+            receipt = call_opencode_fixture(&mut owner.0, "deliver_receipt", receipt_args.clone());
         }
-        call_opencode_fixture(&mut owner.0, "deliver", send_args);
+        call_opencode_fixture(&mut owner.0, "deliver_message", send_args);
     }
-    let late_wait = json!({"action":"register","session_ref":session_ref,
+    let late_wait = json!({"session_ref":session_ref,
         "request_key":"late-wait","kind":{"kind":"timer","delay_ms":60000},"wake_message":"later"});
-    let armed = call_opencode_fixture(&mut owner.0, "wait", late_wait.clone());
+    let armed = call_opencode_fixture(&mut owner.0, "wait_register", late_wait.clone());
     assert_eq!(armed["status"], "armed", "{armed}");
     stop_opencode_fixture_owner(owner);
 
     fs::write(f.root.join("no-synthetic"), "").unwrap();
     let mut owner = FixtureChild(launch_recovery_owner_with_config(&f, Some(&f.config)));
-    let repeated = call_opencode_fixture(&mut owner.0, "wait", late_wait.clone());
+    let repeated = call_opencode_fixture(&mut owner.0, "wait_register", late_wait.clone());
     let mut fresh_wait = late_wait;
     fresh_wait["request_key"] = json!("fresh-wait");
-    let fresh = call_opencode_fixture(&mut owner.0, "wait", fresh_wait);
-    let retained = call_opencode_fixture(&mut owner.0, "deliver", receipt_args.clone());
+    let fresh = call_opencode_fixture(&mut owner.0, "wait_register", fresh_wait);
+    let retained = call_opencode_fixture(&mut owner.0, "deliver_receipt", receipt_args.clone());
     let mut new_receipt = receipt_args;
     new_receipt["request_key"] = json!(format!("compat-resume:v1:{}", "b".repeat(64)));
-    let unsupported = call_opencode_fixture(&mut owner.0, "deliver", new_receipt);
+    let unsupported = call_opencode_fixture(&mut owner.0, "deliver_receipt", new_receipt);
     let sends = fs::read_to_string(f.root.join("native-sends")).unwrap_or_default();
     let resume_sends = sends.lines().filter(|key| *key == resume_key).count();
-    println!("P1 capable={}; resume={}; synthetic_submissions={resume_sends}; route_lost={}; retained={}",
+    println!(
+        "P1 capable={}; resume={}; synthetic_submissions={resume_sends}; route_lost={}; retained={}",
         projection["automatic_continuation"].as_bool().map_or_else(
-            || projection["code"].as_str().unwrap_or("missing").to_owned(), |v| v.to_string()),
+            || projection["code"].as_str().unwrap_or("missing").to_owned(),
+            |v| v.to_string()
+        ),
         receipt["state"].as_str().unwrap_or("none"),
         unsupported["automatic_continuation"].as_bool().map_or_else(
-            || unsupported["code"].as_str().unwrap_or("missing").to_owned(), |v| v.to_string()),
-        retained["state"].as_str().unwrap_or("none"));
-    println!("P2 repeated={}; fresh={}", repeated["code"].as_str().or(repeated["status"].as_str()).unwrap(),
-        fresh["code"].as_str().unwrap());
+            || unsupported["code"].as_str().unwrap_or("missing").to_owned(),
+            |v| v.to_string()
+        ),
+        retained["state"].as_str().unwrap_or("none")
+    );
+    println!(
+        "P2 repeated={}; fresh={}",
+        repeated["code"]
+            .as_str()
+            .or(repeated["status"].as_str())
+            .unwrap(),
+        fresh["code"].as_str().unwrap()
+    );
     assert_eq!(projection["automatic_continuation"], true, "{projection}");
     assert_eq!(receipt["state"], "confirmed", "{receipt}");
     assert_eq!(resume_sends, 1);
     assert_eq!(retained["state"], "confirmed", "{retained}");
-    assert_eq!(unsupported["automatic_continuation"], false, "{unsupported}");
-    assert_eq!(repeated["code"], "automatic_continuation_unsupported", "{repeated}");
+    assert_eq!(
+        unsupported["automatic_continuation"], false,
+        "{unsupported}"
+    );
+    assert_eq!(
+        repeated["code"], "automatic_continuation_unsupported",
+        "{repeated}"
+    );
     assert_eq!(repeated, fresh);
     assert_eq!(fs::read_to_string(path).unwrap(), submissions);
     stop_opencode_fixture_owner(owner);
@@ -1226,33 +1366,49 @@ fn native_opencode_wait_and_resume_respect_synthetic_capability() {
 #[test]
 fn native_opencode_route_loss_fails_armed_wait_and_unblocks_session() {
     use serde_json::json;
-    use std::{thread, time::{Duration, Instant}};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
     let f = Fixture::new_in(&std::env::temp_dir());
     let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
-    let args = json!({"action":"register","session_ref":session_ref,"request_key":"missing-route-wait",
+    let args = json!({"session_ref":session_ref,"request_key":"missing-route-wait",
         "kind":{"kind":"timer","delay_ms":600000},"wake_message":"continue later"});
-    let armed = call_opencode_fixture(&mut owner.0, "wait", args);
+    let armed = call_opencode_fixture(&mut owner.0, "wait_register", args);
     assert_eq!(armed["status"], "armed", "{armed}");
     stop_opencode_fixture_owner(owner);
     fs::write(f.root.join("no-synthetic"), "").unwrap();
     let mut owner = FixtureChild(launch_recovery_owner_with_config(&f, Some(&f.config)));
     let deadline = Instant::now() + Duration::from_secs(8);
     let state = loop {
-        let state = call_opencode_fixture(&mut owner.0, "automation", json!({
-            "action":"get","rule_ref":armed["rule_ref"]
-        }));
-        if state["wait"]["detail"] == "automatic_continuation_unsupported" || Instant::now() >= deadline {
+        let state = call_opencode_fixture(
+            &mut owner.0,
+            "automation_get",
+            json!({"rule_ref":armed["rule_ref"]}),
+        );
+        if state["wait"]["detail"] == "automatic_continuation_unsupported"
+            || Instant::now() >= deadline
+        {
             break state;
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let status = call_opencode_fixture(&mut owner.0, "automation", json!({
-        "action":"wait_status","harness":"opencode","native_session_id":"ses_Interrupted","node_ref":"local"
-    }));
-    println!("F1 wait={}; reason={}; blocked={}", state["status"].as_str().unwrap_or("missing"),
-        state["wait"]["detail"].as_str().unwrap_or("missing"), status["blocked"]);
+    let status = call_opencode_fixture(
+        &mut owner.0,
+        "automation_wait_status",
+        json!({"harness":"opencode","native_session_id":"ses_Interrupted","node_ref":"local"}),
+    );
+    println!(
+        "F1 wait={}; reason={}; blocked={}",
+        state["status"].as_str().unwrap_or("missing"),
+        state["wait"]["detail"].as_str().unwrap_or("missing"),
+        status["blocked"]
+    );
     assert_eq!(state["status"], "failed", "{state}");
-    assert_eq!(state["wait"]["detail"], "automatic_continuation_unsupported");
+    assert_eq!(
+        state["wait"]["detail"],
+        "automatic_continuation_unsupported"
+    );
     assert_eq!(status["blocked"], false, "{status}");
 }
 
@@ -1263,20 +1419,37 @@ fn native_opencode_route_loss_refreshes_registration_and_refuses_missing_post() 
     let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
     fs::write(f.root.join("no-synthetic-post"), "").unwrap();
     let key = format!("compat-resume:v1:{}", "c".repeat(64));
-    let send = call_opencode_fixture(&mut owner.0, "deliver", json!({
-        "action":"session","session_ref":session_ref,"request_key":key,"mode":"queue","message":"continue"
-    }));
-    let receipt = call_opencode_fixture(&mut owner.0, "deliver", json!({
-        "action":"receipt","session_ref":session_ref,"request_key":key
-    }));
+    let send = call_opencode_fixture(
+        &mut owner.0,
+        "deliver_message",
+        json!({"session_ref":session_ref,"request_key":key,"mode":"queue","message":"continue"}),
+    );
+    let receipt = call_opencode_fixture(
+        &mut owner.0,
+        "deliver_receipt",
+        json!({"session_ref":session_ref,"request_key":key}),
+    );
     fs::write(f.root.join("no-synthetic"), "").unwrap();
-    let wait = call_opencode_fixture(&mut owner.0, "wait", json!({
-        "action":"register","session_ref":session_ref,"request_key":"hot-route-loss",
-        "kind":{"kind":"timer","delay_ms":600000},"wake_message":"continue later"
-    }));
-    println!("F2 missing_post={}; new_wait={}", receipt["state"].as_str().unwrap_or("missing"),
-        wait["code"].as_str().or(wait["status"].as_str()).unwrap_or("missing"));
-    assert_eq!(receipt["state"], "rejected", "send={send} receipt={receipt}");
+    let wait = call_opencode_fixture(
+        &mut owner.0,
+        "wait_register",
+        json!({
+            "session_ref":session_ref,"request_key":"hot-route-loss",
+            "kind":{"kind":"timer","delay_ms":600000},"wake_message":"continue later"
+        }),
+    );
+    println!(
+        "F2 missing_post={}; new_wait={}",
+        receipt["state"].as_str().unwrap_or("missing"),
+        wait["code"]
+            .as_str()
+            .or(wait["status"].as_str())
+            .unwrap_or("missing")
+    );
+    assert_eq!(
+        receipt["state"], "rejected",
+        "send={send} receipt={receipt}"
+    );
     assert_eq!(wait["code"], "automatic_continuation_unsupported", "{wait}");
     assert!(!f.root.join("native-sends").exists());
 }
@@ -1284,26 +1457,35 @@ fn native_opencode_route_loss_refreshes_registration_and_refuses_missing_post() 
 #[test]
 fn native_opencode_route_loss_replays_confirmed_wait() {
     use serde_json::json;
-    use std::{thread, time::{Duration, Instant}};
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
     let f = Fixture::new_in(&std::env::temp_dir());
     fs::write(f.root.join("confirm-waits"), "").unwrap();
     let (_server, mut owner, session_ref) = start_opencode_fixture(&f);
-    let args = json!({"action":"register","session_ref":session_ref,"request_key":"confirmed-wait",
+    let args = json!({"session_ref":session_ref,"request_key":"confirmed-wait",
         "kind":{"kind":"timer","delay_ms":1500},"wake_message":"continue once"});
-    let armed = call_opencode_fixture(&mut owner.0, "wait", args.clone());
+    let armed = call_opencode_fixture(&mut owner.0, "wait_register", args.clone());
     assert_eq!(armed["status"], "armed", "{armed}");
     let deadline = Instant::now() + Duration::from_secs(12);
     let confirmed = loop {
-        let state = call_opencode_fixture(&mut owner.0, "automation", json!({
-            "action":"get","rule_ref":armed["rule_ref"]
-        }));
+        let state = call_opencode_fixture(
+            &mut owner.0,
+            "automation_get",
+            json!({"rule_ref":armed["rule_ref"]}),
+        );
         if state["status"] == "confirmed" || Instant::now() >= deadline {
             break state;
         }
         if state["wait"]["delivery_task"].is_string() {
-            opencode_fixture_rpc(&mut owner.0, "tasks/get", json!({
-                "taskId":state["wait"]["delivery_task"]
-            }));
+            opencode_fixture_rpc(
+                &mut owner.0,
+                "tasks/get",
+                json!({
+                    "taskId":state["wait"]["delivery_task"]
+                }),
+            );
         }
         thread::sleep(Duration::from_millis(50));
     };
@@ -1311,16 +1493,27 @@ fn native_opencode_route_loss_replays_confirmed_wait() {
     stop_opencode_fixture_owner(owner);
     fs::write(f.root.join("no-synthetic"), "").unwrap();
     let mut owner = FixtureChild(launch_recovery_owner_with_config(&f, Some(&f.config)));
-    let replay = call_opencode_fixture(&mut owner.0, "wait", args);
-    println!("F3 replay={}; same_rule={}; delivery={}",
-        replay["code"].as_str().or(replay["status"].as_str()).unwrap_or("missing"),
+    let replay = call_opencode_fixture(&mut owner.0, "wait_register", args);
+    println!(
+        "F3 replay={}; same_rule={}; delivery={}",
+        replay["code"]
+            .as_str()
+            .or(replay["status"].as_str())
+            .unwrap_or("missing"),
         replay["rule_ref"] == confirmed["rule_ref"],
-        replay["delivery_status"].as_str().unwrap_or("missing"));
+        replay["delivery_status"].as_str().unwrap_or("missing")
+    );
     assert_eq!(replay["rule_ref"], confirmed["rule_ref"], "{replay}");
     assert_eq!(replay["wait"], confirmed["wait"]);
     assert_eq!(replay["status"], "confirmed");
     assert_eq!(replay["delivery_status"], "confirmed");
-    assert_eq!(fs::read_to_string(f.root.join("wake-submissions")).unwrap().lines().count(), 1);
+    assert_eq!(
+        fs::read_to_string(f.root.join("wake-submissions"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1601,7 +1794,7 @@ for line in sys.stdin:
     {
         let input = provisioning.stdin.as_mut().unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":id+1,"method":"tools/call",
-            "params":{"_meta":meta,"name":"session","arguments":{"action":"register","instance_ref":"codex-test",
+            "params":{"_meta":meta,"name":"session_register","arguments":{"instance_ref":"codex-test",
                         "native_session_id":target,"request_key":format!("register-{target}")}}})).unwrap();
         input.flush().unwrap();
         let mut line = String::new();
@@ -1617,7 +1810,7 @@ for line in sys.stdin:
                 input,
                 "{}",
                 json!({"jsonrpc":"2.0","id":50,"method":"tools/call",
-                "params":{"_meta":meta,"name":"stop","arguments":{"action":"stop",
+                "params":{"_meta":meta,"name":"session_stop","arguments":{
                             "session_ref":session,"request_key":"stop-before-recovery"}}})
             )
             .unwrap();
@@ -2323,22 +2516,32 @@ for line in sys.stdin:
     let wrong = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"foreign-instance","prompt":"forbidden","request_key":"foreign"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"foreign-instance","prompt":"forbidden","request_key":"foreign"}}}),
     );
     assert_eq!(wrong["result"]["isError"], true, "{wrong}");
     assert!(!f.root.join("sent").exists());
     let create = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"opencode-fixture","prompt":"ahap prompt","request_key":"once"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"opencode-fixture","prompt":"ahap prompt","request_key":"once"}}}),
     );
     assert_eq!(create["result"]["resultType"], "task", "{create}");
     let task = create["result"]["taskId"].as_str().unwrap();
-    let result = call(
-        &mut input,
-        &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task}}),
-    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let result = loop {
+        let result = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task}}),
+        );
+        match result["result"]["status"].as_str() {
+            Some("completed") => break result,
+            Some("working") if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{result}"),
+        }
+    };
     assert_eq!(result["result"]["status"], "completed", "{result}");
     assert_eq!(
         result["result"]["result"]["structuredContent"]["prompt"]["outcome"], "confirmed",
@@ -2350,7 +2553,7 @@ for line in sys.stdin:
     let read = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":session}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session}}}),
     );
     assert_eq!(
         read["result"]["structuredContent"]["page"]["messages"][0]["text"], "ahap prompt",
@@ -2363,24 +2566,34 @@ for line in sys.stdin:
     let direct = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":session,"message":"must not send","mode":"current","request_key":"direct-denied"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session,"message":"must not send","mode":"current","request_key":"direct-denied"}}}),
     );
     assert!(direct.to_string().contains("unsupported"), "{direct}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");
     let mode = if kind == "opencode" { "start" } else { "queue" };
-    let second_args = serde_json::json!({"action":"session","session_ref":session,"message":"secondmarker","mode":mode,"request_key":"second-once"});
+    let second_args = serde_json::json!({"session_ref":session,"message":"secondmarker","mode":mode,"request_key":"second-once"});
     let second = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":second_args}}),
+        serde_json::json!({"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":second_args}}),
     );
     assert_eq!(second["result"]["resultType"], "task", "{second}");
     let second_id = second["result"]["taskId"].as_str().unwrap();
-    let second_result = call(
-        &mut input,
-        &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":32,"method":"tasks/get","params":{"_meta":meta,"taskId":second_id}}),
-    );
+    let second_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let second_result = loop {
+        let second_result = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":32,"method":"tasks/get","params":{"_meta":meta,"taskId":second_id}}),
+        );
+        match second_result["result"]["status"].as_str() {
+            Some("completed") => break second_result,
+            Some("working") if std::time::Instant::now() < second_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{second_result}"),
+        }
+    };
     assert_eq!(
         second_result["result"]["status"], "completed",
         "{second_result}"
@@ -2389,7 +2602,7 @@ for line in sys.stdin:
     let duplicate = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":second_args}}),
+        serde_json::json!({"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":second_args}}),
     );
     assert_eq!(duplicate["result"]["taskId"], second_id, "{duplicate}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "11");
@@ -2398,7 +2611,7 @@ for line in sys.stdin:
     let conflict = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":conflicting}}),
+        serde_json::json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":conflicting}}),
     );
     assert_eq!(
         conflict["result"]["structuredContent"]["code"], "idempotency_conflict",
@@ -2408,7 +2621,7 @@ for line in sys.stdin:
     let exported = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"action":"export","session_ref":session,"format":"native"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":session,"format":"native"}}}),
     );
     assert_eq!(
         exported["result"]["structuredContent"]["complete"], true,
@@ -2417,7 +2630,7 @@ for line in sys.stdin:
     let searched = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"_meta":meta,"name":"search","arguments":{"action":"search","query":"secondmarker"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":35,"method":"tools/call","params":{"_meta":meta,"name":"search_sessions","arguments":{"query":"secondmarker"}}}),
     );
     assert_eq!(
         searched["result"]["structuredContent"]["total_hits"], 1,
@@ -2426,14 +2639,14 @@ for line in sys.stdin:
     let projects = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"projects"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":36,"method":"tools/call","params":{"_meta":meta,"name":"discover_projects","arguments":{}}}),
     );
     assert_eq!(projects["result"]["isError"], false, "{projects}");
-    let unknown_args = serde_json::json!({"action":"session","session_ref":session,"message":"unknownmarker","mode":mode,"request_key":"unknown-once"});
+    let unknown_args = serde_json::json!({"session_ref":session,"message":"unknownmarker","mode":mode,"request_key":"unknown-once"});
     let unknown = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":unknown_args}}),
+        serde_json::json!({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":unknown_args}}),
     );
     assert_eq!(unknown["result"]["resultType"], "task", "{unknown}");
     let unknown_task = unknown["result"]["taskId"].as_str().unwrap().to_owned();
@@ -2452,16 +2665,26 @@ for line in sys.stdin:
         .unwrap();
     let mut input = reopened.stdin.take().unwrap();
     let mut output = BufReader::new(reopened.stdout.take().unwrap());
-    let after = call(
-        &mut input,
-        &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"_meta":meta,"taskId":task_owned}}),
-    );
+    let after_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let after = loop {
+        let after = call(
+            &mut input,
+            &mut output,
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tasks/get","params":{"_meta":meta,"taskId":task_owned}}),
+        );
+        match after["result"]["status"].as_str() {
+            Some("completed") => break after,
+            Some("working") if std::time::Instant::now() < after_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => panic!("{after}"),
+        }
+    };
     assert_eq!(after["result"]["status"], "completed", "{after}");
     let after_read = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":session_owned}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":session_owned}}}),
     );
     assert_eq!(
         after_read["result"]["structuredContent"]["page"]["messages"][0]["text"], "ahap prompt",
@@ -2473,7 +2696,7 @@ for line in sys.stdin:
         let archived = call(
             &mut input,
             &mut output,
-            serde_json::json!({"jsonrpc":"2.0","id":archive_id,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"archive","session_ref":session_owned,"request_key":"cleanup-once"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":archive_id,"method":"tools/call","params":{"_meta":meta,"name":"session_archive","arguments":{"session_ref":session_owned,"request_key":"cleanup-once"}}}),
         );
         assert_eq!(
             archived["result"]["structuredContent"]["archived"], true,
@@ -2510,14 +2733,14 @@ for line in sys.stdin:
     let replay = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":unknown_args}}),
+        serde_json::json!({"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":unknown_args}}),
     );
     assert_eq!(replay["result"]["taskId"], unknown_task, "{replay}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
     let stopped = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":session_owned,"request_key":"stop-once"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"_meta":meta,"name":"session_stop","arguments":{"session_ref":session_owned,"request_key":"stop-once"}}}),
     );
     assert_eq!(
         stopped["result"]["structuredContent"]["hold"], "active",
@@ -2526,7 +2749,7 @@ for line in sys.stdin:
     let blocked = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":session_owned,"message":"forbidden after stop","mode":mode,"request_key":"after-stop"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session_owned,"message":"forbidden after stop","mode":mode,"request_key":"after-stop"}}}),
     );
     assert_eq!(blocked["result"]["isError"], true, "{blocked}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "111");
@@ -2566,10 +2789,10 @@ try:
  if compat:
   call(1,'initialize',{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'lazy-fixture','version':'1'}})
   p.stdin.write(json.dumps({'jsonrpc':'2.0','method':'notifications/initialized'})+'\n');p.stdin.flush()
-  result=call(2,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
+  result=call(2,'tools/call',{'name':'discover_instances','arguments':{}})
  else:
   call(1,'server/discover',{'_meta':meta})
-  result=call(2,'tools/call',{'_meta':meta,'name':'discover','arguments':{'action':'instances'}})
+  result=call(2,'tools/call',{'_meta':meta,'name':'discover_instances','arguments':{}})
  assert len(result['structuredContent']['instances'])==1,result
 finally:
  p.stdin.close();p.wait(timeout=5)
@@ -2661,23 +2884,23 @@ try:
   assert 'result' in receive(time.monotonic()+5)
   p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n');p.stdin.flush()
  if sys.argv[4]=='inventory':
-  send(1,'tools/call',{'name':'sessions','arguments':{'action':'inventory','node_ref':'node','instance_ref':'isolation-0','limit':1}})
+  send(1,'tools/call',{'name':'session_inventory','arguments':{'node_ref':'node','instance_ref':'isolation-0','limit':1}})
   reply=receive(time.monotonic()+3)
   assert reply['result']['isError'] and reply['result']['structuredContent']['code']=='unsupported',reply
-  send(2,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
+  send(2,'tools/call',{'name':'discover_instances','arguments':{}})
   reply=receive(time.monotonic()+3);assert len(reply['result']['structuredContent']['instances'])==2,reply
   sys.exit(0)
  for i in range(2):
-  send(10+i,'tools/call',{'name':'session','arguments':{'action':'register','instance_ref':'isolation-'+str(i),'native_session_id':'fixture-session','request_key':'fixture-register'}})
+  send(10+i,'tools/call',{'name':'session_register','arguments':{'instance_ref':'isolation-'+str(i),'native_session_id':'fixture-session','request_key':'fixture-register'}})
   reply=receive(time.monotonic()+5);assert 'result' in reply and not reply['result'].get('isError'),reply
- send(1,'tools/call',{'name':'sessions','arguments':{'action':'list','node_ref':'node','instance_ref':'isolation-0'}})
+ send(1,'tools/call',{'name':'session_list','arguments':{'node_ref':'node','instance_ref':'isolation-0'}})
  entered=os.path.join(os.path.dirname(sys.argv[2]),'entered')
  deadline=time.monotonic()+5
  while not os.path.exists(entered):
   assert time.monotonic()<deadline,'inventory did not reach adapter'
   time.sleep(.01)
- send(2,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
- send(3,'tools/call',{'name':'sessions','arguments':{'action':'list','node_ref':'node','instance_ref':'isolation-1'}})
+ send(2,'tools/call',{'name':'discover_instances','arguments':{}})
+ send(3,'tools/call',{'name':'session_list','arguments':{'node_ref':'node','instance_ref':'isolation-1'}})
  deadline=time.monotonic()+2
  responses={}
  while len(responses)<2:
@@ -2688,7 +2911,7 @@ try:
  assert len(responses[3]['sessions'])==1,responses
  reply=receive(time.monotonic()+22)
  assert reply['id']==1 and reply['result']['isError'] and reply['result']['structuredContent']['code']=='owner_read_timeout',reply
- send(5,'tools/call',{'name':'sessions','arguments':{'action':'list','node_ref':'node'}})
+ send(5,'tools/call',{'name':'session_list','arguments':{'node_ref':'node'}})
  partial=receive(time.monotonic()+2)['result']['structuredContent']
  assert partial.get('complete') is False and len(partial['sessions'])==1,partial
  assert any(source.get('error',{}).get('code')=='owner_read_cooling_down' for source in partial['sources']),partial
@@ -2697,7 +2920,7 @@ try:
  while not os.path.exists(os.path.join(os.path.dirname(sys.argv[2]),'released')):
   assert time.monotonic()<deadline,'fixture adapter did not leave blocked RPC'
   time.sleep(.01)
- send(4,'tools/call',{'name':'discover','arguments':{'action':'instances'}})
+ send(4,'tools/call',{'name':'discover_instances','arguments':{}})
  reply=receive(time.monotonic()+2);assert reply['id']==4 and len(reply['result']['structuredContent']['instances'])==2,reply
 finally:
  os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=5)
@@ -2726,12 +2949,17 @@ fn unavailable_ahap_startup_does_not_block_compat_or_other_instances() {
 }
 
 #[test]
-fn mismatched_ahap_startup_is_not_treated_as_transport_unavailability() {
+fn remote_ahap_startup_does_not_block_compat_or_other_instances() {
+    ahap_startup_isolation_probe(Some("remote"));
+}
+
+#[test]
+fn mismatched_ahap_startup_does_not_block_compat_or_other_instances() {
     ahap_startup_isolation_probe(Some("mismatch"));
 }
 
 #[test]
-fn invalid_ahap_startup_frame_is_not_treated_as_transport_unavailability() {
+fn invalid_ahap_startup_frame_does_not_block_compat_or_other_instances() {
     ahap_startup_isolation_probe(Some("protocol"));
 }
 
@@ -2767,6 +2995,8 @@ for line in sys.stdin:
    open(os.path.join(home,'child-pid'),'w').write(str(child.pid))
    while True:time.sleep(1)
   if mode=='ready':time.sleep(5.5)
+  if mode=='remote':
+   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'remote startup failure'}}),flush=True);continue
   v={'harness':'opencode' if mode=='mismatch' else 'codex','capabilities':{'methods':['init','listSessions','getSession','getSessionMessages','sendMessage','createSession'],'deliveryModes':['queue']}}
  elif m in ('getSession','listSessions') and os.path.exists(os.path.join(home,'fail-reads')):
   print(json.dumps({'jsonrpc':'2.0','id':r['id'],'error':{'code':-32000,'message':'reader unavailable'}}),flush=True);continue
@@ -2811,7 +3041,7 @@ def call(method,params,timeout=2):
  reply=json.loads(line);assert reply['id']==seq and 'result' in reply,reply
  return reply['result']
 try:
- if sys.argv[2]!='hang':
+ if sys.argv[2] not in ('hang','remote','mismatch','protocol'):
   assert p.wait(timeout=17)!=0,'mismatched harness was accepted'
   assert p.stdout.read()==b'','unverified owner reached MCP service'
   sys.exit(0)
@@ -2823,6 +3053,7 @@ try:
  elapsed=time.monotonic()-started
  assert elapsed<9,f'cold MCP startup exceeded the controller budget: {elapsed:.3f}s'
  for profile in sys.argv[3:5]:
+  if not os.path.exists(os.path.join(os.path.dirname(profile),'child-pid')): continue
   pid=int(open(os.path.join(os.path.dirname(profile),'child-pid')).read())
   deadline=time.monotonic()+1
   while os.path.exists('/proc/'+str(pid)+'/stat'):
@@ -2830,37 +3061,42 @@ try:
    if state=='Z':break
    assert time.monotonic()<deadline,'timed out adapter left its spawned child alive'
    time.sleep(.01)
- result=call('tools/call',{'name':'discover','arguments':{'action':'nodes'}})
+ result=call('tools/call',{'name':'discover_nodes','arguments':{}})
  assert result['structuredContent']['nodes']==[{'node_ref':'node'}],result
- result=call('tools/call',{'name':'discover','arguments':{'action':'instances'}})
+ result=call('tools/call',{'name':'discover_instances','arguments':{}})
  rows=result['structuredContent']['instances'];assert len(rows)==4,rows
  for i in range(2):
   row=next(row for row in rows if row['instance_ref']=='startup-'+str(i))
   assert row['availability']=='unavailable' and 'capabilities' not in row,row
- result=call('tools/call',{'name':'session','arguments':{'action':'register','instance_ref':'startup-2','native_session_id':'fixture-session','request_key':'healthy-register'}})
+  if sys.argv[2]=='remote' and i==0: assert 'cause: Remote' in row.get('reason',''),row
+ result=call('tools/call',{'name':'session_register','arguments':{'instance_ref':'startup-2','native_session_id':'fixture-session','request_key':'healthy-register'}})
  assert not result.get('isError'),result
- result=call('tools/call',{'name':'sessions','arguments':{'action':'list','instance_ref':'startup-2','node_ref':'node'}})
+ result=call('tools/call',{'name':'session_list','arguments':{'instance_ref':'startup-2','node_ref':'node'}})
  assert not result.get('isError') and len(result['structuredContent']['sessions'])==1,result
- result=call('tools/call',{'name':'sessions','arguments':{'action':'list'}})
+ result=call('tools/call',{'name':'session_list','arguments':{}})
  data=result['structuredContent']
  assert not result.get('isError') and len(data['sessions'])==1 and data['complete']==False,data
  assert sum('error' in source for source in data['sources'])==2,data
- result=call('tools/call',{'name':'session','arguments':{'action':'resolve','harness':'codex','native_session_id':'fixture-session','node_ref':'node'}})
+ result=call('tools/call',{'name':'session_resolve','arguments':{'harness':'codex','native_session_id':'fixture-session','node_ref':'node'}})
  assert not result.get('isError') and result['structuredContent']['owner']['instance_ref']=='startup-2',result
- result=call('tools/call',{'name':'create','arguments':{'action':'create','instance_ref':'startup-0','prompt':'must not be sent','request_key':'offline-once'}})
+ result=call('tools/call',{'name':'session_create','arguments':{'instance_ref':'startup-0','prompt':'must not be sent','request_key':'offline-once'}})
  assert result['isError'] and result['structuredContent']['code']=='owner_adapter_unavailable' and result['structuredContent']['effect']=='none',result
+ if sys.argv[2]=='remote': assert 'cause: Remote' in result['structuredContent'].get('reason',''),result
  with sqlite3.connect(json.load(open(sys.argv[3]))['database']) as db:
   assert db.execute('SELECT count(*) FROM intents').fetchone()[0]==0,'offline owner admitted an intent'
- result=call('tools/call',{'name':'discover','arguments':{'action':'instances'}})
+ result=call('tools/call',{'name':'discover_instances','arguments':{}})
  assert len(result['structuredContent']['instances'])==4,result
- result=call('tools/call',{'name':'session','arguments':{'action':'register','instance_ref':'startup-3','native_session_id':'other-session','request_key':'other-register'}})
+ result=call('tools/call',{'name':'session_register','arguments':{'instance_ref':'startup-3','native_session_id':'other-session','request_key':'other-register'}})
  assert not result.get('isError'),result
  open(os.path.join(os.path.dirname(sys.argv[6]),'fail-reads'),'w').close()
- result=call('tools/call',{'name':'sessions','arguments':{'action':'list'}})
+ result=call('tools/call',{'name':'session_list','arguments':{}})
  data=result['structuredContent']
  assert not result.get('isError') and len(data['sessions'])==1 and data['complete']==False,data
  failed=next(source for source in data['sources'] if source['instance_ref']=='startup-3')
  assert failed['error']['code']=='source_unavailable',failed
+ if sys.argv[2]=='remote':
+  failed=next(source for source in data['sources'] if source['instance_ref']=='startup-0')
+  assert 'cause: Remote' in failed['error'].get('reason',''),failed
 finally:
  try:os.killpg(p.pid,signal.SIGKILL)
  except ProcessLookupError:pass
@@ -2971,7 +3207,7 @@ for line in sys.stdin:
         };
         let discover = call(
             "tools/call",
-            serde_json::json!({"name":"discover","arguments":{"action":"instances"}}),
+            serde_json::json!({"name":"discover_instances","arguments":{}}),
         );
         assert_eq!(
             discover["result"]["structuredContent"]["instances"]
@@ -2983,7 +3219,7 @@ for line in sys.stdin:
         );
         let implicit = call(
             "tools/call",
-            serde_json::json!({"name":"session","arguments":{"action":"context"}}),
+            serde_json::json!({"name":"session_context","arguments":{}}),
         );
         assert_eq!(
             implicit["result"]["structuredContent"]["code"], "self_binding_required",
@@ -2996,13 +3232,24 @@ for line in sys.stdin:
             if !restart {
                 let create = call(
                     "tools/call",
-                    serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":format!("chatgpt-{i}"),"prompt":format!("account-{i}"),"request_key":"same-key"}}),
+                    serde_json::json!({"name":"session_create","arguments":{"instance_ref":format!("chatgpt-{i}"),"prompt":format!("account-{i}"),"request_key":"same-key"}}),
                 );
                 let task = create["result"]["taskId"]
                     .as_str()
                     .unwrap_or_else(|| panic!("missing create task: {create}"))
                     .to_owned();
-                let receipt = call("tasks/get", serde_json::json!({"taskId":task}));
+                let receipt_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(8);
+                let receipt = loop {
+                    let receipt = call("tasks/get", serde_json::json!({"taskId":task}));
+                    match receipt["result"]["status"].as_str() {
+                        Some("completed") => break receipt,
+                        Some("working") if std::time::Instant::now() < receipt_deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        _ => panic!("{receipt}"),
+                    }
+                };
                 assert_eq!(receipt["result"]["status"], "completed", "{receipt}");
                 sessions.push(
                     receipt["result"]["result"]["structuredContent"]["create"]["session_ref"]
@@ -3013,16 +3260,27 @@ for line in sys.stdin:
                 tasks.push(task);
                 let deliver = call(
                     "tools/call",
-                    serde_json::json!({"name":"deliver","arguments":{"action":"session","session_ref":sessions[i],"message":format!("follow-{i}"),"mode":"queue","request_key":"same-deliver-key"}}),
+                    serde_json::json!({"name":"deliver_message","arguments":{"session_ref":sessions[i],"message":format!("follow-{i}"),"mode":"queue","request_key":"same-deliver-key"}}),
                 );
                 assert!(deliver["result"]["taskId"].is_string(), "{deliver}");
             } else {
-                let receipt = call("tasks/get", serde_json::json!({"taskId":tasks[i]}));
+                let receipt_deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(8);
+                let receipt = loop {
+                    let receipt = call("tasks/get", serde_json::json!({"taskId":tasks[i]}));
+                    match receipt["result"]["status"].as_str() {
+                        Some("completed") => break receipt,
+                        Some("working") if std::time::Instant::now() < receipt_deadline => {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        _ => panic!("{receipt}"),
+                    }
+                };
                 assert_eq!(receipt["result"]["status"], "completed", "{receipt}");
             }
             let read = call(
                 "tools/call",
-                serde_json::json!({"name":"session","arguments":{"action":"messages","session_ref":sessions[i]}}),
+                serde_json::json!({"name":"session_messages","arguments":{"session_ref":sessions[i]}}),
             );
             assert_eq!(
                 fs::read_to_string([&a, &b][i].root.join("parent-pid")).unwrap(),
@@ -3036,7 +3294,7 @@ for line in sys.stdin:
             assert_eq!(rows[1]["text"], format!("follow-{i}"));
             let context = call(
                 "tools/call",
-                serde_json::json!({"name":"session","arguments":{"action":"context","session_ref":sessions[i]}}),
+                serde_json::json!({"name":"session_context","arguments":{"session_ref":sessions[i]}}),
             );
             assert_eq!(
                 context["result"]["structuredContent"]["session_ref"], sessions[i],
@@ -3056,16 +3314,16 @@ for line in sys.stdin:
         // when the first server consulted belongs to A and after an owner restart.
         let register = call(
             "tools/call",
-            serde_json::json!({"name":"session","arguments":{
-                "action":"register","instance_ref":"chatgpt-1","native_session_id":"only-in-b","request_key":"register-b"
+            serde_json::json!({"name":"session_register","arguments":{
+                "instance_ref":"chatgpt-1","native_session_id":"only-in-b","request_key":"register-b"
             }}),
         );
         let registered = &register["result"]["structuredContent"]["session_ref"];
         assert!(registered.is_string(), "{register}");
         let resolve = call(
             "tools/call",
-            serde_json::json!({"name":"session","arguments":{
-                "action":"resolve","harness":"chatgpt","node_ref":"node","native_session_id":"only-in-b"
+            serde_json::json!({"name":"session_resolve","arguments":{
+                "harness":"chatgpt","node_ref":"node","native_session_id":"only-in-b"
             }}),
         );
         assert_eq!(
@@ -3078,8 +3336,8 @@ for line in sys.stdin:
         );
         let ambiguous = call(
             "tools/call",
-            serde_json::json!({"name":"session","arguments":{
-                "action":"resolve","harness":"chatgpt","node_ref":"node","native_session_id":"same-native-id"
+            serde_json::json!({"name":"session_resolve","arguments":{
+                "harness":"chatgpt","node_ref":"node","native_session_id":"same-native-id"
             }}),
         );
         assert_eq!(
@@ -3088,7 +3346,7 @@ for line in sys.stdin:
         );
         let archive = call(
             "tools/call",
-            serde_json::json!({"name":"session","arguments":{"action":"archive","session_ref":sessions[0],"request_key":"archive-first"}}),
+            serde_json::json!({"name":"session_archive","arguments":{"session_ref":sessions[0],"request_key":"archive-first"}}),
         );
         assert_eq!(
             archive["result"]["structuredContent"]["archived"], true,
@@ -3098,7 +3356,7 @@ for line in sys.stdin:
         assert!(!b.root.join("archived").exists());
         let foreign = call(
             "tools/call",
-            serde_json::json!({"name":"create","arguments":{"action":"create","instance_ref":"foreign","prompt":"never","request_key":"forbidden"}}),
+            serde_json::json!({"name":"session_create","arguments":{"instance_ref":"foreign","prompt":"never","request_key":"forbidden"}}),
         );
         assert_eq!(foreign["result"]["isError"], true);
         child.kill().unwrap();
@@ -3221,7 +3479,7 @@ fn fresh_authorities_do_not_require_a_legacy_migration_snapshot() {
             "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities":{},
                 "io.modelcontextprotocol/clientInfo":{"name":"browser-migration-fixture","version":"1"}},
-            "name":"automation","arguments":{"action":"wait_status","harness":"zai","node_ref":"node","native_session_id":native}
+            "name":"automation_wait_status","arguments":{"harness":"zai","node_ref":"node","native_session_id":native}
         }})).unwrap();
         input.flush().unwrap();
         let mut line = String::new();
@@ -3463,8 +3721,8 @@ for line in sys.stdin:
         };
         let adoption = call(
             0,
-            "session",
-            serde_json::json!({"action":"register","instance_ref":"chatgpt-existing",
+            "session_register",
+            serde_json::json!({"instance_ref":"chatgpt-existing",
             "native_session_id":"chatgpt::native~conversation","request_key":"public-adopt-enrolled"}),
         );
         assert_eq!(adoption["result"]["isError"], true, "{adoption}");
@@ -3474,8 +3732,8 @@ for line in sys.stdin:
         );
         let list = call(
             1,
-            "sessions",
-            serde_json::json!({"action":"list","instance_ref":"chatgpt-existing"}),
+            "session_list",
+            serde_json::json!({"instance_ref":"chatgpt-existing"}),
         );
         assert_eq!(
             list["result"]["structuredContent"]["sessions"]
@@ -3487,8 +3745,8 @@ for line in sys.stdin:
         );
         let messages = call(
             2,
-            "session",
-            serde_json::json!({"action":"messages","session_ref":session}),
+            "session_messages",
+            serde_json::json!({"session_ref":session}),
         );
         if expected_visible {
             assert_eq!(
@@ -3905,7 +4163,9 @@ def exercise(mode):
   assert reply['id']==seq,reply
   return reply
  def resource(args,seconds=3):
-  return call('tools/call',{'name':'resource','arguments':args},seconds)['result']
+  args=dict(args);action=args.pop('action')
+  name={'list':'resource_list','get':'resource_get','status':'resource_status','register':'resource_register','update':'resource_update','claim':'resource_claim','renew':'resource_renew','release':'resource_release','declare':'resource_declare','bind':'resource_bind','acquire':'resource_acquire','heartbeat':'resource_heartbeat','lease_release':'resource_lease_release','cancel':'resource_cancel'}[action]
+  return call('tools/call',{'name':name,'arguments':args},seconds)['result']
  def value(reply):
   assert not reply.get('isError'),reply
   return reply['structuredContent']
@@ -3921,7 +4181,7 @@ def exercise(mode):
    assert listing.get('isError'),listing
    return
   rows=value(listing)['resources'];assert len(rows)==1 and rows[0]['resource']['resource_ref']=='native-resource-slot',rows
-  discovered=value(call('tools/call',{'name':'discover','arguments':{'action':'instances'}})['result'])
+  discovered=value(call('tools/call',{'name':'discover_instances','arguments':{}})['result'])
   assert {r['instance_ref'] for r in discovered['instances']}=={'native-primary','ahap-secondary'},discovered
   acquired=value(resource({'action':'claim','resource_ref':'native-resource-slot','purpose':'isolated wire fixture','request_key':'native-resource-claim','expires_at':'2099-01-01T00:00:00Z'}))
   assert acquired['status']=='acquired',acquired
@@ -4103,8 +4363,8 @@ for line in sys.stdin:
                 json!({"kind":"info","cwd":a.root,"message":"shared","authorSessionId":"owner-a"}),
             ),
             (
-                "project_memory",
-                json!({"action":"write","project":"coord","ifMatch":0,"text":"saved"}),
+                "project_memory_write",
+                json!({"project":"coord","ifMatch":0,"text":"saved"}),
             ),
         ],
     );
@@ -4112,7 +4372,7 @@ for line in sys.stdin:
         &b,
         &[
             ("coordination_note_list", json!({"cwd":nested})),
-            ("project_memory", json!({"action":"read","project":"coord"})),
+            ("project_memory_read", json!({"project":"coord"})),
         ],
     );
     assert_eq!(read[0]["notes"], json!([written[0]["note"]]));
@@ -4190,14 +4450,14 @@ fn real_codex_owner_archive_and_filtered_readback() {
     };
     let registered = call(
         1,
-        "session",
-        serde_json::json!({"action":"register","instance_ref":"codex-qa","native_session_id":native,"request_key":"archive-qa-register"}),
+        "session_register",
+        serde_json::json!({"instance_ref":"codex-qa","native_session_id":native,"request_key":"archive-qa-register"}),
     );
     let session = registered["session_ref"].as_str().unwrap();
     let before = call(
         2,
-        "sessions",
-        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}),
+        "session_list",
+        serde_json::json!({"node_ref":"local","instance_ref":"codex-qa","scope":"all"}),
     );
     assert!(
         before["sessions"]
@@ -4208,20 +4468,20 @@ fn real_codex_owner_archive_and_filtered_readback() {
     );
     let archive = call(
         3,
-        "session",
-        serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}),
+        "session_archive",
+        serde_json::json!({"session_ref":session,"request_key":"archive-qa-once"}),
     );
     assert_eq!(archive["archived"], true);
     let again = call(
         4,
-        "session",
-        serde_json::json!({"action":"archive","session_ref":session,"request_key":"archive-qa-once"}),
+        "session_archive",
+        serde_json::json!({"session_ref":session,"request_key":"archive-qa-once"}),
     );
     assert_eq!(again, archive);
     let after = call(
         5,
-        "sessions",
-        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all"}),
+        "session_list",
+        serde_json::json!({"node_ref":"local","instance_ref":"codex-qa","scope":"all"}),
     );
     assert!(
         !after["sessions"]
@@ -4232,8 +4492,8 @@ fn real_codex_owner_archive_and_filtered_readback() {
     );
     let archived = call(
         6,
-        "sessions",
-        serde_json::json!({"action":"list","node_ref":"local","instance_ref":"codex-qa","scope":"all","archived":true}),
+        "session_list",
+        serde_json::json!({"node_ref":"local","instance_ref":"codex-qa","scope":"all","archived":true}),
     );
     assert!(
         archived["sessions"]
@@ -4367,14 +4627,14 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "launch_codex_cloud"),
+            .any(|tool| tool["name"] == "session_create_cloud"),
         "{listing}"
     );
     let listed = send(
         2,
         "tools/call",
         json!({
-            "_meta":meta, "name":"list_codex_cloud_accounts", "arguments":{}
+            "_meta":meta, "name":"account_list", "arguments":{}
         }),
     );
     assert_eq!(
@@ -4395,7 +4655,7 @@ printf '{"ok":true,"session_id":"session_fixture"}\n'
             id,
             "tools/call",
             json!({
-                "_meta":meta, "name":"launch_codex_cloud", "arguments":arguments
+                "_meta":meta, "name":"session_create_cloud", "arguments":arguments
             }),
         )
     };

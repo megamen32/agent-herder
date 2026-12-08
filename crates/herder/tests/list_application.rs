@@ -149,7 +149,7 @@ async fn authorized_mcp_list_preserves_coverage_and_cursor_is_private_and_stable
             .unwrap();
         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
     }
-    let first = wire(&mut write, &mut lines, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list"}}})).await;
+    let first = wire(&mut write, &mut lines, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_list","arguments":{}}})).await;
     let content = &first["result"]["structuredContent"];
     assert_eq!(content["sessions"][0]["session_ref"], "session-a");
     assert_eq!(content["sources"].as_array().unwrap().len(), 4);
@@ -174,7 +174,7 @@ async fn authorized_mcp_list_preserves_coverage_and_cursor_is_private_and_stable
         .await
         .unwrap();
     assert_eq!(wrong.structured_content.unwrap()["code"], "invalid_cursor");
-    let second = wire(&mut write, &mut lines, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"sessions","arguments":{"action":"list","cursor":cursor}}})).await;
+    let second = wire(&mut write, &mut lines, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"session_list","arguments":{"cursor":cursor}}})).await;
     let content2 = &second["result"]["structuredContent"];
     assert_eq!(content2["sessions"][0]["session_ref"], "session-b");
     assert_eq!(content2["sources"], content["sources"]);
@@ -485,7 +485,7 @@ async fn native_opencode_reader_reaches_list_application_over_mcp() {
     });
     let (read, mut write) = tokio::io::split(client_io);
     let mut lines = BufReader::new(read).lines();
-    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"sessions","arguments":{"action":"list"}}});
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},"name":"session_list","arguments":{}}});
     write
         .write_all(format!("{request}\n").as_bytes())
         .await

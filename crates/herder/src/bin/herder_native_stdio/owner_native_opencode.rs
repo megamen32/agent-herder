@@ -14,7 +14,6 @@ use herder::{
         read::{OpenCodeSessionMessages, OpenCodeSessionReader},
     },
     application::automation_jobs::JobRegistry,
-    workflows::WorkflowApplication,
     application::{
         delivery_keys::DeliveryKeyRegistry,
         process_bindings::ProcessRuntimeConfig,
@@ -56,6 +55,7 @@ use herder::{
         catalog,
         transport::{ApplicationFuture, ApplicationPort},
     },
+    workflows::WorkflowApplication,
 };
 use serde_json::json;
 use std::{
@@ -106,7 +106,10 @@ impl BoundedNativeHandoff for NativeControl {
         // Scoped delivery invokes this synchronous handoff inside its snapshot runtime.
         // The gate has already checked the durable wait or canonical key binding.
         if key.0.starts_with(WAIT_WAKE_PREFIX) || DeliveryKeyRegistry::applies(&key.0) {
-            return thread_block_on(self.control.submit_automatic_continuation(plan, message, key));
+            return thread_block_on(
+                self.control
+                    .submit_automatic_continuation(plan, message, key),
+            );
         }
         thread_block_on(self.control.submit(plan, message, key))
     }
@@ -385,7 +388,10 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         &self,
     ) -> Option<herder::application::scoped_stop::wait_automation::ContinuationCheck<'_>> {
         Some(Box::pin(async {
-            self.recovery.connection().read_api().await
+            self.recovery
+                .connection()
+                .read_api()
+                .await
                 .map(|api| api.has_synthetic_queue)
                 .map_err(|_| "automatic_continuation_unavailable")
         }))
@@ -821,9 +827,9 @@ pub async fn build(
     ));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(
-        WorkflowApplication::workflow_jobs_path(&policy.db),
-    )?);
+    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
+        &policy.db,
+    ))?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -884,12 +890,21 @@ pub async fn build(
         policy,
         instance,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
     })
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
-    let binding = build(opened, registry.clone()).await?;
+    let fallback = opened.clone();
+    let binding = match build(opened, registry.clone()).await {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("owner adapter startup unavailable cause={reason}");
+            super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
+    };
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await

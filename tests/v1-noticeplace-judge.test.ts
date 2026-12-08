@@ -18,7 +18,7 @@ async function fixture(mode: "success" | "malformed" | "unknown", createEnvelope
   const jobs = new HerderJobRegistry(new HerderEventBus(), { persistencePath: join(dir, "jobs.json") });
   let taskReads = 0;
   const call = vi.fn(async (name: string, args: Record<string, unknown>) => {
-    if (name === "create") {
+    if (name === "session_create") {
       if (mode === "unknown") throw Error("create response lost after admission");
       return { structuredContent: { [createEnvelope]: "own-task" } };
     }
@@ -29,19 +29,19 @@ async function fixture(mode: "success" | "malformed" | "unknown", createEnvelope
         create: { effect: "confirmed", session_ref: "judge-own-ref" }, prompt: { outcome: "confirmed" },
       } } });
     }
-    if (name === "sessions") return { structuredContent: { sessions: [{
+    if (name === "session_list") return { structuredContent: { sessions: [{
       session_ref: "judge-own-ref",
       address: { instance: { instance_id: "opencode-noticeplace-local" }, native_session_id: "ses_judge" },
       native: { id: "ses_judge", harness: "opencode", status: "idle" },
     }] } };
-    if (name === "session" && args.action === "messages") {
+    if (name === "session_messages") {
       const text = replyText ?? (mode === "malformed" ? '{"kind":"continue","nextGoal":42}' : '{"kind":"continue","nextGoal":"Проверь результат"}');
       return { structuredContent: { session_ref: "judge-own-ref", page: { messages: [
         { role: "user", text: "ignored user JSON" },
         { id: "judge-answer", role: "assistant", phase: "stop", text, parts: [{ type: "text", text }] },
       ] } } };
     }
-    if (name === "session" && args.action === "archive") {
+    if (name === "session_archive") {
       expect(args.session_ref).toBe("judge-own-ref"); return { structuredContent: { archived: true } };
     }
     throw Error("unexpected native call");
@@ -56,7 +56,7 @@ async function streamingFixture(completion: "complete" | "running" | "unknown") 
   const ordinary = f.call.getMockImplementation()!;
   let messageReads = 0;
   f.call.mockImplementation(async (name, args) => {
-    if (name === "sessions") return { structuredContent: { sessions: [{
+    if (name === "session_list") return { structuredContent: { sessions: [{
       session_ref: "judge-own-ref",
       address: { instance: { instance_id: "opencode-noticeplace-local" }, native_session_id: "ses_judge" },
       native: completion === "unknown" ? null : {
@@ -64,7 +64,7 @@ async function streamingFixture(completion: "complete" | "running" | "unknown") 
         status: completion === "complete" && messageReads >= 3 ? "idle" : "running",
       },
     }] } };
-    if (name === "session" && args.action === "messages") {
+    if (name === "session_messages") {
       messageReads++;
       const final = completion !== "complete" || messageReads >= 3;
       const verdict = '{"kind":"done","summary":"Проверено"}';
@@ -87,8 +87,8 @@ describe("NoticePlace native subscription judge", () => {
     const f = await streamingFixture("complete");
     expect(await f.judge.decide(input)).toEqual({ kind: "done", summary: "Проверено" });
     expect(f.messageReads()).toBeGreaterThanOrEqual(3);
-    expect(f.call.mock.calls.filter(([name]) => name === "create")).toHaveLength(1);
-    expect(f.call.mock.calls.filter(([name, args]) => name === "session" && args.action === "archive")).toHaveLength(1);
+    expect(f.call.mock.calls.filter(([name]) => name === "session_create")).toHaveLength(1);
+    expect(f.call.mock.calls.filter(([name, args]) => name === "session_archive")).toHaveLength(1);
     expect(f.call.mock.calls.some(([name]) => /automation|deliver|resume/.test(name))).toBe(false);
   });
   it("retains the same admitted judge without archive or replay when native completion stays running or unknown", async () => {
@@ -97,36 +97,36 @@ describe("NoticePlace native subscription judge", () => {
       await expect(f.judge.decide(input)).rejects.toThrow("native_judge_failed_or_unknown");
       await vi.waitFor(() => expect(f.options.jobs.list()[0]?.state).toBe("failed"));
       const retained = f.options.jobs.list()[0]!;
-      expect(f.call.mock.calls.filter(([name, args]) => name === "session" && args.action === "archive")).toHaveLength(0);
+      expect(f.call.mock.calls.filter(([name, args]) => name === "session_archive")).toHaveLength(0);
       expect(retained.error).toContain("own-task");
       expect(retained.error).toContain("judge-own-ref");
       await expect(f.judge.decide(input)).rejects.toThrow("native_judge_failed_or_unknown");
-      expect(f.call.mock.calls.filter(([name]) => name === "create")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(([name]) => name === "session_create")).toHaveLength(1);
     }
   });
   it("creates one bounded ordinary prompt, validates exact assistant JSON, archives its own session", async () => {
     for (const envelope of ["task_ref", "taskId", "_herder_create_task"]) {
       const f = await fixture("success", envelope);
       expect(await f.judge.decide(input)).toEqual({ kind: "continue", nextGoal: "Проверь результат" });
-      const created = f.call.mock.calls.find(([name]) => name === "create")![1];
-      expect(created).toMatchObject({ action: "create", instance_ref: "opencode-noticeplace-local", request_key: expect.stringMatching(/^notice-native-judge:/) });
+      const created = f.call.mock.calls.find(([name]) => name === "session_create")![1];
+      expect(created).toMatchObject({ instance_ref: "opencode-noticeplace-local", request_key: expect.stringMatching(/^notice-native-judge:/) });
       expect(String(created.prompt)).toContain("Choose exactly one kind");
       expect(String(created.prompt).length).toBeLessThanOrEqual(24_000);
-      expect(f.call.mock.calls.filter(([name]) => name === "create")).toHaveLength(1);
-      expect(f.call.mock.calls.filter(([name, args]) => name === "session" && args.action === "archive")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(([name]) => name === "session_create")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(([name, args]) => name === "session_archive")).toHaveLength(1);
       expect(f.call.mock.calls.some(([name]) => /automation|deliver|resume/.test(name))).toBe(false);
       const restarted = createNoticePlaceNativeJudge({ ...f.options, jobs: new HerderJobRegistry(new HerderEventBus(), { persistencePath: join(f.dir, "jobs.json") }) });
       expect(await restarted.decide(input)).toEqual({ kind: "continue", nextGoal: "Проверь результат" });
-      expect(f.call.mock.calls.filter(([name]) => name === "create")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(([name]) => name === "session_create")).toHaveLength(1);
     }
   });
   it("rejects malformed decision with the existing validator and archives only the confirmed judge", async () => {
     for (const reply of ['not JSON at all', '{"kind":"continue","nextGoal":42}']) {
       const f = await fixture("malformed", "_herder_create_task", reply);
       await expect(f.judge.decide(input)).rejects.toThrow("native_judge_failed_or_unknown");
-      expect(f.call.mock.calls.filter(([name, args]) => name === "session" && args.action === "archive")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(([name, args]) => name === "session_archive")).toHaveLength(1);
       await expect(f.judge.decide(input)).rejects.toThrow("native_judge_failed_or_unknown");
-      expect(f.call.mock.calls.filter(([name]) => name === "create")).toHaveLength(1);
+      expect(f.call.mock.calls.filter(([name]) => name === "session_create")).toHaveLength(1);
     }
   });
   it("pins unknown create durably and never repeats it across caller/factory restart", async () => {
@@ -137,6 +137,6 @@ describe("NoticePlace native subscription judge", () => {
     // The same native event/revision with changed metadata conflicts instead of minting another create key.
     await expect(restarted.decide({ ...input, remainingContinuations: 1 })).rejects.toThrow();
     expect(f.call).toHaveBeenCalledTimes(1);
-    expect(f.call.mock.calls[0]![0]).toBe("create");
+    expect(f.call.mock.calls[0]![0]).toBe("session_create");
   });
 });
