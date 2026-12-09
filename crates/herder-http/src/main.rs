@@ -60,6 +60,12 @@ fn main() -> Result<(), &'static str> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.len() == 2 && raw_args[1] == "--named-lease" {
+        let request: herder::application::lease_queue::CompatibilityRequest =
+            serde_json::from_reader(std::io::stdin().lock())?;
+        println!("{}", herder::application::lease_queue::compatibility(request));
+        return Ok(());
+    }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let mut args = raw_args.iter().skip(1);
     let (mut config, mut web, mut insecure) = (None, None, false);

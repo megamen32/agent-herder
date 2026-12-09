@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import threading
@@ -10,9 +11,10 @@ import uuid
 
 
 class ResourceLease:
-    def __init__(self, resource: str, bridge: str, *, ttl: int = 300):
+    def __init__(self, resource: str, bridge: str, *, digest: str, ttl: int = 300):
         self.resource = resource
         self.bridge = bridge
+        self.digest = digest
         self.ttl = ttl
         self.session = f"agent-herder-rollout:{uuid.uuid4().hex}"
         self.queue_id = f"rollout-{uuid.uuid4().hex}"
@@ -20,9 +22,12 @@ class ResourceLease:
         self._failure: RuntimeError | None = None
 
     def _call(self, action: str) -> dict:
+        with open(self.bridge, "rb") as binary:
+            if hashlib.sha256(binary.read()).hexdigest() != self.digest:
+                raise RuntimeError("lease_client_digest_mismatch")
         request = {"resource": self.resource, "action": action, "session": self.session,
                    "ttl": self.ttl, "now": int(time.time()), "id": self.queue_id}
-        result = subprocess.run([self.bridge, "--advisory-queue"], input=json.dumps(request),
+        result = subprocess.run([self.bridge, "--named-lease"], input=json.dumps(request),
                                 text=True, capture_output=True, check=False,
                                 timeout=max(1, self.ttl // 2))
         if result.returncode or not result.stdout.strip():

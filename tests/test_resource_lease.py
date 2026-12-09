@@ -7,7 +7,22 @@ from deploy.fleet.resource_lease import ResourceLease
 
 
 class ResourceLeaseTests(unittest.TestCase):
+    def test_digest_change_refuses_subprocess(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "herder-http"
+            binary.write_bytes(b"not-the-approved-binary")
+            with patch("deploy.fleet.resource_lease.subprocess.run") as call:
+                with self.assertRaisesRegex(RuntimeError, "lease_client_digest_mismatch"):
+                    with ResourceLease("agent-herder.service", str(binary), digest="0" * 64):
+                        pass
+                call.assert_not_called()
+
     def test_lease_uses_unique_identity_and_heartbeats(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
         calls = []
 
         def bridge(command, **kwargs):
@@ -17,9 +32,12 @@ class ResourceLeaseTests(unittest.TestCase):
                 return type("Result", (), {"returncode": 1, "stdout": ""})()
             return type("Result", (), {"returncode": 0, "stdout": '{"status":"granted"}'})()
 
-        with patch("deploy.fleet.resource_lease.subprocess.run", side_effect=bridge):
-            with ResourceLease("agent-herder.service", "/bridge", ttl=3):
-                time.sleep(1.1)
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "herder-http"
+            binary.write_bytes(b"fixture")
+            with patch("deploy.fleet.resource_lease.subprocess.run", side_effect=bridge):
+                with ResourceLease("agent-herder.service", str(binary), digest=hashlib.sha256(b"fixture").hexdigest(), ttl=3):
+                    time.sleep(1.1)
 
         actions = [call["action"] for call in calls]
         self.assertEqual(actions[0], "acquire")
@@ -28,6 +46,19 @@ class ResourceLeaseTests(unittest.TestCase):
         self.assertNotEqual(calls[0]["session"], f"agent-herder-rollout:{__import__('os').getpid()}")
         self.assertEqual(calls[0]["session"], calls[-1]["session"])
         self.assertEqual(calls[0]["id"], calls[-1]["id"])
+
+    def test_competing_lease_is_rejected(self):
+        import hashlib
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "herder-http"
+            binary.write_bytes(b"fixture")
+            result = type("Result", (), {"returncode": 0, "stdout": '{"status":"queued"}'})()
+            with patch("deploy.fleet.resource_lease.subprocess.run", return_value=result):
+                with self.assertRaisesRegex(RuntimeError, "resource_busy"):
+                    with ResourceLease("agent-herder.service", str(binary), digest=hashlib.sha256(b"fixture").hexdigest()):
+                        pass
 
 
 if __name__ == "__main__":
