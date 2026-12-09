@@ -13,6 +13,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{net::SocketAddr, sync::Arc};
 
+use crate::auth_trace::{self, RequestId};
+
 #[derive(Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Config {
@@ -28,6 +30,17 @@ pub enum Config {
         issuer: String,
         resource: String,
     },
+}
+
+impl Config {
+    pub fn mode(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ForwardAuth { .. } => "forward",
+            Self::Oidc(_) => "oidc",
+            Self::OAuth { .. } => "oauth",
+        }
+    }
 }
 enum Gate {
     Forward {
@@ -147,10 +160,12 @@ fn single<'a>(headers: &'a axum::http::HeaderMap, name: &HeaderName) -> Option<&
     values.next().is_none().then_some(first)
 }
 async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> Response {
-    if matches!(gate.as_ref(), Gate::Opaque { .. }) && request.uri().path() != "/mcp" {
+    let mcp = request.uri().path() == "/mcp";
+    if matches!(gate.as_ref(), Gate::Opaque { .. }) && !mcp {
         return next.run(request).await;
     }
-    let status = match gate.as_ref() {
+    let request_id = mcp.then(|| RequestId::from_request(&request));
+    let (status, reason, client) = match gate.as_ref() {
         Gate::Forward {
             header,
             identity,
@@ -161,12 +176,14 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
                 .get::<ConnectInfo<SocketAddr>>()
                 .is_some_and(|peer| proxies.iter().any(|net| net.contains(&peer.0.ip())));
             if !trusted {
-                Some(StatusCode::FORBIDDEN)
+                (Some(StatusCode::FORBIDDEN), "trusted_proxy_rejected", None)
             } else {
                 match single(request.headers(), header) {
-                    None => Some(StatusCode::UNAUTHORIZED),
-                    Some(v) if v != identity => Some(StatusCode::FORBIDDEN),
-                    _ => None,
+                    None => (Some(StatusCode::UNAUTHORIZED), "identity_missing", None),
+                    Some(v) if v != identity => {
+                        (Some(StatusCode::FORBIDDEN), "identity_mismatch", None)
+                    }
+                    _ => (None, "auth_accepted", None),
                 }
             }
         }
@@ -179,11 +196,15 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
                 });
             match token {
                 Some((_, t)) => match verifier.verify(t).await {
-                    Ok(true) => None,
-                    Ok(false) => Some(StatusCode::FORBIDDEN),
-                    Err(()) => Some(StatusCode::UNAUTHORIZED),
+                    Ok(true) => (None, "auth_accepted", None),
+                    Ok(false) => (Some(StatusCode::FORBIDDEN), "bearer_rejected", None),
+                    Err(()) => (Some(StatusCode::UNAUTHORIZED), "verifier_unavailable", None),
                 },
-                None => Some(StatusCode::UNAUTHORIZED),
+                None => (
+                    Some(StatusCode::UNAUTHORIZED),
+                    bearer_reason(request.headers()),
+                    None,
+                ),
             }
         }
         Gate::Opaque { oauth, .. } => {
@@ -195,12 +216,33 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
                 })
                 .map(|(_, token)| token);
             match token {
-                Some(token) if oauth.verify_access_token(token).await => None,
-                _ => Some(StatusCode::UNAUTHORIZED),
+                Some(token) => match oauth.verify_access_token(token).await {
+                    Ok(Some(client)) => (None, "auth_accepted", Some(client)),
+                    Ok(None) => (
+                        Some(StatusCode::UNAUTHORIZED),
+                        if auth_trace::looks_like_placeholder(token) {
+                            "placeholder_credential"
+                        } else {
+                            "bearer_rejected"
+                        },
+                        None,
+                    ),
+                    Err(reason) => (Some(StatusCode::UNAUTHORIZED), reason, None),
+                },
+                None => (
+                    Some(StatusCode::UNAUTHORIZED),
+                    bearer_reason(request.headers()),
+                    None,
+                ),
             }
         }
     };
-    if let Some(status) = status {
+    let mode = match gate.as_ref() {
+        Gate::Opaque { .. } => "oauth",
+        Gate::Bearer { .. } => "oidc",
+        Gate::Forward { .. } => "forward",
+    };
+    let response = if let Some(status) = status {
         let code = if status == StatusCode::FORBIDDEN {
             "forbidden"
         } else {
@@ -212,7 +254,27 @@ async fn check(State(gate): State<Arc<Gate>>, request: Request, next: Next) -> R
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, challenge.clone());
         }
-        return response;
+        response
+    } else {
+        next.run(request).await
+    };
+    match request_id {
+        Some(id) => id.respond(
+            mode,
+            ("mcp_entry", "/mcp"),
+            reason,
+            client.as_deref(),
+            response,
+        ),
+        None => response,
     }
-    next.run(request).await
+}
+
+/// Tell a missing credential from a malformed one without recording either.
+fn bearer_reason(headers: &axum::http::HeaderMap) -> &'static str {
+    if headers.contains_key(header::AUTHORIZATION) {
+        "malformed_authorization"
+    } else {
+        "missing_bearer"
+    }
 }

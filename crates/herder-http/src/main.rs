@@ -9,6 +9,7 @@ use axum::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::local_owner;
 mod access;
+mod auth_trace;
 mod hooks;
 mod oauth;
 mod oidc;
@@ -258,6 +259,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let auth_mode = cfg.mode();
     let protect = access::prepare(cfg, address, insecure, oauth.clone())?;
     let host = origin
         .split_once("://")
@@ -368,9 +370,32 @@ async fn serve_http<H: ServerHandler + 'static>(
                             ),
                         );
                     }
-                    next.run(request).await
+                    let trace = (auth_mode == "none" && request.uri().path() == "/mcp")
+                        .then(|| auth_trace::RequestId::from_request(&request));
+                    let response = next.run(request).await;
+                    match trace {
+                        Some(id) => id.respond(
+                            auth_mode,
+                            ("mcp_entry", "/mcp"),
+                            "auth_not_required",
+                            None,
+                            response,
+                        ),
+                        None => response,
+                    }
                 } else {
-                    StatusCode::FORBIDDEN.into_response()
+                    let response = StatusCode::FORBIDDEN.into_response();
+                    if request.uri().path() == "/mcp" {
+                        auth_trace::RequestId::from_request(&request).respond(
+                            auth_mode,
+                            ("mcp_entry", "/mcp"),
+                            "host_or_origin_rejected",
+                            None,
+                            response,
+                        )
+                    } else {
+                        response
+                    }
                 }
             }
         }));
@@ -380,7 +405,8 @@ async fn serve_http<H: ServerHandler + 'static>(
             server,
             github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
                 .map(PathBuf::from),
-        }));
+        }))
+        .layer(middleware::from_fn(auth_trace::request_id));
     eprintln!("herder-http: listening on {address}");
     axum::serve(
         listener,
