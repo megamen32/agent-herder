@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError, NormalizedMessage};
 use crate::adapters::browser::{
@@ -215,29 +215,37 @@ impl ChatGptReader {
     pub(crate) async fn first_send_route(
         &mut self,
         ticket: &str,
+        deadline: Instant,
     ) -> Result<Option<String>, ChatGptReadError> {
-        for attempt in 0..30 {
-            if attempt != 0 {
-                sleep(Duration::from_millis(200 * attempt)).await;
-            }
-            let value = self
-                .native("witness", json!({"id": Value::Null, "ticket": ticket}))
-                .await?;
-            match value {
-                Value::Null => {}
-                Value::Object(object) => {
-                    return object
-                        .get("route")
-                        .and_then(Value::as_str)
-                        .filter(|id| native_id(id))
-                        .map(str::to_owned)
-                        .map(Some)
-                        .ok_or(ChatGptReadError::InvalidResponse);
-                }
-                _ => return Err(ChatGptReadError::InvalidResponse),
-            }
+        if Instant::now() >= deadline {
+            return Ok(None);
         }
-        Ok(None)
+        timeout_at(deadline, async {
+            for attempt in 0..30 {
+                if attempt != 0 {
+                    sleep(Duration::from_millis(200 * attempt)).await;
+                }
+                let value = self
+                    .native("witness", json!({"id": Value::Null, "ticket": ticket}))
+                    .await?;
+                match value {
+                    Value::Null => {}
+                    Value::Object(object) => {
+                        return object
+                            .get("route")
+                            .and_then(Value::as_str)
+                            .filter(|id| native_id(id))
+                            .map(str::to_owned)
+                            .map(Some)
+                            .ok_or(ChatGptReadError::InvalidResponse);
+                    }
+                    _ => return Err(ChatGptReadError::InvalidResponse),
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .unwrap_or(Ok(None))
     }
 
     pub async fn read_attachment(

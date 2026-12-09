@@ -18,6 +18,8 @@ pub use crate::domain::attachment::{
 };
 use std::{collections::BTreeMap, ffi::OsString, path::PathBuf, sync::Arc};
 
+pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// After a possibly accepted click only a provider receipt can settle delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {

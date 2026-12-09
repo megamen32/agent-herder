@@ -950,6 +950,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_first_send_witness_stops_within_remaining_rpc_budget() {
+        let (endpoint, server) = fake_page_that_stalls().await;
+        let connection = CdpConnection::connect_page_with_timeout(
+            &endpoint,
+            fake_identity(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut reader = ChatGptReader::from_extension(
+            PageConnection::Direct(connection),
+            &"a".repeat(64),
+            true,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let route = tokio::time::timeout(
+            Duration::from_secs(1),
+            reader.first_send_route("ticket", deadline),
+        )
+        .await
+        .expect("witness exceeded the remaining budget")
+        .unwrap();
+        assert_eq!(route, None);
+        drop(reader);
+        assert!(
+            server
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request["method"] == "Runtime.evaluate")
+        );
+    }
+
+    #[tokio::test]
     async fn cdp_timeout_is_bound_to_one_request_id_and_is_not_retried() {
         let (endpoint, server) = fake_page_that_stalls().await;
         let mut connection = CdpConnection::connect_page_with_timeout(
