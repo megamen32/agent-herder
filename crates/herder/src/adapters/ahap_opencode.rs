@@ -285,7 +285,7 @@ impl AhapOpenCode {
         matches!(self.policy.harness.as_str(), "chatgpt" | "deepseek" | "zai")
             && matches!(
                 self.capabilities()["nativeProtocol"].as_str(),
-                Some("direct-cdp" | "herder-extension")
+                Some("direct-cdp" | "herder-extension" | "bezbrowser")
             )
     }
 
