@@ -1,0 +1,293 @@
+import * as React from "react";
+import {
+  createWorkflowClient,
+  type WorkflowAutomation,
+  type WorkflowClient,
+  type WorkflowDefinition,
+  type WorkflowExecution,
+  type WorkflowOverview,
+  type WorkflowRunStatus,
+  type WorkflowStep,
+} from "./workflow-api.js";
+import { declaredSteps } from "./workflow-inspection.js";
+import "./workflow-screen.css";
+
+type WorkflowSection = "definitions" | "automations" | "executions" | "active";
+
+const EMPTY_OVERVIEW: WorkflowOverview = { definitions: [], automations: [], executions: [], activeRuns: [] };
+const NEW_WORKFLOW_SOURCE = `export async function main(args: unknown) {
+  phase("Start");
+  log("Workflow started", args);
+}
+`;
+
+const sectionLabels: Record<WorkflowSection, string> = {
+  definitions: "Определения",
+  automations: "Автоматизации",
+  executions: "История запусков",
+  active: "Активные запуски",
+};
+
+const statusLabel: Record<WorkflowRunStatus, string> = {
+  queued: "В очереди",
+  running: "Работает",
+  waiting: "Ждёт",
+  completed: "Завершён",
+  failed: "Ошибка",
+  cancelled: "Отменён",
+};
+
+const formatDate = (value?: string): string => {
+  if (!value) return "—";
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString() : value;
+};
+
+const duration = (execution?: WorkflowExecution): string => {
+  if (!execution) return "—";
+  const start = Date.parse(execution.startedAt);
+  const finish = Date.parse(execution.finishedAt || "");
+  if (!Number.isFinite(start) || !Number.isFinite(finish)) return execution.finishedAt ? "—" : "выполняется";
+  const seconds = Math.max(0, Math.round((finish - start) / 1000));
+  return seconds < 60 ? `${seconds} с` : `${Math.floor(seconds / 60)} мин ${seconds % 60} с`;
+};
+
+const stepLabel = (step: WorkflowStep): string => ({
+  trigger: "Триггер",
+  phase: "Фаза",
+  agent: "Агент",
+  branch: "Ветка",
+  wait: "Ожидание",
+  retry: "Повтор",
+  receipt: "Квитанция",
+  code: "Код",
+}[step.kind]);
+
+function StepOutline({ title, steps, actual }: { title: string; steps: WorkflowStep[]; actual: boolean }) {
+  return <section className="workflow-step-group" aria-label={title}>
+    <div className="workflow-step-heading"><h4>{title}</h4><small>{actual ? "Фактическая трасса" : "Объявлено в TypeScript"}</small></div>
+    {steps.length === 0
+      ? <p className="workflow-empty-inline">Шагов пока нет.</p>
+      : <ol className="workflow-graph" data-trace={actual ? "actual" : "declared"}>{steps.map((step) => <li className={`workflow-node workflow-node-${step.status}`} key={step.id}>
+        <span className={`workflow-node-kind workflow-kind-${step.kind}`}>{stepLabel(step)}</span>
+        <strong>{step.kind === "code" ? "Произвольный TypeScript" : step.label}</strong>
+        {step.kind === "code" && <small>{step.label}</small>}
+        <div className="workflow-node-state"><span>{step.status === "unknown" ? "Будет известно после запуска" : step.status}</span>{step.branch && <span>Ветка: {step.branch}</span>}</div>
+        {(step.startedAt || step.finishedAt) && <small>{formatDate(step.startedAt)} → {formatDate(step.finishedAt)}</small>}
+        {typeof step.retries === "number" && step.retries > 0 && <small>Повторы: {step.retries}</small>}
+        {step.receipt && <small>Квитанция: {step.receipt}</small>}
+        {step.session && <a className="workflow-session-link" href={step.session.url} target="_blank" rel="noreferrer">{step.session.label} ↗</a>}
+        {step.error && <p className="workflow-step-error">{step.error}</p>}
+      </li>)}</ol>}
+  </section>;
+}
+
+export function WorkflowInspection({ definition, execution }: { definition?: WorkflowDefinition; execution?: WorkflowExecution }) {
+  const declared = declaredSteps(definition);
+  return <aside className="workflow-inspection" aria-label="Инспекция workflow">
+    <header><div><span className="eyebrow">INSPECTION</span><h3>Граф только для чтения</h3></div>{execution && <span className={`workflow-status workflow-status-${execution.status}`}>{statusLabel[execution.status]}</span>}</header>
+    <p className="workflow-inspection-note">Граф строится из известных операций TypeScript и фактической трассы. Неизвестный код остаётся обычным шагом кода; менять workflow здесь нельзя.</p>
+    <StepOutline title="Объявленный поток" steps={declared} actual={false} />
+    <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual />
+    {execution?.error && <div className="workflow-run-error" role="alert">{execution.error}</div>}
+    <section className="workflow-state" aria-label="Состояние workflow только для чтения">
+      <div className="workflow-step-heading"><h4>Durable state</h4><small>Значения редактировать нельзя</small></div>
+      {!execution?.state.length
+        ? <p className="workflow-empty-inline">Сохранённых переменных в этом запуске нет.</p>
+        : <dl>{execution.state.map((variable) => <div key={variable.key}>
+          <dt><code>{variable.key}</code><strong>{variable.redactedValue}</strong></dt>
+          <dd>Ревизия {variable.revision} · {variable.lastWriter} · {formatDate(variable.lastWrittenAt)}</dd>
+        </div>)}</dl>}
+    </section>
+  </aside>;
+}
+
+function ExecutionRow({ execution, selected, onSelect }: { execution: WorkflowExecution; selected: boolean; onSelect: () => void }) {
+  return <button type="button" className={`workflow-run-row ${selected ? "selected" : ""}`} aria-pressed={selected} onClick={onSelect}>
+    <span className={`workflow-run-dot workflow-run-dot-${execution.status}`} aria-hidden="true" />
+    <span><strong>{execution.workflowName}</strong><small>{execution.trigger} · {formatDate(execution.startedAt)}</small></span>
+    <span><b>{statusLabel[execution.status]}</b><small>{duration(execution)}</small></span>
+  </button>;
+}
+
+function ResourceTriggerFacts({ automation }: { automation: WorkflowAutomation }) {
+  if (automation.trigger.kind !== "resource") return null;
+  const state = automation.trigger.resource;
+  return <dl className="workflow-resource-facts">
+    <div><dt>Режим</dt><dd>Режим: {state.mode}</dd></div>
+    <div><dt>Статус</dt><dd>Статус: {state.status}</dd></div>
+    <div><dt>Ожидания</dt><dd>Ожиданий вооружено: {state.armedWaits}</dd></div>
+    <div><dt>Подписка</dt><dd>Подписка: {state.subscriptionState}</dd></div>
+    {state.linkedRun && <div><dt>Запуск</dt><dd>Связанный запуск: {state.linkedRun.id} · {state.linkedRun.status}</dd></div>}
+  </dl>;
+}
+
+export interface WorkflowWorkspaceProps {
+  overview: WorkflowOverview;
+  definition?: WorkflowDefinition;
+  initialSection?: WorkflowSection;
+  selectedExecution?: WorkflowExecution;
+  draftName?: string;
+  draftSource?: string;
+  creating?: boolean;
+  busy?: boolean;
+  operationError?: string;
+  onSectionChange?: (section: WorkflowSection) => void;
+  onSelectDefinition?: (name: string) => void;
+  onDraftNameChange?: (name: string) => void;
+  onDraftSourceChange?: (source: string) => void;
+  onCreate?: () => void;
+  onSave?: () => void;
+  onDelete?: () => void;
+  onRun?: () => void;
+  onToggleAutomation?: (automation: WorkflowAutomation) => void;
+  onSelectExecution?: (execution: WorkflowExecution) => void;
+}
+
+export function WorkflowWorkspace({
+  overview,
+  definition,
+  initialSection = "definitions",
+  selectedExecution,
+  draftName,
+  draftSource,
+  creating = false,
+  busy = false,
+  operationError,
+  onSectionChange,
+  onSelectDefinition,
+  onDraftNameChange,
+  onDraftSourceChange,
+  onCreate,
+  onSave,
+  onDelete,
+  onRun,
+  onToggleAutomation,
+  onSelectExecution,
+}: WorkflowWorkspaceProps) {
+  const [localSection, setLocalSection] = React.useState<WorkflowSection>(initialSection);
+  const [localExecution, setLocalExecution] = React.useState<WorkflowExecution | undefined>(selectedExecution ?? overview.activeRuns[0] ?? overview.executions[0]);
+  React.useEffect(() => { if (selectedExecution) setLocalExecution(selectedExecution); }, [selectedExecution]);
+  const section = localSection;
+  const chooseSection = (next: WorkflowSection) => { setLocalSection(next); onSectionChange?.(next); };
+  const chooseExecution = (execution: WorkflowExecution) => { setLocalExecution(execution); onSelectExecution?.(execution); };
+  const inspectedExecution = localExecution ?? overview.activeRuns[0] ?? overview.executions[0];
+  const source = draftSource ?? definition?.source ?? "";
+  const name = draftName ?? definition?.name ?? "";
+
+  return <div className="workflow-page">
+    <header className="workflow-hero">
+      <div><span className="eyebrow">CODE-FIRST AUTOMATION</span><h2>Workflows</h2><p>TypeScript — единственный редактор. Запуски, триггеры и трасса отделены от исходного кода.</p></div>
+      <div className="workflow-summary" aria-label="Сводка workflows">
+        <span><b>{overview.definitions.length}</b> определений</span>
+        <span><b>{overview.automations.filter((item) => item.enabled).length}</b> автоматизаций включено</span>
+        <span><b>{overview.activeRuns.length}</b> активных запусков</span>
+      </div>
+    </header>
+
+    <nav className="workflow-tabs" role="tablist" aria-label="Разделы workflows">{(Object.keys(sectionLabels) as WorkflowSection[]).map((id) => <button type="button" role="tab" aria-selected={section === id} key={id} onClick={() => chooseSection(id)}>{sectionLabels[id]}<span>{id === "definitions" ? overview.definitions.length : id === "automations" ? overview.automations.length : id === "executions" ? overview.executions.length : overview.activeRuns.length}</span></button>)}</nav>
+    {operationError && <div className="workflow-operation-error" role="alert">{operationError}</div>}
+
+    {section === "definitions" && <div className="workflow-definition-layout">
+      <aside className="workflow-definition-list" aria-label="Сохранённые определения">
+        <div className="workflow-panel-heading"><div><span className="eyebrow">DEFINITIONS</span><h3>Сохранённый код</h3></div><button type="button" className="primary-button" onClick={onCreate}>Создать</button></div>
+        {overview.definitions.length === 0
+          ? <div className="workflow-empty"><strong>Workflow definitions have not been saved yet.</strong><span>Создайте первый TypeScript workflow.</span></div>
+          : <div className="workflow-definition-items">{overview.definitions.map((item) => <button type="button" className={definition?.name === item.name && !creating ? "selected" : ""} aria-pressed={definition?.name === item.name && !creating} key={item.name} onClick={() => onSelectDefinition?.(item.name)}><strong>{item.name}</strong><small>Ревизия {item.revision} · {formatDate(item.updatedAt)}</small></button>)}</div>}
+      </aside>
+      <section className="workflow-editor" aria-label="Редактор TypeScript workflow">
+        <div className="workflow-panel-heading"><div><span className="eyebrow">TYPESCRIPT</span><h3>{creating ? "Новое определение" : definition?.name || "Выберите определение"}</h3></div><span className="workflow-readonly-badge">CODE IS SOURCE</span></div>
+        <label className="workflow-name-field">Имя<input value={name} disabled={!creating || busy} onChange={(event) => onDraftNameChange?.(event.target.value)} placeholder="review-release" /></label>
+        <label className="workflow-code-field"><span>Код workflow</span><textarea spellCheck={false} aria-label="Код workflow на TypeScript" value={source} disabled={(!definition && !creating) || busy} onChange={(event) => onDraftSourceChange?.(event.target.value)} /></label>
+        <div className="workflow-editor-actions"><button type="button" className="primary-button" disabled={busy || !name.trim() || !source.trim()} onClick={onSave}>{busy ? "Сохраняю…" : "Сохранить"}</button><button type="button" className="quiet-button" disabled={busy || creating || !definition} onClick={onRun}>Запустить вручную</button><button type="button" className="danger-button" disabled={busy || creating || !definition} onClick={onDelete}>Удалить</button></div>
+      </section>
+      <WorkflowInspection definition={definition} execution={inspectedExecution?.workflowName === definition?.name ? inspectedExecution : undefined} />
+    </div>}
+
+    {section === "automations" && <section className="workflow-section-panel" aria-label="Автоматизации триггеров">
+      <div className="workflow-section-heading"><div><span className="eyebrow">TRIGGER AUTOMATIONS</span><h3>Автоматизации</h3></div><p>Триггеры объявляются в TypeScript. Здесь можно только включить или выключить сохранённую автоматизацию.</p></div>
+      {overview.automations.length === 0 ? <div className="workflow-empty"><strong>Автоматизаций нет</strong><span>Они появятся после сохранения определения с триггером.</span></div> : <div className="workflow-automation-grid">{overview.automations.map((automation) => <article className={`workflow-automation ${automation.enabled ? "enabled" : "disabled"}`} key={automation.id}>
+        <header><div><span>{automation.trigger.kind === "resource" ? "Ресурс" : automation.trigger.kind}</span><h4>{automation.trigger.kind === "resource" ? `Ресурс · ${automation.trigger.label}` : automation.trigger.label}</h4></div><button type="button" role="switch" aria-checked={automation.enabled} aria-label={`${automation.enabled ? "Выключить" : "Включить"} ${automation.workflowName}`} disabled={busy} onClick={() => onToggleAutomation?.(automation)}><span /></button></header>
+        <p><strong>{automation.workflowName}</strong><span>{automation.enabled ? "Включена" : "Выключена"} · ревизия {automation.revision}</span></p>
+        <ResourceTriggerFacts automation={automation} />
+        <footer><span>Обновлено {formatDate(automation.updatedAt)}</span>{automation.nextRunAt && <span>Следующий запуск {formatDate(automation.nextRunAt)}</span>}</footer>
+      </article>)}</div>}
+    </section>}
+
+    {section === "executions" && <div className="workflow-runs-layout">
+      <section className="workflow-run-list" aria-label="История запусков"><div className="workflow-section-heading"><div><span className="eyebrow">EXECUTIONS / HISTORY</span><h3>История запусков</h3></div><p>Конкретные выполнения с фактической трассой, квитанциями и ошибками.</p></div>
+        {overview.executions.length === 0 ? <div className="workflow-empty"><strong>История пуста</strong><span>Запустите определение вручную или включите триггер.</span></div> : overview.executions.map((execution) => <ExecutionRow execution={execution} selected={inspectedExecution?.id === execution.id} onSelect={() => chooseExecution(execution)} key={execution.id} />)}
+      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} />
+    </div>}
+
+    {section === "active" && <div className="workflow-runs-layout">
+      <section className="workflow-run-list" aria-label="Активные запуски"><div className="workflow-section-heading"><div><span className="eyebrow">ACTIVE RUNS</span><h3>Активные запуски</h3></div><p>Сейчас выполняются или ждут внешнего события.</p></div>
+        {overview.activeRuns.length === 0 ? <div className="workflow-empty"><strong>Активных запусков нет</strong><span>Завершённые запуски остаются в истории.</span></div> : overview.activeRuns.map((execution) => <ExecutionRow execution={execution} selected={inspectedExecution?.id === execution.id} onSelect={() => chooseExecution(execution)} key={execution.id} />)}
+      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} />
+    </div>}
+  </div>;
+}
+
+export function WorkflowScreen({ client = createWorkflowClient() }: { client?: WorkflowClient }) {
+  const [overview, setOverview] = React.useState<WorkflowOverview>(EMPTY_OVERVIEW);
+  const [definition, setDefinition] = React.useState<WorkflowDefinition>();
+  const [draftName, setDraftName] = React.useState("");
+  const [draftSource, setDraftSource] = React.useState("");
+  const [creating, setCreating] = React.useState(false);
+  const [loading, setLoading] = React.useState(true);
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const [operationError, setOperationError] = React.useState("");
+  const [selectedExecution, setSelectedExecution] = React.useState<WorkflowExecution>();
+
+  const openDefinition = React.useCallback(async (name: string) => {
+    const next = await client.getDefinition(name);
+    setDefinition(next); setDraftName(next.name); setDraftSource(next.source); setCreating(false);
+  }, [client]);
+  const load = React.useCallback(async () => {
+    setLoading(true); setError("");
+    try {
+      const next = await client.list();
+      setOverview(next);
+      setSelectedExecution((current) => current && [...next.activeRuns, ...next.executions].some((run) => run.id === current.id) ? current : next.activeRuns[0] ?? next.executions[0]);
+      const selectedName = definition?.name && next.definitions.some((item) => item.name === definition.name) ? definition.name : next.definitions[0]?.name;
+      if (selectedName) await openDefinition(selectedName); else { setDefinition(undefined); setDraftName(""); setDraftSource(""); }
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Не удалось загрузить workflows"); }
+    finally { setLoading(false); }
+  }, [client, definition?.name, openDefinition]);
+  React.useEffect(() => { void load(); }, []);
+
+  const operate = async (operation: () => Promise<void>) => {
+    setBusy(true); setOperationError("");
+    try { await operation(); }
+    catch (cause) { setOperationError(cause instanceof Error ? cause.message : "Операция не выполнена"); }
+    finally { setBusy(false); }
+  };
+  const save = () => operate(async () => {
+    const saved = creating
+      ? await client.createDefinition({ name: draftName.trim(), source: draftSource })
+      : await client.updateDefinition(definition!.name, { source: draftSource, expectedRevision: definition!.revision });
+    setDefinition(saved); setDraftName(saved.name); setDraftSource(saved.source); setCreating(false);
+    setOverview(await client.list());
+  });
+  const remove = () => {
+    if (!definition || !window.confirm(`Удалить workflow «${definition.name}»?`)) return;
+    void operate(async () => { await client.deleteDefinition(definition.name, definition.revision); setDefinition(undefined); setOverview(await client.list()); });
+  };
+  const run = () => {
+    if (!definition) return;
+    void operate(async () => { const execution = await client.run(definition.name, {}); setSelectedExecution(execution); setOverview(await client.list()); });
+  };
+  const toggleAutomation = (automation: WorkflowAutomation) => void operate(async () => {
+    await client.setAutomationEnabled(automation.id, { enabled: !automation.enabled, expectedRevision: automation.revision });
+    setOverview(await client.list());
+  });
+
+  if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю workflows…</div>;
+  if (error) return <div className="workflow-page-state workflow-page-error" role="alert"><strong>Не удалось открыть workflows</strong><span>{error}</span><button type="button" className="quiet-button" onClick={() => void load()}>Повторить</button></div>;
+  return <WorkflowWorkspace overview={overview} definition={definition} selectedExecution={selectedExecution} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError}
+    onSelectDefinition={(name) => { setOperationError(""); void openDefinition(name).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow")); }}
+    onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}
+    onCreate={() => { setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
+    onSave={() => void save()} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={setSelectedExecution} />;
+}
