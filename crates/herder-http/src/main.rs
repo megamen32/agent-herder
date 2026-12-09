@@ -405,6 +405,10 @@ async fn serve_http<H: ServerHandler + 'static>(
             server,
             github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
                 .map(PathBuf::from),
+            coderabbit: std::env::var_os("AGENT_HERDER_CODERABBIT_CONFIG_FILE")
+                .map(|path| hooks::CodeRabbit::open(&PathBuf::from(path)))
+                .transpose()?
+                .map(Arc::new),
         }))
         .layer(middleware::from_fn(auth_trace::request_id));
     eprintln!("herder-http: listening on {address}");

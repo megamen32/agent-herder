@@ -42,6 +42,59 @@ python3 tests/native/launch.py --scenario tool-call -- /usr/bin/python3 "$PWD/te
 This verifies the tool name, arguments, thread and turn IDs, the final native
 readback and exactly two fixture requests. It does not exercise Herder.
 
+## Native isolated repair worker
+
+On Linux, build the Rust library test executable (`cargo test --locked
+--manifest-path crates/herder/Cargo.toml --lib --no-run`) and pass its absolute
+path as `TEST_BIN`. Set `CODEX_ELF` to the installed native Codex ELF, not an
+account or shell wrapper. Run from the repository root:
+
+```sh
+python3 tests/native/launch.py --ro-bind "$CODEX_ELF" -- /usr/bin/env \
+  HERDER_ISOLATED_CODEX_ELF="$CODEX_ELF" GH_TOKEN=fixture-only GITHUB_TOKEN=fixture-only \
+  "$TEST_BIN" --exact adapters::codex::isolated_worker::tests::real_native_worker_is_confined_and_returns_patch_data \
+  --ignored --nocapture
+```
+
+The probe uses a real native shell and an isolated fake model. It confirms
+workspace/scratch writes, denied host and symlink writes, no shared Git/home
+reads or ambient GitHub environment, and exactly one expected patch change.
+It requires the launcher's fresh loopback network namespace and refuses a
+missing sandbox. The worker has no Git or GitHub publication interface. The
+trusted caller supplies the base tree and retains the verified repository, PR,
+branch, expected head and path policy outside the worker. The output is at most
+1 MiB of JSON: `[{"path":"src/file.rs","contents_base64":"..."}]` with explicit
+`null` for deletion. This matches the owner publisher's stdin contract; invoke
+that publisher outside the worker and check the paths against its trusted
+policy before committing anything.
+
+### Signed HTTP through the isolated publisher
+
+Build the debug `herder-http` and `herder-pr-worker` binaries with `cargo build
+--locked --manifest-path crates/herder-http/Cargo.toml --bins`. Use the
+`herder-pr-publish` test executable from `cargo test --locked --manifest-path
+crates/herder-http/Cargo.toml --bin herder-pr-publish --no-run`, the native
+Codex ELF, and `ahap-owner-bootstrap` from `deploy/fleet/owner-bootstrap`:
+
+The `pr-repair` model scenario is native-fixture-only; the general
+`scripts/test-model-server.py` intentionally does not expose it.
+
+```sh
+mkdir -p ~/.cache
+python3 tests/native/coderabbit_isolated.py "$HERDER_HTTP" "$HERDER_PR_WORKER" \
+  "$PUBLISHER_TEST_BIN" "$OWNER_BOOTSTRAP" "$CODEX_ELF"
+```
+
+The launcher can read its synthetic control files before it starts the worker;
+the worker's native shell call then proves those files and owner credentials
+are inaccessible before it creates a patch. The HTTP fixture uses separate lookup and
+publisher credentials, and runs the publisher CLI implementation against
+loopback GitHub. It covers disabled startup, signature and target denial,
+STOP before the write permit, delivery deduplication, and a concurrent head
+change. It does not write to GitHub or start the production webhook.
+
+## Candidate runtime
+
 `candidate_driver.py` combines the Herder HTTP journey, paginated transcript
 validation and MCP search for Codex and OpenCode. It requires an already
 running disposable stand in a private loopback-only network namespace, with

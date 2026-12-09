@@ -13,7 +13,6 @@ use herder::{
         create::OpenCodeCreateControl,
         read::{OpenCodeSessionMessages, OpenCodeSessionReader},
     },
-    application::automation_jobs::JobRegistry,
     application::{
         delivery_keys::DeliveryKeyRegistry,
         process_bindings::ProcessRuntimeConfig,
@@ -827,9 +826,7 @@ pub async fn build(
     ));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
-        &policy.db,
-    ))?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
