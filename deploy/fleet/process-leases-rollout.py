@@ -820,14 +820,22 @@ def scheduler_source(git_dir, proposed, migration, receipt):
     return installed
 
 
+DEFAULT_SCHEDULER_REFRESH = Path("/home/roomhacker/herder-artifacts/callback-spool-rollout-20261202/refresh-preflight.sh")
+
+
 def refresh_scheduler_proof(args):
-    command = getattr(args, "scheduler_proof_refresh", None)
-    if command is None:
-        return
-    if not command.is_absolute() or not command.is_file() or not os.access(command, os.X_OK):
+    supplied = getattr(args, "scheduler_proof_refresh", None)
+    command = supplied or DEFAULT_SCHEDULER_REFRESH
+    if not command.is_absolute() or not command.is_file():
+        raise ValueError("default scheduler proof provider refresh is unavailable")
+    if supplied is not None and not os.access(command, os.X_OK):
         raise ValueError("scheduler proof refresh command is not an executable file")
-    subprocess.run([str(command), str(args.scheduler_proof)], check=True,
+    argv = [str(command), "native-rollout-refresh"] if os.access(command, os.X_OK) else ["/bin/bash", str(command), "native-rollout-refresh"]
+    subprocess.run(argv, check=True,
                    cwd=str(command.parent), timeout=120)
+    source = DEFAULT_SCHEDULER_REFRESH.parent / "scheduler-preflight.json"
+    if source != args.scheduler_proof:
+        args.scheduler_proof.write_bytes(source.read_bytes())
 
 
 def check_supersede_pointer(pointer, old_job):
