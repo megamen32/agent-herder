@@ -421,8 +421,17 @@ impl Sessions {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
                     Some(remote) => {
-                        self.activity(config, remote, draft.target_id.as_deref())
-                            .await?
+                        let observed = self
+                            .activity(config, remote, draft.target_id.as_deref())
+                            .await?;
+                        if observed == BrowserActivity::Unknown
+                            && config.provider == Provider::ChatGpt
+                            && draft.state == DraftState::Admitted
+                        {
+                            self.reopen_for_activity(config, &key, remote).await
+                        } else {
+                            observed
+                        }
                     }
                     None => local_activity(&draft),
                 };
@@ -803,6 +812,34 @@ impl Sessions {
         result
     }
 
+    /// The chat's Herder tab is gone (closed by a person or by cleanup), and the
+    /// conversation API alone does not say whether a turn runs. Reopen the chat
+    /// in a Herder tab, read its activity there, and remember the tab so later
+    /// owner processes find it.
+    async fn reopen_for_activity(
+        &mut self,
+        config: &Config,
+        key: &str,
+        remote: &str,
+    ) -> BrowserActivity {
+        let anchor = self.anchor.target().to_owned();
+        let (target, activity) = match self.writer_for(config, remote, None).await {
+            Ok(page) => {
+                let target = page.target().to_owned();
+                let activity = page
+                    .activity(remote)
+                    .await
+                    .unwrap_or(BrowserActivity::Unknown);
+                (target, activity)
+            }
+            Err(_) => return BrowserActivity::Unknown,
+        };
+        if target != anchor {
+            let _ = self.drafts.retarget(key, &target);
+        }
+        activity
+    }
+
     /// Never navigate a pinned or reattached tab. Only a newly created private
     /// working tab can be opened on an off-screen conversation.
     async fn writer_for(
@@ -938,12 +975,13 @@ impl Sessions {
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     // Each owner call may run in a new process: record the
                     // new tab, or later status reads cannot find the chat.
-                    if let Ok(Ok(page)) =
-                        timeout_at(reopen, self.writer_for(config, &remote, None)).await
-                    {
-                        let target = page.target().to_owned();
-                        let _ = self.drafts.retarget(key, &target);
-                    }
+                    let _ = timeout_at(reopen, async {
+                        if let Ok(page) = self.writer_for(config, &remote, None).await {
+                            let target = page.target().to_owned();
+                            let _ = self.drafts.retarget(key, &target);
+                        }
+                    })
+                    .await;
                 } else {
                     self.writer = Some((remote, fresh));
                 }
