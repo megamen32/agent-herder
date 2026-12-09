@@ -939,8 +939,20 @@ def validate_bezbrowser_config(path):
     stdio = (isinstance(command, list) and command
              and all(isinstance(value, str) and value and len(value) <= 256 for value in command)
              and endpoint is None and token_file is None)
-    http = (command is None and isinstance(endpoint, str) and endpoint.startswith("http://127.0.0.1:")
-            and isinstance(token_file, str) and Path(token_file).is_absolute())
+    endpoint_ok = False
+    if isinstance(endpoint, str):
+        parsed = urlsplit(endpoint)
+        loopback_http = parsed.scheme == "http" and parsed.hostname is not None
+        if loopback_http:
+            try:
+                loopback_http = ipaddress.ip_address(parsed.hostname).is_loopback
+            except ValueError:
+                loopback_http = False
+        endpoint_ok = ((parsed.scheme == "https" or loopback_http) and parsed.hostname is not None
+                       and parsed.username is None and parsed.password is None
+                       and not parsed.query and not parsed.fragment)
+    http = (command is None and endpoint_ok and isinstance(token_file, str)
+            and Path(token_file).is_absolute() and ".." not in Path(token_file).parts)
     if not (stdio or http):
         raise ValueError("bezbrowser config needs stdio_command, or loopback endpoint with token_file")
 

@@ -865,23 +865,38 @@ fn tool_result(call_id: String, result: Result<Value, String>) -> Value {
 }
 
 fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
-    const LIMIT: usize = 15_000;
+    const LIMIT: usize = 15_950;
     let prompt = serde_json::to_string(&json!({"type":"tool_results","results":results}))
         .map_err(|error| error.to_string())?;
     if prompt.len() <= LIMIT {
         return Ok(prompt);
     }
-    let compact: Vec<_> = results
-        .iter()
-        .map(|result| {
-            let original_bytes = serde_json::to_vec(result).map_or(0, |value| value.len());
-            json!({
-                "id": result["id"],
-                "ok": result["ok"],
-                "value": {"truncated":true,"originalBytes":original_bytes}
-            })
-        })
-        .collect();
+    let mut compact = Vec::with_capacity(results.len());
+    for result in results {
+        compact.push(result.clone());
+        if serde_json::to_vec(&json!({"type":"tool_results","results":compact}))
+            .map_err(|error| error.to_string())?
+            .len()
+            <= LIMIT
+        {
+            continue;
+        }
+        compact.pop();
+        let source = result
+            .get("error")
+            .filter(|value| !value.is_null())
+            .unwrap_or(&result["value"]);
+        let original = serde_json::to_string(source).map_err(|error| error.to_string())?;
+        let preview: String = original.chars().take(256).collect();
+        let mut replacement = json!({
+            "id":result["id"],"ok":result["ok"],
+            "value":{"truncated":true,"preview":preview,"originalBytes":original.len()}
+        });
+        if result.get("error").is_some_and(|value| !value.is_null()) {
+            replacement["error"] = replacement["value"].take();
+        }
+        compact.push(replacement);
+    }
     let prompt = serde_json::to_string(&json!({"type":"tool_results","results":compact}))
         .map_err(|error| error.to_string())?;
     (prompt.len() <= LIMIT)
@@ -1112,13 +1127,14 @@ mod tests {
 
     #[test]
     fn oversized_tool_results_are_explicitly_compacted_below_browser_limit() {
-        let prompt = tool_results_prompt(&[json!({
-            "id":"large",
-            "ok":true,
-            "value":"x".repeat(20_000)
-        })])
+        let prompt = tool_results_prompt(&[
+            json!({"id":"small","ok":false,"error":"keep this error"}),
+            json!({"id":"large","ok":true,"value":format!("prefix:{}", "x".repeat(20_000))}),
+        ])
         .unwrap();
         assert!(prompt.len() < 16_000);
         assert!(prompt.contains("\"truncated\":true"));
+        assert!(prompt.contains("keep this error"));
+        assert!(prompt.contains("prefix:"));
     }
 }

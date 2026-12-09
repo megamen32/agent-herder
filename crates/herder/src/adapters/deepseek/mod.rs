@@ -205,14 +205,22 @@ impl DeepSeekReader {
         })
     }
     pub async fn read_chat(&mut self, id: &str) -> Result<Vec<Message>, DeepSeekReadError> {
+        self.read_chat_snapshot(id)
+            .await
+            .map(|(messages, _)| messages)
+    }
+    pub async fn read_chat_snapshot(
+        &mut self,
+        id: &str,
+    ) -> Result<(Vec<Message>, BrowserActivity), DeepSeekReadError> {
         if !self.on_route(id).await? {
             self.open_conversation(id).await?;
         }
-        let value = self.cdp.evaluate(r#"(()=>({origin:location.origin,path:location.pathname,messages:[...document.querySelectorAll('.ds-message')].map((e,i)=>{const user=!!e.querySelector('.fbb737a4,.ds-collapsible-text');const text=(user?(e.querySelector('.fbb737a4,.ds-collapsible-text')?.innerText):(e.querySelector('.ds-markdown,.ds-markdown--block')?.innerText||e.innerText))||'';return {id:(user?'user-':'assistant-')+i,role:user?'user':'assistant',text:text.trim()}}).filter(x=>x.text)]}))()"#).await.map_err(DeepSeekReadError::Cdp)?;
+        let value = self.cdp.evaluate(r#"(()=>{const v=e=>!!e&&e.getClientRects().length>0;const stop=[...document.querySelectorAll('[role="button"],button')].some(e=>v(e)&&/stop/i.test((e.getAttribute('aria-label')||'')+' '+(e.textContent||'')));return {origin:location.origin,path:location.pathname,busy:stop,messages:[...document.querySelectorAll('.ds-message')].map((e,i)=>{const user=!!e.querySelector('.fbb737a4,.ds-collapsible-text');const text=(user?(e.querySelector('.fbb737a4,.ds-collapsible-text')?.innerText):(e.querySelector('.ds-markdown,.ds-markdown--block')?.innerText||e.innerText))||'';return {id:(user?'user-':'assistant-')+i,role:user?'user':'assistant',text:text.trim()}}).filter(x=>x.text)}})()"#).await.map_err(DeepSeekReadError::Cdp)?;
         if value["origin"] != ORIGIN || value["path"] != format!("/a/chat/s/{id}") {
             return Err(DeepSeekReadError::WrongOrigin);
         }
-        value["messages"]
+        let messages = value["messages"]
             .as_array()
             .ok_or(DeepSeekReadError::InvalidResponse)?
             .iter()
@@ -233,7 +241,15 @@ impl DeepSeekReader {
                         .into(),
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((
+            messages,
+            if value["busy"] == true {
+                BrowserActivity::Busy
+            } else {
+                BrowserActivity::Idle
+            },
+        ))
     }
     pub async fn submit_message(
         &mut self,
@@ -336,6 +352,7 @@ mod tests {
     fn scripts_are_site_bounded() {
         assert!(ACCOUNT.contains("__appKit_userInfo"));
         assert!(LIST.contains("/a/chat/s/"));
+        assert!(include_str!("mod.rs").contains("busy:stop,messages:"));
         assert!(valid_id("25b4f23d-5639-4319-8897-638fa4ef495c"));
     }
 }

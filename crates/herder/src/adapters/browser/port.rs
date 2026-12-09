@@ -384,9 +384,8 @@ impl Page {
                     .collect()
             }
             Self::DeepSeek(page) => {
-                let rows = page.read_chat(remote).await?;
+                let (rows, activity) = page.read_chat_snapshot(remote).await?;
                 let skip = rows.len().saturating_sub(limit);
-                let busy = page.session_activity(remote).await? == BrowserActivity::Busy;
                 let mut rows: Vec<_> = rows
                     .into_iter()
                     .skip(skip)
@@ -404,7 +403,7 @@ impl Page {
                         )
                     })
                     .collect();
-                if busy
+                if activity == BrowserActivity::Busy
                     && let Some(message) =
                         rows.iter_mut().rev().find(|row| row["role"] == "assistant")
                 {
