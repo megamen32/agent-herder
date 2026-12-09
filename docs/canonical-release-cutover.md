@@ -103,13 +103,16 @@ reinitialize the ledger. On the authorized native authority, read the existing
 version 2 seal and use its exact `canonical.bridge` and `canonical.config`
 paths. Resolve the project to its Git common directory and use the installed
 mapping exactly; a project-only mapping takes no `deploymentTarget`. Verify
-`status`, acquire with the real local session and live controller process
-identity, then use a persistent `guard` connection. On that connection `check`
-and `finished` carry only `action`; close after `finished`, then release with
-the original owner, token and fence in a fresh request. For a no-effect dry
-check, do not run a deployment between `check` and `finished`. Record the
-terminal receipt and final free status, not the token. This does not make the
-sealed ledger usable by legacy consumers requiring a nested version 1 lease.
+`status` and acquire with the real local session and live controller process
+identity. Stop if occupancy is disabled or `acquired: true` is not returned.
+For a no-effect dry check only, open a persistent `guard` connection and require
+`guarded: true` with a guard ID. On that connection `check` and `finished`
+carry only `action`. Treat any bypass as a failed check; require a terminal
+receipt, close the connection, then release with the original owner, token and
+fence in a fresh request. Record the receipt and final free status, not the token.
+Do not run a deployment inside this dry-check guard: the normal deployment
+controller acquires and holds its own guard. The sealed ledger does not support
+legacy consumers requiring a nested version 1 lease.
 
 The token maps to the canonical claim UUID through SHA-256. The numeric fence is
 compatibility metadata in the canonical resource directory, advanced before
