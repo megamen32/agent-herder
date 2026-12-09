@@ -413,7 +413,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_export",
         tool: "export",
         action: Some("export"),
-        description: "Export the archived transcript or ranked excerpts for a session.",
+        description: "Export an archived session or a Claude Web project supplied by the browser boundary.",
         read_only: true,
     },
     Flat {
@@ -1683,6 +1683,7 @@ pub enum Search {
 pub enum ExportFormat {
     Common,
     Native,
+    ClaudeProject,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1694,6 +1695,8 @@ pub struct ExportOptions {
     pub inline: bool,
     #[serde(skip)]
     pub observation_only: bool,
+    pub output_dir: Option<String>,
+    pub document: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -2443,6 +2446,30 @@ mod tests {
         assert_eq!(names.len(), discovery().len());
         assert!(names.contains(&"resource_list"));
         assert!(!names.contains(&"workspace"));
+    }
+
+    #[test]
+    fn claude_project_export_is_in_the_native_tool_contract() {
+        let tool = discovery()
+            .into_iter()
+            .find(|tool| tool.name == "session_export")
+            .expect("session_export tool");
+        let arguments = json!({
+            "session_ref": "claude-web",
+            "format": "claude_project",
+            "outputDir": "/tmp/claude-export",
+            "document": {
+                "coordinator": {"id": "coordinator"},
+                "projects": []
+            }
+        });
+        assert!(
+            jsonschema::validator_for(&tool.input_schema)
+                .expect("valid tool schema")
+                .is_valid(&arguments),
+            "{:#}",
+            tool.input_schema
+        );
     }
 
     #[test]

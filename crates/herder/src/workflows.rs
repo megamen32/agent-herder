@@ -30,6 +30,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+mod deepseek;
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
@@ -134,6 +136,10 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - Every call below is journaled by its position in the call order. After a restart the run replays
 //   the journal and only missing calls execute, so keep the call order stable and branch on journaled
 //   values rather than on anything external.
+// - For concurrent fan-out use Promise.all over task factories; there is no parallel() helper:
+//     const tasks = [() => ask("inspect A"), () => ask("inspect B")];
+//     const results = await Promise.all(tasks.map(task => task()));
+//   Keep the factory order stable because replay identifies calls by their order.
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
@@ -586,7 +592,9 @@ const FACADE_DTS: &str = r#"
 declare var globalThis: any;
 declare var workflowGlobal: any;
 /** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; structured asks resolve only after schema validation. */
-declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
+interface AgentTool { name: string; description?: string; effect: "read" | "write"; inputSchema: unknown; }
+interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; instance?: string; limits?: { maxRounds?: number; maxToolCalls?: number; maxOutputBytes?: number }; timeoutMs?: number; }
+declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
 /** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
@@ -1244,7 +1252,11 @@ fn session_is_gone(error: &str) -> bool {
 fn classify(error: &str) -> AskError {
     let error = error.to_ascii_lowercase();
     let contains = |markers: &[&str]| markers.iter().any(|marker| error.contains(marker));
-    if error.trim() == "quota"
+    if error.starts_with("code: model_catalog_unavailable") {
+        AskError::Transient
+    } else if error.starts_with("code: unsupported_model") {
+        AskError::Permanent
+    } else if error.trim() == "quota"
         || contains(&[
             "quota exhausted",
             "quota_exhausted",
@@ -2038,6 +2050,34 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                if call.args["harness"] == "deepseek"
+                    && (call.args["options"]["tools"].is_array()
+                        || !call.args["options"]["finalSchema"].is_null())
+                {
+                    let Some(host) = self.host.as_ref() else {
+                        continue;
+                    };
+                    let key = slot_key(call, host);
+                    let slot = json!(key);
+                    let held = result["dispatch"][&call.key]["slot"] == slot;
+                    if !held {
+                        let limit = self
+                            .slots
+                            .lock()
+                            .expect("workflow slots are not poisoned")
+                            .limits
+                            .get(&key)
+                            .copied()
+                            .unwrap_or_else(ModelSlots::maximum);
+                        let used = occupied.entry(key).or_default();
+                        if *used >= limit || !self.record_dispatch_attempt(&job.id, call, slot) {
+                            continue;
+                        }
+                        *used += 1;
+                    }
+                    self.drive_deepseek_once(&job.id, source, &journal, &pending, call);
+                    continue;
+                }
                 let reserved_worker = repair_worker(job)
                     .filter(|(_, key)| *key == call.key)
                     .map(|(worker, _)| worker);
@@ -2547,6 +2587,7 @@ impl WorkflowApplication {
                 job.error = None;
             }
             let failed = state == JobState::Failed;
+            let terminal = state.terminal();
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
@@ -2557,6 +2598,24 @@ impl WorkflowApplication {
                 job.result = Some(terminal_result);
             }
             if let Some(result) = result {
+                let mut result = result;
+                if !terminal
+                    && let Some(dispatch) =
+                        job.result.as_ref().and_then(|value| value.get("dispatch"))
+                    && result.get("dispatch").is_some()
+                {
+                    let incoming = result["dispatch"].clone();
+                    result["dispatch"] = dispatch.clone();
+                    if let Some(calls) = incoming.as_object() {
+                        for (key, call) in calls {
+                            if !call["last_message_id"].is_null() {
+                                result["dispatch"][key]["last_message_id"] =
+                                    call["last_message_id"].clone();
+                            }
+                        }
+                    }
+                    metadata["dispatch"] = result["dispatch"].clone();
+                }
                 job.result = Some(result);
             }
             for key in [
@@ -3891,6 +3950,8 @@ impl WorkflowApplication {
             "fail"
         } else if next_at.is_some() {
             "retry"
+        } else if error.starts_with("code: unsupported_model") {
+            "model_fallback"
         } else if class != AskError::Permanent || error.starts_with("schema") {
             "fallback"
         } else {
@@ -5320,7 +5381,7 @@ globalThis.REVIEW_SCHEMA = {
     }
   }
 };
-const agent = (harness, model) => ({ ask: prompt => ask(prompt, { harness, model }) });
+const agent = (harness, model) => ({ ask: (prompt, options = {}) => harness === "deepseek" && (options.tools || options.finalSchema) ? __c("agent.ask", { harness, model, prompt, options }) : ask(prompt, { ...options, harness, model }) });
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
@@ -5380,6 +5441,7 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
           if (mutating) throw new Error(lastError);
           if (failure.action === "retry") continue;
           if (failure.action === "fail") throw new Error(lastError);
+          if (failure.action === "model_fallback" && !/^gpt-/i.test(route[index + 1]?.model ?? "")) throw new Error(lastError);
         } else if (askKey === null) {
           // Raw errors predate stable keys and consumed sleep/log journal entries.
           previous = null;
@@ -7708,6 +7770,50 @@ mod tests {
         assert!(application.workflows.get("eager-args").unwrap().is_some());
     }
 
+    #[test]
+    fn builtin_api_documents_parallel_ask_factories() {
+        let reference = builtin_workflows()
+            .into_iter()
+            .find(|workflow| workflow.name == "example.api")
+            .unwrap()
+            .source;
+        assert!(reference.contains("Promise.all(tasks.map(task => task()))"));
+    }
+
+    #[test]
+    fn parallel_ask_factories_replay_in_stable_order() {
+        let compiled = compile_workflow(
+            r#"export default async function main() {
+  const tasks = [() => ask("first"), () => ask("second")];
+  return await Promise.all(tasks.map(task => task()));
+}"#,
+        )
+        .unwrap();
+        let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null)
+        else {
+            panic!("both asks should be pending");
+        };
+        assert_eq!(
+            pending
+                .iter()
+                .map(|call| call.key.as_str())
+                .collect::<Vec<_>>(),
+            ["0:agent.ask", "1:agent.ask"]
+        );
+        let mut journal = Journal::new();
+        add(&mut journal, "1:agent.ask", json!("second done"));
+        let StepResult::Suspended(pending) = run_step(&compiled, &journal, &Value::Null) else {
+            panic!("the first ask should still be pending");
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "0:agent.ask");
+        add(&mut journal, "0:agent.ask", json!("first done"));
+        assert_eq!(
+            run_step(&compiled, &journal, &Value::Null),
+            StepResult::Completed(json!(["first done", "second done"]))
+        );
+    }
+
     #[tokio::test]
     async fn builtin_definitions_are_prefixed_marked_and_reserved() {
         let directory = tempfile::tempdir().unwrap();
@@ -9595,6 +9701,106 @@ mod tests {
             .result
             .unwrap_or_default()["dispatch"]["0:agent.ask"]
             .clone()
+    }
+
+    #[tokio::test]
+    async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
+        struct CatalogChild {
+            child: Arc<RetryingChild>,
+            code: &'static str,
+            models: Mutex<Vec<Option<String>>>,
+        }
+        impl ApplicationPort for CatalogChild {
+            fn call<'a>(
+                &'a self,
+                identity: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    if let catalog::Request::Create(catalog::Create::Named { model, .. }) = &request
+                    {
+                        let first = {
+                            let mut models = self.models.lock().unwrap();
+                            models.push(model.clone());
+                            models.len() == 1
+                        };
+                        if first {
+                            return Some(CallToolResult::structured_error(
+                                json!({"code":self.code,"effect":"none","message":"catalog unavailable"}),
+                            ));
+                        }
+                    }
+                    self.child.call(identity, request).await
+                })
+            }
+        }
+        struct Completed;
+        impl WorkflowCompletionReader for Completed {
+            fn completion(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<WorkflowCompletion>, String> {
+                Ok(Some(WorkflowCompletion {
+                    message_id: "final".into(),
+                    text: "done".into(),
+                }))
+            }
+        }
+        for (code, route, expected, state) in [
+            (
+                "model_catalog_unavailable",
+                "[{ model: 'gpt-6.1-terra', retries: 2, backoffMs: 1 }]",
+                vec!["gpt-6.1-terra", "gpt-6.1-terra"],
+                JobState::Completed,
+            ),
+            (
+                "unsupported_model",
+                "[{ model: 'gpt-6.1-terra', retries: 2 }, { model: 'gpt-6.2-sol' }]",
+                vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+                JobState::Completed,
+            ),
+            (
+                "unsupported_model",
+                "[{ model: 'gpt-6.1-terra' }, {}]",
+                vec!["gpt-6.1-terra"],
+                JobState::Failed,
+            ),
+            (
+                "unsupported_model",
+                "[{ model: 'gpt-6.1-terra' }, { model: 'other-model' }]",
+                vec!["gpt-6.1-terra"],
+                JobState::Failed,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let child = Arc::new(RetryingChild::default());
+            let catalog = Arc::new(CatalogChild {
+                child: child.clone(),
+                code,
+                models: Mutex::new(Vec::new()),
+            });
+            let mut application = retry_host(directory.path(), &child, Arc::new(Completed));
+            Arc::get_mut(application.host.as_mut().unwrap())
+                .unwrap()
+                .create = catalog.clone();
+            let source = format!(
+                "async function main() {{ return await ask('work', {{ route: {route} }}); }}"
+            );
+            compile_workflow(&source).unwrap();
+            let run = application
+                .start_run("catalog-retry".into(), source, Value::Null)
+                .unwrap();
+            let done = terminal_with_ticks(&application, &run.id).await;
+            assert_eq!(done.state, state, "{code}: {:?}", done.error);
+            assert_eq!(
+                *catalog.models.lock().unwrap(),
+                expected
+                    .into_iter()
+                    .map(|s| Some(s.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     async fn wait_for_dispatch(application: &WorkflowApplication, id: &str, field: &str) {
