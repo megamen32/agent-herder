@@ -922,7 +922,7 @@ impl Sessions {
                 if config.provider == Provider::ChatGpt {
                     // The sending tab keeps the sent text as the home draft in
                     // memory and would write it back after any cleanup. Close
-                    // it first; the next send opens the chat in a fresh tab.
+                    // it first.
                     // Bounded from now, not from the send deadline, so a fast
                     // confirmed send is not held back by a slow cleanup.
                     let cleanup =
@@ -932,6 +932,11 @@ impl Sessions {
                         clear_home_draft(config, text).await;
                     })
                     .await;
+                    // Reopen the chat in a fresh tab that loads the cleaned
+                    // state, so Stop and the next send find it at once.
+                    let reopen =
+                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
+                    let _ = timeout_at(reopen, self.writer_for(config, &remote, None)).await;
                 } else {
                     self.writer = Some((remote, fresh));
                 }
