@@ -130,6 +130,9 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
   };
+  // After Send the site first shows an optimistic /c/local-chatgpt:<uuid> route,
+  // then replaces it with the real chat ID. The local route is not a chat yet.
+  const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
   const visibleRoute = () => {
     const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
     return validId(route) ? route : null;
@@ -196,6 +199,21 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return current?.turnId === recovery.turnId && current?.inputItemId === recovery.inputItemId;
   };
   if (request.op === 'opened') return exact(id);
+  // The site keeps the home composer draft across tabs, and a Send from a
+  // background tab can leave it behind. Clear it only when it is exactly the
+  // text Herder just sent, so a person's own draft is never touched.
+  if (request.op === 'clearDraft') {
+    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
+    const {editor} = controls(null);
+    if (!editor || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
+    editor.focus();
+    document.execCommand('selectAll');
+    document.execCommand('delete');
+    if (!empty(editor)) return false;
+    // The site persists the draft asynchronously; keep the page alive for it.
+    await pause(2000);
+    return true;
+  }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
     // A background-created target may still be hydrating its composer.
@@ -301,6 +319,9 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       globalThis.navigation.addEventListener('navigate', event => {
         const url = new URL(event.destination.url);
         const next = url.pathname.slice(3);
+        if (witness.route === null && localRoute(url.pathname) && url.origin === location.origin &&
+            !url.search && !url.hash && !event.userInitiated && event.navigationType !== 'traverse' &&
+            !event.sourceElement?.closest('a')) return;
         if (event.userInitiated || event.navigationType === 'traverse' || event.sourceElement?.closest('a') ||
             url.origin !== location.origin || url.search || url.hash) witness.interrupted = true;
         if (url.pathname !== '/' || witness.route !== null) {
@@ -334,7 +355,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     fail('preflight');
   }
   try {
-    if (id === null && !request.observedId && exact(null)) return {id: null, messageId: null};
+    if (id === null && !request.observedId && (exact(null) || localRoute(location.pathname))) return {id: null, messageId: null};
     const target = id ?? location.pathname.slice(3);
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&

@@ -212,6 +212,14 @@ impl ChatGptReader {
         }
     }
 
+    /// Clears the shared home draft only when it is exactly `text`.
+    pub(crate) async fn clear_home_draft(&mut self, text: &str) -> Result<bool, ChatGptReadError> {
+        let value = self
+            .native("clearDraft", json!({"id": Value::Null, "text": text}))
+            .await?;
+        Ok(value == Value::Bool(true))
+    }
+
     pub(crate) async fn first_send_route(
         &mut self,
         ticket: &str,

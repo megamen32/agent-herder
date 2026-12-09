@@ -249,6 +249,13 @@ impl Page {
         Ok(target.target_id)
     }
 
+    pub(super) async fn clear_home_draft(&mut self, text: &str) -> bool {
+        match self {
+            Self::ChatGpt(page) => page.clear_home_draft(text).await.unwrap_or(false),
+            Self::Zai(_) => false,
+        }
+    }
+
     pub(super) async fn open_conversation(&mut self, id: &str) -> Result<(), RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.open_conversation(id).await?),
