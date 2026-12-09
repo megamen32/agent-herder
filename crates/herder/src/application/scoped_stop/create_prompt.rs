@@ -98,6 +98,7 @@ pub enum CreatePromptOutcome {
     Admitted {
         session: SessionRef,
         receipt: NativeReceipt,
+        recovered: bool,
     },
 }
 pub(super) fn delivery_identifiers(
@@ -373,7 +374,26 @@ where
         else {
             return Ok(None);
         };
-        if hash != expected {
+        // A pinned owner may report Start for first-input admission and Queue
+        // after the session exists. Both identify the same already-receipted
+        // first prompt; never turn that capability drift into a second send.
+        let mode_drift_match = [SendMode::Start, SendMode::Queue]
+            .into_iter()
+            .any(|mode| {
+                dispatch_payload_binding(
+                    &DispatchPlan {
+                        target: address.clone(),
+                        mode,
+                        expected_turn: None,
+                    },
+                    payload,
+                ) == hash
+            });
+        if hash != expected
+            && !(matches!(state.as_str(), "admitted" | "confirmed")
+                && raw_receipt.is_some()
+                && mode_drift_match)
+        {
             return Ok(Some(CreatePromptOutcome::Conflict));
         }
         if state == "rejected" && raw_receipt.is_none() {
@@ -415,6 +435,7 @@ where
                 return Ok(Some(CreatePromptOutcome::Admitted {
                     session: session.clone(),
                     receipt,
+                    recovered: true,
                 }));
             }
         }
@@ -463,9 +484,11 @@ where
     )
     .await;
     Ok(match result {
-        Ok(DurableDispatch::Admitted(receipt)) => {
-            CreatePromptOutcome::Admitted { session, receipt }
-        }
+        Ok(DurableDispatch::Admitted(receipt)) => CreatePromptOutcome::Admitted {
+            session,
+            receipt,
+            recovered: false,
+        },
         Ok(DurableDispatch::DefinitelyNotSent) => {
             CreatePromptOutcome::DeliveryDefinitelyNotSent { session }
         }
