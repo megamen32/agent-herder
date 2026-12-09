@@ -904,6 +904,26 @@ def mcp_case(bins, home, fixture, setup, harness, n, record, stack, lost_receipt
               (session, "active", "acknowledged"), "owner interrupt acknowledgement")
         exact(stop(), ack, "same-key stop replay")
         exact(fixture.call("snapshot")["stops"], record["stop"]["clicks"], "one click after stop replay")
+    if harness == "chatgpt" and setup["extension"] and not media:
+        record["phase"] = "exact turn proof through owner MCP and built Chrome extension"
+        before = fixture.call("snapshot")
+        provider_id = setup["seedIds"][0]
+        turn_id = fixture.call("turnProof", {"id": provider_id, "phase": "running"})
+        proofs = {}
+        for phase in ("running", "idle", "completed"):
+            if phase != "running":
+                fixture.call("turnProof", {"id": provider_id, "phase": phase, "inputId": turn_id})
+            context = tool("session_context", session_ref=seeds[0])
+            exact(context["address"]["native_session_id"], seed_keys[0], "turn proof conversation")
+            expected = None if phase == "idle" else {"turn_id": turn_id, "status": phase}
+            exact(context["native_turn"], expected, "exact turn " + phase)
+            proofs[phase] = context["native_turn"]
+        after = fixture.call("snapshot")
+        exact(after["requests"].get("list"), before["requests"].get("list"), "turn proof chat lists")
+        exact(after["submitClicks"], before["submitClicks"], "read-only turn proof submits")
+        check(sum(call["op"] == "turn" for call in after["extensionCalls"][-3:]) == 3,
+              "exact turn reads did not use the installed fixture extension")
+        record["exact_turn_proof"] = proofs
     record["phase"] = "owner wrong account"
     before = fixture.call("snapshot")
     fixture.call("switchAccount")

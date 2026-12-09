@@ -261,6 +261,7 @@ function renderPage(id) {
   const composer = harness === "chatgpt"
     ? '<div id="prompt-textarea" contenteditable="true" role="textbox" data-composer-markdown></div>'
     : '<textarea id="chat-input" placeholder="Send a Message"></textarea>';
+  const mode = harness === "chatgpt" ? '<button type="button" data-testid="mode-selector">Chat</button>' : '';
   const stop = harness === "chatgpt"
     ? '<button type="button" data-testid="stop-button" aria-label="Stop generating" hidden>Stop</button>'
     : '<button type="button" hidden><span class="block size-3 rounded-xs bg-text-inverted">■</span></button>';
@@ -269,7 +270,7 @@ function renderPage(id) {
   const picker = harness === "chatgpt" ? '<input id="upload-files" type="file" multiple hidden>'
     : '<input type="file" multiple hidden>';
   return `<!doctype html><meta charset="utf-8"><title>Local browser fixture</title>
-    <nav id="chat-group-tab-zai-web"></nav><main></main>
+    <nav id="chat-group-tab-zai-web">${mode}</nav><main></main>
     ${harness === "zai" ? picker : ""}<form>${composer}${harness === "chatgpt" ? picker : ""}
     <div class="attachments${harness === "zai" ? " _upload-files-scope" : ""}"></div>
     <button id="send-message-button" data-testid="send-button" aria-label="Send message" type="submit">Send</button>${stop}</form>
@@ -592,6 +593,28 @@ try {
       case "switchAccount": account = accountName + "-other"; result = true; break;
       case "holdNext": holdNext = true; result = true; break;
       case "failNext": failNext = true; result = true; break;
+      case "turnProof": {
+        assert.equal(harness, "chatgpt");
+        const rows = chats.get(params.id);
+        assert.ok(rows);
+        if (params.phase === "running") {
+          assert.ok(!active.has(params.id));
+          const input = {id: randomUUID(), role: "user", text: "Exact turn fixture input"};
+          rows.push(input);
+          active.set(params.id, input.id);
+          result = input.id;
+        } else {
+          assert.equal(rows.at(-1)?.id, params.inputId);
+          active.delete(params.id);
+          if (params.phase === "completed") {
+            rows.push({id: randomUUID(), role: "assistant", text: "Exact turn fixture answer"});
+          } else {
+            assert.equal(params.phase, "idle");
+          }
+          result = true;
+        }
+        break;
+      }
       case "supersedeOnInput": supersedeOnInput = params.id; result = true; break;
       case "failedTurn": {
         const rows = chats.get(params.id);
