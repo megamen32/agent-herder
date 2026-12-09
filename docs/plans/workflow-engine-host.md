@@ -69,5 +69,10 @@ run it, `workflow_status` reaches `completed` with result `PONG`. While that ask
 
 ## Out of scope
 
+Where `run_step` and completion polling execute (owner runtime thread vs. `spawn_blocking`): the
+parallel branch `codex/workflow-engine-a` moves them; this work must not move them either way, so the
+two merge cleanly.
+
+
 Section 4 (compact status, inbox, messages into a running workflow) of
 `workflow-effort-review-schema.md` comes next, on top of this.
