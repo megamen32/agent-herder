@@ -932,6 +932,21 @@ async fn consent(
                     oauth_error(error),
                 );
             };
+            let response_param = |key: &str| matches!(key, "code" | "state" | "iss");
+            if let Some(query) = location.query()
+                && location.query_pairs().any(|(key, _)| response_param(&key))
+            {
+                // Use decoded names to spot collisions, retaining the original bytes of other pairs.
+                let mut decoded = location.query_pairs();
+                let retained = query
+                    .split('&')
+                    .filter(|pair| {
+                        pair.is_empty() || decoded.next().is_some_and(|(key, _)| !response_param(&key))
+                    })
+                    .collect::<Vec<_>>()
+                    .join("&");
+                location.set_query((!retained.is_empty()).then_some(&retained));
+            }
             location
                 .query_pairs_mut()
                 .append_pair("code", &code)
