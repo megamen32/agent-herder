@@ -605,17 +605,15 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
     ) -> herder::workflows::AskObservation {
         use herder::workflows::{AskObservation, codex_ask_observation};
 
-        let result = self
-            .messages
-            .lock()
-            .map_err(|_| WorkflowReadError::ConnectionUnavailable)
-            .and_then(|mut reader| {
-                reader
-                    .read_workflow_turn(native_session_id, turn_id)
-                    .map_err(herder::workflows::workflow_read_error)
-            });
+        let Ok(mut reader) = self.messages.try_lock() else {
+            return AskObservation::default();
+        };
+        let result = reader
+            .read_workflow_turn(native_session_id, turn_id)
+            .map_err(herder::workflows::workflow_read_error);
         match result {
             Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(WorkflowReadError::Timeout) => AskObservation::default(),
             Err(error) => AskObservation {
                 read_error: Some(error),
                 ..AskObservation::default()

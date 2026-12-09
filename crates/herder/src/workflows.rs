@@ -26,9 +26,9 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
@@ -137,7 +137,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
-//   times; compilation and the script itself have no time limit, so never loop forever.
+//   times. CPU execution has no default limit; optionally set limits.cpuMs on workflow_run
+//   or export const limits = { cpuMs: ... } from the workflow.
 // Cancelling a run interrupts its synchronous script and requests a stop for each open child session.
 //   The cancellation events record the outcome of each stop request.
 // Reading outside the sandbox:
@@ -1667,8 +1668,22 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
+        self.start_run_with_limit(name, source, args, None)
+    }
+    fn start_run_with_limit(
+        &self,
+        name: String,
+        source: String,
+        args: Value,
+        cpu_limit: Option<u64>,
+    ) -> Result<JobRecord, &'static str> {
         // Keep retries compatible with runs admitted before string arguments were normalized.
-        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        let request_key = format!(
+            "{}:{}{}",
+            name,
+            digest(args.to_string().as_bytes()),
+            cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default()
+        );
         let mut args = normalize_workflow_args(args);
         if name == "coderabbit-fix"
             && let Some(args) = args.as_object_mut()
@@ -1682,7 +1697,7 @@ impl WorkflowApplication {
             .map_err(|_| "workflow_store_unavailable")?;
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        if legacy_request_key != request_key {
+        if cpu_limit.is_none() && legacy_request_key != request_key {
             let jobs = self.jobs.list().map_err(|_| "workflow_store_unavailable")?;
             if let Some(job) = jobs
                 .iter()
@@ -1697,7 +1712,8 @@ impl WorkflowApplication {
                 return Ok(job);
             }
         }
-        let mut metadata = json!({"args": args, "stable_ask_keys": true});
+        let mut metadata =
+            json!({"args": args, "stable_ask_keys": true, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
         {
@@ -2190,6 +2206,7 @@ impl WorkflowApplication {
             job.status_message = Some("workflow running".into());
         });
         let Some(journal) = claimed_journal else {
+            eprintln!("[workflow {id}] discarded stale poll for {key}");
             return;
         };
         let application = self.clone_for_task();
@@ -2323,7 +2340,7 @@ impl WorkflowApplication {
                     application
                         .host
                         .as_ref()
-                        .and_then(|host| host.reads.get().cloned())
+                        .map(|host| host.reads.get().unwrap_or(&host.deliver).clone())
                 };
                 let result = if let (Some(port), Some(host)) = (port, application.host.as_ref()) {
                     port.call(
@@ -2402,6 +2419,14 @@ impl WorkflowApplication {
         if let Some((call_key, message_id)) = completion_cursor {
             dispatch[call_key]["last_message_id"] = json!(message_id);
         }
+        let cpu_ms = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| metadata["cpu_ms"].as_u64())
+            .unwrap_or(0);
         let mut metadata = json!({
             "source": source,
             "journal": journal,
@@ -2419,6 +2444,7 @@ impl WorkflowApplication {
                     "pending": pending,
                     "due_at": due_at,
                     "dispatch": dispatch,
+                    "cpu_ms": cpu_ms,
                 })
             }
             None => Value::Null,
@@ -2436,7 +2462,7 @@ impl WorkflowApplication {
         mut metadata: Value,
     ) {
         let _ = self.jobs.update(id, |job| {
-            if job.state == JobState::Cancelling {
+            if matches!(job.state, JobState::Cancelling | JobState::Cancelled) {
                 return;
             }
             job.status_message = Some(
@@ -2469,6 +2495,8 @@ impl WorkflowApplication {
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
+                "cpu_limit_ms",
+                "cpu_ms",
             ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
@@ -2520,6 +2548,18 @@ impl WorkflowApplication {
             let step_source = source.clone();
             let step_journal = journal.clone();
             let step_args = args.clone();
+            let metadata = self
+                .jobs
+                .get(&id)
+                .ok()
+                .flatten()
+                .and_then(|job| job.metadata)
+                .unwrap_or(Value::Null);
+            let used = metadata["cpu_ms"].as_u64().unwrap_or(0);
+            let limit = Arc::new(AtomicU64::new(
+                metadata["cpu_limit_ms"].as_u64().unwrap_or(u64::MAX),
+            ));
+            let step_limit = Arc::clone(&limit);
             let abort = self
                 .aborts
                 .lock()
@@ -2530,17 +2570,36 @@ impl WorkflowApplication {
             if self.is_cancelling(&id) {
                 abort.store(true, Ordering::Relaxed);
             }
-            let step = tokio::task::spawn_blocking(move || {
-                run_step_interruptible(
+            let (step, elapsed) = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let step = run_step_interruptible(
                     &step_source,
                     &step_journal,
                     &step_args,
                     stable_ask_keys,
                     abort,
+                    Some((used, step_limit)),
+                );
+                (
+                    step,
+                    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                 )
             })
             .await
-            .unwrap_or_else(|error| StepResult::Failed(format!("workflow step failed: {error}")));
+            .unwrap_or_else(|error| {
+                (
+                    StepResult::Failed(format!("workflow step failed: {error}")),
+                    0,
+                )
+            });
+            let _ = self.jobs.update(&id, |job| {
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                metadata["cpu_ms"] = json!(used.saturating_add(elapsed));
+                let limit = limit.load(Ordering::Relaxed);
+                if limit != u64::MAX {
+                    metadata["cpu_limit_ms"] = json!(limit);
+                }
+            });
             match step {
                 StepResult::Completed(value) => {
                     let (_, metadata) = self.snapshot(
@@ -3076,7 +3135,20 @@ impl WorkflowApplication {
         observed: AskObservation,
         host: Arc<WorkflowHost>,
     ) {
-        if !self.ask_pending(id, &call.key) {
+        let current = self.jobs.get(id).ok().flatten().is_some_and(|job| {
+            job.state == JobState::Waiting
+                && job.result.is_some_and(|result| {
+                    result["pending"]
+                        .as_array()
+                        .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == call.key))
+                        && result["dispatch"][&call.key]["native_session_id"]
+                            == dispatch["native_session_id"]
+                        && result["dispatch"][&call.key]["session_ref"] == dispatch["session_ref"]
+                        && result["journal"].get(&call.key).is_none()
+                })
+        });
+        if !current {
+            eprintln!("[workflow {id}] discarded stale poll for {}", call.key);
             return;
         }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
@@ -4995,13 +5067,14 @@ impl ApplicationPort for WorkflowApplication {
                     instance_ref: _,
                     name,
                     args,
+                    limits,
                 }) => {
                     let workflow = match self.workflows.get(&name) {
                         Ok(Some(workflow)) => workflow,
                         Ok(None) => return Some(Self::error("workflow_not_found")),
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
-                    let job = match self.start_run(name, workflow.source, args) {
+                    let job = match self.start_run_with_limit(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms)) {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),
                     };
@@ -5247,6 +5320,7 @@ fn run_step_with_ask_keys(
         args,
         stable_ask_keys,
         Arc::new(AtomicBool::new(false)),
+        None,
     )
 }
 fn run_step_interruptible(
@@ -5255,12 +5329,27 @@ fn run_step_interruptible(
     args: &Value,
     stable_ask_keys: bool,
     cancelled: Arc<AtomicBool>,
+    cpu: Option<(u64, Arc<AtomicU64>)>,
 ) -> StepResult {
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
     };
-    runtime.set_interrupt_handler(Some(Box::new(move || cancelled.load(Ordering::Relaxed))));
+    let started = Instant::now();
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let hit = Arc::clone(&exceeded);
+    let handler_cpu = cpu.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        let over = handler_cpu.as_ref().is_some_and(|(used, limit)| {
+            let limit = limit.load(Ordering::Relaxed);
+            limit != u64::MAX
+                && u128::from(*used) + started.elapsed().as_millis() >= u128::from(limit)
+        });
+        if over {
+            hit.store(true, Ordering::Relaxed);
+        }
+        cancelled.load(Ordering::Relaxed) || over
+    })));
     runtime.set_max_stack_size(256 * 1024);
     let context = match Context::full(&runtime) {
         Ok(context) => context,
@@ -5302,6 +5391,12 @@ fn run_step_interruptible(
         ctx.globals()
             .set("__stableAskKeys", stable_ask_keys)
             .map_err(|error| error.to_string())?;
+        let source_cpu = cpu.clone();
+        ctx.globals().set("__setCpuLimit", Func::from(move |value: u64| {
+            if let Some((_, limit)) = &source_cpu {
+                let _ = limit.compare_exchange(u64::MAX, value, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        })).map_err(|error| error.to_string())?;
         // The arguments travel as a JSON string literal, so no script text is ever interpolated.
         let args_literal = if args.is_null() {
             "undefined".to_owned()
@@ -5318,6 +5413,7 @@ fn run_step_interruptible(
             r#"
 globalThis.__result = undefined;
 globalThis.__error = undefined;
+if (typeof limits !== "undefined" && limits && Number.isSafeInteger(limits.cpuMs) && limits.cpuMs >= 0) __setCpuLimit(limits.cpuMs);
 (async () => {
   try { globalThis.__result = await main(globalThis.__args); }
   catch (error) { globalThis.__error = String(error); }
@@ -5349,6 +5445,13 @@ globalThis.__error = undefined;
         Ok::<_, String>((error, json_result))
     });
 
+    if exceeded.load(Ordering::Relaxed) {
+        let limit = cpu
+            .as_ref()
+            .map(|(_, limit)| limit.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        return StepResult::Failed(format!("cpu_budget_exceeded: {limit}"));
+    }
     match result {
         Err(error) => StepResult::Failed(error),
         Ok((Some(error), _)) => StepResult::Failed(error),
@@ -6886,6 +6989,15 @@ mod tests {
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
     }
+    #[tokio::test]
+    async fn exported_cpu_budget_stops_spinning_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.start_run("exported-budget".into(), "export const limits = { cpuMs: 30 }; export default async function main() { while (true) {} }".into(), Value::Null).unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+    }
 
     #[tokio::test]
     async fn cancellation_stops_open_child_and_records_outcome() {
@@ -7049,7 +7161,9 @@ mod tests {
                 "async function main() { while (true) {} }",
                 &Journal::new(),
                 &Value::Null,
+                true,
                 flag,
+                None,
             )
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -7332,6 +7446,7 @@ mod tests {
                     instance_ref: None,
                     name: "example.api".into(),
                     args: Value::Null,
+                    limits: None,
                 }),
             )
             .await
@@ -7738,6 +7853,7 @@ mod tests {
                     instance_ref: None,
                     name: "example.lead-branch-debt".into(),
                     args: json!({"repos": [{"path": repo.to_string_lossy(), "main": "main"}]}),
+                    limits: None,
                 }),
             )
             .await
@@ -8050,6 +8166,7 @@ mod tests {
                     instance_ref: None,
                     name: "example.lead-sessions-stalled".into(),
                     args: json!({"stalled_minutes": 30}),
+                    limits: None,
                 }),
             )
             .await

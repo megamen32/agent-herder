@@ -97,9 +97,7 @@ fn object_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
 
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
-        "coordination_note_get"
-        | "coordination_note_list"
-        | "human_messages" => true,
+        "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "project_memory" => args["action"] == "read",
         "worker" => args["action"] == "list",
@@ -1827,6 +1825,7 @@ pub enum Workflow {
         instance_ref: Option<String>,
         name: String,
         args: serde_json::Value,
+        limits: Option<WorkflowLimits>,
     },
     Status {
         instance_ref: Option<String>,
@@ -1848,6 +1847,12 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowLimits {
+    pub cpu_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2839,7 +2844,10 @@ mod tests {
         assert!(dispatch("session_create", input.clone()).is_err());
         assert!(matches!(
             dispatch("session_create_cloud", input),
-            Ok(Dispatched { request: Request::Create(Create::Cloud { .. }), .. })
+            Ok(Dispatched {
+                request: Request::Create(Create::Cloud { .. }),
+                ..
+            })
         ));
     }
 
