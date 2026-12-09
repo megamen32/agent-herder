@@ -12,3 +12,12 @@ fn opencode_wait_register_has_owner_runtime_and_caller_context() {
     assert!(multi_owner.contains("fn register_route"));
     assert!(multi_owner.contains("self.by_session(&session)"));
 }
+
+#[test]
+fn native_opencode_serves_workflows_and_starts_the_engine() {
+    let owner = include_str!("../src/bin/herder_native_stdio/owner_native_opencode.rs");
+    assert!(owner.contains("open_workflow_host("));
+    assert!(owner.contains("workflows.start_tick()"));
+    assert!(owner.contains("workflows.attach_reads(app.clone())"));
+    assert!(owner.contains("self.workflows.call(identity, request).await"));
+}

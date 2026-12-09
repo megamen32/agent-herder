@@ -312,9 +312,9 @@ impl MultiOwner {
             let binding = match route {
                 AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
                 AwaitRoute::Session(session) => self.by_session(&session).ok(),
-                AwaitRoute::Workflow => self.bindings.iter().find(|binding| {
-                    binding.adapter_available && serves_listing("workflow", &binding.harness)
-                }),
+                AwaitRoute::Workflow => {
+                    self.bindings.iter().find(|binding| binding.workflow_engine)
+                }
             };
             return match binding {
                 Some(binding) => binding.server.call_tool(request, ctx).await,
@@ -686,7 +686,8 @@ impl MultiOwner {
                 .bindings
                 .iter()
                 .filter(|binding| {
-                    binding.adapter_available && serves_listing(route_name, &binding.harness)
+                    binding.adapter_available
+                        && serves_listing(route_name, binding.workflow_engine, &binding.harness)
                 })
                 .collect();
             return match candidates.as_slice() {
@@ -1067,12 +1068,12 @@ pub(super) async fn serve_bindings(
 }
 
 /// Which owner bindings answer an instance-scoped listing when the caller
-/// omits instance_ref. Workflows run only in the native Codex owner; workflow
+/// omits instance_ref. The native Codex and OpenCode owners serve workflows;
 /// jobs also exist in the zcode owner's job registry.
-fn serves_listing(tool: &str, harness: &str) -> bool {
+fn serves_listing(tool: &str, workflow_engine: bool, harness: &str) -> bool {
     match tool {
-        "workflow" | "workflow_block" => harness == "codex",
-        "job_list" => matches!(harness, "codex" | "zcode"),
+        "workflow" | "workflow_block" => workflow_engine,
+        "job_list" => workflow_engine || harness == "zcode",
         _ => false,
     }
 }
@@ -1136,19 +1137,27 @@ mod tests {
             ),
             Some(AwaitRoute::Session("s2".into()))
         );
-        assert!(serves_listing("workflow", "codex"));
-        assert!(serves_listing("workflow_block", "codex"));
-        assert!(!serves_listing("workflow", "zcode"));
-        assert!(!serves_listing("workflow_block", "zcode"));
+        assert!(serves_listing("workflow", true, "codex"));
+        assert!(serves_listing("workflow", true, "opencode"));
+        assert!(serves_listing("job_list", true, "opencode"));
+        assert!(serves_listing("workflow_block", true, "codex"));
+        assert!(!serves_listing("workflow", false, "zcode"));
+        assert!(!serves_listing("workflow_block", false, "zcode"));
         // Jobs also exist in the zcode owner's registry.
-        assert!(serves_listing("job_list", "codex"));
-        assert!(serves_listing("job_list", "zcode"));
+        assert!(serves_listing("job_list", true, "codex"));
+        assert!(serves_listing("job_list", false, "zcode"));
         // A browser, unknown or unlabelled owner never answers these listings.
         for harness in [
             "chatgpt", "zai", "opencode", "hermes", "claude", "qoder", "",
         ] {
-            assert!(!serves_listing("job_list", harness), "job_list/{harness}");
-            assert!(!serves_listing("workflow", harness), "workflow/{harness}");
+            assert!(
+                !serves_listing("job_list", false, harness),
+                "job_list/{harness}"
+            );
+            assert!(
+                !serves_listing("workflow", false, harness),
+                "workflow/{harness}"
+            );
         }
     }
 }

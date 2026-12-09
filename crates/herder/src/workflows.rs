@@ -122,6 +122,7 @@ pub struct WorkflowDefinition {
 const BUILTIN_PREFIX: &str = "example.";
 
 const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow_get` with name example.api returns this text.
+// Workflow tools are served by any owner running a workflow engine. Pass instance_ref to select it.
 //
 // A workflow is TypeScript and its default export is the entry point:
 //   export default async function main(args) { /* ... */ return result; }
@@ -498,8 +499,8 @@ fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
         .unwrap_or(!remote)
 }
 
-fn model_for_create(is_codex: bool, remote: bool, model: Option<&str>) -> Option<String> {
-    (is_codex || remote)
+fn model_for_create(is_codex: bool, forward_model: bool, model: Option<&str>) -> Option<String> {
+    (is_codex || forward_model)
         .then(|| model.map(str::to_owned))
         .flatten()
 }
@@ -949,46 +950,70 @@ fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowReadError> {
     }
 }
 
-pub fn workflow_read_error(
-    error: crate::adapters::codex::read::CodexReadError,
-) -> WorkflowReadError {
-    use crate::adapters::codex::{
-        connection::{OpenError, RpcError},
-        read::CodexReadError,
-    };
+pub fn workflow_read_error(error: impl Into<WorkflowReadError>) -> WorkflowReadError {
+    error.into()
+}
 
-    match error {
-        CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
-            WorkflowReadError::Timeout
+impl From<crate::domain::adapter::ReadError> for WorkflowReadError {
+    fn from(error: crate::domain::adapter::ReadError) -> Self {
+        match error
+            .0
+            .strip_prefix("OpenCode message history returned HTTP ")
+            .and_then(|code| code.parse::<u16>().ok())
+        {
+            Some(401 | 403) => Self::Unauthorized,
+            Some(404 | 410) => Self::SessionMissing,
+            Some(429) => Self::RateLimited,
+            Some(500..=599) => Self::ServiceUnavailable,
+            Some(_) => Self::RequestRejected,
+            None if error.0.contains("rejected the configured identity") => Self::Unauthorized,
+            None if error.0.contains("timed out") => Self::Timeout,
+            None if error.0.contains("decoding response body") => Self::InvalidResponse,
+            None => Self::ConnectionUnavailable,
         }
-        CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
-            Some(401 | 403) => WorkflowReadError::Unauthorized,
-            Some(404 | 410) => WorkflowReadError::SessionMissing,
-            Some(429) => WorkflowReadError::RateLimited,
-            Some(500..=599) => WorkflowReadError::ServiceUnavailable,
-            Some(-32600 | -32602)
-                if message.starts_with("thread not found:")
-                    || message.starts_with("thread is archived:") =>
-            {
-                WorkflowReadError::SessionMissing
+    }
+}
+
+impl From<crate::adapters::codex::read::CodexReadError> for WorkflowReadError {
+    fn from(error: crate::adapters::codex::read::CodexReadError) -> Self {
+        use crate::adapters::codex::{
+            connection::{OpenError, RpcError},
+            read::CodexReadError,
+        };
+
+        match error {
+            CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
+                WorkflowReadError::Timeout
             }
-            _ => WorkflowReadError::RequestRejected,
-        },
-        CodexReadError::Rpc(
-            RpcError::NotRunning
-            | RpcError::Process(_)
-            | RpcError::Disconnected { .. }
-            | RpcError::Read { .. }
-            | RpcError::Write { .. }
-            | RpcError::NotificationWrite { .. },
-        )
-        | CodexReadError::Open(
-            OpenError::Socket { .. }
-            | OpenError::Proxy(_)
-            | OpenError::Spawn(_)
-            | OpenError::PipeUnavailable(_),
-        ) => WorkflowReadError::ConnectionUnavailable,
-        _ => WorkflowReadError::InvalidResponse,
+            CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
+                Some(401 | 403) => WorkflowReadError::Unauthorized,
+                Some(404 | 410) => WorkflowReadError::SessionMissing,
+                Some(429) => WorkflowReadError::RateLimited,
+                Some(500..=599) => WorkflowReadError::ServiceUnavailable,
+                Some(-32600 | -32602)
+                    if message.starts_with("thread not found:")
+                        || message.starts_with("thread is archived:") =>
+                {
+                    WorkflowReadError::SessionMissing
+                }
+                _ => WorkflowReadError::RequestRejected,
+            },
+            CodexReadError::Rpc(
+                RpcError::NotRunning
+                | RpcError::Process(_)
+                | RpcError::Disconnected { .. }
+                | RpcError::Read { .. }
+                | RpcError::Write { .. }
+                | RpcError::NotificationWrite { .. },
+            )
+            | CodexReadError::Open(
+                OpenError::Socket { .. }
+                | OpenError::Proxy(_)
+                | OpenError::Spawn(_)
+                | OpenError::PipeUnavailable(_),
+            ) => WorkflowReadError::ConnectionUnavailable,
+            _ => WorkflowReadError::InvalidResponse,
+        }
     }
 }
 
@@ -1005,6 +1030,10 @@ impl Default for AskObservation {
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
+    fn harness(&self) -> &'static str {
+        "codex"
+    }
+
     fn observe(
         &self,
         native_session_id: &str,
@@ -1574,6 +1603,14 @@ pub struct WorkflowHost {
 }
 
 impl WorkflowApplication {
+    pub async fn call_jobs(
+        &self,
+        identity: &ConnectionIdentity,
+        request: catalog::Request,
+    ) -> Option<CallToolResult> {
+        self.jobs.call(identity, request).await
+    }
+
     /// Let `herder()` reads run through the owner's own application under the host identity.
     pub fn attach_reads(&self, reads: Arc<dyn ApplicationPort>) -> bool {
         self.host
@@ -3141,7 +3178,13 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let is_codex = is_codex_dispatch(args["harness"].as_str(), remote_instance.is_some());
+        let local_opencode = remote_instance.is_none() && host.reader.harness() == "opencode";
+        let harness = if local_opencode {
+            Some("opencode")
+        } else {
+            args["harness"].as_str()
+        };
+        let is_codex = is_codex_dispatch(harness, remote_instance.is_some());
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
@@ -3154,9 +3197,7 @@ impl WorkflowApplication {
             return;
         };
         let instance = remote_instance.unwrap_or(&host.instance_ref);
-        let harness = args["harness"]
-            .as_str()
-            .unwrap_or(if is_codex { "codex" } else { "" });
+        let harness = harness.unwrap_or(if is_codex { "codex" } else { "" });
         let model = args["model"].as_str();
         let cwd = args["cwd"]
             .as_str()
@@ -3251,7 +3292,11 @@ impl WorkflowApplication {
                 instance_ref: instance.to_owned(),
                 name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
                 cwd: cwd.to_owned(),
-                model: model_for_create(is_codex, remote_instance.is_some(), model),
+                model: model_for_create(
+                    is_codex,
+                    remote_instance.is_some() || local_opencode,
+                    model,
+                ),
                 reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                 service_tier: None,
             });
