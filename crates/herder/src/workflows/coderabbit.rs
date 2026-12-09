@@ -5,7 +5,7 @@ use crate::{
         BaseFile, DraftRequest, MAX_DRAFT_INPUT_BYTES, MAX_TREE_BYTES, MAX_TREE_ENTRIES, valid_gate,
     },
     application::automation_jobs::{JobRegistry, JobState},
-    pr_patch::{Change, MAX_PATCH_BYTES, Policy, oid},
+    pr_patch::{Change, MAX_FINDING_BYTES, MAX_PATCH_BYTES, Policy, oid},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,7 +23,6 @@ use tokio::{
     process::{Child, Command},
 };
 
-const MAX_FINDING_BYTES: usize = 16 * 1024;
 const CONFIG_ENV: &str = "AGENT_HERDER_CODERABBIT_ISOLATED_CONFIG_FILE";
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 

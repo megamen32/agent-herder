@@ -60,7 +60,7 @@ async fn publish_from_stdin(
     }
     let changes: Vec<Change> = serde_json::from_slice(&input)?;
     let publisher = Publisher::new(policy, token.trim().to_owned(), api)?;
-    publisher
+    tokio::time::timeout(std::time::Duration::from_secs(150), publisher
         .publish_with_permit(changes, async {
             use tokio::io::AsyncReadExt;
             if let Some(path) = permit {
@@ -71,7 +71,7 @@ async fn publish_from_stdin(
             }
             Ok(())
         })
-        .await
+        )).await.map_err(|_| "publisher deadline exceeded")?
 }
 
 fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {

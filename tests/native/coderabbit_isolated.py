@@ -78,7 +78,7 @@ def exercise(root, http_bin, worker_bin, publisher_fixture, bootstrap, codex_elf
     private(policy_path, policy)
     git_config = repo / '.git' / 'config'
     original_config = git_config.read_bytes()
-    finding = '<!-- coderabbit-ai-generated:v1 -->\n' + ' '.join(f'fixture-path:{path}' for path in (token, policy_path, git_config))
+    finding = '<!-- coderabbit-ai-generated:v1 -->\nfixture-paths:' + json.dumps([str(token), str(policy_path), str(git_config)])
 
     class GitHub(BaseHTTPRequestHandler):
         def log_message(self, *_):

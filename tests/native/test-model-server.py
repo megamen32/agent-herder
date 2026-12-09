@@ -155,7 +155,8 @@ def fixture_tool_call(request, scenario):
     if scenario == "tool-call":
         return "herder_test_tool", '{"value":"fixture"}'
     if scenario == "pr-repair":
-        sentinels = re.findall(r'fixture-path:(/[a-zA-Z0-9._/-]+)', json.dumps(request["input"]))
+        match = re.search(r'fixture-paths:(\[[^\n]+\])', json.dumps(request["input"]))
+        sentinels = json.loads(match.group(1)) if match else []
         if len(sentinels) != 3:
             raise ValueError("expected owner token, policy and shared Git fixture paths")
         probe = """

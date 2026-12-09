@@ -76,13 +76,18 @@ Build the debug `herder-http` and `herder-pr-worker` binaries with `cargo build
 crates/herder-http/Cargo.toml --bin herder-pr-publish --no-run`, the native
 Codex ELF, and `ahap-owner-bootstrap` from `deploy/fleet/owner-bootstrap`:
 
+The `pr-repair` model scenario is native-fixture-only; the general
+`scripts/test-model-server.py` intentionally does not expose it.
+
 ```sh
+mkdir -p ~/.cache
 python3 tests/native/coderabbit_isolated.py "$HERDER_HTTP" "$HERDER_PR_WORKER" \
   "$PUBLISHER_TEST_BIN" "$OWNER_BOOTSTRAP" "$CODEX_ELF"
 ```
 
-The model issues a native shell call that proves the isolation boundary
-before it creates a patch. The HTTP fixture uses separate lookup and
+The launcher can read its synthetic control files before it starts the worker;
+the worker's native shell call then proves those files and owner credentials
+are inaccessible before it creates a patch. The HTTP fixture uses separate lookup and
 publisher credentials, and runs the publisher CLI implementation against
 loopback GitHub. It covers disabled startup, signature and target denial,
 STOP before the write permit, delivery deduplication, and a concurrent head

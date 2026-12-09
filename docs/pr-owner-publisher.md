@@ -37,7 +37,7 @@ ordinary `100644` files and fails closed if GitHub truncates the tree.
 
 ```sh
 cargo build --locked --manifest-path crates/herder-http/Cargo.toml --bin herder-pr-publish
-herder-pr-publish /owner/private/pr-policy.json < changes.json
+crates/herder-http/target/debug/herder-pr-publish /owner/private/pr-policy.json < changes.json
 ```
 
 For example, `changes.json` can be

@@ -227,7 +227,7 @@ impl CodeRabbit {
                 if comment["id"].as_u64() == Some(comment_id) {
                     outstanding = (is_bot(&comment["user"])
                         && comment["in_reply_to_id"].is_null()
-                        && body.len() <= 16 * 1024
+                        && body.len() <= herder::pr_patch::MAX_FINDING_BYTES
                         && body.starts_with("<!-- coderabbit-ai-generated:v1 -->")
                         && !body.to_ascii_lowercase().contains("addressed in commit"))
                         .then(|| json!({"path": comment["path"], "line": comment["line"], "body": body}));
