@@ -221,6 +221,9 @@ describe("workflow code and inspection", () => {
     expect(source).toContain('role="alert"');
     expect(source).toContain('client.list(selectedExecution?.id)');
     expect(source).toContain('clearInterval(timer)');
+    expect(source).toContain('selectionVersion.current += 1');
+    expect(source).toContain('setDraftName(""); setDraftSource("")');
+    expect(readFileSync(new URL('../src/web-ui/workspace.css', import.meta.url), 'utf8')).toContain('.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-workflows,.nav-item-menu');
     const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('}, [client, selectedExecution?.id])'));
     expect(refresh).not.toContain('setDraftSource');
     expect(refresh).not.toContain('setDefinition');

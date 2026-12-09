@@ -242,9 +242,12 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   const [error, setError] = React.useState("");
   const [operationError, setOperationError] = React.useState("");
   const [selectedExecution, setSelectedExecution] = React.useState<WorkflowExecution>();
+  const selectionVersion = React.useRef(0);
 
   const openDefinition = React.useCallback(async (name: string) => {
+    const version = ++selectionVersion.current;
     const next = await client.getDefinition(name);
+    if (version !== selectionVersion.current) return;
     setDefinition(next); setDraftName(next.name); setDraftSource(next.source); setCreating(false);
   }, [client]);
   const load = React.useCallback(async () => {
@@ -284,15 +287,17 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     finally { setBusy(false); }
   };
   const save = () => operate(async () => {
+    const version = selectionVersion.current;
     const saved = creating
       ? await client.createDefinition({ name: draftName.trim(), source: draftSource })
       : await client.updateDefinition(definition!.name, { source: draftSource, expectedRevision: definition!.revision });
-    setDefinition(saved); setDraftName(saved.name); setDraftSource(saved.source); setCreating(false);
+    if (version === selectionVersion.current) { setDefinition(saved); setDraftName(saved.name); setDraftSource(saved.source); setCreating(false); }
     setOverview(await client.list());
   });
   const remove = () => {
     if (!definition || !window.confirm(`Удалить workflow «${definition.name}»?`)) return;
-    void operate(async () => { await client.deleteDefinition(definition.name, definition.revision); setDefinition(undefined); setOverview(await client.list()); });
+    const version = selectionVersion.current;
+    void operate(async () => { await client.deleteDefinition(definition.name, definition.revision); if (version === selectionVersion.current) { selectionVersion.current += 1; setDefinition(undefined); setDraftName(""); setDraftSource(""); } setOverview(await client.list()); });
   };
   const run = () => {
     if (!definition) return;
@@ -308,6 +313,6 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   return <WorkflowWorkspace overview={overview} definition={definition} selectedExecution={selectedExecution} draftName={draftName} draftSource={draftSource} creating={creating} busy={busy} operationError={operationError}
     onSelectDefinition={(name) => { setOperationError(""); void openDefinition(name).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow")); }}
     onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}
-    onCreate={() => { setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
+    onCreate={() => { selectionVersion.current += 1; setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
     onSave={() => void save()} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={(execution) => { setSelectedExecution(execution); void client.list(execution.id).then((next) => { setOverview(next); setSelectedExecution((current) => current?.id === execution.id ? [...next.activeRuns, ...next.executions].find((run) => run.id === current.id) ?? current : current); }).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось загрузить запуск")); }} />;
 }

@@ -43,7 +43,7 @@ impl Provider {
             return Ok(SessionId::Draft(format!("draft:{suffix}")));
         }
         let route = match self {
-            Self::ChatGpt => native,
+            Self::ChatGpt | Self::DeepSeek => native,
             Self::Zai => native
                 .strip_prefix("route%3A")
                 .or_else(|| native.strip_prefix("route:"))
@@ -59,6 +59,7 @@ impl Provider {
     fn public_route(self, remote: &str) -> String {
         match self {
             Self::ChatGpt => format!("chatgpt::{remote}"),
+            Self::DeepSeek => format!("deepseek::{remote}"),
             Self::Zai => format!("zai::route%3A{remote}"),
         }
     }
@@ -544,6 +545,7 @@ impl Sessions {
                         .await
                         .map_err(RpcError::from),
                     Page::ChatGpt(_) => unreachable!(),
+                    Page::DeepSeek(_) => unreachable!(),
                 };
                 page.release().await;
                 let Some((remote, message)) = submission? else {
@@ -890,14 +892,15 @@ impl Sessions {
                 })
                 .await
             }
+            Page::DeepSeek(page) if files.is_empty() => page.submit_message(None, text).await,
+            Page::DeepSeek(_) => Err(BeforeSend),
             page @ Page::ChatGpt(_) => timeout_at(
                 deadline,
                 page.submit_first(text, files, input, |boundary, ticket| {
                     self.drafts
                         .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
-                        .map(|armed_now| {
+                        .inspect(|_| {
                             armed.set(true);
-                            armed_now
                         })
                         .map_err(|_| BeforeSend)
                 }),

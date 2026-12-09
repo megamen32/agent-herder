@@ -25,9 +25,14 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
+
+mod deepseek;
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
@@ -143,9 +148,10 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
-//   times; compilation and the script itself have no time limit, so never loop forever.
-// Cancelling a run marks it cancelled and skips its remaining steps; it does not stop a child
-//   session that an agent() call already started.
+//   times. CPU execution has no default limit; optionally set limits.cpuMs on workflow_run
+//   or export const limits = { cpuMs: ... } from the workflow.
+// Cancelling a run interrupts its synchronous script and requests a stop for each open child session.
+//   The cancellation events record the outcome of each stop request.
 // Reading outside the sandbox:
 // - git({ op: "branches", path, main }) lists the branches of a repository on this host. It only
 //   reads, the host assembles every git argument, and one call is limited to 20 s.
@@ -215,6 +221,8 @@ pub struct WorkflowAutomation {
     pub last_fired_at_ms: Option<u64>,
     #[serde(default)]
     pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,10 +329,20 @@ impl WorkflowRepository {
         source: &str,
         expected_revision: Option<u64>,
     ) -> io::Result<WorkflowDefinition> {
+        self.save_source_with_triggers(name, source, expected_revision, None)
+    }
+
+    fn save_source_with_triggers(
+        &self,
+        name: &str,
+        source: &str,
+        expected_revision: Option<u64>,
+        triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
+    ) -> io::Result<WorkflowDefinition> {
         let definition = WorkflowDefinition {
             name: name.to_owned(),
             source: source.to_owned(),
-            triggers: workflow_triggers_from_source(source),
+            triggers: triggers.or_else(|| workflow_triggers_from_source(source)),
             revision: 0,
             updated_at_ms: 0,
             builtin: false,
@@ -340,7 +358,7 @@ impl WorkflowRepository {
         let mut file = self.read()?;
         let current = file.workflows.iter().find(|item| item.name == name);
         let current_revision = current.map_or(0, |item| item.revision.max(1));
-        if let Some(current) = current && current.source == source {
+        if let Some(current) = current && current.source == source && current.triggers == definition.triggers {
             let unchanged = expected_revision.is_none()
                 || expected_revision == Some(current_revision)
                 || expected_revision
@@ -356,8 +374,9 @@ impl WorkflowRepository {
             ));
         }
         let now = unix_ms();
+        let last_revision = file.revisions.iter().filter(|item| item.name == name).map(|item| item.revision).max().unwrap_or(0);
         let definition = WorkflowDefinition {
-            revision: current_revision + 1,
+            revision: current_revision.max(last_revision) + 1,
             updated_at_ms: now,
             ..definition
         };
@@ -373,7 +392,7 @@ impl WorkflowRepository {
             revision: definition.revision,
             created_at_ms: now,
         });
-        sync_automations(&mut file, &definition, now)?;
+        sync_automations(&mut file, &definition, now, false)?;
         file.workflows
             .sort_by(|left, right| left.name.cmp(&right.name));
         self.write(&file)?;
@@ -591,32 +610,25 @@ impl WorkflowRepository {
 
     fn claim_due_cron(&self, now: u64) -> io::Result<Vec<(WorkflowAutomation, u64)>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
-        let mut file = self.read()?;
+        let file = self.read()?;
         let mut due = Vec::new();
-        for automation in &mut file.automations {
+        for automation in &file.automations {
             let Some(scheduled_at) = automation.next_fire_at_ms else {
                 continue;
             };
             if automation.enabled && scheduled_at <= now {
-                automation.last_fired_at_ms = Some(scheduled_at);
-                automation.next_fire_at_ms = next_workflow_cron(&automation.trigger, now)?;
                 due.push((automation.clone(), scheduled_at));
             }
-        }
-        if !due.is_empty() {
-            self.write(&file)?;
         }
         Ok(due)
     }
 
-    fn record_automation_run(&self, automation_ref: &str, run_id: &str) -> io::Result<()> {
+    fn complete_cron(&self, automation_ref: &str, scheduled_at: u64, run_id: &str) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let mut file = self.read()?;
-        if let Some(automation) = file
-            .automations
-            .iter_mut()
-            .find(|item| item.automation_ref == automation_ref)
-        {
+        if let Some(automation) = file.automations.iter_mut().find(|item| item.automation_ref == automation_ref && item.next_fire_at_ms == Some(scheduled_at)) {
+            automation.last_fired_at_ms = Some(scheduled_at);
+            automation.next_fire_at_ms = next_workflow_cron(&automation.trigger, unix_ms().max(scheduled_at))?;
             automation.last_run_id = Some(run_id.to_owned());
             self.write(&file)?;
         }
@@ -681,7 +693,7 @@ impl WorkflowRepository {
                     created_at_ms: migrated_at,
                 });
             }
-            sync_automations(&mut file, &workflow, migrated_at)?;
+            sync_automations(&mut file, &workflow, migrated_at, true)?;
         }
         file.revisions
             .sort_by(|left, right| (&left.name, left.revision).cmp(&(&right.name, right.revision)));
@@ -710,6 +722,7 @@ fn sync_automations(
     file: &mut WorkflowFile,
     definition: &WorkflowDefinition,
     now: u64,
+    allow_invalid: bool,
 ) -> io::Result<()> {
     let prefix = format!("workflow:{}:", digest(definition.name.as_bytes()));
     let previous: BTreeMap<String, WorkflowAutomation> = file
@@ -729,8 +742,12 @@ fn sync_automations(
         .enumerate()
     {
         let automation_ref = format!("{prefix}{index}");
-        let next_fire_at_ms = next_workflow_cron(&trigger, now)?;
-        let automation = match previous.get(&automation_ref) {
+        let (next_fire_at_ms, diagnostic) = match next_workflow_cron(&trigger, now) {
+            Ok(next) => (next, None),
+            Err(error) if allow_invalid => (None, Some(error.to_string())),
+            Err(error) => return Err(error),
+        };
+        let mut automation = match previous.get(&automation_ref) {
             Some(existing) if existing.trigger == trigger => existing.clone(),
             Some(existing) => WorkflowAutomation {
                 trigger,
@@ -752,8 +769,14 @@ fn sync_automations(
                 next_fire_at_ms,
                 last_fired_at_ms: None,
                 last_run_id: None,
+                diagnostic: None,
             },
         };
+        if diagnostic.is_some() {
+            automation.enabled = false;
+            automation.next_fire_at_ms = None;
+        }
+        automation.diagnostic = diagnostic;
         file.automations.push(automation);
     }
     Ok(())
@@ -1098,7 +1121,9 @@ const FACADE_DTS: &str = r#"
 declare var globalThis: any;
 declare var workflowGlobal: any;
 /** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; structured asks resolve only after schema validation. */
-declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
+interface AgentTool { name: string; description?: string; effect: "read" | "write"; inputSchema: unknown; }
+interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; instance?: string; limits?: { maxRounds?: number; maxToolCalls?: number; maxOutputBytes?: number }; timeoutMs?: number; }
+declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
 /** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
@@ -1241,7 +1266,14 @@ if (diagnostics.length) {
   process.stderr.write(ts.formatDiagnostics(diagnostics, host));
   process.exit(2);
 }
-const runnable = source
+const parsed = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.ES2020, true, ts.ScriptKind.TS);
+const limitsDeclaration = parsed.statements.find(s => ts.isVariableStatement(s)
+  && s.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
+  && s.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'limits'));
+const instrumented = limitsDeclaration
+  ? source.slice(0, limitsDeclaration.end) + '\nif (limits && Number.isSafeInteger(limits.cpuMs) && limits.cpuMs >= 0) __setCpuLimit(limits.cpuMs);\n' + source.slice(limitsDeclaration.end)
+  : source;
+const runnable = instrumented
   .replace(/export\s+default\s+/g, 'globalThis.main = ')
   .replace(/export\s+(?=(const|let|var|function|class)\b)/g, '');
 process.stdout.write(ts.transpileModule(runnable, {
@@ -1726,7 +1758,8 @@ async fn execute_http_request(
     allow_private: bool,
 ) -> Result<RawHttpResponse, String> {
     let request = materialize_http_request(request, resolve_secret, allow_private)?;
-    for attempt in 0..=request.retries {
+    let retries = if matches!(request.method, reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS) { request.retries } else { 0 };
+    for attempt in 0..=retries {
         let result = tokio::time::timeout(
             request.timeout,
             execute_http_attempt(&request, allow_private),
@@ -1735,10 +1768,10 @@ async fn execute_http_request(
         .map_err(|_| "HTTP request timed out".to_owned())?;
         match result {
             Ok(response)
-                if attempt < request.retries
+                if attempt < retries
                     && (response.status == 429 || response.status >= 500) => {}
             Ok(response) => return Ok(response),
-            Err(_) if attempt < request.retries => {}
+            Err(_) if attempt < retries => {}
             Err(error) => return Err(error),
         }
     }
@@ -1775,7 +1808,7 @@ async fn execute_http_attempt(
             .await
             .map_err(|_| "HTTP transport failed".to_owned())?;
         let status = response.status();
-        if status.is_redirection() {
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
             if redirect == request.redirects {
                 return Err("HTTP redirect limit reached".into());
             }
@@ -1858,14 +1891,22 @@ fn sensitive_header(name: &str) -> bool {
         || name.contains("secret")
 }
 
-fn redact_text(mut text: String, secrets: &[String]) -> String {
-    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
-        text = text.replace(secret, "[REDACTED]");
-        if let Ok(encoded) = serde_json::to_string(secret) {
-            text = text.replace(&encoded[1..encoded.len() - 1], "[REDACTED]");
-        }
+fn redact_text(text: String, secrets: &[String]) -> String {
+    let patterns: Vec<String> = secrets.iter().filter(|secret| !secret.is_empty()).flat_map(|secret| {
+        let encoded = serde_json::to_string(secret).unwrap_or_default();
+        [secret.clone(), encoded.get(1..encoded.len().saturating_sub(1)).unwrap_or("").to_owned()]
+    }).filter(|pattern| !pattern.is_empty()).collect();
+    let mut remaining = text.as_str();
+    let mut redacted = String::new();
+    loop {
+        let next = patterns.iter().filter_map(|pattern| remaining.find(pattern).map(|pos| (pos, pattern.len()))).min_by_key(|(pos, len)| (*pos, std::cmp::Reverse(*len)));
+        let Some((pos, len)) = next else { redacted.push_str(remaining); break; };
+        redacted.push_str(&remaining[..pos]);
+        redacted.push_str("[REDACTED]");
+        if redacted.len() > HTTP_RESPONSE_LIMIT { return "[REDACTED]".into(); }
+        remaining = &remaining[pos + len..];
     }
-    text
+    if redacted.len() > HTTP_RESPONSE_LIMIT { "[REDACTED]".into() } else { redacted }
 }
 
 pub fn browser_mcp_request(tool: &str, args: Value) -> (&'static str, Value) {
@@ -1881,9 +1922,12 @@ pub struct WorkflowApplication {
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
+    aborts: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     slots: Arc<Mutex<ModelSlots>>,
     #[cfg(test)]
     immediate_test_effect: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    immediate_test_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(target_os = "linux")]
     isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
@@ -2579,6 +2623,45 @@ fn normalize_workflow_args(args: Value) -> Value {
     }
 }
 
+fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
+    job.state == JobState::Waiting
+        && job.result.as_ref().is_some_and(|result| {
+            result["pending"]
+                .as_array()
+                .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
+                && result["dispatch"][key]["native_session_id"] == expected["native_session_id"]
+                && result["dispatch"][key]["session_ref"] == expected["session_ref"]
+                && result["journal"].get(key).is_none()
+        })
+}
+fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
+    let tail = phase
+        .filter(|phase| !phase.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            prompt
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|word| !word.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+    let tail = if tail.chars().count() > 40 {
+        let shortened: String = tail.chars().take(40).collect();
+        shortened
+            .rsplit_once(' ')
+            .map_or(shortened.clone(), |(words, _)| words.to_owned())
+    } else {
+        tail
+    };
+    let workflow = workflow.replace("job-", "");
+    let room = 60usize.saturating_sub(tail.chars().count() + 3);
+    let head: String = workflow.chars().take(room).collect();
+    format!("{} · {}", head.trim_end(), tail.trim()).replace("job-", "")
+}
+
 pub struct WorkflowHost {
     pub identity: ConnectionIdentity,
     pub create: Arc<dyn ApplicationPort>,
@@ -2594,6 +2677,25 @@ pub struct WorkflowHost {
 }
 
 impl WorkflowApplication {
+    fn child_session_title(&self, id: &str, args: &Value) -> String {
+        let job = self.jobs.get(id).ok().flatten();
+        let workflow = job
+            .as_ref()
+            .and_then(|job| {
+                job.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["workflow_name"].as_str())
+                    .or_else(|| job.request_key.split(':').next())
+            })
+            .unwrap_or("workflow");
+        let phase = job
+            .as_ref()
+            .and_then(|job| job.metadata.as_ref())
+            .and_then(|metadata| metadata["events"].as_array())
+            .and_then(|events| events.iter().rev().find(|event| event["kind"] == "phase"))
+            .and_then(|event| event["value"].as_str());
+        child_title(workflow, phase, args["prompt"].as_str().unwrap_or_default())
+    }
     /// Let `herder()` reads run through the owner's own application under the host identity.
     pub fn attach_reads(&self, reads: Arc<dyn ApplicationPort>) -> bool {
         self.host
@@ -2622,9 +2724,12 @@ impl WorkflowApplication {
             jobs,
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
+            aborts: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
             #[cfg(test)]
             immediate_test_effect: None,
+            #[cfg(test)]
+            immediate_test_write: None,
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
@@ -2652,9 +2757,12 @@ impl WorkflowApplication {
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
+            aborts: Arc::clone(&self.aborts),
             slots: Arc::clone(&self.slots),
             #[cfg(test)]
             immediate_test_effect: self.immediate_test_effect.clone(),
+            #[cfg(test)]
+            immediate_test_write: self.immediate_test_write.clone(),
             #[cfg(target_os = "linux")]
             isolated_repair: self.isolated_repair.clone(),
         })
@@ -2666,8 +2774,22 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
+        self.start_run_with_limit(name, source, args, None)
+    }
+    fn start_run_with_limit(
+        &self,
+        name: String,
+        source: String,
+        args: Value,
+        cpu_limit: Option<u64>,
+    ) -> Result<JobRecord, &'static str> {
         // Keep retries compatible with runs admitted before string arguments were normalized.
-        let request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        let request_key = format!(
+            "{}:{}{}",
+            name,
+            digest(args.to_string().as_bytes()),
+            cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default()
+        );
         let mut args = normalize_workflow_args(args);
         if name == "coderabbit-fix"
             && let Some(args) = args.as_object_mut()
@@ -2688,7 +2810,7 @@ impl WorkflowApplication {
             .unwrap_or(0);
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        if legacy_request_key != request_key {
+        if cpu_limit.is_none() && legacy_request_key != request_key {
             let jobs = self.jobs.list().map_err(|_| "workflow_store_unavailable")?;
             if let Some(job) = jobs
                 .iter()
@@ -2706,8 +2828,11 @@ impl WorkflowApplication {
         let mut metadata = json!({
             "args": args,
             "workflow": name,
+            "workflow_name": name,
             "definition_revision": definition_revision,
-            "stable_ask_keys": true
+            "stable_ask_keys": true,
+            "cpu_limit_ms": cpu_limit,
+            "cpu_ms": 0
         });
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
@@ -2979,6 +3104,13 @@ impl WorkflowApplication {
                 continue;
             }
             let Some(result) = job.result.as_ref() else {
+                let _ = self.jobs.update(&job.id, |job| {
+                    if job.state == JobState::Waiting && job.result.is_none() {
+                        job.state = JobState::Failed;
+                        job.error = Some("workflow_snapshot_missing".into());
+                        job.status_message = Some("workflow failed".into());
+                    }
+                });
                 continue;
             };
             let Some(source) = result["source"].as_str() else {
@@ -2990,7 +3122,39 @@ impl WorkflowApplication {
             };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+            if pending.iter().any(|call| matches!(call.kind.as_str(), "http" | "browser") && result["dispatch"][&call.key]["immediate_intent"] == true) {
+                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
+                continue;
+            }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                if call.args["harness"] == "deepseek"
+                    && (call.args["options"]["tools"].is_array()
+                        || !call.args["options"]["finalSchema"].is_null())
+                {
+                    let Some(host) = self.host.as_ref() else {
+                        continue;
+                    };
+                    let key = slot_key(call, host);
+                    let slot = json!(key);
+                    let held = result["dispatch"][&call.key]["slot"] == slot;
+                    if !held {
+                        let limit = self
+                            .slots
+                            .lock()
+                            .expect("workflow slots are not poisoned")
+                            .limits
+                            .get(&key)
+                            .copied()
+                            .unwrap_or_else(ModelSlots::maximum);
+                        let used = occupied.entry(key).or_default();
+                        if *used >= limit || !self.record_dispatch_attempt(&job.id, call, slot) {
+                            continue;
+                        }
+                        *used += 1;
+                    }
+                    self.drive_deepseek_once(&job.id, source, &journal, &pending, call);
+                    continue;
+                }
                 let reserved_worker = repair_worker(job)
                     .filter(|(_, key)| *key == call.key)
                     .map(|(worker, _)| worker);
@@ -3072,6 +3236,7 @@ impl WorkflowApplication {
                             call,
                             "workflow dispatch attempt limit reached",
                             false,
+                            None,
                         );
                         continue;
                     }
@@ -3196,7 +3361,7 @@ impl WorkflowApplication {
             if let Ok(run) = self.start_run(workflow.name, workflow.source, event) {
                 let _ = self
                     .workflows
-                    .record_automation_run(&automation.automation_ref, &run.id);
+                    .complete_cron(&automation.automation_ref, scheduled_at_ms, &run.id);
             }
         }
     }
@@ -3204,6 +3369,56 @@ impl WorkflowApplication {
     /// Claim a suspended run for exactly one advancing task; later ticks leave it alone.
     fn spawn_advance(&self, id: String, source: String, journal: Journal) {
         self.spawn_advance_with_cursor(id, source, journal, None);
+    }
+
+    fn spawn_advance_from_poll(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        key: String,
+        dispatch: Value,
+        cursor: Option<String>,
+    ) {
+        let Some(answer) = journal.get(&key).cloned() else {
+            return;
+        };
+        let mut claimed_journal = None;
+        let _ = self.jobs.update(&id, |job| {
+            let Some(result) = job.result.as_ref() else {
+                return;
+            };
+            if job.state != JobState::Waiting
+                || !result["pending"]
+                    .as_array()
+                    .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
+                || result["dispatch"][&key]["native_session_id"] != dispatch["native_session_id"]
+                || result["dispatch"][&key]["session_ref"] != dispatch["session_ref"]
+            {
+                return;
+            }
+            let Ok(mut current) = serde_json::from_value::<Journal>(result["journal"].clone())
+            else {
+                return;
+            };
+            if current.contains_key(&key) {
+                return;
+            }
+            current.insert(key.clone(), answer);
+            claimed_journal = Some(current);
+            job.state = JobState::Running;
+            job.status_message = Some("workflow running".into());
+        });
+        let Some(journal) = claimed_journal else {
+            eprintln!("[workflow {id}] discarded stale poll for {key}");
+            return;
+        };
+        let application = self.clone_for_task();
+        tokio::spawn(async move {
+            application
+                .advance_with_cursor(id, source, journal, cursor.map(|cursor| (key, cursor)))
+                .await;
+        });
     }
 
     fn spawn_advance_with_cursor(
@@ -3256,15 +3471,163 @@ impl WorkflowApplication {
             .get(id)
             .ok()
             .flatten()
-            .is_some_and(|job| job.state == JobState::Cancelling)
+            .is_some_and(|job| matches!(job.state, JobState::Cancelling | JobState::Cancelled))
     }
 
     /// Finish a requested cancellation; a terminal run is left as it is.
     fn cancel(&self, id: &str) {
-        let _ = self.jobs.update(id, |job| {
-            job.state = JobState::Cancelled;
-            job.status_message = Some("workflow cancelled".into());
+        self.abort(id);
+        let Some(job) = self.jobs.get(id).ok().flatten() else {
+            return;
+        };
+        let children: Vec<(String, String, bool)> = job
+            .result
+            .as_ref()
+            .and_then(|result| {
+                result["pending"].as_array().map(|pending| {
+                    pending
+                        .iter()
+                        .filter_map(|call| {
+                            let key = call["key"].as_str()?;
+                            let dispatch = &result["dispatch"][key];
+                            let session = dispatch["session_ref"].as_str()?;
+                            Some((
+                                key.to_owned(),
+                                session.to_owned(),
+                                dispatch["remote"] == json!(true),
+                            ))
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        if children.is_empty() {
+            let _ = self.jobs.update(id, |job| {
+                if job.state == JobState::Cancelling {
+                    job.state = JobState::Cancelled;
+                    job.status_message = Some("workflow cancelled".into());
+                }
+            });
+            return;
+        }
+        let claim = format!("cancel:{id}");
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&claim) {
+                return;
+            }
+            inflight.insert(claim.clone(), id.to_owned());
+        }
+        let application = self.clone_for_task();
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            for (key, session, remote) in children {
+                let mut started = false;
+                let _ = application.jobs.update(&id, |job| {
+                    if job.state != JobState::Cancelling { return; }
+                    let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                    if !metadata["events"].is_array() { metadata["events"] = json!([]); }
+                    let events = metadata["events"].as_array_mut().expect("events is an array");
+                    if events.iter().any(|event| event["kind"] == "cancel" && event["key"] == key) { return; }
+                    events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
+                    started = true;
+                });
+                if !started {
+                    continue;
+                }
+                let port = if remote {
+                    FLEET.get().cloned()
+                } else {
+                    application
+                        .host
+                        .as_ref()
+                        .map(|host| host.reads.get().unwrap_or(&host.deliver).clone())
+                };
+                let result = if let (Some(port), Some(host)) = (port, application.host.as_ref()) {
+                    port.call(
+                        &host.identity,
+                        catalog::Request::Stop(catalog::Stop::Stop {
+                            session_ref: session.clone(),
+                            request_key: format!("wf-cancel:{id}:{key}"),
+                        }),
+                    )
+                    .await
+                } else {
+                    None
+                };
+                let outcome = match result {
+                    Some(result) if result.is_error != Some(true) => result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|content| content["outcome"].as_str())
+                        .unwrap_or("accepted")
+                        .to_owned(),
+                    Some(_) => "failed".to_owned(),
+                    None => "unavailable".to_owned(),
+                };
+                let _ = application.jobs.update(&id, |job| {
+                    if let Some(events) = job
+                        .metadata
+                        .as_mut()
+                        .and_then(|metadata| metadata["events"].as_array_mut())
+                        && let Some(event) = events
+                            .iter_mut()
+                            .find(|event| event["kind"] == "cancel" && event["key"] == key)
+                    {
+                        event["outcome"] = json!(outcome);
+                    }
+                });
+            }
+            let _ = application.jobs.update(&id, |job| {
+                if job.state == JobState::Cancelling {
+                    job.state = JobState::Cancelled;
+                    job.status_message = Some("workflow cancelled".into());
+                }
+            });
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&claim);
         });
+    }
+
+    async fn persist_immediate_snapshot(&self, id: &str, result: &Value) -> bool {
+        loop {
+            #[cfg(test)]
+            if self.immediate_test_write.as_ref().is_some_and(|write| !write()) {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let mut saved = false;
+            match self.jobs.update(id, |job| {
+                if job.state == JobState::Running {
+                    job.result = Some(result.clone());
+                    saved = true;
+                }
+            }) {
+                Ok(_) if saved => return true,
+                Ok(_) => {
+                    if self.is_cancelling(id) { self.cancel(id); }
+                    return false;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+    }
+
+    fn abort(&self, id: &str) {
+        if let Some(flag) = self
+            .aborts
+            .lock()
+            .expect("workflow abort state is not poisoned")
+            .remove(id)
+        {
+            flag.store(true, Ordering::Relaxed);
+        }
     }
 
     /// What a resume needs (`result`) and what a reader needs (`metadata`) for a run.
@@ -3289,6 +3652,14 @@ impl WorkflowApplication {
         if let Some((call_key, message_id)) = completion_cursor {
             dispatch[call_key]["last_message_id"] = json!(message_id);
         }
+        let cpu_ms = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| metadata["cpu_ms"].as_u64())
+            .unwrap_or(0);
         let mut metadata = json!({
             "source": source,
             "journal": journal,
@@ -3306,6 +3677,7 @@ impl WorkflowApplication {
                     "pending": pending,
                     "due_at": due_at,
                     "dispatch": dispatch,
+                    "cpu_ms": cpu_ms,
                 })
             }
             None => Value::Null,
@@ -3323,9 +3695,7 @@ impl WorkflowApplication {
         mut metadata: Value,
     ) {
         let _ = self.jobs.update(id, |job| {
-            if job.state == JobState::Cancelling {
-                job.state = JobState::Cancelled;
-                job.status_message = Some("workflow cancelled".into());
+            if matches!(job.state, JobState::Cancelling | JobState::Cancelled) {
                 return;
             }
             job.status_message = Some(
@@ -3341,6 +3711,7 @@ impl WorkflowApplication {
                 job.error = None;
             }
             let failed = state == JobState::Failed;
+            let terminal = state.terminal();
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
@@ -3351,6 +3722,24 @@ impl WorkflowApplication {
                 job.result = Some(terminal_result);
             }
             if let Some(result) = result {
+                let mut result = result;
+                if !terminal
+                    && let Some(dispatch) =
+                        job.result.as_ref().and_then(|value| value.get("dispatch"))
+                    && result.get("dispatch").is_some()
+                {
+                    let incoming = result["dispatch"].clone();
+                    result["dispatch"] = dispatch.clone();
+                    if let Some(calls) = incoming.as_object() {
+                        for (key, call) in calls {
+                            if !call["last_message_id"].is_null() {
+                                result["dispatch"][key]["last_message_id"] =
+                                    call["last_message_id"].clone();
+                            }
+                        }
+                    }
+                    metadata["dispatch"] = result["dispatch"].clone();
+                }
                 job.result = Some(result);
             }
             for key in [
@@ -3358,6 +3747,11 @@ impl WorkflowApplication {
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
+                "workflow",
+                "definition_revision",
+                "workflow_name",
+                "cpu_limit_ms",
+                "cpu_ms",
             ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
@@ -3365,6 +3759,10 @@ impl WorkflowApplication {
             }
             job.metadata = Some(metadata);
         });
+        self.aborts
+            .lock()
+            .expect("workflow abort state is not poisoned")
+            .remove(id);
     }
 
     #[cfg(test)]
@@ -3402,7 +3800,62 @@ impl WorkflowApplication {
             .as_ref()
             .map(|(call_key, message_id)| (call_key.as_str(), message_id.as_str()));
         loop {
-            match run_step_with_ask_keys(&source, &journal, &args, stable_ask_keys) {
+            let step_source = source.clone();
+            let step_journal = journal.clone();
+            let step_args = args.clone();
+            let metadata = self
+                .jobs
+                .get(&id)
+                .ok()
+                .flatten()
+                .and_then(|job| job.metadata)
+                .unwrap_or(Value::Null);
+            let used = metadata["cpu_ms"].as_u64().unwrap_or(0);
+            let limit = Arc::new(AtomicU64::new(
+                metadata["cpu_limit_ms"].as_u64().unwrap_or(u64::MAX),
+            ));
+            let step_limit = Arc::clone(&limit);
+            let abort = self
+                .aborts
+                .lock()
+                .expect("workflow abort state is not poisoned")
+                .entry(id.clone())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                .clone();
+            if self.is_cancelling(&id) {
+                abort.store(true, Ordering::Relaxed);
+            }
+            let (step, elapsed) = tokio::task::spawn_blocking(move || {
+                let started = Instant::now();
+                let step = run_step_interruptible(
+                    &step_source,
+                    &step_journal,
+                    &step_args,
+                    stable_ask_keys,
+                    abort,
+                    Some((used, step_limit)),
+                );
+                (
+                    step,
+                    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                )
+            })
+            .await
+            .unwrap_or_else(|error| {
+                (
+                    StepResult::Failed(format!("workflow step failed: {error}")),
+                    0,
+                )
+            });
+            let _ = self.jobs.update(&id, |job| {
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                metadata["cpu_ms"] = json!(used.saturating_add(elapsed));
+                let limit = limit.load(Ordering::Relaxed);
+                if limit != u64::MAX {
+                    metadata["cpu_limit_ms"] = json!(limit);
+                }
+            });
+            match step {
                 StepResult::Completed(value) => {
                     let (_, metadata) = self.snapshot(
                         &id,
@@ -3500,15 +3953,7 @@ impl WorkflowApplication {
                                         return;
                                     }
                                     result["dispatch"][&call.key]["immediate_intent"] = json!(true);
-                                    let mut admitted = false;
-                                    let saved = self.jobs.update(&id, |job| {
-                                        if job.state == JobState::Running {
-                                            job.result = Some(result);
-                                            admitted = true;
-                                        }
-                                    });
-                                    if saved.is_err() || !admitted {
-                                        if self.is_cancelling(&id) { self.cancel(&id); }
+                                    if !self.persist_immediate_snapshot(&id, &result).await {
                                         return;
                                     }
                                 }
@@ -3520,15 +3965,7 @@ impl WorkflowApplication {
                                 journal.insert(call.key.clone(), value);
                                 if guarded {
                                     let (result, _) = self.snapshot(&id, &source, &journal, &events, &args, Some((&pending, None)), completion_cursor);
-                                    let mut saved = false;
-                                    let persisted = self.jobs.update(&id, |job| {
-                                        if job.state == JobState::Running {
-                                            job.result = Some(result);
-                                            saved = true;
-                                        }
-                                    });
-                                    if persisted.is_err() || !saved {
-                                        if self.is_cancelling(&id) { self.cancel(&id); }
+                                    if !self.persist_immediate_snapshot(&id, &result).await {
                                         return;
                                     }
                                 }
@@ -3795,7 +4232,10 @@ impl WorkflowApplication {
                     .get("metadata")
                     .cloned()
                     .filter(|value| !value.is_null());
-                let revision = call.args["expectedRevision"].as_u64();
+                let revision = match call.args.get("expectedRevision") {
+                    None | Some(Value::Null) => None,
+                    Some(value) => Some(value.as_u64().ok_or_else(|| "expectedRevision must be a non-negative integer".to_owned())?),
+                };
                 self.workflows
                     .set_state(
                         &workflow,
@@ -3847,7 +4287,9 @@ impl WorkflowApplication {
         response: RawHttpResponse,
     ) -> Result<Value, String> {
         let workflow = self.workflow_for_run(run_id)?;
-        let text = redact_text(response.text, &response.secrets);
+        let mut secrets = response.secrets;
+        secrets.extend(response.cookies.iter().map(|(_, value)| value.clone()).filter(|value| !value.is_empty()));
+        let text = redact_text(response.text, &secrets);
         let parsed = serde_json::from_str::<Value>(&text).ok();
         let mut headers = serde_json::Map::new();
         for (name, values) in response.headers {
@@ -3856,7 +4298,7 @@ impl WorkflowApplication {
             } else {
                 values
                     .into_iter()
-                    .map(|value| redact_text(value, &response.secrets))
+                    .map(|value| redact_text(value, &secrets))
                     .collect()
             };
             headers.insert(name, json!(values));
@@ -3867,7 +4309,7 @@ impl WorkflowApplication {
                 .workflows
                 .set_state(
                     &workflow,
-                    &format!("__http_cookie/{call_key}/{index}"),
+                    &format!("__http_cookie/{run_id}/{call_key}/{index}"),
                     json!(value),
                     true,
                     Some(json!({"kind":"http_cookie","name":name})),
@@ -3930,7 +4372,7 @@ impl WorkflowApplication {
     ) {
         self.confirm_repair_worker(id, &call.key);
         if let Some(error) = wall_timeout(call, dispatch) {
-            self.fail_ask(id, source, journal, call, &error);
+            self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             return;
         }
         let value = match dispatch["schema"].as_object() {
@@ -3944,7 +4386,15 @@ impl WorkflowApplication {
                     let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
                     let retries = dispatch["schema_retries"].as_u64().unwrap_or(2);
                     let fail_schema_correction = |error: &str| {
-                        self.fail_ask(id, source, journal, call, error);
+                        self.fail_ask_with_retry(
+                            id,
+                            source,
+                            journal,
+                            call,
+                            error,
+                            true,
+                            Some(dispatch),
+                        );
                     };
                     if attempts >= retries {
                         fail_schema_correction(&format!("schema_mismatch: {}", errors.join("; ")));
@@ -3988,15 +4438,7 @@ impl WorkflowApplication {
                             output_schema: Some(dispatch["schema"].clone()),
                         }
                     });
-                    let is_active = |job: &JobRecord| {
-                        job.state == JobState::Waiting
-                            && job.result.as_ref().is_some_and(|result| {
-                                result["pending"].as_array().is_some_and(|pending| {
-                                    pending.iter().any(|pending| pending["key"] == call.key)
-                                }) && result["dispatch"][&call.key]["session_ref"]
-                                    == dispatch["session_ref"]
-                            })
-                    };
+                    let is_active = |job: &JobRecord| poll_matches(job, &call.key, dispatch);
                     if !self
                         .jobs
                         .get(id)
@@ -4051,6 +4493,9 @@ impl WorkflowApplication {
                 .unwrap_or(Value::String(completion.text.clone())),
         };
         let _ = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, dispatch) {
+                return;
+            }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                 let dispatch = &mut result["dispatch"][&call.key];
                 if let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].take()) {
@@ -4063,11 +4508,13 @@ impl WorkflowApplication {
         });
         let mut completed = journal.clone();
         completed.insert(call.key.clone(), JournalValue::Ok { ok: true, value });
-        self.spawn_advance_with_cursor(
+        self.spawn_advance_from_poll(
             id.to_owned(),
             source.to_owned(),
             completed,
-            Some((call.key.clone(), completion.message_id.clone())),
+            call.key.clone(),
+            dispatch.clone(),
+            Some(completion.message_id.clone()),
         );
     }
 
@@ -4141,16 +4588,23 @@ impl WorkflowApplication {
         observed: AskObservation,
         host: Arc<WorkflowHost>,
     ) {
-        if !self.ask_pending(id, &call.key) {
+        let current = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| poll_matches(&job, &call.key, dispatch));
+        if !current {
+            eprintln!("[workflow {id}] discarded stale poll for {}", call.key);
             return;
         }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
             if observed.terminal_turn {
-                self.fail_ask(id, source, journal, call, &error);
+                self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             }
             !observed.terminal_turn
         } else if let Some(error) = observed.read_error {
-            self.record_ask_read_error(id, source, journal, call, error);
+            self.record_ask_read_error(id, source, journal, call, dispatch, error);
             false
         } else {
             let dispatch = self.record_ask_activity(id, &call.key, dispatch, &observed);
@@ -4160,7 +4614,15 @@ impl WorkflowApplication {
                         .await
                 }
                 Ok(None) => self.poll_ask_timeout(id, source, journal, call, &dispatch, &host),
-                Err(ref error) => self.fail_ask(id, source, journal, call, error),
+                Err(ref error) => self.fail_ask_with_retry(
+                    id,
+                    source,
+                    journal,
+                    call,
+                    error,
+                    true,
+                    Some(&dispatch),
+                ),
             }
             matches!(observed.outcome, Ok(None))
         };
@@ -4225,11 +4687,12 @@ impl WorkflowApplication {
             session_ref: session_ref.into(),
             request_key,
         });
-        let (id, source, journal, call) = (
+        let (id, source, journal, call, expected) = (
             id.to_owned(),
             source.to_owned(),
             journal.clone(),
             call.clone(),
+            dispatch.clone(),
         );
         tokio::spawn(async move {
             let confirmed = port
@@ -4242,6 +4705,9 @@ impl WorkflowApplication {
                         || content["outcome"] == "confirmed"
                 });
             let _ = application.jobs.update(&id, |job| {
+                if !poll_matches(job, &call.key, &expected) {
+                    return;
+                }
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                     let dispatch = &mut result["dispatch"][&call.key];
                     if confirmed {
@@ -4251,8 +4717,16 @@ impl WorkflowApplication {
                     }
                 }
             });
-            if confirmed && application.ask_pending(&id, &call.key) {
-                application.fail_ask(&id, &source, &journal, &call, &error);
+            if confirmed {
+                application.fail_ask_with_retry(
+                    &id,
+                    &source,
+                    &journal,
+                    &call,
+                    &error,
+                    true,
+                    Some(&expected),
+                );
             }
             application
                 .inflight
@@ -4411,7 +4885,8 @@ impl WorkflowApplication {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    result["dispatch"][&call.key]["create_check_at"] =
+                        json!(unix_ms().saturating_add(5_000));
                 }
             });
         };
@@ -4542,6 +5017,7 @@ impl WorkflowApplication {
             let request = catalog::Request::Create(catalog::Create::Named {
                 instance_ref: instance.to_owned(),
                 name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
+                title: Some(self.child_session_title(&id, args)),
                 cwd: cwd.to_owned(),
                 model: model_for_create(is_codex, remote_instance.is_some(), model),
                 reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
@@ -4660,7 +5136,8 @@ impl WorkflowApplication {
             fail("deliver unsupported");
             return;
         };
-        if !mutating && result.is_error == Some(true)
+        if !mutating
+            && result.is_error == Some(true)
             && result.structured_content.as_ref().is_some_and(|content| {
                 content["code"] == "scope_busy" && content["effect"] == "none"
             })
@@ -4674,7 +5151,12 @@ impl WorkflowApplication {
             return;
         }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
-            if mutating && result.structured_content.as_ref().is_some_and(|value| value["effect"] == "none") {
+            if mutating
+                && result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|value| value["effect"] == "none")
+            {
                 self.confirm_repair_worker(&id, &call.key);
             }
             fail(&format!(
@@ -4766,7 +5248,7 @@ impl WorkflowApplication {
     }
 
     fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
-        self.fail_ask_with_retry(id, source, journal, call, error, true);
+        self.fail_ask_with_retry(id, source, journal, call, error, true, None);
     }
 
     fn fail_ask_with_retry(
@@ -4777,6 +5259,7 @@ impl WorkflowApplication {
         call: &PendingCall,
         error: &str,
         allow_retry: bool,
+        expected: Option<&Value>,
     ) {
         let allow_retry = allow_retry && call.args["mutating"] != true;
         let class = classify(error);
@@ -4802,7 +5285,8 @@ impl WorkflowApplication {
         };
         let mut active = false;
         let saved = self.jobs.update(id, |job| {
-            if job.state == JobState::Waiting
+            if expected.is_none_or(|expected| poll_matches(job, &call.key, expected))
+                && job.state == JobState::Waiting
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 active = true;
@@ -4840,7 +5324,18 @@ impl WorkflowApplication {
                 error: format!("workflow_ask:{}", json!({"action":action,"error":error})),
             },
         );
-        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+        if let Some(expected) = expected {
+            self.spawn_advance_from_poll(
+                id.to_owned(),
+                source.to_owned(),
+                failed,
+                call.key.clone(),
+                expected.clone(),
+                None,
+            );
+        } else {
+            self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+        }
     }
 
     fn record_dispatch_attempt(&self, id: &str, call: &PendingCall, slot: Value) -> bool {
@@ -4855,7 +5350,9 @@ impl WorkflowApplication {
                     return;
                 };
                 let previous = call.args["continue_key"].as_str();
-                let attempts = result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0);
+                let attempts = result["dispatch"][&call.key]["attempts"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if attempts >= 5 {
                     return;
                 }
@@ -5009,6 +5506,7 @@ impl WorkflowApplication {
                     &call,
                     "delivery outcome unknown: receipt deadline elapsed",
                     false,
+                    None,
                 );
             }
             application
@@ -5025,11 +5523,17 @@ impl WorkflowApplication {
         source: &str,
         journal: &Journal,
         call: &PendingCall,
+        expected: &Value,
         error: WorkflowReadError,
     ) {
         let mut exhausted = false;
+        let mut active = false;
         let saved = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, expected) {
+                return;
+            }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                active = true;
                 let dispatch = &mut result["dispatch"][&call.key];
                 dispatch["read_error"] = json!({"code": error, "summary": error.summary()});
                 if error.retryable() {
@@ -5043,8 +5547,16 @@ impl WorkflowApplication {
                 }
             }
         });
-        if saved.is_ok() && (!error.retryable() || exhausted) {
-            self.fail_ask_with_retry(id, source, journal, call, error.summary(), !exhausted);
+        if saved.is_ok() && active && (!error.retryable() || exhausted) {
+            self.fail_ask_with_retry(
+                id,
+                source,
+                journal,
+                call,
+                error.summary(),
+                !exhausted,
+                Some(expected),
+            );
         }
     }
 
@@ -5055,7 +5567,8 @@ impl WorkflowApplication {
         dispatch: &Value,
         observed: &AskObservation,
     ) -> Value {
-        let mut dispatch = dispatch.clone();
+        let expected = dispatch.clone();
+        let mut dispatch = expected.clone();
         let mut changed = false;
         if let Some(activity) = &observed.activity
             && dispatch["activity"] != *activity
@@ -5071,7 +5584,7 @@ impl WorkflowApplication {
         }
         if changed || dispatch["read_retry_started_at"].is_number() {
             let _ = self.jobs.update(id, |job| {
-                if job.state == JobState::Waiting
+                if poll_matches(job, key, &expected)
                     && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
                 {
                     let stored = &mut result["dispatch"][key];
@@ -5112,19 +5625,21 @@ impl WorkflowApplication {
             return;
         }
         if dispatch["idle_probe"] == true {
-            self.fail_ask(id, source, journal, call, &error);
+            self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             return;
         }
         let Some(session_ref) = dispatch["session_ref"].as_str() else {
             return;
         };
         let Some(turn_id) = dispatch["turn_id"].as_str() else {
-            self.fail_ask(
+            self.fail_ask_with_retry(
                 id,
                 source,
                 journal,
                 call,
                 "idle probe requires the original turn",
+                true,
+                Some(dispatch),
             );
             return;
         };
@@ -5157,7 +5672,7 @@ impl WorkflowApplication {
         }
         let mut claimed = false;
         let saved = self.jobs.update(id, |job| {
-            if job.state == JobState::Waiting
+            if poll_matches(job, &call.key, dispatch)
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 let dispatch = &mut result["dispatch"][&call.key];
@@ -6337,7 +6852,7 @@ impl ApplicationPort for WorkflowApplication {
                     instance_ref: _,
                     name,
                     source,
-                    triggers: _,
+                    triggers,
                     expected_revision,
                 }) => {
                     let blocks = match self.blocks.list() {
@@ -6361,7 +6876,7 @@ impl ApplicationPort for WorkflowApplication {
                     }
                     match self
                         .workflows
-                        .save_source(&name, &source, expected_revision)
+                        .save_source_with_triggers(&name, &source, expected_revision, triggers)
                     {
                         Ok(definition) => {
                             Some(CallToolResult::structured(json!({"workflow": definition})))
@@ -6427,13 +6942,14 @@ impl ApplicationPort for WorkflowApplication {
                     instance_ref: _,
                     name,
                     args,
+                    limits,
                 }) => {
                     let workflow = match self.workflows.get(&name) {
                         Ok(Some(workflow)) => workflow,
                         Ok(None) => return Some(Self::error("workflow_not_found")),
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
-                    let job = match self.start_run(name, workflow.source, args) {
+                    let job = match self.start_run_with_limit(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms)) {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),
                     };
@@ -6451,13 +6967,14 @@ impl ApplicationPort for WorkflowApplication {
                     .flatten()
                     .map(|job| CallToolResult::structured(json!({"run": run_view(&job)})))
                     .or(Some(Self::error("workflow_run_not_found"))),
-                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => self
-                    .jobs
-                    .cancel(&run_id)
-                    .ok()
-                    .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": run_view(&job)})))
-                    .or(Some(Self::error("workflow_run_not_found"))),
+                catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
+                    let job = self.jobs.cancel(&run_id).ok().flatten();
+                    if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
+                        self.abort(&run_id);
+                    }
+                    job.map(|job| CallToolResult::structured(json!({"run": run_view(&job)})))
+                        .or(Some(Self::error("workflow_run_not_found")))
+                },
                 catalog::Request::Workflow(catalog::Workflow::Trigger { event, .. }) => {
                     match self.trigger_event(&event) {
                         Ok(runs) => Some(CallToolResult::structured(json!({
@@ -6673,7 +7190,7 @@ globalThis.REVIEW_SCHEMA = {
     }
   }
 };
-const agent = (harness, model) => ({ ask: prompt => ask(prompt, { harness, model }) });
+const agent = (harness, model) => ({ ask: (prompt, options = {}) => harness === "deepseek" && (options.tools || options.finalSchema) ? __c("agent.ask", { harness, model, prompt, options }) : ask(prompt, { ...options, harness, model }) });
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
@@ -6844,10 +7361,42 @@ fn run_step_with_ask_keys(
     args: &Value,
     stable_ask_keys: bool,
 ) -> StepResult {
+    run_step_interruptible(
+        source,
+        journal,
+        args,
+        stable_ask_keys,
+        Arc::new(AtomicBool::new(false)),
+        None,
+    )
+}
+fn run_step_interruptible(
+    source: &str,
+    journal: &Journal,
+    args: &Value,
+    stable_ask_keys: bool,
+    cancelled: Arc<AtomicBool>,
+    cpu: Option<(u64, Arc<AtomicU64>)>,
+) -> StepResult {
     let runtime = match Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => return StepResult::Failed(error.to_string()),
     };
+    let started = Instant::now();
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let hit = Arc::clone(&exceeded);
+    let handler_cpu = cpu.clone();
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        let over = handler_cpu.as_ref().is_some_and(|(used, limit)| {
+            let limit = limit.load(Ordering::Relaxed);
+            limit != u64::MAX
+                && u128::from(*used) + started.elapsed().as_millis() >= u128::from(limit)
+        });
+        if over {
+            hit.store(true, Ordering::Relaxed);
+        }
+        cancelled.load(Ordering::Relaxed) || over
+    })));
     runtime.set_max_stack_size(256 * 1024);
     let context = match Context::full(&runtime) {
         Ok(context) => context,
@@ -6889,6 +7438,12 @@ fn run_step_with_ask_keys(
         ctx.globals()
             .set("__stableAskKeys", stable_ask_keys)
             .map_err(|error| error.to_string())?;
+        let source_cpu = cpu.clone();
+        ctx.globals().set("__setCpuLimit", Func::from(move |value: u64| {
+            if let Some((_, limit)) = &source_cpu {
+                let _ = limit.compare_exchange(u64::MAX, value, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        })).map_err(|error| error.to_string())?;
         // The arguments travel as a JSON string literal, so no script text is ever interpolated.
         let args_literal = if args.is_null() {
             "undefined".to_owned()
@@ -6905,6 +7460,7 @@ fn run_step_with_ask_keys(
             r#"
 globalThis.__result = undefined;
 globalThis.__error = undefined;
+if (typeof limits !== "undefined" && limits && Number.isSafeInteger(limits.cpuMs) && limits.cpuMs >= 0) __setCpuLimit(limits.cpuMs);
 (async () => {
   try { globalThis.__result = await main(globalThis.__args); }
   catch (error) { globalThis.__error = String(error); }
@@ -6936,6 +7492,13 @@ globalThis.__error = undefined;
         Ok::<_, String>((error, json_result))
     });
 
+    if exceeded.load(Ordering::Relaxed) {
+        let limit = cpu
+            .as_ref()
+            .map(|(_, limit)| limit.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        return StepResult::Failed(format!("cpu_budget_exceeded: {limit}"));
+    }
     match result {
         Err(error) => StepResult::Failed(error),
         Ok((Some(error), _)) => StepResult::Failed(error),
@@ -7125,6 +7688,7 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].0.automation_ref, automation.automation_ref);
         assert_eq!(claimed[0].1, due);
+        reopened.complete_cron(&automation.automation_ref, due, "run").unwrap();
         assert!(reopened.claim_due_cron(due).unwrap().is_empty());
     }
 
@@ -7213,6 +7777,105 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn legacy_invalid_cron_does_not_prevent_owner_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        fs::write(&path, serde_json::to_vec(&json!({"workflows":[{"name":"legacy","source":"async function main() {}","triggers":[{"cron":"invalid","webhook":null}],"revision":1,"updated_at_ms":1,"builtin":false}]})).unwrap()).unwrap();
+        let repository = WorkflowRepository::open(path).unwrap();
+        assert!(repository.get("legacy").unwrap().is_some());
+        let automation = &repository.list_automations(Some("legacy")).unwrap()[0];
+        assert!(!automation.enabled);
+        assert!(automation.next_fire_at_ms.is_none());
+        assert!(automation.diagnostic.as_deref().is_some_and(|message| message.contains("cron")));
+    }
+
+    #[tokio::test]
+    async fn cron_due_is_not_lost_before_run_admission() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
+        repo.save_source("sample", source, Some(0)).unwrap();
+        let scheduled = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
+        assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
+        assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn immediate_effect_retries_failed_intent_and_receipt_writes_without_redispatch() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts = Arc::clone(&writes);
+        app.immediate_test_write = Some(Arc::new(move || !matches!(attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0 | 2)));
+        let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&effects);
+        app.immediate_test_effect = Some(Arc::new(move || { count.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+        let source = "async function main() { return await http({url:'https://example.com'}); }";
+        let run = app.start_run("test".into(), source.into(), Value::Null).unwrap();
+        let done = terminal(&app, &run.id).await;
+        assert_eq!(done.state, JobState::Completed);
+        assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn save_preserves_explicit_mcp_triggers() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let trigger = catalog::WorkflowTrigger { cron: Some("0 9 * * *".into()), webhook: None };
+        let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref: None, name: "explicit".into(), source: "async function main() {}".into(), triggers: Some(vec![trigger.clone()]), expected_revision: Some(0) })).await.unwrap();
+        assert_ne!(response.is_error, Some(true));
+        assert_eq!(app.workflows.get("explicit").unwrap().unwrap().triggers, Some(vec![trigger]));
+        assert_eq!(app.workflows.list_automations(Some("explicit")).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn http_cookie_response_value_is_redacted_from_body_and_headers() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let run = app.jobs.admit("workflow", "cookie-test", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+        let response = RawHttpResponse { status: 200, headers: BTreeMap::from([("x-echo".into(), vec!["cookie-secret".into()])]), cookies: vec![("sid".into(), "cookie-secret".into())], text: "{\"cookie\":\"cookie-secret\"}".into(), secrets: vec![] };
+        let projected = app.project_http_response(&run.id, "0:http", response).unwrap();
+        assert!(!projected.to_string().contains("cookie-secret"));
+    }
+
+    #[tokio::test]
+    async fn http_cookies_are_isolated_by_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let mut refs = Vec::new();
+        for value in ["first", "second"] {
+            let run = app.jobs.admit("workflow", value, None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+            let response = RawHttpResponse { status: 200, headers: BTreeMap::new(), cookies: vec![("sid".into(), value.into())], text: String::new(), secrets: vec![] };
+            refs.push(app.project_http_response(&run.id, "0:http", response).unwrap()["cookies"][0]["value"]["secretRef"].as_str().unwrap().to_owned());
+        }
+        assert_ne!(refs[0], refs[1]);
+        assert_eq!(app.resolve_secret_ref(&refs[0]).unwrap(), "first");
+        assert_eq!(app.resolve_secret_ref(&refs[1]).unwrap(), "second");
+    }
+
+    #[tokio::test]
+    async fn state_set_rejects_invalid_expected_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let run = app.jobs.admit("workflow", "revision-test", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+        let call = PendingCall { key: "0:state.set".into(), kind: "state.set".into(), args: json!({"key":"cursor","value":1,"expectedRevision":-1}) };
+        assert!(app.execute_state(&run.id, &call).is_err());
+        assert!(app.workflows.list_state("sample").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deleted_workflow_recreation_never_reuses_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let first = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
+        repo.delete("sample", first.revision).unwrap();
+        let next = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
+        assert!(next.revision > first.revision);
+        assert!(repo.delete("sample", first.revision).is_err());
+    }
+
+    #[tokio::test]
     async fn immediate_effect_intent_without_receipt_fails_closed_on_restart() {
         for kind in ["http", "browser"] {
             let directory = tempfile::tempdir().unwrap();
@@ -7243,8 +7906,7 @@ mod tests {
             let mut reopened = WorkflowApplication::open(&database).unwrap();
             let counter = Arc::clone(&effects);
             reopened.immediate_test_effect = Some(Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
-            reopened.jobs.resume_interrupted(&run.id).unwrap();
-            reopened.spawn_advance(run.id.clone(), compiled, Journal::new());
+            reopened.tick();
             let done = terminal(&reopened, &run.id).await;
             assert_eq!(done.state, JobState::Failed);
             assert!(done.error.unwrap_or_default().contains("outcome unknown"), "{kind}");
@@ -7408,6 +8070,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn http_304_is_returned_without_redirect() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let _ = socket.read(&mut buf).await;
+            socket.write_all(b"HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let request = serde_json::from_value(json!({"url":format!("http://{address}/")})).unwrap();
+        assert_eq!(execute_http_request(request, |_| Err("unused".into()), true).await.unwrap().status, 304);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redaction_never_expands_inserted_markers() {
+        let secrets = vec!["E".to_owned(); 3];
+        assert_eq!(redact_text("E".into(), &secrets), "[REDACTED]");
+    }
+
+    #[tokio::test]
+    async fn http_mutations_do_not_retry_ambiguous_responses() {
+        use tokio::io::AsyncWriteExt;
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut count = 0;
+                while let Ok(Ok((mut socket, _))) = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await {
+                    count += 1;
+                    let mut buf = [0; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                }
+                count
+            });
+            let request = serde_json::from_value(json!({"url":format!("http://{address}/"),"method":method,"retries":1})).unwrap();
+            let _ = execute_http_request(request, |_| Err("unused".into()), true).await;
+            assert_eq!(server.await.unwrap(), 1, "{method}");
+        }
+    }
+
+    #[tokio::test]
     async fn http_cross_origin_redirect_never_forwards_secrets() {
         use tokio::io::AsyncWriteExt;
         for credential in ["body", "custom", "authorization", "cookie"] {
@@ -7474,7 +8180,7 @@ mod tests {
             }
         });
         let request: WorkflowHttpRequest = serde_json::from_value(json!({
-            "method":"POST",
+            "method":"GET",
             "url":format!("http://{address}/resource"),
             "query":{"token":{"secretRef":"query"}},
             "headers":{"Authorization":{"secretRef":"auth"}},
@@ -8087,6 +8793,37 @@ mod tests {
     }
 
     struct NoCompletion;
+
+    struct SlowCompletion;
+
+    struct HeldCompletion(Arc<AtomicBool>, Arc<AtomicBool>);
+    impl WorkflowCompletionReader for HeldCompletion {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            self.0.store(true, Ordering::SeqCst);
+            while !self.1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Some(WorkflowCompletion {
+                message_id: "old".into(),
+                text: "late".into(),
+            }))
+        }
+    }
+
+    impl WorkflowCompletionReader for SlowCompletion {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(None)
+        }
+    }
 
     impl WorkflowCompletionReader for NoCompletion {
         fn completion(
@@ -8982,6 +9719,396 @@ mod tests {
         );
     }
 
+    #[test]
+    fn readable_child_titles_keep_meaning_and_omit_job_ids() {
+        assert_eq!(
+            child_title("review", Some("development"), "ignored"),
+            "review · development"
+        );
+        assert_eq!(
+            child_title("review", None, "Fix, the tests!\nextra"),
+            "review · Fix the tests"
+        );
+        assert_eq!(
+            child_title(
+                "review",
+                None,
+                "one two three four five six seven eight nine ten"
+            ),
+            "review · one two three four five six seven eight"
+        );
+        let title = child_title(
+            "a-very-long-workflow-name-that-should-be-shortened-significantly",
+            Some("development"),
+            "ignored",
+        );
+        assert!(title.chars().count() <= 60 && title.ends_with("development"));
+        assert!(!child_title("job-abcd", None, "job-123 fix").contains("job-"));
+    }
+
+    #[tokio::test]
+    async fn opt_in_cpu_budget_stops_spinning_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run_with_limit(
+                "budget".into(),
+                "export default async function main() { while (true) {} }".into(),
+                Value::Null,
+                Some(30),
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+    }
+    #[tokio::test]
+    async fn exported_cpu_budget_stops_spinning_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.start_run("exported-budget".into(), "export const limits = { cpuMs: 30 }; export default async function main() { while (true) {} }".into(), Value::Null).unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+    }
+    #[tokio::test]
+    async fn exported_cpu_budget_interrupts_top_level_loop() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.start_run("exported-top-level-budget".into(), "export const limits = { cpuMs: 30 }; while (true) {} export default async function main() { return 1; }".into(), Value::Null).unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+    }
+    #[tokio::test]
+    async fn cpu_budget_does_not_count_time_spent_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run_with_limit(
+                "waiting-budget".into(),
+                "export default async function main() { await sleep(300); return 42; }".into(),
+                Value::Null,
+                Some(100),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            application.tick();
+            let current = application.jobs.get(&job.id).unwrap().unwrap();
+            if current.state.terminal() {
+                assert_eq!(current.state, JobState::Completed, "{current:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_stops_open_child_and_records_outcome() {
+        let directory = tempfile::tempdir().unwrap();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let port: Arc<dyn ApplicationPort> = Arc::new(CountingDeliver(stops.clone(), None));
+        let application = hosted(directory.path(), port.clone());
+        application.attach_reads(port);
+        let job = application
+            .jobs
+            .start("workflow", "cancel-child", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(
+                    json!({"pending":[{"key":"0:agent.ask", "kind":"agent.ask", "args":{}}],
+                "dispatch":{"0:agent.ask":{"session_ref":"session:child"}}, "journal":{}}),
+                );
+            })
+            .unwrap();
+        application.jobs.cancel(&job.id).unwrap();
+        application.tick();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Cancelled);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(done.metadata.unwrap()["events"][0]["kind"], "cancel");
+    }
+
+    #[tokio::test]
+    async fn stale_poll_cannot_resume_cancelled_or_resolved_workflow() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let dispatch = json!({"native_session_id":"child", "session_ref":"session:child"});
+        let mut answer = Journal::new();
+        answer.insert(
+            "0:agent.ask".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!("late"),
+            },
+        );
+        for resolved in [false, true] {
+            let job = application
+                .jobs
+                .start("workflow", format!("stale-{resolved}"), None)
+                .unwrap();
+            application.jobs.update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"journal": if resolved {json!({"0:agent.ask":{"ok":true,"value":"first"}})} else {json!({})},
+                    "pending":[{"key":"0:agent.ask", "kind":"agent.ask", "args":{}}],
+                    "dispatch":{"0:agent.ask":dispatch}}));
+            }).unwrap();
+            if !resolved {
+                application.jobs.cancel(&job.id).unwrap();
+            }
+            application.spawn_advance_from_poll(
+                job.id.clone(),
+                "async function main() {}".into(),
+                answer.clone(),
+                "0:agent.ask".into(),
+                dispatch.clone(),
+                Some("late".into()),
+            );
+            let after = application.jobs.get(&job.id).unwrap().unwrap();
+            assert_eq!(
+                after.state,
+                if resolved {
+                    JobState::Waiting
+                } else {
+                    JobState::Cancelling
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_reader_result_is_discarded_after_child_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let port: Arc<dyn ApplicationPort> =
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+        let application = WorkflowApplication::open(&directory.path().join("owner.db"))
+            .unwrap()
+            .with_host(WorkflowHost {
+                identity: principal(),
+                create: port.clone(),
+                create_resolver: None,
+                deliver: port,
+                mcp: None,
+                callback: None,
+                reader: Arc::new(HeldCompletion(started.clone(), release.clone())),
+                instance_ref: "test".into(),
+                cwd: directory.path().to_string_lossy().into_owned(),
+                reads: OnceLock::new(),
+            });
+        let job = application
+            .jobs
+            .start("workflow", "stale-reader", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({"native_session_id":"old", "session_ref":"child", "dispatched":true});
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(
+                    json!({"pending":[call], "dispatch":{"0:agent.ask":dispatch}, "journal":{}}),
+                );
+            })
+            .unwrap();
+        assert!(poll_matches(
+            &application.jobs.get(&job.id).unwrap().unwrap(),
+            &call.key,
+            &dispatch
+        ));
+        application.poll_local(
+            &job.id,
+            "async function main() {}",
+            &Journal::new(),
+            &call,
+            &dispatch,
+            "old",
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["native_session_id"] =
+                    json!("new")
+            })
+            .unwrap();
+        release.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while application
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key(&format!("poll:{}:0:agent.ask", job.id))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let after = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(after.state, JobState::Waiting);
+        assert!(!poll_matches(&after, &call.key, &dispatch));
+        assert_eq!(after.result.unwrap()["journal"], json!({}));
+    }
+    #[tokio::test]
+    async fn spinner_status_and_cancel_remain_responsive() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.jobs.start("workflow", "spinner", None).unwrap();
+        application.spawn_advance(
+            job.id.clone(),
+            "async function main() { while (true) {} }".into(),
+            Journal::new(),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let status = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Status {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(status.is_error, Some(true));
+        application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Cancel {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        application.tick();
+        assert_eq!(
+            terminal(&application, &job.id).await.state,
+            JobState::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn completion_poll_does_not_block_tick() {
+        let directory = tempfile::tempdir().unwrap();
+        let port: Arc<dyn ApplicationPort> =
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+        let application = WorkflowApplication::open(&directory.path().join("owner.db"))
+            .unwrap()
+            .with_host(WorkflowHost {
+                identity: principal(),
+                create: port.clone(),
+                create_resolver: None,
+                deliver: port,
+                mcp: None,
+                callback: None,
+                reader: Arc::new(SlowCompletion),
+                instance_ref: "test".into(),
+                cwd: directory.path().to_string_lossy().into_owned(),
+                reads: OnceLock::new(),
+            });
+        let job = application.jobs.start("workflow", "poll", None).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"source":"async function main() {}", "journal":{},
+                "pending":[{"key":"0:agent.ask", "kind":"agent.ask", "args":{}}],
+                "dispatch":{"0:agent.ask":{"dispatched":true,"native_session_id":"child"}}}));
+            })
+            .unwrap();
+        let start = std::time::Instant::now();
+        application.tick();
+        assert!(
+            start.elapsed() < Duration::from_millis(250),
+            "poll blocked tick: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_a_synchronous_step() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        let task = tokio::task::spawn_blocking(move || {
+            run_step_interruptible(
+                "async function main() { while (true) {} }",
+                &Journal::new(),
+                &Value::Null,
+                true,
+                flag,
+                None,
+            )
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("step did not stop")
+            .unwrap();
+        assert!(matches!(result, StepResult::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn long_synchronous_workflow_does_not_block_another_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let slow = application.jobs.start("workflow", "slow", None).unwrap();
+        let fast = application.jobs.start("workflow", "fast", None).unwrap();
+        let started = std::time::Instant::now();
+        application.spawn_advance(slow.id.clone(), "async function main() { let n = 0; for (let i = 0; i < 20000000; i++) n += i; return n; }".into(), Journal::new());
+        tokio::task::yield_now().await;
+        application.spawn_advance(
+            fast.id.clone(),
+            "async function main() { return 42; }".into(),
+            Journal::new(),
+        );
+        let done = terminal(&application, &fast.id).await;
+        assert_eq!(done.state, JobState::Completed);
+        let slow_record = application.jobs.get(&slow.id).unwrap().unwrap();
+        assert_eq!(slow_record.state, JobState::Running, "{slow_record:?}");
+        assert!(
+            started.elapsed() < Duration::from_millis(600),
+            "fast run was blocked for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn waiting_workflow_without_snapshot_fails() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "missing-snapshot", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| job.state = JobState::Waiting)
+            .unwrap();
+        application.tick();
+        let job = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(job.state, JobState::Failed);
+        assert_eq!(job.error.as_deref(), Some("workflow_snapshot_missing"));
+    }
+
     #[tokio::test]
     async fn cancel_reaches_a_terminal_state() {
         let directory = tempfile::tempdir().unwrap();
@@ -9255,6 +10382,7 @@ mod tests {
                     instance_ref: None,
                     name: "example.api".into(),
                     args: Value::Null,
+                    limits: None,
                 }),
             )
             .await
@@ -9665,6 +10793,7 @@ mod tests {
                     instance_ref: None,
                     name: "example.lead-branch-debt".into(),
                     args: json!({"repos": [{"path": repo.to_string_lossy(), "main": "main"}]}),
+                    limits: None,
                 }),
             )
             .await
@@ -9771,8 +10900,10 @@ mod tests {
                 "reference lacks {declaration}"
             );
         }
-        // The reference says plainly what cancellation does not do.
-        assert!(reference.contains("does not stop"), "{reference}");
+        assert!(
+            reference.contains("stop for each open child"),
+            "{reference}"
+        );
     }
 
     #[test]
@@ -9978,6 +11109,7 @@ mod tests {
                     instance_ref: None,
                     name: "example.lead-sessions-stalled".into(),
                     args: json!({"stalled_minutes": 30}),
+                    limits: None,
                 }),
             )
             .await
@@ -11394,7 +12526,8 @@ mod tests {
             .jobs
             .update(&job.id, |job| {
                 job.state = JobState::Waiting;
-                job.result = Some(json!({"dispatch":{&call.key:dispatch}}));
+                job.result =
+                    Some(json!({"dispatch":{&call.key:dispatch}, "pending":[call], "journal":{}}));
             })
             .unwrap();
         let tmp = WorkflowApplication::workflow_jobs_path(&directory.path().join("owner.db"))

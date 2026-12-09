@@ -155,7 +155,7 @@ body {
 @media(max-width:900px){
   .oc-app > .codex-navigation .codex-navigation-items {display:flex; width:100%;justify-content:space-around;}
   .oc-app > .codex-navigation .codex-navigation-items > :is(a,button) {flex:1 1 0;min-width:44px;}
-  .oc-app > .codex-navigation .codex-navigation-items > :not(.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-menu),
+  .oc-app > .codex-navigation .codex-navigation-items > :not(.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-workflows,.nav-item-menu),
   .oc-app > .codex-navigation .command-trigger {display:none;}
   .oc-app > .codex-navigation .nav-item-search {order:1;}
   .oc-app > .codex-navigation .nav-item-new {order:2;}

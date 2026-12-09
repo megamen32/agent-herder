@@ -23,6 +23,7 @@ pub mod adapters {
         mod recovery_quota;
     }
     pub mod chatgpt;
+    pub mod deepseek;
     pub mod zai;
     pub mod zcode {
         pub mod app_server;
@@ -38,6 +39,7 @@ pub mod application {
     pub(crate) mod browser_mcp;
     pub mod browser_chat_parent;
     pub mod claude_web_parent;
+    pub mod claude_project_export;
     pub mod codex_cloud;
     pub mod completion_message;
     pub mod cadence;
@@ -96,6 +98,7 @@ pub mod error;
 pub mod search;
 pub mod store;
 pub mod workflows;
+pub mod deepseek_workflow;
 
 pub mod ownership {
     pub mod migration_hold;
