@@ -98,6 +98,19 @@ optional exact `deploymentTarget`. Responses are `{ok: true, result: ...}` or a
 stable error envelope. Secrets never appear in argv or error output. Lease
 timestamps retain epoch millisecond fields `acquiredAt` and `expiresAt`.
 
+If Rust HTTP MCP does not route the old release verb, do not reseal or
+reinitialize the ledger. On the authorized native authority, read the existing
+version 2 seal and use its exact `canonical.bridge` and `canonical.config`
+paths. Resolve the project to its Git common directory and use the installed
+mapping exactly; a project-only mapping takes no `deploymentTarget`. Verify
+`status`, acquire with the real local session and live controller process
+identity, then use a persistent `guard` connection. On that connection `check`
+and `finished` carry only `action`; close after `finished`, then release with
+the original owner, token and fence in a fresh request. For a no-effect dry
+check, do not run a deployment between `check` and `finished`. Record the
+terminal receipt and final free status, not the token. This does not make the
+sealed ledger usable by legacy consumers requiring a nested version 1 lease.
+
 The token maps to the canonical claim UUID through SHA-256. The numeric fence is
 compatibility metadata in the canonical resource directory, advanced before
 claim creation under its compatibility lock. Gaps are allowed; reuse or decreases
