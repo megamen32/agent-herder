@@ -58,6 +58,37 @@ impl AskOptions {
 fn protocol_error(error: ProtocolError) -> String {
     format!("DeepSeek tool protocol: {error:?}")
 }
+fn deepseek_remote_answer(
+    messages: &Value,
+    last_message_id: Option<&str>,
+) -> Result<Option<WorkflowCompletion>, String> {
+    use sha2::{Digest, Sha256};
+    let Some(mut answer) = remote_answer(&json!({"status":"completed"}), messages, None, None)?
+    else {
+        return Ok(None);
+    };
+    let raw_id = &answer.message_id;
+    let list = messages["page"]["messages"]
+        .as_array()
+        .or_else(|| messages["messages"].as_array());
+    let prompt = list
+        .and_then(|rows| rows.iter().rev().find(|row| row["role"] == "user"))
+        .and_then(|row| row["text"].as_str())
+        .unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update((prompt.len() as u64).to_be_bytes());
+    hash.update(prompt.as_bytes());
+    hash.update(answer.text.as_bytes());
+    let cursor = format!(
+        "deepseek-v1:{}",
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+    );
+    if last_message_id == Some(cursor.as_str()) || last_message_id == Some(raw_id.as_str()) {
+        return Ok(None);
+    }
+    answer.message_id = cursor;
+    Ok(Some(answer))
+}
 
 impl WorkflowApplication {
     pub(super) fn drive_deepseek_once(
@@ -486,11 +517,9 @@ impl WorkflowApplication {
                     response.structured_content
                 ));
             }
-            remote_answer(
-                &json!({"status":"completed"}),
+            deepseek_remote_answer(
                 &response.structured_content.unwrap_or(Value::Null),
                 last_message_id,
-                None,
             )
         } else {
             host.reader.completion(session_ref, last_message_id)
@@ -921,6 +950,18 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn later_deepseek_answer_survives_reused_dom_position() {
+        let before = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"}]}});
+        let after = json!({"page":{"messages":[{"role":"user","text":"tool results"},{"role":"assistant","id":"assistant-4","text":"later answer"}]}});
+        let first = deepseek_remote_answer(&before, None).unwrap().unwrap();
+        assert!(deepseek_remote_answer(&before, Some(&first.message_id)).unwrap().is_none());
+        let awaiting = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"},{"role":"user","text":"tool results"}]}});
+        assert!(deepseek_remote_answer(&awaiting, Some(&first.message_id)).unwrap().is_none());
+        let later = deepseek_remote_answer(&after, Some(&first.message_id)).unwrap().unwrap();
+        assert_eq!(later.text, "later answer");
+        assert!(deepseek_remote_answer(&after, Some(&later.message_id)).unwrap().is_none());
+    }
     use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
     use crate::mcp::catalog::Request;
     use std::sync::atomic::{AtomicUsize, Ordering};
