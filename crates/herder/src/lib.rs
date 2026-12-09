@@ -96,6 +96,7 @@ pub mod error;
 pub mod search;
 pub mod store;
 pub mod workflows;
+pub mod workflow_resource;
 
 pub mod ownership {
     pub mod migration_hold;
