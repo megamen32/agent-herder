@@ -235,7 +235,7 @@ class FakeSso:
 class Owner:
     """One isolated herder-http owner: private paths, private port."""
 
-    def __init__(self, harness, name, principal, session_id, cookie):
+    def __init__(self, harness, name, principal, session_id, cookie, https_origin=False):
         self.harness = harness
         self.name = name
         self.principal = principal
@@ -253,12 +253,18 @@ class Owner:
         self.oauth_store = self.root / "oauth.json"
         self.port = free_port()
         self.origin = f"http://127.0.0.1:{self.port}"
+        # The public origin is what the OAuth issuer, the resource and the CLI
+        # issuer command speak; the wire stays on loopback HTTP.
+        self.public_origin = (
+            f"https://127.0.0.1:{self.port}" if https_origin else self.origin
+        )
         self.redirect_uri = f"http://127.0.0.1:{self.port}/callback"
         self.process = None
         self.stderr_path = self.root / "herder-http.stderr"
         self._stderr = None
         self.profile = None
         self.seed = None
+        self.env = {}
 
     # -- lifecycle
 
@@ -307,8 +313,8 @@ class Owner:
                 {
                     # The binary names the OAuth gate variant "o-auth".
                     "mode": "o-auth",
-                    "issuer": self.origin,
-                    "resource": f"{self.origin}/mcp",
+                    "issuer": self.public_origin,
+                    "resource": f"{self.public_origin}/mcp",
                 }
             )
         )
@@ -325,12 +331,13 @@ class Owner:
             "AGENT_HERDER_SSO_OWNER": self.principal,
             "AGENT_HERDER_COORDINATION_DB": str(self.harness.coordination_db),
         }
+        self.env = env
         argv = [
             str(self.harness.args.binary),
             "--listen",
             f"127.0.0.1:{self.port}",
             "--public-origin",
-            self.origin,
+            self.public_origin,
             "--auth-config",
             str(auth_config),
             "--trusted-owner-profile",
@@ -365,8 +372,8 @@ class Owner:
                     "id": "grant-expired",
                     "client_id": "ahc_preregistered",
                     "subject": self.principal,
-                    "issuer": self.origin,
-                    "audience": f"{self.origin}/mcp",
+                    "issuer": self.public_origin,
+                    "audience": f"{self.public_origin}/mcp",
                     "scopes": [OWNER_SCOPE, "offline_access"],
                     "revoked": False,
                 },
@@ -374,8 +381,8 @@ class Owner:
                     "id": "grant-narrow",
                     "client_id": "ahc_preregistered",
                     "subject": self.principal,
-                    "issuer": self.origin,
-                    "audience": f"{self.origin}/mcp",
+                    "issuer": self.public_origin,
+                    "audience": f"{self.public_origin}/mcp",
                     "scopes": ["offline_access"],
                     "revoked": False,
                 },
@@ -383,8 +390,8 @@ class Owner:
                     "id": "grant-foreign-audience",
                     "client_id": "ahc_preregistered",
                     "subject": self.principal,
-                    "issuer": self.origin,
-                    "audience": f"{self.origin}/other",
+                    "issuer": self.public_origin,
+                    "audience": f"{self.public_origin}/other",
                     "scopes": [OWNER_SCOPE],
                     "revoked": False,
                 },
@@ -455,9 +462,9 @@ class Harness:
         protected.mkdir(mode=0o700, exist_ok=True)
         return protected
 
-    def owner(self, name, principal, session_id, cookie):
+    def owner(self, name, principal, session_id, cookie, https_origin=False):
         self.sso.subjects[cookie] = principal
-        owner = Owner(self, name, principal, session_id, cookie)
+        owner = Owner(self, name, principal, session_id, cookie, https_origin)
         self.owners.append(owner)
         return owner
 
@@ -712,7 +719,7 @@ class Suite:
         return results
 
 
-def build_suite(owner, client, other=None):
+def build_suite(owner, client, other=None, cli=None):
     suite = Suite(owner, client, other)
     oauth = suite.oauth
     state = suite.state
@@ -1687,6 +1694,86 @@ def build_suite(owner, client, other=None):
 
     suite.case("bearer", "token.revoked_bearer_refused", revoke_bearer)
 
+    # -- the bearer that the documented CLI issues --------------------------
+
+    def cli_issued_bearer():
+        """The documented --issue-oauth-token fallback against a running door.
+
+        docs/rust-http-auth.md: point AGENT_HERDER_OAUTH_STATE at the same state
+        file, then run the launcher with --public-origin and
+        --issue-oauth-token. The token must work on the running daemon.
+        """
+        if cli is None:
+            raise BlackBoxError("the CLI owner is not running")
+        cli_owner = cli["owner"]
+        cli_client = cli["client"]
+        # The daemon must already have read its bearer state before the CLI
+        # writes the new token, so the state file on disk is the only copy.
+        status, headers, raw = cli_client.mcp(
+            "tools/list", {"_meta": META}, token="not-a-real-token"
+        )
+        require(
+            status == 401,
+            f"the prewarm answered HTTP {status}, expected 401 for an unknown bearer",
+        )
+        pid_before = cli_owner.process.pid
+        token_file = cli_owner.root / "mcp-token"
+        result = subprocess.run(
+            [
+                str(cli_owner.harness.args.binary),
+                "--trusted-owner-profile",
+                str(cli_owner.profile),
+                "--public-origin",
+                cli_owner.public_origin,
+                "--issue-oauth-token",
+                str(token_file),
+            ],
+            env=cli_owner.env,
+            capture_output=True,
+            text=True,
+        )
+        require(
+            result.returncode == 0,
+            f"the CLI failed with {result.returncode}: {result.stderr[-200:]}",
+        )
+        require(
+            result.stdout.strip() == f"OAuth token written to {token_file}",
+            f"the CLI printed {result.stdout.strip()!r}",
+        )
+        # The bearer lives in memory only; the file goes away with the run.
+        token = token_file.read_text().strip()
+        token_file.unlink()
+        require(bool(token), "the CLI wrote an empty bearer")
+        status, headers, raw = cli_client.mcp(
+            "initialize",
+            {
+                "_meta": META,
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-external-blackbox", "version": "1"},
+            },
+            token=token,
+            version_header="2025-06-18",
+        )
+        require(
+            status == 200,
+            f"the CLI bearer was refused by initialize with HTTP {status}",
+        )
+        status, headers, raw = cli_client.mcp(
+            "tools/list", {"_meta": META}, token=token
+        )
+        require(
+            status == 200,
+            f"the CLI bearer was refused by tools/list with HTTP {status}",
+        )
+        require(
+            cli_owner.process.poll() is None and cli_owner.process.pid == pid_before,
+            "the daemon restarted while the CLI issued the bearer",
+        )
+        return "the CLI bearer reached initialize and tools/list"
+
+    suite.case("bearer", "cli.issued_bearer_reaches_the_running_door", cli_issued_bearer)
+
     return suite
 
 
@@ -1833,7 +1920,20 @@ def main():
                 "client": other_client,
                 "token": other_tokens["access_token"],
             }
-        suite = build_suite(owner, client, other)
+        cli = None
+        if not args.single_owner:
+            # The CLI fallback needs an HTTPS public origin: the command refuses
+            # anything else, and the daemon must speak the same issuer.
+            cli_owner = harness.owner(
+                "cli",
+                "blackbox-cli-owner",
+                "blackbox-cli-session",
+                "sso=cli",
+                https_origin=True,
+            )
+            cli_owner.start()
+            cli = {"owner": cli_owner, "client": Client(cli_owner)}
+        suite = build_suite(owner, client, other, cli)
         results = suite.run()
     except Exception as error:  # noqa: BLE001 - the report carries it
         results.append(
