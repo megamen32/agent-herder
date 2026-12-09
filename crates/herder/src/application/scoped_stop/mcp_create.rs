@@ -143,6 +143,7 @@ where
             if let catalog::Request::Create(catalog::Create::Named {
                 instance_ref,
                 name,
+                title,
                 cwd,
                 model,
                 reasoning_effort,
@@ -180,7 +181,7 @@ where
                 // session.
                 let receipt_ref = format!("named-intent:{suffix}");
                 let options = super::CodexCreateOptions {
-                    name: Some(name.clone()),
+                    name: Some(title.clone().unwrap_or_else(|| name.clone())),
                     cwd: Some(cwd.clone()),
                     model: model.clone(),
                     reasoning_effort: reasoning_effort.clone(),

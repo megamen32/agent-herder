@@ -568,7 +568,6 @@ struct OwnerNativeReader {
 }
 
 struct CodexWorkflowReader {
-    control: Arc<Control>,
     messages: Arc<Mutex<CodexReader>>,
 }
 
@@ -578,16 +577,12 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         native_session_id: &str,
         last_message_id: Option<&str>,
     ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
-        let target = SessionAddress {
-            instance: self.control.create.native_control().instance().clone(),
-            native_session_id: native_session_id.to_owned(),
+        let Ok(mut messages) = self.messages.try_lock() else { return Ok(None); };
+        let thread = match messages.read_thread_status(native_session_id) {
+            Ok(thread) => thread,
+            Err(herder::adapters::codex::read::CodexReadError::Rpc(herder::adapters::codex::connection::RpcError::Timeout { .. })) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
         };
-        let thread = self
-            .control
-            .create
-            .native_control()
-            .read_snapshot_thread(&target)
-            .map_err(|error| error.0)?;
         let status = thread["status"]["type"].as_str().unwrap_or_default();
         if matches!(status, "failed" | "error" | "systemError") {
             return Err("Codex turn reported an error".into());
@@ -595,13 +590,11 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         if !matches!(status, "idle" | "completed" | "finished") {
             return Ok(None);
         }
-        let mut messages = self
-            .messages
-            .lock()
-            .map_err(|_| "Codex reader unavailable".to_owned())?;
-        let page = messages
-            .list_messages(native_session_id, None, 200)
-            .map_err(|error| error.to_string())?;
+        let page = match messages.list_messages(native_session_id, None, 200) {
+            Ok(page) => page,
+            Err(herder::adapters::codex::read::CodexReadError::Rpc(herder::adapters::codex::connection::RpcError::Timeout { .. })) => return Ok(None),
+            Err(error) => return Err(error.to_string()),
+        };
         let Some(message) = page.data.into_iter().rev().find(|message| {
             matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
         }) else {
@@ -1298,6 +1291,7 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
+    let workflow_messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), Duration::from_secs(2))?));
     let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
@@ -1476,8 +1470,7 @@ fn build_owner(
             mcp: Relay::configured().map(Arc::new),
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
-                control: control.clone(),
-                messages: messages.clone(),
+                messages: workflow_messages,
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),

@@ -1554,6 +1554,8 @@ pub enum Create {
     Named {
         instance_ref: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]
