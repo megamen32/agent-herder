@@ -163,7 +163,7 @@ async function chatGptNative(operation, request) {
     return [...files.values()];
   };
   const visible = element => !!element?.getClientRects().length && getComputedStyle(element).visibility === 'visible';
-  const composerSelector = '[contenteditable="true"][role="textbox"][data-composer-markdown],#prompt-textarea[contenteditable="true"],textarea#prompt-textarea';
+  const composerSelector = '[contenteditable="true"][role="textbox"][aria-label="Ask ChatGPT"],[contenteditable="true"][role="textbox"][data-composer-markdown],#prompt-textarea[contenteditable="true"],textarea#prompt-textarea';
   const surface = () => {
     const editors = Array.from(document.querySelectorAll(composerSelector)).filter(visible);
     const editor = editors.length === 1 ? editors[0] : null;
