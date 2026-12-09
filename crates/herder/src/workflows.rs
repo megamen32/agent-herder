@@ -147,6 +147,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   at most two same-session corrections before the route falls back.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
 //   example herder("session_list", {}). Only operations that read are accepted; 20 s.
+// Resource waits and resource trigger metadata are source contracts only: runtime subscription,
+// wakeup, and trigger dispatch are not implemented. See example.bezbrowser-inbox.
 // Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
 //   example.lead-sessions-stalled.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
@@ -170,6 +172,12 @@ fn builtin_workflows() -> Vec<WorkflowDefinition> {
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
             source: include_str!("../workflows/lead-sessions-stalled.ts").into(),
+            triggers: None,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}bezbrowser-inbox"),
+            source: include_str!("../workflows/bezbrowser-inbox.ts").into(),
             triggers: None,
             builtin: true,
         },
@@ -311,11 +319,12 @@ impl BlockRepository {
 
     pub fn list(&self) -> io::Result<Vec<BlockDefinition>> {
         let mut blocks = self.read()?;
-        let builtin = github_wait_ci();
-        if !blocks.iter().any(|block| block.name == builtin.name) {
-            blocks.push(builtin);
-            blocks.sort_by(|left, right| left.name.cmp(&right.name));
+        for builtin in [github_wait_ci(), resource_wait(), bezbrowser_wait_inbox()] {
+            if !blocks.iter().any(|block| block.name == builtin.name) {
+                blocks.push(builtin);
+            }
         }
+        blocks.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(blocks)
     }
 
@@ -398,8 +407,22 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
     }
     let mut normalized = String::with_capacity(json_object.len());
     let mut chars = json_object.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
     while let Some(character) = chars.next() {
-        if character.is_ascii_alphabetic() || character == '_' {
+        if in_string {
+            normalized.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+            normalized.push(character);
+        } else if character.is_ascii_alphabetic() || character == '_' {
             let mut identifier = character.to_string();
             while let Some(next) = chars.peek().copied()
                 && (next.is_ascii_alphanumeric() || next == '_')
@@ -425,8 +448,16 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
         .get("cron")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    (webhook.is_some() || cron.is_some())
-        .then_some(vec![catalog::WorkflowTrigger { webhook, cron }])
+    let resource = object
+        .get("resource")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    (webhook.is_some() || cron.is_some() || resource.is_some()).then_some(vec![
+        catalog::WorkflowTrigger {
+            webhook,
+            cron,
+            resource,
+        },
+    ])
 }
 
 /// Static check only: the script is type-checked against the facade and never executed here.
@@ -585,8 +616,9 @@ declare var workflowGlobal: any;
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
-/** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
-declare function wait(condition: unknown): Promise<unknown>;
+/** Runtime currently supports only timer. mcpResource is a source contract, not yet executable. The engine must subscribe, receive a non-empty acknowledgement, then read; notifications only wake a reread. */
+interface WorkflowResourceWait { kind: "mcpResource"; target: string; uri: string }
+declare function wait(condition: unknown): Promise<any>;
 /** Call an MCP tool through the owner's GPTAdmin binding; `target` is the server reference, for example "shell:<host>". Not limited to reads and not idempotent. */
 declare function mcp(target: string, tool: string, args: unknown): Promise<any>;
 /** Send `message` to an existing session. The delivery key follows from the call position, so a replay reuses it. */
@@ -858,6 +890,22 @@ github.waitCI = async (owner: string, repo: string, runId: number) => {
   return github.waitCI(owner, repo, runId);
 };"#
         .into(),
+    }
+}
+pub fn resource_wait() -> BlockDefinition {
+    BlockDefinition {
+        name: "resource.wait".into(),
+        signature: "resource.wait(target: string, uri: string): Promise<any>".into(),
+        source: r#"globalThis.resource = globalThis.resource || {};
+resource.wait = async (target: string, uri: string) => await wait({ kind: "mcpResource", target, uri });"#.into(),
+    }
+}
+pub fn bezbrowser_wait_inbox() -> BlockDefinition {
+    BlockDefinition {
+        name: "bezbrowser.waitInbox".into(),
+        signature: "bezbrowser.waitInbox(target: string, browserId: string): Promise<any>".into(),
+        source: r#"globalThis.bezbrowser = globalThis.bezbrowser || {};
+bezbrowser.waitInbox = async (target: string, browserId: string) => await wait({ kind: "mcpResource", target, uri: `bezbrowser://chat/inbox/${encodeURIComponent(browserId)}` });"#.into(),
     }
 }
 
@@ -5236,6 +5284,54 @@ mod tests {
     }
 
     #[test]
+    fn resource_source_contract_is_exposed_without_enabling_it() {
+        let source = "export const on = { resource: { target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' } }; export default async function main() { return await wait({ kind: 'mcpResource', target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' }); }";
+        let trigger = workflow_triggers_from_source(source).unwrap();
+        assert_eq!(
+            serde_json::to_value(&trigger[0]).unwrap()["resource"]["target"],
+            "bezbrowser"
+        );
+        assert_eq!(
+            serde_json::to_value(&trigger[0]).unwrap()["resource"]["uri"],
+            "bezbrowser://chat/inbox/browser"
+        );
+        assert!(
+            workflow_triggers_from_source("export const on = { resource: { target: 'x' } };")
+                .is_none()
+        );
+        validate_source(source).unwrap();
+        assert!(validate_source("export default async function main() { const request: WorkflowResourceWait = { kind: 'mcpResource', target: 1, uri: 'x' }; return wait(request); }").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = BlockRepository::open(dir.path().join("blocks.json"))
+            .unwrap()
+            .list()
+            .unwrap();
+        for name in ["resource.wait", "bezbrowser.waitInbox"] {
+            let block = blocks.iter().find(|block| block.name == name).unwrap();
+            validate_fragment(&block_declaration(&block.signature).unwrap(), &block.source)
+                .unwrap();
+        }
+        let generic = blocks
+            .iter()
+            .find(|block| block.name == "resource.wait")
+            .unwrap();
+        assert!(generic.source.contains("mcpResource"));
+        let example = builtin_workflows()
+            .into_iter()
+            .find(|workflow| workflow.name == "example.bezbrowser-inbox")
+            .unwrap();
+        validate_source(&compose_source(&blocks, &example.source)).unwrap();
+        let schema = schemars::schema_for!(catalog::WorkflowTrigger);
+        let schema = serde_json::to_value(schema).unwrap();
+        assert!(schema.to_string().contains("WorkflowResourceTrigger"));
+        assert!(
+            builtin_workflows()
+                .iter()
+                .any(|workflow| workflow.name == "example.bezbrowser-inbox"
+                    && workflow.triggers.is_none())
+        );
+    }
+    #[test]
     fn extracts_exported_webhook_trigger_metadata() {
         let source = r#"
             export const on = {
@@ -5256,6 +5352,7 @@ mod tests {
                     "match": {"conclusion": "failure"}
                 })),
                 cron: None,
+                resource: None,
             }])
         );
     }
