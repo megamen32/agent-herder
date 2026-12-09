@@ -66,7 +66,7 @@ fn grant_diagnostic(code: &'static str) -> Diagnostic {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreatePromptOutcome {
     CreateUnknown,
     CreateDefinitelyNotSent,
@@ -313,11 +313,11 @@ where
     let mut effective_grants = grants.to_vec();
     if let Ok(Some(grant)) = &new_grant
         && grant.principal == principal.id
-            && grant.action == Action::Write
-            && grant.resource == PrivateResource::Session(session.clone())
-        {
-            effective_grants.push(grant.clone());
-        }
+        && grant.action == Action::Write
+        && grant.resource == PrivateResource::Session(session.clone())
+    {
+        effective_grants.push(grant.clone());
+    }
     if new_grant.is_err()
         || identity
             .authorize(
@@ -418,16 +418,18 @@ where
                 }));
             }
         }
-        if state == "unknown" && raw_receipt.is_none()
+        if state == "unknown"
+            && raw_receipt.is_none()
             && let Some(diagnostic) = stored_browser_send_diagnostic(
                 raw_diagnostic.as_deref(),
                 task_status == "completed",
-            ) {
-                return Ok(Some(CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
-                    session: session.clone(),
-                    diagnostic,
-                }));
-            }
+            )
+        {
+            return Ok(Some(CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
+                session: session.clone(),
+                diagnostic,
+            }));
+        }
         Ok(Some(CreatePromptOutcome::DeliveryUnknownOrBlocked {
             session: session.clone(),
         }))

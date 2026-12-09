@@ -310,8 +310,15 @@ impl CreateAdmission {
                 return (owner, Some(permit));
             }
             drop(owner);
-            // Wait for a node release with neither permit held, then try the pair again.
-            drop(node.acquire().await.expect("node slots stay open"));
+            let node = node
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("node slots stay open");
+            if let Ok(owner) = self.isolation.slots.clone().try_acquire_owned() {
+                return (owner, Some(node));
+            }
+            drop(node);
         }
     }
 
@@ -1156,6 +1163,54 @@ mod wire_tests {
             .unwrap()
             .unwrap();
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
+        let server = NativeServer::with_application(
+            Caller::Unknown,
+            Arc::new(SlowApplication {
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .with_owner_isolation();
+        let node = Arc::new(tokio::sync::Semaphore::new(8));
+        let held = node.clone().acquire_many_owned(8).await.unwrap();
+        let admission = CreateAdmission {
+            isolation: server.isolation.unwrap(),
+            node_slots: Some(node),
+            label: AdmissionLabel {
+                owner: None,
+                caller: None,
+                method: "create".into(),
+            },
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (ready, mut arrivals) = tokio::sync::mpsc::channel(9);
+        for _ in 0..9 {
+            let admission = admission.clone();
+            let ready = ready.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                let active = admission.acquire().await;
+                ready.send(()).await.unwrap();
+                release.notified().await;
+                drop(active);
+            });
+        }
+        drop(held);
+        for _ in 0..8 {
+            tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        release.notify_waiters();
     }
 
     /// A session that runs for two reads and then completes.

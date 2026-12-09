@@ -55,6 +55,18 @@ struct HeldReads {
     stop: Arc<dyn ApplicationPort>,
 }
 
+struct TestCleanup {
+    app: Arc<HeldReads>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TestCleanup {
+    fn drop(&mut self) {
+        self.app.release.add_permits(4);
+        self.server.abort();
+    }
+}
+
 impl ApplicationPort for HeldReads {
     fn call<'a>(
         &'a self,
@@ -331,6 +343,10 @@ async fn canonical_create_waits_for_owner_capacity() {
             .await
             .unwrap()
     });
+    let cleanup = TestCleanup {
+        app: app.clone(),
+        server,
+    };
     let reads: Vec<_> = (0..4)
         .map(|_| {
             let endpoint = endpoint.clone();
@@ -507,5 +523,5 @@ async fn canonical_create_waits_for_owner_capacity() {
     let hold: bool = database.query_row("SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE scope_ref='session:session:fixture-c' AND released_at IS NULL)", [], |row| row.get(0)).unwrap();
     assert!(hold);
     drop(active);
-    server.abort();
+    drop(cleanup);
 }

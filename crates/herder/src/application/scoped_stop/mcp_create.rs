@@ -518,8 +518,8 @@ where
                 let payload = SendPayload::new(&prompt, &attachments)
                     .map_err(GateError::InvalidAttachments)?
                     .with_settings(settings.as_ref());
-                let record = |outcome| {
-                    authority.record_create_task(
+                let record = |outcome: CreatePromptOutcome| loop {
+                    let result = authority.record_create_task(
                         &identity,
                         &grants,
                         &instance,
@@ -528,8 +528,13 @@ where
                         &request_key,
                         payload,
                         &options,
-                        outcome,
-                    )
+                        outcome.clone(),
+                    );
+                    if queued && matches!(result, Err(GateError::Busy)) {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    } else {
+                        break result;
+                    }
                 };
                 let now = match super::mcp_deliver::utc_now() {
                     Ok(now) => now,
@@ -542,6 +547,17 @@ where
                     Err(_) => return Err(GateError::Unavailable),
                 };
                 if queued
+                    && matches!(
+                        authority.recover_create_with_options(
+                            &identity,
+                            &grants,
+                            &instance,
+                            &request_key,
+                            payload,
+                            &options,
+                        ),
+                        Ok(super::create_recovery::RecoveredCreate::Missing)
+                    )
                     && let Some(error) =
                         Self::check_model(creator.as_ref(), options.model.as_deref())
                 {
