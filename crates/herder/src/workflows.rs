@@ -1269,38 +1269,57 @@ impl WorkflowApplication {
     }
 
     fn finish_finding(&self, id: &str, result: Result<Value, String>) {
-        let _ = self.jobs.update(id, |job| {
-            let stopped = job.state == JobState::Cancelling;
-            let published = result
-                .as_ref()
-                .is_ok_and(|value| value["published"].is_object());
-            if published
-                && let Some(metadata) = job.metadata.as_mut().and_then(Value::as_object_mut)
-            {
-                metadata.remove("publication_pending");
-            }
-            let uncertain = publication_pending(job);
-            job.state = match (&result, stopped) {
-                (_, true) => JobState::Cancelled,
-                (Ok(_), false) => JobState::Completed,
-                (Err(_), false) => JobState::Failed,
-            };
-            job.status_message = Some(
-                if uncertain {
-                    "publication requires reconciliation"
-                } else if stopped {
-                    "workflow cancelled"
-                } else {
-                    "isolated repair finished"
+        if self
+            .jobs
+            .update(id, |job| Self::apply_finding_result(job, &result))
+            .is_ok()
+        {
+            return;
+        }
+        let jobs = Arc::clone(&self.jobs);
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if jobs
+                    .update(&id, |job| Self::apply_finding_result(job, &result))
+                    .is_ok()
+                {
+                    return;
                 }
-                .into(),
-            );
-            match result {
-                Ok(value) if !stopped || published => job.result = Some(value),
-                Err(error) => job.error = Some(error),
-                _ => {}
             }
         });
+    }
+
+    fn apply_finding_result(job: &mut JobRecord, result: &Result<Value, String>) {
+        let stopped = job.state == JobState::Cancelling;
+        let published = result
+            .as_ref()
+            .is_ok_and(|value| value["published"].is_object());
+        if published && let Some(metadata) = job.metadata.as_mut().and_then(Value::as_object_mut) {
+            metadata.remove("publication_pending");
+        }
+        let uncertain = publication_pending(job);
+        job.state = match (&result, stopped) {
+            (_, true) => JobState::Cancelled,
+            (Ok(_), false) => JobState::Completed,
+            (Err(_), false) => JobState::Failed,
+        };
+        job.status_message = Some(
+            if uncertain {
+                "publication requires reconciliation"
+            } else if stopped {
+                "workflow cancelled"
+            } else {
+                "isolated repair finished"
+            }
+            .into(),
+        );
+        match result {
+            Ok(value) if !stopped || published => job.result = Some(value.clone()),
+            Err(error) => job.error = Some(error.clone()),
+            _ => {}
+        }
     }
 
     fn tick(&self) {
