@@ -386,6 +386,7 @@ impl WorkflowApplication {
                 catalog::Request::Create(catalog::Create::Named {
                     instance_ref,
                     name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
+                    title: Some(self.child_session_title(id, &call.args)),
                     cwd: host.cwd.clone(),
                     model: None,
                     reasoning_effort: None,
