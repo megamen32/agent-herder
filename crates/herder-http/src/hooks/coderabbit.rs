@@ -201,10 +201,16 @@ impl CodeRabbit {
         {
             return Ok(None);
         }
-        let Some(node) = pull["head"]["repo"]["node_id"].as_str().filter(|node| !node.is_empty()) else {
+        let Some(node) = pull["head"]["repo"]["node_id"]
+            .as_str()
+            .filter(|node| !node.is_empty())
+        else {
             return Ok(None);
         };
-        let Some(head) = pull["head"]["sha"].as_str().filter(|sha| herder::pr_patch::oid(sha)) else {
+        let Some(head) = pull["head"]["sha"]
+            .as_str()
+            .filter(|sha| herder::pr_patch::oid(sha))
+        else {
             return Ok(None);
         };
         if pull["base"]["repo"]["node_id"] != node {
@@ -230,7 +236,9 @@ impl CodeRabbit {
                         && body.len() <= herder::pr_patch::MAX_FINDING_BYTES
                         && body.starts_with("<!-- coderabbit-ai-generated:v1 -->")
                         && !body.to_ascii_lowercase().contains("addressed in commit"))
-                        .then(|| json!({"path": comment["path"], "line": comment["line"], "body": body}));
+                    .then(
+                        || json!({"path": comment["path"], "line": comment["line"], "body": body}),
+                    );
                 }
             }
             if comments.len() < 100 {

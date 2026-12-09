@@ -60,8 +60,9 @@ async fn publish_from_stdin(
     }
     let changes: Vec<Change> = serde_json::from_slice(&input)?;
     let publisher = Publisher::new(policy, token.trim().to_owned(), api)?;
-    tokio::time::timeout(std::time::Duration::from_secs(150), publisher
-        .publish_with_permit(changes, async {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(150),
+        publisher.publish_with_permit(changes, async {
             use tokio::io::AsyncReadExt;
             if let Some(path) = permit {
                 let mut socket = tokio::net::UnixStream::connect(path).await?;
@@ -70,8 +71,10 @@ async fn publish_from_stdin(
                 }
             }
             Ok(())
-        })
-        )).await.map_err(|_| "publisher deadline exceeded")?
+        }),
+    )
+    .await
+    .map_err(|_| "publisher deadline exceeded")?
 }
 
 fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>> {

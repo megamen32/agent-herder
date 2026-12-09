@@ -66,7 +66,7 @@ impl Provider {
 }
 
 #[cfg(test)]
-mod tests {
+mod branch_tests {
     use super::*;
 
     #[test]
@@ -462,7 +462,10 @@ impl Sessions {
         session: &str,
         limit: usize,
     ) -> Result<Value, RpcError> {
-        if writer_owns_route(self.writer.as_ref().map(|(route, _)| route.as_str()), remote) {
+        if writer_owns_route(
+            self.writer.as_ref().map(|(route, _)| route.as_str()),
+            remote,
+        ) {
             let (_, page) = self.writer.as_mut().ok_or(RpcError::Unavailable)?;
             page.messages(remote, session, limit).await
         } else {
