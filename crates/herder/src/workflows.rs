@@ -22,6 +22,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
     io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
@@ -113,6 +114,10 @@ pub struct WorkflowDefinition {
     pub name: String,
     pub source: String,
     pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
     /// True only for the definitions compiled into the binary.
     #[serde(default)]
     pub builtin: bool,
@@ -159,21 +164,98 @@ fn builtin_workflows() -> Vec<WorkflowDefinition> {
                 "{API_NOTES}\n{FACADE_DTS}\nexport default async function main() {{\n  return \"Workflow sandbox API: read the declarations and notes in this source.\";\n}}"
             ),
             triggers: None,
+            revision: 1,
+            updated_at_ms: 0,
             builtin: true,
         },
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-branch-debt"),
             source: include_str!("../workflows/lead-branch-debt.ts").into(),
             triggers: None,
+            revision: 1,
+            updated_at_ms: 0,
             builtin: true,
         },
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
             source: include_str!("../workflows/lead-sessions-stalled.ts").into(),
             triggers: None,
+            revision: 1,
+            updated_at_ms: 0,
             builtin: true,
         },
     ]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowRevision {
+    pub name: String,
+    pub source: String,
+    pub triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
+    pub revision: u64,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowAutomation {
+    pub automation_ref: String,
+    pub workflow: String,
+    pub trigger: crate::mcp::catalog::WorkflowTrigger,
+    pub enabled: bool,
+    pub revision: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub next_fire_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_fired_at_ms: Option<u64>,
+    #[serde(default)]
+    pub last_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowStateView {
+    pub workflow: String,
+    pub key: String,
+    pub value: Option<Value>,
+    pub metadata: Option<Value>,
+    pub secret: bool,
+    pub redacted: bool,
+    pub secret_ref: Option<String>,
+    pub revision: u64,
+    pub last_writer_run: Option<String>,
+    pub last_writer_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct WorkflowStateEntry {
+    workflow: String,
+    key: String,
+    value: Value,
+    metadata: Option<Value>,
+    secret: bool,
+    secret_ref: Option<String>,
+    revision: u64,
+    last_writer_run: Option<String>,
+    last_writer_at_ms: u64,
+    last_writer_key: String,
+}
+
+impl WorkflowStateEntry {
+    fn view(&self) -> WorkflowStateView {
+        WorkflowStateView {
+            workflow: self.workflow.clone(),
+            key: self.key.clone(),
+            value: (!self.secret).then(|| self.value.clone()),
+            metadata: self.metadata.clone(),
+            secret: self.secret,
+            redacted: self.secret,
+            secret_ref: self.secret_ref.clone(),
+            revision: self.revision,
+            last_writer_run: self.last_writer_run.clone(),
+            last_writer_at_ms: self.last_writer_at_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,7 +267,14 @@ pub struct BlockDefinition {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct WorkflowFile {
+    #[serde(default)]
     workflows: Vec<WorkflowDefinition>,
+    #[serde(default)]
+    revisions: Vec<WorkflowRevision>,
+    #[serde(default)]
+    automations: Vec<WorkflowAutomation>,
+    #[serde(default)]
+    state: Vec<WorkflowStateEntry>,
 }
 
 /// Durable workflow source storage. The file is replaced atomically so a
@@ -193,6 +282,7 @@ struct WorkflowFile {
 #[derive(Debug, Clone)]
 pub struct WorkflowRepository {
     path: PathBuf,
+    lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,7 +294,12 @@ impl WorkflowRepository {
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-        Ok(Self { path })
+        let repository = Self {
+            path,
+            lock: Arc::new(Mutex::new(())),
+        };
+        repository.migrate()?;
+        Ok(repository)
     }
 
     /// Names under the built-in prefix belong to the binary, never to saved state.
@@ -213,27 +308,315 @@ impl WorkflowRepository {
     }
 
     pub fn save(&self, definition: WorkflowDefinition) -> io::Result<WorkflowDefinition> {
+        self.save_source(&definition.name, &definition.source, None)
+    }
+
+    pub fn save_source(
+        &self,
+        name: &str,
+        source: &str,
+        expected_revision: Option<u64>,
+    ) -> io::Result<WorkflowDefinition> {
+        let definition = WorkflowDefinition {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            triggers: workflow_triggers_from_source(source),
+            revision: 0,
+            updated_at_ms: 0,
+            builtin: false,
+        };
         validate_definition(&definition)?;
-        if Self::is_builtin_name(&definition.name) {
+        if Self::is_builtin_name(name) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "workflow name is reserved for built-in definitions",
             ));
         }
+        let _guard = self.lock.lock().map_err(lock_error)?;
         let mut file = self.read()?;
-        if let Some(existing) = file
-            .workflows
-            .iter_mut()
-            .find(|item| item.name == definition.name)
-        {
+        let current = file.workflows.iter().find(|item| item.name == name);
+        let current_revision = current.map_or(0, |item| item.revision.max(1));
+        if let Some(current) = current && current.source == source {
+            let unchanged = expected_revision.is_none()
+                || expected_revision == Some(current_revision)
+                || expected_revision
+                    .is_some_and(|expected| expected.saturating_add(1) == current_revision);
+            if unchanged {
+                return Ok(current.clone());
+            }
+        }
+        if expected_revision.is_some_and(|expected| expected != current_revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow revision conflict",
+            ));
+        }
+        let now = unix_ms();
+        let definition = WorkflowDefinition {
+            revision: current_revision + 1,
+            updated_at_ms: now,
+            ..definition
+        };
+        if let Some(existing) = file.workflows.iter_mut().find(|item| item.name == name) {
             *existing = definition.clone();
         } else {
             file.workflows.push(definition.clone());
         }
+        file.revisions.push(WorkflowRevision {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            triggers: definition.triggers.clone(),
+            revision: definition.revision,
+            created_at_ms: now,
+        });
+        sync_automations(&mut file, &definition, now)?;
         file.workflows
             .sort_by(|left, right| left.name.cmp(&right.name));
         self.write(&file)?;
         Ok(definition)
+    }
+
+    pub fn delete(&self, name: &str, revision: u64) -> io::Result<WorkflowDefinition> {
+        if Self::is_builtin_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "built-in workflow cannot be deleted",
+            ));
+        }
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        let index = file
+            .workflows
+            .iter()
+            .position(|item| item.name == name)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workflow not found"))?;
+        if file.workflows[index].revision != revision {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow revision conflict",
+            ));
+        }
+        let removed = file.workflows.remove(index);
+        file.automations.retain(|item| item.workflow != name);
+        self.write(&file)?;
+        Ok(removed)
+    }
+
+    pub fn revisions(&self, name: &str) -> io::Result<Vec<WorkflowRevision>> {
+        let mut revisions: Vec<_> = self
+            .read()?
+            .revisions
+            .into_iter()
+            .filter(|item| item.name == name)
+            .collect();
+        revisions.sort_by_key(|item| item.revision);
+        Ok(revisions)
+    }
+
+    pub fn list_automations(&self, workflow: Option<&str>) -> io::Result<Vec<WorkflowAutomation>> {
+        let mut automations: Vec<_> = self
+            .read()?
+            .automations
+            .into_iter()
+            .filter(|item| workflow.is_none_or(|name| item.workflow == name))
+            .collect();
+        automations.sort_by(|left, right| left.automation_ref.cmp(&right.automation_ref));
+        Ok(automations)
+    }
+
+    pub fn set_automation(
+        &self,
+        automation_ref: &str,
+        revision: u64,
+        enabled: bool,
+    ) -> io::Result<WorkflowAutomation> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        let automation = file
+            .automations
+            .iter_mut()
+            .find(|item| item.automation_ref == automation_ref)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "workflow automation not found")
+            })?;
+        if automation.revision != revision {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow automation revision conflict",
+            ));
+        }
+        if automation.enabled != enabled {
+            automation.enabled = enabled;
+            automation.revision += 1;
+            automation.updated_at_ms = unix_ms();
+            automation.next_fire_at_ms = if enabled {
+                next_workflow_cron(&automation.trigger, automation.updated_at_ms)?
+            } else {
+                None
+            };
+        }
+        let result = automation.clone();
+        self.write(&file)?;
+        Ok(result)
+    }
+
+    pub fn list_state(&self, workflow: &str) -> io::Result<Vec<WorkflowStateView>> {
+        let mut state: Vec<_> = self
+            .read()?
+            .state
+            .iter()
+            .filter(|item| item.workflow == workflow)
+            .map(WorkflowStateEntry::view)
+            .collect();
+        state.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(state)
+    }
+
+    pub fn set_state(
+        &self,
+        workflow: &str,
+        key: &str,
+        value: Value,
+        secret: bool,
+        metadata: Option<Value>,
+        expected_revision: Option<u64>,
+        last_writer_run: Option<&str>,
+        writer_key: &str,
+    ) -> io::Result<WorkflowStateView> {
+        validate_state_key(workflow, key)?;
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        if let Some(existing) = file.state.iter().find(|item| {
+            item.workflow == workflow && item.key == key && item.last_writer_key == writer_key
+        }) {
+            return Ok(existing.view());
+        }
+        let current = file
+            .state
+            .iter_mut()
+            .find(|item| item.workflow == workflow && item.key == key);
+        let current_revision = current.as_ref().map_or(0, |item| item.revision);
+        if expected_revision.is_some_and(|expected| expected != current_revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow state revision conflict",
+            ));
+        }
+        let now = unix_ms();
+        let secret_ref = secret.then(|| {
+            format!(
+                "workflow-state:{}",
+                digest(format!("{workflow}\0{key}").as_bytes())
+            )
+        });
+        let next = WorkflowStateEntry {
+            workflow: workflow.to_owned(),
+            key: key.to_owned(),
+            value,
+            metadata,
+            secret,
+            secret_ref,
+            revision: current_revision + 1,
+            last_writer_run: last_writer_run.map(str::to_owned),
+            last_writer_at_ms: now,
+            last_writer_key: writer_key.to_owned(),
+        };
+        if let Some(current) = current {
+            *current = next.clone();
+        } else {
+            file.state.push(next.clone());
+        }
+        self.write(&file)?;
+        Ok(next.view())
+    }
+
+    pub fn delete_state(
+        &self,
+        workflow: &str,
+        key: &str,
+        revision: u64,
+    ) -> io::Result<WorkflowStateView> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        let index = file
+            .state
+            .iter()
+            .position(|item| item.workflow == workflow && item.key == key)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workflow state not found"))?;
+        if file.state[index].revision != revision {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workflow state revision conflict",
+            ));
+        }
+        let removed = file.state.remove(index).view();
+        self.write(&file)?;
+        Ok(removed)
+    }
+
+    fn state_value(&self, workflow: &str, key: &str) -> io::Result<Option<Value>> {
+        Ok(self
+            .read()?
+            .state
+            .into_iter()
+            .find(|item| item.workflow == workflow && item.key == key)
+            .map(|item| {
+                item.secret_ref
+                    .map_or(item.value, |secret_ref| json!({"secretRef":secret_ref}))
+            }))
+    }
+
+    fn resolve_secret(&self, secret_ref: &str) -> io::Result<Option<String>> {
+        let value = self
+            .read()?
+            .state
+            .into_iter()
+            .find(|item| item.secret && item.secret_ref.as_deref() == Some(secret_ref))
+            .map(|item| item.value);
+        value
+            .map(|value| {
+                value.as_str().map(str::to_owned).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "secret workflow state must be a string",
+                    )
+                })
+            })
+            .transpose()
+    }
+
+    fn claim_due_cron(&self, now: u64) -> io::Result<Vec<(WorkflowAutomation, u64)>> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        let mut due = Vec::new();
+        for automation in &mut file.automations {
+            let Some(scheduled_at) = automation.next_fire_at_ms else {
+                continue;
+            };
+            if automation.enabled && scheduled_at <= now {
+                automation.last_fired_at_ms = Some(scheduled_at);
+                automation.next_fire_at_ms = next_workflow_cron(&automation.trigger, now)?;
+                due.push((automation.clone(), scheduled_at));
+            }
+        }
+        if !due.is_empty() {
+            self.write(&file)?;
+        }
+        Ok(due)
+    }
+
+    fn record_automation_run(&self, automation_ref: &str, run_id: &str) -> io::Result<()> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        if let Some(automation) = file
+            .automations
+            .iter_mut()
+            .find(|item| item.automation_ref == automation_ref)
+        {
+            automation.last_run_id = Some(run_id.to_owned());
+            self.write(&file)?;
+        }
+        Ok(())
     }
 
     /// Saved definitions plus the built-in ones; a saved name is never shadowed.
@@ -254,11 +637,54 @@ impl WorkflowRepository {
 
     fn read(&self) -> io::Result<WorkflowFile> {
         match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Ok(bytes) => {
+                let mut file: WorkflowFile = serde_json::from_slice(&bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                for workflow in &mut file.workflows {
+                    workflow.revision = workflow.revision.max(1);
+                    if workflow.triggers.is_none() {
+                        workflow.triggers = workflow_triggers_from_source(&workflow.source);
+                    }
+                }
+                Ok(file)
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WorkflowFile::default()),
             Err(error) => Err(error),
         }
+    }
+
+    fn migrate(&self) -> io::Result<()> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let mut file = self.read()?;
+        let previous = file.clone();
+        let now = unix_ms();
+        for workflow in file.workflows.clone() {
+            let migrated_at = if workflow.updated_at_ms == 0 {
+                now
+            } else {
+                workflow.updated_at_ms
+            };
+            if !file
+                .revisions
+                .iter()
+                .any(|revision| revision.name == workflow.name && revision.revision == workflow.revision)
+            {
+                file.revisions.push(WorkflowRevision {
+                    name: workflow.name.clone(),
+                    source: workflow.source.clone(),
+                    triggers: workflow.triggers.clone(),
+                    revision: workflow.revision,
+                    created_at_ms: migrated_at,
+                });
+            }
+            sync_automations(&mut file, &workflow, migrated_at)?;
+        }
+        file.revisions
+            .sort_by(|left, right| (&left.name, left.revision).cmp(&(&right.name, right.revision)));
+        if file != previous {
+            self.write(&file)?;
+        }
+        Ok(())
     }
 
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
@@ -274,6 +700,92 @@ impl WorkflowRepository {
         output.sync_all()?;
         fs::rename(temporary, &self.path)
     }
+}
+
+fn sync_automations(
+    file: &mut WorkflowFile,
+    definition: &WorkflowDefinition,
+    now: u64,
+) -> io::Result<()> {
+    let prefix = format!("workflow:{}:", digest(definition.name.as_bytes()));
+    let previous: BTreeMap<String, WorkflowAutomation> = file
+        .automations
+        .iter()
+        .filter(|item| item.workflow == definition.name)
+        .cloned()
+        .map(|item| (item.automation_ref.clone(), item))
+        .collect();
+    file.automations
+        .retain(|item| item.workflow != definition.name);
+    for (index, trigger) in definition
+        .triggers
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+    {
+        let automation_ref = format!("{prefix}{index}");
+        let next_fire_at_ms = next_workflow_cron(&trigger, now)?;
+        let automation = match previous.get(&automation_ref) {
+            Some(existing) if existing.trigger == trigger => existing.clone(),
+            Some(existing) => WorkflowAutomation {
+                trigger,
+                revision: existing.revision + 1,
+                updated_at_ms: now,
+                next_fire_at_ms: existing.enabled.then_some(next_fire_at_ms).flatten(),
+                last_fired_at_ms: existing.last_fired_at_ms,
+                last_run_id: existing.last_run_id.clone(),
+                ..existing.clone()
+            },
+            None => WorkflowAutomation {
+                automation_ref,
+                workflow: definition.name.clone(),
+                trigger,
+                enabled: true,
+                revision: 1,
+                created_at_ms: now,
+                updated_at_ms: now,
+                next_fire_at_ms,
+                last_fired_at_ms: None,
+                last_run_id: None,
+            },
+        };
+        file.automations.push(automation);
+    }
+    Ok(())
+}
+
+fn next_workflow_cron(
+    trigger: &crate::mcp::catalog::WorkflowTrigger,
+    after: u64,
+) -> io::Result<Option<u64>> {
+    trigger
+        .cron
+        .as_deref()
+        .map(|expression| {
+            crate::application::scoped_stop::wait_automation::parse_cron(expression)
+                .and_then(|schedule| schedule.next_fire(after, "UTC"))
+                .map_err(|code| io::Error::new(io::ErrorKind::InvalidInput, code))
+        })
+        .transpose()
+}
+
+fn validate_state_key(workflow: &str, key: &str) -> io::Result<()> {
+    if workflow.is_empty() || workflow.len() > 128 || key.is_empty() || key.len() > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid workflow state key",
+        ));
+    }
+    Ok(())
+}
+
+fn lock_error<T>(_: std::sync::PoisonError<T>) -> io::Error {
+    io::Error::other("workflow store unavailable")
+}
+
+fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
 impl BlockRepository {
@@ -667,6 +1179,38 @@ interface GitBranch {
 }
 /** Read herder's own data in the host process under the caller's rights. `tool` is a flat herder tool name and `args` its arguments, for example "session_list" with {}. Only operations that read are accepted; anything that changes state is refused. Resolves to the structured result; a refused or failed read rejects with the reason. One call is limited to 20 s. */
 declare function herder(tool: string, args: { [key: string]: unknown }): Promise<any>;
+type WorkflowSecretValue = string | { secretRef: string };
+interface WorkflowHttpRequest {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS";
+  url: string;
+  query?: { [key: string]: WorkflowSecretValue | number | boolean | Array<WorkflowSecretValue | number | boolean> };
+  headers?: { [key: string]: WorkflowSecretValue };
+  cookies?: { [key: string]: WorkflowSecretValue };
+  body?: unknown;
+  timeoutMs?: number;
+  retries?: number;
+  redirects?: number;
+  maxResponseBytes?: number;
+}
+interface WorkflowHttpResponse {
+  status: number;
+  headers: { [key: string]: string[] };
+  cookies: Array<{ name: string; value: { secretRef: string } }>;
+  text: string;
+  json: any | null;
+}
+/** Native bounded HTTP. Every target and redirect is checked against the SSRF policy. Secret references are resolved only in the host. */
+declare function http(request: WorkflowHttpRequest): Promise<WorkflowHttpResponse>;
+/** Call one existing bezbrowser child tool through a GPTAdmin node target. */
+declare function browser(target: string, tool: string, args: { [key: string]: unknown }): Promise<any>;
+interface WorkflowStateSetOptions { secret?: boolean; metadata?: unknown; expectedRevision?: number; }
+/** Durable workflow-scoped state. Secret reads return a secret reference, never plaintext. */
+declare const state: {
+  get(key: string): Promise<any | { secretRef: string } | null>;
+  list(): Promise<Array<{ key: string; value: any | null; metadata: any | null; secret: boolean; redacted: boolean; secret_ref: string | null; revision: number; last_writer_run: string | null; last_writer_at_ms: number }>>;
+  set(key: string, value: any, options?: WorkflowStateSetOptions): Promise<{ revision: number }>;
+  delete(key: string, revision: number): Promise<null>;
+};
 "#;
 
 const TYPESCRIPT_DRIVER: &str = r#"
@@ -859,6 +1403,469 @@ github.waitCI = async (owner: string, repo: string, runId: number) => {
 };"#
         .into(),
     }
+}
+
+const HTTP_REQUEST_LIMIT: usize = 1024 * 1024;
+const HTTP_RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
+const HTTP_RETRY_LIMIT: u64 = 3;
+const HTTP_REDIRECT_LIMIT: u64 = 10;
+const HTTP_TIMEOUT_LIMIT_MS: u64 = 120_000;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct WorkflowHttpRequest {
+    #[serde(default = "default_http_method")]
+    method: String,
+    url: String,
+    #[serde(default)]
+    query: BTreeMap<String, Value>,
+    #[serde(default)]
+    headers: BTreeMap<String, Value>,
+    #[serde(default)]
+    cookies: BTreeMap<String, Value>,
+    body: Option<Value>,
+    timeout_ms: Option<u64>,
+    retries: Option<u64>,
+    redirects: Option<u64>,
+    max_response_bytes: Option<usize>,
+}
+
+fn default_http_method() -> String {
+    "GET".into()
+}
+
+struct MaterializedHttpRequest {
+    method: reqwest::Method,
+    url: reqwest::Url,
+    headers: reqwest::header::HeaderMap,
+    body: Option<Vec<u8>>,
+    timeout: Duration,
+    retries: u64,
+    redirects: u64,
+    response_limit: usize,
+    secrets: Vec<String>,
+}
+
+struct RawHttpResponse {
+    status: u16,
+    headers: BTreeMap<String, Vec<String>>,
+    cookies: Vec<(String, String)>,
+    text: String,
+    secrets: Vec<String>,
+}
+
+pub fn validate_http_url(raw: &str) -> Result<reqwest::Url, String> {
+    validate_http_url_with_policy(raw, false)
+}
+
+fn validate_http_url_with_policy(raw: &str, allow_private: bool) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|_| "HTTP URL is invalid".to_owned())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("HTTP URL must be an http(s) URL without credentials".into());
+    }
+    if !allow_private
+        && let Some(ip) = url.host_str().and_then(|host| host.parse::<IpAddr>().ok())
+        && !public_ip(ip)
+    {
+        return Err("HTTP target is blocked by SSRF policy".into());
+    }
+    Ok(url)
+}
+
+fn public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_ipv4(ip),
+        IpAddr::V6(ip) => public_ipv6(ip),
+    }
+}
+
+fn public_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    !(ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        || octets[0] >= 240)
+}
+
+fn public_ipv6(ip: Ipv6Addr) -> bool {
+    let segments = ip.segments();
+    !(ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (segments[0] & 0xfe00) == 0xfc00
+        || (segments[0] & 0xffc0) == 0xfe80
+        || (segments[0] == 0x2001 && segments[1] == 0x0db8))
+        && ip.to_ipv4_mapped().is_none_or(public_ipv4)
+}
+
+async fn pinned_target(
+    url: &reqwest::Url,
+    allow_private: bool,
+) -> Result<(String, SocketAddr), String> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| "HTTP target has no host".to_owned())?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "HTTP target has no port".to_owned())?;
+    let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|_| "HTTP target DNS lookup failed".to_owned())?
+        .collect();
+    if addresses.is_empty()
+        || (!allow_private && addresses.iter().any(|address| !public_ip(address.ip())))
+    {
+        return Err("HTTP target is blocked by SSRF policy".into());
+    }
+    Ok((host.to_owned(), addresses[0]))
+}
+
+fn resolve_http_value(
+    value: &Value,
+    resolve_secret: &mut impl FnMut(&str) -> Result<String, String>,
+    secrets: &mut Vec<String>,
+) -> Result<String, String> {
+    if let Some(value) = value.as_str() {
+        return Ok(value.to_owned());
+    }
+    if let Some(secret_ref) = value
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("secretRef"))
+        .and_then(Value::as_str)
+    {
+        let secret = resolve_secret(secret_ref)?;
+        if secret.is_empty() {
+            return Err("HTTP secret reference resolved to an empty value".into());
+        }
+        secrets.push(secret.clone());
+        return Ok(secret);
+    }
+    match value {
+        Value::Bool(value) => Ok(value.to_string()),
+        Value::Number(value) => Ok(value.to_string()),
+        _ => Err("HTTP value must be a scalar or secret reference".into()),
+    }
+}
+
+fn resolve_body_secrets(
+    value: Value,
+    resolve_secret: &mut impl FnMut(&str) -> Result<String, String>,
+    secrets: &mut Vec<String>,
+) -> Result<Value, String> {
+    match value {
+        Value::Array(values) => values
+            .into_iter()
+            .map(|value| resolve_body_secrets(value, resolve_secret, secrets))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Value::Object(object) if object.len() == 1 && object.contains_key("secretRef") => {
+            resolve_http_value(&Value::Object(object), resolve_secret, secrets).map(Value::String)
+        }
+        Value::Object(object) => object
+            .into_iter()
+            .map(|(key, value)| {
+                resolve_body_secrets(value, resolve_secret, secrets).map(|value| (key, value))
+            })
+            .collect::<Result<serde_json::Map<_, _>, _>>()
+            .map(Value::Object),
+        value => Ok(value),
+    }
+}
+
+fn materialize_http_request(
+    request: WorkflowHttpRequest,
+    mut resolve_secret: impl FnMut(&str) -> Result<String, String>,
+    allow_private: bool,
+) -> Result<MaterializedHttpRequest, String> {
+    let method = request
+        .method
+        .parse::<reqwest::Method>()
+        .map_err(|_| "HTTP method is invalid".to_owned())?;
+    if !matches!(
+        method,
+        reqwest::Method::GET
+            | reqwest::Method::POST
+            | reqwest::Method::PUT
+            | reqwest::Method::PATCH
+            | reqwest::Method::DELETE
+            | reqwest::Method::HEAD
+            | reqwest::Method::OPTIONS
+    ) {
+        return Err("HTTP method is not supported".into());
+    }
+    let mut url = validate_http_url_with_policy(&request.url, allow_private)?;
+    let mut secrets = Vec::new();
+    {
+        let mut query = url.query_pairs_mut();
+        for (key, value) in request.query {
+            if let Some(values) = value.as_array() {
+                for value in values {
+                    query.append_pair(
+                        &key,
+                        &resolve_http_value(value, &mut resolve_secret, &mut secrets)?,
+                    );
+                }
+            } else {
+                query.append_pair(
+                    &key,
+                    &resolve_http_value(&value, &mut resolve_secret, &mut secrets)?,
+                );
+            }
+        }
+    }
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in request.headers {
+        let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| "HTTP header name is invalid".to_owned())?;
+        let value = resolve_http_value(&value, &mut resolve_secret, &mut secrets)?;
+        if sensitive_header(name.as_str()) && !value.is_empty() {
+            secrets.push(value.clone());
+        }
+        let value = reqwest::header::HeaderValue::from_str(&value)
+            .map_err(|_| "HTTP header value is invalid".to_owned())?;
+        headers.append(name, value);
+    }
+    if !request.cookies.is_empty() {
+        let mut cookies = Vec::new();
+        for (name, value) in request.cookies {
+            if name.is_empty()
+                || name
+                    .bytes()
+                    .any(|byte| byte <= b' ' || matches!(byte, b';' | b',' | b'='))
+            {
+                return Err("HTTP cookie name is invalid".into());
+            }
+            let value = resolve_http_value(&value, &mut resolve_secret, &mut secrets)?;
+            if value
+                .bytes()
+                .any(|byte| byte < b' ' || matches!(byte, b';' | b','))
+            {
+                return Err("HTTP cookie value is invalid".into());
+            }
+            if !value.is_empty() {
+                secrets.push(value.clone());
+            }
+            cookies.push(format!("{name}={value}"));
+        }
+        headers.insert(
+            reqwest::header::COOKIE,
+            reqwest::header::HeaderValue::from_str(&cookies.join("; "))
+                .map_err(|_| "HTTP cookies are invalid".to_owned())?,
+        );
+    }
+    let body = request
+        .body
+        .map(|value| resolve_body_secrets(value, &mut resolve_secret, &mut secrets))
+        .transpose()?
+        .map(|value| match value {
+            Value::String(value) => value.into_bytes(),
+            value => {
+                headers.entry(reqwest::header::CONTENT_TYPE).or_insert(
+                    reqwest::header::HeaderValue::from_static("application/json"),
+                );
+                serde_json::to_vec(&value).expect("JSON body serializes")
+            }
+        });
+    let request_bytes = url.as_str().len()
+        + headers
+            .iter()
+            .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+            .sum::<usize>()
+        + body.as_ref().map_or(0, Vec::len);
+    if request_bytes > HTTP_REQUEST_LIMIT {
+        return Err("HTTP request exceeds 1 MiB".into());
+    }
+    let timeout_ms = request.timeout_ms.unwrap_or(30_000);
+    if timeout_ms == 0 || timeout_ms > HTTP_TIMEOUT_LIMIT_MS {
+        return Err("HTTP timeout must be between 1 and 120000 ms".into());
+    }
+    let retries = request.retries.unwrap_or(0);
+    if retries > HTTP_RETRY_LIMIT {
+        return Err("HTTP retries exceed the limit of 3".into());
+    }
+    let redirects = request.redirects.unwrap_or(5);
+    if redirects > HTTP_REDIRECT_LIMIT {
+        return Err("HTTP redirects exceed the limit of 10".into());
+    }
+    let response_limit = request.max_response_bytes.unwrap_or(HTTP_RESPONSE_LIMIT);
+    if response_limit == 0 || response_limit > HTTP_RESPONSE_LIMIT {
+        return Err("HTTP response limit must be between 1 byte and 4 MiB".into());
+    }
+    Ok(MaterializedHttpRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeout: Duration::from_millis(timeout_ms),
+        retries,
+        redirects,
+        response_limit,
+        secrets,
+    })
+}
+
+async fn execute_http_request(
+    request: WorkflowHttpRequest,
+    resolve_secret: impl FnMut(&str) -> Result<String, String>,
+    allow_private: bool,
+) -> Result<RawHttpResponse, String> {
+    let request = materialize_http_request(request, resolve_secret, allow_private)?;
+    for attempt in 0..=request.retries {
+        let result = tokio::time::timeout(
+            request.timeout,
+            execute_http_attempt(&request, allow_private),
+        )
+        .await
+        .map_err(|_| "HTTP request timed out".to_owned())?;
+        match result {
+            Ok(response)
+                if attempt < request.retries
+                    && (response.status == 429 || response.status >= 500) => {}
+            Ok(response) => return Ok(response),
+            Err(_) if attempt < request.retries => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err("HTTP request failed".into())
+}
+
+async fn execute_http_attempt(
+    request: &MaterializedHttpRequest,
+    allow_private: bool,
+) -> Result<RawHttpResponse, String> {
+    let mut url = request.url.clone();
+    let mut method = request.method.clone();
+    let mut body = request.body.clone();
+    let mut forward_sensitive = true;
+    for redirect in 0..=request.redirects {
+        let (host, address) = pinned_target(&url, allow_private).await?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve(&host, address)
+            .build()
+            .map_err(|_| "HTTP client could not be created".to_owned())?;
+        let mut builder = client.request(method.clone(), url.clone());
+        for (name, value) in &request.headers {
+            if forward_sensitive || !sensitive_header(name.as_str()) {
+                builder = builder.header(name, value);
+            }
+        }
+        if let Some(body) = &body {
+            builder = builder.body(body.clone());
+        }
+        let response = builder
+            .send()
+            .await
+            .map_err(|_| "HTTP transport failed".to_owned())?;
+        let status = response.status();
+        if status.is_redirection() {
+            if redirect == request.redirects {
+                return Err("HTTP redirect limit reached".into());
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| "HTTP redirect has no valid location".to_owned())?;
+            let next = url
+                .join(location)
+                .map_err(|_| "HTTP redirect location is invalid".to_owned())?;
+            validate_http_url_with_policy(next.as_str(), allow_private)?;
+            forward_sensitive &= same_origin(&url, &next);
+            if status == reqwest::StatusCode::SEE_OTHER
+                || ((status == reqwest::StatusCode::MOVED_PERMANENTLY
+                    || status == reqwest::StatusCode::FOUND)
+                    && method == reqwest::Method::POST)
+            {
+                method = reqwest::Method::GET;
+                body = None;
+            }
+            url = next;
+            continue;
+        }
+        let mut headers = BTreeMap::<String, Vec<String>>::new();
+        for (name, value) in response.headers() {
+            let value = value.to_str().unwrap_or("[non-text header]").to_owned();
+            headers
+                .entry(name.as_str().to_ascii_lowercase())
+                .or_default()
+                .push(value);
+        }
+        let cookies = headers
+            .get("set-cookie")
+            .into_iter()
+            .flatten()
+            .filter_map(|header| parse_set_cookie(header))
+            .collect();
+        let mut bytes = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| "HTTP response body failed".to_owned())?;
+            if bytes.len().saturating_add(chunk.len()) > request.response_limit {
+                return Err("HTTP response exceeds configured size limit".into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(RawHttpResponse {
+            status: status.as_u16(),
+            headers,
+            cookies,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+            secrets: request.secrets.clone(),
+        });
+    }
+    Err("HTTP redirect limit reached".into())
+}
+
+fn same_origin(left: &reqwest::Url, right: &reqwest::Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+fn parse_set_cookie(header: &str) -> Option<(String, String)> {
+    let pair = header.split(';').next()?;
+    let (name, value) = pair.split_once('=')?;
+    (!name.trim().is_empty()).then(|| (name.trim().to_owned(), value.trim().to_owned()))
+}
+
+fn sensitive_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key"
+    ) || name.contains("token")
+        || name.contains("secret")
+}
+
+fn redact_text(mut text: String, secrets: &[String]) -> String {
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        text = text.replace(secret, "[REDACTED]");
+        if let Ok(encoded) = serde_json::to_string(secret) {
+            text = text.replace(&encoded[1..encoded.len() - 1], "[REDACTED]");
+        }
+    }
+    text
+}
+
+pub fn browser_mcp_request(tool: &str, args: Value) -> (&'static str, Value) {
+    (
+        "mcp_call",
+        json!({"ref":"bezbrowser","name":tool,"arguments":args}),
+    )
 }
 
 pub struct WorkflowApplication {
@@ -1655,6 +2662,13 @@ impl WorkflowApplication {
             .blocks
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
+        let definition_revision = self
+            .workflows
+            .get(&name)
+            .map_err(|_| "workflow_store_unavailable")?
+            .filter(|definition| definition.source == source)
+            .map(|definition| definition.revision)
+            .unwrap_or(0);
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
         if legacy_request_key != request_key {
@@ -1672,7 +2686,12 @@ impl WorkflowApplication {
                 return Ok(job);
             }
         }
-        let mut metadata = json!({"args": args, "stable_ask_keys": true});
+        let mut metadata = json!({
+            "args": args,
+            "workflow": name,
+            "definition_revision": definition_revision,
+            "stable_ask_keys": true
+        });
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
         {
@@ -1747,20 +2766,29 @@ impl WorkflowApplication {
     }
 
     fn trigger_event(&self, event: &Value) -> Result<Vec<JobRecord>, &'static str> {
+        let automations = self
+            .workflows
+            .list_automations(None)
+            .map_err(|_| "workflow_store_unavailable")?;
+        let mut enabled = Vec::new();
+        for automation in automations {
+            if automation.enabled
+                && automation
+                    .trigger
+                    .webhook
+                    .as_ref()
+                    .is_some_and(|webhook| webhook_matches(webhook, event))
+                && !enabled.contains(&automation.workflow)
+            {
+                enabled.push(automation.workflow);
+            }
+        }
         self.workflows
             .list()
             .map_err(|_| "workflow_store_unavailable")?
             .into_iter()
             .try_fold(Vec::new(), |mut runs, workflow| {
-                let matched = workflow.triggers.as_ref().is_some_and(|triggers| {
-                    triggers.iter().any(|trigger| {
-                        trigger
-                            .webhook
-                            .as_ref()
-                            .is_some_and(|webhook| webhook_matches(webhook, event))
-                    })
-                });
-                if matched && workflow.name != "coderabbit-fix" {
+                if enabled.contains(&workflow.name) && workflow.name != "coderabbit-fix" {
                     runs.push(self.start_run(workflow.name, workflow.source, event.clone())?);
                 }
                 Ok(runs)
@@ -1879,6 +2907,7 @@ impl WorkflowApplication {
     }
 
     fn tick(&self) {
+        self.tick_cron_automations();
         let jobs = match self.jobs.list() {
             Ok(jobs) => jobs,
             Err(_) => return,
@@ -2003,18 +3032,30 @@ impl WorkflowApplication {
                 } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
                     self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
-                    if self.inflight.lock().expect("workflow dispatch state is not poisoned")
-                        .contains_key(&format!("{}:{}", job.id, call.key)) {
+                    if self
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned")
+                        .contains_key(&format!("{}:{}", job.id, call.key))
+                    {
                         continue;
                     }
-                    let Some(native_session_id) = reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
+                    let Some(native_session_id) =
+                        reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
                     else {
                         continue;
                     };
                     self.poll_local(&job.id, source, &journal, call, dispatch, native_session_id);
                 } else if let Some(host) = &self.host {
                     if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
-                        self.fail_ask_with_retry(&job.id, source, &journal, call, "workflow dispatch attempt limit reached", false);
+                        self.fail_ask_with_retry(
+                            &job.id,
+                            source,
+                            &journal,
+                            call,
+                            "workflow dispatch attempt limit reached",
+                            false,
+                        );
                         continue;
                     }
                     if dispatch["create_check_at"]
@@ -2116,6 +3157,29 @@ impl WorkflowApplication {
                     );
                 }
                 self.spawn_advance(job.id.clone(), source.to_owned(), next);
+            }
+        }
+    }
+
+    fn tick_cron_automations(&self) {
+        let due = match self.workflows.claim_due_cron(unix_ms()) {
+            Ok(due) => due,
+            Err(_) => return,
+        };
+        for (automation, scheduled_at_ms) in due {
+            let Ok(Some(workflow)) = self.workflows.get(&automation.workflow) else {
+                continue;
+            };
+            let event = json!({
+                "source":"cron",
+                "event":"schedule",
+                "automation_ref":automation.automation_ref,
+                "payload":{"scheduled_at_ms":scheduled_at_ms},
+            });
+            if let Ok(run) = self.start_run(workflow.name, workflow.source, event) {
+                let _ = self
+                    .workflows
+                    .record_automation_run(&automation.automation_ref, &run.id);
             }
         }
     }
@@ -2272,7 +3336,12 @@ impl WorkflowApplication {
             if let Some(result) = result {
                 job.result = Some(result);
             }
-            for key in ["github", "worktree_identity", "repair_worker", "stable_ask_keys"] {
+            for key in [
+                "github",
+                "worktree_identity",
+                "repair_worker",
+                "stable_ask_keys",
+            ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
                 }
@@ -2399,12 +3468,14 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "mcp" | "deliver" | "callback" | "git" | "herder" => {
+                            "mcp" | "deliver" | "callback" | "git" | "herder" | "http"
+                            | "browser" | "state.get" | "state.list" | "state.set"
+                            | "state.delete" => {
                                 if self.is_cancelling(&id) {
                                     self.cancel(&id);
                                     return;
                                 }
-                                let outcome = self.execute_immediate(call).await;
+                                let outcome = self.execute_immediate(&id, call).await;
                                 let value = match outcome {
                                     Ok(value) => JournalValue::Ok { ok: true, value },
                                     Err(error) => JournalValue::Err { ok: false, error },
@@ -2442,9 +3513,12 @@ impl WorkflowApplication {
         }
     }
 
-    async fn execute_immediate(&self, call: &PendingCall) -> Result<Value, String> {
+    async fn execute_immediate(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
         let Some(host) = &self.host else {
-            return Err("workflow host is unavailable".into());
+            if !call.kind.starts_with("state.") {
+                return Err("workflow host is unavailable".into());
+            }
+            return self.execute_state(run_id, call);
         };
         match call.kind.as_str() {
             "mcp" => {
@@ -2591,8 +3665,168 @@ impl WorkflowApplication {
                 }
                 Ok(value)
             }
+            "http" => {
+                let request: WorkflowHttpRequest = serde_json::from_value(call.args.clone())
+                    .map_err(|error| format!("invalid HTTP request: {error}"))?;
+                let response = execute_http_request(
+                    request,
+                    |secret_ref| self.resolve_secret_ref(secret_ref),
+                    false,
+                )
+                .await?;
+                self.project_http_response(run_id, &call.key, response)
+            }
+            "browser" => {
+                let target = call.args["target"]
+                    .as_str()
+                    .ok_or_else(|| "browser target is required".to_owned())?;
+                let tool = call.args["tool"]
+                    .as_str()
+                    .ok_or_else(|| "browser tool is required".to_owned())?;
+                let args = call.args.get("args").cloned().unwrap_or_else(|| json!({}));
+                if !args.is_object() {
+                    return Err("browser args must be an object".into());
+                }
+                let relay = host
+                    .mcp
+                    .as_ref()
+                    .ok_or_else(|| "gptadmin relay is unavailable".to_owned())?;
+                let (relay_tool, relay_args) = browser_mcp_request(tool, args);
+                relay
+                    .call(target, relay_tool, relay_args)
+                    .await
+                    .map_err(str::to_owned)
+            }
+            kind if kind.starts_with("state.") => self.execute_state(run_id, call),
             _ => Err("unsupported immediate workflow call".into()),
         }
+    }
+
+    fn workflow_for_run(&self, run_id: &str) -> Result<String, String> {
+        self.jobs
+            .get(run_id)
+            .map_err(|_| "workflow store unavailable".to_owned())?
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| metadata["workflow"].as_str().map(str::to_owned))
+            .ok_or_else(|| "workflow run has no definition identity".to_owned())
+    }
+
+    fn execute_state(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
+        let workflow = self.workflow_for_run(run_id)?;
+        let key = || {
+            call.args["key"]
+                .as_str()
+                .ok_or_else(|| "workflow state key is required".to_owned())
+        };
+        match call.kind.as_str() {
+            "state.get" => self
+                .workflows
+                .state_value(&workflow, key()?)
+                .map(|value| value.unwrap_or(Value::Null))
+                .map_err(|_| "workflow state unavailable".to_owned()),
+            "state.list" => self
+                .workflows
+                .list_state(&workflow)
+                .and_then(|state| serde_json::to_value(state).map_err(invalid_data))
+                .map_err(|_| "workflow state unavailable".to_owned()),
+            "state.set" => {
+                let value = call.args.get("value").cloned().unwrap_or(Value::Null);
+                let secret = call.args["secret"].as_bool().unwrap_or(false);
+                let metadata = call
+                    .args
+                    .get("metadata")
+                    .cloned()
+                    .filter(|value| !value.is_null());
+                let revision = call.args["expectedRevision"].as_u64();
+                self.workflows
+                    .set_state(
+                        &workflow,
+                        key()?,
+                        value,
+                        secret,
+                        metadata,
+                        revision,
+                        Some(run_id),
+                        &format!("{run_id}:{}", call.key),
+                    )
+                    .and_then(|state| serde_json::to_value(state).map_err(invalid_data))
+                    .map_err(|error| error.to_string())
+            }
+            "state.delete" => {
+                let revision = call.args["revision"]
+                    .as_u64()
+                    .ok_or_else(|| "workflow state revision is required".to_owned())?;
+                self.workflows
+                    .delete_state(&workflow, key()?, revision)
+                    .map(|_| Value::Null)
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err("unsupported workflow state call".into()),
+        }
+    }
+
+    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, String> {
+        if let Some(name) = secret_ref.strip_prefix("env:") {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte == b'_' || byte.is_ascii_uppercase() || byte.is_ascii_digit())
+            {
+                return Err("environment secret reference is invalid".into());
+            }
+            return std::env::var(name).map_err(|_| "environment secret is unavailable".into());
+        }
+        self.workflows
+            .resolve_secret(secret_ref)
+            .map_err(|_| "workflow secret store is unavailable".to_owned())?
+            .ok_or_else(|| "workflow secret reference is unavailable".to_owned())
+    }
+
+    fn project_http_response(
+        &self,
+        run_id: &str,
+        call_key: &str,
+        response: RawHttpResponse,
+    ) -> Result<Value, String> {
+        let workflow = self.workflow_for_run(run_id)?;
+        let text = redact_text(response.text, &response.secrets);
+        let parsed = serde_json::from_str::<Value>(&text).ok();
+        let mut headers = serde_json::Map::new();
+        for (name, values) in response.headers {
+            let values = if sensitive_header(&name) {
+                vec!["[REDACTED]".to_owned()]
+            } else {
+                values
+                    .into_iter()
+                    .map(|value| redact_text(value, &response.secrets))
+                    .collect()
+            };
+            headers.insert(name, json!(values));
+        }
+        let mut cookies = Vec::new();
+        for (index, (name, value)) in response.cookies.into_iter().enumerate() {
+            let state = self
+                .workflows
+                .set_state(
+                    &workflow,
+                    &format!("__http_cookie/{call_key}/{index}"),
+                    json!(value),
+                    true,
+                    Some(json!({"kind":"http_cookie","name":name})),
+                    None,
+                    Some(run_id),
+                    &format!("{run_id}:{call_key}:cookie:{index}"),
+                )
+                .map_err(|_| "workflow cookie store unavailable".to_owned())?;
+            cookies.push(json!({"name":name,"value":{"secretRef":state.secret_ref}}));
+        }
+        Ok(json!({
+            "status":response.status,
+            "headers":headers,
+            "cookies":cookies,
+            "text":text,
+            "json":parsed,
+        }))
     }
 
     async fn deliver_value(
@@ -4612,6 +5846,244 @@ fn webhook_matches(trigger: &Value, event: &Value) -> bool {
         })
 }
 
+const GRAPH_OPERATIONS: &[&str] = &[
+    "agent", "ask", "browser", "callback", "deliver", "fallback", "git", "herder", "http", "log",
+    "mcp", "now", "phase", "retry", "review", "sleep", "wait",
+];
+
+/// A conservative inspection graph. Unknown TypeScript remains one generic
+/// code node; only direct calls outside comments and literals become operation nodes.
+pub fn definition_graph(name: &str, revision: u64, source: &str) -> Value {
+    let mut nodes = vec![json!({
+        "id":"code",
+        "kind":"code",
+        "label":"TypeScript code",
+        "opaque":true,
+    })];
+    let mut edges = Vec::new();
+    for (index, (operation, offset)) in direct_workflow_calls(source).into_iter().enumerate() {
+        let id = format!("operation-{index}");
+        nodes.push(json!({
+            "id":id,
+            "kind":"operation",
+            "operation":operation,
+            "source_offset":offset,
+        }));
+        edges.push(json!({"from":"code","to":id,"kind":"contains"}));
+    }
+    json!({
+        "kind":"definition",
+        "workflow":name,
+        "revision":revision,
+        "nodes":nodes,
+        "edges":edges,
+        "inspection_only":true,
+    })
+}
+
+/// Runtime trace without call arguments or values. This keeps secrets and HTTP
+/// material out of inspection responses while retaining exact admitted sessions.
+pub fn execution_graph(run: &JobRecord) -> Value {
+    let result = run.result.as_ref().unwrap_or(&Value::Null);
+    let metadata = run.metadata.as_ref().unwrap_or(&Value::Null);
+    let journal = result["journal"]
+        .as_object()
+        .or_else(|| metadata["journal"].as_object());
+    let pending = result["pending"]
+        .as_array()
+        .or_else(|| metadata["pending"].as_array());
+    let mut calls = BTreeMap::<String, String>::new();
+    if let Some(journal) = journal {
+        for key in journal.keys() {
+            calls.insert(key.clone(), call_kind(key));
+        }
+    }
+    if let Some(pending) = pending {
+        for call in pending {
+            if let (Some(key), Some(kind)) = (call["key"].as_str(), call["kind"].as_str()) {
+                calls.insert(key.to_owned(), kind.to_owned());
+            }
+        }
+    }
+    let mut ordered: Vec<_> = calls.into_iter().collect();
+    ordered.sort_by(|(left, _), (right, _)| {
+        call_sequence(left)
+            .cmp(&call_sequence(right))
+            .then_with(|| left.cmp(right))
+    });
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut edges = Vec::new();
+    for (index, (key, kind)) in ordered.into_iter().enumerate() {
+        let dispatch = result["dispatch"]
+            .get(&key)
+            .or_else(|| metadata["dispatch"].get(&key));
+        let mut node = json!({
+            "id":format!("call:{key}"),
+            "kind":kind,
+            "call_key":key,
+            "status":if journal.is_some_and(|journal| journal.contains_key(&key)) { "completed" } else { "pending" },
+        });
+        if let Some(dispatch) = dispatch
+            && let Some(session_ref) = dispatch["session_ref"].as_str()
+        {
+            node["session_ref"] = json!(session_ref);
+            if let Some(native) = dispatch["native_session_id"].as_str() {
+                node["native_session_id"] = json!(native);
+            }
+        }
+        if index > 0 {
+            edges.push(json!({
+                "from":nodes[index - 1]["id"],
+                "to":node["id"],
+                "kind":"observed_before",
+            }));
+        }
+        nodes.push(node);
+    }
+    for (index, event) in metadata["events"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        nodes.push(json!({
+            "id":format!("event-{index}"),
+            "kind":event["kind"],
+        }));
+    }
+    json!({
+        "kind":"execution",
+        "run_id":run.id,
+        "workflow":metadata["workflow"],
+        "definition_revision":metadata["definition_revision"],
+        "nodes":nodes,
+        "edges":edges,
+        "inspection_only":true,
+    })
+}
+
+fn call_sequence(key: &str) -> u64 {
+    key.split(':')
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
+fn call_kind(key: &str) -> String {
+    key.split_once(':')
+        .map_or_else(|| "code".to_owned(), |(_, kind)| kind.to_owned())
+}
+
+fn direct_workflow_calls(source: &str) -> Vec<(String, usize)> {
+    let bytes = source.as_bytes();
+    let mut calls = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'"' | b'`' => {
+                index = skip_quoted(bytes, index, bytes[index]);
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                index += 2;
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            b'/' if regex_starts_at(bytes, index) => {
+                index = skip_regex(bytes, index);
+            }
+            byte if byte == b'_' || byte == b'$' || byte.is_ascii_alphabetic() => {
+                let start = index;
+                index += 1;
+                while index < bytes.len()
+                    && (bytes[index] == b'_'
+                        || bytes[index] == b'$'
+                        || bytes[index].is_ascii_alphanumeric())
+                {
+                    index += 1;
+                }
+                let identifier = &source[start..index];
+                let mut next = index;
+                while bytes.get(next).is_some_and(u8::is_ascii_whitespace) {
+                    next += 1;
+                }
+                if bytes.get(next) == Some(&b'(') && GRAPH_OPERATIONS.contains(&identifier) {
+                    calls.push((identifier.to_owned(), start));
+                } else if bytes.get(next) == Some(&b'(')
+                    && matches!(identifier, "get" | "list" | "set" | "delete")
+                    && source[..start].trim_end().ends_with("state.")
+                {
+                    calls.push((format!("state.{identifier}"), start));
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    calls
+}
+
+fn regex_starts_at(bytes: &[u8], index: usize) -> bool {
+    bytes[..index]
+        .iter()
+        .rev()
+        .find(|byte| !byte.is_ascii_whitespace())
+        .is_none_or(|byte| {
+            matches!(
+                byte,
+                b'=' | b'(' | b'[' | b'{' | b',' | b':' | b';' | b'!' | b'&' | b'|' | b'?'
+            )
+        })
+}
+
+fn skip_regex(bytes: &[u8], mut index: usize) -> usize {
+    index += 1;
+    let mut character_class = false;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'[' => {
+                character_class = true;
+                index += 1;
+            }
+            b']' => {
+                character_class = false;
+                index += 1;
+            }
+            b'/' if !character_class => {
+                index += 1;
+                while bytes.get(index).is_some_and(u8::is_ascii_alphabetic) {
+                    index += 1;
+                }
+                return index;
+            }
+            _ => index += 1,
+        }
+    }
+    index
+}
+
+fn skip_quoted(bytes: &[u8], mut index: usize, quote: u8) -> usize {
+    index += 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index = (index + 2).min(bytes.len());
+        } else if bytes[index] == quote {
+            return index + 1;
+        } else {
+            index += 1;
+        }
+    }
+    index
+}
+
 fn signed_finding(job: &JobRecord) -> bool {
     job.kind == "workflow" && job.request_key.starts_with("coderabbit-fix:github:")
 }
@@ -4692,6 +6164,98 @@ fn repair_conflicts(job: &JobRecord, candidate: &Value, automatic: bool) -> bool
             || repair_worker(job).is_some())
 }
 
+fn run_view(job: &JobRecord) -> Value {
+    let mut value = serde_json::to_value(job).expect("workflow run serializes");
+    for location in ["result", "metadata"] {
+        if let Some(fields) = value[location].as_object_mut() {
+            fields.remove("source");
+        }
+    }
+    redact_sensitive_json(&mut value, None);
+    value
+}
+
+fn redact_sensitive_json(value: &mut Value, parent: Option<&str>) {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                redact_sensitive_json(value, parent);
+            }
+        }
+        Value::Object(object) => {
+            if matches!(parent, Some("cookies")) {
+                for value in object.values_mut() {
+                    *value = json!("[REDACTED]");
+                }
+                return;
+            }
+            for (key, value) in object {
+                if matches!(key.as_str(), "secretRef" | "secret_ref") {
+                    continue;
+                }
+                let normalized = key.to_ascii_lowercase().replace('-', "_");
+                if normalized.contains("password")
+                    || normalized.contains("authorization")
+                    || normalized.contains("api_key")
+                    || normalized.ends_with("_token")
+                    || normalized == "token"
+                    || normalized.ends_with("_secret")
+                    || (parent == Some("headers") && sensitive_header(key))
+                {
+                    *value = json!("[REDACTED]");
+                } else {
+                    redact_sensitive_json(value, Some(key));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+impl WorkflowApplication {
+    fn list_runs(
+        &self,
+        workflow: Option<&str>,
+        state: Option<&str>,
+        limit: Option<u64>,
+    ) -> Result<Vec<Value>, &'static str> {
+        let mut runs: Vec<_> = self
+            .jobs
+            .list()
+            .map_err(|_| "workflow_store_unavailable")?
+            .into_iter()
+            .filter(|job| job.kind == "workflow")
+            .filter(|job| {
+                workflow.is_none_or(|name| {
+                    job.metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata["workflow"].as_str())
+                        .map_or_else(
+                            || {
+                                job.request_key
+                                    .split_once(':')
+                                    .is_some_and(|(saved, _)| saved == name)
+                            },
+                            |saved| saved == name,
+                        )
+                })
+            })
+            .filter(|job| {
+                state.is_none_or(|wanted| {
+                    serde_json::to_value(&job.state)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .as_deref()
+                        == Some(wanted)
+                })
+            })
+            .collect();
+        runs.sort_by_key(|job| std::cmp::Reverse(job.updated_at_ms));
+        runs.truncate(limit.unwrap_or(100).min(500) as usize);
+        Ok(runs.iter().map(run_view).collect())
+    }
+}
+
 impl ApplicationPort for WorkflowApplication {
     fn call<'a>(
         &'a self,
@@ -4707,7 +6271,8 @@ impl ApplicationPort for WorkflowApplication {
                     instance_ref: _,
                     name,
                     source,
-                    triggers,
+                    triggers: _,
+                    expected_revision,
                 }) => {
                     let blocks = match self.blocks.list() {
                         Ok(blocks) => blocks,
@@ -4728,16 +6293,16 @@ impl ApplicationPort for WorkflowApplication {
                             ),
                         ));
                     }
-                    let triggers = triggers.or_else(|| workflow_triggers_from_source(&source));
-                    match self.workflows.save(WorkflowDefinition {
-                        name,
-                        source,
-                        triggers,
-                        builtin: false,
-                    }) {
+                    match self
+                        .workflows
+                        .save_source(&name, &source, expected_revision)
+                    {
                         Ok(definition) => {
                             Some(CallToolResult::structured(json!({"workflow": definition})))
                         }
+                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
+                            Self::detailed_error("workflow_revision_conflict", &error.to_string()),
+                        ),
                         Err(_) => Some(Self::error("workflow_store_unavailable")),
                     }
                 }
@@ -4750,7 +6315,7 @@ impl ApplicationPort for WorkflowApplication {
                         let rows: Vec<Value> = workflows
                             .iter()
                             .map(|w| {
-                                json!({"name": w.name, "triggers": w.triggers, "builtin": w.builtin, "source_bytes": w.source.len()})
+                                json!({"name": w.name, "triggers": w.triggers, "builtin": w.builtin, "source_bytes": w.source.len(), "revision":w.revision, "updated_at_ms":w.updated_at_ms})
                             })
                             .collect();
                         CallToolResult::structured(json!({"workflows": rows, "hint": "workflow get {name} returns the source"}))
@@ -4818,21 +6383,172 @@ impl ApplicationPort for WorkflowApplication {
                     .get(&run_id)
                     .ok()
                     .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": job})))
+                    .map(|job| CallToolResult::structured(json!({"run": run_view(&job)})))
                     .or(Some(Self::error("workflow_run_not_found"))),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => self
                     .jobs
                     .cancel(&run_id)
                     .ok()
                     .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": job})))
+                    .map(|job| CallToolResult::structured(json!({"run": run_view(&job)})))
                     .or(Some(Self::error("workflow_run_not_found"))),
                 catalog::Request::Workflow(catalog::Workflow::Trigger { event, .. }) => {
                     match self.trigger_event(&event) {
-                        Ok(runs) => Some(CallToolResult::structured(json!({"runs": runs}))),
+                        Ok(runs) => Some(CallToolResult::structured(json!({
+                            "runs":runs.iter().map(run_view).collect::<Vec<_>>()
+                        }))),
                         Err(code) => Some(Self::error(code)),
                     }
                 }
+                catalog::Request::Workflow(catalog::Workflow::Delete {
+                    name, revision, ..
+                }) => match self.workflows.delete(&name, revision) {
+                    Ok(workflow) => Some(CallToolResult::structured(json!({"workflow":workflow}))),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Some(Self::error("workflow_not_found"))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
+                        Self::detailed_error("workflow_revision_conflict", &error.to_string()),
+                    ),
+                    Err(_) => Some(Self::error("workflow_store_unavailable")),
+                },
+                catalog::Request::Workflow(catalog::Workflow::Revisions { name, .. }) => self
+                    .workflows
+                    .revisions(&name)
+                    .ok()
+                    .map(|revisions| CallToolResult::structured(json!({"revisions":revisions})))
+                    .or(Some(Self::error("workflow_store_unavailable"))),
+                catalog::Request::Workflow(catalog::Workflow::Runs {
+                    name, state, limit, ..
+                }) => match self.list_runs(name.as_deref(), state.as_deref(), limit) {
+                    Ok(runs) => Some(CallToolResult::structured(json!({"runs":runs}))),
+                    Err(code) => Some(Self::error(code)),
+                },
+                catalog::Request::Workflow(catalog::Workflow::Automations { name, .. }) => self
+                    .workflows
+                    .list_automations(name.as_deref())
+                    .ok()
+                    .map(|automations| {
+                        CallToolResult::structured(json!({"automations":automations}))
+                    })
+                    .or(Some(Self::error("workflow_store_unavailable"))),
+                catalog::Request::Workflow(catalog::Workflow::AutomationUpdate {
+                    automation_ref,
+                    revision,
+                    enabled,
+                    ..
+                }) => match self
+                    .workflows
+                    .set_automation(&automation_ref, revision, enabled)
+                {
+                    Ok(automation) => {
+                        Some(CallToolResult::structured(json!({"automation":automation})))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Some(Self::error("workflow_automation_not_found"))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
+                        Self::detailed_error(
+                            "workflow_automation_revision_conflict",
+                            &error.to_string(),
+                        ),
+                    ),
+                    Err(_) => Some(Self::error("workflow_store_unavailable")),
+                },
+                catalog::Request::Workflow(catalog::Workflow::StateList { name, .. }) => self
+                    .workflows
+                    .list_state(&name)
+                    .ok()
+                    .map(|state| CallToolResult::structured(json!({"state":state})))
+                    .or(Some(Self::error("workflow_store_unavailable"))),
+                catalog::Request::Workflow(catalog::Workflow::StateSet {
+                    name,
+                    key,
+                    value,
+                    secret,
+                    metadata,
+                    revision,
+                    request_key,
+                    ..
+                }) => {
+                    let writer_key = request_key.unwrap_or_else(|| {
+                        format!(
+                            "api:{}",
+                            digest(
+                                serde_json::to_string(&(&name, &key, &value, secret, &metadata, revision))
+                                    .expect("state input serializes")
+                                    .as_bytes()
+                            )
+                        )
+                    });
+                    match self.workflows.set_state(
+                        &name,
+                        &key,
+                        value,
+                        secret,
+                        metadata,
+                        revision,
+                        None,
+                        &writer_key,
+                    ) {
+                        Ok(state) => Some(CallToolResult::structured(json!({"state":state}))),
+                        Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
+                            Self::detailed_error(
+                                "workflow_state_revision_conflict",
+                                &error.to_string(),
+                            ),
+                        ),
+                        Err(_) => Some(Self::error("workflow_store_unavailable")),
+                    }
+                }
+                catalog::Request::Workflow(catalog::Workflow::StateDelete {
+                    name,
+                    key,
+                    revision,
+                    ..
+                }) => match self.workflows.delete_state(&name, &key, revision) {
+                    Ok(state) => Some(CallToolResult::structured(json!({"state":state}))),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        Some(Self::error("workflow_state_not_found"))
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
+                        Self::detailed_error(
+                            "workflow_state_revision_conflict",
+                            &error.to_string(),
+                        ),
+                    ),
+                    Err(_) => Some(Self::error("workflow_store_unavailable")),
+                },
+                catalog::Request::Workflow(catalog::Workflow::Graph {
+                    name, run_id, ..
+                }) => match (name, run_id) {
+                    (Some(name), None) => self
+                        .workflows
+                        .get(&name)
+                        .ok()
+                        .flatten()
+                        .map(|workflow| {
+                            CallToolResult::structured(json!({
+                                "graph":definition_graph(
+                                    &workflow.name,
+                                    workflow.revision,
+                                    &workflow.source
+                                )
+                            }))
+                        })
+                        .or(Some(Self::error("workflow_not_found"))),
+                    (None, Some(run_id)) => self
+                        .jobs
+                        .get(&run_id)
+                        .ok()
+                        .flatten()
+                        .filter(|run| run.kind == "workflow")
+                        .map(|run| {
+                            CallToolResult::structured(json!({"graph":execution_graph(&run)}))
+                        })
+                        .or(Some(Self::error("workflow_run_not_found"))),
+                    _ => Some(Self::error("workflow_graph_target_required")),
+                },
                 catalog::Request::Workflow(catalog::Workflow::VerifiedCodeRabbit {
                     repository_id, comment_id, delivery, args,
                 }) => {
@@ -4897,6 +6613,14 @@ const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
 const git = operation => __c("git", operation);
 const herder = (tool, args) => __c("herder", { tool, args });
+const http = request => __c("http", request);
+const browser = (target, tool, args) => __c("browser", { target, tool, args });
+const state = {
+  get: key => __c("state.get", { key }),
+  list: () => __c("state.list", {}),
+  set: (key, value, options = {}) => __c("state.set", { key, value, ...options }),
+  delete: (key, revision) => __c("state.delete", { key, revision }),
+};
 const deliver = value => __c("deliver", value);
 const callback = (sessionId, text) => __c("callback", { sessionId, text });
 const now = () => __c("now", {});
@@ -5261,6 +6985,421 @@ mod tests {
     }
 
     #[test]
+    fn definition_crud_keeps_exact_revisions_and_separate_automations() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let first_source = "export const on = { webhook: { source: 'github', event: 'push' } };\nexport default async function main() { return '  exact  '; }\n";
+        let first = repository
+            .save_source("release", first_source, None)
+            .unwrap();
+        assert_eq!(first.source, first_source);
+        assert_eq!(first.revision, 1);
+        let automation = repository
+            .list_automations(Some("release"))
+            .unwrap()
+            .remove(0);
+        assert!(automation.enabled);
+        assert_eq!(automation.workflow, "release");
+
+        repository
+            .set_automation(&automation.automation_ref, automation.revision, false)
+            .unwrap();
+        let second_source = "export default async function main() { return 'changed'; }\n";
+        let second = repository
+            .save_source("release", second_source, Some(first.revision))
+            .unwrap();
+        assert_eq!(second.revision, 2);
+        assert_eq!(repository.revisions("release").unwrap().len(), 2);
+        assert_eq!(
+            repository
+                .save_source("release", second_source, Some(second.revision))
+                .unwrap()
+                .revision,
+            second.revision
+        );
+        assert_eq!(repository.revisions("release").unwrap().len(), 2);
+        assert!(
+            repository
+                .list_automations(Some("release"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(repository.save_source("release", "bad", Some(1)).is_err());
+
+        repository.delete("release", second.revision).unwrap();
+        assert!(repository.get("release").unwrap().is_none());
+        assert_eq!(
+            repository.revisions("release").unwrap()[0].source,
+            first_source
+        );
+    }
+
+    #[test]
+    fn cron_automation_claim_survives_restart_and_fires_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        let repository = WorkflowRepository::open(&path).unwrap();
+        repository
+            .save_source(
+                "scheduled",
+                "export const on = { cron: '* * * * *' };\nexport default async function main() { return 'ok'; }",
+                None,
+            )
+            .unwrap();
+        let automation = repository
+            .list_automations(Some("scheduled"))
+            .unwrap()
+            .remove(0);
+        let due = automation.next_fire_at_ms.unwrap();
+        drop(repository);
+
+        let reopened = WorkflowRepository::open(path).unwrap();
+        let claimed = reopened.claim_due_cron(due).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].0.automation_ref, automation.automation_ref);
+        assert_eq!(claimed[0].1, due);
+        assert!(reopened.claim_due_cron(due).unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_definition_is_migrated_to_revision_and_automation_records() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({"workflows":[{
+                "name":"legacy-hook",
+                "source":"export const on = { webhook: { source: 'test', event: 'push' } };\nexport default async function main() { return 'ok'; }",
+                "triggers":[{"webhook":{"source":"test","event":"push"},"cron":null}],
+                "builtin":false
+            }]}))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let repository = WorkflowRepository::open(path).unwrap();
+        assert_eq!(repository.revisions("legacy-hook").unwrap().len(), 1);
+        assert_eq!(
+            repository
+                .list_automations(Some("legacy-hook"))
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn state_is_revisioned_idempotent_and_redacted_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        let repository = WorkflowRepository::open(&path).unwrap();
+        let first = repository
+            .set_state(
+                "release",
+                "cursor",
+                json!({"sha":"abc"}),
+                false,
+                Some(json!({"source":"github"})),
+                None,
+                Some("run-1"),
+                "run-1:0:state.set",
+            )
+            .unwrap();
+        let replay = repository
+            .set_state(
+                "release",
+                "cursor",
+                json!({"sha":"abc"}),
+                false,
+                Some(json!({"source":"github"})),
+                None,
+                Some("run-1"),
+                "run-1:0:state.set",
+            )
+            .unwrap();
+        assert_eq!(replay.revision, first.revision);
+        repository
+            .set_state(
+                "release",
+                "token",
+                json!("never-return-this"),
+                true,
+                None,
+                None,
+                Some("run-2"),
+                "run-2:0:state.set",
+            )
+            .unwrap();
+
+        let reopened = WorkflowRepository::open(path).unwrap();
+        let state = reopened.list_state("release").unwrap();
+        assert_eq!(state[0].value, Some(json!({"sha":"abc"})));
+        assert_eq!(state[0].last_writer_run.as_deref(), Some("run-1"));
+        assert_eq!(state[1].value, None);
+        assert!(state[1].redacted);
+        assert!(state[1].secret_ref.is_some());
+        assert!(
+            !serde_json::to_string(&state)
+                .unwrap()
+                .contains("never-return-this")
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_state_replays_once_and_survives_owner_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let application = WorkflowApplication::open(&database).unwrap();
+        let source = r#"export default async function main(args: { value: number }) {
+            await state.set("cursor", { value: args.value }, { metadata: { source: "test" } });
+            return await state.get("cursor");
+        }"#;
+        application
+            .workflows
+            .save_source("stateful", source, None)
+            .unwrap();
+        let run = application
+            .start_run("stateful".into(), source.into(), json!({"value":7}))
+            .unwrap();
+        let done = terminal(&application, &run.id).await;
+        assert_eq!(done.result, Some(json!({"value":7})));
+        let replay = application
+            .start_run("stateful".into(), source.into(), json!({"value":7}))
+            .unwrap();
+        assert_eq!(replay.id, run.id);
+        assert_eq!(
+            application.workflows.list_state("stateful").unwrap()[0].revision,
+            1
+        );
+        drop(application);
+
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        let state = reopened.workflows.list_state("stateful").unwrap();
+        assert_eq!(state[0].value, Some(json!({"value":7})));
+        assert_eq!(state[0].last_writer_run.as_deref(), Some(run.id.as_str()));
+    }
+
+    #[test]
+    fn graph_is_honest_about_opaque_code_and_exposes_admitted_child_ref() {
+        let source = r#"
+            export default async function main() {
+                const misleading = "ask('not a call')";
+                const matcher = /http(fake)/;
+                const response = await http({ url: "https://example.com" });
+                return response.status + misleading.length + matcher.source.length;
+            }
+        "#;
+        let graph = definition_graph("sample", 3, source);
+        assert_eq!(graph["nodes"][0]["kind"], "code");
+        assert_eq!(
+            graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|node| node["operation"] == "http")
+                .count(),
+            1
+        );
+        assert!(
+            graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|node| node["operation"] != "ask")
+        );
+
+        let run = JobRecord {
+            id: "run-1".into(),
+            kind: "workflow".into(),
+            request_key: "sample:digest".into(),
+            state: JobState::Waiting,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            owner_session_id: None,
+            progress: 0,
+            status_message: None,
+            result: Some(json!({
+                "journal": {},
+                "pending": [{"key":"0:agent.ask","kind":"agent.ask","args":{}}],
+                "dispatch": {"0:agent.ask":{"session_ref":"codex://host/thread-7","native_session_id":"thread-7"}}
+            })),
+            metadata: Some(json!({
+                "workflow":"sample",
+                "definition_revision":3,
+                "events":[{"key":"1:log","kind":"log","value":{"token":"never-in-graph"}}]
+            })),
+            error: None,
+        };
+        let trace = execution_graph(&run);
+        assert_eq!(trace["nodes"][0]["session_ref"], "codex://host/thread-7");
+        assert_eq!(trace["nodes"][0]["native_session_id"], "thread-7");
+        assert!(!trace.to_string().contains("never-in-graph"));
+    }
+
+    #[test]
+    fn http_and_browser_are_native_journalled_primitives() {
+        let source = r#"async function main() {
+            const page = await http({ method: "GET", url: "https://example.com", retries: 1 });
+            return browser("shell:server-100", "browser_status", { action: "list", page });
+        }"#;
+        assert!(validate_source(source).is_ok());
+        assert_eq!(
+            run_step(source, &Journal::new(), &Value::Null),
+            StepResult::Suspended(vec![PendingCall {
+                key: "0:http".into(),
+                kind: "http".into(),
+                args: json!({"method":"GET","url":"https://example.com","retries":1})
+            }])
+        );
+        assert!(validate_http_url("http://127.0.0.1/admin").is_err());
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert_eq!(
+            browser_mcp_request("browser_status", json!({"action":"list"})),
+            (
+                "mcp_call",
+                json!({"ref":"bezbrowser","name":"browser_status","arguments":{"action":"list"}})
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn http_retries_bounds_sizes_and_redacts_headers_cookies_and_secret_echoes() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let server_observed = Arc::clone(&observed);
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 8192];
+                let read = socket.read(&mut request).await.unwrap();
+                server_observed
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request[..read]).into_owned());
+                let response = if attempt == 0 {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                } else {
+                    let body = r#"{"echo":"top\"secret","ok":true}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Api-Key: top-secret\r\nX-Safe: visible\r\nSet-Cookie: sid=cookie-secret; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let request: WorkflowHttpRequest = serde_json::from_value(json!({
+            "method":"POST",
+            "url":format!("http://{address}/resource"),
+            "query":{"token":{"secretRef":"query"}},
+            "headers":{"Authorization":{"secretRef":"auth"}},
+            "cookies":{"session":{"secretRef":"cookie"}},
+            "body":{"credential":{"secretRef":"body"}},
+            "retries":1,
+            "redirects":0,
+            "maxResponseBytes":1024,
+        }))
+        .unwrap();
+        let raw = execute_http_request(
+            request,
+            |reference| {
+                Ok(match reference {
+                    "query" => "query-secret",
+                    "auth" => "auth-secret",
+                    "cookie" => "cookie-secret",
+                    "body" => "top\"secret",
+                    _ => return Err("unknown test secret".into()),
+                }
+                .into())
+            },
+            true,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(raw.status, 200);
+        assert_eq!(observed.lock().unwrap().len(), 2);
+        let sent = &observed.lock().unwrap()[1];
+        assert!(sent.contains("token=query-secret"), "{sent}");
+        assert!(sent.contains("authorization: auth-secret"), "{sent}");
+        assert!(sent.contains("cookie: session=cookie-secret"), "{sent}");
+
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let run = application
+            .jobs
+            .admit(
+                "workflow",
+                "http-redaction",
+                None,
+                Some(json!({"workflow":"sample","definition_revision":1})),
+                |_| false,
+            )
+            .unwrap()
+            .0;
+        let projected = application
+            .project_http_response(&run.id, "0:http", raw)
+            .unwrap();
+        let serialized = projected.to_string();
+        assert!(!serialized.contains("top\\\"secret"), "{serialized}");
+        assert!(!serialized.contains("cookie-secret"), "{serialized}");
+        assert_eq!(projected["headers"]["x-api-key"], json!(["[REDACTED]"]));
+        assert_eq!(projected["headers"]["x-safe"], json!(["visible"]));
+        assert!(projected["cookies"][0]["value"]["secretRef"].is_string());
+        assert_eq!(projected["json"]["echo"], "[REDACTED]");
+
+        let oversized: WorkflowHttpRequest = serde_json::from_value(json!({
+            "url":"https://example.com",
+            "body":"x".repeat(HTTP_REQUEST_LIMIT + 1),
+        }))
+        .unwrap();
+        assert!(
+            materialize_http_request(oversized, |_| Err("unused".into()), false)
+                .err()
+                .unwrap()
+                .contains("exceeds 1 MiB")
+        );
+        let too_many_retries: WorkflowHttpRequest = serde_json::from_value(json!({
+            "url":"https://example.com",
+            "retries":HTTP_RETRY_LIMIT + 1,
+        }))
+        .unwrap();
+        assert!(
+            materialize_http_request(too_many_retries, |_| Err("unused".into()), false).is_err()
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345",
+                )
+                .await
+                .unwrap();
+        });
+        let bounded: WorkflowHttpRequest = serde_json::from_value(json!({
+            "url":format!("http://{address}/large"),
+            "maxResponseBytes":4,
+        }))
+        .unwrap();
+        assert_eq!(
+            execute_http_request(bounded, |_| Err("unused".into()), true)
+                .await
+                .err()
+                .unwrap(),
+            "HTTP response exceeds configured size limit"
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
     fn wait_timer_is_a_durable_pending_call() {
         let source =
             "async function main() { await wait({ kind: 'timer', delayMs: 10 }); return 1; }";
@@ -5282,9 +7421,11 @@ mod tests {
             name: "pong".into(),
             source: "async function main() { return await now(); }".into(),
             triggers: None,
+            revision: 0,
+            updated_at_ms: 0,
             builtin: false,
         };
-        repository.save(definition.clone()).unwrap();
+        let definition = repository.save(definition).unwrap();
         assert_eq!(repository.get("pong").unwrap(), Some(definition.clone()));
         let reopened = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
         let saved: Vec<_> = reopened
@@ -5304,6 +7445,8 @@ mod tests {
             name: "broken".into(),
             source: "async function main( {".into(),
             triggers: None,
+            revision: 0,
+            updated_at_ms: 0,
             builtin: false,
         });
         assert!(result.is_err());
@@ -5555,14 +7698,24 @@ mod tests {
     fn dispatch_attempts_are_persisted_before_send_and_stop_after_five() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application.jobs.start("workflow", "dispatch-attempt-test", None).unwrap();
-        let call = PendingCall { key: "0:agent.ask".into(), kind: "agent.ask".into(), args: json!({}) };
+        let job = application
+            .jobs
+            .start("workflow", "dispatch-attempt-test", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
         let slot = json!(["instance", "model"]);
         assert!(!application.record_dispatch_attempt(&job.id, &call, slot.clone()));
-        application.jobs.update(&job.id, |job| {
-            job.state = JobState::Waiting;
-            job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
-        }).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+            })
+            .unwrap();
         for _ in 0..5 {
             assert!(application.record_dispatch_attempt(&job.id, &call, slot.clone()));
         }
@@ -6025,6 +8178,7 @@ mod tests {
                     name: "hooked".into(),
                     source: "export const on = { webhook: { source: \"test\" } };\nexport default async function main(event: { payload: { id: number } }) {\n  const t = await now();\n  return { id: event.payload.id, t };\n}".into(),
                     triggers: None,
+                    expected_revision: None,
                 }),
             )
             .await
@@ -6036,6 +8190,28 @@ mod tests {
         let done = terminal(&application, &runs[0].id).await;
         assert_eq!(done.state, JobState::Completed, "{done:?}");
         assert_eq!(done.result.unwrap()["id"], json!(7));
+        let automation = application
+            .workflows
+            .list_automations(Some("hooked"))
+            .unwrap()
+            .remove(0);
+        application
+            .workflows
+            .set_automation(&automation.automation_ref, automation.revision, false)
+            .unwrap();
+        assert!(
+            application
+                .trigger_event(&json!({"source":"test","event":"push","payload":{"id":8}}))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            application
+                .list_runs(Some("hooked"), None, None)
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -6345,17 +8521,13 @@ mod tests {
                 kind: "agent.ask".into(),
                 args: json!({"prompt":"fixture","mutating":true}),
             };
-            app.jobs.update(&job.id, |job| {
-                job.result = Some(json!({"pending": [&call], "dispatch": {}}));
-            }).unwrap();
-            app.dispatch_agent(
-                job.id.clone(),
-                String::new(),
-                Journal::new(),
-                call,
-                host,
-            )
-            .await;
+            app.jobs
+                .update(&job.id, |job| {
+                    job.result = Some(json!({"pending": [&call], "dispatch": {}}));
+                })
+                .unwrap();
+            app.dispatch_agent(job.id.clone(), String::new(), Journal::new(), call, host)
+                .await;
             let stopped = app.jobs.get(&job.id).unwrap().unwrap();
             assert_eq!(stopped.state, JobState::Cancelling, "delivered={delivered}");
             assert_eq!(
@@ -6773,6 +8945,7 @@ mod tests {
                             name,
                             source,
                             triggers: None,
+                            expected_revision: None,
                         }),
                     )
                     .await
@@ -6880,6 +9053,7 @@ mod tests {
                         name: name.into(),
                         source: user_copy.into(),
                         triggers: None,
+                        expected_revision: None,
                     }),
                 )
                 .await
@@ -6979,11 +9153,14 @@ mod tests {
             let application = application.clone();
             async move {
                 application
-                    .execute_immediate(&PendingCall {
-                        key: "0:git".into(),
-                        kind: "git".into(),
-                        args,
-                    })
+                    .execute_immediate(
+                        "test-run",
+                        &PendingCall {
+                            key: "0:git".into(),
+                            kind: "git".into(),
+                            args,
+                        },
+                    )
                     .await
             }
         };
@@ -7430,11 +9607,14 @@ mod tests {
             let application = application.clone();
             async move {
                 application
-                    .execute_immediate(&PendingCall {
-                        key: "0:git".into(),
-                        kind: "git".into(),
-                        args,
-                    })
+                    .execute_immediate(
+                        "test-run",
+                        &PendingCall {
+                            key: "0:git".into(),
+                            kind: "git".into(),
+                            args,
+                        },
+                    )
                     .await
             }
         };
@@ -7631,11 +9811,14 @@ mod tests {
             let application = application.clone();
             async move {
                 application
-                    .execute_immediate(&PendingCall {
-                        key: "0:herder".into(),
-                        kind: "herder".into(),
-                        args,
-                    })
+                    .execute_immediate(
+                        "test-run",
+                        &PendingCall {
+                            key: "0:herder".into(),
+                            kind: "herder".into(),
+                            args,
+                        },
+                    )
                     .await
             }
         };

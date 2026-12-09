@@ -1,6 +1,7 @@
 mod chats;
 mod events;
 mod rag;
+mod workflows;
 
 use axum::{
     Json, Router,
@@ -290,6 +291,7 @@ pub fn routes(panel: Panel) -> Router {
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
         )
+        .merge(workflows::routes())
         .layer(axum::Extension(events::Journal::new()))
         .with_state(panel)
 }
