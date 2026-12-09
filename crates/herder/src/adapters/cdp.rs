@@ -281,7 +281,7 @@ impl CdpConnection {
     ) -> Result<(), CdpCreateError> {
         if !self.browser_endpoint
             || self.session_id.is_some()
-            || !matches!(origin, "https://chatgpt.com" | "https://chat.z.ai")
+            || !matches!(origin, "https://chatgpt.com" | "https://chat.z.ai" | "https://chat.deepseek.com")
             || browser_context_id.trim().is_empty()
         {
             return Err(CdpCreateError::InvalidEndpoint);
@@ -434,7 +434,7 @@ impl CdpConnection {
     /// Wait for a newly created provider target to finish its initial
     /// navigation. Chrome may attach the target while it is still about:blank.
     pub async fn wait_for_origin(&mut self, expected_origin: &str) -> Result<bool, CdpError> {
-        if !matches!(expected_origin, "https://chatgpt.com" | "https://chat.z.ai") {
+        if !matches!(expected_origin, "https://chatgpt.com" | "https://chat.z.ai" | "https://chat.deepseek.com") {
             return Err(CdpError::InvalidEndpoint);
         }
         let deadline = Instant::now() + Duration::from_secs(12);
