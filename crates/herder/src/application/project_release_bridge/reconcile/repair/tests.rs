@@ -312,8 +312,27 @@ impl Drop for Fixture {
     }
 }
 
+fn isolated_test() -> bool {
+    // Other test threads can fork while this test holds a lock, extending its lifetime.
+    const CHILD: &str = "HERDER_HELD_REPAIR_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        return false;
+    }
+    let test = std::thread::current().name().unwrap().to_owned();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "isolated test failed: {status}");
+    true
+}
+
 #[test]
 fn held_repair_journals_before_effect_and_preserves_original_binding() {
+    if isolated_test() {
+        return;
+    }
     let f = Fixture::new();
     let calls = Cell::new(0);
     let original_state = fs::read(f.evidence.parent().unwrap().join("state.json")).unwrap();
@@ -351,6 +370,58 @@ fn held_repair_journals_before_effect_and_preserves_original_binding() {
     assert_eq!(replay["status"], "recorded");
     assert_eq!(replay["restartAttempted"], false);
     f.assert_binding();
+}
+
+#[test]
+fn held_repair_replay_with_inherited_lock() {
+    if isolated_test() {
+        return;
+    }
+    let f = Fixture::new();
+    let mut pipe = [0; 2];
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    let mut child = -1;
+    repair_with(
+        &f.config,
+        f.request(),
+        |_| Ok(()),
+        || {
+            // Reproduce a concurrent fork retaining the lock until the child exits.
+            child = unsafe { libc::fork() };
+            assert!(child >= 0);
+            if child == 0 {
+                unsafe {
+                    libc::close(pipe[1]);
+                    let mut byte = 0u8;
+                    libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1);
+                    libc::_exit(0);
+                }
+            }
+            Ok(success())
+        },
+    )
+    .unwrap();
+    let replay = repair_with(
+        &f.config,
+        f.request(),
+        |_| panic!("no replay"),
+        || panic!("no replay"),
+    );
+    unsafe {
+        libc::close(pipe[1]);
+        libc::waitpid(child, std::ptr::null_mut(), 0);
+        libc::close(pipe[0]);
+    }
+    assert_eq!(replay.unwrap_err().0, "resource_busy");
+    let replay = repair_with(
+        &f.config,
+        f.request(),
+        |_| panic!("no replay"),
+        || panic!("no replay"),
+    )
+    .unwrap();
+    assert_eq!(replay["status"], "recorded");
+    assert_eq!(replay["restartAttempted"], false);
 }
 #[test]
 fn attempt_without_ack_is_unknown_and_cannot_be_replayed_or_rekeyed() {
