@@ -896,9 +896,8 @@ impl Sessions {
                 page.submit_first(text, files, input, |boundary, ticket| {
                     self.drafts
                         .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
-                        .map(|armed_now| {
+                        .inspect(|_| {
                             armed.set(true);
-                            armed_now
                         })
                         .map_err(|_| BeforeSend)
                 }),
