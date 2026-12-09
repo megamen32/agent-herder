@@ -7125,6 +7125,30 @@ mod tests {
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
     }
+    #[tokio::test]
+    async fn cpu_budget_does_not_count_time_spent_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run_with_limit(
+                "waiting-budget".into(),
+                "export default async function main() { await sleep(300); return 42; }".into(),
+                Value::Null,
+                Some(100),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            application.tick();
+            let current = application.jobs.get(&job.id).unwrap().unwrap();
+            if current.state.terminal() {
+                assert_eq!(current.state, JobState::Completed, "{current:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 
     #[tokio::test]
     async fn cancellation_stops_open_child_and_records_outcome() {
