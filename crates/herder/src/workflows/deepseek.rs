@@ -871,17 +871,7 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
     if prompt.len() <= LIMIT {
         return Ok(prompt);
     }
-    let mut compact = Vec::with_capacity(results.len());
-    for result in results {
-        compact.push(result.clone());
-        if serde_json::to_vec(&json!({"type":"tool_results","results":compact}))
-            .map_err(|error| error.to_string())?
-            .len()
-            <= LIMIT
-        {
-            continue;
-        }
-        compact.pop();
+    let compact_one = |result: &Value| -> Result<Value, String> {
         let source = result
             .get("error")
             .filter(|value| !value.is_null())
@@ -895,7 +885,21 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
         if result.get("error").is_some_and(|value| !value.is_null()) {
             replacement["error"] = replacement["value"].take();
         }
-        compact.push(replacement);
+        Ok(replacement)
+    };
+    let mut compact: Vec<_> = results
+        .iter()
+        .map(compact_one)
+        .collect::<Result<_, _>>()?;
+    for (index, result) in results.iter().enumerate() {
+        let replacement = std::mem::replace(&mut compact[index], result.clone());
+        if serde_json::to_vec(&json!({"type":"tool_results","results":compact}))
+            .map_err(|error| error.to_string())?
+            .len()
+            > LIMIT
+        {
+            compact[index] = replacement;
+        }
     }
     let prompt = serde_json::to_string(&json!({"type":"tool_results","results":compact}))
         .map_err(|error| error.to_string())?;
@@ -1136,5 +1140,13 @@ mod tests {
         assert!(prompt.contains("\"truncated\":true"));
         assert!(prompt.contains("keep this error"));
         assert!(prompt.contains("prefix:"));
+
+        let two_large = tool_results_prompt(&[
+            json!({"id":"first","ok":true,"value":"a".repeat(15_700)}),
+            json!({"id":"second","ok":true,"value":"b".repeat(20_000)}),
+        ])
+        .unwrap();
+        assert!(two_large.len() < 16_000);
+        assert_eq!(two_large.matches("\"truncated\":true").count(), 2);
     }
 }

@@ -15,6 +15,7 @@ use super::{
 const ORIGIN: &str = "https://chat.deepseek.com";
 const ACCOUNT: &str = r#"(async()=>{const raw=localStorage.getItem('__appKit_userInfo');if(!raw)return {origin:location.origin};const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(raw));return {origin:location.origin,scope:[...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,'0')).join('')}})()"#;
 const LIST: &str = r#"(()=>({origin:location.origin,ids:[...new Set([...document.querySelectorAll('a[href*="/a/chat/s/"]')].map(a=>/^\/a\/chat\/s\/([a-z0-9-]{12,80})$/i.exec(new URL(a.href).pathname)?.[1]).filter(Boolean))]}))()"#;
+const CHAT_SNAPSHOT: &str = r#"(()=>{const v=e=>!!e&&e.getClientRects().length>0;const stop=[...document.querySelectorAll('[role="button"],button')].some(e=>v(e)&&/stop/i.test((e.getAttribute('aria-label')||'')+' '+(e.textContent||'')));return {origin:location.origin,path:location.pathname,busy:stop,messages:[...document.querySelectorAll('.ds-message')].map((e,i)=>{const user=!!e.querySelector('.fbb737a4,.ds-collapsible-text');const text=(user?(e.querySelector('.fbb737a4,.ds-collapsible-text')?.innerText):(e.querySelector('.ds-markdown,.ds-markdown--block')?.innerText||e.innerText))||'';return {id:(user?'user-':'assistant-')+i,role:user?'user':'assistant',text:text.trim()}}).filter(x=>x.text)}})()"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepSeekReadError {
@@ -216,7 +217,7 @@ impl DeepSeekReader {
         if !self.on_route(id).await? {
             self.open_conversation(id).await?;
         }
-        let value = self.cdp.evaluate(r#"(()=>{const v=e=>!!e&&e.getClientRects().length>0;const stop=[...document.querySelectorAll('[role="button"],button')].some(e=>v(e)&&/stop/i.test((e.getAttribute('aria-label')||'')+' '+(e.textContent||'')));return {origin:location.origin,path:location.pathname,busy:stop,messages:[...document.querySelectorAll('.ds-message')].map((e,i)=>{const user=!!e.querySelector('.fbb737a4,.ds-collapsible-text');const text=(user?(e.querySelector('.fbb737a4,.ds-collapsible-text')?.innerText):(e.querySelector('.ds-markdown,.ds-markdown--block')?.innerText||e.innerText))||'';return {id:(user?'user-':'assistant-')+i,role:user?'user':'assistant',text:text.trim()}}).filter(x=>x.text)}})()"#).await.map_err(DeepSeekReadError::Cdp)?;
+        let value = self.cdp.evaluate(CHAT_SNAPSHOT).await.map_err(DeepSeekReadError::Cdp)?;
         if value["origin"] != ORIGIN || value["path"] != format!("/a/chat/s/{id}") {
             return Err(DeepSeekReadError::WrongOrigin);
         }
@@ -352,7 +353,7 @@ mod tests {
     fn scripts_are_site_bounded() {
         assert!(ACCOUNT.contains("__appKit_userInfo"));
         assert!(LIST.contains("/a/chat/s/"));
-        assert!(include_str!("mod.rs").contains("busy:stop,messages:"));
+        assert!(CHAT_SNAPSHOT.contains("busy:stop,messages:"));
         assert!(valid_id("25b4f23d-5639-4319-8897-638fa4ef495c"));
     }
 }
