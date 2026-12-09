@@ -191,6 +191,7 @@ impl ScopedTaskServer {
             mode,
             request_key,
             sender: None,
+            expected_turn: None,
         });
         let dispatched = catalog::Dispatched {
             request,

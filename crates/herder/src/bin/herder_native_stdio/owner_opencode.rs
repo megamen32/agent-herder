@@ -216,6 +216,7 @@ pub(super) async fn deliver_to_owner(
         mode,
         request_key: input_id,
         sender: Some(sender),
+        expected_turn: None,
     };
     writer
         .call(identity, catalog::Request::Deliver(session))

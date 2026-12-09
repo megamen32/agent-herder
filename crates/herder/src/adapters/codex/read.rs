@@ -278,41 +278,83 @@ impl CodexReader {
     }
 
     /// Bounded workflow read. Summary turns omit item progress and can omit
-    /// the item following commentary, so read the newest turn's actual tail.
-    pub fn read_workflow_turn(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
+    /// the item following commentary, so read the bound turn's actual tail.
+    pub fn read_workflow_turn(
+        &mut self,
+        thread_id: &str,
+        expected_turn: Option<&str>,
+    ) -> Result<Value, CodexReadError> {
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(CodexReadError::ReceiptDeadline)?;
         if self.shared_connection_closed() {
-            self.reopen()?;
+            self.reopen_with_deadline(Some(deadline))?;
         }
-        let params = json!({
-            "threadId": thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
-        });
-        let page = match self
-            .connection
-            .request("thread/turns/list", params.clone(), self.timeout)
+        let result = self.read_workflow_turn_before(thread_id, expected_turn, deadline);
+        if matches!(&result, Err(CodexReadError::Rpc(error)) if is_stale_history_lineage(error))
+            || (result.is_err() && self.shared_connection_closed())
         {
-            Ok(page) => page,
-            Err(error) if self.shared_connection_closed() || is_stale_history_lineage(&error) => {
-                self.reopen()?;
-                self.connection
-                    .request("thread/turns/list", params, self.timeout)?
+            self.reopen_with_deadline(Some(deadline))?;
+            return self.read_workflow_turn_before(thread_id, expected_turn, deadline);
+        }
+        result
+    }
+
+    fn read_workflow_turn_before(
+        &mut self,
+        thread_id: &str,
+        expected_turn: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value, CodexReadError> {
+        let mut request = |method, params| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CodexReadError::ReceiptDeadline);
             }
-            Err(error) => return Err(error.into()),
+            self.connection
+                .request(method, params, remaining)
+                .map_err(CodexReadError::from)
         };
-        let Some(mut turn) = page["data"]
-            .as_array()
-            .and_then(|turns| turns.first())
-            .cloned()
-        else {
-            return Ok(json!({"turns":[]}));
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        let limit = if expected_turn.is_some() { 100 } else { 1 };
+        let mut turn = loop {
+            let page = request(
+                "thread/turns/list",
+                json!({
+                    "threadId": thread_id, "limit": limit, "cursor": cursor,
+                    "sortDirection": "desc", "itemsView": "notLoaded"
+                }),
+            )?;
+            let rows = page["data"].as_array().ok_or_else(|| {
+                CodexReadError::InvalidThreadList("workflow turn list omitted data".into())
+            })?;
+            if let Some(turn) = rows
+                .iter()
+                .find(|row| expected_turn.is_none_or(|id| row["id"] == id))
+            {
+                break turn.clone();
+            }
+            let Some(next) = page["nextCursor"]
+                .as_str()
+                .filter(|_| expected_turn.is_some())
+            else {
+                return Ok(json!({"turns":[]}));
+            };
+            if !seen.insert(next.to_owned()) {
+                return Err(CodexReadError::InvalidThreadList(
+                    "workflow turn list repeated a cursor".into(),
+                ));
+            }
+            cursor = Some(next.to_owned());
         };
         let turn_id = turn["id"]
             .as_str()
             .filter(|id| !id.is_empty())
             .ok_or_else(|| CodexReadError::InvalidThreadList("workflow turn has no id".into()))?;
-        let page = self.connection.request(
+        let page = request(
             "thread/items/list",
             json!({"threadId":thread_id,"turnId":turn_id,"limit":32,"sortDirection":"desc"}),
-            self.timeout,
         )?;
         let rows = page["data"].as_array().ok_or_else(|| {
             CodexReadError::InvalidThreadList("workflow turn omitted items".into())

@@ -415,6 +415,7 @@ where
                 mode,
                 request_key,
                 sender,
+                expected_turn,
             }) = request
             else {
                 return None;
@@ -464,6 +465,12 @@ where
                 || request_key.len() > 4096
                 || request_key.chars().any(char::is_control)
                 || (message.is_empty() && attachments.is_empty())
+                || expected_turn.as_deref().is_some_and(|turn| {
+                    mode != catalog::DeliveryMode::Current
+                        || turn.is_empty()
+                        || turn.len() > 4096
+                        || turn.chars().any(char::is_control)
+                })
             {
                 return Some(CallToolResult::structured_error(
                     json!({"code":"invalid_request","effect":"none"}),
@@ -509,7 +516,7 @@ where
                     .map_err(GateError::InvalidAttachments)?.with_settings(settings.as_ref());
                 let attachment_check = control.check_attachment_support(payload);
                 let expected = dispatch_payload_binding_with_sender(
-                    &DispatchPlan { target: address.clone(), mode, expected_turn: None },
+                    &DispatchPlan { target: address.clone(), mode, expected_turn: expected_turn.clone() },
                     payload, sender.as_ref(),
                 );
                 let lookup = || -> Result<Option<String>, GateError> {
@@ -565,7 +572,8 @@ where
                     now: &now, retain_until: &retain,
                 };
                 let result = runtime.block_on(deliver_scoped(
-                    &authority, &instance, &identity, &grants, reader.as_ref(), &fenced, request,
+                    &authority, &instance, &identity, &grants, reader.as_ref(), &fenced,
+                    expected_turn.as_deref(), request,
                 ));
                 if let Ok(crate::application::reconcile::DurableDispatch::Admitted(receipt)) = &result {
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());

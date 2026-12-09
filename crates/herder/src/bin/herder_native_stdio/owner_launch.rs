@@ -571,48 +571,6 @@ struct CodexWorkflowReader {
     messages: Arc<Mutex<CodexReader>>,
 }
 
-fn workflow_read_error(error: herder::adapters::codex::read::CodexReadError) -> WorkflowReadError {
-    use herder::adapters::codex::{
-        connection::{OpenError, RpcError},
-        read::CodexReadError,
-    };
-    use herder::workflows::WorkflowReadError as Error;
-
-    match error {
-        CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
-            Error::Timeout
-        }
-        CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
-            Some(401 | 403) => Error::Unauthorized,
-            Some(404 | 410) => Error::SessionMissing,
-            Some(429) => Error::RateLimited,
-            Some(500..=599) => Error::ServiceUnavailable,
-            Some(-32600 | -32602)
-                if message.starts_with("thread not found:")
-                    || message.starts_with("thread is archived:") =>
-            {
-                Error::SessionMissing
-            }
-            _ => Error::RequestRejected,
-        },
-        CodexReadError::Rpc(
-            RpcError::NotRunning
-            | RpcError::Process(_)
-            | RpcError::Disconnected { .. }
-            | RpcError::Read { .. }
-            | RpcError::Write { .. }
-            | RpcError::NotificationWrite { .. },
-        )
-        | CodexReadError::Open(
-            OpenError::Socket { .. }
-            | OpenError::Proxy(_)
-            | OpenError::Spawn(_)
-            | OpenError::PipeUnavailable(_),
-        ) => Error::ConnectionUnavailable,
-        _ => Error::InvalidResponse,
-    }
-}
-
 impl WorkflowCompletionReader for CodexWorkflowReader {
     fn completion(
         &self,
@@ -640,8 +598,8 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             .map_err(|_| WorkflowReadError::ConnectionUnavailable)
             .and_then(|mut reader| {
                 reader
-                    .read_workflow_turn(native_session_id)
-                    .map_err(workflow_read_error)
+                    .read_workflow_turn(native_session_id, turn_id)
+                    .map_err(herder::workflows::workflow_read_error)
             });
         match result {
             Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
@@ -703,8 +661,16 @@ impl ScopedMessageReader for SharedRead {
     fn read_workflow_turn(
         &mut self,
         address: &SessionAddress,
-    ) -> Result<Option<serde_json::Value>, ()> {
-        ScopedMessageReader::read_workflow_turn(&mut *self.0.lock().map_err(|_| ())?, address)
+        expected_turn: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, WorkflowReadError> {
+        ScopedMessageReader::read_workflow_turn(
+            &mut *self
+                .0
+                .lock()
+                .map_err(|_| WorkflowReadError::ConnectionUnavailable)?,
+            address,
+            expected_turn,
+        )
     }
 
     fn read_messages(&mut self, a: &SessionAddress) -> Result<serde_json::Value, ()> {

@@ -1654,6 +1654,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &[],
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -1672,6 +1673,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -1694,11 +1696,27 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &wrong,
             &control,
+            None,
             request()
         )
         .await,
         Err(TargetError::SnapshotMismatch)
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        deliver_scoped(
+            &f.authority(),
+            &target.instance,
+            &identity(),
+            &grants(),
+            &reader,
+            &control,
+            Some("different-turn"),
+            request()
+        )
+        .await,
+        Err(TargetError::Decision(_))
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let first_delivery = deliver_scoped(
         &f.authority(),
@@ -1707,6 +1725,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
         &grants(),
         &reader,
         &control,
+        None,
         request(),
     )
     .await;
@@ -1722,6 +1741,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -5008,6 +5028,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             mode: catalog::DeliveryMode::Queue,
             request_key: "queue-key".into(),
             sender: None,
+            expected_turn: None,
         })
     };
     let denied = app.call(&identity(), req()).await.unwrap();
@@ -5022,6 +5043,100 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     let second = queue.call(&identity(), req()).await.unwrap();
     assert_eq!(first.structured_content, second.structured_content);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn current_delivery_keeps_the_exact_native_busy_turn() {
+    use herder::{
+        application::target::{DeliverRequest, TargetError, deliver_scoped},
+        domain::adapter::{
+            NativeReceipt, NativeSessionReader, Observation, ReadError, SendCommand, SendMode,
+            SessionActivity, SessionSnapshot,
+        },
+    };
+    struct BusyReader(FixtureReader);
+    impl NativeSessionReader for BusyReader {
+        async fn snapshot(&self, address: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
+            let mut snapshot = self.0.snapshot(address).await?;
+            snapshot.activity = SessionActivity::Busy {
+                turn_id: "native-turn".into(),
+            };
+            snapshot.capabilities[0].name = "deliver.current".into();
+            Ok(snapshot)
+        }
+        async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError> {
+            self.0.reconcile(receipt).await
+        }
+    }
+    struct CurrentSender;
+    impl BoundedNativeHandoff for CurrentSender {
+        fn submit_bounded(
+            &self,
+            plan: DispatchPlan,
+            _: &str,
+            _: &RequestKey,
+        ) -> Result<Admission, SubmitError> {
+            assert_eq!(plan.mode, SendMode::Current);
+            assert_eq!(plan.expected_turn.as_deref(), Some("native-turn"));
+            Ok(Admission {
+                receipt: NativeReceipt {
+                    target: plan.target,
+                    native_id: "receipt".into(),
+                },
+            })
+        }
+    }
+    let fixture = Fixture::new();
+    create(&fixture);
+    let target = address();
+    let reader = BusyReader(FixtureReader {
+        target: target.clone(),
+        reads: AtomicUsize::new(0),
+        db: fixture.db.clone(),
+    });
+    let session = SessionRef("issued".into());
+    let request = || DeliverRequest {
+        session: &session,
+        intent_id: "current-intent",
+        task_id: "current-task",
+        request_key: "current-key",
+        message: "continue",
+        sender: None,
+        command: SendCommand {
+            mode: SendMode::Current,
+        },
+        now: "now",
+        retain_until: "later",
+    };
+    assert_eq!(
+        deliver_scoped(
+            &fixture.authority(),
+            &target.instance,
+            &identity(),
+            &grants(),
+            &reader,
+            &CurrentSender,
+            Some("older-turn"),
+            request(),
+        )
+        .await,
+        Err(TargetError::SnapshotMismatch),
+    );
+    let result = deliver_scoped(
+        &fixture.authority(),
+        &target.instance,
+        &identity(),
+        &grants(),
+        &reader,
+        &CurrentSender,
+        None,
+        request(),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(DurableDispatch::Admitted(_))),
+        "{result:?}"
+    );
 }
 
 #[test]

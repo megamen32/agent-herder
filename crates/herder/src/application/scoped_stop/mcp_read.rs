@@ -11,12 +11,16 @@ use crate::{
 };
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Trusted composition supplies a reader for exactly the selected instance.
 pub trait ScopedMessageReader: Send {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()>;
-    fn read_workflow_turn(&mut self, _address: &SessionAddress) -> Result<Option<Value>, ()> {
+    fn read_workflow_turn(
+        &mut self,
+        _address: &SessionAddress,
+        _expected_turn: Option<&str>,
+    ) -> Result<Option<Value>, crate::workflows::WorkflowReadError> {
         Ok(None)
     }
     fn read_attachment(
@@ -29,13 +33,17 @@ pub trait ScopedMessageReader: Send {
     }
 }
 impl ScopedMessageReader for CodexReader {
-    fn read_workflow_turn(&mut self, address: &SessionAddress) -> Result<Option<Value>, ()> {
+    fn read_workflow_turn(
+        &mut self,
+        address: &SessionAddress,
+        expected_turn: Option<&str>,
+    ) -> Result<Option<Value>, crate::workflows::WorkflowReadError> {
         if self.instance_id() != address.instance.instance_id {
-            return Err(());
+            return Err(crate::workflows::WorkflowReadError::Unauthorized);
         }
-        CodexReader::read_workflow_turn(self, &address.native_session_id)
+        CodexReader::read_workflow_turn(self, &address.native_session_id, expected_turn)
             .map(Some)
-            .map_err(|_| ())
+            .map_err(crate::workflows::workflow_read_error)
     }
 
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
@@ -55,7 +63,7 @@ pub struct ScopedReadApplication<R> {
     authority: ScopedAuthority,
     instance: InstanceRef,
     grants: Vec<Grant>,
-    reader: Mutex<R>,
+    reader: Arc<Mutex<R>>,
 }
 impl<R> ScopedReadApplication<R> {
     pub fn new(
@@ -68,7 +76,7 @@ impl<R> ScopedReadApplication<R> {
             authority,
             instance,
             grants,
-            reader: Mutex::new(reader),
+            reader: Arc::new(Mutex::new(reader)),
         }
     }
 }
@@ -104,7 +112,16 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     json!({"code":"unauthorized","effect":"none"}),
                 ));
             }
-            let workflow_turn = cursor.as_deref() == Some(crate::workflows::WORKFLOW_TURN_CURSOR);
+            let expected_turn = cursor
+                .as_deref()
+                .and_then(|cursor| {
+                    cursor
+                        .strip_prefix(crate::workflows::WORKFLOW_TURN_CURSOR)?
+                        .strip_prefix(':')
+                })
+                .filter(|turn| !turn.is_empty());
+            let workflow_turn = cursor.as_deref() == Some(crate::workflows::WORKFLOW_TURN_CURSOR)
+                || expected_turn.is_some();
             if cursor.is_some() && !workflow_turn {
                 return Some(CallToolResult::structured_error(
                     json!({"code":"unsupported_cursor","effect":"none"}),
@@ -123,14 +140,32 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     ));
                 }
             };
+            if workflow_turn {
+                use crate::workflows::{WorkflowReadError, codex_ask_observation};
+                let reader = Arc::clone(&self.reader);
+                let expected_turn = expected_turn.map(str::to_owned);
+                let result = tokio::task::spawn_blocking(move || {
+                    let mut reader = reader.lock().map_err(|_| WorkflowReadError::ConnectionUnavailable)?;
+                    Ok(match reader.read_workflow_turn(&address, expected_turn.as_deref())? {
+                        Some(turn) => {
+                            let observation = codex_ask_observation(&turn, expected_turn.as_deref(), None);
+                            json!({"workflow_turn":turn["turns"][0]["id"],"observation":observation})
+                        }
+                        None => json!({"session_ref":session.0,"page":reader.read_messages(&address).map_err(|_| WorkflowReadError::ConnectionUnavailable)?}),
+                    })
+                }).await.unwrap_or(Err(WorkflowReadError::ConnectionUnavailable));
+                return Some(match result {
+                    Ok(data) => CallToolResult::structured(data),
+                    Err(error) => CallToolResult::structured_error(
+                        json!({"code":error.code(),"effect":"none"}),
+                    ),
+                });
+            }
             let result = self.reader.lock().map_err(|_| ()).and_then(|mut reader| {
                 if let Some((message, file)) = attachment {
                     let data = reader.read_attachment(&address, &message, &file)?;
                     Ok(json!({"session_ref":session.0,"message_id":message,"attachment_id":file,
                         "name":data.name,"mime_type":data.mime_type,"data_base64":data.data_base64}))
-                } else if workflow_turn && let Some(turn) = reader.read_workflow_turn(&address)? {
-                    let observation = crate::workflows::codex_ask_observation(&turn, None, None);
-                    Ok(json!({"workflow_turn":turn["turns"][0]["id"],"observation":observation}))
                 } else {
                     reader.read_messages(&address).map(|page| json!({"session_ref":session.0,"page":page}))
                 }

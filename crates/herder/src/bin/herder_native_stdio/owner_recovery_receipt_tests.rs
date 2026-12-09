@@ -283,7 +283,7 @@ for line in sys.stdin:
                     if case=='cursor-loop': result['nextCursor']='prior'
                 elif cursor=='older':
                     id = 'absent' if case in ('missing','other-completed') else 'receipt'
-                    status = 'completed' if case in ('old-completed','wrong-row','deadline','stale') else 'failed'
+                    status = 'completed' if case.startswith('workflow-history') or case in ('old-completed','wrong-row','deadline','stale') else 'failed'
                     result = dict(data=[turn(id,status,2)],nextCursor=None if id=='absent' else 'ancient')
                     if case=='duplicate': result['data'].append(turn(id,status,1))
                     if case=='overlap': result['data'][0]['completedAt']=11
@@ -301,6 +301,16 @@ for line in sys.stdin:
                 else: raise ValueError('read past exact receipt')
             elif method == 'thread/items/list':
                 id = p['turnId']
+                if case.startswith('workflow-history'):
+                    assert id == 'receipt'
+                    if case.endswith('stale') and not (home/'stale-once').exists():
+                        (home/'stale-once').write_text(str(os.getpid()))
+                        print(json.dumps(dict(id=req['id'],error=dict(code=-32600,message='invalid paginated history lineage'))),flush=True)
+                        continue
+                    if case.endswith('stale'): assert (home/'stale-once').read_text()!=str(os.getpid())
+                    result = dict(data=[dict(turnId=id,item=dict(type='agentMessage', id='answer', phase='final_answer', text='Original answer'))])
+                    print(json.dumps(dict(id=req['id'],result=result)),flush=True)
+                    continue
                 assert id in ('receipt','manual') and 0 < p['limit'] <= 100
                 assert p['deferOutput'] == {'commandExecution':True,'mcpToolCall':True}
                 cursor = p.get('cursor')
@@ -356,5 +366,59 @@ fn workflow_reader_sanitizes_remote_rpc_errors() {
     assert_eq!(
         reader.completion("thread", None).unwrap_err(),
         "Codex read service unavailable"
+    );
+}
+
+fn workflow_history_read(
+    case: &str,
+) -> (herder::workflows::AskObservation, Vec<serde_json::Value>) {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("app-server"), CODEX_FIXTURE).unwrap();
+    fs::write(home.path().join("case"), case).unwrap();
+    let reader = CodexWorkflowReader {
+        messages: Arc::new(Mutex::new(
+            CodexReader::open(
+                CodexInstance {
+                    instance_id: "workflow-fixture".into(),
+                    executable: "/usr/bin/python3".into(),
+                    code_home: home.path().to_owned(),
+                    cwd: home.path().to_owned(),
+                    socket_path: None,
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+        )),
+    };
+    let result = reader.observe("thread", Some("receipt"), None);
+    let calls = fs::read_to_string(home.path().join("calls"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (result, calls)
+}
+
+#[test]
+fn workflow_reader_finds_the_receipt_turn_behind_newer_turns() {
+    let (result, calls) = workflow_history_read("workflow-history");
+    assert_eq!(result.outcome.unwrap().unwrap().text, "Original answer");
+    assert_eq!(calls.last().unwrap()[1]["turnId"], "receipt");
+}
+
+#[test]
+fn workflow_reader_reopens_after_stale_item_lineage() {
+    let (result, calls) = workflow_history_read("workflow-history-stale");
+    assert_eq!(result.outcome.unwrap().unwrap().text, "Original answer");
+    let methods: Vec<_> = calls.iter().map(|call| call[0].as_str().unwrap()).collect();
+    assert_eq!(
+        methods,
+        [
+            "thread/turns/list",
+            "thread/turns/list",
+            "thread/turns/list",
+            "thread/items/list"
+        ]
+        .repeat(2)
     );
 }

@@ -350,6 +350,7 @@ fn deliver_request(session: &str, key: &str, mode: catalog::DeliveryMode) -> cat
         mode,
         request_key: key.into(),
         sender: None,
+        expected_turn: None,
     })
 }
 

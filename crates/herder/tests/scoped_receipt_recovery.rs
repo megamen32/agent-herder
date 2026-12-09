@@ -1398,6 +1398,7 @@ fn key_send(session: &str, key: &str) -> herder::mcp::catalog::Request {
         attachments: None,
         mode: DeliveryMode::Start,
         sender: None,
+        expected_turn: None,
     })
 }
 #[tokio::test]

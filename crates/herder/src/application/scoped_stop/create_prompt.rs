@@ -439,6 +439,7 @@ where
         &effective_grants,
         reader,
         delivery,
+        None,
         DeliverRequest {
             session: &session,
             intent_id: &intent_id,
