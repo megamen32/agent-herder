@@ -6,7 +6,7 @@ use herder::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
-        read::{CodexReader, NativeMessageRole, QuotaConfigReader},
+        read::{CodexReader, QuotaConfigReader},
     },
     application::automation_jobs::JobRegistry,
     application::{
@@ -45,7 +45,7 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost},
+    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost, WorkflowReadError},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -568,13 +568,16 @@ struct OwnerNativeReader {
 }
 
 struct CodexWorkflowReader {
-    control: Arc<Control>,
     messages: Arc<Mutex<CodexReader>>,
+    control: Option<Arc<Control>>,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
     fn mutation_finished(&self, native_session_id: &str, request_key: &str) -> bool {
-        let native = self.control.create.native_control();
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let native = control.create.native_control();
         let target = SessionAddress {
             instance: native.instance().clone(),
             native_session_id: native_session_id.to_owned(),
@@ -587,40 +590,37 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
         native_session_id: &str,
         last_message_id: Option<&str>,
     ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
-        let target = SessionAddress {
-            instance: self.control.create.native_control().instance().clone(),
-            native_session_id: native_session_id.to_owned(),
-        };
-        let thread = self
-            .control
-            .create
-            .native_control()
-            .read_snapshot_thread(&target)
-            .map_err(|error| error.0)?;
-        let status = thread["status"]["type"].as_str().unwrap_or_default();
-        if matches!(status, "failed" | "error" | "systemError") {
-            return Err("Codex turn reported an error".into());
+        let observed = self.observe(native_session_id, None, last_message_id);
+        match observed.read_error {
+            Some(error) => Err(error.summary().into()),
+            None => observed.outcome,
         }
-        if !matches!(status, "idle" | "completed" | "finished") {
-            return Ok(None);
-        }
-        let mut messages = self
+    }
+
+    fn observe(
+        &self,
+        native_session_id: &str,
+        turn_id: Option<&str>,
+        last_message_id: Option<&str>,
+    ) -> herder::workflows::AskObservation {
+        use herder::workflows::{AskObservation, codex_ask_observation};
+
+        let result = self
             .messages
             .lock()
-            .map_err(|_| "Codex reader unavailable".to_owned())?;
-        let page = messages
-            .list_messages(native_session_id, None, 200)
-            .map_err(|error| error.to_string())?;
-        let Some(message) = page.data.into_iter().rev().find(|message| {
-            matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
-        }) else {
-            return Ok(None);
-        };
-        Ok(herder::workflows::take_unseen_completion(
-            last_message_id,
-            &message.id,
-            message.text,
-        ))
+            .map_err(|_| WorkflowReadError::ConnectionUnavailable)
+            .and_then(|mut reader| {
+                reader
+                    .read_workflow_turn(native_session_id, turn_id)
+                    .map_err(herder::workflows::workflow_read_error)
+            });
+        match result {
+            Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(error) => AskObservation {
+                read_error: Some(error),
+                ..AskObservation::default()
+            },
+        }
     }
 }
 #[cfg(test)]
@@ -671,6 +671,21 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_workflow_turn(
+        &mut self,
+        address: &SessionAddress,
+        expected_turn: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, WorkflowReadError> {
+        ScopedMessageReader::read_workflow_turn(
+            &mut *self
+                .0
+                .lock()
+                .map_err(|_| WorkflowReadError::ConnectionUnavailable)?,
+            address,
+            expected_turn,
+        )
+    }
+
     fn read_messages(&mut self, a: &SessionAddress) -> Result<serde_json::Value, ()> {
         let mut r = self.0.lock().map_err(|_| ())?;
         ScopedMessageReader::read_messages(&mut *r, a)
@@ -1483,8 +1498,8 @@ fn build_owner(
             mcp: Relay::configured().map(Arc::new),
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
-                control: control.clone(),
                 messages: messages.clone(),
+                control: Some(control.clone()),
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
