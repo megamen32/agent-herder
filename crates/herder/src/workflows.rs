@@ -1882,6 +1882,8 @@ pub struct WorkflowApplication {
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
     slots: Arc<Mutex<ModelSlots>>,
+    #[cfg(test)]
+    immediate_test_effect: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(target_os = "linux")]
     isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
@@ -2621,6 +2623,8 @@ impl WorkflowApplication {
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
+            #[cfg(test)]
+            immediate_test_effect: None,
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
@@ -2649,6 +2653,8 @@ impl WorkflowApplication {
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
             slots: Arc::clone(&self.slots),
+            #[cfg(test)]
+            immediate_test_effect: self.immediate_test_effect.clone(),
             #[cfg(target_os = "linux")]
             isolated_repair: self.isolated_repair.clone(),
         })
@@ -3486,12 +3492,46 @@ impl WorkflowApplication {
                                     self.cancel(&id);
                                     return;
                                 }
+                                let guarded = matches!(call.kind.as_str(), "http" | "browser");
+                                if guarded {
+                                    let (mut result, metadata) = self.snapshot(&id, &source, &journal, &events, &args, Some((&pending, None)), completion_cursor);
+                                    if result["dispatch"][&call.key]["immediate_intent"] == true {
+                                        self.record(&id, JobState::Failed, Some(format!("{} outcome unknown after interrupted dispatch", call.kind)), None, metadata);
+                                        return;
+                                    }
+                                    result["dispatch"][&call.key]["immediate_intent"] = json!(true);
+                                    let mut admitted = false;
+                                    let saved = self.jobs.update(&id, |job| {
+                                        if job.state == JobState::Running {
+                                            job.result = Some(result);
+                                            admitted = true;
+                                        }
+                                    });
+                                    if saved.is_err() || !admitted {
+                                        if self.is_cancelling(&id) { self.cancel(&id); }
+                                        return;
+                                    }
+                                }
                                 let outcome = self.execute_immediate(&id, call).await;
                                 let value = match outcome {
                                     Ok(value) => JournalValue::Ok { ok: true, value },
                                     Err(error) => JournalValue::Err { ok: false, error },
                                 };
                                 journal.insert(call.key.clone(), value);
+                                if guarded {
+                                    let (result, _) = self.snapshot(&id, &source, &journal, &events, &args, Some((&pending, None)), completion_cursor);
+                                    let mut saved = false;
+                                    let persisted = self.jobs.update(&id, |job| {
+                                        if job.state == JobState::Running {
+                                            job.result = Some(result);
+                                            saved = true;
+                                        }
+                                    });
+                                    if persisted.is_err() || !saved {
+                                        if self.is_cancelling(&id) { self.cancel(&id); }
+                                        return;
+                                    }
+                                }
                                 changed = true;
                             }
                             "sleep" => {
@@ -3525,6 +3565,13 @@ impl WorkflowApplication {
     }
 
     async fn execute_immediate(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
+        #[cfg(test)]
+        if matches!(call.kind.as_str(), "http" | "browser")
+            && let Some(effect) = &self.immediate_test_effect
+        {
+            effect();
+            return Ok(Value::Null);
+        }
         let Some(host) = &self.host else {
             if !call.kind.starts_with("state.") {
                 return Err("workflow host is unavailable".into());
@@ -7163,6 +7210,75 @@ mod tests {
                 .unwrap()
                 .contains("never-return-this")
         );
+    }
+
+    #[tokio::test]
+    async fn immediate_effect_intent_without_receipt_fails_closed_on_restart() {
+        for kind in ["http", "browser"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("owner.db");
+            let mut app = WorkflowApplication::open(&database).unwrap();
+            let source = if kind == "http" { "async function main() { await http({url:'https://example.com'}); }" } else { "async function main() { await browser('test','effect',{}); }" };
+            let compiled = compile_workflow(source).unwrap();
+            let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null) else { panic!("expected call") };
+            let key = pending[0].key.clone();
+            let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&effects);
+            app.immediate_test_effect = Some(Arc::new(move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("simulated crash after external effect");
+            }));
+            let run = app.jobs.admit("workflow", kind, None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+            app.jobs.update(&run.id, |job| {
+                job.state = JobState::Running;
+                job.result = Some(json!({"source":compiled,"journal":{},"pending":pending,"dispatch":{}}));
+            }).unwrap();
+            let task_app = app.clone_for_task();
+            let task_id = run.id.clone();
+            let task_source = compiled.clone();
+            assert!(tokio::spawn(async move { task_app.advance(task_id, task_source, Journal::new()).await }).await.is_err());
+            assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(app.jobs.get(&run.id).unwrap().unwrap().result.unwrap()["dispatch"][&key]["immediate_intent"], true);
+            drop(app);
+            let mut reopened = WorkflowApplication::open(&database).unwrap();
+            let counter = Arc::clone(&effects);
+            reopened.immediate_test_effect = Some(Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+            reopened.jobs.resume_interrupted(&run.id).unwrap();
+            reopened.spawn_advance(run.id.clone(), compiled, Journal::new());
+            let done = terminal(&reopened, &run.id).await;
+            assert_eq!(done.state, JobState::Failed);
+            assert!(done.error.unwrap_or_default().contains("outcome unknown"), "{kind}");
+            assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1, "{kind} was re-dispatched");
+        }
+    }
+
+    #[tokio::test]
+    async fn immediate_effect_receipt_is_durable_before_next_wait() {
+        for kind in ["http", "browser"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("owner.db");
+            let mut app = WorkflowApplication::open(&database).unwrap();
+            let source = if kind == "http" { "async function main() { await http({url:'https://example.com'}); await sleep(60000); }" } else { "async function main() { await browser('test','effect',{}); await sleep(60000); }" };
+            let compiled = compile_workflow(source).unwrap();
+            let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&effects);
+            app.immediate_test_effect = Some(Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+            let run = app.jobs.admit("workflow", kind, None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+            app.jobs.update(&run.id, |job| { job.state = JobState::Running; }).unwrap();
+            app.advance(run.id.clone(), compiled.clone(), Journal::new()).await;
+            let stored = app.jobs.get(&run.id).unwrap().unwrap();
+            assert_eq!(stored.state, JobState::Waiting);
+            let journal: Journal = serde_json::from_value(stored.result.unwrap()["journal"].clone()).unwrap();
+            assert_eq!(journal.len(), 1);
+            drop(app);
+            let mut reopened = WorkflowApplication::open(&database).unwrap();
+            let counter = Arc::clone(&effects);
+            reopened.immediate_test_effect = Some(Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+            reopened.jobs.resume_interrupted(&run.id).unwrap();
+            reopened.jobs.update(&run.id, |job| { job.state = JobState::Running; }).unwrap();
+            reopened.advance(run.id.clone(), compiled, journal).await;
+            assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1, "{kind} was re-dispatched");
+        }
     }
 
     #[tokio::test]
