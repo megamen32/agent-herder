@@ -154,7 +154,7 @@ def build(args):
     if set(fixture.iterdir()) != set(shipped.values()) | set(adapters.values()):
         raise RuntimeError("Bundler emitted unexpected files; refusing an unpinned component")
     # The browser entrypoint is shared; harness identity remains explicit at launch.
-    adapters.update(chatgpt=adapters["browser"], zai=adapters["browser"])
+    adapters.update(chatgpt=adapters["browser"], deepseek=adapters["browser"], zai=adapters["browser"])
     hashes = {name: digest(path) for name, path in shipped.items()}
     hashes["adapter"] = digest(adapters["opencode"])
     hashes["adapters"] = {name: digest(path) for name, path in adapters.items()}

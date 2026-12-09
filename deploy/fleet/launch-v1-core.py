@@ -174,7 +174,7 @@ def prepare(selector):
         kind = owner['kind']
         canonical = manifest['adapters'][kind]
         ahap_script = owner.get('ahap_script')
-        native_browser = kind in ('chatgpt', 'zai') and ahap_script is None
+        native_browser = kind in ('chatgpt', 'deepseek', 'zai') and ahap_script is None
         if owner['executable'] != manifest['core' if native_browser else 'node']:
             raise ValueError('profile does not select the installed executable')
         identity = (owner.get('node'), owner.get('instance'), kind)

@@ -28,6 +28,8 @@ use std::{
     time::Duration,
 };
 
+mod deepseek;
+
 /// Verify a GitHub webhook signature without retaining the webhook secret.
 /// The comparison is constant-time and accepts only the documented sha256
 /// prefix.
@@ -429,8 +431,10 @@ pub fn validate_source(source: &str) -> io::Result<()> {
 const FACADE_DTS: &str = r#"
 declare var globalThis: any;
 declare var workflowGlobal: any;
-/** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; `harness` is ignored. Resolves to the last assistant message: JSON when it parses, else text. */
-declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
+interface AgentTool { name: string; description?: string; effect: "read" | "write"; inputSchema: unknown; }
+interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; limits?: { maxRounds?: number; maxToolCalls?: number; maxOutputBytes?: number }; timeoutMs?: number; }
+/** Ask a model. DeepSeek tool mode keeps one browser chat and lets Herder validate and execute only the declared tools. */
+declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
 /** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
@@ -949,6 +953,10 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                if call.args["harness"] == "deepseek" && call.args["options"]["tools"].is_array() {
+                    self.drive_deepseek_once(&job.id, source, &journal, &pending, call);
+                    continue;
+                }
                 if result["dispatch"][&call.key]["dispatched"] == json!(true)
                     && result["dispatch"][&call.key]["remote"] == json!(true)
                 {
@@ -2355,7 +2363,7 @@ const __c = (kind, args) => {
   if (raw.done) return raw.ok === false ? Promise.reject(raw.error) : Promise.resolve(raw.value);
   return new Promise(() => {});
 };
-const agent = (harness, model) => ({ ask: prompt => __c("agent.ask", { harness, model, prompt }) });
+const agent = (harness, model) => ({ ask: (prompt, options = {}) => __c("agent.ask", { harness, model, prompt, options }) });
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });

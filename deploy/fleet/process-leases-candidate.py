@@ -365,7 +365,7 @@ def compose_manifest(base, output, source_sha, base_path, base_hash, hashes, bui
 
 
 ADAPTER_UPDATES = {"opencode", "zcode", "codex"}
-BROWSER_KINDS = {"chatgpt", "zai"}
+BROWSER_KINDS = {"chatgpt", "deepseek", "zai"}
 NATIVE_PROFILE_UPDATES = {"opencode"} | BROWSER_KINDS
 
 

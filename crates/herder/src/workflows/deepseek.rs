@@ -1,0 +1,802 @@
+use super::*;
+use crate::deepseek_workflow::{
+    ExecutionStep, ModelEnvelope, MutationOutcome, ProtocolError, ToolCall, ToolLoop,
+    ToolLoopLimits, ToolLoopState, ToolSpec,
+};
+use serde::Deserialize;
+use tokio::task::JoinSet;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AskOptions {
+    tools: Vec<ToolSpec>,
+    #[serde(default)]
+    final_schema: Option<Value>,
+    #[serde(default)]
+    limits: Limits,
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Limits {
+    max_rounds: Option<u16>,
+    max_tool_calls: Option<u16>,
+    max_output_bytes: Option<usize>,
+}
+
+fn default_timeout() -> u64 {
+    1_800_000
+}
+
+impl AskOptions {
+    fn loop_(&self) -> Result<ToolLoop, String> {
+        let defaults = ToolLoopLimits::default();
+        ToolLoop::new(
+            &self.tools,
+            self.final_schema.as_ref(),
+            ToolLoopLimits {
+                max_rounds: self.limits.max_rounds.unwrap_or(defaults.max_rounds),
+                max_tool_calls: self
+                    .limits
+                    .max_tool_calls
+                    .unwrap_or(defaults.max_tool_calls),
+                max_output_bytes: self
+                    .limits
+                    .max_output_bytes
+                    .unwrap_or(defaults.max_output_bytes),
+            },
+        )
+        .map_err(protocol_error)
+    }
+}
+
+fn protocol_error(error: ProtocolError) -> String {
+    format!("DeepSeek tool protocol: {error:?}")
+}
+
+impl WorkflowApplication {
+    pub(super) fn drive_deepseek_once(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        pending: &[PendingCall],
+        call: &PendingCall,
+    ) {
+        let inflight_key = format!("deepseek:{id}:{}", call.key);
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&inflight_key) {
+                return;
+            }
+            inflight.insert(inflight_key.clone(), id.to_owned());
+        }
+        let application = self.clone_for_task();
+        let values = (
+            id.to_owned(),
+            source.to_owned(),
+            journal.clone(),
+            pending.to_vec(),
+            call.clone(),
+        );
+        tokio::spawn(async move {
+            application
+                .drive_deepseek(values.0, values.1, values.2, values.3, values.4)
+                .await;
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&inflight_key);
+        });
+    }
+
+    async fn drive_deepseek(
+        &self,
+        id: String,
+        source: String,
+        journal: Journal,
+        pending: Vec<PendingCall>,
+        call: PendingCall,
+    ) {
+        let options: AskOptions = match serde_json::from_value(call.args["options"].clone()) {
+            Ok(value) => value,
+            Err(error) => {
+                return self.fail_deepseek(
+                    &id,
+                    &source,
+                    &journal,
+                    &pending,
+                    &call,
+                    format!("invalid DeepSeek options: {error}"),
+                );
+            }
+        };
+        if let Some(tool) = options.tools.iter().find(|tool| {
+            !matches!(
+                tool.name.as_str(),
+                "herder" | "git" | "mcp" | "deliver" | "callback"
+            )
+        }) {
+            return self.fail_deepseek(
+                &id,
+                &source,
+                &journal,
+                &pending,
+                &call,
+                format!(
+                    "DeepSeek tool '{}' is not available to workflows",
+                    tool.name
+                ),
+            );
+        }
+        if let Some(tool) = options.tools.iter().find(|tool| {
+            matches!(tool.name.as_str(), "herder" | "git")
+                != (tool.effect == crate::deepseek_workflow::ToolEffect::Read)
+                && tool.name != "mcp"
+        }) {
+            return self.fail_deepseek(
+                &id,
+                &source,
+                &journal,
+                &pending,
+                &call,
+                format!(
+                    "DeepSeek tool '{}' has an unsafe effect declaration",
+                    tool.name
+                ),
+            );
+        }
+        let loop_ = match options.loop_() {
+            Ok(value) => value,
+            Err(error) => {
+                return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+            }
+        };
+        let dispatch = self
+            .jobs
+            .get(&id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.result)
+            .unwrap_or_else(|| json!({}));
+        let saved = &dispatch["dispatch"][&call.key];
+        let mut state: ToolLoopState =
+            serde_json::from_value(saved["tool_loop_state"].clone()).unwrap_or_default();
+        let session_ref = match saved["session_ref"].as_str() {
+            Some(value) => value.to_owned(),
+            None => match self.create_deepseek_session(&id, &call).await {
+                Ok(value) => value,
+                Err(error) => {
+                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                }
+            },
+        };
+        let stage = saved["stage"].as_str().unwrap_or("ready");
+        if stage == "reconcile" {
+            return self.fail_deepseek(
+                &id,
+                &source,
+                &journal,
+                &pending,
+                &call,
+                "a DeepSeek mutation has UNKNOWN outcome and requires receipt reconciliation"
+                    .into(),
+            );
+        }
+        if stage == "ready" {
+            let prompt = if state.rounds == 0 {
+                loop_.protocol_prompt(
+                    call.args["prompt"].as_str().unwrap_or_default(),
+                    &options.tools,
+                )
+            } else {
+                saved["next_prompt"].as_str().unwrap_or_default().to_owned()
+            };
+            if let Err(error) = self
+                .send_deepseek(&id, &call, &session_ref, &prompt, state.rounds + 1)
+                .await
+            {
+                return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+            }
+            return;
+        }
+        let sent_at = saved["sent_at"].as_u64().unwrap_or(0);
+        let answer = match self.read_deepseek_answer(&session_ref, sent_at).await {
+            Ok(Some(value)) => value,
+            Ok(None) if unix_ms().saturating_sub(sent_at) <= options.timeout_ms => return,
+            Ok(None) => {
+                return self.fail_deepseek(
+                    &id,
+                    &source,
+                    &journal,
+                    &pending,
+                    &call,
+                    "DeepSeek answer timed out".into(),
+                );
+            }
+            Err(error) => {
+                return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+            }
+        };
+        let envelope = match loop_.accept(
+            &mut state,
+            &answer,
+            &format!("workflow:{id}:{}", call.key),
+        ) {
+            Ok(value) => value,
+            Err(
+                error @ (ProtocolError::InvalidJson
+                | ProtocolError::InvalidEnvelope
+                | ProtocolError::InvalidFinal
+                | ProtocolError::InvalidArguments(_)),
+            ) => {
+                let correction = format!(
+                    "Your previous response was rejected: {error:?}. Reply again with exactly one valid JSON protocol object and no prose."
+                );
+                self.persist_deepseek(
+                    &id,
+                    &call.key,
+                    &session_ref,
+                    &state,
+                    "ready",
+                    Some(&correction),
+                    json!({"event":"schema_correction","error":format!("{error:?}")}),
+                );
+                return;
+            }
+            Err(error) => {
+                return self.fail_deepseek(
+                    &id,
+                    &source,
+                    &journal,
+                    &pending,
+                    &call,
+                    protocol_error(error),
+                );
+            }
+        };
+        match envelope {
+            ModelEnvelope::Final { output } => {
+                let mut completed = journal;
+                completed.insert(
+                    call.key.clone(),
+                    JournalValue::Ok {
+                        ok: true,
+                        value: output,
+                    },
+                );
+                self.persist_deepseek(
+                    &id,
+                    &call.key,
+                    &session_ref,
+                    &state,
+                    "completed",
+                    None,
+                    json!({"event":"final"}),
+                );
+                self.spawn_advance(id, source, completed);
+            }
+            ModelEnvelope::ToolCalls { calls } => {
+                let plan = loop_.plan(&mut state, calls, &format!("workflow:{id}:{}", call.key));
+                // Pending mutation keys are durable before any effect starts.
+                self.persist_deepseek(
+                    &id,
+                    &call.key,
+                    &session_ref,
+                    &state,
+                    "executing",
+                    None,
+                    json!({"event":"tool_plan"}),
+                );
+                let results = match self
+                    .execute_deepseek_plan(&id, &call, &mut state, plan)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                    }
+                };
+                let prompt =
+                    serde_json::to_string(&json!({"type":"tool_results","results":results}))
+                        .unwrap_or_default();
+                self.persist_deepseek(
+                    &id,
+                    &call.key,
+                    &session_ref,
+                    &state,
+                    "ready",
+                    Some(&prompt),
+                    json!({"event":"tool_results","count":results.len()}),
+                );
+            }
+        }
+    }
+
+    async fn create_deepseek_session(
+        &self,
+        id: &str,
+        call: &PendingCall,
+    ) -> Result<String, String> {
+        let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
+        let (port, instance_ref): (Arc<dyn ApplicationPort>, String) =
+            if let Some(fleet) = FLEET.get() {
+                let result = fleet
+                    .call(
+                        &host.identity,
+                        catalog::Request::Discover(catalog::Discover::Instances { node_ref: None }),
+                    )
+                    .await
+                    .ok_or("instance discovery unavailable")?;
+                let content = result.structured_content.unwrap_or(Value::Null);
+                let instance = content["instances"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["harness"] == "deepseek" && row.get("error").is_none())
+                    .and_then(|row| {
+                        row["instance_ref"]
+                            .as_str()
+                            .or_else(|| row["instanceRef"].as_str())
+                    })
+                    .ok_or("no available DeepSeek browser instance")?
+                    .to_owned();
+                (Arc::clone(fleet), instance)
+            } else {
+                (Arc::clone(&host.create), host.instance_ref.clone())
+            };
+        let result = port
+            .call(
+                &host.identity,
+                catalog::Request::Create(catalog::Create::Named {
+                    instance_ref,
+                    name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
+                    cwd: host.cwd.clone(),
+                    model: None,
+                    reasoning_effort: None,
+                    service_tier: None,
+                }),
+            )
+            .await
+            .ok_or("DeepSeek session creation unavailable")?;
+        if result.is_error == Some(true) {
+            return Err(format!(
+                "DeepSeek session creation failed: {:?}",
+                result.structured_content
+            ));
+        }
+        session_ref_from_create_content(&result.structured_content.unwrap_or(Value::Null))
+            .map(|value| value.0)
+            .ok_or("DeepSeek session creation returned no session_ref".into())
+    }
+
+    async fn send_deepseek(
+        &self,
+        id: &str,
+        call: &PendingCall,
+        session_ref: &str,
+        prompt: &str,
+        round: u16,
+    ) -> Result<(), String> {
+        let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
+        let port = FLEET
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&host.deliver));
+        let sent_at = unix_ms();
+        let request_key = format!("workflow:{id}:{}:deepseek-round-{round}", call.key);
+        let result = port
+            .call(
+                &host.identity,
+                catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
+                    session_ref: session_ref.to_owned(),
+                    message: prompt.to_owned(),
+                    attachments: None,
+                    mode: catalog::DeliveryMode::Start,
+                    request_key,
+                    sender: None,
+                }),
+            )
+            .await
+            .ok_or("DeepSeek delivery unavailable")?;
+        if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
+            return Err(format!(
+                "DeepSeek delivery failed: {:?}",
+                result.structured_content
+            ));
+        }
+        let state = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.result)
+            .and_then(|result| {
+                serde_json::from_value(result["dispatch"][&call.key]["tool_loop_state"].clone())
+                    .ok()
+            })
+            .unwrap_or_default();
+        self.persist_deepseek(id, &call.key, session_ref, &state, "awaiting", None, json!({"event":"prompt_sent","round":round,"request_key":format!("workflow:{id}:{}:deepseek-round-{round}", call.key),"sent_at":sent_at}));
+        let _ = self.jobs.update(id, |job| {
+            if let Some(result) = job.result.as_mut() {
+                result["dispatch"][&call.key]["sent_at"] = json!(sent_at);
+            }
+        });
+        Ok(())
+    }
+
+    async fn read_deepseek_answer(
+        &self,
+        session_ref: &str,
+        since: u64,
+    ) -> Result<Option<String>, String> {
+        let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
+        if let Some(fleet) = FLEET.get() {
+            let status = fleet
+                .call(
+                    &host.identity,
+                    catalog::Request::Session(catalog::Session::Status {
+                        session_ref: session_ref.to_owned(),
+                    }),
+                )
+                .await
+                .and_then(|r| r.structured_content)
+                .unwrap_or(Value::Null);
+            let messages = fleet
+                .call(
+                    &host.identity,
+                    catalog::Request::Session(catalog::Session::Messages {
+                        session_ref: session_ref.to_owned(),
+                        cursor: None,
+                    }),
+                )
+                .await
+                .and_then(|r| r.structured_content)
+                .unwrap_or(Value::Null);
+            remote_answer(&status, &messages, since)
+        } else {
+            host.reader.completion(session_ref)
+        }
+    }
+
+    async fn execute_deepseek_plan(
+        &self,
+        id: &str,
+        parent: &PendingCall,
+        state: &mut ToolLoopState,
+        plan: Vec<ExecutionStep>,
+    ) -> Result<Vec<Value>, String> {
+        let mut results = Vec::new();
+        for step in plan {
+            match step {
+                ExecutionStep::ReadBatch { calls } => {
+                    let mut set = JoinSet::new();
+                    for call in calls {
+                        let app = self.clone_for_task();
+                        set.spawn(async move {
+                            let id = call.id.clone();
+                            (id, app.execute_deepseek_tool(&call, None).await)
+                        });
+                    }
+                    while let Some(joined) = set.join_next().await {
+                        let (call_id, result) = joined.map_err(|error| error.to_string())?;
+                        results.push(tool_result(call_id, result));
+                    }
+                }
+                ExecutionStep::Mutation { call, request_key } => {
+                    let outcome = self.execute_deepseek_tool(&call, Some(&request_key)).await;
+                    let mutation = match &outcome {
+                        Ok(_) => MutationOutcome::Accepted,
+                        Err(error) if error.to_ascii_lowercase().contains("unknown") => {
+                            MutationOutcome::Unknown
+                        }
+                        Err(_) => MutationOutcome::Rejected,
+                    };
+                    state
+                        .mutations
+                        .insert(request_key.clone(), mutation.clone());
+                    let session_ref = self
+                        .jobs
+                        .get(id)
+                        .ok()
+                        .flatten()
+                        .and_then(|job| job.result)
+                        .and_then(|r| {
+                            r["dispatch"][&parent.key]["session_ref"]
+                                .as_str()
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    self.persist_deepseek(
+                        id,
+                        &parent.key,
+                        &session_ref,
+                        state,
+                        if mutation == MutationOutcome::Unknown {
+                            "reconcile"
+                        } else {
+                            "executing"
+                        },
+                        None,
+                        json!({"event":"mutation","request_key":request_key,"outcome":mutation}),
+                    );
+                    if mutation == MutationOutcome::Unknown {
+                        return Err(
+                            "DeepSeek mutation outcome is UNKNOWN; automatic replay refused".into(),
+                        );
+                    }
+                    results.push(tool_result(call.id, outcome));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    async fn execute_deepseek_tool(
+        &self,
+        call: &ToolCall,
+        request_key: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut args = call.arguments.clone();
+        if let (Some(key), Some(object)) = (request_key, args.as_object_mut()) {
+            object.entry("requestKey").or_insert_with(|| json!(key));
+        }
+        self.execute_immediate(&PendingCall {
+            key: request_key.unwrap_or(&call.id).to_owned(),
+            kind: call.tool.clone(),
+            args,
+        })
+        .await
+    }
+
+    fn persist_deepseek(
+        &self,
+        id: &str,
+        key: &str,
+        session_ref: &str,
+        state: &ToolLoopState,
+        stage: &str,
+        next_prompt: Option<&str>,
+        audit: Value,
+    ) {
+        let _ = self.jobs.update(id, |job| {
+            let mut result = job.result.clone().unwrap_or_else(|| json!({}));
+            let slot = &mut result["dispatch"][key];
+            slot["session_ref"] = json!(session_ref);
+            slot["tool_loop_state"] = json!(state);
+            slot["stage"] = json!(stage);
+            if let Some(prompt) = next_prompt {
+                slot["next_prompt"] = json!(prompt);
+            }
+            if !slot["audit"].is_array() {
+                slot["audit"] = json!([]);
+            }
+            slot["audit"].as_array_mut().expect("array").push(audit);
+            result["source"] = job
+                .metadata
+                .as_ref()
+                .and_then(|m| m["source"].as_str())
+                .map_or(Value::Null, |s| json!(s));
+            job.result = Some(result);
+            job.state = JobState::Waiting;
+            job.status_message = Some(format!("DeepSeek tool loop: {stage}"));
+        });
+    }
+
+    fn fail_deepseek(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        pending: &[PendingCall],
+        call: &PendingCall,
+        error: String,
+    ) {
+        let mut failed = journal.clone();
+        failed.insert(
+            call.key.clone(),
+            JournalValue::Err {
+                ok: false,
+                error: error.clone(),
+            },
+        );
+        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+        eprintln!("[workflow {id} {}] {error}", call.key);
+        let _ = pending;
+    }
+}
+
+fn tool_result(call_id: String, result: Result<Value, String>) -> Value {
+    match result {
+        Ok(value) => json!({"id":call_id,"ok":true,"value":value}),
+        Err(error) => json!({"id":call_id,"ok":false,"error":error}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
+    use crate::mcp::catalog::Request;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeBrowser {
+        sends: Arc<AtomicUsize>,
+        sessions: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ApplicationPort for FakeBrowser {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    Request::Create(_) => Some(CallToolResult::structured(
+                        json!({"session_ref":"deepseek:test","address":{"native_session_id":"deepseek-native"}}),
+                    )),
+                    Request::Deliver(catalog::Deliver::Session { session_ref, .. }) => {
+                        self.sessions.lock().unwrap().push(session_ref);
+                        self.sends.fetch_add(1, Ordering::SeqCst);
+                        Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                    }
+                    _ => None,
+                }
+            })
+        }
+    }
+
+    struct FakeAnswers {
+        sends: Arc<AtomicUsize>,
+        path: String,
+    }
+    impl WorkflowCompletionReader for FakeAnswers {
+        fn completion(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(match self.sends.load(Ordering::SeqCst) {
+                1 => Some(json!({"type":"tool_calls","calls":[
+                    {"id":"a","tool":"git","arguments":{"op":"branches","path":self.path}},
+                    {"id":"b","tool":"git","arguments":{"op":"branches","path":self.path}},
+                    {"id":"c","tool":"callback","arguments":{"sessionId":"safe","text":"one effect"}}
+                ]}).to_string()),
+                n if n >= 2 => Some(r#"{"type":"final","output":{"done":true}}"#.into()),
+                _ => None,
+            })
+        }
+    }
+
+    struct FakeCallback(Arc<AtomicUsize>);
+    impl WorkflowCallback for FakeCallback {
+        fn send(&self, _: &str, _: &str, _: &str) -> Result<Value, String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({"delivered":true}))
+        }
+    }
+
+    fn identity() -> ConnectionIdentity {
+        ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("owner".into()),
+            }),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn fake_browser_resumes_one_chat_batches_reads_and_runs_one_mutation() {
+        let directory = tempfile::tempdir().unwrap();
+        std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        std::fs::write(directory.path().join("README"), "test").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "test",
+            ])
+            .current_dir(directory.path())
+            .output()
+            .unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let browser: Arc<dyn ApplicationPort> = Arc::new(FakeBrowser {
+            sends: Arc::clone(&sends),
+            sessions: Arc::clone(&sessions),
+        });
+        let database = directory.path().join("owner.db");
+        let make = || {
+            Arc::new(
+                WorkflowApplication::open(&database)
+                    .unwrap()
+                    .with_host(WorkflowHost {
+                        identity: identity(),
+                        create: Arc::clone(&browser),
+                        create_resolver: None,
+                        deliver: Arc::clone(&browser),
+                        mcp: None,
+                        callback: Some(Arc::new(FakeCallback(Arc::clone(&callbacks)))),
+                        reader: Arc::new(FakeAnswers {
+                            sends: Arc::clone(&sends),
+                            path: directory.path().to_string_lossy().into_owned(),
+                        }),
+                        instance_ref: "deepseek-test".into(),
+                        cwd: directory.path().to_string_lossy().into_owned(),
+                        reads: OnceLock::new(),
+                    }),
+            )
+        };
+        let options = json!({
+            "tools": [
+                {"name":"git","effect":"read","inputSchema":{"type":"object","required":["op","path"],"properties":{"op":{"const":"branches"},"path":{"const":directory.path().to_string_lossy()}},"additionalProperties":false}},
+                {"name":"callback","effect":"write","inputSchema":{"type":"object","required":["sessionId","text"],"properties":{"sessionId":{"type":"string"},"text":{"type":"string"}},"additionalProperties":false}}
+            ],
+            "finalSchema":{"type":"object","required":["done"],"properties":{"done":{"const":true}},"additionalProperties":false}
+        });
+        let source = format!(
+            "export default async function main() {{ return await agent(\"deepseek\").ask(\"prove tools\", JSON.parse({:?})); }}",
+            options.to_string()
+        );
+        let first = make();
+        let job = first
+            .start_run("deepseek-ci".into(), source, Value::Null)
+            .unwrap();
+        for _ in 0..200 {
+            first.tick();
+            if sends.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+        for _ in 0..200 {
+            if first.inflight.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(first.inflight.lock().unwrap().is_empty());
+        drop(first); // restart after the accepted first browser delivery
+        let resumed = make();
+        for _ in 0..400 {
+            resumed.tick();
+            if resumed
+                .jobs
+                .get(&job.id)
+                .unwrap()
+                .is_some_and(|job| job.state.terminal())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let done = resumed.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!({"done":true})));
+        assert_eq!(callbacks.load(Ordering::SeqCst), 1);
+        assert_eq!(sends.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            sessions.lock().unwrap().as_slice(),
+            ["deepseek:test", "deepseek:test"]
+        );
+    }
+}

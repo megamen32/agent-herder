@@ -172,7 +172,7 @@ fn registration_harness(kind: &str) -> bool {
     extra_harness_kind(kind)
         || matches!(
             kind,
-            "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "zai"
+            "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "deepseek" | "zai"
         )
 }
 

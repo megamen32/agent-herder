@@ -20,6 +20,7 @@ pub mod adapters {
         mod recovery_quota;
     }
     pub mod chatgpt;
+    pub mod deepseek;
     pub mod zai;
     pub mod zcode {
         pub mod app_server;
@@ -94,6 +95,7 @@ pub mod error;
 pub mod search;
 pub mod store;
 pub mod workflows;
+pub mod deepseek_workflow;
 
 pub mod ownership {
     pub mod migration_hold;

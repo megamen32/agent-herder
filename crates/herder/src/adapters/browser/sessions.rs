@@ -32,7 +32,7 @@ impl Provider {
             return Ok(SessionId::Draft(format!("draft:{suffix}")));
         }
         let route = match self {
-            Self::ChatGpt => native,
+            Self::ChatGpt | Self::DeepSeek => native,
             Self::Zai => native
                 .strip_prefix("route%3A")
                 .or_else(|| native.strip_prefix("route:"))
@@ -48,6 +48,7 @@ impl Provider {
     fn public_route(self, remote: &str) -> String {
         match self {
             Self::ChatGpt => format!("chatgpt::{remote}"),
+            Self::DeepSeek => format!("deepseek::{remote}"),
             Self::Zai => format!("zai::route%3A{remote}"),
         }
     }
@@ -225,7 +226,8 @@ fn session(
     let mut meta =
         json!({"pendingRemoteCreation":remote.is_none(),"browserProvider":config.provider.name()});
     if let Some(route) = remote {
-        meta["sourceRoute"] = json!(format!("{}/c/{route}", config.provider.origin()));
+        let path = if matches!(config.provider, Provider::DeepSeek) { format!("/a/chat/s/{route}") } else { format!("/c/{route}") };
+        meta["sourceRoute"] = json!(format!("{}{path}", config.provider.origin()));
     }
     json!({"id":id,"harness":config.provider.name(),"title":title,"cwd":config.cwd,
         "hostId":config.identity.node_id,"status":status,"needsPermission":false,
@@ -422,10 +424,14 @@ impl Sessions {
         limit: usize,
     ) -> Result<Value, RpcError> {
         match config.provider.parse_id(id)? {
-            SessionId::Remote(remote) => self.anchor.messages(remote, id, limit).await,
+            SessionId::Remote(remote) => {
+                if let Some((route, page)) = &mut self.writer && route == remote { return page.messages(remote, id, limit).await; }
+                self.anchor.messages(remote, id, limit).await
+            }
             SessionId::Draft(key) => {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 if let Some(remote) = &draft.remote_id {
+                    if let Some((route, page)) = &mut self.writer && route == remote { return page.messages(remote, id, limit).await; }
                     return self.anchor.messages(remote, id, limit).await;
                 }
                 self.anchor.verify_scope(config).await?;
@@ -505,6 +511,7 @@ impl Sessions {
                         .await
                         .map_err(RpcError::from),
                     Page::ChatGpt(_) => unreachable!(),
+                    Page::DeepSeek(_) => unreachable!(),
                 };
                 page.release().await;
                 let Some((remote, message)) = submission? else {
@@ -661,10 +668,9 @@ impl Sessions {
         if let Some((route, page)) = self.writer.as_mut()
             && route == remote
             && page.target() == target
+            && page.on_route(config.provider, remote).await?
         {
-            if page.on_route(config.provider, remote).await? {
-                return page.messages(remote, id, 200).await;
-            }
+            return page.messages(remote, id, 200).await;
         }
         let mut page = Page::attach(config, target).await?;
         let result = match page.on_route(config.provider, remote).await {
@@ -837,6 +843,8 @@ impl Sessions {
                 })
                 .await
             }
+            Page::DeepSeek(page) if files.is_empty() => page.submit_message(None, text).await,
+            Page::DeepSeek(_) => Err(BeforeSend),
             page @ Page::ChatGpt(_) => {
                 page.submit_first(text, files, input, |boundary, ticket| {
                     self.drafts
