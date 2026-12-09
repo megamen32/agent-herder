@@ -697,7 +697,14 @@ if (diagnostics.length) {
   process.stderr.write(ts.formatDiagnostics(diagnostics, host));
   process.exit(2);
 }
-const runnable = source
+const parsed = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.ES2020, true, ts.ScriptKind.TS);
+const limitsDeclaration = parsed.statements.find(s => ts.isVariableStatement(s)
+  && s.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
+  && s.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'limits'));
+const instrumented = limitsDeclaration
+  ? source.slice(0, limitsDeclaration.end) + '\nif (limits && Number.isSafeInteger(limits.cpuMs) && limits.cpuMs >= 0) __setCpuLimit(limits.cpuMs);\n' + source.slice(limitsDeclaration.end)
+  : source;
+const runnable = instrumented
   .replace(/export\s+default\s+/g, 'globalThis.main = ')
   .replace(/export\s+(?=(const|let|var|function|class)\b)/g, '');
 process.stdout.write(ts.transpileModule(runnable, {
@@ -7181,6 +7188,15 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
         let job = application.start_run("exported-budget".into(), "export const limits = { cpuMs: 30 }; export default async function main() { while (true) {} }".into(), Value::Null).unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+    }
+    #[tokio::test]
+    async fn exported_cpu_budget_interrupts_top_level_loop() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.start_run("exported-top-level-budget".into(), "export const limits = { cpuMs: 30 }; while (true) {} export default async function main() { return 1; }".into(), Value::Null).unwrap();
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
