@@ -9792,7 +9792,8 @@ mod tests {
             .jobs
             .update(&job.id, |job| {
                 job.state = JobState::Waiting;
-                job.result = Some(json!({"dispatch":{&call.key:dispatch}}));
+                job.result =
+                    Some(json!({"dispatch":{&call.key:dispatch}, "pending":[call], "journal":{}}));
             })
             .unwrap();
         let tmp = WorkflowApplication::workflow_jobs_path(&directory.path().join("owner.db"))
