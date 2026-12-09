@@ -3748,8 +3748,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             options: &herder::application::scoped_stop::CodexCreateOptions,
         ) -> Result<SessionAddress, SubmitError> {
             assert_eq!(options.cwd.as_deref(), Some("/work/approved-by-owner"));
-            assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
-            assert_eq!(options.service_tier.as_deref(), Some("normal"));
+            assert_eq!(options.reasoning_effort, None);
+            assert_eq!(options.service_tier, None);
             self.create_root_bounded(key, prompt)
         }
         fn create_root_bounded(
@@ -3969,9 +3969,11 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
             let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
+            let args = json!({"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":args}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
+            // Task support changes the reply envelope, not admission or the request key.
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":args}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
@@ -3979,16 +3981,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 no_tasks["result"]["structuredContent"].is_object(),
                 "{no_tasks}"
             );
-            assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
             let first = request(&mut w, &mut lines, create(1)).await;
-            if first["result"]["resultType"] == "complete" {
-                assert_eq!(
-                    first["result"]["structuredContent"]["code"], "outcome_unknown",
-                    "{first}"
-                );
-                job.abort();
-                continue;
-            }
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
             if scenario == "confirmed" {
@@ -4029,7 +4023,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                         )
                         .is_err()
                 );
-                assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
                 policy.0.store(true, Ordering::SeqCst);
             }
@@ -4075,6 +4069,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
 
             let third = request(&mut w, &mut lines, create(5)).await;
             assert_eq!(third["result"]["resultType"], "task", "{third}");
+            assert_eq!(third["result"]["taskId"], task, "{third}");
             if scenario == "not_sent" {
                 let id = third["result"]["taskId"].as_str().unwrap();
                 let projected=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":82,"method":"tasks/get","params":{"_meta":meta,"taskId":id}})).await;

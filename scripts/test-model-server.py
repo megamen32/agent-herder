@@ -153,14 +153,13 @@ def fixture_tool_call(request, scenario):
     if scenario == "tool-call":
         return "herder_test_tool", '{"value":"fixture"}'
     name = next((value for value in tool_names(request)
-                 if value == "create" or value.endswith("_create")),
+                 if value == "create" or value.endswith("_session_create")),
                 "herder_native_stdio_create")
-    arguments = json.dumps({
-        "action": "create",
-        "instance_ref": CREATE_INSTANCE,
-        "prompt": CREATE_PROMPT,
-        "request_key": CREATE_REQUEST_KEY,
-    }, separators=(",", ":"))
+    arguments = {"instance_ref": CREATE_INSTANCE, "prompt": CREATE_PROMPT,
+                 "request_key": CREATE_REQUEST_KEY}
+    if name == "create":
+        arguments["action"] = "create"
+    arguments = json.dumps(arguments, separators=(",", ":"))
     return name, arguments
 
 

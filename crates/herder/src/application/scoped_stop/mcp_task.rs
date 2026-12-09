@@ -21,16 +21,34 @@ impl ScopedAuthority {
         grants: &[Grant],
         task_id: &str,
     ) -> Result<Option<GetTaskResult>, GateError> {
+        let reader = self.read_snapshot()?;
+        let projection =
+            self.project_delivery_task(reader.connection(), identity, grants, task_id, false);
+        drop(reader);
+        if matches!(projection, Err(GateError::Busy)) {
+            let (_gate, writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
+            self.project_delivery_task(writer.connection(), identity, grants, task_id, true)
+        } else {
+            projection
+        }
+    }
+
+    fn project_delivery_task(
+        &self,
+        connection: &rusqlite::Connection,
+        identity: &ConnectionIdentity,
+        grants: &[Grant],
+        task_id: &str,
+        can_finalize: bool,
+    ) -> Result<Option<GetTaskResult>, GateError> {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(GateError::Invalid);
         };
         if task_id.is_empty() {
             return Err(GateError::Invalid);
         }
-        let (_gate, mut writer) = self.lock_bounded(std::time::Duration::from_secs(5))?;
-        let tx = writer
-            .connection_mut()
-            .transaction()
+        let tx = connection
+            .unchecked_transaction()
             .map_err(|_| GateError::Store)?;
         let row:Option<(String,String,String,String,String,String,String,Option<String>,String,String,String)>=tx.query_row(
             "SELECT i.intent_id,i.target,i.request_key,i.state,t.status,t.created_at,t.updated_at,t.result_json,b.node_ref,b.instance_id,b.native_session_id FROM tasks t JOIN intents i ON i.task_id=t.task_id JOIN session_bindings b ON b.session_ref=i.target JOIN humanstop_sessions s ON s.session_ref=b.session_ref WHERE t.task_id=?1 AND t.principal=?2 AND i.principal=?2 AND s.authority_generation=?3 AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",
@@ -140,6 +158,11 @@ impl ScopedAuthority {
                 _ => return Err(GateError::Store),
             };
             if let Some(mut result) = terminal {
+                if !can_finalize {
+                    // Reopen under the writer gate and recheck the complete
+                    // receipt projection before persisting a transition.
+                    return Err(GateError::Busy);
+                }
                 if let (Some(decision), Some(mut body)) =
                     (&decision, result.structured_content.clone())
                 {

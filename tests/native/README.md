@@ -29,7 +29,7 @@ tests/native/opencode_mcp_create_stand.py. Its project config registers the
 Rust herder_native_stdio server with codemode:false, so the fake model must
 receive and call herder_native_stdio_create. The stand then proves the
 durable create receipt, native prompt readback after restarting the owner
-process, exact native ses_ session readback, same-key no-replay, and changed-payload conflict. The fake model must
+process, same-key no-replay, and changed-payload conflict. The fake model must
 receive the namespaced Herder tool and emit exactly one such call; OpenCode may
 make additional harmless model rounds after the tool result, so the stand
 requires at least the tool round plus one final model round.

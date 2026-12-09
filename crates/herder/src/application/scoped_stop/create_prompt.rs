@@ -66,11 +66,16 @@ fn grant_diagnostic(code: &'static str) -> Diagnostic {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreatePromptOutcome {
     CreateUnknown,
     CreateDefinitelyNotSent,
     CreatePending,
+    CreateQueued,
+    CreateQueueFailed {
+        code: &'static str,
+        effect: &'static str,
+    },
     Conflict,
     /// Create succeeded; delivery may have happened or may be blocked.
     DeliveryUnknownOrBlocked {
@@ -308,11 +313,11 @@ where
     let mut effective_grants = grants.to_vec();
     if let Ok(Some(grant)) = &new_grant
         && grant.principal == principal.id
-            && grant.action == Action::Write
-            && grant.resource == PrivateResource::Session(session.clone())
-        {
-            effective_grants.push(grant.clone());
-        }
+        && grant.action == Action::Write
+        && grant.resource == PrivateResource::Session(session.clone())
+    {
+        effective_grants.push(grant.clone());
+    }
     if new_grant.is_err()
         || identity
             .authorize(
@@ -325,7 +330,7 @@ where
         // A prior attempt under the same key may already have reached native;
         // never turn that uncertainty into a fresh no-effect claim.
         let exists = (|| -> Result<bool, GateError> {
-            let (_gate, writer) = authority.lock()?;
+            let writer = authority.read_snapshot()?;
             writer.connection().query_row("SELECT EXISTS(SELECT 1 FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3)",rusqlite::params![principal.id.0,session.0,delivery_key],|r|r.get(0)).map_err(|_|GateError::Store)
         })();
         return Ok(if matches!(exists, Ok(false)) {
@@ -359,7 +364,7 @@ where
             },
             payload,
         );
-        let (_guard, writer) = authority.lock()?;
+        let writer = authority.read_snapshot()?;
         let row:Option<(String,String,String,Option<String>,String,Option<String>)> = writer.connection().query_row(
             "SELECT i.intent_id,i.payload_hash,i.state,i.native_receipt,t.status,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3",
             rusqlite::params![principal.id.0,session.0,delivery_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))
@@ -413,16 +418,18 @@ where
                 }));
             }
         }
-        if state == "unknown" && raw_receipt.is_none()
+        if state == "unknown"
+            && raw_receipt.is_none()
             && let Some(diagnostic) = stored_browser_send_diagnostic(
                 raw_diagnostic.as_deref(),
                 task_status == "completed",
-            ) {
-                return Ok(Some(CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
-                    session: session.clone(),
-                    diagnostic,
-                }));
-            }
+            )
+        {
+            return Ok(Some(CreatePromptOutcome::DeliveryBrowserOutcomeUnknown {
+                session: session.clone(),
+                diagnostic,
+            }));
+        }
         Ok(Some(CreatePromptOutcome::DeliveryUnknownOrBlocked {
             session: session.clone(),
         }))

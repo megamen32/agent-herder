@@ -26,6 +26,10 @@ struct Record {
     root_intent_id: Option<String>,
     #[serde(default)]
     payload_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    queue_process: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    queued_payload_bound: bool,
 }
 fn result(value: Value, is_error: bool) -> Result<Value, GateError> {
     serde_json::to_value(if is_error {
@@ -124,6 +128,52 @@ fn linked_delivery(
     Ok(exact.then_some(child))
 }
 
+fn recover_root_session(
+    connection: &Connection,
+    principal: &PrincipalId,
+    record: &Record,
+    generation: &str,
+) -> Result<Option<String>, GateError> {
+    let (Some(intent), Some(payload)) = (&record.root_intent_id, &record.payload_hash) else {
+        return Ok(None);
+    };
+    let target = serde_json::to_string(&record.instance).map_err(|_| GateError::Store)?;
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT request_key,native_receipt FROM intents WHERE intent_id=?1 AND principal=?2 AND target=?3
+         AND payload_hash=?4 AND state IN ('admitted','confirmed') AND native_receipt IS NOT NULL",
+            params![intent, principal.0, target, payload],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| GateError::Store)?;
+    let Some((request_key, raw)) = row else {
+        return Ok(None);
+    };
+    let receipt: super::create_recovery::Receipt =
+        serde_json::from_str(&raw).map_err(|_| GateError::Store)?;
+    if receipt.version != 1
+        || receipt.instance != record.instance
+        || receipt.request_key != request_key
+        || request_key.is_empty()
+        || receipt.parent_ref.is_some()
+    {
+        return Ok(None);
+    }
+    let valid: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_bindings b JOIN humanstop_sessions s ON s.session_ref=b.session_ref
+         JOIN lineage l ON l.session_ref=b.session_ref WHERE b.session_ref=?1 AND b.node_ref=?2
+         AND b.instance_id=?3 AND b.native_session_id=?4 AND s.authority_generation=?5
+          AND l.creator_ref=?6 AND l.parent_ref IS NULL
+          AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=b.session_ref AND scope_ref='global')
+          AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=b.session_ref AND scope_ref='session:'||b.session_ref))",
+        params![receipt.session_ref, record.instance.node.0, record.instance.instance_id,
+            receipt.native_session_id, generation, principal.0],
+        |row| row.get(0),
+    ).map_err(|_| GateError::Store)?;
+    Ok(valid.then_some(receipt.session_ref))
+}
+
 fn confirmed_child_matches(
     connection: &Connection,
     principal: &PrincipalId,
@@ -172,6 +222,15 @@ fn random_task_id() -> Result<String, GateError> {
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     ))
 }
+
+fn queue_process() -> Result<&'static str, GateError> {
+    static PROCESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(id) = PROCESS.get() {
+        return Ok(id);
+    }
+    let id = random_task_id()?;
+    Ok(PROCESS.get_or_init(|| id))
+}
 impl ScopedAuthority {
     /// Record the result before returning its handle to the caller. An error
     /// after native activity remains UNKNOWN; never retry native work here.
@@ -182,6 +241,7 @@ impl ScopedAuthority {
         instance: &InstanceRef,
         delivery_task: &str,
         root_intent_id: &str,
+        request_key: &str,
         specification: SendPayload<'_>,
         options: &super::CodexCreateOptions,
         outcome: CreatePromptOutcome,
@@ -197,9 +257,17 @@ impl ScopedAuthority {
                 Action::Write,
             )
             .map_err(|_| GateError::Invalid)?;
-        let payload_hash = options.payload_hash(instance, specification);
+        let queuing = outcome == CreatePromptOutcome::CreateQueued;
         let (status, session, child, body) = match outcome {
-            CreatePromptOutcome::CreatePending => ("working", None, None, None),
+            CreatePromptOutcome::CreatePending | CreatePromptOutcome::CreateQueued => {
+                ("working", None, None, None)
+            }
+            CreatePromptOutcome::CreateQueueFailed { code, effect } => (
+                "completed",
+                None,
+                None,
+                Some(result(json!({"code":code,"effect":effect}), true)?),
+            ),
             CreatePromptOutcome::CreateUnknown => (
                 "completed",
                 None,
@@ -218,15 +286,7 @@ impl ScopedAuthority {
                     true,
                 )?),
             ),
-            CreatePromptOutcome::Conflict => (
-                "completed",
-                None,
-                None,
-                Some(result(
-                    json!({"code":"idempotency_conflict","effect":"unknown"}),
-                    true,
-                )?),
-            ),
+            CreatePromptOutcome::Conflict => return Err(GateError::IdempotencyConflict),
             CreatePromptOutcome::DeliveryUnknownOrBlocked { session } => {
                 let s = session.0;
                 (
@@ -300,6 +360,29 @@ impl ScopedAuthority {
                 None,
             ),
         };
+        let payload_hash = options.payload_hash(instance, specification);
+        let (_gate, writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
+        let db = writer.connection();
+        let bound = super::create_recovery::queued_create_payload(
+            db,
+            &principal.id,
+            instance,
+            request_key,
+        )?;
+        let queue_process = if queuing {
+            let native_payload: Option<String> = db.query_row(
+                "SELECT payload_hash FROM intents WHERE principal=?1 AND target=?2 AND request_key=?3",
+                params![principal.id.0, target, request_key], |r| r.get(0),
+            ).optional().map_err(|_| GateError::Store)?;
+            if bound.as_ref().is_some_and(|p| p != &payload_hash)
+                || native_payload.is_some_and(|p| p != payload_hash)
+            {
+                return Err(GateError::IdempotencyConflict);
+            }
+            Some(queue_process()?.to_owned())
+        } else {
+            None
+        };
         let record = Record {
             kind: "fresh_create_prompt_v1".into(),
             instance: instance.clone(),
@@ -307,11 +390,12 @@ impl ScopedAuthority {
             delivery_task: child,
             result: body,
             root_intent_id: Some(root_intent_id.into()),
+            queued_payload_bound: queue_process.is_some() || bound.as_ref() == Some(&payload_hash),
             payload_hash: Some(payload_hash),
+            queue_process,
         };
         let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
         let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
-        let (_gate, writer) = self.lock()?;
         // Check and publish under the same gate: concurrent replays of the
         // same root and payload must keep one aggregate task handle.
         let existing: Option<String> = writer.connection().query_row(
@@ -327,6 +411,10 @@ impl ScopedAuthority {
                  WHERE task_id=?1 AND principal=?2 AND result_json<>?5
                    AND json_extract(result_json,'$.session_ref') IS NULL
                    AND ((status='working' AND json_extract(result_json,'$.result') IS NULL)
+                      OR (status='completed' AND json_extract(result_json,'$.result.structuredContent.effect')='none'
+                        AND json_extract(result_json,'$.result.structuredContent.code') IN ('model_catalog_unavailable','unsupported_model'))
+                      OR (status='completed' AND json_extract(result_json,'$.result.structuredContent.effect')='unknown'
+                        AND json_extract(result_json,'$.result.structuredContent.code')='create_outcome_unknown')
                      OR (status='completed' AND json_extract(result_json,'$.result.structuredContent.create.effect')='unknown'
                        AND (?3<>'working' OR json_extract(?5,'$.session_ref') IS NOT NULL OR EXISTS(
                          SELECT 1 FROM intents WHERE intent_id=?6 AND principal=?2 AND state IN ('prepared','dispatching')))))",
@@ -359,7 +447,11 @@ impl ScopedAuthority {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(GateError::Invalid);
         };
-        let (_gate, writer) = self.lock()?;
+        let writer = self.read_snapshot()?;
+        writer
+            .connection()
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(|_| GateError::Store)?;
         let row:Option<(String,String,String,String)>=writer.connection().query_row("SELECT status,created_at,updated_at,result_json FROM tasks WHERE task_id=?1 AND principal=?2",params![id,principal.id.0],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|_|GateError::Store)?;
         let Some((status, created, updated, raw)) = row else {
             return Ok(None);
@@ -370,6 +462,14 @@ impl ScopedAuthority {
         };
         if record.kind != "fresh_create_prompt_v1" {
             return Ok(None);
+        }
+        if record.session_ref.is_none() {
+            record.session_ref = recover_root_session(
+                writer.connection(),
+                &principal.id,
+                &record,
+                &self.generation,
+            )?;
         }
         let target = serde_json::to_string(&record.instance).map_err(|_| GateError::Store)?;
         identity
@@ -420,6 +520,29 @@ impl ScopedAuthority {
         } else {
             record.delivery_task.clone()
         };
+        if status == "working"
+            && let Some(process) = record.queue_process.as_deref()
+            && process != queue_process()?
+            && child.is_none()
+        {
+            let started: bool = writer.connection().query_row(
+                "SELECT EXISTS(SELECT 1 FROM intents WHERE intent_id=?1 AND principal=?2 AND target=?3)",
+                params![record.root_intent_id, principal.id.0, target],
+                |row| row.get(0),
+            ).map_err(|_| GateError::Store)?;
+            let (code, effect) = if started {
+                ("create_outcome_unknown", "unknown")
+            } else {
+                ("create_queue_interrupted", "none")
+            };
+            let body = result(json!({"code":code,"effect":effect}), true)?;
+            return Ok(Some(GetTaskResult::new(DetailedTask::new(
+                Task::new(id, TaskStatus::Completed, created, updated),
+                TaskPayload::Completed {
+                    result: body.as_object().cloned().ok_or(GateError::Store)?,
+                },
+            ))));
+        }
         // Read while the ledger is open: what will happen to the notification.
         let callback = record.session_ref.as_deref().and_then(|child| {
             crate::application::completion::callback_descriptor(
@@ -430,18 +553,17 @@ impl ScopedAuthority {
         });
         let session = record.session_ref.clone();
         drop(writer);
-        drop(_gate);
         let mut child_grants = grants.to_vec();
         if let (Some(policy), Some(session_ref)) = (policy, session.as_ref()) {
             let exact = crate::domain::address::SessionRef(session_ref.clone());
             if let Ok(Some(grant)) =
                 policy.session_read_grant(&principal.id, &record.instance, &exact)
                 && grant.principal == principal.id
-                    && grant.action == Action::Read
-                    && grant.resource == PrivateResource::Session(exact)
-                {
-                    child_grants.push(grant);
-                }
+                && grant.action == Action::Read
+                && grant.resource == PrivateResource::Session(exact)
+            {
+                child_grants.push(grant);
+            }
         }
         if status == "completed" {
             if child.is_some() || record.delivery_task.is_some() {
@@ -458,55 +580,58 @@ impl ScopedAuthority {
             let mut visible = record.result.clone().ok_or(GateError::Store)?;
             if prompt_unknown(&record)
                 && let (Some(child), Some(session)) = (child.as_ref(), session.as_ref())
-                    && let Ok(Some(delivery)) =
-                        self.get_delivery_task(identity, &child_grants, child)
-                        && let TaskPayload::Completed {
-                            result: child_result,
-                        } = delivery.task.payload
-                        {
-                            let expected = Value::Object(child_result);
-                            if expected
-                                .pointer("/structuredContent/outcome")
-                                .and_then(Value::as_str)
-                                == Some("confirmed")
-                                && expected.get("isError").and_then(Value::as_bool) != Some(true)
-                            {
-                                let (_guard, writer) = self.lock()?;
-                                let unchanged: bool = writer.connection().query_row(
+                && let Ok(Some(delivery)) = self.get_delivery_task(identity, &child_grants, child)
+                && let TaskPayload::Completed {
+                    result: child_result,
+                } = delivery.task.payload
+            {
+                let expected = Value::Object(child_result);
+                if expected
+                    .pointer("/structuredContent/outcome")
+                    .and_then(Value::as_str)
+                    == Some("confirmed")
+                    && expected.get("isError").and_then(Value::as_bool) != Some(true)
+                {
+                    let writer = self.read_snapshot()?;
+                    writer
+                        .connection()
+                        .execute_batch("BEGIN DEFERRED")
+                        .map_err(|_| GateError::Store)?;
+                    let unchanged: bool = writer.connection().query_row(
                                     "SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id=?1 AND principal=?2 AND status=?3 AND updated_at=?4 AND result_json=?5)",
                                     params![id, principal.id.0, status, updated, raw], |row| row.get(0),
                                 ).map_err(|_| GateError::Store)?;
-                                if !unchanged
-                                    || linked_delivery(
-                                        writer.connection(),
-                                        &principal.id,
-                                        &record,
-                                        &self.generation,
-                                    )?
-                                    .as_ref()
-                                        != Some(child)
-                                    || !confirmed_child_matches(
-                                        writer.connection(),
-                                        &principal.id,
-                                        child,
-                                        session,
-                                        &expected,
-                                    )?
-                                {
-                                    return Err(GateError::Store);
-                                }
-                                // This is a read projection. The completed original
-                                // parent error record stays byte-for-byte in storage.
-                                visible = result(
-                                    json!({
-                                        "create": {"effect":"confirmed", "session_ref":session},
-                                        "prompt": expected["structuredContent"],
-                                        "reconciliation": {"kind":"native_admission", "original_result_json":raw},
-                                    }),
-                                    false,
-                                )?;
-                            }
-                        }
+                    if !unchanged
+                        || linked_delivery(
+                            writer.connection(),
+                            &principal.id,
+                            &record,
+                            &self.generation,
+                        )?
+                        .as_ref()
+                            != Some(child)
+                        || !confirmed_child_matches(
+                            writer.connection(),
+                            &principal.id,
+                            child,
+                            session,
+                            &expected,
+                        )?
+                    {
+                        return Err(GateError::Store);
+                    }
+                    // This is a read projection. The completed original
+                    // parent error record stays byte-for-byte in storage.
+                    visible = result(
+                        json!({
+                            "create": {"effect":"confirmed", "session_ref":session},
+                            "prompt": expected["structuredContent"],
+                            "reconciliation": {"kind":"native_admission", "original_result_json":raw},
+                        }),
+                        false,
+                    )?;
+                }
+            }
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
             }
@@ -521,30 +646,30 @@ impl ScopedAuthority {
         }
         if let (Some(child), Some(session)) = (child, session)
             && let Ok(Some(d)) = self.get_delivery_task(identity, &child_grants, &child)
-                && let TaskPayload::Completed {
-                    result: child_result,
-                } = d.task.payload
-                {
-                    let is_error = child_result
-                        .get("isError")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let prompt = child_result
-                        .get("structuredContent")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"effect":"unknown"}));
-                    record.result = Some(result(
-                        json!({"create":{"effect":"confirmed","session_ref":session},"prompt":prompt}),
-                        is_error,
-                    )?);
-                    let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
-                    let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
-                    let (_guard, writer) = self.lock()?;
-                    writer.connection().execute("UPDATE tasks SET status='completed',result_json=?3,updated_at=?4 WHERE task_id=?1 AND principal=?2 AND status='working'",params![id,principal.id.0,raw,now]).map_err(|_|GateError::Store)?;
-                    drop(writer);
-                    drop(_guard);
-                    return self.get_create_task_with_policy(identity, grants, id, policy);
-                }
+            && let TaskPayload::Completed {
+                result: child_result,
+            } = d.task.payload
+        {
+            let is_error = child_result
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let prompt = child_result
+                .get("structuredContent")
+                .cloned()
+                .unwrap_or_else(|| json!({"effect":"unknown"}));
+            record.result = Some(result(
+                json!({"create":{"effect":"confirmed","session_ref":session},"prompt":prompt}),
+                is_error,
+            )?);
+            let raw = serde_json::to_string(&record).map_err(|_| GateError::Store)?;
+            let now = super::mcp_deliver::utc_now().map_err(|_| GateError::Unavailable)?;
+            let (_guard, writer) = self.lock()?;
+            writer.connection().execute("UPDATE tasks SET status='completed',result_json=?3,updated_at=?4 WHERE task_id=?1 AND principal=?2 AND status='working'",params![id,principal.id.0,raw,now]).map_err(|_|GateError::Store)?;
+            drop(writer);
+            drop(_guard);
+            return self.get_create_task_with_policy(identity, grants, id, policy);
+        }
         Ok(Some(GetTaskResult::new(DetailedTask::new(
             Task::new(id, TaskStatus::Working, created, updated),
             TaskPayload::Working,
@@ -646,7 +771,7 @@ impl ScopedAuthority {
         let Caller::Principal(principal) = identity.caller() else {
             return Err(GateError::Invalid);
         };
-        let (_guard, writer) = self.lock()?;
+        let writer = self.read_snapshot()?;
         let row: Option<(String, String)> = writer.connection().query_row(
             "SELECT status,result_json FROM tasks WHERE task_id=?1 AND principal=?2 AND status IN ('working','completed')",
             params![id, principal.id.0], |row| Ok((row.get(0)?, row.get(1)?)),

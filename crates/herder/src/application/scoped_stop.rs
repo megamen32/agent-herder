@@ -508,6 +508,16 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         }
         let payload = options.payload_hash(instance, specification);
+        if create_recovery::queued_create_payload(
+            writer.connection(),
+            &principal.id,
+            instance,
+            request.request_key,
+        )?
+        .is_some_and(|bound| bound != payload)
+        {
+            return Err(GateError::IdempotencyConflict);
+        }
         // Recovery of an existing exact request is observational. Quarantine
         // must prevent a fresh intent and native creation, never replay one.
         let existing: Option<String> = writer.connection().query_row(
