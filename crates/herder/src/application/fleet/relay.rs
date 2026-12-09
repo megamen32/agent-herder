@@ -159,6 +159,118 @@ pub struct Relay {
     next: AtomicU64,
 }
 impl Relay {
+    async fn managed_rpc(
+        &self,
+        descriptor: &ManagedDescriptor,
+        method: &str,
+        mut params: Value,
+        name: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientInfo":{"name":"agent-herder-fleet","version":env!("CARGO_PKG_VERSION")}, "io.modelcontextprotocol/clientCapabilities":{}});
+        let mut request = self
+            .client
+            .post(descriptor.endpoint.clone())
+            .header(ACCEPT, "application/json, text/event-stream")
+            .header("Mcp-Protocol-Version", "2026-07-28")
+            .header("Mcp-Method", method)
+            .header("Gptadmin-Connection-Binding", descriptor.binding.clone());
+        if let Some(name) = name {
+            request = request.header("Mcp-Name", name);
+        }
+        let work = async {
+            let mut response = request
+                .json(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+                .send()
+                .await
+                .map_err(|_| "gptadmin_unavailable")?;
+            if !response.status().is_success() {
+                return Err(match response.status().as_u16() {
+                    401 | 403 => "gptadmin_unauthorized",
+                    404 | 405 | 501 => "gptadmin_unsupported",
+                    _ => "gptadmin_unavailable",
+                });
+            }
+            let sse = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.starts_with("text/event-stream"));
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|_| "gptadmin_unavailable")? {
+                if bytes.len() + chunk.len() > 1024 * 1024 {
+                    return Err("gptadmin_response_limit");
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            let envelope: Value = if sse {
+                let text = std::str::from_utf8(&bytes).map_err(|_| "gptadmin_invalid_response")?;
+                let data = text
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim_start)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                serde_json::from_str(&data).map_err(|_| "gptadmin_invalid_response")?
+            } else {
+                serde_json::from_slice(&bytes).map_err(|_| "gptadmin_invalid_response")?
+            };
+            if envelope["id"] != id || envelope["jsonrpc"] != "2.0" {
+                return Err("gptadmin_invalid_response");
+            }
+            if envelope.get("error").is_some() {
+                return Err(if envelope["error"]["code"] == -32601 {
+                    "gptadmin_unsupported"
+                } else {
+                    "gptadmin_rpc_failed"
+                });
+            }
+            envelope
+                .get("result")
+                .cloned()
+                .ok_or("gptadmin_invalid_response")
+        };
+        tokio::time::timeout(Duration::from_secs(30), work)
+            .await
+            .map_err(|_| "gptadmin_deadline")?
+    }
+
+    async fn managed_resource_call(
+        &self,
+        target: &str,
+        method: &str,
+        params: Value,
+        name: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let descriptor = self.managed_descriptor(target).await?;
+        self.managed_rpc(&descriptor, method, params, name).await
+    }
+
+    pub async fn resources_list(
+        &self,
+        target: &str,
+        cursor: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let mut params = json!({});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
+        self.managed_resource_call(target, "resources/list", params, None)
+            .await
+    }
+
+    pub async fn resources_templates_list(
+        &self,
+        target: &str,
+        cursor: Option<&str>,
+    ) -> Result<Value, &'static str> {
+        let mut params = json!({});
+        if let Some(cursor) = cursor {
+            params["cursor"] = json!(cursor);
+        }
+        self.managed_resource_call(target, "resources/templates/list", params, None)
+            .await
+    }
     #[allow(dead_code)]
     async fn managed_descriptor(&self, target: &str) -> Result<ManagedDescriptor, &'static str> {
         if !self.has_authorization {
@@ -420,6 +532,78 @@ impl Relay {
     }
 }
 
+impl crate::workflows::WorkflowResourceTransport for Relay {
+    fn subscribe<'a>(
+        &'a self,
+        target: &'a str,
+        uri: &'a str,
+    ) -> crate::workflows::ResourceFuture<'a, crate::workflows::ResourceSubscription> {
+        Box::pin(async move {
+            let descriptor = self
+                .managed_descriptor(target)
+                .await
+                .map_err(str::to_owned)?;
+            let capabilities = self
+                .managed_rpc(&descriptor, "server/discover", json!({}), None)
+                .await
+                .map_err(str::to_owned)?;
+            if !capabilities
+                .pointer("/capabilities/resources")
+                .is_some_and(Value::is_object)
+            {
+                return Err("gptadmin_unsupported".to_owned());
+            }
+            let mut stream = self
+                .managed_listen(&descriptor, uri)
+                .await
+                .map_err(str::to_owned)?;
+            let id = stream.id.to_string();
+            let (sender, notifications) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                // shortcut: the engine receiver is unbounded, close after 64 wakes until it supports bounded coalescing.
+                for _ in 0..64 {
+                    tokio::select! {
+                        _ = sender.closed() => break,
+                        update = stream.next_update() => {
+                            if update.is_err() || sender.send(()).is_err() { break; }
+                        }
+                    }
+                }
+            });
+            Ok(crate::workflows::ResourceSubscription {
+                id,
+                accepted_uris: vec![uri.to_owned()],
+                notifications,
+            })
+        })
+    }
+
+    fn read<'a>(
+        &'a self,
+        target: &'a str,
+        uri: &'a str,
+    ) -> crate::workflows::ResourceFuture<'a, Option<Value>> {
+        Box::pin(async move {
+            if uri.trim().is_empty() {
+                return Err("gptadmin_denied_uri".to_owned());
+            }
+            let result = self
+                .managed_resource_call(target, "resources/read", json!({"uri":uri}), Some(uri))
+                .await
+                .map_err(str::to_owned)?;
+            let contents = result
+                .get("contents")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "gptadmin_invalid_response".to_owned())?;
+            if contents.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(result))
+            }
+        })
+    }
+}
+
 fn instruction_context(value: &Value) -> Result<&str, &'static str> {
     value
         .get("context")
@@ -466,10 +650,180 @@ fn unwrap(mut value: Value) -> Result<Value, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflows::WorkflowResourceTransport;
     use std::{
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[tokio::test]
+    async fn workflow_adapter_and_resource_methods_reject_missing_owner_auth() {
+        let relay = Relay::new(
+            Url::parse("https://owner.example/mcp").unwrap(),
+            HeaderMap::new(),
+        )
+        .unwrap();
+        assert!(
+            relay
+                .subscribe("mcp:shell:fixture:child", "fixture://inbox")
+                .await
+                .is_err()
+        );
+        assert!(
+            relay
+                .read("mcp:shell:fixture:child", "fixture://inbox")
+                .await
+                .is_err()
+        );
+        assert!(
+            relay
+                .resources_list("mcp:shell:fixture:child", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            relay
+                .resources_templates_list("mcp:shell:fixture:child", None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_adapter_exercises_real_http_discovery_list_read_and_wake() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = "mcp:shell:fixture:child";
+        let path = "/connection/bound.bWNwOnNoZWxsOmZpeHR1cmU6Y2hpbGQ/mcp";
+        let binding = "a".repeat(64);
+        let server = std::thread::spawn(move || {
+            for step in 0..11 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buf = [0; 4096];
+                let head = loop {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(i) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let raw = String::from_utf8(bytes[..head].to_vec()).unwrap();
+                let headers = raw.to_ascii_lowercase();
+                assert!(headers.contains("authorization: bearer fixture-owner\r\n"));
+                let len: usize = headers
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                while bytes.len() < head + len {
+                    let n = socket.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                let request: Value = serde_json::from_slice(&bytes[head..head + len]).unwrap();
+                let id = request.get("id").cloned().unwrap_or(Value::Null);
+                let method = request["method"].as_str().unwrap();
+                let body = if step == 1 {
+                    String::new()
+                } else if step == 0 {
+                    json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string()
+                } else if [2, 5, 7, 9].contains(&step) {
+                    assert_eq!(request["params"]["name"], "discover");
+                    assert_eq!(
+                        request["params"]["arguments"],
+                        json!({"query":target,"detail":"full"})
+                    );
+                    json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":{"servers":[{"server_id":target,"meta":{"parent_server_id":"shell:fixture","child_ref":"child"},"managed_connection":{"target":target,"endpoint":path,"binding_generation":binding}}]}}}).to_string()
+                } else {
+                    assert!(raw.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+                    assert!(!raw.lines().next().unwrap().contains(&binding));
+                    assert!(
+                        headers.contains(&format!("gptadmin-connection-binding: {binding}\r\n"))
+                    );
+                    assert!(headers.contains(&format!("mcp-method: {method}\r\n")));
+                    assert!(headers.contains("mcp-protocol-version: 2026-07-28\r\n"));
+                    assert_eq!(
+                        request["params"]["_meta"]["io.modelcontextprotocol/clientInfo"]["version"],
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    if step == 4 {
+                        assert_eq!(method, "subscriptions/listen");
+                        format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"resourceSubscriptions":["fixture://inbox"]},"_meta":{"io.modelcontextprotocol/subscriptionId":id}}}),
+                            json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"fixture://inbox","_meta":{"io.modelcontextprotocol/subscriptionId":id}}})
+                        )
+                    } else {
+                        let result = match step {
+                            3 => {
+                                assert_eq!(method, "server/discover");
+                                json!({"capabilities":{"resources":{}}})
+                            }
+                            6 => {
+                                assert_eq!(method, "resources/read");
+                                assert!(headers.contains("mcp-name: fixture://inbox\r\n"));
+                                json!({"contents":[{"uri":"fixture://inbox","text":"fixture"}]})
+                            }
+                            8 => {
+                                assert_eq!(method, "resources/list");
+                                json!({"resources":[{"uri":"fixture://inbox"}]})
+                            }
+                            10 => {
+                                assert_eq!(method, "resources/templates/list");
+                                assert_eq!(request["params"]["cursor"], "next");
+                                json!({"resourceTemplates":[]})
+                            }
+                            _ => unreachable!(),
+                        };
+                        json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
+                    }
+                };
+                let content_type = if step == 4 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer fixture-owner"),
+        );
+        let relay = Relay::new(
+            Url::parse(&format!("http://{address}/mcp")).unwrap(),
+            headers,
+        )
+        .unwrap();
+        let mut subscription = relay.subscribe(target, "fixture://inbox").await.unwrap();
+        assert_eq!(subscription.accepted_uris, ["fixture://inbox"]);
+        let result = relay
+            .read(target, "fixture://inbox")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["contents"][0]["text"], "fixture");
+        assert_eq!(subscription.notifications.recv().await, Some(()));
+        assert_eq!(
+            relay.resources_list(target, None).await.unwrap()["resources"][0]["uri"],
+            "fixture://inbox"
+        );
+        assert_eq!(
+            relay
+                .resources_templates_list(target, Some("next"))
+                .await
+                .unwrap()["resourceTemplates"],
+            json!([])
+        );
+        server.join().unwrap();
+    }
 
     #[tokio::test]
     async fn managed_descriptor_and_sse_use_authenticated_header_only_binding() {
