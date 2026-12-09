@@ -79,6 +79,15 @@ test('pending attachments preserve an empty draft and block navigation, input an
   assert.deepEqual(await page.evaluate(() => [clicks, document.querySelector('textarea').value]), [0, text]);
 });
 
+test('a leftover home text draft does not block opening a chat in a Herder tab', async t => {
+  const {page, call} = await fixture(t);
+  await page.locator('textarea').fill('text a failed send left behind');
+  // The fixture blocks the navigation itself; the call must get past preflight.
+  const opened = await call('open', {id: 'old'}).catch(() => ({navigated: true}));
+  assert.notEqual(opened.error, 'preflight');
+  assert.ok(opened.value === true || opened.navigated);
+});
+
 test('ambiguous send controls and a changed account preserve the draft', async t => {
   const {page, call} = await fixture(t, 'old');
   const duplicate = () => page.locator('form').evaluate(form => form.append(form.querySelector('button').cloneNode(true)));

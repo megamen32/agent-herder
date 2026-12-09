@@ -1007,6 +1007,13 @@ impl Sessions {
             Err(BeforeSend) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
+                if config.provider == Provider::ChatGpt {
+                    // A refused first send can leave the filled text as the
+                    // shared home draft; it would make every later first send
+                    // and chat reopen fail. Nothing was sent, so remove it.
+                    let cleanup = Instant::now() + DRAFT_CLEANUP_BUDGET;
+                    let _ = timeout_at(cleanup, clear_home_draft(config, text)).await;
+                }
                 Err(BeforeSend)
             }
             _ => {

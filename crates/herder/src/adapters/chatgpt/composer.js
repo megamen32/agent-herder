@@ -219,11 +219,15 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     // A background-created target may still be hydrating its composer.
     for (let i = 0; i < 120 && exact(target) && !surface().editor; ++i) await pause(100);
     const {editor, form} = controls(target);
-    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
+    // Opening navigates a Herder tab and sends nothing. The site keeps a home
+    // text draft across navigation, so leftover text must not block it;
+    // pending attachments would be lost and still do.
     if (request.op === 'open') {
+      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
+    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
     if (!await ensureChatMode(target === null)) fail('preflight');
     if (recovery && !await recoveryMatches()) fail('preflight');
     const users = id === null ? [] : await userTail(id);
