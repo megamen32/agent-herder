@@ -12,7 +12,7 @@ const REQUEST_ID_HEADER: &str = "x-herder-request-id";
 pub struct RequestId(String);
 
 impl RequestId {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(uuid::Uuid::new_v4().simple().to_string())
     }
 
