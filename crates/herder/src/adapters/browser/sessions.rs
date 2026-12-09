@@ -212,20 +212,9 @@ mod branch_tests {
     #[test]
     fn uncertain_first_send_releases_the_previous_writer_before_replacement() {
         let source = include_str!("sessions.rs");
-        assert!(
-            source
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(5)
-                .any(|line| line
-                    == [
-                        "self.release_writer().await;",
-                        "self.writer",
-                        "=",
-                        "Some((remote,",
-                        "fresh));"
-                    ])
-        );
+        assert!(source.contains(
+            "timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;\n                    self.writer = Some((remote, fresh));"
+        ));
     }
 
     #[test]
@@ -1159,20 +1148,9 @@ mod tests {
     #[test]
     fn uncertain_first_send_releases_the_previous_writer_before_replacement() {
         let source = include_str!("sessions.rs");
-        assert!(
-            source
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(5)
-                .any(|line| line
-                    == [
-                        "self.release_writer().await;",
-                        "self.writer",
-                        "=",
-                        "Some((remote,",
-                        "fresh));"
-                    ])
-        );
+        assert!(source.contains(
+            "timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;\n                    self.writer = Some((remote, fresh));"
+        ));
     }
 
     #[test]
