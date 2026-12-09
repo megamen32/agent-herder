@@ -6616,6 +6616,70 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn workflow_idle_events_postpone_timeout_and_silence_steers_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let application = hosted(directory.path(), Arc::new(FakeChild(requests.clone())));
+        let source =
+            "async function main() { return await ask('work', { timeoutMs: 1000, retries: 0 }); }";
+        let StepResult::Suspended(pending) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("ask should suspend");
+        };
+        let call = &pending[0];
+        let job = application
+            .jobs
+            .start("workflow", "idle-observation", None)
+            .unwrap();
+        let dispatch = json!({
+            "dispatched": true, "dispatched_at": 1, "last_activity_at": 1,
+            "session_ref": "child-session", "native_session_id": "child-native"
+        });
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.result = Some(json!({
+                "source":source, "pending":pending, "journal":{}, "dispatch":{&call.key:dispatch}
+            }));
+        }).unwrap();
+        let read_dispatch = || {
+            application
+                .jobs
+                .get(&job.id)
+                .unwrap()
+                .unwrap()
+                .result
+                .unwrap()["dispatch"][&call.key]
+                .clone()
+        };
+        let age_dispatch = || {
+            application
+                .jobs
+                .update(&job.id, |job| {
+                    job.result.as_mut().unwrap()["dispatch"][&call.key]["last_activity_at"] =
+                        json!(1);
+                })
+                .unwrap()
+        };
+        for status in ["inProgress", "completed"] {
+            age_dispatch();
+            let turn = json!({"turns":[{"id":"turn-1","status":"inProgress","items":[
+                {"type":"commandExecution","id":"tool","status":status}
+            ]}]});
+            let observed = codex_ask_observation(&turn, Some("turn-1"), None);
+            application.record_ask_activity(&job.id, &call.key, &read_dispatch(), &observed);
+            application.tick();
+            assert!(read_dispatch()["idle_probe"].is_null());
+        }
+        age_dispatch();
+        application.tick();
+        assert_eq!(read_dispatch()["idle_probe"], true);
+        age_dispatch();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().contains("idle timeout"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
     #[derive(Default)]
     struct RetryingChild(Mutex<Vec<Value>>);
 
