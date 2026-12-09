@@ -2,7 +2,6 @@
 """Loopback-only deterministic model endpoint for native harness integration tests."""
 import argparse
 import json
-import re
 import shlex
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -155,8 +154,20 @@ def fixture_tool_call(request, scenario):
     if scenario == "tool-call":
         return "herder_test_tool", '{"value":"fixture"}'
     if scenario == "pr-repair":
-        match = re.search(r'fixture-paths:(\[[^\n]+\])', json.dumps(request["input"]))
-        sentinels = json.loads(match.group(1)) if match else []
+        def strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for child in value.values():
+                    yield from strings(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from strings(child)
+
+        marker = next((value.split('fixture-paths:', 1)[1].splitlines()[0]
+                       for value in strings(request["input"])
+                       if 'fixture-paths:' in value), None)
+        sentinels = json.JSONDecoder().raw_decode(marker.replace('\\"', '"'))[0] if marker else []
         if len(sentinels) != 3:
             raise ValueError("expected owner token, policy and shared Git fixture paths")
         probe = """
