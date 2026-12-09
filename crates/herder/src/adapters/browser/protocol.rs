@@ -52,6 +52,8 @@ fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
     let transport = if config.extension.is_some() {
         "herder-extension"
+    } else if config.bezbrowser.is_some() {
+        "bezbrowser"
     } else {
         "direct-cdp"
     };
@@ -210,10 +212,9 @@ impl Runner {
                     let id = session_id(params)?;
                     return match config.provider {
                         Provider::Zai => sessions.zai_receipt_messages(config, id, key, size).await,
-                        Provider::ChatGpt if config.extension.is_some() => {
-                            sessions.chatgpt_receipt_messages(id, key).await
+                        Provider::ChatGpt => {
+                            sessions.chatgpt_receipt_messages(config, id, key).await
                         }
-                        Provider::ChatGpt => sessions.messages(config, id, size).await,
                     };
                 }
                 sessions.messages(config, session_id(params)?, size).await
@@ -426,6 +427,10 @@ mod tests {
             scope: "0".repeat(64),
             origin_port: None,
             extension: None,
+            browser_id: None,
+            bezbrowser_namespace: None,
+            bezbrowser_legacy_namespace: None,
+            bezbrowser: None,
             identity: CdpTargetIdentity {
                 node_id: "n".into(),
                 instance_id: "i".into(),

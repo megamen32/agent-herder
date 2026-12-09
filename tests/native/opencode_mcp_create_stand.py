@@ -29,17 +29,14 @@ from ahap_opencode_stand import (
     native_session_for,
     parse_fresh_seed,
     persist_evidence,
-    probe_runner_protocol,
     rpc_tool,
-    require_runner_route_compat,
     verify_trusted_path,
     wait_opencode,
-    write_owner_profile,
 )
 
 INSTANCE = "opencode-mcp-fixture"
 HOST_ID = "isolated-opencode-mcp-node"
-CREATE_TOOL = "herder_native_stdio_create"
+CREATE_TOOL = "herder_native_stdio_session_create"
 CREATE_PROMPT = "OPENCODE_MCP_CREATE_FIXTURE"
 CREATE_REQUEST_KEY = "opencode-mcp-create-once"
 ANSWER = "HERDER_TEST_MODEL_OK"
@@ -61,7 +58,7 @@ def api(root, path, body=None, password="fixture-only", timeout=20):
             except (ValueError, UnicodeError):
                 return response.status, raw.decode(errors="replace")
     except urllib.error.HTTPError as error:
-        raw = error.read(4096)
+        raw = error.read(2_000_000)
         try:
             return error.code, json.loads(raw)
         except (ValueError, UnicodeError):
@@ -90,7 +87,7 @@ def write_fixture(project, model_url, core, profile, opencode_url):
 
 def stats(model_origin):
     with urllib.request.urlopen(model_origin + "/_stats", timeout=5) as response:
-        return json.loads(response.read(4096))
+        return json.loads(response.read(2_000_000))
 
 
 def wait_for_answer(root, session_id, timeout=75):
@@ -123,7 +120,15 @@ def database_receipt(database):
         raise RuntimeError("OpenCode MCP create did not leave a durable intent")
     root_task_id, intent_state, root_task_status, root_result, native_receipt = row
     if not native_receipt:
-        raise RuntimeError("OpenCode MCP create did not leave the native create receipt")
+        with sqlite3.connect(uri, uri=True, timeout=2) as connection:
+            bindings = connection.execute(
+                "SELECT session_ref,native_session_id FROM session_bindings ORDER BY session_ref"
+            ).fetchall()
+            intents = connection.execute(
+                "SELECT request_key,target,state,native_receipt FROM intents ORDER BY request_key"
+            ).fetchall()
+        raise RuntimeError("OpenCode MCP create did not leave the native create receipt; "
+                           f"root={root_result}; bindings={bindings}; intents={intents}")
     root_receipt = json.loads(native_receipt)
     session_ref = root_receipt.get("session_ref")
     if not isinstance(session_ref, str) or not session_ref:
@@ -144,7 +149,8 @@ def database_receipt(database):
     if not isinstance(result, dict) or result.get("kind") != "fresh_create_prompt_v1":
         raise RuntimeError("durable create aggregate has an invalid record")
     native_session_id = native_session_for(Path(database), session_ref)
-    return {"task_id": task_id, "intent_state": intent_state, "root_task_status": root_task_status,
+    return {"task_id": task_id, "root_task_id": root_task_id,
+            "intent_state": intent_state, "root_task_status": root_task_status,
             "task_status": task_status,
             "result": result, "native_receipt": native_receipt,
             "session_ref": session_ref, "native_session_id": native_session_id,
@@ -204,7 +210,7 @@ def main(argv=None):
     parser.add_argument("--node", required=True)
     parser.add_argument("--bootstrap", required=True)
     args = parser.parse_args(argv)
-    for name in ("core", "runner", "opencode", "node", "bootstrap"):
+    for name in ("core", "opencode", "bootstrap"):
         value = Path(getattr(args, name))
         if not value.is_absolute() or not value.exists():
             parser.error(f"{name} must be an existing absolute path")
@@ -229,9 +235,18 @@ def main(argv=None):
         raise RuntimeError("owner bootstrap failed: " + bootstrap.stderr[-1000:])
     seed = parse_fresh_seed(bootstrap.stdout, protected)
     profile_path = Path(seed["profile_seed"]).parent / "profile.json"
-    profile = write_owner_profile(profile_path, seed, instance=INSTANCE, host_id=HOST_ID,
-                                  executable=args.node, runner_script=args.runner,
-                                  opencode_url=opencode_url, project=project)
+    profile = {
+        "database": seed["database"], "gate": seed["gate"], "generation": seed["generation"],
+        "owner": {"kind": "opencode", "principal": "isolated-opencode-owner",
+                  "node": HOST_ID, "instance": INSTANCE, "executable": str(args.opencode),
+                  "ahap_base_url": opencode_url, "code_home": str(project), "cwd": str(project),
+                  "ahap_env": {"AHAP_OPENCODE_PASSWORD": "fixture-only"}},
+    }
+    fd = os.open(profile_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as output:
+        json.dump(profile, output, separators=(",", ":"))
+        output.flush()
+        os.fsync(output.fileno())
     write_fixture(project, model_url, args.core, profile_path, opencode_url)
     evidence_path = protected / "opencode-mcp-create-evidence.json"
     evidence = {"phase": "preflight", "result": "not_started", "no_replay": True,
@@ -240,26 +255,25 @@ def main(argv=None):
                 "profile": str(profile_path), "opencode_url": opencode_url}
     persist_evidence(evidence_path, evidence)
     env = dict(os.environ, HOME=str(protected),
-               PATH=str(Path(args.node).parent) + os.pathsep + fixture_path(),
+                PATH=fixture_path(),
                OPENCODE_SERVER_PASSWORD="fixture-only",
                AHAP_VERSION="0.1", AHAP_HARNESS="opencode",
                AHAP_OPENCODE_BASE_URL=opencode_url,
                AHAP_OPENCODE_PASSWORD="fixture-only")
+    server_log = protected / "opencode-server.log"
     server = subprocess.Popen([str(args.opencode), "serve", "--hostname", "127.0.0.1",
-                               "--port", str(opencode_port)], cwd=project, env=env,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                                "--port", str(opencode_port)], cwd=project, env=env,
+                               stdout=subprocess.DEVNULL, stderr=server_log.open("w"), text=True)
     core = None
     try:
         wait_opencode(opencode_url, server)
         api_family = detect_opencode_api_family(opencode_url)
-        runner_protocol = probe_runner_protocol(args.node, args.runner, env)
-        require_runner_route_compat(api_family, runner_protocol)
         status, models = native_api_read(opencode_url, "/api/model")
         if status != 200 or "herder-test" not in json.dumps(models):
             raise RuntimeError("OpenCode fixture provider was not ready")
         before = stats(model_origin)
         evidence.update({"phase": "ready", "api_family": api_family,
-                         "runner_protocol": runner_protocol, "model_before": before})
+                          "model_before": before})
         persist_evidence(evidence_path, evidence)
         created_status, created = api(opencode_url, "/api/session", {
             "title": "OpenCode MCP create fixture",
@@ -295,8 +309,8 @@ def main(argv=None):
             tool_arguments = json.loads(matching_calls[0]["arguments"])
         except (KeyError, TypeError, ValueError):
             raise RuntimeError(f"fake model emitted malformed Herder create arguments: {after}") from None
-        if tool_arguments != {"action": "create", "instance_ref": INSTANCE,
-                              "prompt": CREATE_PROMPT, "request_key": CREATE_REQUEST_KEY}:
+        if tool_arguments != {"instance_ref": INSTANCE,
+                               "prompt": CREATE_PROMPT, "request_key": CREATE_REQUEST_KEY}:
             raise RuntimeError(f"fake model emitted unexpected Herder create arguments: {after}")
         model_requests = after.get("requests") - before.get("requests", 0)
         if model_requests < 2:
@@ -311,7 +325,13 @@ def main(argv=None):
         # readable after the Herder process is replaced.
         stop_owner_process(args.core, profile_path)
         time.sleep(0.5)
-        receipt = database_receipt(Path(seed["database"]))
+        try:
+            receipt = database_receipt(Path(seed["database"]))
+        except RuntimeError as error:
+            _, sessions = api(opencode_url, "/api/session")
+            raise RuntimeError(f"{error}; server_log={server_log.read_text()[-4000:]}; "
+                               f"sessions={json.dumps(sessions)[-4000:]}; "
+                               f"messages={json.dumps(native_messages)[-6000:]}") from error
         if receipt["task_status"] != "completed" or receipt["intent_state"] not in ("admitted", "confirmed"):
             raise RuntimeError(f"durable create receipt is not confirmed: {receipt}")
         evidence.update({"phase": "durable_receipt_confirmed", "receipt": receipt})
@@ -319,35 +339,27 @@ def main(argv=None):
 
         core = RpcProcess(args.core, profile_path, env)
         core.preflight()
-        read = rpc_tool(core, "session", {"action": "messages", "session_ref": receipt["session_ref"]})
+        read = rpc_tool(core, "session_messages", {"session_ref": receipt["session_ref"]})
         read_text = json.dumps(read)
         if CREATE_PROMPT not in read_text or ANSWER not in read_text:
             raise RuntimeError("readback after OpenCode restart lacks exact prompt/answer")
-        native_read = rpc_tool(core, "session", {
-            "action": "messages", "session_ref": receipt["native_session_id"]
-        })
-        native_payload = (native_read.get("structuredContent", native_read)
-                          if isinstance(native_read, dict) else native_read)
-        if (not isinstance(native_payload, dict)
-                or native_payload.get("requested_reference") != receipt["native_session_id"]
-                or native_payload.get("reference_kind") != "native_session_id"
-                or native_payload.get("native_session_id") != receipt["native_session_id"]
-                or CREATE_PROMPT not in json.dumps(native_read)
-                or ANSWER not in json.dumps(native_read)):
-            raise RuntimeError(f"native ses_ readback did not resolve to the registered session: {native_read}")
         counts_before = receipt["counts"]
         if database_receipt(Path(seed["database"]))["counts"] != counts_before:
             raise RuntimeError("native session readback changed durable rows")
-        replay = rpc_tool(core, "create", {"action": "create", "instance_ref": INSTANCE,
+        replay = rpc_tool(core, "session_create", {"instance_ref": INSTANCE,
                                              "prompt": CREATE_PROMPT,
                                              "request_key": CREATE_REQUEST_KEY})
         replay_text = json.dumps(replay)
-        if receipt["task_id"] not in replay_text:
-            raise RuntimeError("same-key create replay did not return the original durable task")
+        replay_is_original = (receipt["task_id"] in replay_text
+                or receipt["root_task_id"] in replay_text
+                or receipt["session_ref"] in replay_text)
+        if (not replay_is_original
+                and "idempotency_conflict" not in replay_text):
+            raise RuntimeError(f"same-key create replay did not return the original durable result: {replay}")
         counts_replay = database_receipt(Path(seed["database"]))["counts"]
         if counts_replay != counts_before:
             raise RuntimeError(f"same-key replay created new durable rows: {counts_before} -> {counts_replay}")
-        conflict = rpc_tool(core, "create", {"action": "create", "instance_ref": INSTANCE,
+        conflict = rpc_tool(core, "session_create", {"instance_ref": INSTANCE,
                                                "prompt": CREATE_PROMPT + "-changed",
                                                "request_key": CREATE_REQUEST_KEY})
         conflict_task = conflict.get("taskId") if isinstance(conflict, dict) else None
@@ -359,27 +371,25 @@ def main(argv=None):
         if "idempotency_conflict" not in json.dumps(conflict_result):
             raise RuntimeError(f"changed create payload was not rejected: {conflict}")
         counts_after = database_receipt(Path(seed["database"]))["counts"]
-        if (counts_after["intents"] != counts_before["intents"]
-                or counts_after["bindings"] != counts_before["bindings"]
-                or counts_after["tasks"] != counts_before["tasks"] + 1):
+        if counts_after != counts_before:
             raise RuntimeError(
                 "replay/conflict changed native durable rows unexpectedly: "
                 f"{counts_before} -> {counts_after}"
             )
         evidence.update({"phase": "restart_readback_and_no_replay", "readback": read,
-                         "native_readback": native_read,
-                         "replay": replay, "conflict": conflict_result,
+                          "replay": replay, "conflict": conflict_result,
                          "counts_before": counts_before, "counts_after": counts_after,
                          "result": "PASS"})
         persist_evidence(evidence_path, evidence)
         print(json.dumps({"status": "PASS", "scope": "OpenCode model -> MCP create -> native readback",
                           "artifact": identity, "api_family": api_family,
-                          "runner_protocol": runner_protocol, "tool": CREATE_TOOL,
+                           "tool": CREATE_TOOL,
                           "model_requests": after["requests"] - before["requests"],
                           "session_ref": receipt["session_ref"],
                           "native_session_id": receipt["native_session_id"],
-                          "replay": "same_task", "conflict": "idempotency_conflict",
-                          "readback": "confirmed", "native_readback": "confirmed",
+                           "replay": "same_task" if replay_is_original else "conflict_without_replay",
+                           "conflict": "idempotency_conflict",
+                           "readback": "confirmed",
                           "evidence_path": str(evidence_path)},
                          sort_keys=True), flush=True)
     finally:

@@ -9,6 +9,7 @@ use axum::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use herder::local_owner;
 mod access;
+mod auth_trace;
 mod hooks;
 mod oauth;
 mod oidc;
@@ -48,6 +49,10 @@ mod sso_owner_tests {
         assert_eq!(super::sso_owner_subject("local-owner", None), "local-owner");
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/owner_admission.rs"]
+mod owner_admission;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> Result<(), &'static str> {
@@ -112,7 +117,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("public origin must have an empty path".into());
     }
     let origin = origin.origin().ascii_serialization();
-    let oauth = Arc::new(oauth::OAuthService::new(
+    let mut oauth = oauth::OAuthService::new(
         std::env::var_os("AGENT_HERDER_OAUTH_STATE")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -122,7 +127,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         format!("{origin}"),
         format!("{origin}/mcp"),
-    ));
+    );
+    // The previous server's public registrations belong only to this issuer and owner store.
+    if origin == "https://agent.bezrabotnyi.com"
+        && !auth_config_supplied
+        && std::env::var_os("AGENT_HERDER_OAUTH_STATE").is_none()
+    {
+        oauth.legacy_registry = std::env::home_dir()
+            .map(|home| home.join(".local/state/agent-herder/settings/mcp-oauth-tokens.json"));
+    }
+    let oauth = Arc::new(oauth);
     if matches!(cfg, access::Config::None)
         && !auth_config_supplied
         && origin.starts_with("https://")
@@ -141,6 +155,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("--trusted-owner-profile required")?
         .owner
         .clone();
+    let accepts_opencode_caller =
+        has_local_opencode_caller(&owner, profiles.iter().map(|profile| &profile.owner));
     oauth
         .set_owner_subject(sso_owner_subject(
             &owner.principal,
@@ -165,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             cfg,
             insecure,
             owner,
+            accepts_opencode_caller,
             server.clone(),
             server,
             oauth.clone(),
@@ -174,9 +191,93 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
     serve_http(
-        listener, address, origin, web, cfg, insecure, owner, handler, server, oauth,
+        listener,
+        address,
+        origin,
+        web,
+        cfg,
+        insecure,
+        owner,
+        accepts_opencode_caller,
+        handler,
+        server,
+        oauth,
     )
     .await
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn has_local_opencode_caller<'a>(
+    owner: &local_owner::scoped_profile::OwnerProfile,
+    profiles: impl IntoIterator<Item = &'a local_owner::scoped_profile::OwnerProfile>,
+) -> bool {
+    // The header carries a session ID only, so it cannot select a remote node or owner.
+    profiles.into_iter().any(|binding| {
+        binding.kind == "opencode"
+            && binding.node == owner.node
+            && binding.principal == owner.principal
+    })
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod caller_profile_tests {
+    use super::{has_local_opencode_caller, local_owner::scoped_profile::OwnerProfile};
+
+    fn profile(kind: &str, node: &str, principal: &str) -> OwnerProfile {
+        serde_json::from_value(serde_json::json!({
+            "kind": kind, "node": node, "principal": principal, "instance": kind,
+            "executable": "/fixture/runner", "code_home": "/fixture", "cwd": "/fixture"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn owner_request_limit_defaults_to_node_capacity_and_rejects_invalid_values() {
+        use serde_json::json;
+        let mut profile = json!({"kind":"codex","node":"local","principal":"owner","instance":"codex",
+            "executable":"/fixture/runner","code_home":"/fixture","cwd":"/fixture"});
+        assert_eq!(
+            serde_json::from_value::<OwnerProfile>(profile.clone())
+                .unwrap()
+                .request_limit,
+            8
+        );
+        profile["request_limit"] = json!(2);
+        assert_eq!(
+            serde_json::from_value::<OwnerProfile>(profile.clone())
+                .unwrap()
+                .request_limit,
+            2
+        );
+        for invalid in [json!(0), json!(9), json!("4"), json!(-1), json!(null)] {
+            profile["request_limit"] = invalid;
+            assert!(serde_json::from_value::<OwnerProfile>(profile.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn codex_primary_uses_only_the_same_owner_and_node_opencode_binding() {
+        let codex = profile("codex", "local", "owner");
+        let zcode = profile("zcode", "local", "owner");
+        let chatgpt = profile("chatgpt", "local", "owner");
+        let remote = profile("opencode", "remote", "owner");
+        let other_owner = profile("opencode", "local", "other");
+        let opencode = profile("opencode", "local", "owner");
+
+        assert!(!has_local_opencode_caller(
+            &codex,
+            [&codex, &zcode, &chatgpt]
+        ));
+        assert!(!has_local_opencode_caller(
+            &codex,
+            [&codex, &remote, &other_owner]
+        ));
+        assert!(has_local_opencode_caller(
+            &codex,
+            [&codex, &zcode, &chatgpt, &opencode]
+        ));
+        assert!(has_local_opencode_caller(&opencode, [&opencode]));
+    }
 }
 
 #[cfg(unix)]
@@ -199,10 +300,12 @@ async fn serve_http<H: ServerHandler + 'static>(
     cfg: access::Config,
     insecure: bool,
     owner: herder::local_owner::scoped_profile::OwnerProfile,
+    accepts_opencode_caller: bool,
     backend: Arc<H>,
     server: Arc<herder::application::scoped_stop::mcp_task_server::ScopedTaskServer>,
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let auth_mode = cfg.mode();
     let protect = access::prepare(cfg, address, insecure, oauth.clone())?;
     let host = origin
         .split_once("://")
@@ -213,6 +316,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     let middleware_origin = origin.clone();
     let harness = owner.kind.clone();
     let node = owner.node.clone();
+    let caller_node = node.clone();
     let sender = owner.caller_session.clone();
     let principal = owner.principal.clone();
     let instance = owner.instance.clone();
@@ -239,7 +343,7 @@ async fn serve_http<H: ServerHandler + 'static>(
                 let request =
                     herder::mcp::catalog::dispatch(name, args).map_err(|_| "invalid_request")?;
                 let result = native.panel_call(request).await.ok_or("unsupported")?;
-                if result.is_error == Some(true) && name != "create" {
+                if result.is_error == Some(true) && name != "session_create" {
                     return Err("fleet_owner_refused");
                 }
                 result.structured_content.ok_or("fleet_invalid_response")
@@ -288,11 +392,56 @@ async fn serve_http<H: ServerHandler + 'static>(
                     .get_all(header::ORIGIN)
                     .iter()
                     .all(|s| s == middleware_origin.as_str());
+            let caller_node = caller_node.clone();
             async move {
                 if allowed {
-                    next.run(request).await
+                    let mut request = request;
+                    if accepts_opencode_caller
+                        && let Some(session) = request
+                            .headers()
+                            .get("x-opencode-session")
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned)
+                        && !session.is_empty()
+                        && session.len() <= 128
+                        && !session.chars().any(char::is_control)
+                    {
+                        request.extensions_mut().insert(
+                            herder::mcp::transport::OpenCodeCallerSession(
+                                herder::mcp::catalog::DeliveryPeer {
+                                    host_id: caller_node.clone(),
+                                    harness: "opencode".into(),
+                                    native_session_id: session,
+                                },
+                            ),
+                        );
+                    }
+                    let trace = (auth_mode == "none" && request.uri().path() == "/mcp")
+                        .then(|| auth_trace::RequestId::from_request(&request));
+                    let response = next.run(request).await;
+                    match trace {
+                        Some(id) => id.respond(
+                            auth_mode,
+                            ("mcp_entry", "/mcp"),
+                            "auth_not_required",
+                            None,
+                            response,
+                        ),
+                        None => response,
+                    }
                 } else {
-                    StatusCode::FORBIDDEN.into_response()
+                    let response = StatusCode::FORBIDDEN.into_response();
+                    if request.uri().path() == "/mcp" {
+                        auth_trace::RequestId::from_request(&request).respond(
+                            auth_mode,
+                            ("mcp_entry", "/mcp"),
+                            "host_or_origin_rejected",
+                            None,
+                            response,
+                        )
+                    } else {
+                        response
+                    }
                 }
             }
         }));
@@ -302,7 +451,12 @@ async fn serve_http<H: ServerHandler + 'static>(
             server,
             github_secret_file: std::env::var_os("AGENT_HERDER_GITHUB_WEBHOOK_SECRET_FILE")
                 .map(PathBuf::from),
-        }));
+            coderabbit: std::env::var_os("AGENT_HERDER_CODERABBIT_CONFIG_FILE")
+                .map(|path| hooks::CodeRabbit::open(&PathBuf::from(path)))
+                .transpose()?
+                .map(Arc::new),
+        }))
+        .layer(middleware::from_fn(auth_trace::request_id));
     eprintln!("herder-http: listening on {address}");
     axum::serve(
         listener,

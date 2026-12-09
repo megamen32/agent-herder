@@ -12,7 +12,7 @@ pub mod remote;
 mod remote_controller;
 mod remote_deadline;
 mod remote_endpoint;
-mod storage;
+pub(crate) mod storage;
 mod types;
 mod worker;
 

@@ -15,6 +15,7 @@ pub struct Relay {
     client: Client,
     endpoint: Url,
     initialized: Mutex<Option<Option<HeaderValue>>>,
+    instruction_context: Mutex<Option<String>>,
     next: AtomicU64,
 }
 impl Relay {
@@ -28,6 +29,7 @@ impl Relay {
             client,
             endpoint,
             initialized: Mutex::new(None),
+            instruction_context: Mutex::new(None),
             next: AtomicU64::new(1),
         })
     }
@@ -120,6 +122,9 @@ impl Relay {
                     .map_err(|_| "gptadmin_invalid_response")?;
             }
         };
+        if super::is_unknown_tool_response(&envelope) {
+            return Err(super::LEGACY_TOOL_REQUIRED);
+        }
         if envelope["id"] != id || envelope.get("error").is_some() {
             return Err("gptadmin_rpc_failed");
         }
@@ -153,13 +158,19 @@ impl Relay {
         unwrap(result)
     }
 
+    async fn context(&self) -> Result<String, &'static str> {
+        let mut context = self.instruction_context.lock().await;
+        if let Some(context) = context.as_ref() {
+            return Ok(context.clone());
+        }
+        let instructions = self.facade("search", json!({})).await?;
+        let value = instruction_context(&instructions)?;
+        *context = Some(value.to_owned());
+        Ok(value.to_owned())
+    }
+
     /// target is taken from the protected peer binding. Only the arguments are user data.
-    pub async fn call(
-        &self,
-        target: &str,
-        tool: &str,
-        args: Value,
-    ) -> Result<Value, &'static str> {
+    pub async fn call(&self, target: &str, tool: &str, args: Value) -> Result<Value, &'static str> {
         let work = async {
             let code = format!(
                 "return await mcp.call({},{},{});",
@@ -167,12 +178,8 @@ impl Relay {
                 json!(tool),
                 args
             );
-            let mut row = self
-                .facade(
-                    "exec",
-                    json!({"code":code,"timeout_ms":30000,"max_output_bytes":65536}),
-                )
-                .await?;
+            let context = self.context().await?;
+            let mut row = self.facade("exec", exec_arguments(code, context)).await?;
             while matches!(
                 row["status"].as_str(),
                 Some("queued" | "running" | "pending" | "waiting")
@@ -196,8 +203,27 @@ impl Relay {
     }
 }
 
+fn instruction_context(value: &Value) -> Result<&str, &'static str> {
+    value
+        .get("context")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .pointer("/instructions/context")
+                .and_then(Value::as_str)
+        })
+        .ok_or("gptadmin_instruction_context_missing")
+}
+
+fn exec_arguments(code: String, context: String) -> Value {
+    json!({"code":code,"timeout_ms":30000,"max_output_bytes":65536,"context":context})
+}
+
 fn unwrap(mut value: Value) -> Result<Value, &'static str> {
     for _ in 0..8 {
+        if super::is_unknown_tool_response(&value) {
+            return Err(super::LEGACY_TOOL_REQUIRED);
+        }
         if value["isError"] == true || value["status"] == "failed" {
             return Err("gptadmin_tool_failed");
         }
@@ -218,6 +244,40 @@ fn unwrap(mut value: Value) -> Result<Value, &'static str> {
         return Ok(value);
     }
     Err("gptadmin_invalid_response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_context_is_forwarded_to_exec_fixture() {
+        let search = json!({
+            "instructions": {"context": "Use gptadmin.exec only through the approved MCP seam."}
+        });
+        let context = instruction_context(&search).unwrap().to_owned();
+        let exec = exec_arguments(
+            "return await mcp.call(\"shell\",\"exec\",{});".into(),
+            context,
+        );
+
+        assert_eq!(
+            exec["context"],
+            "Use gptadmin.exec only through the approved MCP seam."
+        );
+        assert_eq!(
+            exec["code"],
+            "return await mcp.call(\"shell\",\"exec\",{});"
+        );
+    }
+
+    #[test]
+    fn missing_search_context_is_rejected() {
+        assert_eq!(
+            instruction_context(&json!({})),
+            Err("gptadmin_instruction_context_missing")
+        );
+    }
 }
 
 /// Retain the configured order: the existing credential pin hashes the exact JS header object.

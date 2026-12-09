@@ -1,7 +1,7 @@
 // Agent Herder workflow code-review-ci: acceptance of a branch before it merges.
-// Save on the herder: MCP tool workflow, action save, name code-review-ci, source = this file.
-// Run:  workflow run code-review-ci with args branch, worktree, check (the text of the live check, or skip), notes (optional facts for the workers).
-// Wake: wait register of kind workflow_run for the run id wakes the lead's session when the run ends.
+// Save on the herder: MCP tool workflow_save, name code-review-ci, source = this file.
+// Run:  workflow_run code-review-ci with args branch, worktree, check (the text of the live check, or skip), notes (optional facts for the workers).
+// Wake: wait_register of kind workflow_run for the run id wakes the lead's session when the run ends.
 // Proven live 06.12.2026 11:45-12:08 on a comment-only branch: gate PASS, review APPROVE, verdict APPROVE.
 
 // code-review-ci: gate, code review and (unless check = skip) one live check on an isolated dev instance, all on codex workers.
@@ -23,13 +23,20 @@ export default async function main(args: any) {
   await log(gate.slice(0, 1500));
   if (gate.indexOf("VERDICT: PASS") < 0) return { branch: branch, verdict: "REJECT", step: "gate", gate: gate.slice(0, 2000) };
   await phase("code review");
-  const review = await ask(common + " Code review of this branch against origin/main: read git diff origin/main...HEAD and the files around it; look for real defects: wrong logic, lost validations, data loss, security, behaviour changes the branch did not set out to make, missing tests for new logic. Do not change code. A test that is red on origin/main too is not a finding against this branch. Answer in under 10 lines: first line VERDICT: APPROVE or REQUEST_CHANGES; then findings ordered by severity with file:line, or the word none.", { route: [{ model: "gpt-6.2-sol", harness: "codex", retries: 12, backoffMs: 90000, timeoutMs: 1500000 }] });
-  await log(String(review).slice(0, 1500));
-  if (String(review).indexOf("VERDICT: APPROVE") < 0) return { branch: branch, verdict: "REJECT", step: "review", gate: gate.slice(0, 1500), review: String(review).slice(0, 2500) };
+  const reviewResult = await review({
+    path: worktree,
+    base: "origin/main",
+    head: branch,
+    focus: "real defects in changed code, including wrong logic, lost validations, data loss, security, and unintended behaviour changes",
+    acceptance: "tests cover new logic and every finding has a concrete file, line, severity, message, and fix",
+    route: [{ model: "gpt-6.2-sol", harness: "codex", retries: 12, backoffMs: 90000, timeoutMs: 1500000 }]
+  });
+  await log(reviewResult);
+  if (reviewResult.verdict !== "approve") return { branch: branch, verdict: "REJECT", step: "review", gate: gate.slice(0, 1500), review: reviewResult };
   await phase("live check");
-  if (check === "skip") return { branch: branch, verdict: "APPROVE", gate: gate.slice(0, 1500), review: String(review).slice(0, 1500), probe: "skipped" };
+  if (check === "skip") return { branch: branch, verdict: "APPROVE", gate: gate.slice(0, 1500), review: reviewResult, probe: "skipped" };
   const probe = await ask(common + " Live check on an isolated dev instance built from this branch, per docs/dev-instance.md: own CODEX_HOME and codex socket, own HERDER_LEASE_DIR, a profile without codex_recovery and codex_autopilot, a port outside the ephemeral range and not 18787, the target directory outside the tree; stop the instance afterwards and leave no processes. The check: " + check + " Answer in under 12 lines: first line VERDICT: PASS or FAIL; then what was observed with codes and timings.", { route: [{ model: "gpt-6.1-terra", harness: "codex", retries: 1, timeoutMs: 3000000 }] });
   await log(String(probe).slice(0, 1500));
-  if (String(probe).indexOf("VERDICT: PASS") < 0) return { branch: branch, verdict: "REJECT", step: "probe", gate: gate.slice(0, 1200), review: String(review).slice(0, 1200), probe: String(probe).slice(0, 2500) };
-  return { branch: branch, verdict: "APPROVE", gate: gate.slice(0, 1500), review: String(review).slice(0, 1500), probe: String(probe).slice(0, 1500) };
+  if (String(probe).indexOf("VERDICT: PASS") < 0) return { branch: branch, verdict: "REJECT", step: "probe", gate: gate.slice(0, 1200), review: reviewResult, probe: String(probe).slice(0, 2500) };
+  return { branch: branch, verdict: "APPROVE", gate: gate.slice(0, 1500), review: reviewResult, probe: String(probe).slice(0, 1500) };
 }

@@ -663,9 +663,11 @@ async fn rust_owner_stop_selects_confirmed_receipt_and_deduplicates_interrupt() 
         ready: None,
         proceed: None,
     };
-    assert!(f.authority()
+    assert!(
+        f.authority()
             .claim(&identity(), &grants(), &b, "scope-1", &p, "message", "t")
-            .unwrap());
+            .unwrap()
+    );
     assert!(matches!(
         f.authority()
             .handoff(
@@ -1652,6 +1654,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &[],
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -1670,6 +1673,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -1692,11 +1696,27 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &wrong,
             &control,
+            None,
             request()
         )
         .await,
         Err(TargetError::SnapshotMismatch)
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        deliver_scoped(
+            &f.authority(),
+            &target.instance,
+            &identity(),
+            &grants(),
+            &reader,
+            &control,
+            Some("different-turn"),
+            request()
+        )
+        .await,
+        Err(TargetError::Decision(_))
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let first_delivery = deliver_scoped(
         &f.authority(),
@@ -1705,6 +1725,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
         &grants(),
         &reader,
         &control,
+        None,
         request(),
     )
     .await;
@@ -1720,6 +1741,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -2150,7 +2172,7 @@ async fn mcp_stop_wire_holds_only_authorized_scoped_session() {
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":session,"request_key":"stop-key"}}});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_stop","arguments":{"session_ref":session,"request_key":"stop-key"}}});
         write
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -2347,7 +2369,17 @@ async fn mcp_read_wire_requires_read_grant_and_exact_scoped_mapping() {
         let (r, mut w) = tokio::io::split(client);
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":arguments}});
+        let name = match arguments["action"].as_str() {
+            Some("messages") => "session_messages",
+            Some("attachment") => "session_attachment",
+            other => panic!("unexpected read action: {other:?}"),
+        };
+        let mut arguments = arguments;
+        arguments
+            .as_object_mut()
+            .expect("read arguments are an object")
+            .remove("action");
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":arguments}});
         w.write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
@@ -2493,7 +2525,7 @@ fn mcp_stop_wire_waits_for_inflight_handoff_then_commits_hold() {
             let task=tokio::spawn(async move {server.serve(io).await.unwrap().waiting().await.unwrap()});
             let (r,mut w)=tokio::io::split(client); let mut lines=BufReader::new(r).lines();
             let meta=json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"barrier","version":"1"}});
-            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"stop","arguments":{"action":"stop","session_ref":"issued","request_key":"stop-key"}}});
+            let request=json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_stop","arguments":{"session_ref":"issued","request_key":"stop-key"}}});
             w.write_all(format!("{request}\n").as_bytes()).await.unwrap(); sent_tx.send(()).unwrap();
             let response:Value=serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
             result_tx.send(response).unwrap(); drop(w); drop(lines); task.await.unwrap();
@@ -3416,9 +3448,9 @@ async fn scoped_task_wire_returns_durable_terminal_states_and_messages() {
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"}});
         let requests = [
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":"message","mode":"start","request_key":"k"}}}),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"k"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":"task-i"}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"issued"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"issued"}}}),
         ];
         for (index, req) in requests.iter().enumerate() {
             w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
@@ -3622,9 +3654,9 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let (r, mut w) = tokio::io::split(client);
         let mut lines = BufReader::new(r).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-        let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
+        let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
         let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-        let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
+        let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
         assert!(unsupported.get("error").is_none(), "{unsupported}");
         assert_eq!(
             unsupported["result"]["resultType"], "complete",
@@ -3641,7 +3673,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let first = request(&mut w, &mut lines, call(1, "message")).await;
         assert_eq!(first["result"]["resultType"], "task", "{first}");
         let task_id = first["result"]["taskId"].as_str().unwrap().to_owned();
-        if outcome == "confirmed" {
+        if matches!(outcome, "not_sent" | "confirmed") {
             assert_eq!(first["result"]["status"], "completed");
         }
         let poll=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task_id}})).await;
@@ -3659,7 +3691,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         );
         let replay = request(&mut w, &mut lines, call(4, "message")).await;
         assert_eq!(replay["result"]["taskId"], task_id, "{replay}");
-        let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"issued"}}})).await;
+        let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"issued"}}})).await;
         assert_eq!(
             read["result"]["structuredContent"]["page"]["messages"][0]["text"],
             "fixture-read"
@@ -3716,8 +3748,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             options: &herder::application::scoped_stop::CodexCreateOptions,
         ) -> Result<SessionAddress, SubmitError> {
             assert_eq!(options.cwd.as_deref(), Some("/work/approved-by-owner"));
-            assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
-            assert_eq!(options.service_tier.as_deref(), Some("normal"));
+            assert_eq!(options.reasoning_effort, None);
+            assert_eq!(options.service_tier, None);
             self.create_root_bounded(key, prompt)
         }
         fn create_root_bounded(
@@ -3937,9 +3969,11 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
             let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
+            let args = json!({"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":args}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
+            // Task support changes the reply envelope, not admission or the request key.
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":args}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
@@ -3947,16 +3981,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 no_tasks["result"]["structuredContent"].is_object(),
                 "{no_tasks}"
             );
-            assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
             let first = request(&mut w, &mut lines, create(1)).await;
-            if first["result"]["resultType"] == "complete" {
-                assert_eq!(
-                    first["result"]["structuredContent"]["code"], "outcome_unknown",
-                    "{first}"
-                );
-                job.abort();
-                continue;
-            }
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
             if scenario == "confirmed" {
@@ -3997,7 +4023,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                         )
                         .is_err()
                 );
-                assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
                 policy.0.store(true, Ordering::SeqCst);
             }
@@ -4043,6 +4069,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
 
             let third = request(&mut w, &mut lines, create(5)).await;
             assert_eq!(third["result"]["resultType"], "task", "{third}");
+            assert_eq!(third["result"]["taskId"], task, "{third}");
             if scenario == "not_sent" {
                 let id = third["result"]["taskId"].as_str().unwrap();
                 let projected=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":82,"method":"tasks/get","params":{"_meta":meta,"taskId":id}})).await;
@@ -4062,7 +4089,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "confirmed"
                 );
             }
-            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
+            let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
             assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
             let conflict_id = conflict["result"]["taskId"].as_str().unwrap();
             let conflict_status=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":9,"method":"tasks/get","params":{"_meta":meta,"taskId":conflict_id}})).await;
@@ -4086,7 +4113,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 if scenario == "unknown_create" { 0 } else { 1 }
             );
             if scenario != "unknown_create" {
-                let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session","arguments":{"action":"messages","session_ref":"issued"}}})).await;
+                let read=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"issued"}}})).await;
                 assert_eq!(
                     read["result"]["structuredContent"]["page"]["messages"][0]["text"],
                     "fixture-read",
@@ -4098,6 +4125,83 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             job.await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn native_create_attribution_uses_authenticated_parent_session() {
+    use herder::application::scoped_stop::{
+        create_prompt::NoAdditionalGrant, mcp_create::ScopedCreateApplication,
+    };
+    use herder::mcp::transport::ApplicationPort;
+
+    struct Submit;
+    impl BoundedNativeHandoff for Submit {
+        fn submit_bounded(
+            &self,
+            plan: DispatchPlan,
+            _: &str,
+            _: &RequestKey,
+        ) -> Result<Admission, SubmitError> {
+            Ok(Admission {
+                receipt: NativeReceipt {
+                    target: plan.target,
+                    native_id: "turn-1".into(),
+                },
+            })
+        }
+    }
+
+    let f = Fixture::new();
+    let authority = Arc::new(f.authority());
+    let app = ScopedCreateApplication::new(
+        authority,
+        "isolated".into(),
+        grants(),
+        Arc::new(Creator(address().instance.clone())),
+        Arc::new(Issuer),
+        Arc::new(Generation),
+        Arc::new(FixtureReader {
+            target: address(),
+            reads: AtomicUsize::new(0),
+            db: f.db.clone(),
+        }),
+        Arc::new(Submit),
+        Arc::new(NoAdditionalGrant),
+        "9999-12-31T23:59:59Z".into(),
+    )
+    .unwrap();
+    let parent = catalog::DeliveryPeer {
+        host_id: "lead-host".into(),
+        harness: "openchamber".into(),
+        native_session_id: "lead-session".into(),
+    };
+    let identity = identity().with_caller_session(Some(parent.clone()));
+    let request = catalog::Request::Create(catalog::Create::Create {
+        on_complete: None,
+        sender: None,
+        settings: None,
+        instance_ref: "isolated".into(),
+        project_ref: None,
+        model: None,
+        reasoning_effort: None,
+        service_tier: None,
+        prompt: "prompt".into(),
+        attachments: None,
+        request_key: "callback-parent".into(),
+    });
+
+    let result = app.call(&identity, request).await.unwrap();
+    assert_eq!(result.is_error, Some(false));
+
+    let db = Connection::open(&f.db).unwrap();
+    let callback = herder::application::completion::callback_descriptor(
+        &db,
+        "issued",
+        None,
+    )
+    .unwrap();
+    assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());
+    assert_ne!(callback["reason"], "no_parent", "{callback}");
 }
 
 #[tokio::test]
@@ -4526,7 +4630,7 @@ async fn direct_delivery_task_uses_current_exact_policy_after_reopen() {
             )))
     };
     let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
-    let first=exchange(server(),vec![json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"issued","message":"message","mode":"start","request_key":"direct-key"}}})]).await;
+    let first=exchange(server(),vec![json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"direct-key"}}})]).await;
     assert_eq!(first[0]["result"]["resultType"], "task", "{:?}", first);
     let task = first[0]["result"]["taskId"].as_str().unwrap().to_owned();
     let get = || json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task}});
@@ -4640,36 +4744,36 @@ async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     for (id, args, field, code) in [
         (
             1,
-            json!({"action":"create","instance_ref":"wrong","prompt":"secret-marker","request_key":"key"}),
+            json!({"instance_ref":"wrong","prompt":"secret-marker","request_key":"key"}),
             "instance_ref",
             "instance_mismatch",
         ),
         (
             2,
-            json!({"action":"create","instance_ref":"profile-ref","project_ref":"private-project","prompt":"secret-marker","request_key":"key"}),
+            json!({"instance_ref":"profile-ref","project_ref":"private-project","prompt":"secret-marker","request_key":"key"}),
             "project_ref",
             "project_unsupported",
         ),
         (
             3,
-            json!({"action":"create","instance_ref":"profile-ref","prompt":"","request_key":"key"}),
+            json!({"instance_ref":"profile-ref","prompt":"","request_key":"key"}),
             "prompt",
             "prompt_required",
         ),
         (
             4,
-            json!({"action":"create","instance_ref":"profile-ref","prompt":"secret-marker","request_key":""}),
+            json!({"instance_ref":"profile-ref","prompt":"secret-marker","request_key":""}),
             "request_key",
             "request_key_invalid",
         ),
         (
             5,
-            json!({"action":"create","instance_ref":"profile-ref","prompt":"secret-marker","request_key":"bad\nkey"}),
+            json!({"instance_ref":"profile-ref","prompt":"secret-marker","request_key":"bad\nkey"}),
             "request_key",
             "request_key_invalid",
         ),
     ] {
-        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":args}});
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":args}});
         w.write_all(format!("{request}\n").as_bytes())
             .await
             .unwrap();
@@ -4706,7 +4810,7 @@ async fn check_restricted_create(owner: &str, restrict_cwd: bool) {
     let job = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
     let (r, mut w) = tokio::io::split(client);
     let mut lines = BufReader::new(r).lines();
-    let request = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"create","arguments":{"action":"create","instance_ref":"wrong","project_ref":"private-project","prompt":"secret-marker","request_key":""}}});
+    let request = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"wrong","project_ref":"private-project","prompt":"secret-marker","request_key":""}}});
     w.write_all(format!("{request}\n").as_bytes())
         .await
         .unwrap();
@@ -4919,6 +5023,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             mode: catalog::DeliveryMode::Queue,
             request_key: "queue-key".into(),
             sender: None,
+            expected_turn: None,
         })
     };
     let denied = app.call(&identity(), req()).await.unwrap();
@@ -4933,6 +5038,100 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     let second = queue.call(&identity(), req()).await.unwrap();
     assert_eq!(first.structured_content, second.structured_content);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn current_delivery_keeps_the_exact_native_busy_turn() {
+    use herder::{
+        application::target::{DeliverRequest, TargetError, deliver_scoped},
+        domain::adapter::{
+            NativeReceipt, NativeSessionReader, Observation, ReadError, SendCommand, SendMode,
+            SessionActivity, SessionSnapshot,
+        },
+    };
+    struct BusyReader(FixtureReader);
+    impl NativeSessionReader for BusyReader {
+        async fn snapshot(&self, address: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
+            let mut snapshot = self.0.snapshot(address).await?;
+            snapshot.activity = SessionActivity::Busy {
+                turn_id: "native-turn".into(),
+            };
+            snapshot.capabilities[0].name = "deliver.current".into();
+            Ok(snapshot)
+        }
+        async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError> {
+            self.0.reconcile(receipt).await
+        }
+    }
+    struct CurrentSender;
+    impl BoundedNativeHandoff for CurrentSender {
+        fn submit_bounded(
+            &self,
+            plan: DispatchPlan,
+            _: &str,
+            _: &RequestKey,
+        ) -> Result<Admission, SubmitError> {
+            assert_eq!(plan.mode, SendMode::Current);
+            assert_eq!(plan.expected_turn.as_deref(), Some("native-turn"));
+            Ok(Admission {
+                receipt: NativeReceipt {
+                    target: plan.target,
+                    native_id: "receipt".into(),
+                },
+            })
+        }
+    }
+    let fixture = Fixture::new();
+    create(&fixture);
+    let target = address();
+    let reader = BusyReader(FixtureReader {
+        target: target.clone(),
+        reads: AtomicUsize::new(0),
+        db: fixture.db.clone(),
+    });
+    let session = SessionRef("issued".into());
+    let request = || DeliverRequest {
+        session: &session,
+        intent_id: "current-intent",
+        task_id: "current-task",
+        request_key: "current-key",
+        message: "continue",
+        sender: None,
+        command: SendCommand {
+            mode: SendMode::Current,
+        },
+        now: "now",
+        retain_until: "later",
+    };
+    assert_eq!(
+        deliver_scoped(
+            &fixture.authority(),
+            &target.instance,
+            &identity(),
+            &grants(),
+            &reader,
+            &CurrentSender,
+            Some("older-turn"),
+            request(),
+        )
+        .await,
+        Err(TargetError::SnapshotMismatch),
+    );
+    let result = deliver_scoped(
+        &fixture.authority(),
+        &target.instance,
+        &identity(),
+        &grants(),
+        &reader,
+        &CurrentSender,
+        None,
+        request(),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(DurableDispatch::Admitted(_))),
+        "{result:?}"
+    );
 }
 
 #[test]

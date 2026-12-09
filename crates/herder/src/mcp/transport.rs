@@ -1,5 +1,15 @@
 //! Native MCP stdio boundary. The default server has no application attached.
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     auth::identity::{
@@ -14,6 +24,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -22,6 +33,10 @@ use serde_json::{Value, json};
 /// The application must authorize each operation and its exact resources using
 /// the trusted caller; a verified principal alone is not a grant.
 pub type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = Option<CallToolResult>> + Send + 'a>>;
+
+#[derive(Clone)]
+pub struct OpenCodeCallerSession(pub catalog::DeliveryPeer);
+
 pub trait ApplicationPort: Send + Sync + 'static {
     /// None means this operation has no handler and must have no effect.
     fn call<'a>(
@@ -137,6 +152,195 @@ struct OwnerIsolation {
     read_timeout: Duration,
     mutation_timeout: Duration,
     retry_after: std::sync::Mutex<Option<std::time::Instant>>,
+    waiters: Arc<Semaphore>,
+    create_preflights: Arc<Semaphore>,
+    registry_reads: Arc<Semaphore>,
+    stop_holds: Arc<Semaphore>,
+    queued_creates: Mutex<HashMap<String, (String, String)>>,
+}
+
+pub const DEFAULT_OWNER_REQUEST_LIMIT: usize = 8;
+pub const MAX_OWNER_REQUEST_LIMIT: usize = 8;
+
+#[derive(Clone)]
+pub(crate) struct CreateAdmission {
+    isolation: Arc<OwnerIsolation>,
+    node_slots: Option<Arc<Semaphore>>,
+    label: AdmissionLabel,
+}
+
+#[derive(Clone)]
+struct AdmissionLabel {
+    owner: Option<Arc<str>>,
+    caller: Option<String>,
+    method: String,
+}
+
+type Permits = (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>);
+
+pub(crate) struct ActiveRequest {
+    permits: Option<Permits>,
+    label: AdmissionLabel,
+    id: u64,
+    started: std::time::Instant,
+    reason: Mutex<&'static str>,
+}
+
+impl ActiveRequest {
+    fn new(permits: Permits, label: AdmissionLabel) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let request = Self {
+            permits: Some(permits),
+            label,
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            started: std::time::Instant::now(),
+            reason: Mutex::new("worker_interrupted"),
+        };
+        if let Some(owner) = &request.label.owner {
+            let started_at_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            eprintln!(
+                "herder_owner_admission {}",
+                json!({"event":"start","request":request.id,"owner":owner.as_ref(),"caller":request.label.caller,"method":request.label.method,"started_at_ms":started_at_ms})
+            );
+        }
+        request
+    }
+
+    pub(crate) fn set_reason(&self, reason: &'static str) {
+        *self.reason.lock().unwrap() = reason;
+    }
+}
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        drop(self.permits.take());
+        if let Some(owner) = &self.label.owner {
+            eprintln!(
+                "herder_owner_admission {}",
+                json!({"event":"end","request":self.id,"owner":owner.as_ref(),"caller":self.label.caller,"method":self.label.method,"elapsed_ms":self.started.elapsed().as_millis(),"reason":*self.reason.get_mut().unwrap()})
+            );
+        }
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static QUEUED_CREATE: CreateAdmission;
+    static ACTIVE_REQUEST: Arc<ActiveRequest>;
+    static HOLD_ONLY_STOP: ();
+}
+
+/// A nested blocking worker can outlive its application-level response deadline.
+pub fn retain_admission() -> Option<impl Send> {
+    ACTIVE_REQUEST.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn hold_only_stop() -> bool {
+    HOLD_ONLY_STOP.try_with(|_| ()).is_ok()
+}
+
+impl CreateAdmission {
+    fn try_acquire(&self) -> Result<Permits, &'static str> {
+        let node = self
+            .node_slots
+            .clone()
+            .map(|slots| slots.try_acquire_owned())
+            .transpose()
+            .map_err(|_| "node_busy")?;
+        let owner = self
+            .isolation
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "owner_busy")?;
+        Ok((owner, node))
+    }
+    pub(crate) fn reserve(
+        &self,
+        intent: String,
+        payload: String,
+        record: impl FnOnce() -> Result<String, crate::application::scoped_stop::GateError>,
+    ) -> Result<(String, Option<CreateReservation>), &'static str> {
+        let mut queued = self.isolation.queued_creates.lock().unwrap();
+        if let Some((expected, task)) = queued.get(&intent) {
+            return if payload == *expected {
+                Ok((task.clone(), None))
+            } else {
+                Err("idempotency_conflict")
+            };
+        }
+        let pending = self
+            .isolation
+            .waiters
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "owner_queue_full")?;
+        let task = record().map_err(|error| match error {
+            crate::application::scoped_stop::GateError::IdempotencyConflict => {
+                "idempotency_conflict"
+            }
+            _ => "create_queue_unavailable",
+        })?;
+        queued.insert(intent.clone(), (payload, task.clone()));
+        Ok((
+            task,
+            Some(CreateReservation {
+                isolation: self.isolation.clone(),
+                intent,
+                _pending: pending,
+            }),
+        ))
+    }
+
+    async fn acquire_permits(&self) -> Permits {
+        loop {
+            let owner = self
+                .isolation
+                .slots
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("owner slots stay open");
+            let Some(node) = &self.node_slots else {
+                return (owner, None);
+            };
+            if let Ok(permit) = node.clone().try_acquire_owned() {
+                return (owner, Some(permit));
+            }
+            drop(owner);
+            let node = node
+                .clone()
+                .acquire_owned()
+                .await
+                .expect("node slots stay open");
+            if let Ok(owner) = self.isolation.slots.clone().try_acquire_owned() {
+                return (owner, Some(node));
+            }
+            drop(node);
+        }
+    }
+
+    pub(crate) async fn acquire(&self) -> ActiveRequest {
+        ActiveRequest::new(self.acquire_permits().await, self.label.clone())
+    }
+}
+
+pub(crate) struct CreateReservation {
+    isolation: Arc<OwnerIsolation>,
+    intent: String,
+    _pending: OwnedSemaphorePermit,
+}
+
+impl Drop for CreateReservation {
+    fn drop(&mut self) {
+        self.isolation
+            .queued_creates
+            .lock()
+            .unwrap()
+            .remove(&self.intent);
+    }
 }
 
 #[derive(Clone)]
@@ -145,6 +349,9 @@ pub struct NativeServer {
     application: Option<Arc<dyn ApplicationPort>>,
     isolation: Option<Arc<OwnerIsolation>>,
     node_slots: Option<Arc<tokio::sync::Semaphore>>,
+    create_queue_app: Option<Arc<dyn ApplicationPort>>,
+    owner_label: Option<Arc<str>>,
+    saturated_stop_hold: bool,
 }
 
 impl Default for NativeServer {
@@ -154,6 +361,9 @@ impl Default for NativeServer {
             application: None,
             isolation: None,
             node_slots: None,
+            create_queue_app: None,
+            owner_label: None,
+            saturated_stop_hold: false,
         }
     }
 }
@@ -174,23 +384,44 @@ impl NativeServer {
             application: Some(application),
             isolation: None,
             node_slots: None,
+            create_queue_app: None,
+            owner_label: None,
+            saturated_stop_hold: false,
         }
     }
 
     /// Each trusted owner gets its own admission limit. Synchronous adapter I/O
     /// must never run on the MCP executor, including a current-thread runtime.
     pub fn with_owner_isolation(mut self) -> Self {
+        self.set_owner_request_limit(DEFAULT_OWNER_REQUEST_LIMIT);
+        self
+    }
+    pub fn set_owner_request_limit(&mut self, limit: usize) {
+        assert!((1..=MAX_OWNER_REQUEST_LIMIT).contains(&limit));
         self.isolation = Some(Arc::new(OwnerIsolation {
-            slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            slots: Arc::new(Semaphore::new(limit)),
             retry_after: Default::default(),
             mutation_timeout: Duration::from_secs(135),
             read_timeout: Duration::from_secs(20),
+            waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
+            create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
+            registry_reads: Arc::new(Semaphore::new(2)),
+            stop_holds: Arc::new(Semaphore::new(1)),
+            queued_creates: Mutex::default(),
         }));
-        self
     }
 
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.node_slots = Some(slots);
+    }
+    pub(crate) fn set_owner_label(&mut self, label: String) {
+        self.owner_label = Some(Arc::from(label));
+    }
+    pub(crate) fn set_create_queue_application(&mut self, application: Arc<dyn ApplicationPort>) {
+        self.create_queue_app = Some(application);
+    }
+    pub(crate) fn enable_saturated_stop_hold(&mut self) {
+        self.saturated_stop_hold = true;
     }
 
     /// Narrow internal entry for a trusted application-internal caller.
@@ -204,7 +435,7 @@ impl NativeServer {
         self.call_application(application, request).await
     }
 
-    /// Effectful edge of `wait action=await`: repeat the pure probe until the
+    /// Effectful edge of `wait_await`: repeat the pure probe until the
     /// pure verdict ends it, the hold runs out, or the client cancels.
     async fn await_target(
         &self,
@@ -270,6 +501,16 @@ impl NativeServer {
         application: &Arc<dyn ApplicationPort>,
         request: catalog::Dispatched,
     ) -> Option<CallToolResult> {
+        self.call_application_with_method(application, request, None)
+            .await
+    }
+
+    async fn call_application_with_method(
+        &self,
+        application: &Arc<dyn ApplicationPort>,
+        request: catalog::Dispatched,
+        method: Option<&str>,
+    ) -> Option<CallToolResult> {
         // These owner-policy operations use verified configuration only, so
         // discovery remains available even when this owner's adapter is busy.
         let local_discovery = matches!(
@@ -281,6 +522,30 @@ impl NativeServer {
         let Some(isolation) = self.isolation.as_ref().filter(|_| !local_discovery) else {
             return application.call(&self.identity, request.request).await;
         };
+        if matches!(
+            &request.request,
+            catalog::Request::Session(catalog::Session::Resolve { .. })
+        ) {
+            // Registry lookups check scope without entering a native adapter.
+            let Ok(permit) = isolation.registry_reads.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":"registry_busy","effect":"none"}),
+                ));
+            };
+            let application = application.clone();
+            let identity = self.identity.clone();
+            let runtime = tokio::runtime::Handle::current();
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                runtime.block_on(application.call(&identity, request.request))
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Some(CallToolResult::structured_error(
+                    json!({"code":"registry_unavailable","effect":"none"}),
+                ))
+            });
+        }
         let read = request.access == catalog::Access::Read;
         if read
             && isolation
@@ -293,31 +558,7 @@ impl NativeServer {
                 json!({"code":"owner_read_cooling_down","effect":"none"}),
             ));
         }
-        let node_permit = match self
-            .node_slots
-            .clone()
-            .map(|slots| slots.try_acquire_owned())
-            .transpose()
-        {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Some(CallToolResult::structured_error(
-                    json!({"code":"node_busy","effect":"none"}),
-                ));
-            }
-        };
-        let permit = match isolation.slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Some(CallToolResult::structured_error(
-                    json!({"code":"owner_busy","effect":"none","message":"This owner has too many active requests"}),
-                ));
-            }
-        };
-        let application = application.clone();
-        let identity = self.identity.clone();
-        let runtime = tokio::runtime::Handle::current();
-        let (_read_lifetime, cancelled) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
         let read_timeout = match &request.request {
             catalog::Request::Search(catalog::Search::Indexed(input))
                 if input.mode != catalog::SearchMode::Exact =>
@@ -326,25 +567,130 @@ impl NativeServer {
             }
             _ => isolation.read_timeout,
         };
+        let admission = CreateAdmission {
+            isolation: isolation.clone(),
+            node_slots: self.node_slots.clone(),
+            label: AdmissionLabel {
+                owner: self.owner_label.clone(),
+                caller: match self.identity.caller() {
+                    Caller::Principal(p) => Some(p.id.0.clone()),
+                    _ => None,
+                },
+                method: method.unwrap_or("internal").to_owned(),
+            },
+        };
+        let queue_create = self.create_queue_app.is_some()
+            && matches!(
+                &request.request,
+                catalog::Request::Create(catalog::Create::Create { .. })
+            );
+        // A retry must attach to its accepted ticket even if a slot has since opened.
+        let slots = if queue_create
+            && !isolation
+                .queued_creates
+                .try_lock()
+                .is_ok_and(|queued| queued.is_empty())
+        {
+            Err("owner_queued")
+        } else {
+            admission.try_acquire()
+        };
+        let (permit, node_permit) = match slots {
+            Ok(permits) => permits,
+            Err(_) if queue_create => {
+                let Ok(preflight) = isolation.create_preflights.clone().try_acquire_owned() else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"owner_queue_full","effect":"none"}),
+                    ));
+                };
+                let application = self.create_queue_app.as_ref().unwrap().clone();
+                let identity = self.identity.clone();
+                let runtime = tokio::runtime::Handle::current();
+                return tokio::task::spawn_blocking(move || {
+                    let _preflight = preflight;
+                    runtime.block_on(
+                        QUEUED_CREATE
+                            .scope(admission, application.call(&identity, request.request)),
+                    )
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    Some(CallToolResult::structured_error(
+                        json!({"code":"create_queue_unavailable","effect":"unknown"}),
+                    ))
+                });
+            }
+            Err(_)
+                if self.saturated_stop_hold
+                    && matches!(&request.request, catalog::Request::Stop(_)) =>
+            {
+                // Persist the scoped hold without issuing a native interrupt.
+                let Ok(permit) = isolation.stop_holds.clone().try_acquire_owned() else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"stop_hold_busy","effect":"none"}),
+                    ));
+                };
+                let application = application.clone();
+                let identity = self.identity.clone();
+                let runtime = tokio::runtime::Handle::current();
+                let job = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    runtime.block_on(
+                        HOLD_ONLY_STOP.scope((), application.call(&identity, request.request)),
+                    )
+                });
+                return match tokio::time::timeout(isolation.mutation_timeout, job).await {
+                    Ok(Ok(reply)) => reply,
+                    _ => Some(CallToolResult::structured_error(
+                        json!({"code":"stop_hold_unconfirmed","effect":"unknown"}),
+                    )),
+                };
+            }
+            Err(_)
+                if method.is_some() && !matches!(&request.request, catalog::Request::Stop(_)) =>
+            {
+                let Ok(_waiting) = isolation.waiters.clone().try_acquire_owned() else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"owner_queue_full","effect":"none"}),
+                    ));
+                };
+                let Ok(permits) = tokio::time::timeout_at(
+                    started + isolation.read_timeout,
+                    admission.acquire_permits(),
+                )
+                .await
+                else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"owner_queue_timeout","effect":"none"}),
+                    ));
+                };
+                permits
+            }
+            Err(code) => {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":code,"effect":"none"}),
+                ));
+            }
+        };
+        let application = application.clone();
+        let identity = self.identity.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let active = Arc::new(ActiveRequest::new((permit, node_permit), admission.label));
         let mut task = tokio::task::spawn_blocking(move || {
             // Keep admission until the actual work ends, even if its caller
-            // times out. Dropping a JoinHandle cannot cancel blocking native I/O.
-            let _permits = (permit, node_permit);
-            runtime.block_on(async {
-                let call = application.call(&identity, request.request);
-                if read {
-                    tokio::select! {
-                        biased;
-                        _ = cancelled => None,
-                        result = call => result,
-                    }
-                } else {
-                    call.await
-                }
-            })
+            // times out: an adapter may be joining its own blocking worker.
+            let result = runtime.block_on(
+                ACTIVE_REQUEST.scope(active.clone(), application.call(&identity, request.request)),
+            );
+            active.set_reason(match &result {
+                Some(reply) if reply.is_error != Some(true) => "completed",
+                Some(_) => "error",
+                None => "unsupported",
+            });
+            result
         });
         let result = if read {
-            match tokio::time::timeout(read_timeout, task).await {
+            match tokio::time::timeout_at(started + read_timeout, task).await {
                 Ok(result) => result,
                 Err(_) => {
                     *isolation.retry_after.lock().unwrap() =
@@ -357,7 +703,7 @@ impl NativeServer {
         } else {
             // Submitted mutations retain their durable receipt and execution
             // guard until the adapter reports its bounded outcome. Never replay.
-            match tokio::time::timeout(isolation.mutation_timeout, &mut task).await {
+            match tokio::time::timeout_at(started + isolation.mutation_timeout, &mut task).await {
                 Ok(result) => result,
                 Err(_) => {
                     task.abort(); // Cancels only work that has not started.
@@ -413,39 +759,38 @@ fn check_metadata(ctx: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
     Ok(())
 }
 
-const WAIT_DESCRIPTION: &str = "register: herder wakes your session later; end your turn and do not poll. await (target session or workflow_run, timeout_ms ≤3h, default 55s): holds this call until the turn or run ends and returns its outcome; MCP-tasks clients (Claude Code via connector) run it in background and wake you, use it where herder cannot write into your session.";
-
 fn tools() -> Vec<Tool> {
     catalog::discovery()
         .into_iter()
         .map(|definition| {
-            Tool::new(
+            let mut tool = Tool::new(
                 definition.name,
-                match definition.name {
-                    "create" | "deliver" => format!("Herder {}. For Codex use settings with model, reasoningEffort or serviceTier on create or deliver.session. Explicit values win per field; otherwise keep current native settings. Task policy supplies missing fields. Read settingsDecision in the terminal delivery result. Create automatically attributes children to a known caller session. on_complete=none opts out of parent notifications.",definition.name),
-                    "configure" => "Change an existing Codex session with action=set_session, session_ref and settings containing model, reasoningEffort or serviceTier. Validates against the session model catalog, returns observed settings, and applies from the next turn without sending or interrupting a turn.".to_owned(),
-                    "discover" => "Discover nodes, instances, models and projects. model_quotas reads official GLM, MiniMax and Codex account plan windows, plus OpenCodex account-pool facts. Usage is per account, never per model: astra/sol/terra have no model windows. Unknown allowance is display-only.".into(),
-                    "session" => "Read or manage an owner-scoped session. Use status with session_ref for its last provider failure and model-interface quota breakdown.".into(),
-                    "watch" => "Report sessions created by the caller and optional owner-private pins. Use scope mine, tree or all on list/status. Use mark_reported to acknowledge results.".into(),
-                    "export" => "Export by sessionId. The owner archives the full native transcript. Read digest and handle, pass query for BM25-ranked excerpts, or maxTokens (512–8192, default 1500). Use hostId to disambiguate. Explicit inline=true supports up to 8192 source bytes.".to_owned(),
-                    "automation" => "Herder automation. For long commands use create with rule.kind=process_completion and existing resource claim bindings. After durable armed admission, end the agent turn; Herder renews leases and resumes the same session after completion. Inspect or reconcile the returned rule on an uncertain ACK. Do not poll with model turns, replay the command, or use HumanStop as sleep.".to_owned(),
-                    "wait" => WAIT_DESCRIPTION.to_owned(),
-                    "resource" => "FIFO rollout leases: acquire(resource_ref, holder=session ID, ttl=seconds), heartbeat, lease_release, cancel(queue_id), status. Each result identifies JSONL files ~/.herder/leases/<resource>.lease and .queue (HERDER_LEASE_DIR override). A queued session receives a grant callback. Canonical resource ownership: register/get/list, claim/renew/release, advisory declarations, and bind an owned claim to a supervised execution. Reuse the same resource identity for a shared device, deployment, workspace or build slot. Use the current claim ID and descriptor revision; unresolved process occupancy remains exclusive.".to_owned(),
-                    "sessions" => "List registered sessions of one owner instance. Each row carries the same status and activity time as session status, title, model, cwd and the native parent thread. Optional parent filters by the sender's nativeSessionId. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them.".to_owned(),
-                    "workflow" => "Durable TypeScript workflow sandbox. save type-checks the source before accepting; actions: save, list, get, run, status, cancel, trigger. The sandbox API (agent, sleep, wait, mcp, git, herder, deliver, now, log, phase) is documented by the built-in reference: get with name example.api. Built-in examples: example.lead-branch-debt, example.lead-sessions-stalled. run returns {run_id, status}; read the outcome with status(run_id): run.result, run.error, run.metadata.events. The same name and args return the existing run instead of starting another.".to_owned(),
-                    "workflow_block" => "Reusable typed blocks composed into every workflow: save {name, signature, source}, list, get. Built-in: github.waitCI.".to_owned(),
-                    "job_list" => "List workflow jobs of one owner instance. Without instance_ref the call is routed to the instance that serves it; with several candidates the error lists them. Durable background jobs support job_list (optional limit), job_get(jobId), and job_cancel(jobId). Workflow runs are read with workflow status(run_id).".to_owned(),
-                    "job_get" | "job_cancel" => "Durable background jobs of an owner instance: job_list (optional limit), job_get(jobId), job_cancel(jobId). Workflow runs are read with workflow status(run_id), not here.".to_owned(),
-                    _ => format!("Herder {} operation", definition.name),
-                },
+                definition.description,
                 definition
                     .input_schema
                     .as_object()
                     .expect("catalog schemas are objects")
                     .clone(),
-            )
+            );
+            tool.annotations = Some(ToolAnnotations::new().read_only(definition.read_only_hint));
+            tool
         })
         .collect()
+}
+
+fn deprecated_result(
+    mut result: CallToolResult,
+    deprecated: Option<serde_json::Value>,
+) -> CallToolResult {
+    if let Some(deprecated) = deprecated
+        && let Some(value) = result
+            .structured_content
+            .as_mut()
+            .and_then(|value| value.as_object_mut())
+    {
+        value.insert("deprecated".into(), deprecated);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -456,13 +801,19 @@ mod tests {
     fn wait_tool_description_requires_end_turn_without_polling() {
         let wait = tools()
             .into_iter()
-            .find(|tool| tool.name == "wait")
+            .find(|tool| tool.name == "wait_await")
             .expect("wait tool is advertised");
-        assert_eq!(
-            wait.description.as_deref(),
-            Some(super::WAIT_DESCRIPTION)
+        assert!(
+            wait.description
+                .as_deref()
+                .is_some_and(|text| text.contains("background"))
         );
-        assert!(super::WAIT_DESCRIPTION.contains("do not poll"));
+        assert_eq!(
+            wait.annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint),
+            Some(true)
+        );
     }
 }
 
@@ -494,19 +845,38 @@ impl ServerHandler for NativeServer {
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         check_metadata(&ctx)?;
+        let mut server = self.clone();
+        if matches!(server.identity.caller(), Caller::Principal(_))
+            && let Some(parent) = ctx
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|parts| parts.extensions.get::<OpenCodeCallerSession>())
+        {
+            // This resolves the caller's declared session under the owner's principal; it is not transport-verified self binding.
+            server.identity = server
+                .identity
+                .clone()
+                .with_caller_session(Some(parent.0.clone()));
+        }
         let mut request = request;
         crate::application::human_request::accept_input(&mut request)?;
-        let interactive = request.name == "human_request"
-            && request.arguments.as_ref().and_then(|a| a.get("action"))
-                == Some(&json!("resolve_interactive"))
+        let interactive = crate::application::human_request::is_interactive(&request)
             && ctx
                 .client_capabilities()
                 .and_then(|c| c.elicitation)
                 .is_some_and(|e| e.form.is_some());
-        let input = crate::mcp::await_turn::normalize_arguments(
-            &request.name,
-            Value::Object(request.arguments.unwrap_or_default()),
-        );
+        let raw_input = Value::Object(request.arguments.clone().unwrap_or_default());
+        let deprecated = catalog::legacy_deprecation(&request.name, &raw_input);
+        if let Some(deprecated) = &deprecated {
+            eprintln!(
+                "deprecated herder MCP tool caller={:?} tool={} use={} removed_after={}",
+                self.identity.caller(),
+                request.name,
+                deprecated["use"].as_str().unwrap_or("unknown"),
+                deprecated["removed_after"].as_str().unwrap_or("unknown")
+            );
+        }
+        let input = crate::mcp::await_turn::normalize_arguments(&request.name, raw_input);
         let parsed = match catalog::dispatch(&request.name, input) {
             Ok(parsed) => parsed,
             Err(catalog::DispatchError::UnknownTool) => {
@@ -517,6 +887,7 @@ impl ServerHandler for NativeServer {
             Err(error) => {
                 let detail = match error {
                     catalog::DispatchError::InvalidInput(error) => error.to_string(),
+                    catalog::DispatchError::InvalidArguments(message) => message,
                     _ => "unclassified action".to_owned(),
                 };
                 return Ok(CallToolResult::structured_error(json!({
@@ -528,35 +899,37 @@ impl ServerHandler for NativeServer {
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
-        )
-            && let Err(error) = self.identity.require_self(None) {
-                let (code, message) = match error {
-                    IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
-                    IdentityError::SelfBindingRequired => (
-                        "self_binding_required",
-                        "verified self-session binding required",
-                    ),
-                    IdentityError::SelfBindingMismatch => (
-                        "self_binding_mismatch",
-                        "self-session binding does not match caller",
-                    ),
-                };
-                return Ok(CallToolResult::structured_error(
-                    json!({"code":code, "effect":"none", "message":message}),
-                )
-                .into());
-            }
-        if let (Some(application), catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms })) =
-            (&self.application, &parsed.request)
+        ) && let Err(error) = self.identity.require_self(None)
         {
-            return Ok(self
+            let (code, message) = match error {
+                IdentityError::Unauthorized => ("unauthorized", "verified caller required"),
+                IdentityError::SelfBindingRequired => (
+                    "self_binding_required",
+                    "verified self-session binding required",
+                ),
+                IdentityError::SelfBindingMismatch => (
+                    "self_binding_mismatch",
+                    "self-session binding does not match caller",
+                ),
+            };
+            return Ok(CallToolResult::structured_error(
+                json!({"code":code, "effect":"none", "message":message}),
+            )
+            .into());
+        }
+        if let (
+            Some(application),
+            catalog::Request::Wait(catalog::Wait::Await { target, timeout_ms }),
+        ) = (&self.application, &parsed.request)
+        {
+            let result = self
                 .await_target(application, target, *timeout_ms, ctx.ct.cancelled())
-                .await
-                .into());
+                .await;
+            return Ok(deprecated_result(result, deprecated).into());
         }
         if let Some(application) = &self.application {
             if parsed.access == catalog::Access::Mutate
-                && !matches!(self.identity.caller(), Caller::Principal(_))
+                && !matches!(server.identity.caller(), Caller::Principal(_))
             {
                 return Ok(CallToolResult::structured_error(json!({"code":"unsupported", "effect":"none", "message":"operation is not connected"})).into());
             }
@@ -564,7 +937,7 @@ impl ServerHandler for NativeServer {
             let result = tokio::select! {
                 biased;
                 _ = ctx.ct.cancelled(), if read => return Err(ErrorData::internal_error("Read cancelled", None)),
-                result = self.call_application(application, parsed) => result,
+                result = server.call_application_with_method(application, parsed, Some(request.name.as_ref())) => result,
             };
             if let Some(result) = result {
                 if interactive
@@ -574,7 +947,7 @@ impl ServerHandler for NativeServer {
                 {
                     return Ok(crate::application::human_request::elicit(id)?.into());
                 }
-                return Ok(result.into());
+                return Ok(deprecated_result(result, deprecated).into());
             }
         }
         Ok(CallToolResult::structured_error(
@@ -625,6 +998,91 @@ mod wire_tests {
     }
 
     #[tokio::test]
+    async fn read_deadline_keeps_both_permits_until_nested_native_work_exits() {
+        nested_read_keeps_permits(false).await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_read_keeps_both_permits_until_native_work_exits() {
+        nested_read_keeps_permits(true).await;
+    }
+
+    async fn nested_read_keeps_permits(disconnect: bool) {
+        struct NestedRead {
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            started: Arc<tokio::sync::Notify>,
+        }
+        impl ApplicationPort for NestedRead {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                _: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                let release = self.release.lock().unwrap().take().unwrap();
+                let started = self.started.clone();
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || {
+                        started.notify_one();
+                        release.recv_timeout(Duration::from_secs(3)).unwrap();
+                    })
+                    .await
+                    .unwrap();
+                    Some(CallToolResult::structured(json!({})))
+                })
+            }
+        }
+        let (release, held) = std::sync::mpsc::channel();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let app: Arc<dyn ApplicationPort> = Arc::new(NestedRead {
+            release: Mutex::new(Some(held)),
+            started: started.clone(),
+        });
+        let mut server =
+            NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        let isolation = Arc::get_mut(server.isolation.as_mut().unwrap()).unwrap();
+        isolation.read_timeout = if disconnect {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(100)
+        };
+        let owner_slots = isolation.slots.clone();
+        let owner_limit = owner_slots.available_permits();
+        let node_slots = Arc::new(tokio::sync::Semaphore::new(1));
+        server.set_node_slots(node_slots.clone());
+        let request = catalog::dispatch("discover_projects", json!({})).unwrap();
+        let call =
+            tokio::spawn(async move { server.call_application(&app, request).await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        if disconnect {
+            call.abort();
+            assert!(call.await.unwrap_err().is_cancelled());
+        } else {
+            let result = call.await.unwrap();
+            assert_eq!(
+                result.structured_content.unwrap()["code"],
+                "owner_read_timeout"
+            );
+        }
+        let early = tokio::time::timeout(Duration::from_millis(60), node_slots.acquire()).await;
+        let held_owner = owner_slots.available_permits();
+        release.send(()).unwrap();
+        assert!(
+            early.is_err(),
+            "node permit released before the native read exited"
+        );
+        assert_eq!(held_owner, owner_limit - 1);
+        let permit = tokio::time::timeout(Duration::from_secs(2), node_slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(permit);
+        assert_eq!(owner_slots.available_permits(), owner_limit);
+        assert_eq!(node_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn timed_out_owner_read_keeps_capacity_and_mutations_keep_their_outcome() {
         let concrete = Arc::new(SlowApplication {
             calls: AtomicUsize::new(0),
@@ -637,8 +1095,13 @@ mod wire_tests {
             retry_after: Default::default(),
             mutation_timeout: Duration::from_secs(135),
             read_timeout: Duration::from_millis(20),
+            waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
+            create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
+            registry_reads: Arc::new(Semaphore::new(2)),
+            stop_holds: Arc::new(Semaphore::new(1)),
+            queued_creates: Mutex::default(),
         }));
-        let read = || catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
+        let read = || catalog::dispatch("discover_projects", json!({})).unwrap();
         let started = std::time::Instant::now();
         let result = server.call_application(&app, read()).await.unwrap();
         assert_eq!(
@@ -659,10 +1122,8 @@ mod wire_tests {
 
         tokio::time::sleep(Duration::from_millis(220)).await;
         let mutation = catalog::dispatch(
-            "stop",
-            json!({
-                "action":"stop","session_ref":"fixture","request_key":"fixture"
-            }),
+            "session_stop",
+            json!({"session_ref":"fixture","request_key":"fixture"}),
         )
         .unwrap();
         let result = server.call_application(&app, mutation).await.unwrap();
@@ -687,15 +1148,13 @@ mod wire_tests {
             NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
         sibling.set_node_slots(node.clone());
         let mutation = catalog::dispatch(
-            "stop",
-            json!({
-                "action":"stop","session_ref":"fixture","request_key":"fixture"
-            }),
+            "session_stop",
+            json!({"session_ref":"fixture","request_key":"fixture"}),
         )
         .unwrap();
         let result = owner.call_application(&app, mutation).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["retry"], "read_receipt");
-        let read = catalog::dispatch("discover", json!({"action":"projects"})).unwrap();
+        let read = catalog::dispatch("discover_projects", json!({})).unwrap();
         let result = sibling.call_application(&app, read).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["code"], "node_busy");
         // The worker returns the slot when the submitted operation finishes.
@@ -704,6 +1163,54 @@ mod wire_tests {
             .unwrap()
             .unwrap();
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn shared_node_wakes_waiting_owner_without_permit_livelock() {
+        let server = NativeServer::with_application(
+            Caller::Unknown,
+            Arc::new(SlowApplication {
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .with_owner_isolation();
+        let node = Arc::new(tokio::sync::Semaphore::new(8));
+        let held = node.clone().acquire_many_owned(8).await.unwrap();
+        let admission = CreateAdmission {
+            isolation: server.isolation.unwrap(),
+            node_slots: Some(node),
+            label: AdmissionLabel {
+                owner: None,
+                caller: None,
+                method: "create".into(),
+            },
+        };
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (ready, mut arrivals) = tokio::sync::mpsc::channel(9);
+        for _ in 0..9 {
+            let admission = admission.clone();
+            let ready = ready.clone();
+            let release = release.clone();
+            tokio::spawn(async move {
+                let active = admission.acquire().await;
+                ready.send(()).await.unwrap();
+                release.notified().await;
+                drop(active);
+            });
+        }
+        drop(held);
+        for _ in 0..8 {
+            tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(2), arrivals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        release.notify_waiters();
     }
 
     /// A session that runs for two reads and then completes.
@@ -844,7 +1351,7 @@ mod wire_tests {
         let (read, mut write) = tokio::io::split(client);
         let mut lines = BufReader::new(read).lines();
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}, "caller":"bob"});
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"nodes"}}});
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"discover_nodes","arguments":{}}});
         write
             .write_all(format!("{request}\n").as_bytes())
             .await
@@ -897,14 +1404,14 @@ mod wire_tests {
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}, "io.modelcontextprotocol/clientInfo":{"name":"admin", "version":"1"}});
         let mut requests = vec![
             json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"nodes"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"nodes","extra":true}}}),
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"deliver","arguments":{"action":"session","session_ref":"s","message":"m","mode":"current","request_key":"k"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"discover_nodes","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"discover_nodes","arguments":{"extra":true}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"s","message":"m","mode":"current","request_key":"k"}}}),
         ];
         let mut old = meta.clone();
         old["io.modelcontextprotocol/protocolVersion"] = json!("2025-06-18");
-        requests.push(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":old,"name":"discover","arguments":{"action":"nodes"}}}));
-        requests.push(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"discover","arguments":{"action":"instances"}}}));
+        requests.push(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":old,"name":"discover_nodes","arguments":{}}}));
+        requests.push(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"discover_instances","arguments":{}}}));
         for (index, request) in requests.iter().enumerate() {
             write
                 .write_all(format!("{request}\n").as_bytes())
@@ -997,12 +1504,17 @@ mod wire_tests {
             })
             .unwrap_or_default();
         assert!(
-            ["discover", "sessions", "create", "deliver"]
-                .iter()
-                .all(|name| names.contains(name)),
+            [
+                "discover_nodes",
+                "session_list",
+                "session_create",
+                "deliver_message"
+            ]
+            .iter()
+            .all(|name| names.contains(name)),
             "{listing}"
         );
-        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover","arguments":{"action":"nodes"}}});
+        let call = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"discover_nodes","arguments":{}}});
         let response = wire_exchange(&mut write, &mut lines, &call).await;
         assert_eq!(
             response["result"]["structuredContent"]["fake"], "read",

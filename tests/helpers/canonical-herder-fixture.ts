@@ -103,24 +103,23 @@ export class CanonicalCoreFixture {
   }
   readonly transport = { call: async (target: string, tool: string, args: ObjectValue): Promise<unknown> => {
     this.calls.push({ target, tool, args: copy(args) });
-    if (tool === "session" && args.action === "resolve") {
+    if (tool === "session_resolve") {
       const matches = [...this.bindings].filter(([, owner]) => owner.harness === args.harness
         && owner.native_session_id === args.native_session_id && (!args.node_ref || owner.node_ref === args.node_ref));
       if (matches.length !== 1) throw new Error("native_session_not_registered_or_ambiguous");
       return { complete: true, session_ref: matches[0]![0], owner: copy(matches[0]![1]) };
     }
-    if (tool !== "automation") throw new Error("unexpected canonical tool");
-    if (args.action === "list") return { rules: [...this.rows.values()].map(copy), complete: this.completeList };
-    if (args.action === "get" || args.action === "delete") {
+    if (tool === "automation_list") return { rules: [...this.rows.values()].map(copy), complete: this.completeList };
+    if (tool === "automation_get" || tool === "automation_delete") {
       const row = this.rows.get(args.rule_ref);
       if (!row) return { isError: true, structuredContent: { code: "rule_not_found", effect: "none", message: "No such rule" } };
-      if (args.action === "delete" && row.status !== "cancelled") {
+      if (tool === "automation_delete" && row.status !== "cancelled") {
         if (args.revision !== row.revision) throw new Error("revision_conflict");
         row.revision++; row.status = "cancelled"; row.wait.phase = "cancelled"; row.wait.wake_cancelled = true;
       }
       return copy(row);
     }
-    if (args.action !== "create") throw new Error("unexpected canonical action");
+    if (tool !== "automation_create") throw new Error("unexpected canonical tool");
     const key = JSON.stringify([args.session_ref, args.request_key]);
     const previous = this.keys.get(key);
     if (previous) {

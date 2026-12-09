@@ -96,7 +96,7 @@ impl Mesh {
         let peer = match self.routes.get(host) {
             Some(route) => route.peer().await.ok_or("owner_unreachable")?,
             None => {
-                let discovered = read(local, "discover", json!({"action":"instances"})).await?;
+                let discovered = read(local, "discover_instances", json!({})).await?;
                 if !discovered["instances"]
                     .as_array()
                     .ok_or("invalid_owner_response")?
@@ -110,8 +110,8 @@ impl Mesh {
         };
         let resolved = read(
             &peer,
-            "session",
-            json!({"action":"resolve","node_ref":host,"harness":harness,"native_session_id":id}),
+            "session_resolve",
+            json!({"node_ref":host,"harness":harness,"native_session_id":id}),
         )
         .await?;
         if resolved["owner"]["node_ref"] != host
@@ -125,8 +125,8 @@ impl Mesh {
             .ok_or("invalid_owner_response")?;
         read(
             &peer,
-            "session",
-            json!({"action":"watch_snapshot","session_ref":session}),
+            "session_watch_snapshot",
+            json!({"session_ref":session}),
         )
         .await
     }
@@ -152,7 +152,7 @@ impl Mesh {
         let mut owner = None;
         for (expected, peer) in candidates {
             let host = expected.or(hint).unwrap_or("local");
-            let rows = match read(&peer, "discover", json!({"action":"instances"})).await {
+            let rows = match read(&peer, "discover_instances", json!({})).await {
                 Ok(v) => v,
                 Err(code) => return Err(refused(&code, host)),
             };
@@ -174,14 +174,25 @@ impl Mesh {
                 }
             }
             for (node, harness) in scopes {
-                match read(&peer,"session",json!({"action":"resolve","native_session_id":id,"harness":harness,"node_ref":node})).await{
-                    Ok(v) if v["owner"]["node_ref"]==node && v["owner"]["native_session_id"]==id=>{
-                        if owner.is_some(){return Err(refused("ambiguous_native_identity",node))}
-                        owner=Some((node.to_owned(),harness.to_owned(),peer.clone()));
+                match read(
+                    &peer,
+                    "session_resolve",
+                    json!({"native_session_id":id,"harness":harness,"node_ref":node}),
+                )
+                .await
+                {
+                    Ok(v)
+                        if v["owner"]["node_ref"] == node
+                            && v["owner"]["native_session_id"] == id =>
+                    {
+                        if owner.is_some() {
+                            return Err(refused("ambiguous_native_identity", node));
+                        }
+                        owner = Some((node.to_owned(), harness.to_owned(), peer.clone()));
                     }
-                    Ok(_)=>return Err(refused("invalid_owner_response",node)),
-                    Err(e) if e=="native_session_not_registered"=>{},
-                    Err(e)=>return Err(refused(&e,node)),
+                    Ok(_) => return Err(refused("invalid_owner_response", node)),
+                    Err(e) if e == "native_session_not_registered" => {}
+                    Err(e) => return Err(refused(&e, node)),
                 }
             }
         }
@@ -196,11 +207,11 @@ impl Mesh {
             application::scoped_stop::watchlist::{PIN_LIMIT, Pin, list_name, report},
             mcp::catalog::{self, Watch},
         };
-        let args = request.arguments.as_ref()?;
-        let catalog::Request::Watch(action) =
-            catalog::dispatch("watch", Value::Object(args.clone()))
-                .ok()?
-                .request
+        let tool = request.name.to_string();
+        let args = request.arguments.clone().unwrap_or_default();
+        let catalog::Request::Watch(action) = catalog::dispatch(&tool, Value::Object(args.clone()))
+            .ok()?
+            .request
         else {
             return None;
         };
@@ -225,10 +236,9 @@ impl Mesh {
                     "target".into(),
                     json!({"hostId":host,"harness":harness,"nativeSessionId":id}),
                 );
-                let forwarded = CallToolRequestParams::new("watch").with_arguments(args);
+                let forwarded = CallToolRequestParams::new(tool.clone()).with_arguments(args);
                 Some(
-                    local
-                        .call_tool_once(forwarded)
+                    call_with_legacy(local, forwarded, Duration::from_secs(5))
                         .await
                         .unwrap_or_else(|_| refused("owner_unreachable", "local")),
                 )
@@ -240,7 +250,12 @@ impl Mesh {
                 if !(1..=525600).contains(&minutes) {
                     return Some(refused("invalid_stalled_minutes", "local"));
                 }
-                let stored = match read(local, "watch", json!({"action":"list","list":list,"scope":args.get("scope")})).await
+                let stored = match read(
+                    local,
+                    "watch_list",
+                    json!({"list":list,"scope":args.get("scope")}),
+                )
+                .await
                 {
                     Ok(v) => v,
                     Err(e) => return Some(refused(&e, "local")),
@@ -268,7 +283,7 @@ impl Mesh {
                 });
                 let (rows, plans) = tokio::join!(
                     futures_util::future::join_all(rows),
-                    read(local, "discover", json!({"action":"model_quotas"}))
+                    read(local, "discover_model_quotas", json!({}))
                 );
                 let plans = plans.unwrap_or(Value::Null);
                 let now = std::time::SystemTime::now()
@@ -276,9 +291,12 @@ impl Mesh {
                     .ok()?
                     .as_millis() as i64;
                 let mut status = herder::application::scoped_stop::watchlist::with_plan_summary(
-                    report(list, rows, minutes, now), &plans);
+                    report(list, rows, minutes, now),
+                    &plans,
+                );
                 if total > PIN_LIMIT {
-                    status["scope"] = json!({"complete":false,"count":total,"limitations":["status row limit"]});
+                    status["scope"] =
+                        json!({"complete":false,"count":total,"limitations":["status row limit"]});
                 }
                 Some(CallToolResult::structured(status).into())
             }
@@ -293,7 +311,11 @@ impl Mesh {
         let Some(args) = request.arguments.as_ref() else {
             return refused("invalid_request", "local");
         };
-        let Some(id) = args.get("sessionId").and_then(Value::as_str) else {
+        let Some(id) = args
+            .get("sessionId")
+            .or_else(|| args.get("session_ref"))
+            .and_then(Value::as_str)
+        else {
             return refused("invalid_request", "local");
         };
         let hint = args.get("hostId").and_then(Value::as_str);
@@ -308,18 +330,44 @@ impl Mesh {
             .as_mut()
             .unwrap()
             .insert("hostId".into(), json!(host));
-        match tokio::time::timeout(Duration::from_secs(30), peer.call_tool_once(request)).await {
-            Ok(Ok(response)) => response,
-            _ => refused("owner_unreachable", &host),
+        match call_with_legacy(&peer, request, Duration::from_secs(30)).await {
+            Ok(response) => response,
+            Err(_) => refused("owner_unreachable", &host),
         }
     }
 }
+async fn call_once(peer: &Peer<RoleClient>, request: CallToolRequestParams, timeout: Duration) -> Result<CallToolResponse, String> {
+    let response = tokio::time::timeout(timeout, peer.call_tool_once(request))
+        .await.map_err(|_| "owner_unreachable".to_owned())?
+        .map_err(|error| if herder::application::fleet::is_unknown_tool_response(&json!({"error":{"message":error.to_string()}})) {
+            herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()
+        } else { "owner_unreachable".to_owned() })?;
+    if let CallToolResponse::Complete(result) = &response
+        && result.is_error == Some(true)
+        && result.structured_content.as_ref().is_some_and(herder::application::fleet::is_unknown_tool_response)
+    { return Err(herder::application::fleet::LEGACY_TOOL_REQUIRED.to_owned()); }
+    Ok(response)
+}
+
+async fn call_with_legacy(peer: &Peer<RoleClient>, request: CallToolRequestParams, timeout: Duration) -> Result<CallToolResponse, String> {
+    let name = request.name.to_string();
+    let args = Value::Object(request.arguments.clone().unwrap_or_default());
+    match call_once(peer, request.clone(), timeout).await {
+        Err(error) if error == herder::application::fleet::LEGACY_TOOL_REQUIRED => {
+            let Some((legacy, legacy_args)) = herder::mcp::catalog::flat_to_legacy(&name, args) else { return Err(error); };
+            if legacy == name { return Err(error); }
+            let mut request = request;
+            request.name = legacy.into();
+            request.arguments = legacy_args.as_object().cloned();
+            call_once(peer, request, timeout).await
+        }
+        result => result,
+    }
+}
+
 async fn read(peer: &Peer<RoleClient>, name: &'static str, args: Value) -> Result<Value, String> {
-    let request =
-        CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
-    let Ok(Ok(CallToolResponse::Complete(result))) =
-        tokio::time::timeout(Duration::from_secs(5), peer.call_tool_once(request)).await
-    else {
+    let request = CallToolRequestParams::new(name).with_arguments(args.as_object().unwrap().clone());
+    let CallToolResponse::Complete(result) = call_with_legacy(peer, request, Duration::from_secs(5)).await? else {
         return Err("owner_unreachable".into());
     };
     let value = result.structured_content.ok_or("invalid_owner_response")?;

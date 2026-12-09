@@ -13,8 +13,6 @@ use herder::{
         create::OpenCodeCreateControl,
         read::{OpenCodeSessionMessages, OpenCodeSessionReader},
     },
-    application::automation_jobs::JobRegistry,
-    workflows::WorkflowApplication,
     application::{
         delivery_keys::DeliveryKeyRegistry,
         process_bindings::ProcessRuntimeConfig,
@@ -56,6 +54,7 @@ use herder::{
         catalog,
         transport::{ApplicationFuture, ApplicationPort},
     },
+    workflows::WorkflowApplication,
 };
 use serde_json::json;
 use std::{
@@ -106,7 +105,10 @@ impl BoundedNativeHandoff for NativeControl {
         // Scoped delivery invokes this synchronous handoff inside its snapshot runtime.
         // The gate has already checked the durable wait or canonical key binding.
         if key.0.starts_with(WAIT_WAKE_PREFIX) || DeliveryKeyRegistry::applies(&key.0) {
-            return thread_block_on(self.control.submit_automatic_continuation(plan, message, key));
+            return thread_block_on(
+                self.control
+                    .submit_automatic_continuation(plan, message, key),
+            );
         }
         thread_block_on(self.control.submit(plan, message, key))
     }
@@ -226,22 +228,25 @@ impl BoundedFreshRootCreate for NativeControl {
     fn create_root_with_options(
         &self,
         key: &str,
-        spec: &str,
+        _spec: &str,
         options: &herder::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
+        let mut body = json!({});
         if let Some(name) = &options.name {
-            let mut body = json!({"title":name,"location":{"directory":options.cwd}});
-            if let Some(model) = &options.model {
-                let Some((provider, id)) = model.split_once('/') else {
-                    return Err(SubmitError::DefinitelyNotSent {
-                        reason: "expected provider/model".into(),
-                    });
-                };
-                body["model"] = json!({"providerID":provider,"id":id});
-            }
-            return self.create_root_bounded(key, &body.to_string());
+            body["title"] = json!(name);
         }
-        self.create_root_bounded(key, spec)
+        if let Some(cwd) = &options.cwd {
+            body["location"] = json!({"directory":cwd});
+        }
+        if let Some(model) = &options.model {
+            let Some((provider, id)) = model.split_once('/') else {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "expected provider/model".into(),
+                });
+            };
+            body["model"] = json!({"providerID":provider,"id":id});
+        }
+        self.create_root_bounded(key, &body.to_string())
     }
     fn instance(&self) -> &InstanceRef {
         self.create.instance()
@@ -252,7 +257,7 @@ impl BoundedFreshRootCreate for NativeControl {
         request_key: &str,
         specification: &str,
     ) -> Result<SessionAddress, herder::domain::adapter::SubmitError> {
-        match self.block(self.create.create_once(request_key, specification)) {
+        match thread_block_on(self.create.create_once(request_key, specification)) {
             NativeCreateOutcome::Confirmed {
                 instance,
                 native_session_id,
@@ -385,7 +390,10 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         &self,
     ) -> Option<herder::application::scoped_stop::wait_automation::ContinuationCheck<'_>> {
         Some(Box::pin(async {
-            self.recovery.connection().read_api().await
+            self.recovery
+                .connection()
+                .read_api()
+                .await
                 .map(|api| api.has_synthetic_queue)
                 .map_err(|_| "automatic_continuation_unavailable")
         }))
@@ -441,7 +449,163 @@ struct OwnerApp {
     waits: Arc<WaitAutomationApplication>,
 }
 
+fn bounded_status(
+    needs_permission: bool,
+    archived: bool,
+    running: bool,
+    outcome: Option<&str>,
+) -> &'static str {
+    if needs_permission {
+        "needs_input"
+    } else if archived {
+        "stopped"
+    } else if running {
+        "running"
+    } else if outcome
+        .is_some_and(|value| matches!(value, "failed" | "error" | "cancelled" | "interrupted"))
+    {
+        "failed"
+    } else {
+        "idle"
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::bounded_status;
+
+    #[test]
+    fn terminal_failure_is_not_reported_as_idle() {
+        assert_eq!(
+            bounded_status(false, false, false, Some("failed")),
+            "failed"
+        );
+        assert_eq!(
+            bounded_status(false, false, true, Some("failed")),
+            "running"
+        );
+    }
+
+    #[test]
+    fn permission_archive_and_idle_keep_their_precedence() {
+        assert_eq!(
+            bounded_status(true, false, true, Some("failed")),
+            "needs_input"
+        );
+        assert_eq!(
+            bounded_status(false, true, false, Some("failed")),
+            "stopped"
+        );
+        assert_eq!(
+            bounded_status(false, false, false, Some("completed")),
+            "idle"
+        );
+    }
+}
+
 impl OwnerApp {
+    async fn status(
+        &self,
+        identity: &ConnectionIdentity,
+        session_ref: &str,
+    ) -> rmcp::model::CallToolResult {
+        use rmcp::model::CallToolResult;
+        let (canonical, address, _) = match super::owner_reads::authorize_reference(
+            identity,
+            &self.policy,
+            &self.instance,
+            session_ref,
+        ) {
+            Ok(value) => value,
+            Err(code) => {
+                return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
+            }
+        };
+        let session = match self
+            .reader
+            .reader
+            .get_session(&address, "herder-owner-status")
+            .await
+        {
+            Ok(session) => session,
+            Err(_) => {
+                return CallToolResult::structured_error(
+                    json!({"code":"source_unavailable","effect":"none"}),
+                );
+            }
+        };
+        let running = session.time.is_busy() == Some(true);
+        let status = bounded_status(
+            session.needs_permission == Some(true),
+            session.time.archived.is_some(),
+            running,
+            session.outcome.as_deref(),
+        );
+        let recent = if running {
+            None
+        } else {
+            match self
+                .reader
+                .reader
+                .recent_messages(&address, "herder-owner-status-result")
+                .await
+            {
+                Ok(recent) => Some(recent),
+                Err(_) => {
+                    return CallToolResult::structured_error(
+                        json!({"code":"source_unavailable","effect":"none"}),
+                    );
+                }
+            }
+        };
+        if !running {
+            let after = match self
+                .reader
+                .reader
+                .get_session(&address, "herder-owner-status-after-result")
+                .await
+            {
+                Ok(session) => session,
+                Err(_) => {
+                    return CallToolResult::structured_error(
+                        json!({"code":"source_unavailable","effect":"none"}),
+                    );
+                }
+            };
+            if after.time.updated != session.time.updated {
+                return CallToolResult::structured(json!({
+                    "session_ref": canonical.0,
+                    "status": "running",
+                    "complete": false,
+                    "source": {"kind":"native-session-resource","bounded":true,"changedDuringRead":true}
+                }));
+            }
+        }
+        let assistant = recent
+            .as_ref()
+            .and_then(|messages| messages.assistant.as_ref());
+        let (provider, model) = session
+            .model
+            .as_deref()
+            .and_then(|model| model.split_once('/'))
+            .unwrap_or(("", ""));
+        let interface_quota =
+            herder::application::interface_quota::snapshot(provider, model, None, None).await;
+        CallToolResult::structured(json!({
+            "session_ref": canonical.0,
+            "status": status,
+            "native_session_id": address.native_session_id,
+            "lastActivityAt": session.time.updated as i64,
+            "finishedAt": assistant.and_then(|message| message.time.clone()),
+            "assistant": assistant.map(|message| message.text.clone()),
+            "failure": if status == "failed" { session.outcome.clone() } else { None },
+            "model": session.model,
+            "interfaceQuota": interface_quota,
+            "complete": true,
+            "source": {"kind":"native-session-resource","bounded":true,"messageReads":if running {0}else{2}}
+        }))
+    }
+
     async fn export(
         &self,
         identity: &ConnectionIdentity,
@@ -527,6 +691,9 @@ impl ApplicationPort for OwnerApp {
                     .await,
                 );
             }
+            if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
+                return Some(self.status(identity, session_ref).await);
+            }
             let request = request.into_owner_read();
             let request = match request {
                 catalog::Request::Wait(catalog::Wait::Register {
@@ -564,6 +731,24 @@ impl ApplicationPort for OwnerApp {
             }
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
                 return Some(result);
+            }
+            if matches!(
+                &request,
+                catalog::Request::Session(catalog::Session::Context { .. })
+            ) {
+                return super::owner_reads::handle(
+                    identity,
+                    self.authority.caller_session(),
+                    &request,
+                    &self.policy,
+                    &self.instance,
+                    &self.workspace,
+                    &|_, _| {
+                        Err(ReadError(
+                            "session context does not read the native adapter".into(),
+                        ))
+                    },
+                );
             }
             if let Some(result) = super::owner_reads::native_search(
                 identity,
@@ -821,9 +1006,7 @@ pub async fn build(
     ));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(
-        WorkflowApplication::workflow_jobs_path(&policy.db),
-    )?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -867,6 +1050,9 @@ pub async fn build(
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
+        .with_saturated_stop_hold()
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
@@ -884,12 +1070,21 @@ pub async fn build(
         policy,
         instance,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
     })
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
-    let binding = build(opened, registry.clone()).await?;
+    let fallback = opened.clone();
+    let binding = match build(opened, registry.clone()).await {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("owner adapter startup unavailable cause={reason}");
+            super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
+    };
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await

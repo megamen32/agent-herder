@@ -293,8 +293,8 @@ export async function createCanonicalAutomationClient(options: CanonicalAutomati
     async resolveNative(harness, id, node) {
       const nodeRef = node ?? config.node_ref;
       if (!exact(harness, 128) || !exact(id) || (nodeRef !== undefined && !exact(nodeRef))) throw new Error("canonical_native_identity_invalid");
-      const result = await client.call("session", {
-        action: "resolve", harness, native_session_id: id, ...(nodeRef ? { node_ref: nodeRef } : {}),
+      const result = await client.call("session_resolve", {
+        harness, native_session_id: id, ...(nodeRef ? { node_ref: nodeRef } : {}),
       });
       const owner = result.owner as Record<string, unknown> | undefined;
       if (result.complete !== true || !exact(result.session_ref) || !owner

@@ -41,6 +41,7 @@ impl Page {
                 PageConnection::anchor(link.clone(), config.identity.clone()),
                 false,
             )),
+            None if config.bezbrowser.is_some() => Self::verified_bezbrowser(config, None).await,
             None => Self::attach(config, &config.identity.target_id).await,
         }
     }
@@ -53,6 +54,30 @@ impl Page {
             }
             Provider::Zai => Self::Zai(ZaiReader::from_extension(transport, scope, created)),
         }
+    }
+
+    async fn verified_bezbrowser(config: &Config, target: Option<&str>) -> Result<Self, RpcError> {
+        let mcp = config.bezbrowser.clone().ok_or(RpcError::Unavailable)?;
+        let browser_id = config.browser_id.clone().ok_or(RpcError::Unavailable)?;
+        let connection = PageConnection::claim_bezbrowser(
+            mcp,
+            browser_id,
+            config.identity.clone(),
+            target,
+            config.provider.origin(),
+        )
+        .await
+        .map_err(|_| RpcError::Unavailable)?;
+        let mut page = Self::from_extension(config, connection, target.is_none());
+        if let Err(error) = page.verify_scope(config).await {
+            if target.is_some() {
+                page.release().await;
+            } else {
+                page.close_created().await;
+            }
+            return Err(error);
+        }
+        Ok(page)
     }
 
     async fn verified_extension(
@@ -75,6 +100,9 @@ impl Page {
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, Some(target)).await;
         }
+        if config.bezbrowser.is_some() {
+            return Self::verified_bezbrowser(config, Some(target)).await;
+        }
         let mut identity = config.identity.clone();
         identity.target_id = target.to_owned();
         let url = &config.endpoint;
@@ -93,6 +121,9 @@ impl Page {
     pub(super) async fn create(config: &Config) -> Result<Self, RpcError> {
         if let Some(link) = &config.extension {
             return Self::verified_extension(config, link, None).await;
+        }
+        if config.bezbrowser.is_some() {
+            return Self::verified_bezbrowser(config, None).await;
         }
         let i = &config.identity;
         let url = &config.endpoint;
@@ -203,6 +234,13 @@ impl Page {
         Ok(target.target_id)
     }
 
+    pub(super) async fn clear_home_draft(&mut self, text: &str) -> bool {
+        match self {
+            Self::ChatGpt(page) => page.clear_home_draft(text).await.unwrap_or(false),
+            Self::Zai(_) => false,
+        }
+    }
+
     pub(super) async fn open_conversation(&mut self, id: &str) -> Result<(), RpcError> {
         match self {
             Self::ChatGpt(page) => Ok(page.open_conversation(id).await?),
@@ -250,6 +288,20 @@ impl Page {
                 .await
                 .map(|value| value.unwrap_or(Value::Null))
                 .map_err(|_| RpcError::Unavailable),
+        }
+    }
+
+    pub(super) async fn first_send_route(
+        &mut self,
+        ticket: &str,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<String>, RpcError> {
+        match self {
+            Self::ChatGpt(page) => page
+                .first_send_route(ticket, deadline)
+                .await
+                .map_err(RpcError::from),
+            Self::Zai(_) => Ok(None),
         }
     }
 
@@ -317,6 +369,33 @@ impl Page {
             }
             Self::Zai(_) if recovery.is_some() => Err(BrowserSubmitError::BeforeSend),
             Self::Zai(page) => page.submit_with_attachments(remote, text, files).await,
+        }
+    }
+
+    pub(super) async fn submit_first<F>(
+        &mut self,
+        text: &str,
+        files: &[BrowserAttachment],
+        input: &str,
+        arm_attempt: F,
+    ) -> Result<(String, String), BrowserSubmitError>
+    where
+        F: FnMut(&[String], &str) -> Result<(), BrowserSubmitError>,
+    {
+        match self {
+            Self::ChatGpt(page) => {
+                let mut arm_attempt = arm_attempt;
+                page.submit_guarded_with_attempt(
+                    None,
+                    text,
+                    files,
+                    None,
+                    Some(input),
+                    Some(&mut arm_attempt),
+                )
+                .await
+            }
+            Self::Zai(_) => Err(BrowserSubmitError::BeforeSend),
         }
     }
 

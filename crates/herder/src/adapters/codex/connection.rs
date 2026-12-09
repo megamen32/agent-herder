@@ -290,6 +290,21 @@ impl CodexConnection {
             None
         };
 
+        Self::spawn(instance, command, proxy_stream, deadline)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn spawn_isolated_stdio(instance: CodexInstance, mut command: Command) -> Result<Self, OpenError> {
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        Self::spawn(instance, command, None, None)
+    }
+
+    fn spawn(
+        instance: CodexInstance,
+        mut command: Command,
+        proxy_stream: Option<UnixStream>,
+        deadline: Option<Instant>,
+    ) -> Result<Self, OpenError> {
         let mut child = command.spawn().map_err(OpenError::Spawn)?;
         drop(command);
         let (incoming_tx, incoming) = mpsc::channel();
@@ -444,10 +459,18 @@ impl CodexConnection {
         thread: &str,
         timeout: Duration,
     ) -> Option<Value> {
+        self.wait_notification(timeout, |message| is_settings_event(message, thread))
+    }
+
+    pub(super) fn wait_notification(
+        &mut self,
+        timeout: Duration,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Option<Value> {
         if let Some(index) = self
             .notifications
             .iter()
-            .rposition(|v| is_settings_event(v, thread))
+            .rposition(&matches)
         {
             return Some(self.notifications.remove(index));
         }
@@ -456,7 +479,7 @@ impl CodexConnection {
             .incoming
             .recv_timeout(deadline.checked_duration_since(Instant::now())?)
         {
-            if is_settings_event(&message, thread) {
+            if matches(&message) {
                 return Some(message);
             }
             if message.get("method").is_some() {

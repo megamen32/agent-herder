@@ -1,6 +1,6 @@
 async function chatGptAccount(){
   if(location.origin!=="https://chatgpt.com")return {origin:location.origin};
-  const r=await fetch('/api/auth/session',{credentials:'same-origin',cache:'no-store'});
+  const r=await fetch(new URL('/api/auth/session',location.href).href,{credentials:'same-origin',cache:'no-store'});
   if(!r.ok)return {origin:location.origin};
   const s=await r.json();
   const id=s&&s.account&&s.account.id;

@@ -86,6 +86,7 @@ impl CodexControl {
                 .and_then(Value::as_str)
                 .map(String::from),
             service_tier: tier,
+            output_schema: None,
         })
     }
 
@@ -179,6 +180,7 @@ impl CodexControl {
                 None if v.is_null() => Some("normal".into()),
                 _ => None,
             }),
+            output_schema: None,
         };
         if observed.overlay(settings) != observed {
             return Err(unknown());

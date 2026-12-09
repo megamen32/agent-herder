@@ -147,6 +147,7 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                 )
             };
             let result = match &self.control {
+                _ if crate::mcp::transport::hold_only_stop() => stop_exact(None),
                 StopControl::HoldOnly => stop_exact(None),
                 StopControl::BrowserInput(control) => stop_exact(Some(control.as_ref())),
                 StopControl::Turn(control) => {
@@ -261,8 +262,8 @@ impl ScopedAuthority {
         let scope = format!("session:{}", session.0);
         tx.execute("INSERT INTO humanstop_holds(scope_ref,reason,created_at,released_at) VALUES (?1,'mcp_stop',?2,NULL) ON CONFLICT(scope_ref) DO UPDATE SET reason=excluded.reason,created_at=excluded.created_at,released_at=NULL",params![scope,now]).map_err(|_|GateError::Store)?;
         super::process_automation::cancel_for_stop(&tx, &scope, now)?;
+        super::wait_automation::cancel_for_stop(&tx, &scope, now)?;
         if let Some((control, request_key)) = browser {
-            super::wait_automation::cancel_for_stop(&tx, &scope, now)?;
             let Caller::Principal(principal) = identity.caller() else {
                 return Err(GateError::Invalid);
             };

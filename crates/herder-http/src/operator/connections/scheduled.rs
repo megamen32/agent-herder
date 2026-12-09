@@ -7,8 +7,8 @@ use axum::{
 use herder::mcp::catalog;
 use serde_json::{Value, json};
 
-async fn call(owner: &Owner, args: Value) -> Result<Value, Error> {
-    let request = catalog::dispatch("automation", args)
+async fn call(owner: &Owner, tool: &str, args: Value) -> Result<Value, Error> {
+    let request = catalog::dispatch(tool, args)
         .map_err(|_| error(StatusCode::BAD_REQUEST, "invalid_automation_request"))?;
     let r = owner
         .server
@@ -54,7 +54,7 @@ fn project(v: &Value, host: &str) -> Option<Value> {
     )
 }
 pub(super) async fn list(State(owner): State<Owner>) -> Result<Json<Value>, Error> {
-    let v = call(&owner, json!({"action":"list"})).await?;
+    let v = call(&owner, "automation_list", json!({})).await?;
     let rows = v["rules"]
         .as_array()
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "invalid_schedule_list"))?;
@@ -94,7 +94,7 @@ pub(super) async fn cancel(
     if body["action"] != "cancel" {
         return Err(error(StatusCode::BAD_REQUEST, "invalid_action"));
     }
-    let current = call(&owner, json!({"action":"get","rule_ref":id})).await?;
+    let current = call(&owner, "automation_get", json!({"rule_ref":id})).await?;
     let task = project(&current, &owner.host)
         .filter(|v| v["id"] == id.as_str())
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "unknown_schedule"))?;
@@ -109,7 +109,8 @@ pub(super) async fn cancel(
         .ok_or_else(|| error(StatusCode::BAD_GATEWAY, "missing_revision"))?;
     let saved = call(
         &owner,
-        json!({"action":"delete","rule_ref":id,"revision":revision}),
+        "automation_delete",
+        json!({"rule_ref":id,"revision":revision}),
     )
     .await?;
     let updated = project(&saved, &owner.host)

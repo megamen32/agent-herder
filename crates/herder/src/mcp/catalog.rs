@@ -68,7 +68,6 @@ pub struct JobCancel {
 }
 
 pub const COORDINATION_TOOLS: &[&str] = &[
-    "coordination_note",
     "coordination_note_create",
     "coordination_note_list",
     "coordination_note_get",
@@ -83,6 +82,8 @@ pub const COORDINATION_TOOLS: &[&str] = &[
     "human_messages",
     "project_digest",
     "project_integration",
+    // Multiplexed names remain internal dispatch aliases until the removal deadline.
+    "coordination_note",
 ];
 
 fn object_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
@@ -96,7 +97,9 @@ fn object_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
 
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
-        "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
+        "coordination_note_get"
+        | "coordination_note_list"
+        | "human_messages" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "project_memory" => args["action"] == "read",
         "worker" => args["action"] == "list",
@@ -106,42 +109,1195 @@ pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Flat {
+    pub name: &'static str,
+    pub tool: &'static str,
+    pub action: Option<&'static str>,
+    pub description: &'static str,
+    pub read_only: bool,
+}
+
+/// Hard deadline for deleting the multiplexed compatibility aliases below.
+pub const LEGACY_TOOL_NAMES_REMOVE_AFTER: &str = "2027-01-07";
+#[cfg(test)]
+const LEGACY_REMOVAL_ITEMS: &[&str] = &[
+    "LEGACY_TOOL_NAMES",
+    "flat_to_legacy",
+    "mixed-version forwarding",
+];
+
+pub const LEGACY_TOOL_NAMES: &[&str] = &[
+    "discover",
+    "sessions",
+    "session",
+    "create",
+    "deliver",
+    "resume",
+    "stop",
+    "search",
+    "watch",
+    "export",
+    "automation",
+    "workflow",
+    "workflow_block",
+    "wait",
+    "resource",
+    "configure",
+    "permission",
+    "accounts",
+    "human_request",
+    "agent_herder_search",
+    "session_queue",
+    "session_queue_processing_get",
+    "session_queue_processing_resume",
+    "coordination_note",
+    "project_digest",
+    "project_memory",
+    "worker",
+    "project_integration",
+];
+
+pub const FLAT: &[Flat] = &[
+    Flat {
+        name: "discover_nodes",
+        tool: "discover",
+        action: Some("nodes"),
+        description: "Discover configured Herder nodes.",
+        read_only: true,
+    },
+    Flat {
+        name: "discover_instances",
+        tool: "discover",
+        action: Some("instances"),
+        description: "Discover owner instances and their availability.",
+        read_only: true,
+    },
+    Flat {
+        name: "discover_models",
+        tool: "discover",
+        action: Some("models"),
+        description: "Discover models available on one owner instance.",
+        read_only: true,
+    },
+    Flat {
+        name: "discover_projects",
+        tool: "discover",
+        action: Some("projects"),
+        description: "Discover projects available on one owner instance.",
+        read_only: true,
+    },
+    Flat {
+        name: "discover_model_quotas",
+        tool: "discover",
+        action: Some("model_quotas"),
+        description: "Read account plan windows and model quota observations.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_list",
+        tool: "sessions",
+        action: Some("list"),
+        description: "List registered sessions for an owner instance.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_inventory",
+        tool: "sessions",
+        action: Some("inventory"),
+        description: "Read native session inventory from an owner instance.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_status",
+        tool: "session",
+        action: Some("status"),
+        description: "Read the status and latest provider failure for a session.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_watch_snapshot",
+        tool: "session",
+        action: Some("watch_snapshot"),
+        description: "Read the owner snapshot used for session watch decisions.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_resolve",
+        tool: "session",
+        action: Some("resolve"),
+        description: "Resolve a native session identity to its registered session.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_archive",
+        tool: "session",
+        action: Some("archive"),
+        description: "Archive an owner session with a request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_unarchive",
+        tool: "session",
+        action: Some("unarchive"),
+        description: "Unarchive an owner session with a request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_recent",
+        tool: "session",
+        action: Some("recent"),
+        description: "Read recent turns for a session.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_context",
+        tool: "session",
+        action: Some("context"),
+        description: "Read the verified caller's current session context.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_messages",
+        tool: "session",
+        action: Some("messages"),
+        description: "Read paginated messages for a session.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_attachment",
+        tool: "session",
+        action: Some("attachment"),
+        description: "Read one attachment from a session message.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_register",
+        tool: "session",
+        action: Some("register"),
+        description: "Register a native session with a durable request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_set_workspace",
+        tool: "session",
+        action: Some("workspace"),
+        description: "Set or clear the advertised workspace for a session.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_queue_get",
+        tool: "session",
+        action: Some("queue_get"),
+        description: "Read the queued delivery state for a native session.",
+        read_only: true,
+    },
+    Flat {
+        name: "session_queue_resume",
+        tool: "session",
+        action: Some("queue_resume"),
+        description: "Resume one queued delivery by its revision and input key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_create",
+        tool: "create",
+        action: Some("create"),
+        description: "Create a native session and submit its first prompt.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_create_named",
+        tool: "create",
+        action: Some("named"),
+        description: "Create a named session in an owner workspace.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_create_cloud",
+        tool: "create",
+        action: Some("cloud"),
+        description: "Create a cloud session through the configured owner.",
+        read_only: false,
+    },
+    Flat {
+        name: "deliver_message",
+        tool: "deliver",
+        action: Some("session"),
+        description: "Deliver a message to an existing session.",
+        read_only: false,
+    },
+    Flat {
+        name: "deliver_reply",
+        tool: "deliver",
+        action: Some("reply_to"),
+        description: "Deliver a reply to the session named by a reply reference.",
+        read_only: false,
+    },
+    Flat {
+        name: "deliver_receipt",
+        tool: "deliver",
+        action: Some("receipt"),
+        description: "Read the durable receipt for a delivery request.",
+        read_only: true,
+    },
+    Flat {
+        name: "deliver_envelope",
+        tool: "deliver",
+        action: None,
+        description: "Deliver an attributed cross-host envelope using inputId as its idempotency key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_resume",
+        tool: "resume",
+        action: Some("resume"),
+        description: "Resume a stopped session with a request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_stop",
+        tool: "stop",
+        action: Some("stop"),
+        description: "Stop a session with a request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "search_sessions",
+        tool: "search",
+        action: Some("search"),
+        description: "Search registered session metadata.",
+        read_only: true,
+    },
+    Flat {
+        name: "search_transcripts",
+        tool: "search",
+        action: Some("indexed"),
+        description: "Search indexed Herder transcripts.",
+        read_only: true,
+    },
+    Flat {
+        name: "watch_list",
+        tool: "watch",
+        action: Some("list"),
+        description: "List sessions and pins visible to the caller.",
+        read_only: true,
+    },
+    Flat {
+        name: "watch_status",
+        tool: "watch",
+        action: Some("status"),
+        description: "Read watch status and stalled-session observations.",
+        read_only: true,
+    },
+    Flat {
+        name: "watch_pin",
+        tool: "watch",
+        action: Some("pin"),
+        description: "Pin a session or owner target for reporting.",
+        read_only: false,
+    },
+    Flat {
+        name: "watch_unpin",
+        tool: "watch",
+        action: Some("unpin"),
+        description: "Remove a session or owner target from reporting pins.",
+        read_only: false,
+    },
+    Flat {
+        name: "watch_mark_reported",
+        tool: "watch",
+        action: Some("mark_reported"),
+        description: "Mark visible watch results as reported.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_export",
+        tool: "export",
+        action: Some("export"),
+        description: "Export the archived transcript or ranked excerpts for a session.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_list",
+        tool: "automation",
+        action: Some("list"),
+        description: "List durable automations for a session.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_get",
+        tool: "automation",
+        action: Some("get"),
+        description: "Read one durable automation rule.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_wait_status",
+        tool: "automation",
+        action: Some("wait_status"),
+        description: "Read the status of an automation wait route.",
+        read_only: true,
+    },
+    Flat {
+        name: "automation_create",
+        tool: "automation",
+        action: Some("create"),
+        description: "Create and durably arm an automation rule.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_update",
+        tool: "automation",
+        action: Some("update"),
+        description: "Update an automation rule at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_pause",
+        tool: "automation",
+        action: Some("pause"),
+        description: "Pause an automation rule at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_delete",
+        tool: "automation",
+        action: Some("delete"),
+        description: "Delete an automation rule at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_reconcile",
+        tool: "automation",
+        action: Some("reconcile"),
+        description: "Reconcile one automation child event.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_reconcile_process",
+        tool: "automation",
+        action: Some("reconcile_process"),
+        description: "Reconcile a durable process automation.",
+        read_only: false,
+    },
+    Flat {
+        name: "automation_cancel_execution",
+        tool: "automation",
+        action: Some("cancel_execution"),
+        description: "Cancel an automation execution by request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_list",
+        tool: "workflow",
+        action: Some("list"),
+        description: "List saved durable workflows.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_get",
+        tool: "workflow",
+        action: Some("get"),
+        description: "Read one workflow; use name=example.api for the built-in API reference.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_status",
+        tool: "workflow",
+        action: Some("status"),
+        description: "Read the status and outcome of a workflow run.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_save",
+        tool: "workflow",
+        action: Some("save"),
+        description: "Type-check and save a durable workflow.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_run",
+        tool: "workflow",
+        action: Some("run"),
+        description: "Run a saved workflow with stable name and arguments.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_cancel",
+        tool: "workflow",
+        action: Some("cancel"),
+        description: "Cancel a durable workflow run.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_trigger",
+        tool: "workflow",
+        action: Some("trigger"),
+        description: "Trigger saved workflows from an event.",
+        read_only: false,
+    },
+    Flat {
+        name: "workflow_block_list",
+        tool: "workflow_block",
+        action: Some("list"),
+        description: "List reusable workflow blocks.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_block_get",
+        tool: "workflow_block",
+        action: Some("get"),
+        description: "Read one reusable workflow block.",
+        read_only: true,
+    },
+    Flat {
+        name: "workflow_block_save",
+        tool: "workflow_block",
+        action: Some("save"),
+        description: "Save a typed reusable workflow block.",
+        read_only: false,
+    },
+    Flat {
+        name: "wait_register",
+        tool: "wait",
+        action: Some("register"),
+        description: "Register a durable wake for a session and end the turn.",
+        read_only: false,
+    },
+    Flat {
+        name: "wait_await",
+        tool: "wait",
+        action: Some("await"),
+        description: "Wait for a session or workflow run and return its outcome; tasks-capable clients run this in the background.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_list",
+        tool: "resource",
+        action: Some("list"),
+        description: "List registered resources in a scope.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_get",
+        tool: "resource",
+        action: Some("get"),
+        description: "Read one registered resource.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_status",
+        tool: "resource",
+        action: Some("status"),
+        description: "Read resource lease and occupancy status.",
+        read_only: true,
+    },
+    Flat {
+        name: "resource_register",
+        tool: "resource",
+        action: Some("register"),
+        description: "Register a resource identity and authority.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_update",
+        tool: "resource",
+        action: Some("update"),
+        description: "Update a resource at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_claim",
+        tool: "resource",
+        action: Some("claim"),
+        description: "Claim a resource for a purpose.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_renew",
+        tool: "resource",
+        action: Some("renew"),
+        description: "Renew an owned resource claim.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_release",
+        tool: "resource",
+        action: Some("release"),
+        description: "Release an owned resource claim.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_declare",
+        tool: "resource",
+        action: Some("declare"),
+        description: "Set or remove an advisory resource declaration.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_bind",
+        tool: "resource",
+        action: Some("bind"),
+        description: "Bind a resource claim to a supervised execution.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_acquire",
+        tool: "resource",
+        action: Some("acquire"),
+        description: "Acquire a FIFO resource lease.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_heartbeat",
+        tool: "resource",
+        action: Some("heartbeat"),
+        description: "Renew a FIFO resource lease heartbeat.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_lease_release",
+        tool: "resource",
+        action: Some("lease_release"),
+        description: "Release a FIFO resource lease.",
+        read_only: false,
+    },
+    Flat {
+        name: "resource_cancel",
+        tool: "resource",
+        action: Some("cancel"),
+        description: "Cancel a queued FIFO resource request.",
+        read_only: false,
+    },
+    Flat {
+        name: "config_get",
+        tool: "configure",
+        action: Some("get"),
+        description: "Read one scoped configuration value.",
+        read_only: true,
+    },
+    Flat {
+        name: "config_set",
+        tool: "configure",
+        action: Some("set"),
+        description: "Set one scoped configuration value at its expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "session_set_settings",
+        tool: "configure",
+        action: Some("set_session"),
+        description: "Update settings for the next turn of a session.",
+        read_only: false,
+    },
+    Flat {
+        name: "permission_get",
+        tool: "permission",
+        action: Some("get"),
+        description: "Read one pending permission request.",
+        read_only: true,
+    },
+    Flat {
+        name: "permission_respond",
+        tool: "permission",
+        action: Some("respond"),
+        description: "Respond to a permission request with a durable request key.",
+        read_only: false,
+    },
+    Flat {
+        name: "account_list",
+        tool: "accounts",
+        action: Some("list"),
+        description: "List configured provider accounts.",
+        read_only: true,
+    },
+    Flat {
+        name: "human_request_create",
+        tool: "human_request",
+        action: Some("create"),
+        description: "Create a durable request for a human answer.",
+        read_only: false,
+    },
+    Flat {
+        name: "human_request_get",
+        tool: "human_request",
+        action: Some("get"),
+        description: "Read a durable human request and optional answer.",
+        read_only: true,
+    },
+    Flat {
+        name: "human_request_resolve",
+        tool: "human_request",
+        action: Some("resolve"),
+        description: "Resolve a durable human request.",
+        read_only: false,
+    },
+    Flat {
+        name: "human_request_resolve_interactive",
+        tool: "human_request",
+        action: Some("resolve_interactive"),
+        description: "Resolve a human request through MCP elicitation.",
+        read_only: false,
+    },
+    Flat {
+        name: "job_list",
+        tool: "job_list",
+        action: None,
+        description: "List durable workflow jobs for an owner instance.",
+        read_only: true,
+    },
+    Flat {
+        name: "job_get",
+        tool: "job_get",
+        action: None,
+        description: "Read one durable workflow job.",
+        read_only: true,
+    },
+    Flat {
+        name: "job_cancel",
+        tool: "job_cancel",
+        action: None,
+        description: "Cancel one durable workflow job.",
+        read_only: false,
+    },
+    Flat {
+        name: "coordination_note_create",
+        tool: "coordination_note_create",
+        action: None,
+        description: "Create a scoped coordination note.",
+        read_only: false,
+    },
+    Flat {
+        name: "coordination_note_list",
+        tool: "coordination_note_list",
+        action: None,
+        description: "List coordination notes visible in a workspace or globally.",
+        read_only: true,
+    },
+    Flat {
+        name: "coordination_note_get",
+        tool: "coordination_note_get",
+        action: None,
+        description: "Read one coordination note by noteId.",
+        read_only: true,
+    },
+    Flat {
+        name: "coordination_note_update",
+        tool: "coordination_note_update",
+        action: None,
+        description: "Update an authored coordination note.",
+        read_only: false,
+    },
+    Flat {
+        name: "coordination_note_delete",
+        tool: "coordination_note_delete",
+        action: None,
+        description: "Delete an authored coordination note.",
+        read_only: false,
+    },
+    Flat {
+        name: "coordination_ownership_read",
+        tool: "coordination_ownership_read",
+        action: None,
+        description: "Read open coordination ownership questions.",
+        read_only: false,
+    },
+    Flat {
+        name: "coordination_ownership_claim",
+        tool: "coordination_ownership_claim",
+        action: None,
+        description: "Claim a coordination ownership question.",
+        read_only: false,
+    },
+    Flat {
+        name: "coordination_ownership_answer",
+        tool: "coordination_ownership_answer",
+        action: None,
+        description: "Answer a coordination ownership question.",
+        read_only: false,
+    },
+    Flat {
+        name: "message_reaction",
+        tool: "message_reaction",
+        action: None,
+        description: "Read or acknowledge reactions on a message.",
+        read_only: false,
+    },
+    Flat {
+        name: "human_messages",
+        tool: "human_messages",
+        action: None,
+        description: "Read authorized human messages or verify a cited envelope.",
+        read_only: true,
+    },
+    Flat {
+        name: "project_digest_presence",
+        tool: "project_digest",
+        action: Some("presence"),
+        description: "Record a quiet window for project digest delivery.",
+        read_only: false,
+    },
+    Flat {
+        name: "project_digest_queue",
+        tool: "project_digest",
+        action: Some("queue"),
+        description: "Queue one project digest update by id.",
+        read_only: false,
+    },
+    Flat {
+        name: "project_digest_flush",
+        tool: "project_digest",
+        action: Some("flush"),
+        description: "Flush one queued project digest batch.",
+        read_only: false,
+    },
+    Flat {
+        name: "project_memory_read",
+        tool: "project_memory",
+        action: Some("read"),
+        description: "Read project memory and its revision.",
+        read_only: true,
+    },
+    Flat {
+        name: "project_memory_write",
+        tool: "project_memory",
+        action: Some("write"),
+        description: "Write project memory at an expected revision.",
+        read_only: false,
+    },
+    Flat {
+        name: "worker_list",
+        tool: "worker",
+        action: Some("list"),
+        description: "List tracked project workers.",
+        read_only: true,
+    },
+    Flat {
+        name: "worker_update",
+        tool: "worker",
+        action: Some("update"),
+        description: "Update a tracked worker state and pull requests.",
+        read_only: false,
+    },
+    Flat {
+        name: "worker_resolve",
+        tool: "worker",
+        action: Some("resolve"),
+        description: "Resolve a tracked worker as done.",
+        read_only: false,
+    },
+    Flat {
+        name: "worker_reopen",
+        tool: "worker",
+        action: Some("reopen"),
+        description: "Reopen a tracked worker as working.",
+        read_only: false,
+    },
+    Flat {
+        name: "project_integration_status",
+        tool: "project_integration",
+        action: Some("status"),
+        description: "Read release bridge status for a project.",
+        read_only: true,
+    },
+    Flat {
+        name: "project_integration_inventory",
+        tool: "project_integration",
+        action: Some("inventory"),
+        description: "Read project worktree inventory for a target.",
+        read_only: true,
+    },
+];
+
+pub const TOOL_NAMES: &[&str] = &[
+    "discover_nodes",
+    "discover_instances",
+    "discover_models",
+    "discover_projects",
+    "discover_model_quotas",
+    "session_list",
+    "session_inventory",
+    "session_status",
+    "session_watch_snapshot",
+    "session_resolve",
+    "session_archive",
+    "session_unarchive",
+    "session_recent",
+    "session_context",
+    "session_messages",
+    "session_attachment",
+    "session_register",
+    "session_set_workspace",
+    "session_queue_get",
+    "session_queue_resume",
+    "session_create",
+    "session_create_named",
+    "session_create_cloud",
+    "deliver_message",
+    "deliver_reply",
+    "deliver_receipt",
+    "deliver_envelope",
+    "session_resume",
+    "session_stop",
+    "search_sessions",
+    "search_transcripts",
+    "watch_list",
+    "watch_status",
+    "watch_pin",
+    "watch_unpin",
+    "watch_mark_reported",
+    "session_export",
+    "automation_list",
+    "automation_get",
+    "automation_wait_status",
+    "automation_create",
+    "automation_update",
+    "automation_pause",
+    "automation_delete",
+    "automation_reconcile",
+    "automation_reconcile_process",
+    "automation_cancel_execution",
+    "workflow_list",
+    "workflow_get",
+    "workflow_status",
+    "workflow_save",
+    "workflow_run",
+    "workflow_cancel",
+    "workflow_trigger",
+    "workflow_block_list",
+    "workflow_block_get",
+    "workflow_block_save",
+    "wait_register",
+    "wait_await",
+    "resource_list",
+    "resource_get",
+    "resource_status",
+    "resource_register",
+    "resource_update",
+    "resource_claim",
+    "resource_renew",
+    "resource_release",
+    "resource_declare",
+    "resource_bind",
+    "resource_acquire",
+    "resource_heartbeat",
+    "resource_lease_release",
+    "resource_cancel",
+    "config_get",
+    "config_set",
+    "session_set_settings",
+    "permission_get",
+    "permission_respond",
+    "account_list",
+    "human_request_create",
+    "human_request_get",
+    "human_request_resolve",
+    "human_request_resolve_interactive",
+    "job_list",
+    "job_get",
+    "job_cancel",
+    "coordination_note_create",
+    "coordination_note_list",
+    "coordination_note_get",
+    "coordination_note_update",
+    "coordination_note_delete",
+    "coordination_ownership_read",
+    "coordination_ownership_claim",
+    "coordination_ownership_answer",
+    "message_reaction",
+    "human_messages",
+    "project_digest_presence",
+    "project_digest_queue",
+    "project_digest_flush",
+    "project_memory_read",
+    "project_memory_write",
+    "worker_list",
+    "worker_update",
+    "worker_resolve",
+    "worker_reopen",
+    "project_integration_status",
+    "project_integration_inventory",
+];
+
+fn collect_refs(value: &serde_json::Value, refs: &mut std::collections::BTreeSet<String>) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if let Some(reference) = object.get("$ref").and_then(serde_json::Value::as_str) {
+                refs.insert(reference.to_owned());
+            }
+            for value in object.values() {
+                collect_refs(value, refs);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                collect_refs(value, refs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prune_definitions(schema: &mut serde_json::Value) {
+    for key in ["$defs", "definitions"] {
+        let Some(definitions) = schema.as_object_mut().and_then(|object| object.remove(key)) else {
+            continue;
+        };
+        let Some(definitions) = definitions.as_object() else {
+            schema
+                .as_object_mut()
+                .expect("schema object")
+                .insert(key.into(), definitions);
+            continue;
+        };
+        let mut refs = std::collections::BTreeSet::new();
+        collect_refs(schema, &mut refs);
+        let mut needed = std::collections::BTreeSet::new();
+        let prefix = format!("{key}/");
+        while let Some(reference) = refs.pop_first() {
+            let Some(name) = reference
+                .strip_prefix("#/")
+                .and_then(|path| path.strip_prefix(&prefix))
+            else {
+                continue;
+            };
+            if !needed.insert(name.to_owned()) {
+                continue;
+            }
+            if let Some(definition) = definitions.get(name) {
+                collect_refs(definition, &mut refs);
+            }
+        }
+        let kept = definitions
+            .iter()
+            .filter(|(name, _)| needed.contains(*name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        schema
+            .as_object_mut()
+            .expect("schema object")
+            .insert(key.into(), serde_json::Value::Object(kept));
+    }
+}
+
+/// Reduce a tagged legacy schema to the exact action variant advertised by a flat tool.
+pub fn variant_schema(schema: serde_json::Value, action: &str) -> serde_json::Value {
+    let root_defs = schema.get("$defs").cloned();
+    let root_definitions = schema.get("definitions").cloned();
+    let Some(branch) = schema
+        .get("oneOf")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|branches| {
+            branches.iter().find(|branch| {
+                branch["properties"]["action"]["const"] == action
+                    || branch["properties"]["action"]["enum"]
+                        .as_array()
+                        .is_some_and(|values| values.len() == 1 && values[0] == action)
+            })
+        })
+        .cloned()
+    else {
+        return schema;
+    };
+    let mut branch = branch;
+    if let Some(definitions) = root_defs {
+        branch["$defs"] = definitions;
+    }
+    if let Some(definitions) = root_definitions {
+        branch["definitions"] = definitions;
+    }
+    if let Some(properties) = branch["properties"].as_object_mut() {
+        properties.remove("action");
+    }
+    if let Some(required) = branch["required"].as_array_mut() {
+        required.retain(|value| value != "action");
+    }
+    prune_definitions(&mut branch);
+    branch
+}
+
+fn flat(name: &str) -> Option<Flat> {
+    FLAT.iter().copied().find(|row| row.name == name)
+}
+
+pub fn routed_tool(name: &str) -> &str {
+    match name {
+        "agent_herder_search" => return "search",
+        "session_queue" | "session_queue_processing_get" | "session_queue_processing_resume" => {
+            return "session";
+        }
+        _ => {}
+    }
+    flat(name).map_or(name, |row| row.tool)
+}
+
+pub fn routed_action(name: &str, input: &serde_json::Value) -> Option<String> {
+    if name == "agent_herder_search" {
+        return Some("indexed".into());
+    }
+    if matches!(
+        name,
+        "session_queue_processing_get" | "session_queue_processing_resume"
+    ) {
+        return Some(
+            if name.ends_with("_get") {
+                "queue_get"
+            } else {
+                "queue_resume"
+            }
+            .into(),
+        );
+    }
+    if name == "session_queue" {
+        return match input.get("action").and_then(serde_json::Value::as_str) {
+            Some("get") => Some("queue_get".into()),
+            Some("resume") => Some("queue_resume".into()),
+            _ => None,
+        };
+    }
+    flat(name)
+        .and_then(|row| row.action.map(str::to_owned))
+        .or_else(|| {
+            input
+                .get("action")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
+        })
+}
+
+fn legacy_flat(name: &str, input: &serde_json::Value) -> Option<Flat> {
+    if name == "agent_herder_search" {
+        return flat("search_transcripts");
+    }
+    if name == "session_queue" {
+        return match input["action"].as_str() {
+            Some("get") => flat("session_queue_get"),
+            Some("resume") => flat("session_queue_resume"),
+            _ => None,
+        };
+    }
+    if matches!(
+        name,
+        "session_queue_processing_get" | "session_queue_processing_resume"
+    ) {
+        return flat(if name.ends_with("_get") {
+            "session_queue_get"
+        } else {
+            "session_queue_resume"
+        });
+    }
+    if name == "search"
+        && (input["scope"] == "indexed" || input["mode"].is_string() || input["mode"].is_object())
+    {
+        return flat("search_transcripts");
+    }
+    if name == "export" && input.get("action").is_none() {
+        return flat("session_export");
+    }
+    if name == "deliver" && input.get("action").is_none() {
+        return flat("deliver_envelope");
+    }
+    if name == "coordination_note" {
+        return input["action"]
+            .as_str()
+            .and_then(|action| flat(&format!("coordination_note_{action}")));
+    }
+    if name == "project_digest" {
+        return input["action"]
+            .as_str()
+            .and_then(|action| flat(&format!("project_digest_{action}")));
+    }
+    if let Some(action) = input["action"].as_str() {
+        if name == "project_memory" || name == "worker" || name == "project_integration" {
+            return flat(&format!("{name}_{action}"));
+        }
+        return FLAT
+            .iter()
+            .copied()
+            .find(|row| row.tool == name && row.action == Some(action));
+    }
+    None
+}
+
+pub fn legacy_deprecation(name: &str, input: &serde_json::Value) -> Option<serde_json::Value> {
+    legacy_flat(name, input).map(|row| {
+        let mut hint = serde_json::json!({
+            "use": row.name,
+            "removed_after": LEGACY_TOOL_NAMES_REMOVE_AFTER,
+        });
+        if name == "search" && input["action"] == "search" && input["mode"].is_string() {
+            hint["argument_renames"] = serde_json::json!({"project_ref":"project"});
+        }
+        hint
+    })
+}
+
+/// Translate a flat name for a peer that still exposes the multiplexed catalog.
+pub fn flat_to_legacy(
+    name: &str,
+    mut args: serde_json::Value,
+) -> Option<(&'static str, serde_json::Value)> {
+    let row = flat(name)?;
+    if let Some(action) = row.action {
+        args.as_object_mut()?
+            .insert("action".into(), serde_json::Value::String(action.into()));
+    }
+    Some((row.tool, args))
+}
+
 // Discovery and input dispatch both come from this declaration. Dispatch only
 // parses and classifies requests; it never executes an operation.
 macro_rules! catalog {
     ($( $name:literal => $variant:ident($ty:ty) { read: [$($read:literal),* $(,)?], mutate: [$($write:literal),* $(,)?] } ),* $(,)?) => {
-        const CORE_TOOL_COUNT: usize = [$($name),*, "agent_herder_search"].len();
-        pub const TOOL_NAMES: [&str; CORE_TOOL_COUNT + COORDINATION_TOOLS.len()] = {
-            let core = [$($name),*, "agent_herder_search"];
-            let mut names = [""; CORE_TOOL_COUNT + COORDINATION_TOOLS.len()];
-            let mut index = 0;
-            while index < core.len() {
-                names[index] = core[index];
-                index += 1;
-            }
-            while index < names.len() {
-                names[index] = COORDINATION_TOOLS[index - core.len()];
-                index += 1;
-            }
-            names
-        };
         #[derive(Debug, Clone, PartialEq)]
         pub enum Request { $($variant($ty)),*, Coordination { name: &'static str, arguments: serde_json::Value } }
-        pub fn discovery() -> Vec<ToolDefinition> {
-            let mut tools = vec![$(ToolDefinition { name: $name, input_schema: {
-                let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
-                let schema = if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema };
-                object_input_schema(schema)
-            } }),*];
-            // LLM clients send integers as strings; the server parses both.
-            for tool in &mut tools { crate::mcp::lax_int::widen_integers(&mut tool.input_schema); }
-            tools.push(ToolDefinition { name: "agent_herder_search", input_schema: object_input_schema(serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes")) });
-            tools.extend(COORDINATION_TOOLS.iter().map(|&name| ToolDefinition {
-                name, input_schema: serde_json::json!({"type":"object"}),
-            }));
-            tools
+        pub fn legacy_schema(name: &str) -> Option<serde_json::Value> {
+            Some(match name {
+                $($name => {
+                    let schema = serde_json::to_value(schemars::schema_for!($ty)).expect("schema serializes");
+                    if $name == "deliver" { delivery_schema(schema) } else if $name == "export" { export_schema(schema) } else { schema }
+                }),*
+                "agent_herder_search" => serde_json::to_value(schemars::schema_for!(IndexedSearch)).expect("schema serializes"),
+                _ => return None,
+            })
         }
-        pub fn dispatch(name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
+        pub fn action_access(tool: &str, action: &str) -> Option<Access> {
+            match tool {
+                $($name => match action {
+                    $( $read => Some(Access::Read), )*
+                    $( $write => Some(Access::Mutate), )*
+                    _ => None,
+                }),*
+                _ => None,
+            }
+        }
+        pub const CATALOG_ACTIONS: &[(&str, &str, Access)] = &[
+            $(
+                $(($name, $read, Access::Read),)*
+                $(($name, $write, Access::Mutate),)*
+            )*
+        ];
+        pub fn discovery() -> Vec<ToolDefinition> {
+            FLAT.iter().map(|row| {
+                let mut schema = flat_schema(row);
+                crate::mcp::lax_int::widen_integers(&mut schema);
+                ToolDefinition { name: row.name, description: row.description, read_only_hint: row.read_only, input_schema: object_input_schema(schema) }
+            }).collect()
+        }
+        pub fn dispatch(mut name: &str, input: serde_json::Value) -> Result<Dispatched, DispatchError> {
+            let mut input = input;
+            let flat_request = flat(name).is_some();
+            if let Some(row) = flat(name) {
+                let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
+                if fields.contains_key("action") {
+                    return Err(DispatchError::InvalidArguments(format!("tool {} does not accept action", row.name)));
+                }
+                if let Some(action) = row.action {
+                    fields.insert("action".into(), serde_json::Value::String(action.into()));
+                }
+                name = row.tool;
+            }
             if name == "deliver"
                 && input.get("action").is_none()
                 && ["target", "sender", "inputId", "message"].iter().any(|key| input.get(*key).is_some())
@@ -167,8 +1323,7 @@ macro_rules! catalog {
                 let access = if coordination_is_read(name, &input) { Access::Read } else { Access::Mutate };
                 return Ok(Dispatched { request: Request::Coordination { name, arguments: input }, access });
             }
-            let mut input = input;
-            if name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed")) {
+            if !flat_request && (name == "agent_herder_search" || (name == "search" && input.get("scope").and_then(|s| s.as_str()) == Some("indexed"))) {
                 let fields = input.as_object_mut().ok_or(DispatchError::UnclassifiedAction)?;
                 fields.remove("scope");
                 let filters = serde_json::from_value(input).map_err(DispatchError::InvalidInput)?;
@@ -182,13 +1337,13 @@ macro_rules! catalog {
                 }
                 "session_queue_processing_get" | "session_queue_processing_resume" => {
                     if input.get("action").is_some() || !input.is_object() { return Err(DispatchError::UnclassifiedAction); }
-                    input["action"] = serde_json::json!(if name.ends_with("_get") {"get"} else {"resume"});
+                    input["action"] = serde_json::json!(if name.ends_with("_get") {"queue_get"} else {"queue_resume"});
                     "session"
                 }
                 other => other,
             };
-            if name == "export" && input.get("sessionId").is_some() && input.get("action").is_none() { input["action"] = serde_json::json!("export"); }
-            if name == "search" && input["action"] == "search" && input.get("mode").is_some() {
+            if name == "export" && input.get("action").is_none() && (input.get("sessionId").is_some() || input.get("session_ref").is_some()) { input["action"] = serde_json::json!("export"); }
+            if !flat_request && name == "search" && input["action"] == "search" && input.get("mode").is_some() {
                 input["action"] = serde_json::json!("indexed");
                 if let Some(project) = input.as_object_mut().unwrap().remove("project_ref") { input["project"] = project; }
             }
@@ -225,6 +1380,8 @@ macro_rules! catalog {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolDefinition {
     pub name: &'static str,
+    pub description: &'static str,
+    pub read_only_hint: bool,
     pub input_schema: serde_json::Value,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +1398,7 @@ pub struct Dispatched {
 pub enum DispatchError {
     UnknownTool,
     InvalidInput(serde_json::Error),
+    InvalidArguments(String),
     UnclassifiedAction,
 }
 
@@ -449,8 +1607,8 @@ pub enum DeliveryMode {
     Start,
 }
 actions!(Deliver {
-    Receipt { session_ref: String, request_key: String },
-    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
+    Receipt { session_ref: String, request_key: String, #[serde(skip)] reconcile: bool },
+    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer>, #[serde(default, skip_serializing_if = "Option::is_none")] expected_turn: Option<String> },
     ReplyTo { reply_to: String, message: String, mode: DeliveryMode, request_key: String },
     Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
@@ -680,6 +1838,14 @@ pub enum Workflow {
         instance_ref: Option<String>,
         event: serde_json::Value,
     },
+    #[serde(skip)]
+    #[schemars(skip)]
+    VerifiedCodeRabbit {
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -898,6 +2064,276 @@ actions!(HumanRequest {
     ResolveInteractive { session_ref: String, request_id: String, resolution_ref: Option<String> },
 });
 
+// Coordination lives in the owner binary, so these mirrors keep its public
+// MCP schemas typed without making the catalog depend on private store types.
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum CoordinationScope {
+    Global,
+    Workspace,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+enum CoordinationNoteKind {
+    Working,
+    Avoid,
+    Handoff,
+    Info,
+    Question,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationNoteCreate {
+    scope: Option<CoordinationScope>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: Option<String>,
+    author_session_id: String,
+    kind: CoordinationNoteKind,
+    message: String,
+    author_harness: Option<String>,
+    paths: Option<Vec<String>>,
+    ttl_seconds: Option<u64>,
+    request_key: Option<String>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationNoteList {
+    scope: Option<CoordinationScope>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: Option<String>,
+    author_session_id: Option<String>,
+    include_closed: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationNoteGet {
+    note_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationNoteEdit {
+    note_id: String,
+    author_session_id: String,
+    kind: Option<CoordinationNoteKind>,
+    message: Option<String>,
+    paths: Option<Vec<String>>,
+    ttl_seconds: Option<u64>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationOwnershipRead {
+    question_id: Option<String>,
+    reader_session_id: String,
+    scope: Option<CoordinationScope>,
+    host_id: Option<String>,
+    cwd: Option<String>,
+    path: Option<String>,
+    author_session_id: Option<String>,
+    include_closed: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationOwnershipClaim {
+    question_id: String,
+    reader_session_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationOwnershipAnswer {
+    question_id: String,
+    answerer_session_id: String,
+    answer: String,
+    close: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationReaction {
+    project: String,
+    harness: String,
+    session_id: String,
+    message_id: String,
+    ack: Option<CoordinationAck>,
+}
+#[derive(JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationAck {
+    actor: String,
+    reaction: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct CoordinationSource {
+    harness: String,
+    session_id: String,
+    cwd: String,
+}
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum HumanMessagesArgs {
+    Source(CoordinationSource),
+    Envelope { envelope: String },
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectDigestPresence {
+    project: String,
+    quiet_ms: u64,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectDigestQueue {
+    project: String,
+    id: String,
+    text: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectDigestFlush {
+    project: String,
+    batch_id: String,
+    send: Option<bool>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectMemoryRead {
+    project: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectMemoryWrite {
+    project: String,
+    if_match: u64,
+    text: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct WorkerList {
+    project: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct WorkerUpdate {
+    project: String,
+    harness: String,
+    session_id: String,
+    state: String,
+    prs: Option<Vec<String>>,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct WorkerIdentity {
+    project: String,
+    harness: String,
+    session_id: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectIntegrationStatus {
+    cwd: String,
+}
+#[derive(JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(dead_code)]
+struct ProjectIntegrationInventory {
+    cwd: String,
+    target: Option<String>,
+}
+
+fn coordination_schema(name: &str) -> Option<serde_json::Value> {
+    Some(match name {
+        "coordination_note_create" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteCreate)).ok()?
+        }
+        "coordination_note_list" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteList)).ok()?
+        }
+        "coordination_note_get" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteGet)).ok()?
+        }
+        "coordination_note_update" | "coordination_note_delete" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationNoteEdit)).ok()?
+        }
+        "coordination_ownership_read" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipRead)).ok()?
+        }
+        "coordination_ownership_claim" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipClaim)).ok()?
+        }
+        "coordination_ownership_answer" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationOwnershipAnswer)).ok()?
+        }
+        "message_reaction" => {
+            serde_json::to_value(schemars::schema_for!(CoordinationReaction)).ok()?
+        }
+        "human_messages" => serde_json::to_value(schemars::schema_for!(HumanMessagesArgs)).ok()?,
+        "project_digest_presence" => {
+            serde_json::to_value(schemars::schema_for!(ProjectDigestPresence)).ok()?
+        }
+        "project_digest_queue" => {
+            serde_json::to_value(schemars::schema_for!(ProjectDigestQueue)).ok()?
+        }
+        "project_digest_flush" => {
+            serde_json::to_value(schemars::schema_for!(ProjectDigestFlush)).ok()?
+        }
+        "project_memory_read" => {
+            serde_json::to_value(schemars::schema_for!(ProjectMemoryRead)).ok()?
+        }
+        "project_memory_write" => {
+            serde_json::to_value(schemars::schema_for!(ProjectMemoryWrite)).ok()?
+        }
+        "worker_list" => serde_json::to_value(schemars::schema_for!(WorkerList)).ok()?,
+        "worker_update" => serde_json::to_value(schemars::schema_for!(WorkerUpdate)).ok()?,
+        "worker_resolve" | "worker_reopen" => {
+            serde_json::to_value(schemars::schema_for!(WorkerIdentity)).ok()?
+        }
+        "project_integration_status" => {
+            serde_json::to_value(schemars::schema_for!(ProjectIntegrationStatus)).ok()?
+        }
+        "project_integration_inventory" => {
+            serde_json::to_value(schemars::schema_for!(ProjectIntegrationInventory)).ok()?
+        }
+        _ => return None,
+    })
+}
+
+fn flat_schema(row: &Flat) -> serde_json::Value {
+    if row.name == "deliver_envelope" {
+        return serde_json::to_value(schemars::schema_for!(DeliveryEnvelope))
+            .expect("schema serializes");
+    }
+    if let Some(mut schema) = legacy_schema(row.tool) {
+        crate::mcp::lax_int::widen_integers(&mut schema);
+        return row
+            .action
+            .map_or(schema.clone(), |action| variant_schema(schema, action));
+    }
+    coordination_schema(row.name).expect("flat coordination schema exists")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,565 +2344,609 @@ mod tests {
         serde_json::from_value::<T>(value).is_ok()
     }
 
+    fn sample_from_schema(schema: &Value, root: &Value) -> Value {
+        if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+            let target = root
+                .pointer(reference.strip_prefix("#").unwrap_or(reference))
+                .unwrap_or_else(|| panic!("missing schema reference {reference}"));
+            return sample_from_schema(target, root);
+        }
+        if let Some(value) = schema.get("const") {
+            return value.clone();
+        }
+        if let Some(values) = schema.get("enum").and_then(Value::as_array)
+            && let Some(value) = values.iter().find(|value| !value.is_null())
+        {
+            return value.clone();
+        }
+        for key in ["oneOf", "anyOf"] {
+            if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+                for branch in branches {
+                    let value = sample_from_schema(branch, root);
+                    if !value.is_null() || branches.len() == 1 {
+                        return value;
+                    }
+                }
+            }
+        }
+        if schema.get("type").and_then(Value::as_str) == Some("object")
+            || schema.get("properties").is_some()
+        {
+            let mut value = serde_json::Map::new();
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for name in required.iter().filter_map(Value::as_str) {
+                    let property = schema
+                        .get("properties")
+                        .and_then(|properties| properties.get(name))
+                        .unwrap_or_else(|| panic!("missing schema property {name}"));
+                    value.insert(name.to_owned(), sample_from_schema(property, root));
+                }
+            }
+            return Value::Object(value);
+        }
+        match schema.get("type").and_then(Value::as_str) {
+            Some("array") => {
+                if schema
+                    .get("minItems")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|minimum| minimum > 0)
+                {
+                    let item = schema
+                        .get("items")
+                        .map(|items| sample_from_schema(items, root))
+                        .unwrap_or(Value::Null);
+                    Value::Array(vec![item])
+                } else {
+                    Value::Array(Vec::new())
+                }
+            }
+            Some("boolean") => Value::Bool(false),
+            Some("integer") | Some("number") => Value::from(1),
+            Some("string") => Value::String("sample".into()),
+            Some("null") => Value::Null,
+            _ => Value::Object(serde_json::Map::new()),
+        }
+    }
+
+    fn sample_arguments(tool: &ToolDefinition) -> Value {
+        sample_from_schema(&tool.input_schema, &tool.input_schema)
+    }
+
+    fn source_files(path: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                source_files(&path, files);
+            } else if matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("rs" | "ts" | "py" | "mjs" | "js")
+            ) {
+                files.push(path);
+            }
+        }
+    }
+
     #[test]
     fn catalog_has_unique_names_and_no_legacy_workspace() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().collect();
         assert_eq!(names.len(), TOOL_NAMES.len());
         assert_eq!(names.len(), discovery().len());
-        assert!(names.contains(&"resource"));
+        assert!(names.contains(&"resource_list"));
         assert!(!names.contains(&"workspace"));
     }
 
     #[test]
     fn public_catalog_uses_flat_workflow_accounts_and_session_operations() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().copied().collect();
-        assert!(names.contains("workflow_block"));
-        assert!(names.contains("accounts"));
+        assert!(names.contains("workflow_block_list"));
+        assert!(names.contains("account_list"));
         assert!(!names.contains("block"));
         assert!(!names.contains("session_queue"));
         assert!(!names.contains("launch_codex_cloud"));
         assert!(!names.contains("list_codex_cloud_accounts"));
 
-        let session = discovery().into_iter().find(|tool| tool.name == "session").unwrap();
-        let session_actions: std::collections::HashSet<_> = session.input_schema["oneOf"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|branch| branch["properties"]["action"]["const"].as_str())
-            .collect();
-        assert!(session_actions.contains("queue_get"));
-        assert!(session_actions.contains("queue_resume"));
-
-        assert!(dispatch("accounts", json!({"action":"list"})).is_ok());
-        assert!(dispatch("create", json!({
-            "action":"cloud", "prompt":"p", "name":"n",
-            "sender":{"hostId":"h","harness":"claude","nativeSessionId":"s"}
-        })).is_ok(), "{:?}", dispatch("create", json!({
-            "action":"cloud", "prompt":"p", "name":"n",
-            "sender":{"hostId":"h","harness":"claude","nativeSessionId":"s"}
-        })));
-        assert!(dispatch("session", json!({
-            "action":"queue_get", "hostId":"h", "harness":"zcode", "sessionId":"s"
-        })).is_ok(), "{:?}", dispatch("session", json!({
-            "action":"queue_get", "hostId":"h", "harness":"zcode", "sessionId":"s"
-        })));
-        assert!(dispatch("session", json!({
-            "action":"queue_resume", "hostId":"h", "harness":"zcode", "sessionId":"s",
-            "inputId":"k", "expectedRevision":2
-        })).is_ok());
+        assert!(dispatch("account_list", json!({})).is_ok());
+        assert!(
+            dispatch(
+                "session_create_cloud",
+                json!({
+                    "prompt":"p", "name":"n",
+                    "sender":{"hostId":"h","harness":"claude","nativeSessionId":"s"}
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch(
+                "session_queue_get",
+                json!({
+                    "hostId":"h", "harness":"zcode", "sessionId":"s"
+                })
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch(
+                "session_queue_resume",
+                json!({
+                    "hostId":"h", "harness":"zcode", "sessionId":"s",
+                    "inputId":"k", "expectedRevision":2
+                })
+            )
+            .is_ok()
+        );
     }
     #[test]
-    fn discovery_and_dispatch_agree_on_all_action_branches() {
-        // Each declared action gets an input that must deserialize and carry the
-        // intended access class; the schema must expose exactly those actions.
+    fn discovery_and_dispatch_agree_on_flat_rows() {
+        assert_eq!(TOOL_NAMES.len(), FLAT.len());
+        assert_eq!(discovery().len(), FLAT.len());
+        for row in FLAT {
+            let tool = discovery()
+                .into_iter()
+                .find(|tool| tool.name == row.name)
+                .unwrap();
+            assert_eq!(tool.input_schema["type"], "object", "{}", row.name);
+            assert!(tool.input_schema.get("action").is_none(), "{}", row.name);
+            assert!(tool.input_schema.get("oneOf").is_none(), "{}", row.name);
+            assert_eq!(tool.read_only_hint, row.read_only, "{}", row.name);
+        }
         let cases = [
-            ("job_list", json!({"limit":5}), Access::Read),
-            ("job_get", json!({"jobId":"test"}), Access::Read),
-            ("job_cancel", json!({"jobId":"test"}), Access::Mutate),
+            ("discover_nodes", json!({}), Access::Read),
             (
-                "session",
-                json!({"action":"queue_get","hostId":"n","harness":"zcode","sessionId":"s"}),
+                "session_queue_get",
+                json!({"hostId":"n","harness":"zcode","sessionId":"s"}),
                 Access::Read,
             ),
             (
-                "session",
-                json!({"action":"queue_resume","hostId":"n","harness":"zcode","sessionId":"s","inputId":"k","expectedRevision":2}),
+                "session_queue_resume",
+                json!({"hostId":"n","harness":"zcode","sessionId":"s","inputId":"k","expectedRevision":2}),
                 Access::Mutate,
             ),
             (
-                "session",
-                json!({"action":"resolve","harness":"codex","native_session_id":"native","node_ref":"node"}),
+                "deliver_receipt",
+                json!({"session_ref":"s","request_key":"k"}),
                 Access::Read,
             ),
             (
-                "deliver",
-                json!({"action":"receipt","session_ref":"session","request_key":"original"}),
+                "workflow_run",
+                json!({"name":"n","args":{}}),
+                Access::Mutate,
+            ),
+            (
+                "wait_await",
+                json!({"target":{"kind":"session","session_ref":"s"}}),
+                Access::Read,
+            ),
+            ("resource_status", json!({"resource_ref":"r"}), Access::Read),
+            (
+                "config_get",
+                json!({"target":{"type":"node","node_ref":"n"},"key":"k"}),
                 Access::Read,
             ),
             (
-                "automation",
-                json!({"action":"wait_status","harness":"codex","native_session_id":"native","node_ref":"node"}),
+                "human_request_get",
+                json!({"session_ref":"s","request_id":"id"}),
                 Access::Read,
             ),
-            ("discover", json!({"action":"nodes"}), Access::Read),
-            ("discover", json!({"action":"instances"}), Access::Read),
+            ("project_memory_read", json!({"project":"p"}), Access::Read),
             (
-                "discover",
-                json!({"action":"projects","instance_ref":"i"}),
-                Access::Read,
-            ),
-            (
-                "discover",
-                json!({"action":"models","instance_ref":"i"}),
-                Access::Read,
-            ),
-            (
-                "configure",
-                json!({"action":"set_session","session_ref":"s","settings":{"reasoningEffort":"low"}}),
-                Access::Mutate,
-            ),
-            (
-                "watch",
-                json!({"action":"pin","sessionId":"s","goal":"finish"}),
-                Access::Mutate,
-            ),
-            (
-                "watch",
-                json!({"action":"unpin","target":{"hostId":"h","harness":"codex","nativeSessionId":"s"}}),
-                Access::Mutate,
-            ),
-            (
-                "session",
-                json!({"action":"watch_snapshot","session_ref":"s"}),
-                Access::Read,
-            ),
-            ("discover", json!({"action":"model_quotas"}), Access::Read),
-            ("accounts", json!({"action":"list"}), Access::Read),
-            ("workflow_block", json!({"action":"list"}), Access::Read),
-            ("workflow_block", json!({"action":"get","name":"n"}), Access::Read),
-            ("workflow_block", json!({"action":"save","name":"n","source":"s","signature":"x"}), Access::Mutate),
-            ("workflow", json!({"action":"list"}), Access::Read),
-            ("workflow", json!({"action":"get","name":"n"}), Access::Read),
-            ("workflow", json!({"action":"status","run_id":"r"}), Access::Read),
-            ("workflow", json!({"action":"save","name":"n","source":"s"}), Access::Mutate),
-            ("workflow", json!({"action":"run","name":"n","args":{}}), Access::Mutate),
-            ("workflow", json!({"action":"cancel","run_id":"r"}), Access::Mutate),
-            ("workflow", json!({"action":"trigger","event":{}}), Access::Mutate),
-            ("wait", json!({"action":"register","session_ref":"s","request_key":"k","kind":{"kind":"timer","delay_ms":1},"wake_message":"w"}), Access::Mutate),
-            ("wait", json!({"action":"await","target":{"kind":"session","session_ref":"s"},"timeout_ms":1000}), Access::Read),
-            (
-                "session",
-                json!({"action":"status","session_ref":"s"}),
-                Access::Read,
-            ),
-            ("watch", json!({"action":"list"}), Access::Read),
-            ("watch", json!({"action":"status"}), Access::Read),
-            ("watch", json!({"action":"mark_reported"}), Access::Mutate),
-            ("sessions", json!({"action":"list"}), Access::Read),
-            (
-                "sessions",
-                json!({"action":"inventory","node_ref":"n","instance_ref":"i"}),
-                Access::Read,
-            ),
-            (
-                "session",
-                json!({"action":"recent","session_ref":"s"}),
-                Access::Read,
-            ),
-            ("session", json!({"action":"context"}), Access::Read),
-            (
-                "session",
-                json!({"action":"context","session_ref":"s"}),
-                Access::Read,
-            ),
-            (
-                "session",
-                json!({"action":"archive","session_ref":"s","request_key":"archive"}),
-                Access::Mutate,
-            ),
-            (
-                "session",
-                json!({"action":"unarchive","session_ref":"s","request_key":"unarchive"}),
-                Access::Mutate,
-            ),
-            (
-                "session",
-                json!({"action":"register","instance_ref":"browser-profile","native_session_id":"conversation","request_key":"registration"}),
-                Access::Mutate,
-            ),
-            (
-                "session",
-                json!({"action":"workspace","session_ref":"s","workspace":{"node_ref":"n","path":"/work/project"},"request_key":"workspace"}),
-                Access::Mutate,
-            ),
-            (
-                "session",
-                json!({"action":"messages","session_ref":"s"}),
-                Access::Read,
-            ),
-            (
-                "session",
-                json!({"action":"attachment","session_ref":"s","message_id":"m","attachment_id":"file"}),
-                Access::Read,
-            ),
-            (
-                "create",
-                json!({"action":"named","instance_ref":"i","name":"empty","cwd":"/work"}),
-                Access::Mutate,
-            ),
-            (
-                "create",
-                json!({"action":"create","instance_ref":"i","prompt":"p","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "create",
-                json!({"action":"cloud","prompt":"p","name":"n","sender":{"hostId":"h","harness":"claude","nativeSessionId":"s"}}),
-                Access::Mutate,
-            ),
-            (
-                "deliver",
-                json!({"action":"session","session_ref":"s","message":"m","mode":"current","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "deliver",
-                json!({"action":"reply_to","reply_to":"r","message":"m","mode":"queue","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "resume",
-                json!({"action":"resume","session_ref":"s","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "stop",
-                json!({"action":"stop","session_ref":"s","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "search",
-                json!({"action":"indexed","query":"literal text","mode":"exact"}),
-                Access::Read,
-            ),
-            (
-                "search",
-                json!({"action":"search","query":"q"}),
-                Access::Read,
-            ),
-            (
-                "export",
-                json!({"action":"export","session_ref":"s","format":"common"}),
-                Access::Read,
-            ),
-            (
-                "automation",
-                json!({"action":"list","session_ref":"s"}),
-                Access::Read,
-            ),
-            (
-                "automation",
-                json!({"action":"get","rule_ref":"r"}),
-                Access::Read,
-            ),
-            (
-                "automation",
-                json!({"action":"create","session_ref":"s","rule":{"kind":"autopilot","instructions":"i"},"request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "automation",
-                json!({"action":"update","rule_ref":"r","revision":1,"rule":{"kind":"autopilot","instructions":"i"}}),
-                Access::Mutate,
-            ),
-            (
-                "automation",
-                json!({"action":"pause","rule_ref":"r","revision":1}),
-                Access::Mutate,
-            ),
-            (
-                "automation",
-                json!({"action":"delete","rule_ref":"r","revision":1}),
-                Access::Mutate,
-            ),
-            (
-                "automation",
-                json!({"action":"reconcile","rule_ref":"r","child_ref":"child","event_id":"event"}),
-                Access::Mutate,
-            ),
-            (
-                "automation",
-                json!({"action":"reconcile_process","rule_ref":"r"}),
-                Access::Mutate,
-            ),
-            (
-                "automation",
-                json!({"action":"cancel_execution","rule_ref":"r","request_key":"k"}),
-                Access::Mutate,
-            ),
-            ("resource", json!({"action":"list"}), Access::Read),
-            (
-                "resource",
-                json!({"action":"acquire","resource_ref":"r","holder":"owner"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"heartbeat","resource_ref":"r","holder":"owner"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"lease_release","resource_ref":"r","holder":"owner"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"status","resource_ref":"r"}),
-                Access::Read,
-            ),
-            (
-                "resource",
-                json!({"action":"cancel","resource_ref":"r","queue_id":"q"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"get","resource_ref":"r"}),
-                Access::Read,
-            ),
-            (
-                "resource",
-                json!({"action":"register","resource_ref":"r","scope":{"type":"global"},"kind":{"type":"device"},"external_ref":"e","authority_ref":"a"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"update","resource_ref":"r","revision":1,"scope":{"type":"global"},"kind":{"type":"device"},"external_ref":"e"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"claim","resource_ref":"r","purpose":"p","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"renew","resource_ref":"r","claim_id":"c","expires_at":"t"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"release","resource_ref":"r","claim_id":"c"}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"declare","resource_ref":"r","declaration":{"operation":"remove","declaration_ref":"d"}}),
-                Access::Mutate,
-            ),
-            (
-                "resource",
-                json!({"action":"bind","execution_ref":"e","binding":{"resource_ref":"r","claim_id":"c","revision":1,"ttl_seconds":60,"on_exit":"release"}}),
-                Access::Mutate,
-            ),
-            (
-                "configure",
-                json!({"action":"get","target":{"type":"node","node_ref":"n"},"key":"k"}),
-                Access::Read,
-            ),
-            (
-                "configure",
-                json!({"action":"set","target":{"type":"node","node_ref":"n"},"key":"k","value":true,"revision":1}),
-                Access::Mutate,
-            ),
-            (
-                "permission",
-                json!({"action":"get","permission_ref":"p"}),
-                Access::Read,
-            ),
-            (
-                "permission",
-                json!({"action":"respond","permission_ref":"p","decision":"allow","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "human_request",
-                json!({"action":"create","session_ref":"s","question":"q","request_key":"k"}),
-                Access::Mutate,
-            ),
-            (
-                "human_request",
-                json!({"action":"get","session_ref":"s","request_id":"id"}),
-                Access::Read,
-            ),
-            (
-                "human_request",
-                json!({"action":"resolve","session_ref":"s","request_id":"id","resolution_ref":"ref"}),
-                Access::Mutate,
-            ),
-            (
-                "human_request",
-                json!({"action":"resolve_interactive","session_ref":"s","request_id":"id"}),
+                "worker_update",
+                json!({"project":"p","harness":"codex","sessionId":"s","state":"working"}),
                 Access::Mutate,
             ),
         ];
-        let tools: Vec<_> = discovery()
-            .into_iter()
-            .filter(|tool| !COORDINATION_TOOLS.contains(&tool.name))
-            .collect();
-        assert_eq!(tools.len(), 23);
-        for tool in &tools {
-            assert_eq!(tool.input_schema["type"], "object", "{}", tool.name);
+        for (name, args, access) in cases {
+            let dispatched = dispatch(name, args.clone()).unwrap();
+            assert_eq!(dispatched.access, access, "{name}");
+            let row = flat(name).unwrap();
+            let mut legacy = args;
+            if let Some(action) = row.action {
+                legacy["action"] = json!(action);
+            }
+            let legacy = dispatch(row.tool, legacy).unwrap();
+            assert_eq!(dispatched.request, legacy.request, "{name}");
+            assert!(dispatch(name, json!({"action":"wrong"})).is_err(), "{name}");
         }
-        for tool in tools.iter().filter(|t| t.name != "agent_herder_search") {
-            if matches!(tool.name, "job_list" | "job_get" | "job_cancel") {
-                assert_eq!(tool.input_schema["additionalProperties"], false);
-                continue;
-            }
-            let branches = tool.input_schema["oneOf"].as_array().expect(tool.name);
-            let mut advertised = std::collections::BTreeSet::new();
-            let mut envelope_branches = 0;
-            for branch in branches {
-                assert_eq!(
-                    branch["additionalProperties"], false,
-                    "{}: {branch}",
-                    tool.name
-                );
-                if branch["properties"].get("action").is_none() {
-                    if tool.name == "export" {
-                        assert_eq!(branch["required"], json!(["sessionId"]));
-                        continue;
-                    }
-                    assert_eq!(
-                        tool.name, "deliver",
-                        "unexpected non-action branch: {branch}"
-                    );
-                    let required: std::collections::BTreeSet<_> = branch["required"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|value| value.as_str().unwrap())
-                        .collect();
-                    assert_eq!(
-                        required,
-                        ["target", "sender", "inputId", "message"]
-                            .into_iter()
-                            .collect()
-                    );
-                    envelope_branches += 1;
-                    continue;
-                }
-                assert!(
-                    branch["required"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&json!("action"))
-                );
-                advertised.insert(
-                    branch["properties"]["action"]["const"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                );
-            }
-            assert_eq!(envelope_branches, usize::from(tool.name == "deliver"));
-            let expected: std::collections::BTreeSet<_> = cases
+    }
+
+    #[test]
+    fn flat_catalog_covers_declared_actions_and_coordination_schemas() {
+        for &(tool, action, access) in CATALOG_ACTIONS {
+            let rows: Vec<_> = FLAT
                 .iter()
-                .filter(|(name, _, _)| *name == tool.name)
-                .map(|(_, value, _)| value["action"].as_str().unwrap().to_owned())
+                .filter(|row| {
+                    row.tool == tool
+                        && (row.action == Some(action)
+                            || row.name == tool
+                                && row.action.is_none()
+                                && matches!(tool, "job_list" | "job_get" | "job_cancel"))
+                })
                 .collect();
-            assert_eq!(advertised, expected, "{}", tool.name);
+            assert_eq!(
+                rows.len(),
+                1,
+                "missing or duplicate flat row for {tool}.{action}"
+            );
+            assert_eq!(rows[0].read_only, access == Access::Read, "{tool}.{action}");
         }
-        for (name, value, access) in cases {
-            let schema = &tools
-                .iter()
-                .find(|tool| tool.name == name)
-                .unwrap()
-                .input_schema;
-            let validator = jsonschema::validator_for(schema).unwrap();
-            assert!(
-                validator.is_valid(&value),
-                "schema rejected {name}: {value}"
-            );
-            let result = dispatch(name, value.clone()).unwrap();
-            assert_eq!(result.access, access, "{name}: {value}");
-            let mut legacy = value.clone();
-            legacy["workspace"] = json!("old");
-            assert!(
-                !validator.is_valid(&legacy),
-                "schema accepted legacy field {name}: {legacy}"
-            );
-            assert!(
-                matches!(dispatch(name, legacy), Err(DispatchError::InvalidInput(_))),
-                "dispatch accepted legacy field {name}"
-            );
-            let mut invalid = value;
-            invalid["unexpected"] = json!(true);
-            assert!(
-                !validator.is_valid(&invalid),
-                "schema accepted {name}: {invalid}"
-            );
-            assert!(
-                matches!(dispatch(name, invalid), Err(DispatchError::InvalidInput(_))),
+        for row in FLAT {
+            if let Some(action) = row.action
+                && legacy_schema(row.tool).is_some()
+            {
+                assert_eq!(
+                    action_access(row.tool, action),
+                    Some(if row.read_only {
+                        Access::Read
+                    } else {
+                        Access::Mutate
+                    }),
+                    "flat row is not declared by its legacy action: {}",
+                    row.name
+                );
+            } else if legacy_schema(row.tool).is_none() {
+                assert!(
+                    coordination_schema(row.name).is_some(),
+                    "missing coordination schema for {}",
+                    row.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coordination_operations_have_one_typed_flat_row_and_safe_hints() {
+        for name in [
+            "coordination_note_create",
+            "coordination_note_list",
+            "coordination_note_get",
+            "coordination_note_update",
+            "coordination_note_delete",
+            "coordination_ownership_read",
+            "coordination_ownership_claim",
+            "coordination_ownership_answer",
+            "message_reaction",
+            "human_messages",
+            "project_digest_presence",
+            "project_digest_queue",
+            "project_digest_flush",
+            "project_memory_read",
+            "project_memory_write",
+            "worker_list",
+            "worker_update",
+            "worker_resolve",
+            "worker_reopen",
+            "project_integration_status",
+            "project_integration_inventory",
+        ] {
+            assert_eq!(
+                FLAT.iter().filter(|row| row.name == name).count(),
+                1,
                 "{name}"
             );
+            assert!(coordination_schema(name).is_some(), "{name}");
         }
-        assert!(matches!(
-            dispatch("missing", json!({})),
-            Err(DispatchError::UnknownTool)
+        assert!(!flat("message_reaction").unwrap().read_only);
+        assert!(!flat("coordination_ownership_read").unwrap().read_only);
+        assert_eq!(
+            dispatch(
+                "coordination_ownership_read",
+                json!({"reader_session_id":"session:reader"})
+            )
+            .unwrap()
+            .access,
+            Access::Mutate
+        );
+        assert!(coordination_is_read(
+            "message_reaction",
+            &json!({"project":"p","harness":"h","sessionId":"s","messageId":"m"})
         ));
-        assert!(matches!(
-            dispatch("workspace", json!({"action":"list"})),
-            Err(DispatchError::UnknownTool)
+        assert!(!coordination_is_read(
+            "message_reaction",
+            &json!({"project":"p","harness":"h","sessionId":"s","messageId":"m","ack":{"actor":"a","reaction":"ok"}})
         ));
     }
+
+    #[test]
+    fn every_flat_row_dispatches_like_its_legacy_route() {
+        let tools = discovery();
+        for row in FLAT {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == row.name)
+                .unwrap_or_else(|| panic!("missing discovery row {}", row.name));
+            let args = sample_arguments(tool);
+            let validator = jsonschema::validator_for(&tool.input_schema).unwrap();
+            assert!(
+                validator.is_valid(&args),
+                "invalid sample for {}: {args}",
+                row.name
+            );
+            let flat = dispatch(row.name, args.clone())
+                .unwrap_or_else(|error| panic!("flat dispatch failed for {}: {error:?}", row.name));
+            let mut legacy_args = args;
+            if let Some(action) = row.action {
+                legacy_args["action"] = Value::String(action.into());
+            }
+            let legacy = dispatch(row.tool, legacy_args).unwrap_or_else(|error| {
+                panic!("legacy dispatch failed for {}: {error:?}", row.name)
+            });
+            assert_eq!(
+                flat.request, legacy.request,
+                "request mismatch for {}",
+                row.name
+            );
+            assert_eq!(
+                flat.access, legacy.access,
+                "access mismatch for {}",
+                row.name
+            );
+            assert!(
+                dispatch(row.name, json!({"action":"caller-supplied"})).is_err(),
+                "flat tool accepted action for {}",
+                row.name
+            );
+        }
+    }
+
+    #[test]
+    fn repository_call_sites_use_flat_tool_names() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        source_files(&root.join("src"), &mut files);
+        source_files(&root.join("tests"), &mut files);
+        source_files(&root.parent().unwrap().join("herder-http"), &mut files);
+        source_files(&root.parent().unwrap().join("herder-compat"), &mut files);
+        source_files(
+            &root.parent().unwrap().parent().unwrap().join("deploy"),
+            &mut files,
+        );
+        let markers = ["dispatch(\"", "CallToolRequestParams::new(\"", "herder(\""];
+        for path in files {
+            if path.ends_with("mcp/catalog.rs")
+                // Rollback fixtures intentionally model the pre-flat catalog.
+                || path.ends_with("process-leases-rollout-test.py")
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for name in LEGACY_TOOL_NAMES {
+                for marker in markers {
+                    let needle = format!("{marker}{name}\"");
+                    assert!(
+                        !text.contains(&needle),
+                        "legacy call site {needle} in {}",
+                        path.display()
+                    );
+                }
+                for needle in [
+                    format!("\"name\":\"{name}\""),
+                    format!("\"name\": \"{name}\""),
+                    format!("'name':'{name}'"),
+                    format!("Mcp-Name: {name}"),
+                ] {
+                    assert!(
+                        !text.contains(&needle),
+                        "legacy call site {needle} in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_excludes_legacy_names_and_keeps_their_dispatch_aliases() {
+        let names: std::collections::HashSet<_> =
+            discovery().into_iter().map(|tool| tool.name).collect();
+        for name in LEGACY_TOOL_NAMES {
+            assert!(
+                !names.contains(name),
+                "legacy name still advertised: {name}"
+            );
+        }
+        let input = json!({"action":"nodes"});
+        assert!(dispatch("discover", input.clone()).is_ok());
+        assert_eq!(
+            legacy_deprecation("discover", &input).unwrap()["use"],
+            "discover_nodes"
+        );
+    }
+
+    #[test]
+    fn legacy_aliases_dispatch_with_deprecation_metadata() {
+        let cases = [
+            (
+                "session_queue",
+                json!({"action":"get","hostId":"n","harness":"zcode","sessionId":"s"}),
+                "session_queue_get",
+            ),
+            (
+                "session_queue_processing_get",
+                json!({"hostId":"n","harness":"zcode","sessionId":"s"}),
+                "session_queue_get",
+            ),
+            (
+                "session_queue_processing_resume",
+                json!({"hostId":"n","harness":"zcode","sessionId":"s","inputId":"i","expectedRevision":1}),
+                "session_queue_resume",
+            ),
+            ("export", json!({"session_ref":"s"}), "session_export"),
+            (
+                "project_digest",
+                json!({"action":"queue","project":"p","id":"i","text":"t"}),
+                "project_digest_queue",
+            ),
+            (
+                "agent_herder_search",
+                json!({"query":"q"}),
+                "search_transcripts",
+            ),
+        ];
+        for (legacy, input, flat_name) in cases {
+            let parsed = dispatch(legacy, input.clone())
+                .unwrap_or_else(|error| panic!("{legacy} did not dispatch: {error:?}"));
+            assert_eq!(
+                legacy_deprecation(legacy, &input).unwrap()["use"],
+                flat_name,
+                "missing deprecation target for {legacy}"
+            );
+            assert_eq!(
+                routed_tool(legacy),
+                if legacy == "agent_herder_search" {
+                    "search"
+                } else {
+                    routed_tool(flat_name)
+                }
+            );
+            if legacy == "session_queue_processing_get" {
+                assert_eq!(parsed.access, Access::Read);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_indexed_search_with_mode_uses_transcripts_and_maps_project() {
+        let input = json!({"action":"search","query":"q","mode":"hybrid","project_ref":"p"});
+        let hint = legacy_deprecation("search", &input).unwrap();
+        assert_eq!(hint["use"], "search_transcripts");
+        assert_eq!(hint["argument_renames"]["project_ref"], "project");
+        let parsed = dispatch("search", input).unwrap();
+        match parsed.request {
+            Request::Search(Search::Indexed(filters)) => {
+                assert_eq!(filters.project.as_deref(), Some("p"));
+            }
+            other => panic!("unexpected search request: {other:?}"),
+        }
+        assert_eq!(
+            legacy_deprecation("search", &json!({"action":"search","query":"q"})).unwrap()["use"],
+            "search_sessions"
+        );
+    }
+
+    #[test]
+    fn cloud_fields_under_session_create_are_rejected_before_cloud_dispatch() {
+        let input = json!({
+            "name":"cloud-name",
+            "prompt":"cloud prompt",
+            "mode":"generic",
+            "sender":{"hostId":"host","harness":"claude","nativeSessionId":"native"}
+        });
+        assert!(dispatch("session_create", input.clone()).is_err());
+        assert!(matches!(
+            dispatch("session_create_cloud", input),
+            Ok(Dispatched { request: Request::Create(Create::Cloud { .. }), .. })
+        ));
+    }
+
+    #[test]
+    fn flat_to_legacy_adds_the_declared_action() {
+        let (name, args) = flat_to_legacy(
+            "session_create_cloud",
+            json!({"prompt":"p","sender":{"hostId":"h"}}),
+        )
+        .unwrap();
+        assert_eq!(name, "create");
+        assert_eq!(args["action"], "cloud");
+    }
+
+    #[test]
+    fn flat_search_sessions_rejects_indexed_compatibility_fields() {
+        assert!(matches!(
+            dispatch("search_sessions", json!({"query":"q", "mode":"hybrid"})),
+            Err(DispatchError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn ownership_claim_schema_requires_question_id() {
+        let schema = coordination_schema("coordination_ownership_claim").unwrap();
+        assert!(
+            schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("questionId"))
+        );
+        let validator = jsonschema::validator_for(&schema).unwrap();
+        assert!(!validator.is_valid(&json!({"readerSessionId":"reader"})));
+    }
+
+    #[test]
+    fn legacy_tool_names_are_removed_by_deadline() {
+        let today = chrono::Utc::now().date_naive().to_string();
+        // The same deadline removes aliases and their mixed-version retry path.
+        for item in LEGACY_REMOVAL_ITEMS {
+            assert!(
+                today.as_str() <= LEGACY_TOOL_NAMES_REMOVE_AFTER,
+                "delete {item} and its dispatch arm, see docs/plans/flat-mcp-tools.md"
+            );
+        }
+    }
+
     #[test]
     fn independent_schema_validator_agrees_with_dispatch_on_nested_extra_fields() {
         let cases = [
             (
-                "resource",
-                json!({"action":"list","scope":{"type":"global"}}),
+                "resource_list",
+                json!({"scope":{"type":"global"}}),
                 "/scope",
             ),
             (
-                "resource",
-                json!({"action":"list","scope":{"type":"project","project_ref":"p"}}),
+                "resource_list",
+                json!({"scope":{"type":"project","project_ref":"p"}}),
                 "/scope",
             ),
             (
-                "resource",
-                json!({"action":"list","scope":{"type":"node","node_ref":"n"}}),
+                "resource_list",
+                json!({"scope":{"type":"node","node_ref":"n"}}),
                 "/scope",
             ),
+            ("resource_list", json!({"kind":{"type":"device"}}), "/kind"),
             (
-                "resource",
-                json!({"action":"list","kind":{"type":"device"}}),
+                "resource_list",
+                json!({"kind":{"type":"other","name":"x"}}),
                 "/kind",
             ),
             (
-                "resource",
-                json!({"action":"list","kind":{"type":"other","name":"x"}}),
-                "/kind",
-            ),
-            (
-                "resource",
-                json!({"action":"register","resource_ref":"r","scope":{"type":"global"},"kind":{"type":"device"},"external_ref":"e","authority_ref":"a","attachment":{"node_ref":"n","availability":"available","observed_at":"t"}}),
+                "resource_register",
+                json!({"resource_ref":"r","scope":{"type":"global"},"kind":{"type":"device"},"external_ref":"e","authority_ref":"a","attachment":{"node_ref":"n","availability":"available","observed_at":"t"}}),
                 "/attachment",
             ),
             (
-                "resource",
-                json!({"action":"declare","resource_ref":"r","declaration":{"operation":"remove","declaration_ref":"d"}}),
+                "resource_declare",
+                json!({"resource_ref":"r","declaration":{"operation":"remove","declaration_ref":"d"}}),
                 "/declaration",
             ),
             (
-                "resource",
-                json!({"action":"declare","resource_ref":"r","declaration":{"operation":"set","worktree":"w","scope":"s","purpose":"p","expires_at":"t"}}),
+                "resource_declare",
+                json!({"resource_ref":"r","declaration":{"operation":"set","worktree":"w","scope":"s","purpose":"p","expires_at":"t"}}),
                 "/declaration",
             ),
             (
-                "automation",
-                json!({"action":"create","session_ref":"s","rule":{"kind":"schedule","expression":"*","timezone":"UTC"},"request_key":"k"}),
+                "automation_create",
+                json!({"session_ref":"s","rule":{"kind":"schedule","expression":"*","timezone":"UTC"},"request_key":"k"}),
                 "/rule",
             ),
             (
-                "automation",
-                json!({"action":"create","session_ref":"s","rule":{"kind":"autopilot","instructions":"i"},"request_key":"k"}),
+                "automation_create",
+                json!({"session_ref":"s","rule":{"kind":"autopilot","instructions":"i"},"request_key":"k"}),
                 "/rule",
             ),
             (
-                "configure",
-                json!({"action":"get","target":{"type":"node","node_ref":"n"},"key":"k"}),
+                "config_get",
+                json!({"target":{"type":"node","node_ref":"n"},"key":"k"}),
                 "/target",
             ),
             (
-                "configure",
-                json!({"action":"get","target":{"type":"instance","instance_ref":"i"},"key":"k"}),
+                "config_get",
+                json!({"target":{"type":"instance","instance_ref":"i"},"key":"k"}),
                 "/target",
             ),
             (
-                "configure",
-                json!({"action":"get","target":{"type":"session","session_ref":"s"},"key":"k"}),
+                "config_get",
+                json!({"target":{"type":"session","session_ref":"s"},"key":"k"}),
                 "/target",
             ),
         ];
@@ -1497,10 +2977,7 @@ mod tests {
                 "schema accepted {name}: {value}"
             );
             assert!(
-                matches!(
-                    dispatch(name, value.clone()),
-                    Err(DispatchError::InvalidInput(_))
-                ),
+                dispatch(name, value.clone()).is_err(),
                 "dispatch accepted {name}: {value}"
             );
         }
@@ -1588,15 +3065,15 @@ mod tests {
         let tools = discovery();
         for (tool, mut args) in [
             (
-                "create",
-                json!({"action":"create","instance_ref":"i","prompt":"","request_key":"k"}),
+                "session_create",
+                json!({"instance_ref":"i","prompt":"","request_key":"k"}),
             ),
             (
-                "deliver",
-                json!({"action":"session","session_ref":"s","message":"","mode":"queue","request_key":"k"}),
+                "deliver_message",
+                json!({"session_ref":"s","message":"","mode":"queue","request_key":"k"}),
             ),
             (
-                "deliver",
+                "deliver_envelope",
                 json!({"target":peer,"sender":peer,"inputId":"k","message":""}),
             ),
         ] {
@@ -1648,7 +3125,7 @@ mod tests {
 
         let schema = &discovery()
             .into_iter()
-            .find(|tool| tool.name == "deliver")
+            .find(|tool| tool.name == "deliver_envelope")
             .unwrap()
             .input_schema;
         assert!(jsonschema::validator_for(schema).unwrap().is_valid(&input));
@@ -1659,6 +3136,27 @@ mod tests {
             ),
             Err(DispatchError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn flat_discovery_and_dispatch_use_one_tool_per_verb() {
+        let tools = discovery();
+        let node = tools
+            .iter()
+            .find(|tool| tool.name == "discover_nodes")
+            .expect("flat discover_nodes tool is advertised");
+        assert_eq!(node.input_schema["type"], "object");
+        assert!(node.input_schema.get("action").is_none());
+        assert!(node.input_schema.get("oneOf").is_none());
+        assert!(dispatch("discover_nodes", json!({})).is_ok());
+        assert_eq!(
+            dispatch("discover_nodes", json!({})).unwrap().request,
+            dispatch("discover", json!({"action":"nodes"}))
+                .unwrap()
+                .request
+        );
+        assert!(dispatch("discover_nodes", json!({"action":"nodes"})).is_err());
+        assert!(tools.iter().all(|tool| tool.name != "discover"));
     }
 }
 
@@ -1671,8 +3169,24 @@ mod await_dispatch_tests {
     fn await_is_a_read_with_session_and_workflow_targets() {
         let session = dispatch("wait", json!({"action":"await","target":{"kind":"session","session_ref":"session:a"},"timeout_ms":1000})).unwrap();
         assert_eq!(session.access, Access::Read);
-        assert!(matches!(session.request, Request::Wait(Wait::Await { target: AwaitKind::Session { .. }, timeout_ms: Some(1000) })));
-        let run = dispatch("wait", json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}})).unwrap();
-        assert!(matches!(run.request, Request::Wait(Wait::Await { target: AwaitKind::WorkflowRun { .. }, timeout_ms: None })));
+        assert!(matches!(
+            session.request,
+            Request::Wait(Wait::Await {
+                target: AwaitKind::Session { .. },
+                timeout_ms: Some(1000)
+            })
+        ));
+        let run = dispatch(
+            "wait",
+            json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            run.request,
+            Request::Wait(Wait::Await {
+                target: AwaitKind::WorkflowRun { .. },
+                timeout_ms: None
+            })
+        ));
     }
 }

@@ -63,7 +63,9 @@ impl Source {
                 let mut slot = reader.clone().lock_owned().await;
                 let instance = instance.clone();
                 let timeout = *timeout;
+                let admission = herder::mcp::transport::retain_admission();
                 tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
                     if slot.is_none() {
                         *slot = CodexReader::open(instance, timeout).ok();
                     }
@@ -78,7 +80,9 @@ impl Source {
             Self::Zcode(path, pinned) => {
                 let path = path.clone();
                 let pinned = pinned.clone();
+                let admission = herder::mcp::transport::retain_admission();
                 tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
                     let config = std::fs::read(path)
                         .ok()
                         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -91,7 +95,9 @@ impl Source {
             }
             Self::FastAgent(path) => {
                 let path = path.clone();
+                let admission = herder::mcp::transport::retain_admission();
                 tokio::task::spawn_blocking(move || {
+                    let _admission = admission;
                     let config = serde_yaml_ng::from_slice(&std::fs::read(path).ok()?).ok()?;
                     Some(models::fast_agent_config(&config))
                 })

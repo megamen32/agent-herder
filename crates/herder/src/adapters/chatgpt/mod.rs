@@ -146,6 +146,10 @@ impl ChatGptReader {
                 return Err(ChatGptReadError::Cdp(error));
             }
         }
+        if let Err(error) = reader.verify_chat_mode().await {
+            reader.cdp.close_created_target().await;
+            return Err(error);
+        }
         if let Err(error) = reader.verify_account_pin().await {
             reader.cdp.close_created_target().await;
             return Err(error);
@@ -238,6 +242,15 @@ impl ChatGptReader {
             .await
             .map_err(ChatGptReadError::Cdp)?;
         check_chatgpt_scope(&result, &self.account_scope)
+    }
+
+    pub(crate) async fn verify_chat_mode(&mut self) -> Result<(), ChatGptReadError> {
+        let href = self.cdp.href().await.map_err(ChatGptReadError::Cdp)?;
+        if href.as_str().is_some_and(native::regular_chat_url) {
+            Ok(())
+        } else {
+            Err(ChatGptReadError::InvalidResponse)
+        }
     }
 
     pub(crate) fn connection_mut(&mut self) -> &mut PageConnection {
@@ -934,6 +947,40 @@ mod tests {
         assert!(!requests.iter().any(|request| {
             request.get("method").and_then(Value::as_str) == Some("Target.createTarget")
         }));
+    }
+
+    #[tokio::test]
+    async fn stalled_first_send_witness_stops_within_remaining_rpc_budget() {
+        let (endpoint, server) = fake_page_that_stalls().await;
+        let connection = CdpConnection::connect_page_with_timeout(
+            &endpoint,
+            fake_identity(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let mut reader = ChatGptReader::from_extension(
+            PageConnection::Direct(connection),
+            &"a".repeat(64),
+            true,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let route = tokio::time::timeout(
+            Duration::from_secs(1),
+            reader.first_send_route("ticket", deadline),
+        )
+        .await
+        .expect("witness exceeded the remaining budget")
+        .unwrap();
+        assert_eq!(route, None);
+        drop(reader);
+        assert!(
+            server
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request["method"] == "Runtime.evaluate")
+        );
     }
 
     #[tokio::test]

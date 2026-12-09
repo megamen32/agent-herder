@@ -448,8 +448,8 @@ fn ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions(
     // Register the pre-existing OpenCode session with the same owner before opening its scriptless binding.
     let register = |wire: &mut Wire, instance: &str, address: &Value| {
         let reply = wire.call(
-            "session",
-            json!({"action":"register","instance_ref":instance,
+            "session_register",
+            json!({"instance_ref":instance,
             "native_session_id":address["nativeSessionId"],"request_key":"register"}),
         );
         content(&reply)["session_ref"].as_str().unwrap().to_owned()
@@ -463,7 +463,7 @@ fn ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions(
     let other_native_profile = fixture.profile("zai", "secondary-browser");
     {
         let mut client = Wire::ordinary_many(&[&native_profile, &other_native_profile]);
-        let listing = client.call("discover", json!({"action":"instances"}));
+        let listing = client.call("discover_instances", json!({}));
         let rows = content(&listing)["instances"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(
@@ -474,12 +474,9 @@ fn ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions(
             rows.iter()
                 .any(|row| row["harness"] == "zai" && row["instance_ref"] == "secondary-browser")
         );
-        let nodes = client.call("discover", json!({"action":"nodes"}));
+        let nodes = client.call("discover_nodes", json!({}));
         assert_eq!(content(&nodes)["nodes"].as_array().unwrap().len(), 2);
-        let scoped = client.call(
-            "discover",
-            json!({"action":"instances","node_ref":"opencode-node"}),
-        );
+        let scoped = client.call("discover_instances", json!({"node_ref":"opencode-node"}));
         assert_eq!(content(&scoped)["instances"].as_array().unwrap().len(), 1);
         assert_eq!(content(&scoped)["instances"][0]["instance_ref"], "oc");
     }
@@ -509,40 +506,40 @@ fn ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions(
             let marker = format!("{kind}-to-{}", target["harness"].as_str().unwrap());
             let envelope =
                 json!({"target":target,"sender":sender,"inputId":marker,"message":marker});
-            let first = Wire::ordinary(path).call("deliver", envelope.clone());
+            let first = Wire::ordinary(path).call("deliver_envelope", envelope.clone());
             assert_eq!(content(&first)["outcome"], "confirmed");
 
             // A separate owner connection reads durable evidence and independent native history.
             let mut reader = Wire::ordinary_many(&[other, path]);
             let native_id = &content(&first)["native_receipt_id"];
             assert_eq!(
-                &content(&reader.call("deliver", envelope.clone()))["native_receipt_id"],
+                &content(&reader.call("deliver_envelope", envelope.clone()))["native_receipt_id"],
                 native_id
             );
             let mut changed = envelope.clone();
             changed["sender"]["nativeSessionId"] = json!("other-source");
             assert_eq!(
-                &content(&reader.call("deliver", changed.clone()))["native_receipt_id"],
+                &content(&reader.call("deliver_envelope", changed.clone()))["native_receipt_id"],
                 native_id
             );
             changed["message"] = json!("different payload");
-            let conflict = reader.call("deliver", changed);
+            let conflict = reader.call("deliver_envelope", changed);
             assert_eq!(
                 conflict["result"]["structuredContent"]["code"], "idempotency_conflict",
                 "{conflict}"
             );
             let mut unknown = envelope;
             unknown["target"]["nativeSessionId"] = json!("unregistered");
-            expect_error(&reader.call("deliver", unknown));
+            expect_error(&reader.call("deliver_envelope", unknown));
             let resolved = reader.call(
-                "session",
-                json!({"action":"resolve","node_ref":target["hostId"],
+                "session_resolve",
+                json!({"node_ref":target["hostId"],
                 "harness":target["harness"],"native_session_id":target["nativeSessionId"]}),
             );
             assert_eq!(content(&resolved)["session_ref"], *session_ref);
             let receipt = reader.call(
-                "deliver",
-                json!({"action":"receipt","session_ref":session_ref,"request_key":marker}),
+                "deliver_receipt",
+                json!({"session_ref":session_ref,"request_key":marker}),
             );
             let proof = &content(&receipt)["native_receipt"];
             assert_eq!(&proof["native_id"], native_id);
@@ -551,10 +548,7 @@ fn ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions(
                 proof["target"]["native_session_id"],
                 target["nativeSessionId"]
             );
-            let history = reader.call(
-                "session",
-                json!({"action":"messages","session_ref":session_ref}),
-            );
+            let history = reader.call("session_messages", json!({"session_ref":session_ref}));
             let messages = content(&history)["page"]["messages"].as_array().unwrap();
             let received: Vec<_> = messages
                 .iter()
@@ -582,7 +576,7 @@ fn ordinary_browser_and_scriptless_opencode_envelopes_reach_registered_sessions(
         );
         let mut multi = Wire::ordinary_many(&[&other_browser_profile, &browser_profile]);
         let ambiguous = multi.call(
-            "deliver",
+            "deliver_envelope",
             json!({"sender":oc,"target":address,
             "inputId":"ambiguous","message":"must not be submitted"}),
         );
@@ -596,28 +590,38 @@ fn attachments_reach_first_prompt_action_and_envelope_with_exact_replay() {
     let fixture = Fixture::new();
     let profile = fixture.profile("chatgpt", "uploads");
     let mut wire = Wire::open(&profile);
-    let create = json!({"action":"create","instance_ref":"uploads","prompt":"","attachments":files(),"request_key":"first"});
-    let parent = task_id(&wire.call("create", create.clone())).to_owned();
+    let create =
+        json!({"instance_ref":"uploads","prompt":"","attachments":files(),"request_key":"first"});
+    let parent = task_id(&wire.call("session_create", create.clone())).to_owned();
     let created = task_body(&mut wire, &parent);
     assert_eq!(created["prompt"]["outcome"], "confirmed", "{created}");
     let session = &created["create"]["session_ref"];
-    let action = json!({"action":"session","session_ref":session,"mode":"queue","request_key":"next","message":"caption","attachments":files()});
-    let child = task_id(&wire.call("deliver", action.clone())).to_owned();
+    let action = json!({"session_ref":session,"mode":"queue","request_key":"next","message":"caption","attachments":files()});
+    let child = task_id(&wire.call("deliver_message", action.clone())).to_owned();
     assert_eq!(task_body(&mut wire, &child)["outcome"], "confirmed");
     let sender = json!({"hostId":"peer","harness":"codex","nativeSessionId":"caller"});
     let envelope = json!({"target":{"hostId":"browser-node","harness":"chatgpt","nativeSessionId":"created-native"},
         "sender":sender,"inputId":"envelope","message":"","attachments":files()});
-    let envelope_task = task_id(&wire.call("deliver", envelope.clone())).to_owned();
+    let envelope_task = task_id(&wire.call("deliver_envelope", envelope.clone())).to_owned();
     assert_eq!(task_body(&mut wire, &envelope_task)["outcome"], "confirmed");
     drop(wire);
 
     let mut wire = Wire::open(&profile);
-    assert_eq!(task_id(&wire.call("create", create.clone())), parent);
-    assert_eq!(task_id(&wire.call("deliver", action.clone())), child);
-    assert_eq!(task_id(&wire.call("deliver", envelope)), envelope_task);
+    assert_eq!(
+        task_id(&wire.call("session_create", create.clone())),
+        parent
+    );
+    assert_eq!(
+        task_id(&wire.call("deliver_message", action.clone())),
+        child
+    );
+    assert_eq!(
+        task_id(&wire.call("deliver_envelope", envelope)),
+        envelope_task
+    );
     let receipt = wire.call(
-        "deliver",
-        json!({"action":"receipt","session_ref":session,"request_key":"envelope"}),
+        "deliver_receipt",
+        json!({"session_ref":session,"request_key":"envelope"}),
     );
     assert_eq!(content(&receipt)["native_receipt"]["sender"], sender);
     for (field, change) in [
@@ -627,7 +631,7 @@ fn attachments_reach_first_prompt_action_and_envelope_with_exact_replay() {
     ] {
         let mut different = create.clone();
         different["attachments"][0][field] = json!(change);
-        let conflict = wire.call("create", different);
+        let conflict = wire.call("session_create", different);
         assert_eq!(
             task_body(&mut wire, task_id(&conflict))["code"],
             "idempotency_conflict"
@@ -635,20 +639,20 @@ fn attachments_reach_first_prompt_action_and_envelope_with_exact_replay() {
         let mut different = action.clone();
         different["attachments"][0][field] = json!(change);
         assert_eq!(
-            wire.call("deliver", different)["result"]["structuredContent"]["code"],
+            wire.call("deliver_message", different)["result"]["structuredContent"]["code"],
             "idempotency_conflict"
         );
     }
     let mut reversed = action.clone();
     reversed["attachments"].as_array_mut().unwrap().reverse();
     assert_eq!(
-        wire.call("deliver", reversed)["result"]["structuredContent"]["code"],
+        wire.call("deliver_message", reversed)["result"]["structuredContent"]["code"],
         "idempotency_conflict"
     );
     let mut text_only = action;
     text_only.as_object_mut().unwrap().remove("attachments");
     assert_eq!(
-        wire.call("deliver", text_only)["result"]["structuredContent"]["code"],
+        wire.call("deliver_message", text_only)["result"]["structuredContent"]["code"],
         "idempotency_conflict"
     );
 
@@ -692,33 +696,36 @@ fn attachments_reach_first_prompt_action_and_envelope_with_exact_replay() {
 fn attachments_lost_receipt_is_never_resubmitted_on_restart() {
     let fixture = Fixture::new();
     let profile = fixture.profile("zai", "uploads");
-    let create = json!({"action":"create","instance_ref":"uploads","prompt":"lose receipt","attachments":files(),"request_key":"lost-first"});
+    let create = json!({"instance_ref":"uploads","prompt":"lose receipt","attachments":files(),"request_key":"lost-first"});
     let mut wire = Wire::open(&profile);
-    let parent = task_id(&wire.call("create", create.clone())).to_owned();
+    let parent = task_id(&wire.call("session_create", create.clone())).to_owned();
     drop(wire);
     let mut wire = Wire::open(&profile);
-    assert_eq!(task_id(&wire.call("create", create)), parent);
+    assert_eq!(task_id(&wire.call("session_create", create)), parent);
     let body = task_body(&mut wire, &parent);
     assert_eq!(body["prompt"]["effect"], "unknown", "{body}");
-    let mut action = json!({"action":"session","session_ref":body["create"]["session_ref"],"mode":"queue","request_key":"lost-next","message":"lose receipt","attachments":files()});
-    let held = wire.call("deliver", action.clone());
+    let mut action = json!({"session_ref":body["create"]["session_ref"],"mode":"queue","request_key":"lost-next","message":"lose receipt","attachments":files()});
+    let held = wire.call("deliver_message", action.clone());
     assert_eq!(
         held["result"]["structuredContent"]["code"], "delivery_blocked",
         "{held}"
     );
     // The unresolved first prompt fences that session. Exercise a lost
     // ordinary delivery on an independently authorized native session.
-    let registered = wire.call("session", json!({"action":"register","instance_ref":"uploads","native_session_id":"existing-native","request_key":"register"}));
+    let registered = wire.call("session_register", json!({"instance_ref":"uploads","native_session_id":"existing-native","request_key":"register"}));
     action["session_ref"] = content(&registered)["session_ref"].clone();
-    let child = task_id(&wire.call("deliver", action.clone())).to_owned();
+    let child = task_id(&wire.call("deliver_message", action.clone())).to_owned();
     drop(wire);
     let mut wire = Wire::open(&profile);
-    assert_eq!(task_id(&wire.call("deliver", action.clone())), child);
+    assert_eq!(
+        task_id(&wire.call("deliver_message", action.clone())),
+        child
+    );
     assert_eq!(task_body(&mut wire, &child)["effect"], "unknown");
     let mut changed = action;
     changed["attachments"][0]["data_base64"] = json!("UQ==");
     assert_eq!(
-        wire.call("deliver", changed)["result"]["structuredContent"]["code"],
+        wire.call("deliver_message", changed)["result"]["structuredContent"]["code"],
         "idempotency_conflict"
     );
     assert_eq!(fixture.native_calls("createSession").len(), 1);
@@ -739,22 +746,22 @@ fn attachments_aggregate_limit_survives_the_stdio_and_ahap_frames() {
 
     let fixture = Fixture::new();
     let mut wire = Wire::open(&fixture.profile("chatgpt", "uploads"));
-    let registered = wire.call("session", json!({"action":"register","instance_ref":"uploads","native_session_id":"existing-native","request_key":"register"}));
+    let registered = wire.call("session_register", json!({"instance_ref":"uploads","native_session_id":"existing-native","request_key":"register"}));
     let mut send = json!({
-        "action":"session","session_ref":content(&registered)["session_ref"],"mode":"queue","message":"","request_key":"size",
+        "session_ref":content(&registered)["session_ref"],"mode":"queue","message":"","request_key":"size",
         "attachments":[
             {"name":"limit.bin","mime_type":"application/octet-stream","data_base64":STANDARD.encode(vec![0xff; MAX_ATTACHMENT_BYTES])},
             {"name":"extra.bin","mime_type":"application/octet-stream","data_base64":"eA=="}
         ]
     });
-    let refused = wire.call("deliver", send.clone());
+    let refused = wire.call("deliver_message", send.clone());
     assert_eq!(
         refused["result"]["structuredContent"]["code"], "invalid_attachments",
         "{refused}"
     );
     assert!(fixture.native_calls("sendMessage").is_empty());
     send["attachments"].as_array_mut().unwrap().pop();
-    let admitted = wire.call("deliver", send);
+    let admitted = wire.call("deliver_message", send);
     assert_eq!(
         task_body(&mut wire, task_id(&admitted))["outcome"],
         "confirmed"
@@ -774,21 +781,21 @@ fn attachments_need_valid_bytes_both_capability_markers_and_session_grants() {
         } else {
             "attachments_unsupported"
         };
-        let create = wire.call("create", json!({"action":"create","instance_ref":instance,"prompt":"caption","attachments":input,"request_key":"refused"}));
+        let create = wire.call("session_create", json!({"instance_ref":instance,"prompt":"caption","attachments":input,"request_key":"refused"}));
         assert_eq!(
             create["result"]["structuredContent"]["code"], code,
             "{create}"
         );
-        let registered = wire.call("session", json!({"action":"register","instance_ref":instance,"native_session_id":"existing-native","request_key":"registration"}));
-        let mut send = json!({"action":"session","session_ref":content(&registered)["session_ref"],"mode":"queue","message":"caption","attachments":input,"request_key":"refused"});
-        let refused = wire.call("deliver", send.clone());
+        let registered = wire.call("session_register", json!({"instance_ref":instance,"native_session_id":"existing-native","request_key":"registration"}));
+        let mut send = json!({"session_ref":content(&registered)["session_ref"],"mode":"queue","message":"caption","attachments":input,"request_key":"refused"});
+        let refused = wire.call("deliver_message", send.clone());
         assert_eq!(
             refused["result"]["structuredContent"]["code"], code,
             "{refused}"
         );
         send["attachments"] = files();
         send["session_ref"] = json!("foreign-session");
-        let denied = wire.call("deliver", send);
+        let denied = wire.call("deliver_message", send);
         assert_eq!(
             denied["result"]["structuredContent"]["code"], "session_grant_required",
             "{denied}"
@@ -830,17 +837,14 @@ fn native_owner_single_and_mixed_multi_route_to_the_profile_selected_runner() {
         let instance = format!("{kind}-rust");
         let path = fixture.native_profile(kind, &instance, Path::new(binary), binding(kind));
         let mut client = Wire::open(&path);
-        let instances = client.call("discover", json!({"action":"instances"}));
+        let instances = client.call("discover_instances", json!({}));
         let rows = content(&instances)["instances"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["instance_ref"], instance);
         assert_eq!(rows[0]["node_ref"], "browser-node");
         assert_eq!(rows[0]["harness"], kind);
         assert_eq!(rows[0]["capabilities"]["nativeProtocol"], "direct-cdp");
-        expect_error(&client.call(
-            "session",
-            json!({"action":"messages","session_ref":"unregistered"}),
-        ));
+        expect_error(&client.call("session_messages", json!({"session_ref":"unregistered"})));
         native.push(path);
     }
     let mut legacy_env = binding("legacy");
@@ -853,10 +857,7 @@ fn native_owner_single_and_mixed_multi_route_to_the_profile_selected_runner() {
         legacy_env,
     );
     let mut multi = Wire::open_many(&[&native[0], &legacy, &native[1]]);
-    let instances = multi.call(
-        "discover",
-        json!({"action":"instances","node_ref":"browser-node"}),
-    );
+    let instances = multi.call("discover_instances", json!({"node_ref":"browser-node"}));
     let rows = content(&instances)["instances"].as_array().unwrap();
     assert_eq!(rows.len(), 3);
     for row in rows {
@@ -869,15 +870,12 @@ fn native_owner_single_and_mixed_multi_route_to_the_profile_selected_runner() {
         }
     }
     let registered = multi.call(
-        "session",
-        json!({"action":"register","instance_ref":"legacy",
+        "session_register",
+        json!({"instance_ref":"legacy",
         "native_session_id":"existing-native","request_key":"legacy-owner-proof"}),
     );
     let session = &content(&registered)["session_ref"];
-    let messages = multi.call(
-        "session",
-        json!({"action":"messages","session_ref":session}),
-    );
+    let messages = multi.call("session_messages", json!({"session_ref":session}));
     assert_eq!(content(&messages)["page"]["messages"], json!([]));
     assert_eq!(
         fixture.native_calls("getSessionMessages")[0]["profile"],
@@ -896,9 +894,9 @@ fn registration(provider: &str) {
     let profile = fixture.profile(provider, "profile-a");
     let other_profile = fixture.profile(provider, "profile-b");
     let workspace = json!({"node_ref":"worker-node","path":"/work/project-a","project_ref":"project-a","purpose":"review"});
-    let args = json!({"action":"register","instance_ref":"profile-a","native_session_id":"existing-native","workspace":workspace,"request_key":"register-once"});
+    let args = json!({"instance_ref":"profile-a","native_session_id":"existing-native","workspace":workspace,"request_key":"register-once"});
     let mut client = Wire::open(&profile);
-    let registered = client.call("session", args.clone());
+    let registered = client.call("session_register", args.clone());
     let session = content(&registered)["session_ref"]
         .as_str()
         .expect("registered session_ref")
@@ -907,19 +905,19 @@ fn registration(provider: &str) {
     assert!(fixture.native_calls("sendMessage").is_empty());
     assert_eq!(fixture.binding_count(), 1);
 
-    let duplicate = client.call("session", args.clone());
+    let duplicate = client.call("session_register", args.clone());
     assert_eq!(content(&duplicate)["session_ref"], session);
     let mut conflict_args = args.clone();
     conflict_args["native_session_id"] = json!("different-native");
-    expect_error(&client.call("session", conflict_args));
+    expect_error(&client.call("session_register", conflict_args));
     assert_eq!(fixture.binding_count(), 1);
 
-    let unbound = client.call("session", json!({"action":"context"}));
+    let unbound = client.call("session_context", json!({}));
     assert_eq!(
         unbound["result"]["structuredContent"]["code"], "self_binding_required",
         "{unbound}"
     );
-    let context = client.call("session", json!({"action":"context","session_ref":session}));
+    let context = client.call("session_context", json!({"session_ref":session}));
     assert_eq!(content(&context)["session_ref"], session);
     assert_eq!(
         content(&context)["address"]["native_session_id"],
@@ -935,10 +933,7 @@ fn registration(provider: &str) {
         false,
         "client metadata and registration do not prove self"
     );
-    let inventory = client.call(
-        "sessions",
-        json!({"action":"list","instance_ref":"profile-a"}),
-    );
+    let inventory = client.call("session_list", json!({"instance_ref":"profile-a"}));
     let row = content(&inventory)["sessions"]
         .as_array()
         .unwrap()
@@ -948,28 +943,26 @@ fn registration(provider: &str) {
     assert_eq!(row["workspace"], workspace);
 
     let changed = json!({"node_ref":"worker-node","path":"/work/project-b","project_ref":"project-b","purpose":"implementation"});
-    let update = json!({"action":"workspace","session_ref":session,"workspace":changed,"request_key":"workspace-once"});
-    content(&client.call("session", update.clone()));
-    content(&client.call("session", update.clone()));
+    let update = json!({"session_ref":session,"workspace":changed,"request_key":"workspace-once"});
+    content(&client.call("session_set_workspace", update.clone()));
+    content(&client.call("session_set_workspace", update.clone()));
     let mut conflicting_workspace = update;
     conflicting_workspace["workspace"]["path"] = json!("/work/not-the-original-update");
-    expect_error(&client.call("session", conflicting_workspace));
+    expect_error(&client.call("session_set_workspace", conflicting_workspace));
     // A replay of the initial registration must not undo the newer declaration.
     assert_eq!(
-        content(&client.call("session", args.clone()))["session_ref"],
+        content(&client.call("session_register", args.clone()))["session_ref"],
         session
     );
     drop(client);
 
     let mut restarted = Wire::open(&profile);
-    let after_restart =
-        restarted.call("session", json!({"action":"context","session_ref":session}));
+    let after_restart = restarted.call("session_context", json!({"session_ref":session}));
     assert_eq!(content(&after_restart)["workspace"], changed);
-    let fresh_key = restarted.call("session", json!({"action":"register","instance_ref":"profile-a","native_session_id":"existing-native","request_key":"register-again"}));
+    let fresh_key = restarted.call("session_register", json!({"instance_ref":"profile-a","native_session_id":"existing-native","request_key":"register-again"}));
     assert_eq!(content(&fresh_key)["session_ref"], session);
     assert_eq!(fixture.binding_count(), 1);
-    let after_reregister =
-        restarted.call("session", json!({"action":"context","session_ref":session}));
+    let after_reregister = restarted.call("session_context", json!({"session_ref":session}));
     assert_eq!(
         content(&after_reregister)["workspace"],
         changed,
@@ -977,7 +970,7 @@ fn registration(provider: &str) {
     );
 
     let mut other = Wire::open(&other_profile);
-    let other_registration = other.call("session", json!({"action":"register","instance_ref":"profile-b","native_session_id":"existing-native","request_key":"register-once"}));
+    let other_registration = other.call("session_register", json!({"instance_ref":"profile-b","native_session_id":"existing-native","request_key":"register-once"}));
     let other_session = content(&other_registration)["session_ref"]
         .as_str()
         .unwrap()
@@ -987,50 +980,50 @@ fn registration(provider: &str) {
         "native IDs are scoped to their browser profile"
     );
     assert_eq!(fixture.binding_count(), 2);
-    expect_error(&other.call("session", json!({"action":"context","session_ref":session})));
-    expect_error(&other.call("deliver", json!({"action":"session","session_ref":session,"message":"foreign-profile","mode":"queue","request_key":"foreign"})));
+    expect_error(&other.call("session_context", json!({"session_ref":session})));
+    expect_error(&other.call("deliver_message", json!({"session_ref":session,"message":"foreign-profile","mode":"queue","request_key":"foreign"})));
     assert!(fixture.native_calls("sendMessage").is_empty());
     drop(other);
 
-    let delivery = json!({"action":"session","session_ref":session,"message":"registered recipient","mode":"queue","request_key":"message-once"});
-    let sent = restarted.call("deliver", delivery.clone());
+    let delivery = json!({"session_ref":session,"message":"registered recipient","mode":"queue","request_key":"message-once"});
+    let sent = restarted.call("deliver_message", delivery.clone());
     assert_eq!(sent["result"]["resultType"], "task", "{sent}");
     let task = sent["result"]["taskId"].as_str().unwrap().to_owned();
     let receipt = restarted.rpc("tasks/get", json!({"taskId":task}));
     assert_eq!(receipt["result"]["status"], "completed", "{receipt}");
-    let replay = restarted.call("deliver", delivery);
+    let replay = restarted.call("deliver_message", delivery);
     assert_eq!(replay["result"]["taskId"], task, "{replay}");
     let sends = fixture.native_calls("sendMessage");
     assert_eq!(sends.len(), 1, "a delivered request must not be sent twice");
     assert_eq!(sends[0]["profile"], "profile-a");
     assert_eq!(sends[0]["harness"], provider);
     assert_eq!(sends[0]["id"], "existing-native");
-    let messages = restarted.call(
-        "session",
-        json!({"action":"messages","session_ref":session}),
-    );
+    let messages = restarted.call("session_messages", json!({"session_ref":session}));
     assert_eq!(
         content(&messages)["page"]["messages"][0]["text"],
         "registered recipient"
     );
 
-    content(&restarted.call("session", json!({"action":"workspace","session_ref":session,"workspace":null,"request_key":"workspace-clear"})));
-    let cleared = restarted.call("session", json!({"action":"context","session_ref":session}));
+    content(&restarted.call(
+        "session_set_workspace",
+        json!({"session_ref":session,"workspace":null,"request_key":"workspace-clear"}),
+    ));
+    let cleared = restarted.call("session_context", json!({"session_ref":session}));
     assert_eq!(content(&cleared)["workspace"], Value::Null);
     assert_eq!(content(&cleared)["session_ref"], session);
     assert_eq!(fixture.binding_count(), 2);
 
     content(&restarted.call(
-        "stop",
-        json!({"action":"stop","session_ref":session,"request_key":"stop-once"}),
+        "session_stop",
+        json!({"session_ref":session,"request_key":"stop-once"}),
     ));
-    let held_registration = restarted.call("session", json!({"action":"register","instance_ref":"profile-a","native_session_id":"existing-native","request_key":"register-after-stop"}));
+    let held_registration = restarted.call("session_register", json!({"instance_ref":"profile-a","native_session_id":"existing-native","request_key":"register-after-stop"}));
     // Re-registration may retain the known address or reject a held session;
     // either result must preserve the hold and never enable another handoff.
     if held_registration["result"]["isError"] != true {
         assert_eq!(content(&held_registration)["session_ref"], session);
     }
-    expect_error(&restarted.call("deliver", json!({"action":"session","session_ref":session,"message":"blocked after stop","mode":"queue","request_key":"after-stop"})));
+    expect_error(&restarted.call("deliver_message", json!({"session_ref":session,"message":"blocked after stop","mode":"queue","request_key":"after-stop"})));
     assert_eq!(fixture.native_calls("sendMessage").len(), 1);
     drop(restarted);
 }
@@ -1055,10 +1048,10 @@ fn native_identity_mismatch_and_wrong_instance_never_register_or_send() {
             .into_iter()
             .enumerate()
         {
-            expect_error(&client.call("session", json!({"action":"register","instance_ref":"profile-a","native_session_id":native,"request_key":format!("bad-{index}")})));
+            expect_error(&client.call("session_register", json!({"instance_ref":"profile-a","native_session_id":native,"request_key":format!("bad-{index}")})));
         }
-        expect_error(&client.call("session", json!({"action":"register","instance_ref":"foreign-profile","native_session_id":"existing-native","request_key":"wrong-instance"})));
-        expect_error(&client.call("session", json!({"action":"workspace","session_ref":"unregistered","workspace":{"node_ref":"worker","path":"/work/foreign"},"request_key":"foreign-workspace"})));
+        expect_error(&client.call("session_register", json!({"instance_ref":"foreign-profile","native_session_id":"existing-native","request_key":"wrong-instance"})));
+        expect_error(&client.call("session_set_workspace", json!({"session_ref":"unregistered","workspace":{"node_ref":"worker","path":"/work/foreign"},"request_key":"foreign-workspace"})));
         assert_eq!(fixture.binding_count(), 0);
         assert!(fixture.native_calls("sendMessage").is_empty());
         assert!(fixture.native_calls("createSession").is_empty());

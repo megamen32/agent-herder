@@ -14,11 +14,13 @@ SPEC.loader.exec_module(MODULE)
 
 
 class DevReleaseTests(unittest.TestCase):
-    def test_promote_uses_guarded_rollout(self):
-        args = MODULE.parser().parse_args(["--catalog", "/tmp/herder-fleet", "--release-proof", "/tmp/proof.json", "promote", "--sha", "a" * 40])
+    def test_promote_uses_universal_resource_lease(self):
+        args = MODULE.parser().parse_args(["--catalog", "/tmp/herder-fleet", "promote", "--sha", "a" * 40])
         command = MODULE.promote_command(args, "a" * 40, "b" * 40)
         self.assertIn(str(MODULE.RUST_ROLLOUT), command)
-        self.assertIn("--release-proof", command)
+        self.assertIn("--resource-bridge", command)
+        self.assertIn("agent-herder.service", command)
+        self.assertNotIn("--release-proof", command)
         self.assertIn("--previous-sha", command)
         self.assertNotIn("--current", command)
 

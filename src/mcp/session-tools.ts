@@ -1025,8 +1025,8 @@ export function registerSessionTools(server: McpServer, deps: {
             // Optional remote path for an owner that does not ingest the spool
             // yet. The spool entry stays until one of them confirms.
             try {
-              const enrolled = await client.call("session", {
-                action: "register", instance_ref: profiles[0].instance_ref,
+              const enrolled = await client.call("session_register", {
+                instance_ref: profiles[0].instance_ref,
                 native_session_id: receipt.sessionId,
                 request_key: `cloud-completion:${receipt.sessionId}:${receipt.turnId}`,
                 cloud_completion: { sender: args.sender, turn_id: receipt.turnId, name: args.name },

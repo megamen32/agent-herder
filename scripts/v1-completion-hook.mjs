@@ -115,14 +115,10 @@ export async function reconcileCompletion(input, { configPath = CONFIG_PATH, fet
       if (typeof catalog.nextCursor !== 'string' || page === 99) return;
       cursor = catalog.nextCursor;
     }
-    const tool = tools.find((x) => x.name === 'automation');
-    const actions = tool?.inputSchema?.oneOf?.flatMap((variant) => {
-      const action = variant?.properties?.action?.const;
-      return typeof action === 'string' ? [action] : [];
-    }) ?? [];
-    if (!actions.includes('reconcile')) { await writeReceipt(receiptDir, input, { stage: 'discovery', code: 'reconcile_unavailable' }); return; }
+    const tool = tools.find((x) => x.name === 'automation_reconcile');
+    if (!tool) { await writeReceipt(receiptDir, input, { stage: 'discovery', code: 'reconcile_unavailable' }); return; }
     const callArgs = {
-        name: 'automation', arguments: { action: 'reconcile', rule_ref: matches[0].rule_ref,
+        name: 'automation_reconcile', arguments: { rule_ref: matches[0].rule_ref,
           child_ref: matches[0].child_ref, event_id: eventId },
       };
     const deadline = Date.now() + completionWaitMs;

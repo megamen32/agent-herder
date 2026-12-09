@@ -94,7 +94,7 @@ async fn context(client: &reqwest::Client, url: &str, arguments: Value) -> reqwe
         .header("accept", "application/json, text/event-stream")
         .header("MCP-Protocol-Version", "2026-07-28")
         .header("Mcp-Method", "tools/call")
-        .header("Mcp-Name", "session")
+        .header("Mcp-Name", "session_context")
         .json(&json!({
             "jsonrpc":"2.0","id":1,"method":"tools/call",
             "params":{
@@ -104,7 +104,7 @@ async fn context(client: &reqwest::Client, url: &str, arguments: Value) -> reqwe
                     "io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},
                     "caller":"forged","session_ref":"session:forged"
                 },
-                "name":"session","arguments":arguments
+                "name":"session_context","arguments":arguments
             }
         }))
         .send()
@@ -159,7 +159,7 @@ async fn explicit_context_preserves_acl_self_boundary_and_per_request_revocation
     }
     assert_eq!(app.calls.load(Ordering::SeqCst), 0);
 
-    let implicit = context(&client, &url, json!({"action":"context"})).await;
+    let implicit = context(&client, &url, json!({})).await;
     assert_eq!(implicit.status(), reqwest::StatusCode::OK);
     let implicit: Value = implicit.json().await.unwrap();
     assert_eq!(
@@ -168,12 +168,7 @@ async fn explicit_context_preserves_acl_self_boundary_and_per_request_revocation
     );
     assert_eq!(app.calls.load(Ordering::SeqCst), 0);
 
-    let explicit = context(
-        &client,
-        &url,
-        json!({"action":"context","session_ref":"session:registered"}),
-    )
-    .await;
+    let explicit = context(&client, &url, json!({"session_ref":"session:registered"})).await;
     assert_eq!(explicit.status(), reqwest::StatusCode::OK);
     assert!(explicit.headers().get("mcp-session-id").is_none());
     let explicit: Value = explicit.json().await.unwrap();
@@ -188,12 +183,7 @@ async fn explicit_context_preserves_acl_self_boundary_and_per_request_revocation
     );
     assert_eq!(app.calls.load(Ordering::SeqCst), 1);
 
-    let foreign = context(
-        &client,
-        &url,
-        json!({"action":"context","session_ref":"session:foreign"}),
-    )
-    .await;
+    let foreign = context(&client, &url, json!({"session_ref":"session:foreign"})).await;
     assert_eq!(foreign.status(), reqwest::StatusCode::OK);
     let foreign: Value = foreign.json().await.unwrap();
     assert_eq!(
@@ -203,12 +193,7 @@ async fn explicit_context_preserves_acl_self_boundary_and_per_request_revocation
     assert_eq!(app.calls.load(Ordering::SeqCst), 2);
 
     authority.revoked.store(true, Ordering::SeqCst);
-    let revoked = context(
-        &client,
-        &url,
-        json!({"action":"context","session_ref":"session:registered"}),
-    )
-    .await;
+    let revoked = context(&client, &url, json!({"session_ref":"session:registered"})).await;
     assert_eq!(revoked.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert_eq!(
         revoked.headers()[reqwest::header::WWW_AUTHENTICATE],

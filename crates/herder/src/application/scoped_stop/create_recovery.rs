@@ -1,12 +1,51 @@
 //! Read the existing create outcome without reissuing native create.
 use super::{GateError, ScopedAuthority};
 use crate::{
-    auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrivateResource},
+    auth::identity::{Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource},
     domain::adapter::SendPayload,
     domain::address::{InstanceRef, SessionAddress, SessionRef},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+pub(super) fn mcp_create_suffix(
+    principal: &PrincipalId,
+    instance: &InstanceRef,
+    key: &str,
+) -> Result<String, GateError> {
+    let bytes = serde_json::to_vec(&("mcp-create-v1", &principal.0, instance, key))
+        .map_err(|_| GateError::Invalid)?;
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+// Aggregate tasks are already durably keyed by the exact root identity. Keep
+// the queued payload binding even after the aggregate advances to a receipt.
+pub(super) fn queued_create_payload(
+    connection: &rusqlite::Connection,
+    principal: &PrincipalId,
+    instance: &InstanceRef,
+    key: &str,
+) -> Result<Option<String>, GateError> {
+    let root = format!(
+        "mcp-create-intent:{}",
+        mcp_create_suffix(principal, instance, key)?
+    );
+    let (min, max): (Option<String>, Option<String>) = connection.query_row(
+        "SELECT MIN(json_extract(result_json,'$.payload_hash')), MAX(json_extract(result_json,'$.payload_hash')) FROM tasks
+         WHERE principal=?1 AND json_extract(result_json,'$.kind')='fresh_create_prompt_v1'
+         AND json_extract(result_json,'$.root_intent_id')=?2
+         AND (json_extract(result_json,'$.queued_payload_bound')=1 OR json_extract(result_json,'$.queue_process') IS NOT NULL)",
+        params![principal.0,root], |row| Ok((row.get(0)?,row.get(1)?)),
+    ).map_err(|_| GateError::Store)?;
+    if min != max {
+        return Err(GateError::Store);
+    }
+    Ok(min)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecoveredCreate {
@@ -82,7 +121,15 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         }
         let payload = options.payload_hash(instance, specification);
-        let (_guard, writer) = self.lock()?;
+        let writer = self.read_snapshot()?;
+        let db = writer.connection();
+        db.execute_batch("BEGIN DEFERRED")
+            .map_err(|_| GateError::Store)?;
+        if queued_create_payload(db, &principal.id, instance, request_key)?
+            .is_some_and(|bound| bound != payload)
+        {
+            return Ok(RecoveredCreate::Conflict);
+        }
         let row:Option<(String,String,String,Option<String>,Option<String>)>=writer.connection().query_row(
             "SELECT i.payload_hash,i.state,i.task_id,i.native_receipt,t.result_json FROM intents i JOIN tasks t ON t.task_id=i.task_id WHERE i.principal=?1 AND i.target=?2 AND i.request_key=?3",
             params![principal.id.0,target,request_key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|_|GateError::Store)?;

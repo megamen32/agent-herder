@@ -8,14 +8,12 @@ use super::{
 };
 use herder::{
     adapters::{
-        ahap::{AhapClient, AhapConfig, AhapError},
+        ahap::{AhapClient, AhapConfig},
         ahap_opencode::{AhapOpenCode, AhapPortPolicy},
     },
     application::automation_jobs::JobRegistry,
-    workflows::WorkflowApplication,
     application::scoped_stop::{
         ScopedAuthority,
-        zcode_queue::{QueueTarget, SessionQueue, ZcodeHarness},
         automation::ScopedAutomationApplication,
         automation_driver::{self, AutomationOwner, AutomationTick},
         create_prompt::FreshSessionGrantPolicy,
@@ -28,6 +26,7 @@ use herder::{
         session_recovery::{RecoveryDiscovery, SessionRecovery},
         task_reconcile::ScopedReceiptReconciler,
         wait_automation::{DependencyRegistry, DependencySource, WaitAutomationApplication},
+        zcode_queue::{QueueTarget, SessionQueue, ZcodeHarness},
     },
     auth::identity::{
         Action, Caller, ConnectionIdentity, Grant, PrincipalId, PrivateResource, VerifiedPrincipal,
@@ -40,6 +39,7 @@ use herder::{
         catalog::{self, DeliveryPeer},
         transport::{ApplicationFuture, ApplicationPort},
     },
+    workflows::WorkflowApplication,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -52,16 +52,22 @@ fn zcode_queue_request(request: &catalog::Request) -> Option<SessionQueue> {
         })
     };
     match request {
-        catalog::Request::Session(catalog::Session::QueueGet { host_id, harness, session_id }) => {
-            target(host_id, harness, session_id).map(|target| SessionQueue::Get { target })
-        }
-        catalog::Request::Session(catalog::Session::QueueResume { host_id, harness, session_id, input_id, expected_revision }) => {
-            target(host_id, harness, session_id).map(|target| SessionQueue::Resume {
-                target,
-                input_id: input_id.clone(),
-                expected_revision: *expected_revision,
-            })
-        }
+        catalog::Request::Session(catalog::Session::QueueGet {
+            host_id,
+            harness,
+            session_id,
+        }) => target(host_id, harness, session_id).map(|target| SessionQueue::Get { target }),
+        catalog::Request::Session(catalog::Session::QueueResume {
+            host_id,
+            harness,
+            session_id,
+            input_id,
+            expected_revision,
+        }) => target(host_id, harness, session_id).map(|target| SessionQueue::Resume {
+            target,
+            input_id: input_id.clone(),
+            expected_revision: *expected_revision,
+        }),
         _ => None,
     }
 }
@@ -82,14 +88,21 @@ impl herder::application::scoped_stop::registration::BoundedSessionProbe for Reg
         &self.harness
     }
 
-    fn probe_session(&self, native_session_id: &str) -> Result<herder::domain::adapter::SessionSnapshot, ()> {
+    fn probe_session(
+        &self,
+        native_session_id: &str,
+    ) -> Result<herder::domain::adapter::SessionSnapshot, ()> {
         if self.harness == "zcode"
-            && let Some(store) = self.zcode_store.as_ref().filter(|store| store.is_available())
+            && let Some(store) = self
+                .zcode_store
+                .as_ref()
+                .filter(|store| store.is_available())
         {
             return store.probe(native_session_id);
         }
         herder::application::scoped_stop::registration::BoundedSessionProbe::probe_session(
-            self.adapter.as_ref(), native_session_id,
+            self.adapter.as_ref(),
+            native_session_id,
         )
     }
 }
@@ -203,6 +216,7 @@ pub(super) async fn deliver_to_owner(
         mode,
         request_key: input_id,
         sender: Some(sender),
+        expected_turn: None,
     };
     writer
         .call(identity, catalog::Request::Deliver(session))
@@ -275,10 +289,14 @@ impl ApplicationPort for App {
                 };
             }
             if self.harness == "zcode"
-                && let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request
+                && let catalog::Request::Session(catalog::Session::Status { session_ref }) =
+                    &request
             {
                 return Some(super::owner_zcode::status(
-                    identity, &self.policy, self.zcode_store.as_ref(), session_ref,
+                    identity,
+                    &self.policy,
+                    self.zcode_store.as_ref(),
+                    session_ref,
                 ));
             }
             let request = request.into_owner_read();
@@ -298,11 +316,19 @@ impl ApplicationPort for App {
             };
             if self.harness == "zcode"
                 && let catalog::Request::Sessions(catalog::Sessions::Inventory {
-                    node_ref, instance_ref, cwd, cursor, limit, updated_since_ms, archived
+                    node_ref,
+                    instance_ref,
+                    cwd,
+                    cursor,
+                    limit,
+                    updated_since_ms,
+                    archived,
                 }) = &request
             {
                 return Some(super::owner_zcode::inventory(
-                    identity, &self.policy, self.zcode_store.as_ref(),
+                    identity,
+                    &self.policy,
+                    self.zcode_store.as_ref(),
                     node_ref,
                     instance_ref,
                     cwd.as_deref(),
@@ -450,30 +476,31 @@ impl ApplicationPort for App {
                                 base.get_mut("rules")
                                     .and_then(serde_json::Value::as_array_mut),
                                 extra.get("rules").and_then(serde_json::Value::as_array),
-                            ) {
-                                rows.extend(add.iter().cloned());
-                                let process_rows: Vec<_> = add
-                                    .iter()
-                                    .filter(|row| {
-                                        row.get("kind").and_then(serde_json::Value::as_str)
-                                            == Some("process_completion")
-                                    })
-                                    .cloned()
-                                    .collect();
-                                let process_complete = extra.get("complete")
-                                    == Some(&serde_json::Value::Bool(true))
-                                    && process_rows.len() == add.len();
-                                base["process_gauges"] = serde_json::json!(
-                                    herder::application::process_diagnostics::list_gauges(
-                                        &process_rows,
-                                        process_complete
-                                    )
-                                );
-                                base["complete"] = serde_json::json!(
-                                    base.get("complete") == Some(&serde_json::Value::Bool(true))
-                                        && process_complete
-                                );
-                            }
+                            )
+                        {
+                            rows.extend(add.iter().cloned());
+                            let process_rows: Vec<_> = add
+                                .iter()
+                                .filter(|row| {
+                                    row.get("kind").and_then(serde_json::Value::as_str)
+                                        == Some("process_completion")
+                                })
+                                .cloned()
+                                .collect();
+                            let process_complete = extra.get("complete")
+                                == Some(&serde_json::Value::Bool(true))
+                                && process_rows.len() == add.len();
+                            base["process_gauges"] = serde_json::json!(
+                                herder::application::process_diagnostics::list_gauges(
+                                    &process_rows,
+                                    process_complete
+                                )
+                            );
+                            base["complete"] = serde_json::json!(
+                                base.get("complete") == Some(&serde_json::Value::Bool(true))
+                                    && process_complete
+                            );
+                        }
                     }
                     let extra = self.waits.call(identity, request).await?;
                     if extra.is_error == Some(true) {
@@ -485,23 +512,26 @@ impl ApplicationPort for App {
                             base.get_mut("rules")
                                 .and_then(serde_json::Value::as_array_mut),
                             extra.get("rules").and_then(serde_json::Value::as_array),
-                        ) {
-                            rows.extend(add.iter().cloned());
-                        }
+                        )
+                    {
+                        rows.extend(add.iter().cloned());
+                    }
                 }
                 if result.is_error != Some(true)
-                    && let Some(value) = result.structured_content.take() {
-                        return Some(rmcp::model::CallToolResult::structured(value));
-                    }
+                    && let Some(value) = result.structured_content.take()
+                {
+                    return Some(rmcp::model::CallToolResult::structured(value));
+                }
                 return Some(result);
             }
             if let Some(result) = self.waits.call(identity, request.clone()).await {
                 return Some(result);
             }
             if let Some(process) = &self.process
-                && let Some(result) = process.call(identity, request.clone()).await {
-                    return Some(result);
-                }
+                && let Some(result) = process.call(identity, request.clone()).await
+            {
+                return Some(result);
+            }
             if matches!(&request, catalog::Request::Resource(_)) {
                 return match &self.resources {
                     Some(resources) => resources.call(identity, request).await,
@@ -656,10 +686,21 @@ pub struct BoundOwner {
     pub policy: Arc<OwnerPolicy>,
     pub instance: InstanceRef,
     pub caller_session: Option<DeliveryPeer>,
+    pub(super) startup_reason: Option<String>,
 }
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
-    let binding = build(opened)?;
+    let registry = Arc::new(DependencyRegistry::new());
+    let fallback = opened.clone();
+    let binding = match build_with_registry(opened, registry.clone()) {
+        Ok(binding) => binding,
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!("owner adapter startup unavailable cause={reason}");
+            super::owner_unavailable::build_with_reason(fallback, registry.clone(), reason)?
+        }
+    };
+    registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await
 }
@@ -714,15 +755,15 @@ pub(super) fn open_adapter(
         // (inventory, pinned-page lookup, account verification). The outer
         // deadline must not kill a healthy inner call after only 20 seconds.
         // Expiry still poisons the runner and never retries a mutation.
-        timeout: Duration::from_secs(if matches!(harness.as_str(), "chatgpt" | "zai") {
-            120
+        timeout: if matches!(harness.as_str(), "chatgpt" | "zai") {
+            herder::adapters::browser::BROWSER_RPC_TIMEOUT
         } else if harness == "claude" {
             // The SDK waits 30s for the queued user echo. Let it return its
             // receipt timeout while the native turn continues to a terminal reply.
-            40
+            Duration::from_secs(40)
         } else {
-            20
-        }),
+            Duration::from_secs(20)
+        },
     };
     // The MCP controller gives Close -> Start ten seconds in total. Reserve
     // three seconds for core/compat startup after bounded owner handshakes.
@@ -730,13 +771,11 @@ pub(super) fn open_adapter(
         config,
         matches!(harness.as_str(), "chatgpt" | "zai"),
         Duration::from_secs(7),
-    ).map_err(|error| -> Box<dyn std::error::Error> {
-        if matches!(&error, AhapError::Initialization { cause, .. }
-            if matches!(cause.as_ref(), AhapError::OutcomeUnknown | AhapError::BeforeSend | AhapError::Unavailable))
-        {
-            return Box::new(super::owner_unavailable::AdapterStartupUnavailable);
-        }
-        format!("AHAP {harness} startup failed: {error:?}. Verify the configured runner, native app-server arguments and provider configuration in owner.code_home/ahap_env; browser init requires the exact pinned account verifier. No create/send request was submitted by the core.").into()
+    )
+    .map_err(|error| -> Box<dyn std::error::Error> {
+        Box::new(super::owner_unavailable::AdapterStartupUnavailable(
+            format!("AHAP {harness} startup failed: {error:?}"),
+        ))
     })?;
     let delivery_mode = if harness == "opencode"
         && client
@@ -784,12 +823,6 @@ pub(super) fn open_adapter(
     Ok((adapter, delivery_mode))
 }
 
-pub fn build(opened: OpenedOwner) -> Result<BoundOwner, Box<dyn std::error::Error>> {
-    let registry = Arc::new(DependencyRegistry::new());
-    let binding = build_with_registry(opened, registry.clone())?;
-    registry.configure(vec![binding.source.clone()])?;
-    Ok(binding)
-}
 pub fn build_with_registry(
     opened: OpenedOwner,
     registry: Arc<DependencyRegistry>,
@@ -802,15 +835,18 @@ pub fn build_with_registry(
     let harness = opened.owner.kind.clone();
     let (adapter, delivery_mode) = match open_adapter(&opened.owner, &instance) {
         Ok(adapter) => adapter,
-        Err(error) if error.is::<super::owner_unavailable::AdapterStartupUnavailable>() => {
-            return super::owner_unavailable::build(opened, registry);
+        Err(error) => {
+            let reason = error.to_string();
+            eprintln!(
+                "owner adapter startup unavailable harness={} instance={} cause={reason}",
+                harness, instance.instance_id
+            );
+            return super::owner_unavailable::build_with_reason(opened, registry, reason);
         }
-        Err(error) => return Err(error),
     };
     let native_queue = super::owner_zcode::NativeQueue::from_profile(&opened.owner, &instance);
-    let zcode_store = (harness == "zcode").then(|| {
-        super::owner_zcode::Store::new(opened.owner.code_home.clone(), instance.clone())
-    });
+    let zcode_store = (harness == "zcode")
+        .then(|| super::owner_zcode::Store::new(opened.owner.code_home.clone(), instance.clone()));
     let registration_probe = RegistrationProbe {
         adapter: adapter.clone(),
         zcode_store: zcode_store.clone(),
@@ -972,9 +1008,7 @@ pub fn build_with_registry(
         policy.clone(),
         adapter.clone(),
     ));
-    let workflow_jobs = Arc::new(JobRegistry::open(
-        WorkflowApplication::workflow_jobs_path(&policy.db),
-    )?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1023,6 +1057,8 @@ pub fn build_with_registry(
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {
@@ -1044,6 +1080,7 @@ pub fn build_with_registry(
         source,
         identity,
         caller_session: opened.owner.caller_session.clone(),
+        startup_reason: None,
     })
 }
 

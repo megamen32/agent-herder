@@ -107,10 +107,10 @@ it.each(["chatgpt", "zai"] as const)("returns the bound %s native receipt throug
   expect(await f.deliver()).toEqual(admitted);
   expect(await f.deliver({ ...f.request, sender: { ...f.request.sender, nativeSessionId: "another-source" } }))
     .toMatchObject({ state: "not_attempted", retryable: false, reason: "input_id_conflict" });
-  const read = ["deliver", { action: "receipt", session_ref: f.lookup.session_ref, request_key: f.request.inputId }];
+  const read = ["deliver_receipt", { session_ref: f.lookup.session_ref, request_key: f.request.inputId }];
   expect(f.owner.mock.calls).toEqual([
-    ["session", { action: "resolve", harness, node_ref: f.request.target.hostId, native_session_id: f.request.target.nativeSessionId }],
-    read, ["deliver", f.request], read,
+    ["session_resolve", { harness, node_ref: f.request.target.hostId, native_session_id: f.request.target.nativeSessionId }],
+    read, ["deliver_envelope", f.request], read,
   ]);
   expect(f.legacyRead).not.toHaveBeenCalled();
   expect(f.legacySend).not.toHaveBeenCalled();
@@ -133,7 +133,7 @@ it.each([
   expect(admitted).toMatchObject({ state: "admitted", nativeReceiptId: f.nativeReceiptId });
   expect(await f.deliver(packet)).toEqual(admitted);
   expect(await f.deliver({ ...packet, attachments: [...uploads].reverse() })).toMatchObject({ reason: "input_id_conflict" });
-  expect(f.owner.mock.calls.filter(([, args]) => args.target)).toEqual([["deliver", packet]]);
+  expect(f.owner.mock.calls.filter(([, args]) => args.target)).toEqual([["deliver_envelope", packet]]);
 });
 
 it("rejects malformed, oversized and unaddressed uploads before sending a caption", async () => {
@@ -209,7 +209,7 @@ it.each(["lost", "sender", "recipient", "pending", "read-denied", "changed-hash"
     : outcome === "changed-hash" ? { state: "not_attempted", reason: "input_id_conflict", retryable: false }
     : { state: "unknown", retryable: false });
   expect(await f.deliver()).toEqual(receipt);
-  expect(f.owner.mock.calls.filter(([tool, args]) => tool === "deliver" && args.target)).toHaveLength(1);
+  expect(f.owner.mock.calls.filter(([tool, args]) => tool === "deliver_envelope" && args.target)).toHaveLength(1);
   expect(f.legacyRead).not.toHaveBeenCalled();
   expect(f.legacySend).not.toHaveBeenCalled();
 });
@@ -284,8 +284,8 @@ it.each([true, false])("checks Fleet's browser admission against the original ow
   const expected = matches ? { state: "admitted", nativeReceiptId } : { state: "unknown" };
   expect(await f.deliver()).toEqual({ ...expected, inputId: f.request.inputId, retryable: false });
   expect(f.owner.mock.calls).toEqual([
-    ["session", { action: "resolve", harness: "zai", node_ref: "browser-node", native_session_id: "existing-native" }],
-    ["deliver", { action: "receipt", session_ref: f.lookup.session_ref, request_key: f.request.inputId }],
+    ["session_resolve", { harness: "zai", node_ref: "browser-node", native_session_id: "existing-native" }],
+    ["deliver_receipt", { session_ref: f.lookup.session_ref, request_key: f.request.inputId }],
   ]);
   expect(call.mock.calls).toEqual([[relay, "fleet_node_info", {}], [relay, "deliver", f.request]]);
   expect(f.legacyRead).not.toHaveBeenCalled();

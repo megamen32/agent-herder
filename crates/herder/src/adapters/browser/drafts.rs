@@ -17,7 +17,7 @@ use std::{
 };
 
 const MAX_DRAFTS: usize = 100;
-const MAX_BYTES: usize = 2048; // TypeScript skips larger records on restart.
+const MAX_BYTES: usize = 64 * 1024;
 const DEFAULT_ROOT: &str = ".local/state/agent-herder/browser-chat-drafts";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -38,6 +38,7 @@ pub(super) struct Draft {
     pub(super) target_id: Option<String>,
     pub(super) first_message: Option<String>,
     pub(super) zai_attempt: Option<ZaiAttempt>,
+    pub(super) chatgpt_attempt: Option<ChatGptAttempt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -62,9 +63,24 @@ impl ZaiAttempt {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct ChatGptAttempt {
+    pub(super) input: String,
+    pub(super) text: String,
+    #[serde(default)]
+    pub(super) ticket: Option<String>,
+    pub(super) remote: Option<String>,
+    pub(super) target: String,
+    pub(super) boundary: Vec<String>,
+    pub(super) binding: String,
+}
+
 enum Transition<'a> {
     Reserve(&'a str),
     ArmZai(&'a str, ZaiAttempt),
+    ArmChatGpt(&'a str, ChatGptAttempt),
+    MarkChatGptUncertain(&'a str),
     ResetBeforeClick(&'a str),
     MarkUncertain,
     Confirm {
@@ -97,6 +113,8 @@ struct Record {
     native_reservation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     zai_attempt: Option<ZaiAttempt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chatgpt_attempt: Option<ChatGptAttempt>,
     // Preserve commandId, inputDigest and any extensions on read/modify/write.
     #[serde(flatten)]
     extra: serde_json::Map<String, serde_json::Value>,
@@ -191,11 +209,12 @@ impl Record {
             target_binding: None,
             native_reservation: None,
             zai_attempt: None,
+            chatgpt_attempt: None,
             extra: Default::default(),
         }
     }
 
-    fn transition(self, provider: Provider, change: Transition<'_>) -> io::Result<Self> {
+    fn transition(mut self, provider: Provider, change: Transition<'_>) -> io::Result<Self> {
         use DraftState::{Admitted, Pending, Sending, Uncertain};
         match (self.state, change) {
             (Pending, Transition::Reserve(owner)) => Ok(Self {
@@ -213,6 +232,33 @@ impl Record {
                     ..self
                 })
             }
+            (Sending, Transition::ArmChatGpt(owner, attempt))
+                if provider == Provider::ChatGpt
+                    && self.chatgpt_attempt.is_none()
+                    && self.native_reservation.as_deref() == Some(owner) =>
+            {
+                Ok(Self {
+                    chatgpt_attempt: Some(attempt),
+                    ..self
+                })
+            }
+            (Sending | Uncertain, Transition::MarkChatGptUncertain(remote))
+                if provider == Provider::ChatGpt
+                    && valid_route(remote)
+                    && self
+                        .chatgpt_attempt
+                        .as_ref()
+                        .is_some_and(|attempt| attempt.remote.is_none()) =>
+            {
+                let mut attempt = self.chatgpt_attempt.take().ok_or_else(conflict)?;
+                attempt.remote = Some(remote.into());
+                Ok(Self {
+                    state: Uncertain,
+                    native_reservation: None,
+                    chatgpt_attempt: Some(attempt),
+                    ..self
+                })
+            }
             // Only the instance which observed the pre-click failure may reopen a draft.
             (Sending, Transition::ResetBeforeClick(owner))
                 if self.native_reservation.as_deref() == Some(owner) =>
@@ -221,6 +267,7 @@ impl Record {
                     state: Pending,
                     native_reservation: None,
                     zai_attempt: None,
+                    chatgpt_attempt: None,
                     ..self
                 })
             }
@@ -241,10 +288,16 @@ impl Record {
                 if !valid_remote(provider, remote)
                     || !valid_message(message)
                     || !valid_route(target)
-                    || self
-                        .zai_attempt
-                        .as_ref()
-                        .is_some_and(|a| a.target != target || a.binding != binding)
+                    || match provider {
+                        Provider::ChatGpt => self
+                            .chatgpt_attempt
+                            .as_ref()
+                            .is_some_and(|a| a.target != target || a.binding != binding),
+                        Provider::Zai => self
+                            .zai_attempt
+                            .as_ref()
+                            .is_some_and(|a| a.target != target || a.binding != binding),
+                    }
                 {
                     return Err(io::Error::new(
                         ErrorKind::InvalidInput,
@@ -302,6 +355,23 @@ impl Record {
                         && (self.target_id.as_ref() != Some(&a.target)
                             || self.target_binding.as_ref() != Some(&a.binding))
             })
+            || self.chatgpt_attempt.as_ref().is_some_and(|a| {
+                provider != Provider::ChatGpt
+                    || self.state == DraftState::Pending
+                    || !valid_message(&a.input)
+                    || a.text.len() > 16_000
+                    || a.text.contains('\0')
+                    || a.ticket
+                        .as_deref()
+                        .is_some_and(|ticket| !valid_route(ticket))
+                    || !valid_route(&a.target)
+                    || a.remote
+                        .as_deref()
+                        .is_some_and(|remote| !valid_route(remote))
+                    || a.boundary.len() > 180
+                    || a.boundary.iter().any(|id| !valid_route(id))
+                    || !sha256_hex(&a.binding)
+            })
             || self.title.encode_utf16().count() > 180
             || !valid_binding
             || legacy_receipt.is_some_and(|s| !admitted || s.len() != 36 || !hex_route(s))
@@ -335,13 +405,23 @@ impl Record {
         Ok(())
     }
 
-    fn into_draft(self, provider: Provider, target_binding: &str) -> Draft {
+    fn into_draft(
+        self,
+        provider: Provider,
+        target_binding: &str,
+        legacy_target_binding: Option<&str>,
+    ) -> Draft {
         let remote_id = self.raw_remote(provider).map(str::to_owned);
         // The store supplies only a target ID for the caller's pinned endpoint.
         // The caller still verifies the live page origin, account, context and route.
+        let matches_binding = |binding: Option<&String>| {
+            binding.is_some_and(|binding| {
+                binding == target_binding || Some(binding.as_str()) == legacy_target_binding
+            })
+        };
         let target_id = self
             .target_id
-            .filter(|_| self.target_binding.as_deref() == Some(target_binding));
+            .filter(|_| matches_binding(self.target_binding.as_ref()));
         Draft {
             id: self.id,
             title: self.title,
@@ -349,7 +429,12 @@ impl Record {
             remote_id,
             target_id,
             first_message: self.native_input_message_id.or(self.native_message_id),
-            zai_attempt: self.zai_attempt.filter(|a| a.binding == target_binding),
+            zai_attempt: self.zai_attempt.filter(|a| {
+                a.binding == target_binding || Some(a.binding.as_str()) == legacy_target_binding
+            }),
+            chatgpt_attempt: self.chatgpt_attempt.filter(|a| {
+                a.binding == target_binding || Some(a.binding.as_str()) == legacy_target_binding
+            }),
         }
     }
 }
@@ -448,6 +533,7 @@ pub(super) struct DraftStore {
     provider: Option<Provider>,
     account_scope: String,
     target_binding: String,
+    legacy_target_binding: Option<String>,
     reset_owner: OnceLock<String>,
 }
 
@@ -470,6 +556,39 @@ impl DraftStore {
             "zai" => Some(Provider::Zai),
             _ => None,
         };
+        let target_binding = Self::target_binding(
+            harness,
+            account_scope,
+            endpoint,
+            node_id,
+            instance_id,
+            browser_context_id,
+        );
+        Self {
+            root,
+            provider,
+            account_scope: account_scope.into(),
+            target_binding,
+            legacy_target_binding: None,
+            reset_owner: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn with_legacy_target_binding(mut self, binding: &str) -> Self {
+        if binding != self.target_binding {
+            self.legacy_target_binding = Some(binding.into());
+        }
+        self
+    }
+
+    pub(super) fn target_binding(
+        harness: &str,
+        account_scope: &str,
+        endpoint: &str,
+        node_id: &str,
+        instance_id: &str,
+        browser_context_id: &str,
+    ) -> String {
         let mut hash = Sha256::new();
         for field in [
             harness,
@@ -482,14 +601,7 @@ impl DraftStore {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
         }
-        let target_binding = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        Self {
-            root,
-            provider,
-            account_scope: account_scope.into(),
-            target_binding,
-            reset_owner: OnceLock::new(),
-        }
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
     fn directory(&self, create: bool) -> io::Result<(Provider, PathBuf, File)> {
@@ -510,7 +622,11 @@ impl DraftStore {
     pub(super) fn get(&self, id: &str) -> io::Result<Draft> {
         let (provider, dir, guard) = self.directory(false)?;
         guard.lock_shared()?;
-        Ok(read_record(&dir, provider, id)?.into_draft(provider, &self.target_binding))
+        Ok(read_record(&dir, provider, id)?.into_draft(
+            provider,
+            &self.target_binding,
+            self.legacy_target_binding.as_deref(),
+        ))
     }
 
     pub(super) fn list(&self) -> io::Result<Vec<Draft>> {
@@ -542,7 +658,11 @@ impl DraftStore {
             let created = DateTime::parse_from_rfc3339(&record.created_at).ok();
             newest.insert(
                 (created, id),
-                record.into_draft(provider, &self.target_binding),
+                record.into_draft(
+                    provider,
+                    &self.target_binding,
+                    self.legacy_target_binding.as_deref(),
+                ),
             );
             if newest.len() > MAX_DRAFTS {
                 newest.pop_first();
@@ -576,7 +696,11 @@ impl DraftStore {
             _ => {}
         }
         save(&dir, &guard, &record)?;
-        Ok(record.into_draft(provider, &self.target_binding))
+        Ok(record.into_draft(
+            provider,
+            &self.target_binding,
+            self.legacy_target_binding.as_deref(),
+        ))
     }
 
     fn update(&self, id: &str, change: Transition<'_>) -> io::Result<()> {
@@ -647,6 +771,47 @@ impl DraftStore {
         )
     }
 
+    pub(super) fn arm_chatgpt(
+        &self,
+        draft: &str,
+        input: &str,
+        text: &str,
+        ticket: &str,
+        target: &str,
+        boundary: Vec<String>,
+    ) -> io::Result<()> {
+        let owner = self.reset_owner.get().ok_or_else(conflict)?;
+        if !valid_message(input)
+            || text.len() > 16_000
+            || text.contains('\0')
+            || !valid_route(ticket)
+            || !valid_route(target)
+            || boundary.len() > 180
+            || boundary.iter().any(|id| !valid_route(id))
+        {
+            return Err(invalid_record());
+        }
+        self.update(
+            draft,
+            Transition::ArmChatGpt(
+                owner,
+                ChatGptAttempt {
+                    input: input.into(),
+                    text: text.into(),
+                    ticket: Some(ticket.into()),
+                    remote: None,
+                    target: target.into(),
+                    boundary,
+                    binding: self.target_binding.clone(),
+                },
+            ),
+        )
+    }
+
+    pub(super) fn uncertain_chatgpt(&self, draft: &str, remote: &str) -> io::Result<()> {
+        self.update(draft, Transition::MarkChatGptUncertain(remote))
+    }
+
     pub(super) fn uncertain(&self, id: &str) -> io::Result<()> {
         self.update(id, Transition::MarkUncertain)
     }
@@ -658,15 +823,59 @@ impl DraftStore {
         native_message: &str,
         target_id: &str,
     ) -> io::Result<()> {
-        self.update(
-            id,
+        let (provider, dir, guard) = self.directory(false)?;
+        guard.lock()?;
+        let record = read_record(&dir, provider, id)?;
+        let attempt_binding = match provider {
+            Provider::ChatGpt => record
+                .chatgpt_attempt
+                .as_ref()
+                .map(|attempt| attempt.binding.as_str()),
+            Provider::Zai => record
+                .zai_attempt
+                .as_ref()
+                .map(|attempt| attempt.binding.as_str()),
+        };
+        let binding = attempt_binding
+            .filter(|binding| {
+                *binding == self.target_binding
+                    || self.legacy_target_binding.as_deref() == Some(*binding)
+            })
+            .unwrap_or(&self.target_binding)
+            .to_owned();
+        let attempt_matches = match provider {
+            Provider::ChatGpt => record
+                .chatgpt_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.binding == binding),
+            Provider::Zai => record
+                .zai_attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.binding == binding),
+        };
+        if record.state == DraftState::Admitted
+            && attempt_matches
+            && record.raw_remote(provider) == Some(remote)
+            && record
+                .native_input_message_id
+                .as_deref()
+                .or(record.native_message_id.as_deref())
+                == Some(native_message)
+            && record.target_id.as_deref() == Some(target_id)
+            && record.target_binding.as_deref() == Some(binding.as_str())
+        {
+            return Ok(());
+        }
+        let updated = record.transition(
+            provider,
             Transition::Confirm {
                 remote,
                 message: native_message,
                 target: target_id,
-                binding: &self.target_binding,
+                binding: &binding,
             },
-        )
+        )?;
+        save(&dir, &guard, &updated)
     }
 }
 
@@ -921,6 +1130,97 @@ mod tests {
         let legacy = store.create("older unbound send").unwrap();
         store.begin(&legacy.id).unwrap();
         assert!(other.get(&legacy.id).unwrap().zai_attempt.is_none());
+    }
+
+    #[test]
+    fn chatgpt_attempt_survives_uncertain_transition_and_restart() {
+        let home = Home::new();
+        let store = home.store("chatgpt");
+        let id = store.create("persistent attempt").unwrap().id;
+        store.begin(&id).unwrap();
+        store
+            .arm_chatgpt(
+                &id,
+                "input-1",
+                "same text",
+                "ticket-1",
+                "tab-1",
+                vec!["before-message".into()],
+            )
+            .unwrap();
+        store.uncertain_chatgpt(&id, REMOTE).unwrap();
+
+        let restarted = home.store("chatgpt");
+        let attempt = restarted.get(&id).unwrap().chatgpt_attempt.unwrap();
+        assert_eq!(attempt.input, "input-1");
+        assert_eq!(attempt.text, "same text");
+        assert_eq!(attempt.remote.as_deref(), Some(REMOTE));
+        assert_eq!(attempt.target, "tab-1");
+        assert_eq!(attempt.boundary, ["before-message"]);
+        assert_eq!(restarted.get(&id).unwrap().state, DraftState::Uncertain);
+        assert_eq!(
+            home.disk("chatgpt", &id)["chatgptAttempt"]["remote"],
+            REMOTE
+        );
+    }
+
+    #[test]
+    fn chatgpt_bind_is_idempotent_after_reconciliation() {
+        let home = Home::new();
+        let store = home.store("chatgpt");
+        let id = store.create("repeat receipt").unwrap().id;
+        store.begin(&id).unwrap();
+        store
+            .arm_chatgpt(&id, "input-1", "same text", "ticket-1", "tab-1", vec![])
+            .unwrap();
+        store.uncertain(&id).unwrap();
+        store.uncertain_chatgpt(&id, REMOTE).unwrap();
+        store.bind(&id, REMOTE, "chatgpt-message", "tab-1").unwrap();
+        store.bind(&id, REMOTE, "chatgpt-message", "tab-1").unwrap();
+        assert_eq!(store.get(&id).unwrap().state, DraftState::Admitted);
+        assert_eq!(
+            home.disk("chatgpt", &id)["nativeMessageId"],
+            "chatgpt-message"
+        );
+    }
+
+    #[test]
+    fn migrated_binding_keeps_legacy_target_and_zai_attempt_readable() {
+        let home = Home::new();
+        let old = home.store("zai");
+        let id = old.create("migrate me").unwrap().id;
+        let key = "original-key";
+        old.begin(&id).unwrap();
+        old.arm_zai(&id, key, "tab", &new_uuid().unwrap()).unwrap();
+        old.bind(&id, REMOTE, MESSAGE, "tab").unwrap();
+
+        let migrated = home
+            .scoped(
+                "zai",
+                SCOPE,
+                ["canonical-namespace", "node", "instance", "context"],
+            )
+            .with_legacy_target_binding(&old.target_binding);
+        let restored = migrated.get(&id).unwrap();
+        assert_eq!(restored.target_id.as_deref(), Some("tab"));
+        assert!(restored.zai_attempt.unwrap().matches(key));
+
+        let recovery = old.create("recover me").unwrap().id;
+        old.begin(&recovery).unwrap();
+        old.arm_zai(&recovery, key, "tab", &new_uuid().unwrap())
+            .unwrap();
+        old.uncertain(&recovery).unwrap();
+        migrated.bind(&recovery, REMOTE, MESSAGE, "tab").unwrap();
+        assert_eq!(migrated.get(&recovery).unwrap().state, DraftState::Admitted);
+
+        let without_legacy = home.scoped(
+            "zai",
+            SCOPE,
+            ["canonical-namespace", "node", "instance", "context"],
+        );
+        let unbound = without_legacy.get(&id).unwrap();
+        assert_eq!(unbound.target_id, None);
+        assert_eq!(unbound.zai_attempt, None);
     }
 
     #[test]

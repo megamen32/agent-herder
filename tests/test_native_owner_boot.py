@@ -39,7 +39,7 @@ class NativeOwnerBootTest(unittest.TestCase):
         cold.getresponse.side_effect = handshake_responses() + [
             response(200, catalog_reply(complete=False))]
         ready.getresponse.side_effect = handshake_responses() + [
-            response(200, catalog_reply("discover", "session", "stop"))]
+            response(200, catalog_reply("discover_instances", "session_status", "session_stop"))]
         with patch.object(boot, "read_bearer", return_value="fixture"), \
              patch.object(boot.http.client, "HTTPConnection", side_effect=[cold, ready]), \
              patch("time.sleep"):
@@ -63,7 +63,7 @@ class NativeOwnerBootTest(unittest.TestCase):
         # A quorum follower can own the process while its scoped child catalog is absent.
         connection = Mock()
         connection.getresponse.side_effect = handshake_responses() + [
-            response(200, catalog_reply("discover", "session", "stop")),
+            response(200, catalog_reply("discover_instances", "session_status", "session_stop")),
         ]
 
         boot.activate(connection, "fixture-bearer")
@@ -82,10 +82,10 @@ class NativeOwnerBootTest(unittest.TestCase):
 
     def test_failed_or_incomplete_lookup_cannot_report_ready(self):
         for reply in [
-            catalog_reply("discover", "session", "stop", status="failed"),
-            catalog_reply("discover", "session", "stop", is_error=True),
-            catalog_reply("discover", "session", "stop", complete=False),
-            catalog_reply("discover", "session"),
+            catalog_reply("discover_instances", "session_status", "session_stop", status="failed"),
+            catalog_reply("discover_instances", "session_status", "session_stop", is_error=True),
+            catalog_reply("discover_instances", "session_status", "session_stop", complete=False),
+            catalog_reply("discover_instances", "session_status"),
         ]:
             with self.subTest(reply=reply):
                 connection = Mock()

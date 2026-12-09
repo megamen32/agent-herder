@@ -1,4 +1,4 @@
-//! `wait action=await`: hold one tool call until a session's turn or a
+//! `wait_await`: hold one tool call until a session's turn or a
 //! workflow run ends, then return its outcome in the same call.
 //!
 //! A tasks-capable MCP client (MCP 2026-07-28, `io.modelcontextprotocol/tasks`)
@@ -146,7 +146,7 @@ fn brief(last: &Value) -> Value {
 /// LLM clients and stale cached schemas send nested objects as JSON text.
 /// Accept `target` given as a JSON string; anything else passes unchanged.
 pub fn normalize_arguments(tool: &str, mut input: Value) -> Value {
-    if tool == "wait"
+    if matches!(tool, "wait" | "wait_await")
         && let Some(text) = input.get("target").and_then(Value::as_str)
         && let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text)
     {
@@ -166,7 +166,7 @@ pub fn timed_out(kind: &AwaitKind, waited_ms: u64, last: &Value) -> Value {
         "target": target,
         "waited_ms": waited_ms,
         "last": brief(last),
-        "hint": "not finished yet: call wait action=await again, or use wait action=register to be woken",
+        "hint": "not finished yet: call wait_await again, or use wait_register to be woken",
     })
 }
 
@@ -303,9 +303,9 @@ mod client_spelling_tests {
     /// The exact arguments the GPT Admin hub forwarded from a Claude client.
     #[test]
     fn hub_forwarded_arguments_dispatch() {
-        let input = json!({"action":"await","target":"{\"kind\":\"session\",\"session_ref\":\"session:x\"}","timeout_ms":"1"});
-        let input = normalize_arguments("wait", input);
-        let parsed = catalog::dispatch("wait", input);
+        let input = json!({"target":"{\"kind\":\"session\",\"session_ref\":\"session:x\"}","timeout_ms":"1"});
+        let input = normalize_arguments("wait_await", input);
+        let parsed = catalog::dispatch("wait_await", input);
         assert!(parsed.is_ok(), "{parsed:?}");
     }
 }

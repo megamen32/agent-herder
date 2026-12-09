@@ -63,7 +63,7 @@ async function fixture() {
     blocked: false, reason: "no_armed_wait", sessionRefs: ["session:fixture"], ruleRefs: [], observedAt: new Date(now).toISOString() };
   let beforeReply: (() => Promise<void>) | undefined;
   const call = vi.fn(async (_authority: string, tool: string, args: Record<string, unknown>) => {
-    if (tool !== "automation" || args.action !== "wait_status") throw new Error("unexpected_native_mutation");
+    if (tool !== "automation_wait_status") throw new Error("unexpected_native_mutation");
     await beforeReply?.();
     return response;
   });
@@ -116,13 +116,13 @@ describe("actual canonical runtime proof", () => {
         epoch: f.canonical.config.epoch, authority: f.canonical.config.authority,
         writer_drain_sha256: f.canonical.config.writer_drain.sha256 },
       probe: { request: { harness: "codex", native_session_id: "fixture-native", node_ref: "server-100" }, gateBlocked: false } });
-    expect(f.call.mock.calls).toEqual([[f.canonical.config.authority, "automation", {
-      action: "wait_status", harness: "codex", native_session_id: "fixture-native", node_ref: "server-100" }]]);
+    expect(f.call.mock.calls).toEqual([[f.canonical.config.authority, "automation_wait_status", {
+      harness: "codex", native_session_id: "fixture-native", node_ref: "server-100" }]]);
     expect(f.fallback).not.toHaveBeenCalled();
     expect(result).not.toHaveProperty("diagnostic");
     expect(await f.gate.blocks("codex", "fixture-native")).toBe(false);
     expect(f.call).toHaveBeenCalledTimes(2);
-    expect(f.call.mock.calls.every(([, tool, args]) => tool === "automation" && args.action === "wait_status")).toBe(true);
+    expect(f.call.mock.calls.every(([, tool]) => tool === "automation_wait_status")).toBe(true);
   });
 
   it("reports backend identity without inventing a native observation when no probe was requested", async () => {

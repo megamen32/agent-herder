@@ -650,9 +650,13 @@ class FailedReconciliationContracts(unittest.TestCase):
             'coordinator':{'provider_result':opaque,'driver':opaque,'provider_operation_id':'fixture-coordinator'},'repair':None}
         effects['install']['driver_source']=driver_source
         effects_pin=r.publish(self.output/'effects.json',effects)
-        tools=[{'name':'automation','inputSchema':{'enum':['process_completion','reconcile_process','cancel_execution','timer','session_completion','wait_status']}},
-               {'name':'resource','inputSchema':{'const':'bind'}},{'name':'session','inputSchema':{'const':'resolve'}},
-               {'name':'deliver','inputSchema':{'const':'receipt'}}]
+        tools=[{'name':'automation_create','inputSchema':{'properties':{'kind':{'const':'process_completion'}}}},
+               {'name':'automation_reconcile_process','inputSchema':{'properties':{'rule_ref':{'type':'string'}}}},
+               {'name':'automation_cancel_execution','inputSchema':{'properties':{'request_key':{'type':'string'}}}},
+               {'name':'automation_wait_status','inputSchema':{'properties':{'native_session_id':{'type':'string'}}}},
+               {'name':'resource_bind','inputSchema':{'properties':{'execution_ref':{'type':'string'}}}},
+               {'name':'session_resolve','inputSchema':{'properties':{'native_session_id':{'type':'string'}}}},
+               {'name':'deliver_receipt','inputSchema':{'properties':{'request_key':{'type':'string'}}}}]
         consumer={'schema':1,'kind':'consumer','job_id':self.plan['job_id'],'challenge':self.plan['challenge'],
             'target':r.rollout.CONTROLLER,'ref':r.rollout.CHILD,'method':'mcp_tools','observed_at_unix_ms':99500,
             'provider_operation_id':'fixture-actual-native','tools':tools,'schema_sha256':r.rollout.json_hash(tools)}

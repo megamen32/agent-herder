@@ -48,7 +48,7 @@ class MCP:
         self.seq = 0; self.buffer = b''
         self.rpc('initialize', {'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'native-wake-canary','version':'1'}})
         names = {x['name'] for x in self.rpc('tools/list', {}).get('tools', [])}
-        if not {'discover','create','deliver','session','compat_task','automation'} <= names: raise RuntimeError('required MCP tools missing')
+        if not {'discover_instances','session_create','deliver_message','session_messages','compat_task','automation_create','session_archive'} <= names: raise RuntimeError('required MCP tools missing')
 
     def close(self):
         if self.proc.poll() is None:
@@ -110,7 +110,7 @@ def task_result(client, path, state, label, admission):
 def wait_reply(client, ref, marker, timeout):
     deadline = time.monotonic()+timeout
     while time.monotonic()<deadline:
-        data = client.call('session', {'action':'messages','session_ref':ref}); messages = rows(data)
+        data = client.call('session_messages', {'session_ref':ref}); messages = rows(data)
         matched = [r for r in messages if r.get('role')=='assistant' and r.get('text','').strip()==marker]
         if matched: return {'marker':marker,'count':len(matched),'messages_complete':(data.get('page') or data).get('complete')}
         time.sleep(3)
@@ -162,18 +162,18 @@ def main():
     client=None
     try:
         client=MCP(x.selector)
-        instances=client.call('discover',{'action':'instances','node_ref':'server-44'}).get('instances',[])
+        instances=client.call('discover_instances',{'node_ref':'server-44'}).get('instances',[])
         if not any(y.get('instance_ref')=='codex-44' and y.get('node_ref')=='server-44' for y in instances): raise RuntimeError('remote instance unavailable')
         if x.prepare:
             for role in ('parent','child'):
                 marker='HERDER_WAKE_'+run+'_'+role.upper()+'_READY'; prompt='Reply with exactly '+marker
-                admission=effect(client,x.checkpoint,state,'create_'+role,'create',{'action':'create','instance_ref':'codex-44','prompt':prompt,'request_key':run+'-create-'+role})
+                admission=effect(client,x.checkpoint,state,'create_'+role,'session_create',{'instance_ref':'codex-44','prompt':prompt,'request_key':run+'-create-'+role})
                 result=task_result(client,x.checkpoint,state,'create_'+role,admission); ref=result.get('create',{}).get('session_ref'); receipt=result.get('prompt',{})
                 if not ref or receipt.get('outcome')!='confirmed' or not receipt.get('native_receipt_id'): raise RuntimeError('create unconfirmed')
                 state[role+'_ref']=ref;state[role+'_receipt']=receipt;save(x.checkpoint,state)
                 state[role+'_initial_reply']=wait_reply(client,ref,marker,x.timeout);save(x.checkpoint,state)
             wake='Reply with exactly HERDER_WAKE_'+run+'_PARENT_WAKE'
-            result=effect(client,x.checkpoint,state,'rule','automation',{'action':'create','session_ref':state['parent_ref'],'rule':{'kind':'child_completion','child_ref':state['child_ref'],'wake_message':wake},'request_key':run+'-rule'})
+            result=effect(client,x.checkpoint,state,'rule','automation_create',{'session_ref':state['parent_ref'],'rule':{'kind':'child_completion','child_ref':state['child_ref'],'wake_message':wake},'request_key':run+'-rule'})
             if not result.get('rule_ref'): raise RuntimeError('rule unconfirmed')
             state['rule_ref']=result['rule_ref'];state['wake_marker']='HERDER_WAKE_'+run+'_PARENT_WAKE';save(x.checkpoint,state)
             parent=native_id(profile['database'],state['parent_ref']);child=native_id(profile['database'],state['child_ref'])
@@ -190,7 +190,7 @@ def main():
         config=json.loads(proc.stdout)
         if not hook_matches(config,mapping): raise RuntimeError('exact installed hook mapping missing')
         marker='HERDER_WAKE_'+run+'_CHILD_FOLLOWUP'; prompt='Reply with exactly '+marker
-        admission=effect(client,x.checkpoint,state,'child_followup','deliver',{'action':'session','session_ref':state['child_ref'],'message':prompt,'mode':'queue','request_key':run+'-child-followup'})
+        admission=effect(client,x.checkpoint,state,'child_followup','deliver_message',{'session_ref':state['child_ref'],'message':prompt,'mode':'queue','request_key':run+'-child-followup'})
         receipt=task_result(client,x.checkpoint,state,'child_followup',admission)
         if receipt.get('outcome')!='confirmed' or not receipt.get('native_receipt_id'): raise RuntimeError('followup unconfirmed')
         state['followup_receipt']=receipt;save(x.checkpoint,state)
@@ -198,7 +198,7 @@ def main():
         state['parent_auto_reply']=wait_reply(client,state['parent_ref'],state['wake_marker'],x.timeout);save(x.checkpoint,state)
         if state['parent_auto_reply']['count']!=1: raise RuntimeError('duplicate wake reply observed')
         for role in ('child','parent'):
-            result=effect(client,x.checkpoint,state,'archive_'+role,'session',{'action':'archive','session_ref':state[role+'_ref'],'request_key':run+'-archive-'+role})
+            result=effect(client,x.checkpoint,state,'archive_'+role,'session_archive',{'session_ref':state[role+'_ref'],'request_key':run+'-archive-'+role})
             if result.get('archived') is not True or result.get('effect')!='confirmed': raise RuntimeError('archive unconfirmed')
         state['status']='PASS';save(x.checkpoint,state);print(json.dumps({'status':'PASS','checkpoint':str(x.checkpoint),'parent':state['parent_ref'],'child':state['child_ref'],'rule':state['rule_ref']}))
     except Exception as e:

@@ -338,6 +338,7 @@ impl CodexControl {
                 Some(v) if v == "priority" || v == "fast" => Some("fast".into()),
                 _ => options.service_tier.clone(),
             },
+            output_schema: None,
         };
         state.initial_settings.insert(thread_id.clone(), initial);
         state.owned_threads.insert(thread_id.clone());
@@ -434,6 +435,29 @@ impl CodexControl {
         &self,
         target: &SessionAddress,
     ) -> Result<Value, crate::domain::adapter::ReadError> {
+        self.read_thread_snapshot(target, false)
+    }
+
+    pub fn read_delivery_snapshot(
+        &self,
+        target: &SessionAddress,
+    ) -> Result<Value, crate::domain::adapter::ReadError> {
+        let mut thread = self.read_snapshot_thread(target)?;
+        match thread["status"]["type"].as_str() {
+            Some("active") => self.read_thread_snapshot(target, true),
+            Some("idle") if thread["turns"].is_null() => {
+                thread["turns"] = json!([]);
+                Ok(thread)
+            }
+            _ => Ok(thread),
+        }
+    }
+
+    fn read_thread_snapshot(
+        &self,
+        target: &SessionAddress,
+        include_turns: bool,
+    ) -> Result<Value, crate::domain::adapter::ReadError> {
         use crate::domain::adapter::ReadError;
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
@@ -446,7 +470,7 @@ impl CodexControl {
             .connection
             .request(
                 "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": false}),
+                json!({"threadId": target.native_session_id, "includeTurns": include_turns}),
                 self.timeout,
             )
             .map_err(|e| ReadError(e.to_string()))?;
@@ -621,6 +645,25 @@ impl CodexControl {
             }
         }
         Err(RequestLookupError::PaginationLimit)
+    }
+
+    /// Release a write fence only on a terminal turn correlated to this exact request.
+    pub fn request_finished(&self, target: &SessionAddress, key: &RequestKey) -> bool {
+        let Ok(RequestReceiptLookup::Found(receipt)) = self.lookup_request(target, key) else {
+            return false;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        matches!(
+            read_turn_status(
+                &mut state.connection,
+                &target.native_session_id,
+                &receipt.native_id,
+                Instant::now() + self.timeout,
+            ).ok().flatten().as_deref(),
+            Some("completed" | "interrupted" | "failed")
+        )
     }
 
     /// Interrupt exactly the caller-supplied native turn. This never chooses
@@ -909,6 +952,9 @@ impl CodexControl {
                     tier.as_str()
                 });
             }
+            if let Some(schema) = &settings.output_schema {
+                params["outputSchema"] = schema.clone();
+            }
         }
         let result = {
             let mut state = self.state.try_lock().map_err(|_| SubmitError::DefinitelyNotSent {
@@ -1153,6 +1199,20 @@ mod tests {
         )
     }
 
+    #[test]
+    fn delivery_snapshot_reads_exact_turns_on_the_control_connection() {
+        let _fixture = fixture_lock();
+        let script = fixture_server(
+            "if m == 'thread/read': assert p['threadId']=='thread-1'; result={'thread':{'id':'thread-1','status':{'type':'active'},'turns':[{'id':'turn-1','status':'inProgress'}] if p['includeTurns'] else []}}",
+        );
+        let (control, _root) = fake_control(&script, Duration::from_secs(2));
+        let target = control.start_thread("/tmp").unwrap();
+        assert_eq!(
+            control.read_delivery_snapshot(&target).unwrap()["turns"][0]["id"],
+            "turn-1"
+        );
+    }
+
     #[tokio::test]
     async fn starts_only_a_controller_created_thread_and_correlates_read_only_receipt() {
         let _fixture = fixture_lock();
@@ -1185,6 +1245,17 @@ mod tests {
                 native_id: "turn-1".into(),
             })
         );
+    }
+
+    #[test]
+    fn write_fence_needs_a_terminal_turn_for_the_exact_request() {
+        let _fixture = fixture_lock();
+        let script = "if m == 'thread/turns/list':\n  n=globals().get('checked',0); globals()['checked']=n+1\n  result={'data':[{'id':'other','status':'completed'},{'id':'turn-1','status':'inProgress' if n==0 else 'interrupted'}], 'nextCursor':None}";
+        let (control, _root) = fake_control(&fixture_server(script), Duration::from_secs(2));
+        let target = control.start_thread("/tmp").unwrap();
+        assert!(!control.request_finished(&target, &RequestKey("different-request".into())));
+        assert!(!control.request_finished(&target, &RequestKey("request-1".into())));
+        assert!(control.request_finished(&target, &RequestKey("request-1".into())));
     }
 
     #[test]

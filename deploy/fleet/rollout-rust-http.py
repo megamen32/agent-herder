@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
-from release_gate import ReleaseGate
+from resource_lease import ResourceLease
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
@@ -55,6 +55,8 @@ def candidate(catalog: Path, sha: str) -> tuple[Path, dict[str, object]]:
     if (manifest.get("runtime") != "rust-http" or manifest.get("source_sha") != sha
             or digest(binary) != manifest.get("binary_sha256")):
         raise ValueError("rust_candidate_invalid")
+    if manifest.get("catalog", "legacy") not in ("legacy", "flat"):
+        raise ValueError("rust_candidate_catalog_invalid")
     return release, manifest
 
 
@@ -122,7 +124,11 @@ def canonical_origin(value: str) -> str:
     return f"{origin.scheme}://{host}"
 
 
-def mcp_ready(port: int, origin: str, timeout: float) -> bool:
+def catalog_tools(catalog: str) -> set[str]:
+    return {"discover_instances", "session_list"} if catalog == "flat" else {"discover", "sessions"}
+
+
+def mcp_ready(port: int, origin: str, timeout: float, catalog: str = "flat") -> bool:
     # Connect to this listener only, but exercise the canonical Host/Origin.
     # Don't mint or forward a token. An HTTPS origin turns the built-in OAuth
     # door on, so that door's own RFC 9728 challenge is the readiness proof.
@@ -157,7 +163,7 @@ def mcp_ready(port: int, origin: str, timeout: float) -> bool:
         tools = payload.get("tools") if isinstance(payload, dict) else None
         return (isinstance(tools, list) and result.get("id") == 1
                 and result.get("jsonrpc") == "2.0" and "error" not in result
-                and {"discover", "sessions"} <= {
+                and catalog_tools(catalog) <= {
                     tool["name"] for tool in tools
                     if isinstance(tool, dict) and isinstance(tool.get("name"), str)
                 })
@@ -202,7 +208,8 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
     return config, command, port, origin
 
 
-def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
+def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
+    lease.assert_healthy()
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
     state = paths(catalog, args.unit)
     old_config = state["config"].read_bytes()
@@ -223,7 +230,8 @@ def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
             catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
         )
     else:
-        gate.candidate_descends_from(args.previous_sha, args.sha)
+        if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", args.previous_sha, args.sha], check=False).returncode:
+            raise ValueError("candidate_does_not_descend")
         public_origin = args.public_origin
         if public_origin is None and current.get("runtime") == "rust-http":
             if old_dropin is None or not isinstance(current.get("binary"), str):
@@ -258,26 +266,29 @@ def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
                 raise ValueError("rollback_backup_conflict")
         elif value is not None:
             write_atomic(path, value)
-    gate.compare_revision(state["config"], args.previous_sha)
+    if json.loads(state["config"].read_text()).get("sourceSha") != args.previous_sha:
+        raise ValueError("current_release_changed")
     if state["config"].read_bytes() != old_config:
         raise ValueError("current_release_changed")
     try:
+        lease.assert_healthy()
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
         temporary_link.symlink_to(release)
         os.replace(temporary_link, state["current"])
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        gate.check()
         subprocess.run(shlex.split(args.restart_cmd), check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
+            lease.assert_healthy()
             generation = active_generation(args.unit, binary)
-            if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())))
+            if (generation and mcp_ready(port, public_origin, min(3., max(.1, deadline - time.monotonic())), manifest.get("catalog", "legacy"))
                     and active_generation(args.unit, binary) == generation):
                 if state["config"].read_bytes() != config or state["current"].resolve() != release:
                     raise ValueError("current_release_changed")
-                gate.compare_revision(state["config"], args.sha)
+                if json.loads(state["config"].read_text()).get("sourceSha") != args.sha:
+                    raise ValueError("current_release_changed")
                 if (active_generation(args.unit, binary) != generation
                         or state["config"].read_bytes() != config or state["current"].resolve() != release):
                     raise ValueError("rust_runtime_generation_changed")
@@ -291,7 +302,8 @@ def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
             time.sleep(.5)
         raise ValueError("rust_runtime_readback_timeout")
     except Exception:
-        gate.compare_cleanup_revision(state["config"], (args.previous_sha, args.sha))
+        if json.loads(state["config"].read_text()).get("sourceSha") not in (args.previous_sha, args.sha):
+            raise RuntimeError("release_cleanup_revision_changed")
         observed_dropin = state["dropin"].read_bytes() if state["dropin"].exists() else None
         observed_link = os.readlink(state["current"]) if state["current"].is_symlink() else None
         if (state["config"].read_bytes() not in (old_config, config)
@@ -317,7 +329,8 @@ def apply(args: argparse.Namespace, gate: ReleaseGate) -> dict[str, object]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--release-proof", type=Path, required=True)
+    parser.add_argument("--resource-bridge", required=True)
+    parser.add_argument("--resource", default="agent-herder.service")
     parser.add_argument("--fleet-dir", type=Path, required=True)
     parser.add_argument("--unit", default="agent-herder.service")
     parser.add_argument("--sha", required=True)
@@ -326,18 +339,23 @@ def main() -> int:
     parser.add_argument("--public-origin")
     parser.add_argument("--auth-config", type=Path,
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
-    parser.add_argument("--restart-cmd", default="systemctl --user restart agent-herder.service")
+    parser.add_argument("--restart-cmd")
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
     parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")
     parser.add_argument("--rollback", action="store_true")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if args.restart_cmd is None:
+        args.restart_cmd = f"systemctl --user restart {args.unit}"
+    if args.resource != args.unit:
+        raise ValueError("resource_unit_mismatch")
     if not args.apply:
         print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
         return 0
-    target = {"fleetDir": str(args.fleet_dir.expanduser().resolve()), "unit": args.unit}
-    with ReleaseGate(str(args.release_proof), target=target) as gate:
-        print(json.dumps(apply(args, gate), sort_keys=True))
+    with ResourceLease(args.resource, args.resource_bridge) as lease:
+        result = apply(args, lease)
+        result["resourceLease"] = lease.evidence
+        print(json.dumps(result, sort_keys=True))
     return 0
 
 

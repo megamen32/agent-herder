@@ -39,6 +39,7 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int) -> 
     manifest = {
         "version": 1,
         "runtime": "rust-http",
+        "catalog": "flat",
         "source_sha": source_sha,
         "binary": str(staged),
         "binary_sha256": binary_sha256,

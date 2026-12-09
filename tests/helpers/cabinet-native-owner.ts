@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { chmodSync, copyFileSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
@@ -9,11 +8,12 @@ import { unwrapCanonicalResult } from "../../src/canonical-herder.js";
 
 /** A fresh protected owner profile. Each call reopens the same Rust database and gate. */
 export function cabinetNativeOwner(binary: string, harness: string, node: string) {
-  const root = mkdtempSync(join(realpathSync(homedir()), ".herder-cabinet-test-"));
+  const root = mkdtempSync(join(realpathSync("/home/roomhacker"), ".herder-cabinet-test-"));
   const cleanup = () => rmSync(root, { recursive: true, force: true });
   try {
-    const database = join(root, "state.db"), gate = join(root, "gate"), profile = join(root, "profile.json");
+    const database = join(root, "state.db"), gate = join(root, "gate"), profile = join(root, "profile.json"), ownedNode = join(root, "node");
     for (const path of [database, gate]) writeFileSync(path, "", { mode: 0o600, flag: "wx" });
+    copyFileSync(process.execPath, ownedNode); chmodSync(ownedNode, 0o700);
     const db = new DatabaseSync(database);
     try {
       let version = 1;
@@ -29,7 +29,7 @@ export function cabinetNativeOwner(binary: string, harness: string, node: string
     const script = join(root, "browser.mjs");
     copyFileSync(new URL("../fixtures/cabinet-browser-ahap.mjs", import.meta.url), script);
     writeFileSync(profile, JSON.stringify({ database, gate, generation: "fixture", owner: {
-      kind: harness, principal: "fixture-owner", node, instance: harness, executable: realpathSync(process.execPath),
+      kind: harness, principal: "fixture-owner", node, instance: harness, executable: realpathSync(ownedNode),
       ahap_script: script, code_home: root, cwd: root,
     } }), { mode: 0o600 });
     return { cleanup, trace: () => readFileSync(join(root, "native.jsonl"), "utf8").trimEnd().split("\n").map(row => JSON.parse(row)),

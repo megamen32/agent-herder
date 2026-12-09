@@ -277,6 +277,106 @@ impl CodexReader {
         result
     }
 
+    /// Bounded workflow read. Summary turns omit item progress and can omit
+    /// the item following commentary, so read the bound turn's actual tail.
+    pub fn read_workflow_turn(
+        &mut self,
+        thread_id: &str,
+        expected_turn: Option<&str>,
+    ) -> Result<Value, CodexReadError> {
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(CodexReadError::ReceiptDeadline)?;
+        if self.connection.unavailable() {
+            self.reopen_with_deadline(Some(deadline))?;
+        }
+        let result = self.read_workflow_turn_before(thread_id, expected_turn, deadline);
+        if matches!(&result, Err(CodexReadError::Rpc(error)) if matches!(error, RpcError::NotRunning) || is_stale_history_lineage(error))
+            || (result.is_err() && self.connection.unavailable())
+        {
+            self.reopen_with_deadline(Some(deadline))?;
+            return self.read_workflow_turn_before(thread_id, expected_turn, deadline);
+        }
+        result
+    }
+
+    fn read_workflow_turn_before(
+        &mut self,
+        thread_id: &str,
+        expected_turn: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value, CodexReadError> {
+        let mut request = |method, params| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CodexReadError::ReceiptDeadline);
+            }
+            self.connection
+                .request(method, params, remaining)
+                .map_err(CodexReadError::from)
+        };
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        let limit = if expected_turn.is_some() { 100 } else { 1 };
+        let mut turn = loop {
+            let page = request(
+                "thread/turns/list",
+                json!({
+                    "threadId": thread_id, "limit": limit, "cursor": cursor,
+                    "sortDirection": "desc", "itemsView": "notLoaded"
+                }),
+            )?;
+            let rows = page["data"].as_array().ok_or_else(|| {
+                CodexReadError::InvalidThreadList("workflow turn list omitted data".into())
+            })?;
+            if let Some(turn) = rows
+                .iter()
+                .find(|row| expected_turn.is_none_or(|id| row["id"] == id))
+            {
+                break turn.clone();
+            }
+            let Some(next) = page["nextCursor"]
+                .as_str()
+                .filter(|_| expected_turn.is_some())
+            else {
+                return Ok(json!({"turns":[]}));
+            };
+            if !seen.insert(next.to_owned()) {
+                return Err(CodexReadError::InvalidThreadList(
+                    "workflow turn list repeated a cursor".into(),
+                ));
+            }
+            cursor = Some(next.to_owned());
+        };
+        let turn_id = turn["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| CodexReadError::InvalidThreadList("workflow turn has no id".into()))?;
+        let page = request(
+            "thread/items/list",
+            json!({"threadId":thread_id,"turnId":turn_id,"limit":32,"sortDirection":"desc"}),
+        )?;
+        let rows = page["data"].as_array().ok_or_else(|| {
+            CodexReadError::InvalidThreadList("workflow turn omitted items".into())
+        })?;
+        let items = rows
+            .iter()
+            .rev()
+            .map(|row| {
+                row.get("item")
+                    .filter(|_| row["turnId"] == turn_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodexReadError::InvalidThreadList(
+                            "workflow item missing or belongs to another turn".into(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        turn["items"] = json!(items);
+        Ok(json!({"turns":[turn]}))
+    }
+
     pub fn read_thread_with_turns(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
         if self.shared_connection_closed() {
             self.reopen()?;
@@ -300,20 +400,25 @@ impl CodexReader {
             .get("thread")
             .filter(|thread| thread["id"] == thread_id)
             .cloned()
-            .ok_or_else(|| {
-                CodexReadError::InvalidThreadList("missing bound thread".into())
-            })?;
+            .ok_or_else(|| CodexReadError::InvalidThreadList("missing bound thread".into()))?;
+        // The newest 100 turns with their summary items: callers read each
+        // turn's final answer, and they walk turns oldest first.
         let turns = self.connection.request(
             "thread/turns/list",
-            json!({"threadId": thread_id, "cursor": null, "limit": 100, "sortDirection": "desc", "itemsView": "notLoaded"}),
+            json!({"threadId": thread_id, "cursor": null, "limit": 100, "sortDirection": "desc", "itemsView": "summary"}),
             self.timeout,
         )?;
         let data = turns.get("data").and_then(Value::as_array).ok_or_else(|| {
             CodexReadError::InvalidThreadList("thread/turns/list omitted data".into())
         })?;
-        thread["turns"] = Value::Array(data.clone());
+        thread["turns"] = Value::Array(oldest_first(data));
         Ok(thread)
     }
+}
+
+/// `thread/turns/list` pages newest first; a thread reads oldest first.
+pub fn oldest_first(newest_first: &[Value]) -> Vec<Value> {
+    newest_first.iter().rev().cloned().collect()
 }
 
 pub(super) fn receipt_time_left(deadline: Instant) -> Result<Duration, CodexReadError> {
@@ -576,6 +681,72 @@ fn optional_cursor(result: &Value, name: &str) -> Result<Option<String>, CodexRe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workflow_read_reopens_exited_stdio_reader() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let executable = home.path().join("codex");
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/python3
+import json, os, sys
+home = os.path.realpath(os.environ['CODEX_HOME'])
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    if req['method'] == 'fixture/exit': break
+    if req['method'] == 'initialize': result = {'codexHome': home}
+    elif req['method'] == 'thread/turns/list':
+        result = {'data': [{'id': 'turn', 'status': 'inProgress'}], 'nextCursor': None}
+    elif req['method'] == 'thread/items/list': result = {'data': [], 'nextCursor': None}
+    else: raise AssertionError(req)
+    print(json.dumps({'id': req['id'], 'result': result}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut reader = CodexReader::open(
+            CodexInstance {
+                instance_id: "fixture".into(),
+                executable,
+                code_home: home.path().into(),
+                cwd: home.path().into(),
+                socket_path: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            reader
+                .connection
+                .request("fixture/exit", json!({}), Duration::from_secs(2))
+                .is_err()
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reader.connection.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            reader.read_workflow_turn("thread", Some("turn")).unwrap()["turns"][0]["id"],
+            "turn"
+        );
+    }
+
+    #[test]
+    fn a_turn_page_is_read_oldest_first() {
+        let page = [
+            json!({"id":"new"}),
+            json!({"id":"mid"}),
+            json!({"id":"old"}),
+        ];
+        let ids: Vec<_> = oldest_first(&page)
+            .iter()
+            .map(|turn| turn["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids, ["old", "mid", "new"]);
+    }
+
     use super::*;
 
     #[test]

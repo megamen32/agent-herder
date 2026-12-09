@@ -41,6 +41,11 @@ pub struct FleetPeerProfile {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
+    #[serde(
+        default = "default_owner_request_limit",
+        deserialize_with = "owner_request_limit"
+    )]
+    pub request_limit: usize,
     #[serde(default)]
     pub fleet_peers: Vec<FleetPeerProfile>,
     /// Explicitly allow metadata inventory of this profile by its owning principal.
@@ -87,6 +92,20 @@ pub struct OwnerProfile {
         Option<herder::application::scoped_stop::session_recovery::RecoveryProfile>,
 }
 
+fn default_owner_request_limit() -> usize {
+    herder::mcp::transport::DEFAULT_OWNER_REQUEST_LIMIT
+}
+fn owner_request_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    let value = usize::deserialize(deserializer)?;
+    if !(1..=herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT).contains(&value) {
+        return Err(serde::de::Error::custom(
+            "owner request_limit must be between 1 and 8",
+        ));
+    }
+    Ok(value)
+}
 impl OwnerProfile {
     pub fn is_extra_harness(&self) -> bool {
         herder::application::scoped_stop::registration::extra_harness_kind(&self.kind)
@@ -134,6 +153,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
         "chatgpt" | "zai" => matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
+                | "AHAP_BEZBROWSER_CONFIG"
                 | "AHAP_BROWSER_PAGE_ID"
                 | "AHAP_BROWSER_ACCOUNT_SCOPE"
                 | "AHAP_BROWSER_CDP_WS_URL"
@@ -332,13 +352,15 @@ fn validate_userio_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     let browser_scope = get("AHAP_BROWSER_ACCOUNT_SCOPE");
     let userio_scope = get("AHAP_USERIO_ACCOUNT_SCOPE");
     if let Some(scope) = browser_scope
-        && !valid_sha256_scope(scope) {
-            return Err(invalid_browser_binding());
-        }
+        && !valid_sha256_scope(scope)
+    {
+        return Err(invalid_browser_binding());
+    }
     if let Some(scope) = userio_scope
-        && (!valid_sha256_scope(scope) || browser_scope.is_some_and(|other| other != scope)) {
-            return Err(invalid_browser_binding());
-        }
+        && (!valid_sha256_scope(scope) || browser_scope.is_some_and(|other| other != scope))
+    {
+        return Err(invalid_browser_binding());
+    }
     if browser_scope.is_none() && userio_scope.is_none() {
         return Err(invalid_browser_binding());
     }
@@ -388,10 +410,43 @@ fn validate_browser_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
     {
         return validate_userio_binding(env);
     }
+    if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("bezbrowser") {
+        herder::adapters::browser::validate_native_browser_env(env)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        return validate_bezbrowser_binding(env);
+    }
     if env.get("AHAP_BROWSER_TRANSPORT").map(String::as_str) == Some("mac-mini") {
         return validate_mac_binding(env);
     }
     validate_vibe_binding(env)
+}
+
+fn validate_bezbrowser_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "invalid bezbrowser binding");
+    let path = Path::new(env.get("AHAP_BEZBROWSER_CONFIG").ok_or_else(bad)?);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| component == Component::ParentDir)
+    {
+        return Err(bad());
+    }
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| bad())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(bad());
+        }
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn validate_mac_binding(env: &BTreeMap<String, String>) -> io::Result<()> {
@@ -552,6 +607,7 @@ fn codex_kind() -> String {
     "codex".into()
 }
 
+#[derive(Clone)]
 pub struct OpenedOwner {
     pub authority: ScopedAuthority,
     pub owner: OwnerProfile,
@@ -960,6 +1016,7 @@ mod enrollment_tests {
     use herder::application::scoped_stop::enroll::ExistingSessionApproval;
     fn owner() -> OwnerProfile {
         OwnerProfile {
+            request_limit: default_owner_request_limit(),
             fleet_peers: Vec::new(),
             codex_metadata_inventory: false,
             fresh_remote_codex_authority: false,
@@ -1076,6 +1133,39 @@ mod enrollment_tests {
             assert!(allowed_adapter_env("zai", key));
             assert!(!allowed_adapter_env("codex", key));
         }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bezbrowser_binding_accepts_only_a_private_absolute_config() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let path = std::env::temp_dir().join(format!(
+            "herder-bezbrowser-config-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let env = BTreeMap::from([
+            ("AHAP_BROWSER_TRANSPORT".into(), "bezbrowser".into()),
+            ("AHAP_BROWSER_ACCOUNT_SCOPE".into(), "b".repeat(64)),
+            (
+                "AHAP_BEZBROWSER_CONFIG".into(),
+                path.to_string_lossy().into_owned(),
+            ),
+        ]);
+        assert!(validate_browser_binding(&env).is_ok());
+        assert!(allowed_adapter_env("chatgpt", "AHAP_BEZBROWSER_CONFIG"));
+        let mut unsafe_env = env.clone();
+        unsafe_env.insert("AHAP_BEZBROWSER_CONFIG".into(), "relative.json".into());
+        assert!(validate_browser_binding(&unsafe_env).is_err());
         fs::remove_file(path).unwrap();
     }
 

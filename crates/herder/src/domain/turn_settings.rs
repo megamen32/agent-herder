@@ -11,6 +11,8 @@ pub struct TurnSettings {
     pub reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl TurnSettings {
@@ -25,6 +27,10 @@ impl TurnSettings {
                 .service_tier
                 .clone()
                 .or_else(|| self.service_tier.clone()),
+            output_schema: explicit
+                .output_schema
+                .clone()
+                .or_else(|| self.output_schema.clone()),
         }
     }
 }
@@ -108,6 +114,7 @@ pub fn suggest(message: &str) -> (TurnSettings, &'static str) {
             reasoning_effort: Some(effort.into()),
             service_tier: Some("normal".into()),
             model: None,
+            output_schema: None,
         },
         class,
     )

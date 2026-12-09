@@ -47,6 +47,7 @@ use rmcp::{
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -154,17 +155,21 @@ impl ServerHandler for HttpServer {
         if request.and_then(|p| p.cursor).is_some() {
             return Err(ErrorData::invalid_params("unknown cursor", None));
         }
-        let mut result = ListToolsResult::default();
-        result.tools = catalog::discovery()
+        let result = ListToolsResult {
+            tools: catalog::discovery()
             .into_iter()
             .map(|d| {
-                Tool::new(
+                let mut tool = Tool::new(
                     d.name,
-                    format!("Herder {} operation", d.name),
+                    d.description,
                     d.input_schema.as_object().expect("schema object").clone(),
-                )
+                );
+                tool.annotations = Some(ToolAnnotations::new().read_only(d.read_only_hint));
+                tool
             })
-            .collect();
+            .collect(),
+            ..Default::default()
+        };
         Ok(result)
     }
     async fn call_tool(
@@ -179,11 +184,18 @@ impl ServerHandler for HttpServer {
                 None,
             ));
         }
-        let parsed = catalog::dispatch(
-            &request.name,
-            Value::Object(request.arguments.unwrap_or_default()),
-        )
-        .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
+        let raw_input = Value::Object(request.arguments.clone().unwrap_or_default());
+        let deprecated = catalog::legacy_deprecation(&request.name, &raw_input);
+        if let Some(deprecated) = &deprecated {
+            eprintln!(
+                "deprecated herder MCP tool caller=oauth tool={} use={} removed_after={}",
+                request.name,
+                deprecated["use"].as_str().unwrap_or("unknown"),
+                deprecated["removed_after"].as_str().unwrap_or("unknown")
+            );
+        }
+        let parsed = catalog::dispatch(&request.name, raw_input)
+            .map_err(|_| ErrorData::invalid_params("unknown tool or invalid arguments", None))?;
         if matches!(
             &parsed.request,
             catalog::Request::Session(catalog::Session::Context { session_ref: None })
@@ -196,15 +208,27 @@ impl ServerHandler for HttpServer {
             )
             .into());
         }
-        Ok(self
+        let result = self
             .app
             .call(identity, parsed.request)
             .await
             .unwrap_or_else(|| {
                 CallToolResult::structured_error(json!({"code":"unsupported","effect":"none"}))
-            })
-            .into())
+            });
+        Ok(deprecated_result(result, deprecated).into())
     }
+}
+
+fn deprecated_result(mut result: CallToolResult, deprecated: Option<Value>) -> CallToolResult {
+    if let Some(deprecated) = deprecated
+        && let Some(value) = result
+            .structured_content
+            .as_mut()
+            .and_then(|value| value.as_object_mut())
+    {
+        value.insert("deprecated".into(), deprecated);
+    }
+    result
 }
 fn require_identity(ctx: &RequestContext<RoleServer>) -> Result<&ConnectionIdentity, ErrorData> {
     ctx.extensions
