@@ -10,9 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     collections::HashMap,
+    fs::{File, Metadata, OpenOptions},
+    io::{self, Write},
     path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -36,7 +38,7 @@ pub struct OAuthService {
     pub(crate) legacy_registry: Option<PathBuf>,
     issuer: String,
     resource: String,
-    state: Arc<Mutex<Option<Store>>>,
+    state: Arc<Mutex<Option<CachedStore>>>,
     operation: Arc<Mutex<()>>,
     owner_subject: Arc<Mutex<String>>,
 }
@@ -49,6 +51,30 @@ struct Store {
     grants: Vec<Grant>,
     access: Vec<Token>,
     refresh: Vec<Refresh>,
+}
+
+struct CachedStore {
+    version: StoreVersion,
+    state: Arc<Store>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StoreVersion {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl StoreVersion {
+    fn read(file: &Metadata) -> io::Result<Self> {
+        Ok(Self {
+            modified: file.modified()?,
+            len: file.len(),
+            #[cfg(unix)]
+            identity: (file.dev(), file.ino(), file.ctime(), file.ctime_nsec()),
+        })
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Client {
@@ -214,42 +240,85 @@ impl OAuthService {
             .route("/oauth/revoke", post(revoke))
             .with_state(self)
     }
-    async fn load(&self) -> Result<Store, String> {
+    async fn load(&self) -> Result<Arc<Store>, String> {
+        use tokio::io::AsyncReadExt;
         let mut guard = self.state.lock().await;
-        if let Some(state) = guard.clone() {
-            return Ok(state);
-        }
-        let state = match tokio::fs::read(&self.path).await {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|_| "oauth_store_invalid".to_owned())?
+        let version = match tokio::fs::metadata(&self.path).await {
+            Ok(meta) => StoreVersion::read(&meta).map_err(|_| "oauth_store_unavailable")?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                *guard = None;
+                return Ok(Arc::new(Store::default()));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Store::default(),
             Err(_) => return Err("oauth_store_unavailable".into()),
         };
-        *guard = Some(state.clone());
+        if let Some(cached) = guard.as_ref().filter(|cached| cached.version == version) {
+            return Ok(Arc::clone(&cached.state));
+        }
+        // A writer may have replaced the path after stat. Cache the version of
+        // the opened file, which is the one the bytes actually came from.
+        let mut file = tokio::fs::File::open(&self.path)
+            .await
+            .map_err(|_| "oauth_store_unavailable")?;
+        let meta = file.metadata().await.map_err(|_| "oauth_store_unavailable")?;
+        let version = StoreVersion::read(&meta).map_err(|_| "oauth_store_unavailable")?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "oauth_store_unavailable")?;
+        let state = Arc::new(serde_json::from_slice(&bytes).map_err(|_| "oauth_store_invalid")?);
+        *guard = Some(CachedStore {
+            version,
+            state: Arc::clone(&state),
+        });
         Ok(state)
     }
-    async fn save(&self, state: Store) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|_| "oauth_store_unavailable")?;
-        }
-        let tmp = self.path.with_extension(format!("tmp-{}", Uuid::new_v4()));
-        tokio::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(&state).map_err(|_| "oauth_store_unavailable")?,
-        )
+
+    async fn begin_write(&self) -> Result<(File, Store), String> {
+        // Lock a stable sidecar: the data inode changes with every commit.
+        let mut path = self.path.as_os_str().to_os_string();
+        path.push(".lock");
+        let path = PathBuf::from(path);
+        let lock = tokio::task::spawn_blocking(move || {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let lock = options.open(path)?;
+            lock.lock()?;
+            Ok::<_, io::Error>(lock)
+        })
         .await
+        .map_err(|_| "oauth_store_unavailable")?
         .map_err(|_| "oauth_store_unavailable")?;
-        #[cfg(unix)]
-        tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .await
-            .map_err(|_| "oauth_store_unavailable")?;
-        tokio::fs::rename(&tmp, &self.path)
-            .await
-            .map_err(|_| "oauth_store_unavailable")?;
-        *self.state.lock().await = Some(state);
+        Ok((lock, (*self.load().await?).clone()))
+    }
+
+    async fn save(&self, lock: File, state: Store) -> Result<(), String> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || {
+            // Hold the lock through atomic replacement even if the request is cancelled.
+            let _lock = lock;
+            let bytes = serde_json::to_vec_pretty(&state).map_err(io::Error::other)?;
+            let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&tmp)?;
+            let result = file
+                .write_all(&bytes)
+                .and_then(|()| std::fs::rename(&tmp, path));
+            if result.is_err() {
+                let _ = std::fs::remove_file(tmp);
+            }
+            result
+        })
+        .await
+        .map_err(|_| "oauth_store_unavailable")?
+        .map_err(|_| "oauth_store_unavailable")?;
         Ok(())
     }
     async fn register_client(&self, form: RegisterForm) -> Result<Value, String> {
@@ -282,7 +351,7 @@ impl OAuthService {
         let mut uris = form.redirect_uris.into_iter();
         let redirect_uri = uris.next().unwrap_or_default();
         let extra_redirect_uris: Vec<String> = uris.collect();
-        let mut state = self.load().await?;
+        let (lock, mut state) = self.begin_write().await?;
         let client = Client {
             client_id: format!("ahc_{}", random_token()),
             client_name: form
@@ -293,7 +362,7 @@ impl OAuthService {
             created_at: now(),
         };
         state.clients.push(client.clone());
-        self.save(state).await?;
+        self.save(lock, state).await?;
         Ok(
             json!({"client_id":client.client_id,"client_id_issued_at":client.created_at,"client_name":client.client_name,"redirect_uris":client.redirect_uris(),"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"}),
         )
@@ -311,7 +380,7 @@ impl OAuthService {
         }
         let scopes = scopes(q.scope.as_deref())?;
         self.check_owner(headers).await?;
-        let mut state = self.load().await?;
+        let (lock, mut state) = self.begin_write().await?;
         let accepted = match state.clients.iter().find(|c| c.client_id == q.client_id) {
             Some(client) => client.accepts(&q.redirect_uri),
             None => self.legacy_registration_matches(&q).await?,
@@ -330,7 +399,7 @@ impl OAuthService {
             state_hash: hash(&q.state),
             expires_at: now() + TRANSACTION_TTL,
         });
-        self.save(state).await?;
+        self.save(lock, state).await?;
         Ok(transaction)
     }
     async fn legacy_registration_matches(&self, q: &AuthorizeQuery) -> Result<bool, String> {
@@ -403,7 +472,7 @@ impl OAuthService {
         let state_value = form
             .get("state")
             .ok_or("invalid_authorization_transaction")?;
-        let mut state = self.load().await?;
+        let (lock, mut state) = self.begin_write().await?;
         let row = state
             .transactions
             .iter()
@@ -429,12 +498,12 @@ impl OAuthService {
             subject,
             expires_at: now() + CODE_TTL,
         });
-        self.save(state).await?;
+        self.save(lock, state).await?;
         Ok((code, redirect_uri))
     }
     async fn exchange(&self, form: TokenForm) -> Result<Value, String> {
         let _operation = self.operation.lock().await;
-        let mut state = self.load().await?;
+        let (lock, mut state) = self.begin_write().await?;
         let code_value = form.code.as_deref().ok_or("invalid_grant")?;
         let index = state
             .codes
@@ -484,14 +553,14 @@ impl OAuthService {
             used: false,
             revoked: false,
         });
-        self.save(state).await?;
+        self.save(lock, state).await?;
         Ok(
             json!({"access_token":access,"token_type":"Bearer","expires_in":ACCESS_TTL,"refresh_token":refresh,"scope":grant.scopes.join(" ")}),
         )
     }
     async fn refresh(&self, form: TokenForm) -> Result<Value, String> {
         let _operation = self.operation.lock().await;
-        let mut state = self.load().await?;
+        let (lock, mut state) = self.begin_write().await?;
         let digest = hash(form.refresh_token.as_deref().ok_or("invalid_grant")?);
         let index = state
             .refresh
@@ -521,7 +590,7 @@ impl OAuthService {
                     refresh.revoked = true;
                 }
             }
-            self.save(state).await?;
+            self.save(lock, state).await?;
             return Err("invalid_grant".into());
         }
         if form
@@ -548,7 +617,7 @@ impl OAuthService {
             used: false,
             revoked: false,
         });
-        self.save(state).await?;
+        self.save(lock, state).await?;
         Ok(
             json!({"access_token":access,"token_type":"Bearer","expires_in":ACCESS_TTL,"refresh_token":refresh,"scope":grant.scopes.join(" ")}),
         )
@@ -558,10 +627,11 @@ impl OAuthService {
             Ok(s) => s,
             Err(_) => return false,
         };
+        let digest = hash(value);
         state
             .access
             .iter()
-            .find(|t| t.hash == hash(value) && !t.revoked && t.expires_at > now())
+            .find(|t| t.hash == digest && !t.revoked && t.expires_at > now())
             .and_then(|t| {
                 state.grants.iter().find(|g| {
                     g.id == t.grant_id
@@ -576,7 +646,7 @@ impl OAuthService {
 
     pub async fn issue_local_token(&self, subject: &str) -> Result<String, String> {
         let _operation = self.operation.lock().await;
-        let mut state = self.load().await?;
+        let (lock, mut state) = self.begin_write().await?;
         let grant = Grant {
             id: Uuid::new_v4().to_string(),
             client_id: "local-token".into(),
@@ -594,7 +664,7 @@ impl OAuthService {
             expires_at: now() + LOCAL_ACCESS_TTL,
             revoked: false,
         });
-        self.save(state).await?;
+        self.save(lock, state).await?;
         Ok(access)
     }
 }
@@ -756,7 +826,7 @@ async fn revoke(
     Form(form): Form<RevokeForm>,
 ) -> Response {
     let _operation = service.operation.lock().await;
-    if let Ok(mut state) = service.load().await {
+    if let Ok((lock, mut state)) = service.begin_write().await {
         let digest = hash(&form.token);
         let grant_id = state
             .access
@@ -791,7 +861,7 @@ async fn revoke(
                     token.revoked = true;
                 }
             }
-            let _ = service.save(state).await;
+            let _ = service.save(lock, state).await;
         }
     }
     StatusCode::OK.into_response()
@@ -912,13 +982,58 @@ mod tests {
     const CHATGPT_REDIRECT: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
 
     #[tokio::test]
+    async fn warm_readers_see_grants_from_independent_writers() {
+        let root = tempfile::tempdir().unwrap();
+        let service = || {
+            OAuthService::new(
+                root.path().join("oauth.json"),
+                "https://agent.example".into(),
+                "https://agent.example/mcp".into(),
+            )
+        };
+        let (reader, first, second) = (service(), service(), service());
+        for service in [&reader, &first, &second] {
+            assert!(!service.verify_access_token("fixture-missing").await);
+        }
+        let (one, two) = tokio::join!(
+            first.issue_local_token("owner"),
+            second.issue_local_token("owner"),
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        let cold = service();
+        assert!(
+            cold.verify_access_token(&one).await && cold.verify_access_token(&two).await,
+            "a writer lost the other writer's grant"
+        );
+        assert!(
+            reader.verify_access_token(&one).await && reader.verify_access_token(&two).await,
+            "warm verifier missed a committed grant"
+        );
+        assert!(Arc::ptr_eq(&reader.load().await.unwrap(), &reader.load().await.unwrap()));
+        let response = revoke(
+            State(Arc::new(first)),
+            Form(RevokeForm {
+                client_id: "local-token".into(),
+                token: one.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!reader.verify_access_token(&one).await);
+        assert!(reader.verify_access_token(&two).await);
+    }
+
+    #[tokio::test]
     async fn pkce_exchange_persists_and_refresh_replay_revokes_grant() {
         let root = tempfile::tempdir().unwrap();
-        let service = OAuthService::new(
-            root.path().join("oauth.json"),
-            "https://agent.example".into(),
-            "https://agent.example/mcp".into(),
-        );
+        let open = || {
+            OAuthService::new(
+                root.path().join("oauth.json"),
+                "https://agent.example".into(),
+                "https://agent.example/mcp".into(),
+            )
+        };
+        let (service, other) = (open(), open());
         let client = service
             .register_client(RegisterForm {
                 redirect_uris: vec![CHATGPT_REDIRECT.into()],
@@ -933,7 +1048,7 @@ mod tests {
         let client_id = client["client_id"].as_str().unwrap().to_owned();
         let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut state = service.load().await.unwrap();
+        let (lock, mut state) = service.begin_write().await.unwrap();
         state.codes.push(Code {
             hash: hash("code"),
             client_id: client_id.clone(),
@@ -944,9 +1059,9 @@ mod tests {
             subject: "owner".into(),
             expires_at: now() + CODE_TTL,
         });
-        service.save(state).await.unwrap();
-        let tokens = service
-            .exchange(TokenForm {
+        service.save(lock, state).await.unwrap();
+        let (tokens, bearer) = tokio::join!(
+            service.exchange(TokenForm {
                 grant_type: "authorization_code".into(),
                 client_id: client_id.clone(),
                 code: Some("code".into()),
@@ -955,13 +1070,15 @@ mod tests {
                 refresh_token: None,
                 resource: Some(service.resource.clone()),
                 scope: None,
-            })
-            .await
-            .unwrap();
+            }),
+            other.issue_local_token("owner"),
+        );
+        let tokens = tokens.unwrap();
+        let bearer = bearer.unwrap();
         let access = tokens["access_token"].as_str().unwrap();
         let refresh = tokens["refresh_token"].as_str().unwrap().to_owned();
         assert!(service.verify_access_token(access).await);
-        let rotated = service
+        let rotated = other
             .refresh(TokenForm {
                 grant_type: "refresh_token".into(),
                 client_id: client_id.clone(),
@@ -991,6 +1108,7 @@ mod tests {
                 .is_err()
         );
         assert!(!service.verify_access_token(access).await);
+        assert!(other.verify_access_token(&bearer).await);
     }
 
     async fn serve(router: Router) -> String {
