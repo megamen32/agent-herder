@@ -917,6 +917,10 @@ impl Sessions {
                     .map_err(|_| Unknown)?;
                 self.release_writer().await;
                 self.writer = Some((remote, fresh));
+                if config.provider == Provider::ChatGpt {
+                    let _ =
+                        timeout_at(deadline + CLEANUP_BUDGET, clear_home_draft(config, text)).await;
+                }
                 Ok(message)
             }
             Err(BeforeSend) => {
@@ -936,6 +940,8 @@ impl Sessions {
                     let _ = self.drafts.uncertain_chatgpt(key, &remote);
                     let _ = timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;
                     self.writer = Some((remote, fresh));
+                    let _ =
+                        timeout_at(deadline + CLEANUP_BUDGET, clear_home_draft(config, text)).await;
                     return Err(Unknown);
                 }
                 // An armed ChatGPT attempt keeps its tab: receipt recovery
@@ -994,6 +1000,16 @@ impl Sessions {
             return Err(Unknown);
         }
         Ok(message)
+    }
+}
+
+/// A Send from a background ChatGPT tab can leave the sent text as the shared
+/// home draft in every tab of the profile. Remove it in a short-lived tab of
+/// Herder's own; a draft with any other text is left alone.
+async fn clear_home_draft(config: &Config, text: &str) {
+    if let Ok(mut page) = Page::create(config).await {
+        page.clear_home_draft(text).await;
+        page.close_created().await;
     }
 }
 

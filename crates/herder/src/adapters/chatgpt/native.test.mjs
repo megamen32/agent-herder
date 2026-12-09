@@ -195,6 +195,41 @@ test('a visible new route confirms the first receipt after the navigation witnes
     {id: 'fresh', messageId: 'new-user'});
 });
 
+test('the optimistic local route after Send neither interrupts nor fails the first receipt', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'attempt-local-route';
+  const before = (await call('baseline', {ticket})).value;
+  assert.equal((await call('fill', {ticket, text})).value, true);
+  await page.evaluate(() => {
+    document.querySelector('form').addEventListener('submit', () =>
+      history.replaceState({}, '', '/c/local-chatgpt%3Aee3dcb56-e8f5-425a-9c1a-4a048e2e2996'));
+  });
+  assert.equal((await call('click', {ticket})).value, true);
+  assert.equal((await call('witness', {ticket})).value, null);
+  assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
+  await page.evaluate(() => {
+    chats.fresh = {conversation_id: 'fresh', messages: [
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: 2},
+    ]};
+    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    history.replaceState({}, '', '/c/fresh');
+  });
+  assert.deepEqual((await call('witness', {ticket})).value, {route: 'fresh'});
+  assert.deepEqual((await call('receipt', {before, ticket})).value, {id: 'fresh', messageId: 'new-user'});
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('clearing the shared home draft removes only the text Herder sent', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => { document.querySelector('textarea').value = 'a person typed this'; });
+  assert.equal((await call('clearDraft')).value, false);
+  assert.equal(await page.evaluate(() => document.querySelector('textarea').value), 'a person typed this');
+  await page.evaluate(() => { document.querySelector('textarea').value = 'same prompt'; });
+  assert.equal((await call('clearDraft')).value, true);
+  assert.equal(await page.evaluate(() => document.querySelector('textarea').value), '');
+  assert.equal(await page.evaluate(() => clicks), 0);
+});
+
 test('a user opening a new chat between two receipts cannot claim the send', async t => {
   const {page, call} = await fixture(t);
   const before = (await call('baseline')).value;
