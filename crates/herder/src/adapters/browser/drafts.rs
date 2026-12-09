@@ -838,7 +838,10 @@ impl DraftStore {
             .map_err(|error| io::Error::other(error.to_string()))?;
         let record = read_record(&dir, provider, id)?;
         if record.target_id.as_deref() != Some(expected)
-            || record.target_binding.as_deref() != Some(&self.target_binding)
+            || !record.target_binding.as_deref().is_some_and(|binding| {
+                binding == self.target_binding
+                    || self.legacy_target_binding.as_deref() == Some(binding)
+            })
         {
             return Err(conflict());
         }
