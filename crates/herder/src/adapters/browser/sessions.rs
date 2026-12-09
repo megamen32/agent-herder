@@ -777,6 +777,9 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
+        if self.anchor.on_route(config.provider, &remote).await? {
+            return self.anchor.cancel(&remote, input).await;
+        }
         if let Some(target) = saved_target.filter(|t| t != self.anchor.target())
             && let Ok(mut page) = Page::attach(config, &target).await
         {
@@ -792,9 +795,6 @@ impl Sessions {
                     return Err(error);
                 }
             }
-        }
-        if self.anchor.on_route(config.provider, &remote).await? {
-            return self.anchor.cancel(&remote, input).await;
         }
         let target = self.anchor.existing_target(config, &remote).await?;
         let mut page = Page::attach(config, &target).await?;
@@ -941,8 +941,17 @@ impl Sessions {
                     if let Ok(Ok(page)) =
                         timeout_at(reopen, self.writer_for(config, &remote, None)).await
                     {
-                        let target = page.target().to_owned();
-                        let _ = self.drafts.retarget(key, &target);
+                        let reopened_target = page.target().to_owned();
+                        let expected = target;
+                        let drafts = self.drafts.clone();
+                        let key = key.to_owned();
+                        let _ = timeout_at(
+                            reopen,
+                            tokio::task::spawn_blocking(move || {
+                                drafts.retarget(&key, &expected, &reopened_target)
+                            }),
+                        )
+                        .await;
                     }
                 } else {
                     self.writer = Some((remote, fresh));
@@ -1045,6 +1054,23 @@ fn should_close_unknown_target(provider: Provider) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stop_prefers_the_same_chat_anchor_before_the_saved_target() {
+        let source = include_str!("sessions.rs");
+        let cancel = source
+            .split("    pub(super) async fn cancel(")
+            .nth(1)
+            .unwrap()
+            .split("    async fn writer_for(")
+            .next()
+            .unwrap();
+        assert!(
+            cancel
+                .find("self.anchor.on_route(config.provider, &remote)")
+                .unwrap()
+                < cancel.find("saved_target.filter").unwrap()
+        );
+    }
 
     #[test]
     fn chatgpt_recovery_accepts_all_provider_draft_id_forms() {
