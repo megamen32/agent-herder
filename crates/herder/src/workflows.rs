@@ -131,6 +131,10 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - Every call below is journaled by its position in the call order. After a restart the run replays
 //   the journal and only missing calls execute, so keep the call order stable and branch on journaled
 //   values rather than on anything external.
+// - For concurrent fan-out use Promise.all over task factories; there is no parallel() helper:
+//     const tasks = [() => ask("inspect A"), () => ask("inspect B")];
+//     const results = await Promise.all(tasks.map(task => task()));
+//   Keep the factory order stable because replay identifies calls by their order.
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
@@ -935,7 +939,7 @@ impl WorkflowReadError {
 
 fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowReadError> {
     match code {
-        Some("owner_read_timeout") => Some(WorkflowReadError::Timeout),
+        Some("owner_read_timeout" | "owner_read_cooling_down") => Some(WorkflowReadError::Timeout),
         Some("source_unavailable" | "owner_busy" | "owner_execution_unavailable") => {
             Some(WorkflowReadError::ConnectionUnavailable)
         }
@@ -1446,6 +1450,22 @@ fn idle_delivery_pending(dispatch: &Value) -> bool {
             .is_none_or(Value::is_string)
 }
 
+fn delivery_receipt_deadline(call: &PendingCall, dispatch: &Value) -> Option<u64> {
+    // A correction may already have opened T2. Keep its slot until we can
+    // reconcile the exact turn and, on expiry, stop it before releasing it.
+    if dispatch["schema_attempts"].as_u64().unwrap_or(0) > 0 {
+        return None;
+    }
+    let dispatched = dispatch["dispatched_at"].as_u64()?;
+    let deadline = dispatched.saturating_add(call.args["timeout_ms"].as_u64().unwrap_or(30_000));
+    let started = dispatch["started_at"].as_u64().unwrap_or(dispatched);
+    Some(
+        call.args["max_ms"]
+            .as_u64()
+            .map_or(deadline, |max| deadline.min(started.saturating_add(max))),
+    )
+}
+
 fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
     if let Some(error) = wall_timeout(call, dispatch) {
         return Some(error);
@@ -1932,8 +1952,34 @@ impl WorkflowApplication {
                 let reserved_worker = repair_worker(job)
                     .filter(|(_, key)| *key == call.key)
                     .map(|(worker, _)| worker);
-                let dispatch = &result["dispatch"][&call.key];
+                let fresh;
+                let mut dispatch = &result["dispatch"][&call.key];
                 if let Some(error) = wall_timeout(call, dispatch) {
+                    {
+                        let inflight = self
+                            .inflight
+                            .lock()
+                            .expect("workflow dispatch state is not poisoned");
+                        if inflight.contains_key(&format!("poll:{}:{}", job.id, call.key)) {
+                            continue;
+                        }
+                        // The completed poll may have replaced T1 with a correction turn.
+                        fresh = self
+                            .jobs
+                            .get(&job.id)
+                            .ok()
+                            .flatten()
+                            .filter(|job| job.state == JobState::Waiting)
+                            .and_then(|job| job.result);
+                    }
+                    let Some(current) = &fresh else { continue };
+                    if !current["pending"]
+                        .as_array()
+                        .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == call.key))
+                    {
+                        continue;
+                    }
+                    dispatch = &current["dispatch"][&call.key];
                     if dispatch["dispatched"] != true || dispatch["terminal_turn"] == true {
                         if !self
                             .inflight
@@ -1958,16 +2004,8 @@ impl WorkflowApplication {
                         .is_some_and(|next| next > unix_ms())
                 {
                     continue;
-                } else if result["dispatch"][&call.key]["dispatched"] == json!(true)
-                    && result["dispatch"][&call.key]["remote"] == json!(true)
-                {
-                    self.poll_remote(
-                        &job.id,
-                        source,
-                        &journal,
-                        call,
-                        &result["dispatch"][&call.key],
-                    );
+                } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
+                    self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
                     if self.inflight.lock().expect("workflow dispatch state is not poisoned")
                         .contains_key(&format!("{}:{}", job.id, call.key)) {
@@ -3607,12 +3645,25 @@ impl WorkflowApplication {
             request_key: request_key.to_owned(),
             reconcile: true,
         });
+        let deadline = idle_key
+            .is_none()
+            .then(|| delivery_receipt_deadline(&call, dispatch))
+            .flatten();
         tokio::spawn(async move {
-            if let Some(content) = port
-                .call(&identity, request)
+            let read = port.call(&identity, request);
+            let response = match deadline {
+                Some(deadline) if deadline <= unix_ms() => None,
+                Some(deadline) => tokio::time::timeout(
+                    Duration::from_millis(deadline.saturating_sub(unix_ms())),
+                    read,
+                )
                 .await
-                .and_then(|result| result.structured_content)
-            {
+                .ok()
+                .flatten(),
+                None => read.await,
+            };
+            let mut rejected_original = false;
+            if let Some(content) = response.and_then(|result| result.structured_content) {
                 let rejected = matches!(
                     content["state"].as_str(),
                     Some("refused" | "failed" | "rejected" | "definitely_not_sent")
@@ -3640,6 +3691,7 @@ impl WorkflowApplication {
                         }
                     });
                 } else if rejected {
+                    rejected_original = true;
                     application.fail_ask(
                         &id,
                         &source,
@@ -3648,6 +3700,26 @@ impl WorkflowApplication {
                         &format!("deliver failed: {content}"),
                     );
                 }
+            }
+            if !rejected_original
+                && deadline.is_some_and(|deadline| unix_ms() >= deadline)
+                && application.ask_pending(&id, &call.key)
+                && application
+                    .jobs
+                    .get(&id)
+                    .ok()
+                    .flatten()
+                    .and_then(|job| job.result)
+                    .is_some_and(|result| result["dispatch"][&call.key]["awaiting_receipt"] == true)
+            {
+                application.fail_ask_with_retry(
+                    &id,
+                    &source,
+                    &journal,
+                    &call,
+                    "delivery outcome unknown: receipt deadline elapsed",
+                    false,
+                );
             }
             application
                 .inflight
@@ -3745,7 +3817,11 @@ impl WorkflowApplication {
         let Some(error) = ask_timeout(call, dispatch) else {
             return;
         };
-        if error.starts_with("wall clock") || dispatch["idle_probe"] == true {
+        if error.starts_with("wall clock") {
+            self.stop_expired_ask(id, source, journal, call, dispatch, error);
+            return;
+        }
+        if dispatch["idle_probe"] == true {
             self.fail_ask(id, source, journal, call, &error);
             return;
         }
@@ -4851,13 +4927,14 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
   const route = mutating ? steps.slice(0, 1) : steps;
   let previous = null;
   let lastError;
+  const legacyErrors = [];
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
       const key = askKey === null
         ? `${__sequence.value++}:agent.ask`
         : index === 0 && attempt === 1 ? askKey : `${askKey}:${index}:${attempt}`;
       try {
-        return await __c("agent.ask", {
+        const value = await __c("agent.ask", {
           harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null,
           cwd: step.cwd ?? null, prompt, timeout_ms: mutating ? null : step.timeoutMs ?? options.timeoutMs ?? null,
           max_ms: mutating ? null : step.maxMs ?? options.maxMs ?? null, effort: step.effort ?? options.effort ?? null,
@@ -4867,6 +4944,8 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
           ...(mutating ? { mutating: true } : {})
         }, key);
+        if (legacyErrors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: legacyErrors });
+        return value;
       } catch (error) {
         previous = key;
         lastError = String(error);
@@ -4876,6 +4955,15 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
           if (mutating) throw new Error(lastError);
           if (failure.action === "retry") continue;
           if (failure.action === "fail") throw new Error(lastError);
+        } else if (askKey === null) {
+          // Raw errors predate stable keys and consumed sleep/log journal entries.
+          previous = null;
+          legacyErrors.push(`${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}#${attempt}: ${lastError}`);
+          if (!mutating && attempt <= (step.retries ?? options.retries ?? 0)) {
+            const backoffMs = step.backoffMs ?? options.backoffMs ?? 0;
+            if (backoffMs > 0) await sleep(backoffMs * attempt);
+            continue;
+          }
         } else if (mutating || !lastError.startsWith("schema")) {
           throw new Error(lastError);
         }
@@ -4883,7 +4971,7 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
       }
     }
   }
-  throw new Error(lastError);
+  throw new Error(legacyErrors.length ? `ask failed on every route step: ${legacyErrors.join("; ")}` : lastError);
 };
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);
@@ -6722,6 +6810,50 @@ mod tests {
         assert!(application.workflows.get("eager-args").unwrap().is_some());
     }
 
+    #[test]
+    fn builtin_api_documents_parallel_ask_factories() {
+        let reference = builtin_workflows()
+            .into_iter()
+            .find(|workflow| workflow.name == "example.api")
+            .unwrap()
+            .source;
+        assert!(reference.contains("Promise.all(tasks.map(task => task()))"));
+    }
+
+    #[test]
+    fn parallel_ask_factories_replay_in_stable_order() {
+        let compiled = compile_workflow(
+            r#"export default async function main() {
+  const tasks = [() => ask("first"), () => ask("second")];
+  return await Promise.all(tasks.map(task => task()));
+}"#,
+        )
+        .unwrap();
+        let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null)
+        else {
+            panic!("both asks should be pending");
+        };
+        assert_eq!(
+            pending
+                .iter()
+                .map(|call| call.key.as_str())
+                .collect::<Vec<_>>(),
+            ["0:agent.ask", "1:agent.ask"]
+        );
+        let mut journal = Journal::new();
+        add(&mut journal, "1:agent.ask", json!("second done"));
+        let StepResult::Suspended(pending) = run_step(&compiled, &journal, &Value::Null) else {
+            panic!("the first ask should still be pending");
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "0:agent.ask");
+        add(&mut journal, "0:agent.ask", json!("first done"));
+        assert_eq!(
+            run_step(&compiled, &journal, &Value::Null),
+            StepResult::Completed(json!(["first done", "second done"]))
+        );
+    }
+
     #[tokio::test]
     async fn builtin_definitions_are_prefixed_marked_and_reserved() {
         let directory = tempfile::tempdir().unwrap();
@@ -8248,6 +8380,7 @@ mod tests {
 
     struct LostAckChild {
         idle: bool,
+        missing_receipt: bool,
         history: Mutex<BTreeMap<String, String>>,
     }
 
@@ -8298,7 +8431,7 @@ mod tests {
                         assert!(reconcile);
                         let history = self.history.lock().unwrap();
                         Some(CallToolResult::structured(
-                            match history.get(&request_key) {
+                            match history.get(&request_key).filter(|_| !self.missing_receipt) {
                                 Some(native_id) => {
                                     json!({"state":"confirmed","native_receipt":{"native_id":native_id}})
                                 }
@@ -8345,6 +8478,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let child = Arc::new(LostAckChild {
             idle,
+            missing_receipt: false,
             history: Mutex::default(),
         });
         let mut application = hosted(directory.path(), child.clone());
@@ -8395,11 +8529,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_missing_original_receipt_expires_without_resending() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(LostAckChild {
+            idle: false,
+            missing_receipt: true,
+            history: Mutex::default(),
+        });
+        let application = hosted(directory.path(), child.clone());
+        let run = application
+            .start_run(
+                "missing-receipt".into(),
+                "async function main() { return await ask('work', { retries: 2 }); }".into(),
+                Value::Null,
+            )
+            .unwrap();
+        wait_for_dispatch(&application, &run.id, "awaiting_receipt").await;
+        application
+            .jobs
+            .update(&run.id, |job| {
+                job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["dispatched_at"] = json!(1);
+            })
+            .unwrap();
+        let done = terminal_with_ticks(&application, &run.id).await;
+        assert_eq!(done.state, JobState::Failed);
+        assert!(done.error.unwrap().contains("delivery outcome unknown"));
+        assert_eq!(child.history.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn workflow_missing_idle_receipt_cannot_hide_or_replace_original_answer() {
         for receipt in [None, Some("unrelated-turn")] {
             let directory = tempfile::tempdir().unwrap();
             let child = Arc::new(LostAckChild {
                 idle: true,
+                missing_receipt: false,
                 history: Mutex::default(),
             });
             let mut application = hosted(directory.path(), child.clone());
@@ -8689,6 +8853,10 @@ mod tests {
     #[test]
     fn workflow_fleet_read_preserves_error_category() {
         use crate::adapters::codex::{connection::RpcError, read::CodexReadError};
+        assert_eq!(
+            workflow_read_error_code(Some("owner_read_cooling_down")),
+            Some(WorkflowReadError::Timeout)
+        );
         for (code, expected, retryable) in [
             (403, WorkflowReadError::Unauthorized, false),
             (503, WorkflowReadError::ServiceUnavailable, true),
@@ -8702,6 +8870,49 @@ mod tests {
             assert_eq!(remote, expected);
             assert_eq!(remote.retryable(), retryable);
         }
+    }
+
+    #[test]
+    fn workflow_legacy_ask_replays_sleep_and_recovery_log() {
+        let source =
+            "async function main() { return await ask('work', { retries: 1, backoffMs: 10 }); }";
+        let mut journal = Journal::from([(
+            "0:agent.ask".into(),
+            JournalValue::Err {
+                ok: false,
+                error: "503".into(),
+            },
+        )]);
+        for (key, value) in [
+            ("1:sleep", Value::Null),
+            ("2:agent.ask", json!("done")),
+            ("3:log", Value::Null),
+        ] {
+            let StepResult::Suspended(pending) =
+                run_step_with_ask_keys(source, &journal, &Value::Null, false)
+            else {
+                panic!("expected {key}");
+            };
+            assert_eq!(pending[0].key, key);
+            journal.insert(key.into(), JournalValue::Ok { ok: true, value });
+        }
+        assert_eq!(
+            run_step_with_ask_keys(source, &journal, &Value::Null, false),
+            StepResult::Completed(json!("done"))
+        );
+    }
+
+    #[test]
+    fn workflow_receipt_deadline_defaults_and_respects_max_ms() {
+        let mut call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({"awaiting_receipt":true,"dispatched_at":5000,"started_at":1000});
+        assert_eq!(delivery_receipt_deadline(&call, &dispatch), Some(35_000));
+        call.args["max_ms"] = json!(8000);
+        assert_eq!(delivery_receipt_deadline(&call, &dispatch), Some(9000));
     }
 
     #[tokio::test]
@@ -8912,6 +9123,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_wall_timeout_waits_for_correction_before_stopping() {
+        #[derive(Default)]
+        struct Correction {
+            child: RetryingChild,
+            started: tokio::sync::Notify,
+            finish: tokio::sync::Notify,
+        }
+        impl ApplicationPort for Correction {
+            fn call<'a>(
+                &'a self,
+                identity: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    match &request {
+                        catalog::Request::Deliver(catalog::Deliver::Session {
+                            request_key,
+                            ..
+                        }) if request_key.ends_with(":schema:1") => {
+                            self.started.notify_one();
+                            self.finish.notified().await;
+                            return Some(CallToolResult::structured(
+                                json!({"outcome":"confirmed","native_receipt_id":"T2"}),
+                            ));
+                        }
+                        catalog::Request::Stop(catalog::Stop::Stop { request_key, .. }) => {
+                            assert!(request_key.ends_with(":schema:1"));
+                        }
+                        _ => {}
+                    }
+                    self.child.call(identity, request).await
+                })
+            }
+        }
+        impl WorkflowCompletionReader for Correction {
+            fn completion(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<WorkflowCompletion>, String> {
+                unreachable!()
+            }
+
+            fn observe(&self, _: &str, turn: Option<&str>, _: Option<&str>) -> AskObservation {
+                if turn == Some("T2") {
+                    return AskObservation::default();
+                }
+                AskObservation {
+                    terminal_turn: true,
+                    activity: Some("T1 completed".into()),
+                    outcome: Ok(Some(WorkflowCompletion {
+                        message_id: "m1".into(),
+                        text: "not JSON".into(),
+                    })),
+                    ..AskObservation::default()
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(Correction::default());
+        let mut application = hosted(directory.path(), child.clone());
+        Arc::get_mut(
+            Arc::get_mut(&mut application)
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap()
+        .reader = child.clone();
+        let run = application.start_run("correction-expiry".into(), "async function main() { return await ask('work', { maxMs: 20000, schema: { type: 'object' } }); }".into(), Value::Null).unwrap();
+        wait_for_dispatch(&application, &run.id, "dispatched").await;
+        application.tick();
+        tokio::time::timeout(Duration::from_secs(5), child.started.notified())
+            .await
+            .unwrap();
+        application
+            .jobs
+            .update(&run.id, |job| {
+                job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["started_at"] = json!(1);
+            })
+            .unwrap();
+        application.tick();
+        let dispatch = first_dispatch(&application, &run.id);
+        child.finish.notify_one();
+        assert!(
+            dispatch["slot"].is_array() || dispatch["slot"].is_object(),
+            "{dispatch}"
+        );
+        let done = terminal_with_ticks(&application, &run.id).await;
+        assert!(done.error.unwrap().contains("wall clock limit"));
+        assert_eq!(child.child.0.lock().unwrap().last().unwrap()["op"], "stop");
+    }
+
+    #[tokio::test]
     async fn workflow_wall_timeout_stops_before_releasing_slot() {
         struct StillRunning;
         impl WorkflowCompletionReader for StillRunning {
@@ -8948,6 +9254,25 @@ mod tests {
                 job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["started_at"] = json!(1);
             })
             .unwrap();
+        // Also exercise the observation path where the clock expires after
+        // its first deadline check, just before it handles the idle timer.
+        let result = application
+            .jobs
+            .get(&first.id)
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        let pending: Vec<PendingCall> = serde_json::from_value(result["pending"].clone()).unwrap();
+        application.poll_ask_timeout(
+            &first.id,
+            result["source"].as_str().unwrap(),
+            &Journal::new(),
+            &pending[0],
+            &result["dispatch"]["0:agent.ask"],
+            application.host.as_ref().unwrap(),
+        );
+        assert!(first_dispatch(&application, &first.id)["slot"].is_array());
         let done = terminal_with_ticks(&application, &first.id).await;
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().contains("wall clock limit"));

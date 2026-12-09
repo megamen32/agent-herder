@@ -633,7 +633,7 @@ impl NativeSessionReader for OwnerNativeReader {
             .control
             .create
             .native_control()
-            .read_snapshot_thread(target)?;
+            .read_delivery_snapshot(target)?;
         Ok(super::native_reader::snapshot_from_metadata(
             target, &thread,
         ))

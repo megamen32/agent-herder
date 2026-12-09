@@ -176,9 +176,10 @@ pub fn snapshot_from_thread(target: &SessionAddress, thread: &Value) -> SessionS
         address: target.clone(),
         human_stop: false,
         activity: activity(thread),
-        capabilities: vec![
-            Capability {
-                name: "deliver.start".into(),
+        capabilities: ["deliver.start", "deliver.queue", "deliver.current"]
+            .into_iter()
+            .map(|name| Capability {
+                name: name.into(),
                 version: CapabilityVersion {
                     adapter_version: "codex-native".into(),
                     capability_version: "1".into(),
@@ -186,18 +187,8 @@ pub fn snapshot_from_thread(target: &SessionAddress, thread: &Value) -> SessionS
                 supported: Support::Supported,
                 available: Availability::Available,
                 authorized: Authorization::Authorized,
-            },
-            Capability {
-                name: "deliver.queue".into(),
-                version: CapabilityVersion {
-                    adapter_version: "codex-native".into(),
-                    capability_version: "1".into(),
-                },
-                supported: Support::Supported,
-                available: Availability::Available,
-                authorized: Authorization::Authorized,
-            },
-        ],
+            })
+            .collect(),
     }
 }
 impl NativeSessionReader for NativeReader {
@@ -307,6 +298,23 @@ mod tests {
     #[test]
     fn metadata_uses_live_turn_state() {
         let r = receipt();
+        use herder::domain::adapter::{SendCommand, SendMode, decide_send};
+        let active = snapshot_from_metadata(
+            &r.target,
+            &json!({"turns":[{"id":"turn-1","status":"inProgress"}]}),
+        );
+        assert_eq!(
+            decide_send(
+                &active,
+                &SendCommand {
+                    mode: SendMode::Current
+                }
+            )
+            .unwrap()
+            .expected_turn
+            .as_deref(),
+            Some("turn-1")
+        );
         assert_eq!(
             snapshot_from_metadata(&r.target, &json!({"status":{"type":"active"},"turns":[]}))
                 .activity,

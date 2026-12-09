@@ -435,6 +435,29 @@ impl CodexControl {
         &self,
         target: &SessionAddress,
     ) -> Result<Value, crate::domain::adapter::ReadError> {
+        self.read_thread_snapshot(target, false)
+    }
+
+    pub fn read_delivery_snapshot(
+        &self,
+        target: &SessionAddress,
+    ) -> Result<Value, crate::domain::adapter::ReadError> {
+        let mut thread = self.read_snapshot_thread(target)?;
+        match thread["status"]["type"].as_str() {
+            Some("active") => self.read_thread_snapshot(target, true),
+            Some("idle") if thread["turns"].is_null() => {
+                thread["turns"] = json!([]);
+                Ok(thread)
+            }
+            _ => Ok(thread),
+        }
+    }
+
+    fn read_thread_snapshot(
+        &self,
+        target: &SessionAddress,
+        include_turns: bool,
+    ) -> Result<Value, crate::domain::adapter::ReadError> {
         use crate::domain::adapter::ReadError;
         if target.instance != self.instance || target.native_session_id.is_empty() {
             return Err(ReadError("wrong Codex instance or empty thread".into()));
@@ -447,7 +470,7 @@ impl CodexControl {
             .connection
             .request(
                 "thread/read",
-                json!({"threadId": target.native_session_id, "includeTurns": false}),
+                json!({"threadId": target.native_session_id, "includeTurns": include_turns}),
                 self.timeout,
             )
             .map_err(|e| ReadError(e.to_string()))?;
@@ -1174,6 +1197,20 @@ mod tests {
             "import json, os, sys\nstatus='inProgress'\ninterrupts=0\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}\n elif m == 'thread/turns/list': result={{'data':[{{'id':'turn-exact','status':status}}], 'nextCursor':None}}\n elif m == 'turn/interrupt':\n  interrupts += 1\n  assert interrupts == 1\n  assert p == {{'threadId':'thread-exact','turnId':'turn-exact'}}\n  status='{}'\n  continue\n else: result={{}}\n print(json.dumps({{'id':r['id'],'result':result}}), flush=True)\n",
             readback
         )
+    }
+
+    #[test]
+    fn delivery_snapshot_reads_exact_turns_on_the_control_connection() {
+        let _fixture = fixture_lock();
+        let script = fixture_server(
+            "if m == 'thread/read': assert p['threadId']=='thread-1'; result={'thread':{'id':'thread-1','status':{'type':'active'},'turns':[{'id':'turn-1','status':'inProgress'}] if p['includeTurns'] else []}}",
+        );
+        let (control, _root) = fake_control(&script, Duration::from_secs(2));
+        let target = control.start_thread("/tmp").unwrap();
+        assert_eq!(
+            control.read_delivery_snapshot(&target).unwrap()["turns"][0]["id"],
+            "turn-1"
+        );
     }
 
     #[tokio::test]
