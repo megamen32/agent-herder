@@ -105,21 +105,7 @@ jobs:
           /usr/bin/python3 -uB tests/native/mcp_external_blackbox.py \
             --binary target-rust-core/release/herder-http \
             --bootstrap target-rust-core/release/ahap-owner-bootstrap \
-            --exclude cli \
             --report "$RUNNER_TEMP/mcp-external-blackbox.json"
-      - name: Verify the CLI issued bearer against the running door
-        # The daemon still answers from the bearer state it cached on its first
-        # read, so a token written by the --issue-oauth-token command is
-        # invisible to it. The case is a real assertion and stays RED until the
-        # state fix lands; it only does not gate the mandatory job yet.
-        continue-on-error: true
-        shell: bash
-        run: |
-          /usr/bin/python3 -uB tests/native/mcp_external_blackbox.py \
-            --binary target-rust-core/release/herder-http \
-            --bootstrap target-rust-core/release/ahap-owner-bootstrap \
-            --only cli \
-            --report "$RUNNER_TEMP/mcp-cli-bearer.json"
 
   native-recovery:
     name: Native Codex and OpenCode recovery with a fake model

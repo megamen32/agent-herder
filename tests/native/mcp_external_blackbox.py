@@ -1902,13 +1902,18 @@ def matrix(results):
         "transport: SSE streaming replies -- the door answers with JSON responses, so "
         "no event stream is opened",
     ]
-    known_red = [
-        "bearer: cli.issued_bearer_reaches_the_running_door -- the runtime still "
-        "answers from the bearer state it cached on its first read, so the token "
-        "written by the --issue-oauth-token command stays invisible to the running "
-        "daemon; the case is a real assertion and runs in its own non-mandatory CI "
-        "step until the state fix lands",
-    ]
+    known_red = []
+    cli_case = next(
+        (row for row in results if row["name"] == "cli.issued_bearer_reaches_the_running_door"),
+        None,
+    )
+    if cli_case is not None and cli_case["status"] != "pass":
+        known_red = [
+            "bearer: cli.issued_bearer_reaches_the_running_door -- the runtime still "
+            "answers from the bearer state it cached on its first read, so the token "
+            "written by the --issue-oauth-token command stays invisible to the "
+            "running daemon",
+        ]
     missing = [
         "transport: MCP session ids (Mcp-Session-Id) -- the door serves the "
         "sessionless 2026-07-28 lifecycle, so no session is negotiated",
