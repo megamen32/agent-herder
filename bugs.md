@@ -73,3 +73,10 @@
 ## 2026-12-01 — сбой теста повторного create_with_prompt
 
 При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
+
+## 2026-12-05 — web-ui-controls test expects removed controls
+
+- **Симптом.** Целевой прогон `./node_modules/.bin/vitest run --root . --config vitest.config.ts tests/web-ui-controls.test.ts` даёт 46 успешных и 2 неуспешных теста.
+- **Расположение.** `tests/web-ui-controls.test.ts:51` ожидает `aria-label="Поиск сессий"`, а `tests/web-ui-controls.test.ts:233` ожидает кнопку `sessions-machines-button`.
+- **Воспроизведение.** Запустить указанный целевой Vitest-прогон из main worktree.
+- **Контекст.** Текущий UI использует `aria-label="Поиск по сессиям"` и фильтр машины внутри настроек списка. Сбой обнаружен после успешной production-сборки UI и не связан с устаревшим `dist/web-static` на live runtime.
