@@ -572,6 +572,15 @@ struct CodexWorkflowReader {
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
+    fn mutation_finished(&self, native_session_id: &str, request_key: &str) -> bool {
+        let native = self.control.create.native_control();
+        let target = SessionAddress {
+            instance: native.instance().clone(),
+            native_session_id: native_session_id.to_owned(),
+        };
+        native.request_finished(&target, &RequestKey(request_key.to_owned()))
+    }
+
     fn completion(
         &self,
         native_session_id: &str,
@@ -1404,9 +1413,7 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
-        &policy.db,
-    ))?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),

@@ -358,7 +358,7 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
-        mut arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
+        arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
         if (text.trim().is_empty() && attachments.is_empty())
@@ -411,7 +411,7 @@ impl ChatGptReader {
         {
             return Err(BeforeSend);
         }
-        if let Some(arm_attempt) = arm_attempt.as_deref_mut() {
+        if let Some(arm_attempt) = arm_attempt {
             arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();

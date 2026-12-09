@@ -3,6 +3,7 @@ name = "herder-http"
 version = "0.0.0"
 edition = "2024"
 publish = false
+default-run = "herder-http"
 
 [workspace]
 

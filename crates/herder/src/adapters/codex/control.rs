@@ -624,6 +624,25 @@ impl CodexControl {
         Err(RequestLookupError::PaginationLimit)
     }
 
+    /// Release a write fence only on a terminal turn correlated to this exact request.
+    pub fn request_finished(&self, target: &SessionAddress, key: &RequestKey) -> bool {
+        let Ok(RequestReceiptLookup::Found(receipt)) = self.lookup_request(target, key) else {
+            return false;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        matches!(
+            read_turn_status(
+                &mut state.connection,
+                &target.native_session_id,
+                &receipt.native_id,
+                Instant::now() + self.timeout,
+            ).ok().flatten().as_deref(),
+            Some("completed" | "interrupted" | "failed")
+        )
+    }
+
     /// Interrupt exactly the caller-supplied native turn. This never chooses
     /// a different active turn and never retries a possibly-sent interrupt.
     pub fn interrupt_exact(
@@ -1189,6 +1208,17 @@ mod tests {
                 native_id: "turn-1".into(),
             })
         );
+    }
+
+    #[test]
+    fn write_fence_needs_a_terminal_turn_for_the_exact_request() {
+        let _fixture = fixture_lock();
+        let script = "if m == 'thread/turns/list':\n  n=globals().get('checked',0); globals()['checked']=n+1\n  result={'data':[{'id':'other','status':'completed'},{'id':'turn-1','status':'inProgress' if n==0 else 'interrupted'}], 'nextCursor':None}";
+        let (control, _root) = fake_control(&fixture_server(script), Duration::from_secs(2));
+        let target = control.start_thread("/tmp").unwrap();
+        assert!(!control.request_finished(&target, &RequestKey("different-request".into())));
+        assert!(!control.request_finished(&target, &RequestKey("request-1".into())));
+        assert!(control.request_finished(&target, &RequestKey("request-1".into())));
     }
 
     #[test]

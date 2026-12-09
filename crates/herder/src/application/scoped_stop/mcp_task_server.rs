@@ -322,6 +322,26 @@ impl ScopedTaskServer {
             })
             .await
     }
+    /// Internal ingress only; the verified operation has no public MCP action.
+    pub async fn coderabbit_finding(
+        &self,
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: Value,
+    ) -> Option<CallToolResult> {
+        self.inner
+            .call_application_entry(catalog::Dispatched {
+                request: catalog::Request::Workflow(catalog::Workflow::VerifiedCodeRabbit {
+                    repository_id,
+                    comment_id,
+                    delivery,
+                    args,
+                }),
+                access: catalog::Access::Mutate,
+            })
+            .await
+    }
 
     async fn completed_tool_result(&self, id: &str, is_create: bool) -> CallToolResult {
         // Ordinary MCP clients do not poll `tasks/get`. Reconcile the same
