@@ -908,11 +908,41 @@ def validate_browser_transport(env):
                 or not config.is_absolute() or ".." in config.parts
                 or canonical(config) != config):
             raise ValueError("invalid bezbrowser binding")
-        private_file(config)
+        validate_bezbrowser_config(config)
     elif isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
         validate_herder_extension(env)
     else:
         validate_direct_cdp(env)
+
+
+def validate_bezbrowser_config(path):
+    path = private_file(path)
+    for parent in path.parents:
+        info = parent.stat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or info.st_mode & 0o022):
+            raise ValueError("bezbrowser config has an untrusted parent directory")
+    config = strict_json(path.read_bytes())
+    if not isinstance(config, dict):
+        raise ValueError("invalid bezbrowser config")
+    browser_id = config.get("browser_id")
+    route_id = config.get("routes", {}).get("*", {}).get("browser_id") if isinstance(config.get("routes", {}), dict) else None
+    browser_id = browser_id or route_id
+    client_id = config.get("client_id", "herder-browser")
+    labels = (browser_id, client_id)
+    if any(not isinstance(value, str) or not value or len(value) > 256 or any(ord(char) < 32 for char in value)
+           for value in labels):
+        raise ValueError("invalid bezbrowser config identity")
+    command = config.get("stdio_command")
+    endpoint = config.get("endpoint")
+    token_file = config.get("token_file")
+    stdio = (isinstance(command, list) and command
+             and all(isinstance(value, str) and value and len(value) <= 256 for value in command)
+             and endpoint is None and token_file is None)
+    http = (command is None and isinstance(endpoint, str) and endpoint.startswith("http://127.0.0.1:")
+            and isinstance(token_file, str) and Path(token_file).is_absolute())
+    if not (stdio or http):
+        raise ValueError("bezbrowser config needs stdio_command, or loopback endpoint with token_file")
 
 
 def read_operator_pin(pin, bundle, label):

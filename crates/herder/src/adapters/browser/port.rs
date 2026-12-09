@@ -63,7 +63,9 @@ impl Page {
             Provider::ChatGpt => {
                 Self::ChatGpt(ChatGptReader::from_extension(transport, scope, created))
             }
-            Provider::DeepSeek => Self::DeepSeek(DeepSeekReader::from_connection(transport, scope, created)),
+            Provider::DeepSeek => {
+                Self::DeepSeek(DeepSeekReader::from_connection(transport, scope, created))
+            }
             Provider::Zai => Self::Zai(ZaiReader::from_extension(transport, scope, created)),
         }
     }
@@ -124,7 +126,9 @@ impl Page {
             Provider::ChatGpt => {
                 Self::ChatGpt(ChatGptReader::attach_via_browser(url, identity, scope, port).await?)
             }
-            Provider::DeepSeek => Self::DeepSeek(DeepSeekReader::attach_via_browser(url, identity, scope, port).await?),
+            Provider::DeepSeek => Self::DeepSeek(
+                DeepSeekReader::attach_via_browser(url, identity, scope, port).await?,
+            ),
             Provider::Zai => {
                 Self::Zai(ZaiReader::attach_via_browser(url, identity, scope, port).await?)
             }
@@ -154,7 +158,17 @@ impl Page {
                 )
                 .await?,
             ),
-            Provider::DeepSeek => Self::DeepSeek(DeepSeekReader::create_new_chat(url, &i.node_id, &i.instance_id, &i.browser_context_id, scope, port).await?),
+            Provider::DeepSeek => Self::DeepSeek(
+                DeepSeekReader::create_new_chat(
+                    url,
+                    &i.node_id,
+                    &i.instance_id,
+                    &i.browser_context_id,
+                    scope,
+                    port,
+                )
+                .await?,
+            ),
             Provider::Zai => Self::Zai(
                 ZaiReader::create_new_chat(
                     url,
@@ -191,7 +205,10 @@ impl Page {
                 page.verify_account_pin().await?;
                 page.account_scope().to_owned()
             }
-            Self::DeepSeek(page) => { page.verify_account().await?; config.scope.clone() }
+            Self::DeepSeek(page) => {
+                page.verify_account().await?;
+                config.scope.clone()
+            }
             Self::Zai(page) => {
                 page.verify_account().await?;
                 config.scope.clone()
@@ -217,8 +234,15 @@ impl Page {
         if location["origin"].as_str() != Some(provider.origin()) {
             return Err(RpcError::Identity);
         }
-        let prefix = if matches!(provider, Provider::DeepSeek) { "/a/chat/s/" } else { "/c/" };
-        Ok(location["path"].as_str().and_then(|path| path.strip_prefix(prefix)) == Some(id))
+        let prefix = if matches!(provider, Provider::DeepSeek) {
+            "/a/chat/s/"
+        } else {
+            "/c/"
+        };
+        Ok(location["path"]
+            .as_str()
+            .and_then(|path| path.strip_prefix(prefix))
+            == Some(id))
     }
 
     /// Recover a pre-existing chat tab after the subprocess restarts. Never
@@ -228,7 +252,11 @@ impl Page {
         config: &Config,
         remote: &str,
     ) -> Result<String, RpcError> {
-        let route = if matches!(config.provider, Provider::DeepSeek) { format!("/a/chat/s/{remote}") } else { format!("/c/{remote}") };
+        let route = if matches!(config.provider, Provider::DeepSeek) {
+            format!("/a/chat/s/{remote}")
+        } else {
+            format!("/c/{remote}")
+        };
         let targets = self
             .connection()
             .list_targets()
@@ -358,7 +386,31 @@ impl Page {
             Self::DeepSeek(page) => {
                 let rows = page.read_chat(remote).await?;
                 let skip = rows.len().saturating_sub(limit);
-                rows.into_iter().skip(skip).map(|m| message(session, m.id, match m.role { DeepSeekRole::User => "user", DeepSeekRole::Assistant => "assistant" }, m.text, None, vec![])).collect()
+                let busy = page.session_activity(remote).await? == BrowserActivity::Busy;
+                let mut rows: Vec<_> = rows
+                    .into_iter()
+                    .skip(skip)
+                    .map(|m| {
+                        message(
+                            session,
+                            m.id,
+                            match m.role {
+                                DeepSeekRole::User => "user",
+                                DeepSeekRole::Assistant => "assistant",
+                            },
+                            m.text,
+                            None,
+                            vec![],
+                        )
+                    })
+                    .collect();
+                if busy
+                    && let Some(message) =
+                        rows.iter_mut().rev().find(|row| row["role"] == "assistant")
+                {
+                    message["partial"] = json!(true);
+                }
+                rows
             }
             Self::Zai(page) => {
                 let rows = page.read_chat(remote).await?;
@@ -395,7 +447,9 @@ impl Page {
                 page.submit_guarded(remote, text, files, recovery, Some(input))
                     .await
             }
-            Self::DeepSeek(_) if !files.is_empty() || recovery.is_some() => Err(BrowserSubmitError::BeforeSend),
+            Self::DeepSeek(_) if !files.is_empty() || recovery.is_some() => {
+                Err(BrowserSubmitError::BeforeSend)
+            }
             Self::DeepSeek(page) => page.submit_message(remote, text).await,
             Self::Zai(_) if recovery.is_some() => Err(BrowserSubmitError::BeforeSend),
             Self::Zai(page) => page.submit_with_attachments(remote, text, files).await,

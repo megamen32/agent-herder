@@ -214,8 +214,12 @@ impl WorkflowApplication {
                     return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
                 }
             };
-            let prompt = serde_json::to_string(&json!({"type":"tool_results","results":results}))
-                .unwrap_or_default();
+            let prompt = match tool_results_prompt(&results) {
+                Ok(value) => value,
+                Err(error) => {
+                    return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                }
+            };
             self.persist_deepseek(
                 &id,
                 &call.key,
@@ -337,9 +341,12 @@ impl WorkflowApplication {
                         return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
                     }
                 };
-                let prompt =
-                    serde_json::to_string(&json!({"type":"tool_results","results":results}))
-                        .unwrap_or_default();
+                let prompt = match tool_results_prompt(&results) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
+                    }
+                };
                 self.persist_deepseek(
                     &id,
                     &call.key,
@@ -835,6 +842,7 @@ impl WorkflowApplication {
         call: &PendingCall,
         error: String,
     ) {
+        self.release_deepseek_slot(id, &call.key);
         let mut failed = journal.clone();
         failed.insert(
             call.key.clone(),
@@ -854,6 +862,31 @@ fn tool_result(call_id: String, result: Result<Value, String>) -> Value {
         Ok(value) => json!({"id":call_id,"ok":true,"value":value}),
         Err(error) => json!({"id":call_id,"ok":false,"error":error}),
     }
+}
+
+fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
+    const LIMIT: usize = 15_000;
+    let prompt = serde_json::to_string(&json!({"type":"tool_results","results":results}))
+        .map_err(|error| error.to_string())?;
+    if prompt.len() <= LIMIT {
+        return Ok(prompt);
+    }
+    let compact: Vec<_> = results
+        .iter()
+        .map(|result| {
+            let original_bytes = serde_json::to_vec(result).map_or(0, |value| value.len());
+            json!({
+                "id": result["id"],
+                "ok": result["ok"],
+                "value": {"truncated":true,"originalBytes":original_bytes}
+            })
+        })
+        .collect();
+    let prompt = serde_json::to_string(&json!({"type":"tool_results","results":compact}))
+        .map_err(|error| error.to_string())?;
+    (prompt.len() <= LIMIT)
+        .then_some(prompt)
+        .ok_or_else(|| "DeepSeek tool result metadata exceeds the browser message limit".into())
 }
 
 #[cfg(test)]
@@ -1075,5 +1108,17 @@ mod tests {
             sessions.lock().unwrap().as_slice(),
             ["deepseek:test", "deepseek:test"]
         );
+    }
+
+    #[test]
+    fn oversized_tool_results_are_explicitly_compacted_below_browser_limit() {
+        let prompt = tool_results_prompt(&[json!({
+            "id":"large",
+            "ok":true,
+            "value":"x".repeat(20_000)
+        })])
+        .unwrap();
+        assert!(prompt.len() < 16_000);
+        assert!(prompt.contains("\"truncated\":true"));
     }
 }
