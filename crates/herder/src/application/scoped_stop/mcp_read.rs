@@ -16,6 +16,9 @@ use std::sync::Mutex;
 /// Trusted composition supplies a reader for exactly the selected instance.
 pub trait ScopedMessageReader: Send {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()>;
+    fn read_workflow_turn(&mut self, _address: &SessionAddress) -> Result<Option<Value>, ()> {
+        Ok(None)
+    }
     fn read_attachment(
         &mut self,
         _address: &SessionAddress,
@@ -26,6 +29,15 @@ pub trait ScopedMessageReader: Send {
     }
 }
 impl ScopedMessageReader for CodexReader {
+    fn read_workflow_turn(&mut self, address: &SessionAddress) -> Result<Option<Value>, ()> {
+        if self.instance_id() != address.instance.instance_id {
+            return Err(());
+        }
+        CodexReader::read_workflow_turn(self, &address.native_session_id)
+            .map(Some)
+            .map_err(|_| ())
+    }
+
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()> {
         if self.instance_id() != address.instance.instance_id {
             return Err(());
@@ -92,7 +104,8 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     json!({"code":"unauthorized","effect":"none"}),
                 ));
             }
-            if cursor.is_some() {
+            let workflow_turn = cursor.as_deref() == Some(crate::workflows::WORKFLOW_TURN_CURSOR);
+            if cursor.is_some() && !workflow_turn {
                 return Some(CallToolResult::structured_error(
                     json!({"code":"unsupported_cursor","effect":"none"}),
                 ));
@@ -115,6 +128,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     let data = reader.read_attachment(&address, &message, &file)?;
                     Ok(json!({"session_ref":session.0,"message_id":message,"attachment_id":file,
                         "name":data.name,"mime_type":data.mime_type,"data_base64":data.data_base64}))
+                } else if workflow_turn && let Some(turn) = reader.read_workflow_turn(&address)? {
+                    let observation = crate::workflows::codex_ask_observation(&turn, None, None);
+                    Ok(json!({"workflow_turn":turn["turns"][0]["id"],"observation":observation}))
                 } else {
                     reader.read_messages(&address).map(|page| json!({"session_ref":session.0,"page":page}))
                 }

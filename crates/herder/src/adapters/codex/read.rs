@@ -277,6 +277,64 @@ impl CodexReader {
         result
     }
 
+    /// Bounded workflow read. Summary turns omit item progress and can omit
+    /// the item following commentary, so read the newest turn's actual tail.
+    pub fn read_workflow_turn(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
+        if self.shared_connection_closed() {
+            self.reopen()?;
+        }
+        let params = json!({
+            "threadId": thread_id, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"
+        });
+        let page = match self
+            .connection
+            .request("thread/turns/list", params.clone(), self.timeout)
+        {
+            Ok(page) => page,
+            Err(error) if self.shared_connection_closed() || is_stale_history_lineage(&error) => {
+                self.reopen()?;
+                self.connection
+                    .request("thread/turns/list", params, self.timeout)?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let Some(mut turn) = page["data"]
+            .as_array()
+            .and_then(|turns| turns.first())
+            .cloned()
+        else {
+            return Ok(json!({"turns":[]}));
+        };
+        let turn_id = turn["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| CodexReadError::InvalidThreadList("workflow turn has no id".into()))?;
+        let page = self.connection.request(
+            "thread/items/list",
+            json!({"threadId":thread_id,"turnId":turn_id,"limit":32,"sortDirection":"desc"}),
+            self.timeout,
+        )?;
+        let rows = page["data"].as_array().ok_or_else(|| {
+            CodexReadError::InvalidThreadList("workflow turn omitted items".into())
+        })?;
+        let items = rows
+            .iter()
+            .rev()
+            .map(|row| {
+                row.get("item")
+                    .filter(|_| row["turnId"] == turn_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodexReadError::InvalidThreadList(
+                            "workflow item missing or belongs to another turn".into(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        turn["items"] = json!(items);
+        Ok(json!({"turns":[turn]}))
+    }
+
     pub fn read_thread_with_turns(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
         if self.shared_connection_closed() {
             self.reopen()?;
