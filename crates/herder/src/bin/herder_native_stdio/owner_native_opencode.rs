@@ -446,6 +446,60 @@ struct OwnerApp {
     waits: Arc<WaitAutomationApplication>,
 }
 
+fn bounded_status(
+    needs_permission: bool,
+    archived: bool,
+    running: bool,
+    outcome: Option<&str>,
+) -> &'static str {
+    if needs_permission {
+        "needs_input"
+    } else if archived {
+        "stopped"
+    } else if running {
+        "running"
+    } else if outcome
+        .is_some_and(|value| matches!(value, "failed" | "error" | "cancelled" | "interrupted"))
+    {
+        "failed"
+    } else {
+        "idle"
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::bounded_status;
+
+    #[test]
+    fn terminal_failure_is_not_reported_as_idle() {
+        assert_eq!(
+            bounded_status(false, false, false, Some("failed")),
+            "failed"
+        );
+        assert_eq!(
+            bounded_status(false, false, true, Some("failed")),
+            "running"
+        );
+    }
+
+    #[test]
+    fn permission_archive_and_idle_keep_their_precedence() {
+        assert_eq!(
+            bounded_status(true, false, true, Some("failed")),
+            "needs_input"
+        );
+        assert_eq!(
+            bounded_status(false, true, false, Some("failed")),
+            "stopped"
+        );
+        assert_eq!(
+            bounded_status(false, false, false, Some("completed")),
+            "idle"
+        );
+    }
+}
+
 impl OwnerApp {
     async fn status(
         &self,
@@ -477,25 +531,44 @@ impl OwnerApp {
                 );
             }
         };
-        let status = if session.needs_permission == Some(true) {
-            "needs_input"
-        } else if session.time.archived.is_some() {
-            "stopped"
+        let running = session.time.is_busy() == Some(true);
+        let status = bounded_status(
+            session.needs_permission == Some(true),
+            session.time.archived.is_some(),
+            running,
+            session.outcome.as_deref(),
+        );
+        let recent = if running {
+            None
         } else {
-            match session.time.is_busy() {
-                Some(true) => "running",
-                Some(false) => "idle",
-                None => "unknown",
-            }
+            self.reader
+                .reader
+                .recent_messages(&address, "herder-owner-status-result")
+                .await
+                .ok()
         };
+        let assistant = recent
+            .as_ref()
+            .and_then(|messages| messages.assistant.as_ref());
+        let (provider, model) = session
+            .model
+            .as_deref()
+            .and_then(|model| model.split_once('/'))
+            .unwrap_or(("", ""));
+        let interface_quota =
+            herder::application::interface_quota::snapshot(provider, model, None, None).await;
         CallToolResult::structured(json!({
             "session_ref": canonical.0,
             "status": status,
             "native_session_id": address.native_session_id,
             "lastActivityAt": session.time.updated as i64,
+            "finishedAt": assistant.and_then(|message| message.time.clone()),
+            "assistant": assistant.map(|message| message.text.clone()),
+            "failure": if status == "failed" { session.outcome.clone() } else { None },
             "model": session.model,
+            "interfaceQuota": interface_quota,
             "complete": true,
-            "source": {"kind":"native-session-resource","bounded":true}
+            "source": {"kind":"native-session-resource","bounded":true,"messageReads":if running {0}else{2}}
         }))
     }
 
