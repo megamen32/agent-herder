@@ -27,6 +27,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+
+mod deepseek;
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
 mod coderabbit;
@@ -586,7 +588,9 @@ const FACADE_DTS: &str = r#"
 declare var globalThis: any;
 declare var workflowGlobal: any;
 /** Ask a model in a fresh child session of this instance. `model` must be an id of the instance catalog; structured asks resolve only after schema validation. */
-declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
+interface AgentTool { name: string; description?: string; effect: "read" | "write"; inputSchema: unknown; }
+interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; instance?: string; limits?: { maxRounds?: number; maxToolCalls?: number; maxOutputBytes?: number }; timeoutMs?: number; }
+declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
 /** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
@@ -1953,6 +1957,34 @@ impl WorkflowApplication {
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
+                if call.args["harness"] == "deepseek"
+                    && (call.args["options"]["tools"].is_array()
+                        || !call.args["options"]["finalSchema"].is_null())
+                {
+                    let Some(host) = self.host.as_ref() else {
+                        continue;
+                    };
+                    let key = slot_key(call, host);
+                    let slot = json!(key);
+                    let held = result["dispatch"][&call.key]["slot"] == slot;
+                    if !held {
+                        let limit = self
+                            .slots
+                            .lock()
+                            .expect("workflow slots are not poisoned")
+                            .limits
+                            .get(&key)
+                            .copied()
+                            .unwrap_or_else(ModelSlots::maximum);
+                        let used = occupied.entry(key).or_default();
+                        if *used >= limit || !self.record_dispatch_attempt(&job.id, call, slot) {
+                            continue;
+                        }
+                        *used += 1;
+                    }
+                    self.drive_deepseek_once(&job.id, source, &journal, &pending, call);
+                    continue;
+                }
                 let reserved_worker = repair_worker(job)
                     .filter(|(_, key)| *key == call.key)
                     .map(|(worker, _)| worker);
@@ -2011,18 +2043,30 @@ impl WorkflowApplication {
                 } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
                     self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
-                    if self.inflight.lock().expect("workflow dispatch state is not poisoned")
-                        .contains_key(&format!("{}:{}", job.id, call.key)) {
+                    if self
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned")
+                        .contains_key(&format!("{}:{}", job.id, call.key))
+                    {
                         continue;
                     }
-                    let Some(native_session_id) = reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
+                    let Some(native_session_id) =
+                        reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
                     else {
                         continue;
                     };
                     self.poll_local(&job.id, source, &journal, call, dispatch, native_session_id);
                 } else if let Some(host) = &self.host {
                     if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
-                        self.fail_ask_with_retry(&job.id, source, &journal, call, "workflow dispatch attempt limit reached", false);
+                        self.fail_ask_with_retry(
+                            &job.id,
+                            source,
+                            &journal,
+                            call,
+                            "workflow dispatch attempt limit reached",
+                            false,
+                        );
                         continue;
                     }
                     if dispatch["create_check_at"]
@@ -2268,6 +2312,7 @@ impl WorkflowApplication {
                 job.error = None;
             }
             let failed = state == JobState::Failed;
+            let terminal = state.terminal();
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
@@ -2278,9 +2323,32 @@ impl WorkflowApplication {
                 job.result = Some(terminal_result);
             }
             if let Some(result) = result {
+                let mut result = result;
+                if !terminal
+                    && let Some(dispatch) =
+                        job.result.as_ref().and_then(|value| value.get("dispatch"))
+                    && result.get("dispatch").is_some()
+                {
+                    let incoming = result["dispatch"].clone();
+                    result["dispatch"] = dispatch.clone();
+                    if let Some(calls) = incoming.as_object() {
+                        for (key, call) in calls {
+                            if !call["last_message_id"].is_null() {
+                                result["dispatch"][key]["last_message_id"] =
+                                    call["last_message_id"].clone();
+                            }
+                        }
+                    }
+                    metadata["dispatch"] = result["dispatch"].clone();
+                }
                 job.result = Some(result);
             }
-            for key in ["github", "worktree_identity", "repair_worker", "stable_ask_keys"] {
+            for key in [
+                "github",
+                "worktree_identity",
+                "repair_worker",
+                "stable_ask_keys",
+            ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
                 }
@@ -3127,7 +3195,8 @@ impl WorkflowApplication {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    result["dispatch"][&call.key]["create_check_at"] =
+                        json!(unix_ms().saturating_add(5_000));
                 }
             });
         };
@@ -3376,7 +3445,8 @@ impl WorkflowApplication {
             fail("deliver unsupported");
             return;
         };
-        if !mutating && result.is_error == Some(true)
+        if !mutating
+            && result.is_error == Some(true)
             && result.structured_content.as_ref().is_some_and(|content| {
                 content["code"] == "scope_busy" && content["effect"] == "none"
             })
@@ -3390,7 +3460,12 @@ impl WorkflowApplication {
             return;
         }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
-            if mutating && result.structured_content.as_ref().is_some_and(|value| value["effect"] == "none") {
+            if mutating
+                && result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|value| value["effect"] == "none")
+            {
                 self.confirm_repair_worker(&id, &call.key);
             }
             fail(&format!(
@@ -3571,7 +3646,9 @@ impl WorkflowApplication {
                     return;
                 };
                 let previous = call.args["continue_key"].as_str();
-                let attempts = result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0);
+                let attempts = result["dispatch"][&call.key]["attempts"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if attempts >= 5 {
                     return;
                 }
@@ -4901,7 +4978,7 @@ globalThis.REVIEW_SCHEMA = {
     }
   }
 };
-const agent = (harness, model) => ({ ask: prompt => ask(prompt, { harness, model }) });
+const agent = (harness, model) => ({ ask: (prompt, options = {}) => harness === "deepseek" && (options.tools || options.finalSchema) ? __c("agent.ask", { harness, model, prompt, options }) : ask(prompt, { ...options, harness, model }) });
 const sleep = value => __c("sleep", { value });
 const wait = condition => __c("wait", condition);
 const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
@@ -5566,14 +5643,24 @@ mod tests {
     fn dispatch_attempts_are_persisted_before_send_and_stop_after_five() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application.jobs.start("workflow", "dispatch-attempt-test", None).unwrap();
-        let call = PendingCall { key: "0:agent.ask".into(), kind: "agent.ask".into(), args: json!({}) };
+        let job = application
+            .jobs
+            .start("workflow", "dispatch-attempt-test", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
         let slot = json!(["instance", "model"]);
         assert!(!application.record_dispatch_attempt(&job.id, &call, slot.clone()));
-        application.jobs.update(&job.id, |job| {
-            job.state = JobState::Waiting;
-            job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
-        }).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+            })
+            .unwrap();
         for _ in 0..5 {
             assert!(application.record_dispatch_attempt(&job.id, &call, slot.clone()));
         }
@@ -6356,17 +6443,13 @@ mod tests {
                 kind: "agent.ask".into(),
                 args: json!({"prompt":"fixture","mutating":true}),
             };
-            app.jobs.update(&job.id, |job| {
-                job.result = Some(json!({"pending": [&call], "dispatch": {}}));
-            }).unwrap();
-            app.dispatch_agent(
-                job.id.clone(),
-                String::new(),
-                Journal::new(),
-                call,
-                host,
-            )
-            .await;
+            app.jobs
+                .update(&job.id, |job| {
+                    job.result = Some(json!({"pending": [&call], "dispatch": {}}));
+                })
+                .unwrap();
+            app.dispatch_agent(job.id.clone(), String::new(), Journal::new(), call, host)
+                .await;
             let stopped = app.jobs.get(&job.id).unwrap().unwrap();
             assert_eq!(stopped.state, JobState::Cancelling, "delivered={delivered}");
             assert_eq!(

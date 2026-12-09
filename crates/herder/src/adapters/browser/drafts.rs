@@ -173,7 +173,7 @@ fn hex_route(id: &str) -> bool {
 
 fn valid_remote(provider: Provider, raw: &str) -> bool {
     let min = match provider {
-        Provider::ChatGpt => 28,
+        Provider::ChatGpt | Provider::DeepSeek => 28,
         Provider::Zai => 12,
     };
     (min..=80).contains(&raw.len()) && hex_route(raw)
@@ -193,6 +193,7 @@ impl Record {
         if title.is_empty() {
             title = match provider {
                 Provider::ChatGpt => "Новый чат ChatGPT",
+                Provider::DeepSeek => "Новый чат DeepSeek",
                 Provider::Zai => "Новый чат Z.ai",
             }
             .into();
@@ -293,6 +294,7 @@ impl Record {
                             .chatgpt_attempt
                             .as_ref()
                             .is_some_and(|a| a.target != target || a.binding != binding),
+                        Provider::DeepSeek => false,
                         Provider::Zai => self
                             .zai_attempt
                             .as_ref()
@@ -309,6 +311,7 @@ impl Record {
                     state: Admitted,
                     remote_id: Some(match provider {
                         Provider::ChatGpt => remote.into(),
+                        Provider::DeepSeek => remote.into(),
                         Provider::Zai => format!("route:{remote}"),
                     }),
                     native_input_message_id: legacy_id.then(|| message.into()),
@@ -327,6 +330,7 @@ impl Record {
         let stored = self.remote_id.as_deref()?;
         match provider {
             Provider::ChatGpt => Some(stored),
+            Provider::DeepSeek => Some(stored),
             Provider::Zai => stored.strip_prefix("route:"),
         }
     }
@@ -831,6 +835,7 @@ impl DraftStore {
                 .chatgpt_attempt
                 .as_ref()
                 .map(|attempt| attempt.binding.as_str()),
+            Provider::DeepSeek => None,
             Provider::Zai => record
                 .zai_attempt
                 .as_ref()
@@ -848,6 +853,7 @@ impl DraftStore {
                 .chatgpt_attempt
                 .as_ref()
                 .is_some_and(|attempt| attempt.binding == binding),
+            Provider::DeepSeek => true,
             Provider::Zai => record
                 .zai_attempt
                 .as_ref()

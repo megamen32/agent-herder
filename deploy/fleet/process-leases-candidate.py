@@ -365,7 +365,7 @@ def compose_manifest(base, output, source_sha, base_path, base_hash, hashes, bui
 
 
 ADAPTER_UPDATES = {"opencode", "zcode", "codex"}
-BROWSER_KINDS = {"chatgpt", "zai"}
+BROWSER_KINDS = {"chatgpt", "deepseek", "zai"}
 NATIVE_PROFILE_UPDATES = {"opencode"} | BROWSER_KINDS
 
 
@@ -900,10 +900,61 @@ def extension_token(path):
 
 
 def validate_browser_transport(env):
-    if isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
+    if isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "bezbrowser":
+        config = Path(env.get("AHAP_BEZBROWSER_CONFIG", ""))
+        if (set(env) != {"AHAP_BROWSER_TRANSPORT", "AHAP_BROWSER_ACCOUNT_SCOPE", "AHAP_BEZBROWSER_CONFIG"}
+                or not re.fullmatch(r"[a-f0-9]{64}", env.get("AHAP_BROWSER_ACCOUNT_SCOPE", ""))
+                or not isinstance(env.get("AHAP_BEZBROWSER_CONFIG"), str)
+                or not config.is_absolute() or ".." in config.parts
+                or canonical(config) != config):
+            raise ValueError("invalid bezbrowser binding")
+        validate_bezbrowser_config(config)
+    elif isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
         validate_herder_extension(env)
     else:
         validate_direct_cdp(env)
+
+
+def validate_bezbrowser_config(path):
+    path = private_file(path)
+    for parent in path.parents:
+        info = parent.stat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.getuid())
+                or info.st_mode & 0o022):
+            raise ValueError("bezbrowser config has an untrusted parent directory")
+    config = strict_json(path.read_bytes())
+    if not isinstance(config, dict):
+        raise ValueError("invalid bezbrowser config")
+    browser_id = config.get("browser_id")
+    route_id = config.get("routes", {}).get("*", {}).get("browser_id") if isinstance(config.get("routes", {}), dict) else None
+    browser_id = browser_id or route_id
+    client_id = config.get("client_id", "herder-browser")
+    labels = (browser_id, client_id)
+    if any(not isinstance(value, str) or not value or len(value) > 256 or any(ord(char) < 32 for char in value)
+           for value in labels):
+        raise ValueError("invalid bezbrowser config identity")
+    command = config.get("stdio_command")
+    endpoint = config.get("endpoint")
+    token_file = config.get("token_file")
+    stdio = (isinstance(command, list) and command
+             and all(isinstance(value, str) and value and len(value) <= 256 for value in command)
+             and endpoint is None and token_file is None)
+    endpoint_ok = False
+    if isinstance(endpoint, str):
+        parsed = urlsplit(endpoint)
+        loopback_http = parsed.scheme == "http" and parsed.hostname is not None
+        if loopback_http:
+            try:
+                loopback_http = ipaddress.ip_address(parsed.hostname).is_loopback
+            except ValueError:
+                loopback_http = False
+        endpoint_ok = ((parsed.scheme == "https" or loopback_http) and parsed.hostname is not None
+                       and parsed.username is None and parsed.password is None
+                       and not parsed.query and not parsed.fragment)
+    http = (command is None and endpoint_ok and isinstance(token_file, str)
+            and Path(token_file).is_absolute() and ".." not in Path(token_file).parts)
+    if not (stdio or http):
+        raise ValueError("bezbrowser config needs stdio_command, or loopback endpoint with token_file")
 
 
 def read_operator_pin(pin, bundle, label):
@@ -1130,7 +1181,7 @@ def browser_profile_payload(raw, owner, core, binding, *, installed=False):
     legacy = owner.get("ahap_script") is not None
     transport = env.get("AHAP_BROWSER_TRANSPORT")
     if binding is not None:
-        if transport in ("direct-cdp", "herder-extension"):
+        if transport in ("direct-cdp", "herder-extension", "bezbrowser"):
             old_env = env.copy()
             if legacy:
                 old_env.pop("AHAP_BROWSER_PAGE_ID", None)
@@ -1139,7 +1190,7 @@ def browser_profile_payload(raw, owner, core, binding, *, installed=False):
               or set(env) - LEGACY_BROWSER_FIELDS[transport] - {BROWSER_SCOPE, "AHAP_BROWSER_TRANSPORT"}):
             raise ValueError("unsupported previous browser transport or fields")
         new_env = binding["ahap_env"]
-    elif transport in ("direct-cdp", "herder-extension"):
+    elif transport in ("direct-cdp", "herder-extension", "bezbrowser"):
         new_env = env.copy()
         if legacy:
             new_env.pop("AHAP_BROWSER_PAGE_ID", None)  # The old runner's numeric display hint.
