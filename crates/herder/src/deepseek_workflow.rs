@@ -104,6 +104,7 @@ pub enum ProtocolError {
 pub struct ToolLoop {
     tools: BTreeMap<String, (ToolEffect, Validator)>,
     final_schema: Option<Validator>,
+    final_schema_source: Option<Value>,
     limits: ToolLoopLimits,
 }
 
@@ -125,6 +126,7 @@ impl ToolLoop {
                 .map_err(|_| ProtocolError::InvalidEnvelope)?;
             tools.insert(spec.name.clone(), (spec.effect.clone(), validator));
         }
+        let final_schema_source = final_schema.cloned();
         let final_schema = final_schema
             .map(jsonschema::validator_for)
             .transpose()
@@ -132,6 +134,7 @@ impl ToolLoop {
         Ok(Self {
             tools,
             final_schema,
+            final_schema_source,
             limits,
         })
     }
@@ -143,8 +146,12 @@ Reply with exactly one JSON object and no prose (one outer ```json fence is allo
 Request tools as {{\"type\":\"tool_calls\",\"calls\":[{{\"id\":\"unique\",\"tool\":\"name\",\"arguments\":{{}}}}]}}.\n\
 Finish as {{\"type\":\"final\",\"output\":<answer>}}.\n\
 Batch as many independent reads as safely possible. Mutations are serialized; do not put dependent work after a mutation in the same batch.\n\
-Available tools: {}",
-            serde_json::to_string(specs).unwrap_or_else(|_| "[]".into())
+Available tools: {}\nFinal output schema: {}",
+            serde_json::to_string(specs).unwrap_or_else(|_| "[]".into()),
+            self.final_schema_source
+                .as_ref()
+                .map(|schema| schema.to_string())
+                .unwrap_or_else(|| "null".into())
         )
     }
 
@@ -286,6 +293,8 @@ mod tests {
     #[test]
     fn fenced_output_is_strictly_validated() {
         let loop_ = loop_with_tools();
+        let prompt = loop_.protocol_prompt("task", &[]);
+        assert!(prompt.contains("Final output schema: {") && prompt.contains("\"done\""));
         let mut state = ToolLoopState::default();
         assert!(matches!(
             loop_.accept(

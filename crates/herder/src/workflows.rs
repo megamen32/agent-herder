@@ -2270,6 +2270,7 @@ impl WorkflowApplication {
                 job.error = None;
             }
             let failed = state == JobState::Failed;
+            let terminal = state.terminal();
             job.state = state;
             if let Some(error) = error {
                 job.error = Some(error);
@@ -2281,7 +2282,9 @@ impl WorkflowApplication {
             }
             if let Some(result) = result {
                 let mut result = result;
-                if let Some(dispatch) = job.result.as_ref().and_then(|value| value.get("dispatch"))
+                if !terminal
+                    && let Some(dispatch) =
+                        job.result.as_ref().and_then(|value| value.get("dispatch"))
                     && result.get("dispatch").is_some()
                 {
                     let incoming = result["dispatch"].clone();

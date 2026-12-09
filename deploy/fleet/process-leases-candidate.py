@@ -901,12 +901,14 @@ def extension_token(path):
 
 def validate_browser_transport(env):
     if isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "bezbrowser":
+        config = Path(env.get("AHAP_BEZBROWSER_CONFIG", ""))
         if (set(env) != {"AHAP_BROWSER_TRANSPORT", "AHAP_BROWSER_ACCOUNT_SCOPE", "AHAP_BEZBROWSER_CONFIG"}
                 or not re.fullmatch(r"[a-f0-9]{64}", env.get("AHAP_BROWSER_ACCOUNT_SCOPE", ""))
                 or not isinstance(env.get("AHAP_BEZBROWSER_CONFIG"), str)
-                or not Path(env["AHAP_BEZBROWSER_CONFIG"]).is_absolute()
-                or ".." in Path(env["AHAP_BEZBROWSER_CONFIG"]).parts):
+                or not config.is_absolute() or ".." in config.parts
+                or canonical(config) != config):
             raise ValueError("invalid bezbrowser binding")
+        private_file(config)
     elif isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
         validate_herder_extension(env)
     else:

@@ -305,6 +305,7 @@ impl WorkflowApplication {
         };
         match envelope {
             ModelEnvelope::Final { output } => {
+                self.release_deepseek_slot(&id, &call.key);
                 let mut completed = journal;
                 completed.insert(
                     call.key.clone(),
@@ -461,17 +462,7 @@ impl WorkflowApplication {
     ) -> Result<Option<WorkflowCompletion>, String> {
         let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
         if let Some(fleet) = FLEET.get() {
-            let status = fleet
-                .call(
-                    &host.identity,
-                    catalog::Request::Session(catalog::Session::Status {
-                        session_ref: session_ref.to_owned(),
-                    }),
-                )
-                .await
-                .and_then(|r| r.structured_content)
-                .unwrap_or(Value::Null);
-            let messages = fleet
+            let response = fleet
                 .call(
                     &host.identity,
                     catalog::Request::Session(catalog::Session::Messages {
@@ -480,13 +471,19 @@ impl WorkflowApplication {
                     }),
                 )
                 .await
-                .and_then(|r| r.structured_content)
-                .unwrap_or(Value::Null);
-            let mut status = status;
-            if status["status"] == "idle" {
-                status["event"] = json!("completed");
+                .ok_or("DeepSeek message read unavailable")?;
+            if response.is_error == Some(true) {
+                return Err(format!(
+                    "DeepSeek message read failed: {:?}",
+                    response.structured_content
+                ));
             }
-            remote_answer(&status, &messages, last_message_id, None)
+            remote_answer(
+                &json!({"status":"completed"}),
+                &response.structured_content.unwrap_or(Value::Null),
+                last_message_id,
+                None,
+            )
         } else {
             host.reader.completion(session_ref, last_message_id)
         }
@@ -784,6 +781,14 @@ impl WorkflowApplication {
             .filter(|stage| *stage == "executing")
             .map(|_| ())
             .ok_or_else(|| "DeepSeek tool call is no longer active".into())
+    }
+
+    fn release_deepseek_slot(&self, id: &str, key: &str) {
+        let _ = self.jobs.update(id, |job| {
+            if let Some(result) = job.result.as_mut() {
+                result["dispatch"][key]["slot"] = Value::Null;
+            }
+        });
     }
 
     fn persist_tool_progress(
