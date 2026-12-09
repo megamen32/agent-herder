@@ -217,40 +217,35 @@ impl DeepSeekReader {
         if !self.on_route(id).await? {
             self.open_conversation(id).await?;
         }
-        let value = self.cdp.evaluate(CHAT_SNAPSHOT).await.map_err(DeepSeekReadError::Cdp)?;
-        if value["origin"] != ORIGIN || value["path"] != format!("/a/chat/s/{id}") {
-            return Err(DeepSeekReadError::WrongOrigin);
-        }
-        let messages = value["messages"]
-            .as_array()
-            .ok_or(DeepSeekReadError::InvalidResponse)?
-            .iter()
-            .map(|row| {
-                Ok(Message {
-                    id: row["id"]
-                        .as_str()
-                        .ok_or(DeepSeekReadError::InvalidResponse)?
-                        .into(),
-                    role: match row["role"].as_str() {
-                        Some("user") => Role::User,
-                        Some("assistant") => Role::Assistant,
-                        _ => return Err(DeepSeekReadError::InvalidResponse),
-                    },
-                    text: row["text"]
-                        .as_str()
-                        .ok_or(DeepSeekReadError::InvalidResponse)?
-                        .into(),
+        for _ in 0..40 {
+            let value = self.cdp.evaluate(CHAT_SNAPSHOT).await.map_err(DeepSeekReadError::Cdp)?;
+            if value["origin"] != ORIGIN || value["path"] != format!("/a/chat/s/{id}") {
+                return Err(DeepSeekReadError::WrongOrigin);
+            }
+            let rows = value["messages"]
+                .as_array()
+                .ok_or(DeepSeekReadError::InvalidResponse)?;
+            if rows.is_empty() {
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            let messages = rows
+                .iter()
+                .map(|row| {
+                    Ok(Message {
+                        id: row["id"].as_str().ok_or(DeepSeekReadError::InvalidResponse)?.into(),
+                        role: match row["role"].as_str() {
+                            Some("user") => Role::User,
+                            Some("assistant") => Role::Assistant,
+                            _ => return Err(DeepSeekReadError::InvalidResponse),
+                        },
+                        text: row["text"].as_str().ok_or(DeepSeekReadError::InvalidResponse)?.into(),
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((
-            messages,
-            if value["busy"] == true {
-                BrowserActivity::Busy
-            } else {
-                BrowserActivity::Idle
-            },
-        ))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok((messages, if value["busy"] == true { BrowserActivity::Busy } else { BrowserActivity::Idle }));
+        }
+        Err(DeepSeekReadError::InvalidResponse)
     }
     pub async fn submit_message(
         &mut self,

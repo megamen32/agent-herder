@@ -887,10 +887,19 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
         }
         Ok(replacement)
     };
-    let mut compact: Vec<_> = results
-        .iter()
-        .map(compact_one)
-        .collect::<Result<_, _>>()?;
+    let mut compact = Vec::with_capacity(results.len());
+    for result in results {
+        let shortened = compact_one(result)?;
+        compact.push(
+            if serde_json::to_vec(result).map_err(|error| error.to_string())?.len()
+                <= serde_json::to_vec(&shortened).map_err(|error| error.to_string())?.len()
+            {
+                result.clone()
+            } else {
+                shortened
+            },
+        );
+    }
     for (index, result) in results.iter().enumerate() {
         let replacement = std::mem::replace(&mut compact[index], result.clone());
         if serde_json::to_vec(&json!({"type":"tool_results","results":compact}))
@@ -1148,5 +1157,14 @@ mod tests {
         .unwrap();
         assert!(two_large.len() < 16_000);
         assert_eq!(two_large.matches("\"truncated\":true").count(), 2);
+
+        let mut mixed: Vec<_> = (0..24)
+            .map(|index| json!({"id":format!("e{index}"),"ok":false,"error":format!("short-{index}-{}", "p".repeat(300))}))
+            .collect();
+        mixed.push(json!({"id":"huge","ok":true,"value":"z".repeat(20_000)}));
+        let mixed = tool_results_prompt(&mixed).unwrap();
+        assert!(mixed.len() < 16_000);
+        assert!(mixed.contains("short-0-"));
+        assert!(mixed.contains("\"truncated\":true"));
     }
 }
