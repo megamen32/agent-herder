@@ -279,11 +279,13 @@ def oauth_lock():
     verifier = "fixture-private-pkce-verifier-" + "v" * 32
     code_challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     state = "fixture-private-oauth-state"
-    redirect = "https://client.example/callback?fixture-private-redirect=1"
+    redirect = ("https://client.example/callback?fixture-private-redirect=%2f+original"
+                "&%69ss=fixture-stale-issuer&state=fixture-stale-state&code=fixture-stale-code")
     basic_secret = "fixture-private-basic-secret"
     unknown_bearer = "fixture-private-unknown-bearer"
     placeholder = "${FIXTURE_PRIVATE_TOKEN}"
     sensitive.extend([owner_cookie[0][1], verifier, code_challenge, state, redirect, basic_secret,
+                      "fixture-stale-issuer", "fixture-stale-state", "fixture-stale-code",
                       unknown_bearer, placeholder, "fixture-private-client-name", "fixture-private-bad-json"])
 
     with launcher(None, ("--public-origin", origin), sso=True, stderr=stderr) as base:
@@ -299,6 +301,12 @@ def oauth_lock():
         for path in ("/.well-known/oauth-protected-resource", metadata_path):
             status, _, body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
             assert status == 200 and json.loads(body)["resource"] == origin + "/mcp", (path, status, body)
+            assert json.loads(body)["authorization_servers"] == [origin]
+        status, _, body = request("GET", "/.well-known/oauth-authorization-server", host)
+        assert status == 200
+        discovery = json.loads(body)
+        assert discovery["issuer"] == origin
+        assert discovery["authorization_response_iss_parameter_supported"] is True
 
         mcp_headers = (("Host", "agent.bezrabotnyi.com"), ("Accept", "application/json, text/event-stream"),
                        ("Content-Type", "application/json"), ("MCP-Protocol-Version", "2026-07-28"),
@@ -400,10 +408,15 @@ def oauth_lock():
         form = urllib.parse.urlencode({"transaction": transaction, "client_id": client["client_id"],
                                        "redirect_uri": redirect, "state": state}).encode()
         status, headers, _ = request("POST", "/oauth/consent", form_headers + owner_cookie, form)
-        assert status == 307, status
+        assert status == 303, status
         watch(headers, "consent", status, "consent_granted", client["client_id"])
         location = next(value for key, value in headers.items() if key.lower() == "location")
-        token["code"] = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["code"][0]
+        callback_query = urllib.parse.urlsplit(location).query
+        callback = urllib.parse.parse_qs(callback_query)
+        assert callback["iss"] == [discovery["issuer"]] and callback["state"] == [state]
+        assert "fixture-private-redirect=%2f+original" in callback_query.split("&")
+        assert len(callback["code"]) == 1 and callback["code"][0] != "fixture-stale-code"
+        token["code"] = callback["code"][0]
         sensitive.append(token["code"])
 
         no_verifier = {key: value for key, value in token.items() if key != "code_verifier"}
