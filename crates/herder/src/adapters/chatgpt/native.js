@@ -200,7 +200,8 @@ async function chatGptNative(operation, request) {
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
     const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
-      validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible});
+      validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible,
+      nativeActivity});
     return {origin, scope, value};
   } catch (error) {
     if (!(error instanceof ReadFailure)) throw error;

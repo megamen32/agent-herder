@@ -206,8 +206,12 @@ pub(super) fn wait_registration_automation(
             bindings: Vec::new(),
             wake_message: wake_message.to_owned(),
         },
-        catalog::WaitKind::Session { session_ref } => catalog::AutomationRule::SessionCompletion {
+        catalog::WaitKind::Session {
+            session_ref,
+            expected_running_turn_id,
+        } => catalog::AutomationRule::SessionCompletion {
             dependencies: vec![session_ref.clone()],
+            expected_running_turn_id: expected_running_turn_id.clone(),
             wake_message: wake_message.to_owned(),
         },
         catalog::WaitKind::Timer { delay_ms } => catalog::AutomationRule::Timer {
@@ -280,6 +284,7 @@ mod wait_registration_tests {
             (
                 catalog::WaitKind::Session {
                     session_ref: "dependency".into(),
+                    expected_running_turn_id: Some("running-input".into()),
                 },
                 "session_completion",
             ),

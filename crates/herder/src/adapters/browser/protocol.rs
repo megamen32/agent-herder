@@ -50,6 +50,10 @@ impl RpcError {
 
 fn capabilities(config: &Config) -> Value {
     let provider = config.provider;
+    let mut methods = METHODS.to_vec();
+    if provider == Provider::ChatGpt {
+        methods.push("getSessionTurn");
+    }
     let transport = if config.extension.is_some() {
         "herder-extension"
     } else if config.bezbrowser.is_some() {
@@ -58,7 +62,7 @@ fn capabilities(config: &Config) -> Value {
         "direct-cdp"
     };
     json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::Zai => "Z.ai" },
-        "capabilities":{"nativeProtocol":transport,"methods":METHODS,"deliveryModes":["queue"],
+        "capabilities":{"nativeProtocol":transport,"methods":methods,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
             "guardedRecovery":provider.supports_guarded_recovery(),
@@ -162,7 +166,9 @@ impl Runner {
         if method == "shutdown" {
             return Ok(Value::Null);
         }
-        if !METHODS.contains(&method) {
+        if !METHODS.contains(&method)
+            && !(method == "getSessionTurn" && config.provider == Provider::ChatGpt)
+        {
             return Err(RpcError::Unsupported);
         }
         if method == "init" {
@@ -195,6 +201,11 @@ impl Runner {
                 Err(RpcError::Missing) => Ok(Value::Null),
                 result => result,
             },
+            "getSessionTurn" => {
+                let id = session_id(params)?;
+                let turn = sessions.exact_turn(config, id).await?;
+                Ok(json!({"id": id, "harness": config.provider.name(), "nativeLastTurn": turn}))
+            }
             "getSessionMessages" => {
                 if params
                     .get("limit")

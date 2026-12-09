@@ -125,6 +125,20 @@ pub async fn call(
             .get("deliveryModes")
             .cloned()
             .unwrap_or(Value::Null);
+        if value["harness"] == "chatgpt"
+            && adapter.capabilities()["methods"]
+                .as_array()
+                .is_some_and(|methods| methods.iter().any(|method| method == "getSessionTurn"))
+            && let Ok(address) = serde_json::from_value::<SessionAddress>(value["address"].clone())
+        {
+            use herder::application::scoped_stop::wait_automation::NativeTurnReader;
+            let adapter = Arc::clone(adapter);
+            if let Ok(Ok(turn)) =
+                tokio::task::spawn_blocking(move || adapter.current_turn(&address)).await
+            {
+                value["native_turn"] = json!(turn);
+            }
+        }
     }
     result
 }

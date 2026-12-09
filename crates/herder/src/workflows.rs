@@ -4111,6 +4111,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chatgpt_completion_review_saves_inert_and_plans_one_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let name = "chatgpt-completion-review-v1";
+        let source = include_str!("../../../deploy/workflows/chatgpt-completion-review.ts");
+        for _ in 0..2 {
+            let result = application
+                .call(
+                    &principal(),
+                    catalog::Request::Workflow(catalog::Workflow::Save {
+                        name: name.into(),
+                        source: source.into(),
+                        instance_ref: None,
+                        triggers: None,
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_ne!(result.is_error, Some(true), "{result:?}");
+        }
+        let definition = application.workflows.get(name).unwrap().unwrap();
+        assert_eq!(definition.source, source);
+        assert!(definition.triggers.is_none());
+        assert!(application.jobs.list().unwrap().is_empty());
+        let job = application
+            .start_run(
+                name.into(),
+                definition.source,
+                json!({"action":"plan", "reviewer_session_ref":"reviewer", "reviews":[{
+                    "thread":{"session_ref":"older", "native_session_id":"chatgpt::old"},
+                    "status":"active", "turn_id":"old-input",
+                    "handoff":{"resolved":true,"turn_id":"new-input",
+                        "thread":{"session_ref":"current","native_session_id":"chatgpt::new"}}
+                }]}),
+            )
+            .unwrap();
+        let finished = terminal(&application, &job.id).await;
+        assert_eq!(finished.state, JobState::Completed, "{finished:?}");
+        let result = finished.result.unwrap();
+        assert_eq!(result["status"], "ready");
+        assert_eq!(result["calls"].as_array().unwrap().len(), 1);
+        assert_eq!(result["calls"][0]["arguments"]["kind"], json!({
+            "kind":"session", "session_ref":"current", "expected_running_turn_id":"new-input"
+        }));
+    }
+
+    #[tokio::test]
     async fn run_args_and_trigger_events_reach_main() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();

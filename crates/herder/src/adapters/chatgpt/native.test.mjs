@@ -49,13 +49,44 @@ async function fixture(t, id = null) {
     document.addEventListener('input', e => { if (e.target.matches('textarea')) inputs++; });
     document.querySelector('form').onsubmit = e => { e.preventDefault(); clicks++; };
   });
-  const operations = {activity: read, read, recovery: read, cancel, download};
+  const operations = {activity: read, read, recovery: read, turn: read, cancel, download};
   const call = (op, args = {}) => page.evaluate(
     '(' + native + ')(' + (operations[op] || composer) + ',' +
     JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ')'
   );
   return {page, call};
 }
+
+test('exact completion keeps the input ID and never treats idle as a final answer', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    const fetchConversation = window.fetch;
+    window.fetch = path => {
+      if (new URL(path, location.origin).pathname === '/backend-api/conversations') throw Error('unexpected chat list');
+      return fetchConversation(path);
+    };
+  });
+  const observe = async () => (await call('turn')).value;
+  assert.deepEqual(await observe(), {id: 'old', turn: null});
+
+  await page.evaluate(() => { chats.old.is_generating = true; });
+  assert.deepEqual(await observe(), {id: 'old', turn: {turnId: 'old-user', status: 'running'}});
+  await page.evaluate(() => {
+    chats.old.messages.push({id: 'reply', author: {role: 'assistant'}, channel: 'commentary',
+      status: 'finished_successfully', end_turn: true});
+    chats.old.is_generating = false;
+  });
+  assert.deepEqual(await observe(), {id: 'old', turn: null});
+
+  await page.evaluate(() => { chats.old.messages[1].channel = 'final'; });
+  assert.deepEqual(await observe(), {id: 'old', turn: {turnId: 'old-user', status: 'completed'}});
+  await page.evaluate(() => { chats.old.messages[1].status = 'failed'; });
+  assert.deepEqual(await observe(), {id: 'old', turn: {turnId: 'old-user', status: 'failed'}});
+  await page.evaluate(() => {
+    chats.old.messages.push({id: 'newer-input', author: {role: 'user'}});
+  });
+  assert.deepEqual(await observe(), {id: 'old', turn: null});
+});
 
 test('pending attachments preserve an empty draft and block navigation, input and click', async t => {
   const {page, call} = await fixture(t);

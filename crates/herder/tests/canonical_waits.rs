@@ -466,6 +466,7 @@ impl Owner {
             request_key: key.into(),
             rule: catalog::AutomationRule::SessionCompletion {
                 dependencies: refs,
+                expected_running_turn_id: None,
                 wake_message: "inspect completed turns".into(),
             },
         }
@@ -623,6 +624,44 @@ async fn cross_owner_wait_captures_exact_turn_and_idle_or_another_turn_never_com
         "failed"
     );
     assert_eq!(parent.native.submits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn reviewed_wait_arms_only_the_expected_running_turn_and_wakes_once() {
+    let reviewer = Owner::new("reviewer");
+    let chat = Owner::new("chat");
+    let routes = registry(&[&reviewer, &chat]);
+    let app = reviewer.app(routes.clone());
+    let rule = |turn: &str| {
+        serde_json::from_value(serde_json::json!({
+            "action": "create", "session_ref": reviewer.session, "request_key": "reviewed-chat-turn",
+            "rule": {"kind": "session_completion", "dependencies": [chat.session],
+                     "expected_running_turn_id": turn, "wake_message": "review exact completed turn"}
+        }))
+        .unwrap()
+    };
+    chat.native.set("turn-chat", NativeTurnStatus::Completed);
+    assert_eq!(call(&app, rule("turn-chat")).await["code"], "expected_running_turn_changed");
+    chat.native.set("turn-chat", NativeTurnStatus::Running);
+    assert_eq!(call(&app, rule("stale-review-turn")).await["code"], "expected_running_turn_changed");
+    let request = rule("turn-chat");
+    let armed = call(&app, request.clone()).await;
+    assert_eq!(armed["status"], "armed", "{armed}");
+    let id = reference(&armed);
+    *chat.native.turn.lock().unwrap() = None;
+    app.reconcile_registered(&identity()).await;
+    chat.native.set("different-turn", NativeTurnStatus::Completed);
+    app.reconcile_registered(&identity()).await;
+    assert_eq!(reviewer.native.submits.load(Ordering::SeqCst), 0);
+
+    chat.native.set("turn-chat", NativeTurnStatus::Completed);
+    let restarted = reviewer.app(routes);
+    assert_eq!(reference(&call(&restarted, request).await), id);
+    let caller = identity();
+    let _ = tokio::join!(app.reconcile_registered(&caller), restarted.reconcile_registered(&caller));
+    restarted.reconcile_registered(&identity()).await;
+    assert_eq!(get(&restarted, &id).await["status"], "confirmed");
+    assert_eq!(reviewer.native.submits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

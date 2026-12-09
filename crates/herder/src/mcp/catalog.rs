@@ -1866,6 +1866,9 @@ pub enum WaitKind {
     },
     Session {
         session_ref: String,
+        /// When set, arm only if this exact native turn is running; wake only on its successful completion.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_running_turn_id: Option<String>,
     },
     Timer {
         delay_ms: u64,
@@ -1963,6 +1966,9 @@ pub enum AutomationRule {
     /// Capture and wait for the exact current native turn of each canonical session.
     SessionCompletion {
         dependencies: Vec<String>,
+        /// Applies only to a single dependency. Without it, existing terminal-turn waits behave as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_running_turn_id: Option<String>,
         wake_message: String,
     },
     Schedule {

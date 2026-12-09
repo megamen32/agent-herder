@@ -1,7 +1,7 @@
   if (provider === "chatgpt") {
     if (op === "account") return chatGptAccount();
     const run = (action, args = params) => {
-      const read = ["list", "read", "activity", "recovery"].includes(action);
+      const read = ["list", "read", "activity", "recovery", "turn"].includes(action);
       const handler = read ? readChatGpt
         : action === "cancel" ? cancelChatGptTurn
         : action === "download" ? downloadChatGptFile
@@ -29,7 +29,7 @@
       }
       return { status: "unknown" };
     }
-    if (["list", "read", "activity", "recovery", "cancel", "download",
+    if (["list", "read", "activity", "recovery", "turn", "cancel", "download",
       "opened", "open", "baseline", "fill", "click", "receipt"].includes(op)) {
       return run(op);
     }

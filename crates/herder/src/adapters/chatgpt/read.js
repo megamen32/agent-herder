@@ -1,4 +1,4 @@
-async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail}) {
+async function readChatGpt(request, {list, activity, conversation, newestFirst, messageText, validId, publicMessage, readFailedBoundary, filesOf, sameAccount, fail, exact, surface, nativeActivity}) {
   if (request.op === 'list') {
     const ids = new Set();
     const size = Math.min(100, request.limit);
@@ -16,6 +16,30 @@ async function readChatGpt(request, {list, activity, conversation, newestFirst, 
   const id = request.id;
   if (request.op === 'activity') {
     return {id, activity: await activity(id)};
+  }
+  if (request.op === 'turn') {
+    const data = await conversation(id, 2, true);
+    if (!Array.isArray(data.messages) && !data.current_node) return {id, turn: null};
+    let reply;
+    let input;
+    for (const message of newestFirst(data)) {
+      if (!publicMessage(message)) continue;
+      if (message.author.role === 'user') {
+        input = message;
+        break;
+      }
+      reply ??= message;
+    }
+    if (!await sameAccount()) fail('account');
+    const busy = nativeActivity(data) === 'busy' || reply?.status === 'in_progress' || (exact(id) && surface().busy);
+    let terminal = null;
+    if (reply?.status === 'failed' || reply?.status === 'cancelled') terminal = reply.status;
+    if (reply?.status === 'finished_successfully' && reply.end_turn === true &&
+        (!reply.channel || reply.channel === 'final')) terminal = 'completed';
+    // The latest native user input stays fixed when the assistant node appears.
+    // Busy plus an already-final reply may be a newer input still being persisted.
+    const status = busy ? (terminal ? null : 'running') : terminal;
+    return {id, turn: input && status ? {turnId: input.id, status} : null};
   }
   if (request.op === 'recovery') {
     const result = await readFailedBoundary(id);

@@ -448,6 +448,29 @@ impl Sessions {
         }
     }
 
+    pub(super) async fn exact_turn(&mut self, config: &Config, id: &str) -> Result<Value, RpcError> {
+        let draft;
+        let remote = match config.provider.parse_id(id)? {
+            SessionId::Remote(remote) => remote,
+            SessionId::Draft(key) => {
+                draft = self.drafts.get(&key).map_err(stored_error)?;
+                let Some(remote) = draft.remote_id.as_deref() else {
+                    return Ok(Value::Null);
+                };
+                remote
+            }
+        };
+        if let Some((route, page)) = &mut self.writer
+            && route == remote
+        {
+            match page.exact_turn(remote).await {
+                Err(RpcError::Unavailable) => self.release_writer().await,
+                result => return result,
+            }
+        }
+        self.anchor.exact_turn(remote).await
+    }
+
     async fn messages_for_remote(
         &mut self,
         remote: &str,

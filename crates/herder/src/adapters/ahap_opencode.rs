@@ -549,6 +549,10 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
         if !self.matches(target) {
             return Err(ReadError("wrong instance".into()));
         }
+        if self.policy.harness == "chatgpt" && self.client.supports("getSessionTurn") {
+            let session = self.raw_call("getSessionTurn", json!({"id":target.native_session_id}))?;
+            return Ok(exact_native_turn(&session, &target.native_session_id, "chatgpt"));
+        }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
         if !exact_native_session(&session, &target.native_session_id, &self.policy.harness) {
             return Ok(None);
@@ -581,6 +585,9 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
     {
         if !self.matches(target) || !valid_native_id(turn_id) {
             return Ok(None);
+        }
+        if self.policy.harness == "chatgpt" && self.client.supports("getSessionTurn") {
+            return self.current_turn(target).map(|turn| turn.filter(|t| t.turn_id == turn_id));
         }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
         Ok(

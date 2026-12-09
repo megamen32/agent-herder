@@ -269,6 +269,13 @@ impl Page {
         }
     }
 
+    pub(super) async fn exact_turn(&mut self, id: &str) -> Result<Value, RpcError> {
+        match self {
+            Self::ChatGpt(page) => Ok(page.exact_turn(id).await?),
+            Self::Zai(_) => Err(RpcError::Unsupported),
+        }
+    }
+
     pub(super) async fn recovery_boundary(&mut self, id: &str) -> Result<Value, RpcError> {
         match self {
             Self::ChatGpt(page) => page

@@ -47,7 +47,7 @@ fn check_id(id: &str) -> Result<(), ChatGptReadError> {
 impl ChatGptReader {
     async fn native(&mut self, op: &str, mut args: Value) -> Result<Value, ChatGptReadError> {
         let operation = match op {
-            "list" | "read" | "activity" | "recovery" => READ,
+            "list" | "read" | "activity" | "recovery" | "turn" => READ,
             "cancel" => CANCEL,
             "download" => DOWNLOAD,
             _ => COMPOSER,
@@ -145,6 +145,24 @@ impl ChatGptReader {
             Some("idle") => Ok(BrowserActivity::Idle),
             Some("busy") => Ok(BrowserActivity::Busy),
             Some("unknown") => Ok(BrowserActivity::Unknown),
+            _ => Err(ChatGptReadError::InvalidResponse),
+        }
+    }
+
+    pub(crate) async fn exact_turn(&mut self, id: &str) -> Result<Value, ChatGptReadError> {
+        check_id(id)?;
+        let value = self.native("turn", json!({"id": id})).await?;
+        if value["id"].as_str() != Some(id) {
+            return Err(ChatGptReadError::InvalidResponse);
+        }
+        match value.get("turn") {
+            Some(turn) if turn.is_null() => Ok(Value::Null),
+            Some(turn)
+                if turn["turnId"].as_str().is_some_and(native_id)
+                    && matches!(turn["status"].as_str(), Some("running" | "completed" | "failed" | "cancelled")) =>
+            {
+                Ok(turn.clone())
+            }
             _ => Err(ChatGptReadError::InvalidResponse),
         }
     }

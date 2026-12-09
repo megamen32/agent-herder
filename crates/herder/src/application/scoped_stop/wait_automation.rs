@@ -551,10 +551,16 @@ impl WaitAutomationApplication {
             catalog::AutomationRule::Timer { wake_message, .. } => wake_message,
             catalog::AutomationRule::SessionCompletion {
                 dependencies,
+                expected_running_turn_id,
                 wake_message,
             } => {
                 if dependencies.is_empty() || dependencies.len() > 32 {
                     return Err("invalid_dependencies");
+                }
+                if expected_running_turn_id.as_ref().is_some_and(|id| {
+                    dependencies.len() != 1 || !wait_sources::valid_id(id)
+                }) {
+                    return Err("invalid_expected_running_turn");
                 }
                 let mut unique = HashSet::new();
                 if dependencies
@@ -809,7 +815,9 @@ impl WaitAutomationApplication {
         };
         let mut dependencies = Vec::new();
         if let catalog::AutomationRule::SessionCompletion {
-            dependencies: refs, ..
+            dependencies: refs,
+            expected_running_turn_id,
+            ..
         } = &original
         {
             for reference in refs {
@@ -817,12 +825,15 @@ impl WaitAutomationApplication {
                     .registry
                     .by_session(identity, &SessionRef(reference.clone()))?;
                 let mut proof = source.capture(identity, &SessionRef(reference.clone()), false)?;
-                proof.native_turn = Some(
-                    source
-                        .turn(&proof)
-                        .await?
-                        .ok_or("completion_identity_unavailable")?,
-                );
+                let observed = source.turn(&proof).await?;
+                if expected_running_turn_id.as_ref().is_some_and(|expected| {
+                    observed.as_ref().is_none_or(|turn| {
+                        &turn.turn_id != expected || turn.status != NativeTurnStatus::Running
+                    })
+                }) {
+                    return Err("expected_running_turn_changed");
+                }
+                proof.native_turn = Some(observed.ok_or("completion_identity_unavailable")?);
                 dependencies.push(proof);
             }
         }
@@ -1077,6 +1088,16 @@ impl WaitAutomationApplication {
                             .is_some_and(|p| p.turn_id == turn.turn_id) =>
                     {
                         if turn.status.terminal() {
+                            if matches!(
+                                &rule.rule,
+                                catalog::AutomationRule::SessionCompletion {
+                                    expected_running_turn_id: Some(_), ..
+                                }
+                            ) && turn.status != NativeTurnStatus::Completed
+                            {
+                                state.cancel("expected_turn_not_completed");
+                                break;
+                            }
                             state
                                 .completed_dependencies
                                 .insert(proof.session_ref.clone(), turn);
@@ -1088,7 +1109,9 @@ impl WaitAutomationApplication {
                     Err(code) => detail = Some(code.into()),
                 }
             }
-            state.detail = detail;
+            if !state.wake_cancelled {
+                state.detail = detail;
+            }
             if !self.state_cas(rule, revision, &state)? {
                 return self.snapshot(rule);
             }
@@ -1356,13 +1379,16 @@ impl WaitAutomationApplication {
             ) if a == b => wake_message,
             (
                 catalog::AutomationRule::SessionCompletion {
-                    dependencies: a, ..
+                    dependencies: a,
+                    expected_running_turn_id: expected_a,
+                    ..
                 },
                 catalog::AutomationRule::SessionCompletion {
                     dependencies: b,
+                    expected_running_turn_id: expected_b,
                     wake_message,
                 },
-            ) if a == b => wake_message,
+            ) if a == b && expected_a == expected_b => wake_message,
             _ => return Err("wait_trigger_immutable"),
         };
         let Some(_wake) = wake_lock(&self.authority, reference)? else {
