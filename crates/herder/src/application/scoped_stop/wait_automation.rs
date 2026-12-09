@@ -1868,8 +1868,7 @@ impl CronSchedule {
         )
         .ok_or("invalid_timer")?;
         let mut candidate = start
-            .with_minute(0)
-            .and_then(|t| t.with_second(0))
+            .with_second(0)
             .and_then(|t| t.with_nanosecond(0))
             .ok_or("invalid_timer")?;
         if candidate <= start {
