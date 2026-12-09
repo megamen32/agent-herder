@@ -1221,7 +1221,9 @@ fn trusted_codex_owner_steers_only_the_exact_active_turn() {
     assert!(f.root.join("sent").exists(), "{created}");
     let session: String = Connection::open(&f.db)
         .unwrap()
-        .query_row("SELECT session_ref FROM session_bindings", [], |row| row.get(0))
+        .query_row("SELECT session_ref FROM session_bindings", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     fs::write(f.root.join("active-fixture"), "").unwrap();
     let mut steer = |key, turn| {
@@ -4302,6 +4304,79 @@ assert (resource_dir/'owner.json').read_bytes()==preserved_owner
     let trace = fs::read_to_string(native.root.join("resource-native-trace")).unwrap();
     assert!(trace.lines().count() >= 3);
     assert!(trace.lines().all(|line| line == "initialize"), "{trace}");
+}
+
+#[test]
+fn shared_database_workflow_wait_routes_to_the_run_owner() {
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let (_server, open_code, _) = start_opencode_fixture(&fixture);
+    stop_opencode_fixture_owner(open_code);
+    let codex_path = fixture.root.join("codex.json");
+    let mut codex = codex_fixture_profile(&fixture, "workflow-fixture");
+    codex["owner"]["principal"] = json!("owner");
+    fs::write(&codex_path, codex.to_string()).unwrap();
+    fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut owner = FixtureChild(
+        Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .arg("--trusted-owner-profile")
+            .arg(&fixture.profile)
+            .arg("--trusted-owner-profile")
+            .arg(&codex_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let saved = call_opencode_fixture(
+        &mut owner.0,
+        "workflow_save",
+        json!({
+            "instance_ref":"codex-test", "name":"fixture", "source":"export default async function main() { return 'done'; }"
+        }),
+    );
+    assert_eq!(saved["workflow"]["name"], "fixture", "{saved}");
+    for (instance, other) in [
+        ("codex-test", "native-opencode"),
+        ("native-opencode", "codex-test"),
+    ] {
+        let run = call_opencode_fixture(
+            &mut owner.0,
+            "workflow_run",
+            json!({
+                "instance_ref":instance, "name":"fixture", "args":{"instance":instance}
+            }),
+        );
+        let id = run["run_id"].as_str().unwrap_or_else(|| panic!("{run}"));
+        let foreign = call_opencode_fixture(
+            &mut owner.0,
+            "workflow_status",
+            json!({
+                "instance_ref":other, "run_id":id
+            }),
+        );
+        assert_eq!(foreign["code"], "workflow_run_not_found", "{foreign}");
+        let reply = call_opencode_fixture(
+            &mut owner.0,
+            "wait_await",
+            json!({
+                "target":{"kind":"workflow_run","run_id":id}, "timeout_ms":5000
+            }),
+        );
+        assert_eq!(reply["status"], "ended", "{reply}");
+        assert_eq!(reply["run_id"], id);
+        assert_eq!(reply["run_state"], "completed", "{reply}");
+    }
+    let unknown = call_opencode_fixture(
+        &mut owner.0,
+        "wait_await",
+        json!({
+            "target":{"kind":"workflow_run","run_id":"missing"}, "timeout_ms":500
+        }),
+    );
+    assert_eq!(unknown["code"], "instance_or_session_required", "{unknown}");
+    stop_opencode_fixture_owner(owner);
 }
 
 #[test]

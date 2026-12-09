@@ -221,6 +221,13 @@ impl WorkflowRepository {
                 "workflow name is reserved for built-in definitions",
             ));
         }
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("workflows.lock"))?;
+        guard.lock()?;
         let mut file = self.read()?;
         if let Some(existing) = file
             .workflows
@@ -263,7 +270,7 @@ impl WorkflowRepository {
     }
 
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
-        let temporary = self.path.with_extension("tmp");
+        let temporary = self.path.with_extension("workflows.tmp");
         let mut output = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -1624,15 +1631,20 @@ impl WorkflowApplication {
 
     /// Both the workflow engine and the owner's wait tools open this store.
     pub fn open_jobs(database: &Path) -> io::Result<JobRegistry> {
-        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), |job| {
-            signed_finding(job)
-        })
+        Self::open_job_store(Self::workflow_jobs_path(database))
+    }
+
+    pub fn open_job_store(path: PathBuf) -> io::Result<JobRegistry> {
+        JobRegistry::open_with_queued(path, signed_finding)
     }
 
     pub fn open(database: &Path) -> io::Result<Self> {
+        Self::open_with_jobs(database, Arc::new(Self::open_jobs(database)?))
+    }
+
+    pub fn open_with_jobs(database: &Path, jobs: Arc<JobRegistry>) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
-        let jobs = Arc::new(Self::open_jobs(database)?);
         Ok(Self {
             workflows,
             blocks,
@@ -2040,18 +2052,30 @@ impl WorkflowApplication {
                 } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
                     self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
-                    if self.inflight.lock().expect("workflow dispatch state is not poisoned")
-                        .contains_key(&format!("{}:{}", job.id, call.key)) {
+                    if self
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned")
+                        .contains_key(&format!("{}:{}", job.id, call.key))
+                    {
                         continue;
                     }
-                    let Some(native_session_id) = reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
+                    let Some(native_session_id) =
+                        reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
                     else {
                         continue;
                     };
                     self.poll_local(&job.id, source, &journal, call, dispatch, native_session_id);
                 } else if let Some(host) = &self.host {
                     if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
-                        self.fail_ask_with_retry(&job.id, source, &journal, call, "workflow dispatch attempt limit reached", false);
+                        self.fail_ask_with_retry(
+                            &job.id,
+                            source,
+                            &journal,
+                            call,
+                            "workflow dispatch attempt limit reached",
+                            false,
+                        );
                         continue;
                     }
                     if dispatch["create_check_at"]
@@ -2309,7 +2333,12 @@ impl WorkflowApplication {
             if let Some(result) = result {
                 job.result = Some(result);
             }
-            for key in ["github", "worktree_identity", "repair_worker", "stable_ask_keys"] {
+            for key in [
+                "github",
+                "worktree_identity",
+                "repair_worker",
+                "stable_ask_keys",
+            ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
                 }
@@ -3156,7 +3185,8 @@ impl WorkflowApplication {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    result["dispatch"][&call.key]["create_check_at"] =
+                        json!(unix_ms().saturating_add(5_000));
                 }
             });
         };
@@ -3413,7 +3443,8 @@ impl WorkflowApplication {
             fail("deliver unsupported");
             return;
         };
-        if !mutating && result.is_error == Some(true)
+        if !mutating
+            && result.is_error == Some(true)
             && result.structured_content.as_ref().is_some_and(|content| {
                 content["code"] == "scope_busy" && content["effect"] == "none"
             })
@@ -3427,7 +3458,12 @@ impl WorkflowApplication {
             return;
         }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
-            if mutating && result.structured_content.as_ref().is_some_and(|value| value["effect"] == "none") {
+            if mutating
+                && result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|value| value["effect"] == "none")
+            {
                 self.confirm_repair_worker(&id, &call.key);
             }
             fail(&format!(
@@ -3606,7 +3642,9 @@ impl WorkflowApplication {
                     return;
                 };
                 let previous = call.args["continue_key"].as_str();
-                let attempts = result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0);
+                let attempts = result["dispatch"][&call.key]["attempts"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if attempts >= 5 {
                     return;
                 }
@@ -4858,13 +4896,11 @@ impl ApplicationPort for WorkflowApplication {
                 catalog::Request::Workflow(catalog::Workflow::Status {
                     instance_ref: _,
                     run_id,
-                }) => self
-                    .jobs
-                    .get(&run_id)
-                    .ok()
-                    .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": job})))
-                    .or(Some(Self::error("workflow_run_not_found"))),
+                }) => Some(match self.jobs.get(&run_id) {
+                    Ok(Some(job)) => CallToolResult::structured(json!({"run": job})),
+                    Ok(None) => Self::error("workflow_run_not_found"),
+                    Err(_) => Self::error("workflow_store_unavailable"),
+                }),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => self
                     .jobs
                     .cancel(&run_id)
@@ -5359,6 +5395,71 @@ mod tests {
     }
 
     #[test]
+    fn workflow_save_serializes_independent_repository_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.workflows.json");
+        let lock = fs::File::create(path.with_extension("workflows.lock")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (saved, finished) = std::sync::mpsc::channel();
+            for name in ["first", "second"] {
+                let repository = WorkflowRepository::open(&path).unwrap();
+                let saved = saved.clone();
+                scope.spawn(move || {
+                    let result = repository.save(WorkflowDefinition {
+                        name: name.into(),
+                        source: "export default async function main() {}".into(),
+                        triggers: None,
+                        builtin: false,
+                    });
+                    saved.send(result).unwrap();
+                });
+            }
+            let while_locked = finished.recv_timeout(std::time::Duration::from_secs(2));
+            lock.unlock().unwrap();
+            assert!(matches!(
+                while_locked,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            for _ in 0..2 {
+                finished.recv().unwrap().unwrap();
+            }
+        });
+        let repository = WorkflowRepository::open(path).unwrap();
+        assert!(repository.get("first").unwrap().is_some());
+        assert!(repository.get("second").unwrap().is_some());
+    }
+
+    #[test]
+    fn workflow_tick_and_wait_use_the_selected_job_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let first = WorkflowApplication::open(&database).unwrap();
+        let second_jobs = Arc::new(
+            WorkflowApplication::open_job_store(
+                directory.path().join("owner.workflow-jobs.other.json"),
+            )
+            .unwrap(),
+        );
+        let second = WorkflowApplication::open_with_jobs(&database, second_jobs.clone()).unwrap();
+        let job = second_jobs.start("workflow", "second-owner", None).unwrap();
+        second_jobs
+            .update(&job.id, |record| record.state = JobState::Cancelling)
+            .unwrap();
+        first.tick();
+        assert_eq!(
+            second_jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        assert!(first.jobs.get(&job.id).unwrap().is_none());
+        second.tick();
+        assert_eq!(
+            second_jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+    }
+
+    #[test]
     fn workflow_registry_path_is_shared_with_workflow_engine() {
         let database = Path::new("/var/lib/herder/owner.db");
         assert_eq!(
@@ -5600,14 +5701,24 @@ mod tests {
     fn dispatch_attempts_are_persisted_before_send_and_stop_after_five() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application.jobs.start("workflow", "dispatch-attempt-test", None).unwrap();
-        let call = PendingCall { key: "0:agent.ask".into(), kind: "agent.ask".into(), args: json!({}) };
+        let job = application
+            .jobs
+            .start("workflow", "dispatch-attempt-test", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
         let slot = json!(["instance", "model"]);
         assert!(!application.record_dispatch_attempt(&job.id, &call, slot.clone()));
-        application.jobs.update(&job.id, |job| {
-            job.state = JobState::Waiting;
-            job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
-        }).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+            })
+            .unwrap();
         for _ in 0..5 {
             assert!(application.record_dispatch_attempt(&job.id, &call, slot.clone()));
         }
@@ -6390,17 +6501,13 @@ mod tests {
                 kind: "agent.ask".into(),
                 args: json!({"prompt":"fixture","mutating":true}),
             };
-            app.jobs.update(&job.id, |job| {
-                job.result = Some(json!({"pending": [&call], "dispatch": {}}));
-            }).unwrap();
-            app.dispatch_agent(
-                job.id.clone(),
-                String::new(),
-                Journal::new(),
-                call,
-                host,
-            )
-            .await;
+            app.jobs
+                .update(&job.id, |job| {
+                    job.result = Some(json!({"pending": [&call], "dispatch": {}}));
+                })
+                .unwrap();
+            app.dispatch_agent(job.id.clone(), String::new(), Journal::new(), call, host)
+                .await;
             let stopped = app.jobs.get(&job.id).unwrap().unwrap();
             assert_eq!(stopped.state, JobState::Cancelling, "delivered={delivered}");
             assert_eq!(

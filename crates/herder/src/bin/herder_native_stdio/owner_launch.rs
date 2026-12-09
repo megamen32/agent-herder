@@ -571,7 +571,7 @@ struct OwnerNativeReader {
 }
 
 pub(super) fn open_workflow_host(
-    database: &std::path::Path,
+    (database, jobs): (&std::path::Path, Arc<JobRegistry>),
     identity: ConnectionIdentity,
     (create, deliver): (Arc<dyn ApplicationPort>, Arc<dyn ApplicationPort>),
     create_resolver: Arc<dyn WorkflowCreateResolver>,
@@ -579,8 +579,8 @@ pub(super) fn open_workflow_host(
     instance_ref: &str,
     workspace: &std::path::Path,
 ) -> std::io::Result<Arc<WorkflowApplication>> {
-    Ok(Arc::new(WorkflowApplication::open(database)?.with_host(
-        WorkflowHost {
+    Ok(Arc::new(
+        WorkflowApplication::open_with_jobs(database, jobs)?.with_host(WorkflowHost {
             identity,
             create,
             create_resolver: Some(create_resolver),
@@ -591,8 +591,8 @@ pub(super) fn open_workflow_host(
             instance_ref: instance_ref.to_owned(),
             cwd: workspace.to_string_lossy().into_owned(),
             reads: std::sync::OnceLock::new(),
-        },
-    )))
+        }),
+    ))
 }
 
 struct CodexWorkflowReader {
@@ -1445,7 +1445,9 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_job_store(
+        opened.workflow_jobs_path,
+    )?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1455,7 +1457,7 @@ fn build_owner(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs))
+        .with_workflow_jobs(Some(workflow_jobs.clone()))
         .with_recovery_handoff(handoff, control.clone()),
     );
     let autopilot = opened
@@ -1512,7 +1514,7 @@ fn build_owner(
         })
         .transpose()?;
     let workflows = open_workflow_host(
-        &policy.db,
+        (&policy.db, workflow_jobs),
         identity.clone(),
         (create.clone(), deliver.clone()),
         Arc::new(ScopedCreateResolver::new(

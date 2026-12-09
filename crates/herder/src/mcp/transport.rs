@@ -156,6 +156,8 @@ struct OwnerIsolation {
     waiters: Arc<Semaphore>,
     create_preflights: Arc<Semaphore>,
     registry_reads: Arc<Semaphore>,
+    workflow_saves: Arc<Semaphore>,
+    workflow_controls: Arc<Semaphore>,
     stop_holds: Arc<Semaphore>,
     queued_creates: Mutex<HashMap<String, (String, String)>>,
 }
@@ -421,6 +423,8 @@ impl NativeServer {
             waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
             create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
             registry_reads: Arc::new(Semaphore::new(2)),
+            workflow_saves: Arc::new(Semaphore::new(1)),
+            workflow_controls: Arc::new(Semaphore::new(4)),
             stop_holds: Arc::new(Semaphore::new(1)),
             queued_creates: Mutex::default(),
         }));
@@ -469,6 +473,8 @@ impl NativeServer {
         };
         let limit = Duration::from_millis(await_turn::timeout_ms(timeout_ms));
         let begun = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut last = Value::Null;
         let mut progress = Progress {
             started_ms: clock(),
             saw_running: false,
@@ -478,7 +484,17 @@ impl NativeServer {
                 request: await_turn::probe(target),
                 access: catalog::Access::Read,
             };
-            let read = self.call_application(application, probe).await;
+            let read = tokio::select! {
+                _ = &mut cancelled => {
+                    return CallToolResult::structured_error(json!({"code":"cancelled","effect":"none"}));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return CallToolResult::structured(await_turn::timed_out(
+                        target, begun.elapsed().as_millis() as u64, &last,
+                    ));
+                }
+                read = self.call_application(application, probe) => read,
+            };
             let (content, is_error) = match read {
                 Some(result) => (
                     result.structured_content.unwrap_or(Value::Null),
@@ -493,7 +509,7 @@ impl NativeServer {
                 Verdict::Done(outcome) => return CallToolResult::structured(outcome),
                 Verdict::Pending(next) => progress = next,
             }
-            let last = content;
+            last = content;
             let left = limit.saturating_sub(begun.elapsed());
             if left.is_zero() {
                 return CallToolResult::structured(await_turn::timed_out(
@@ -548,18 +564,48 @@ impl NativeServer {
             ) | catalog::Request::JobGet(_)
                 | catalog::Request::JobList(_)
         ) {
+            let save = matches!(
+                &request.request,
+                catalog::Request::Workflow(catalog::Workflow::Save { .. })
+            );
+            let (slots, busy) = if save {
+                (&isolation.workflow_saves, "workflow_save_busy")
+            } else {
+                (&isolation.workflow_controls, "workflow_control_busy")
+            };
+            let Ok(permit) = slots.clone().try_acquire_owned() else {
+                return Some(CallToolResult::structured_error(
+                    json!({"code":busy,"effect":"none"}),
+                ));
+            };
+            let read = request.access == catalog::Access::Read;
+            let timeout = if read {
+                isolation.read_timeout
+            } else {
+                isolation.mutation_timeout
+            };
             let application = application.clone();
             let identity = self.identity.clone();
             let runtime = tokio::runtime::Handle::current();
-            return tokio::task::spawn_blocking(move || {
+            let mut task = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
                 runtime.block_on(application.call(&identity, request.request))
-            })
-            .await
-            .unwrap_or_else(|_| {
-                Some(CallToolResult::structured_error(
-                    json!({"code":"owner_worker_unavailable","effect":"unknown"}),
-                ))
             });
+            let code = match tokio::time::timeout(timeout, &mut task).await {
+                Ok(Ok(result)) => return result,
+                Ok(Err(_)) => "owner_worker_unavailable",
+                Err(_) => {
+                    task.abort(); // Already running workers keep their permits until they exit.
+                    if read {
+                        "owner_read_timeout"
+                    } else {
+                        "owner_response_timeout"
+                    }
+                }
+            };
+            return Some(CallToolResult::structured_error(
+                json!({"code":code,"effect":if read { "none" } else { "unknown" }}),
+            ));
         }
         if matches!(
             &request.request,
@@ -1152,6 +1198,8 @@ mod wire_tests {
             waiters: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
             create_preflights: Arc::new(Semaphore::new(DEFAULT_OWNER_REQUEST_LIMIT)),
             registry_reads: Arc::new(Semaphore::new(2)),
+            workflow_saves: Arc::new(Semaphore::new(1)),
+            workflow_controls: Arc::new(Semaphore::new(4)),
             stop_holds: Arc::new(Semaphore::new(1)),
             queued_creates: Mutex::default(),
         }));
@@ -1232,6 +1280,114 @@ mod wire_tests {
         }
     }
 
+    #[tokio::test]
+    async fn workflow_control_deadlines_and_save_backpressure() {
+        struct BlockedSave {
+            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            started: tokio::sync::Notify,
+        }
+        impl ApplicationPort for BlockedSave {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    if matches!(
+                        request,
+                        catalog::Request::Workflow(catalog::Workflow::Save { .. })
+                    ) {
+                        let release = self.release.lock().unwrap().take().unwrap();
+                        self.started.notify_one();
+                        let _ = release.recv_timeout(Duration::from_secs(3));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(200));
+                    }
+                    Some(CallToolResult::structured(json!({"completed":true})))
+                })
+            }
+        }
+        let (release, receiver) = std::sync::mpsc::channel();
+        let worker = Arc::new(BlockedSave {
+            release: Mutex::new(Some(receiver)),
+            started: tokio::sync::Notify::new(),
+        });
+        let app: Arc<dyn ApplicationPort> = worker.clone();
+        let mut server = NativeServer::with_application(Caller::Unknown, app.clone());
+        server.set_owner_request_limit(1);
+        let isolation = Arc::get_mut(server.isolation.as_mut().unwrap()).unwrap();
+        isolation.read_timeout = Duration::from_millis(20);
+        isolation.mutation_timeout = Duration::from_millis(100);
+        let save = || {
+            catalog::dispatch(
+                "workflow_save",
+                json!({"name":"fixture","source":"fixture"}),
+            )
+            .unwrap()
+        };
+        let status = || catalog::dispatch("workflow_status", json!({"run_id":"run"})).unwrap();
+        let first = server.call_application(&app, save());
+        let (first, started) = tokio::join!(
+            first,
+            tokio::time::timeout(Duration::from_secs(1), worker.started.notified())
+        );
+        started.unwrap();
+        let first = first.unwrap().structured_content.unwrap();
+        assert_eq!(first["code"], "owner_response_timeout");
+        assert_eq!(first["effect"], "unknown");
+        for (request, code, effect) in [
+            (save(), "workflow_save_busy", "none"),
+            (status(), "owner_read_timeout", "none"),
+        ] {
+            let result = server
+                .call_application(&app, request)
+                .await
+                .unwrap()
+                .structured_content
+                .unwrap();
+            assert_eq!(result["code"], code);
+            assert_eq!(result["effect"], effect);
+        }
+        let controls = &server.isolation.as_ref().unwrap().workflow_controls;
+        drop(release);
+        let _saturated = controls.acquire_many(4).await.unwrap();
+        let result = server.call_application(&app, status()).await.unwrap();
+        assert_eq!(
+            result.structured_content.unwrap()["code"],
+            "workflow_control_busy"
+        );
+    }
+    #[tokio::test]
+    async fn workflow_wait_deadline_includes_status_probe() {
+        let app: Arc<dyn ApplicationPort> = Arc::new(SlowApplication {
+            calls: AtomicUsize::new(0),
+        });
+        let server =
+            NativeServer::with_application(Caller::Unknown, app.clone()).with_owner_isolation();
+        let target = catalog::AwaitKind::WorkflowRun {
+            run_id: "run".into(),
+            instance_ref: None,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            server.await_target(&app, &target, Some(10), std::future::pending()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.structured_content.unwrap()["status"], "timeout");
+        let result = tokio::time::timeout(
+            Duration::from_millis(100),
+            server.await_target(
+                &app,
+                &target,
+                Some(1_000),
+                tokio::time::sleep(Duration::from_millis(10)),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.structured_content.unwrap()["code"], "cancelled");
+    }
     #[tokio::test]
     async fn mutation_deadline_keeps_node_slot_until_worker_finishes() {
         let concrete = Arc::new(SlowApplication {

@@ -222,7 +222,7 @@ impl MultiOwner {
 enum AwaitRoute {
     Instance(String),
     Session(String),
-    Workflow,
+    Workflow(String),
 }
 
 /// Where `wait action=await` must run: the owner of the awaited session or
@@ -244,9 +244,19 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
     }
     match target.get("kind").and_then(Value::as_str)? {
         "session" => text("session_ref").map(AwaitRoute::Session),
-        "workflow_run" => Some(AwaitRoute::Workflow),
+        "workflow_run" => text("run_id").map(AwaitRoute::Workflow),
         _ => None,
     }
+}
+
+fn unique_workflow_owner<T>(probes: impl IntoIterator<Item = (T, Option<bool>)>) -> Option<T> {
+    let mut owner = None;
+    for (binding, found) in probes {
+        if found? && owner.replace(binding).is_some() {
+            return None;
+        }
+    }
+    owner
 }
 
 fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
@@ -312,8 +322,74 @@ impl MultiOwner {
             let binding = match route {
                 AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
                 AwaitRoute::Session(session) => self.by_session(&session).ok(),
-                AwaitRoute::Workflow => {
-                    self.bindings.iter().find(|binding| binding.workflow_engine)
+                AwaitRoute::Workflow(run_id) => {
+                    use herder::mcp::await_turn;
+                    use std::time::Duration;
+                    let begun = tokio::time::Instant::now();
+                    let limit = Duration::from_millis(await_turn::timeout_ms(
+                        args.get("timeout_ms").and_then(Value::as_u64),
+                    ));
+                    let deadline = begun + limit;
+                    let status = CallToolRequestParams::new("workflow_status").with_arguments(
+                        serde_json::Map::from_iter([("run_id".into(), json!(run_id))]),
+                    );
+                    let probes = self
+                        .bindings
+                        .iter()
+                        .filter(|binding| binding.workflow_engine)
+                        .map(|binding| {
+                            let probe = binding.server.call_tool(status.clone(), ctx.clone());
+                            let expected_run_id = &run_id;
+                            async move {
+                                let found = match probe.await {
+                                    Ok(CallToolResponse::Complete(result)) => {
+                                        result.structured_content.and_then(|content| {
+                                            if result.is_error == Some(true) {
+                                                (content["code"] == "workflow_run_not_found")
+                                                    .then_some(false)
+                                            } else {
+                                                (content["run"]["id"].as_str()
+                                                    == Some(expected_run_id.as_str()))
+                                                .then_some(true)
+                                            }
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                (binding, found)
+                            }
+                        });
+                    let results = tokio::select! {
+                        _ = ctx.ct.cancelled() => return Ok(denied("cancelled")),
+                        results = tokio::time::timeout_at(deadline, futures_util::future::join_all(probes)) => results,
+                    };
+                    let Ok(results) = results else {
+                        return Ok(CallToolResult::structured(await_turn::timed_out(
+                            &herder::mcp::catalog::AwaitKind::WorkflowRun {
+                                run_id,
+                                instance_ref: None,
+                            },
+                            begun.elapsed().as_millis() as u64,
+                            &Value::Null,
+                        ))
+                        .into());
+                    };
+                    let Some(owner) = unique_workflow_owner(results) else {
+                        return Ok(CallToolResult::structured_error(json!({
+                            "code":"instance_or_session_required", "effect":"none",
+                            "message":"Cannot identify one workflow owner; pass target.instance_ref."
+                        })).into());
+                    };
+                    let mut request = request;
+                    if args.get("timeout_ms").is_none_or(Value::is_u64) {
+                        let mut args = args;
+                        args.insert(
+                            "timeout_ms".into(),
+                            json!(limit.saturating_sub(begun.elapsed()).as_millis().max(1) as u64),
+                        );
+                        request.arguments = Some(args);
+                    }
+                    return owner.server.call_tool(request, ctx).await;
                 }
             };
             return match binding {
@@ -931,8 +1007,32 @@ impl ServerHandler for MultiOwner {
             .await
     }
 }
+fn isolate_workflow_stores(profiles: &mut [OpenedOwner]) {
+    let mut engines: Vec<_> = profiles
+        .iter_mut()
+        .filter(|profile| {
+            profile.owner.has_native_codex_binding()
+                || owner_launch::has_native_opencode_binding(&profile.owner)
+        })
+        .collect();
+    // Keep legacy runs on the original Codex store when profiles share a DB.
+    engines.sort_by_key(|profile| {
+        (
+            !profile.owner.has_native_codex_binding(),
+            profile.owner.instance.clone(),
+        )
+    });
+    let mut used = HashSet::new();
+    for profile in engines {
+        if !used.insert(profile.workflow_jobs_path.clone()) {
+            profile.workflow_jobs_path = profile.separate_workflow_jobs_path();
+            used.insert(profile.workflow_jobs_path.clone());
+        }
+    }
+}
+
 async fn build_bindings(
-    profiles: Vec<OpenedOwner>,
+    mut profiles: Vec<OpenedOwner>,
 ) -> Result<Vec<BoundOwner>, Box<dyn std::error::Error>> {
     let principal = &profiles
         .first()
@@ -954,6 +1054,7 @@ async fn build_bindings(
             );
         }
     }
+    isolate_workflow_stores(&mut profiles);
     let registry =
         Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
     // Read before the profiles move into their owners.
@@ -1088,6 +1189,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn workflow_wait_selects_only_a_confirmed_unique_owner() {
+        use super::unique_workflow_owner;
+        assert_eq!(
+            unique_workflow_owner([("opencode", Some(false)), ("codex", Some(true))]),
+            Some("codex")
+        );
+        assert_eq!(
+            unique_workflow_owner([("opencode", Some(true)), ("codex", Some(true))]),
+            None
+        );
+        assert_eq!(
+            unique_workflow_owner([("opencode", None), ("codex", Some(true))]),
+            None
+        );
+        assert_eq!(
+            unique_workflow_owner([("opencode", Some(false)), ("codex", Some(false))]),
+            None
+        );
+    }
+
+    #[test]
     fn instance_scoped_listings_name_their_serving_harnesses() {
         // The three listings are instance-scoped; nothing else is routed by it.
         for tool in ["workflow", "workflow_block", "job_list"] {
@@ -1102,7 +1224,7 @@ mod tests {
                 "{tool} keeps its own routing"
             );
         }
-        // Workflows live in the native Codex owner only.
+        // Await takes its instance and run identifiers from the nested target.
         assert_eq!(
             await_route(
                 "wait",
@@ -1120,7 +1242,7 @@ mod tests {
                 "wait",
                 json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()
             ),
-            Some(AwaitRoute::Workflow)
+            Some(AwaitRoute::Workflow("r".into()))
         );
         assert_eq!(
             await_route(

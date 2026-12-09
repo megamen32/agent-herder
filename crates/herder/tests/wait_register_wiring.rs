@@ -5,7 +5,10 @@ fn opencode_wait_register_has_owner_runtime_and_caller_context() {
     let native_opencode = include_str!("../src/bin/herder_native_stdio/owner_native_opencode.rs");
 
     assert!(owner.contains("WorkflowApplication::open_jobs(&policy.db)?"));
-    assert!(native_opencode.contains("WorkflowApplication::open_jobs(&policy.db)?"));
+    assert!(native_opencode.contains("WorkflowApplication::open_job_store("));
+    assert!(native_opencode.contains("opened.workflow_jobs_path,"));
+    assert!(native_opencode.contains(".with_workflow_jobs(Some(workflow_jobs.clone()))"));
+    assert!(native_opencode.contains("(&policy.db, workflow_jobs),"));
     assert!(native_opencode.contains("wait_registration_automation"));
     assert!(owner.contains(".with_workflow_jobs(Some(workflow_jobs))"));
     assert!(owner.contains("with_caller_session(opened.owner.caller_session.clone())"));

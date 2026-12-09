@@ -612,8 +612,20 @@ pub struct OpenedOwner {
     pub authority: ScopedAuthority,
     pub owner: OwnerProfile,
     pub database: PathBuf,
+    pub workflow_jobs_path: PathBuf,
     pub gate: PathBuf,
     pub generation: String,
+}
+
+impl OpenedOwner {
+    pub(super) fn separate_workflow_jobs_path(&self) -> PathBuf {
+        herder::application::automation_jobs::JobRegistry::owner_path(
+            &herder::workflows::WorkflowApplication::workflow_jobs_path(&self.database),
+            &self.owner.principal,
+            &self.owner.node,
+            &self.owner.instance,
+        )
+    }
 }
 
 /// Reject symlinks and any executable path component writable by another UID.
@@ -832,13 +844,21 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }) {
         return Err(invalid().into());
     }
-    Ok(OpenedOwner {
+    let mut opened = OpenedOwner {
         authority,
         owner,
+        workflow_jobs_path: herder::workflows::WorkflowApplication::workflow_jobs_path(
+            &profile.database,
+        ),
         database: profile.database,
         gate: profile.gate,
         generation: profile.generation,
-    })
+    };
+    let separate = opened.separate_workflow_jobs_path();
+    if separate.exists() {
+        opened.workflow_jobs_path = separate;
+    }
+    Ok(opened)
 }
 
 /// A protected profile grants only exact existing native identities in its

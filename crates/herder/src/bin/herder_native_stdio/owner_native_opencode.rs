@@ -1222,7 +1222,9 @@ pub async fn build(
     ));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_job_store(
+        opened.workflow_jobs_path,
+    )?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1232,7 +1234,7 @@ pub async fn build(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs))
+        .with_workflow_jobs(Some(workflow_jobs.clone()))
         .with_automatic_continuation(automatic_continuation)
         .with_recovery_handoff(handoff, control.clone()),
     );
@@ -1249,7 +1251,7 @@ pub async fn build(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let workflows = open_workflow_host(
-        &policy.db,
+        (&policy.db, workflow_jobs),
         identity.clone(),
         (create.clone(), deliver.clone()),
         Arc::new(ScopedCreateResolver::new(
