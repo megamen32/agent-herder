@@ -900,7 +900,14 @@ def extension_token(path):
 
 
 def validate_browser_transport(env):
-    if isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
+    if isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "bezbrowser":
+        if (set(env) != {"AHAP_BROWSER_TRANSPORT", "AHAP_BROWSER_ACCOUNT_SCOPE", "AHAP_BEZBROWSER_CONFIG"}
+                or not re.fullmatch(r"[a-f0-9]{64}", env.get("AHAP_BROWSER_ACCOUNT_SCOPE", ""))
+                or not isinstance(env.get("AHAP_BEZBROWSER_CONFIG"), str)
+                or not Path(env["AHAP_BEZBROWSER_CONFIG"]).is_absolute()
+                or ".." in Path(env["AHAP_BEZBROWSER_CONFIG"]).parts):
+            raise ValueError("invalid bezbrowser binding")
+    elif isinstance(env, dict) and env.get("AHAP_BROWSER_TRANSPORT") == "herder-extension":
         validate_herder_extension(env)
     else:
         validate_direct_cdp(env)
@@ -1130,7 +1137,7 @@ def browser_profile_payload(raw, owner, core, binding, *, installed=False):
     legacy = owner.get("ahap_script") is not None
     transport = env.get("AHAP_BROWSER_TRANSPORT")
     if binding is not None:
-        if transport in ("direct-cdp", "herder-extension"):
+        if transport in ("direct-cdp", "herder-extension", "bezbrowser"):
             old_env = env.copy()
             if legacy:
                 old_env.pop("AHAP_BROWSER_PAGE_ID", None)
@@ -1139,7 +1146,7 @@ def browser_profile_payload(raw, owner, core, binding, *, installed=False):
               or set(env) - LEGACY_BROWSER_FIELDS[transport] - {BROWSER_SCOPE, "AHAP_BROWSER_TRANSPORT"}):
             raise ValueError("unsupported previous browser transport or fields")
         new_env = binding["ahap_env"]
-    elif transport in ("direct-cdp", "herder-extension"):
+    elif transport in ("direct-cdp", "herder-extension", "bezbrowser"):
         new_env = env.copy()
         if legacy:
             new_env.pop("AHAP_BROWSER_PAGE_ID", None)  # The old runner's numeric display hint.

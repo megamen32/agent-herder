@@ -54,6 +54,7 @@ pub enum ExecutionStep {
 #[serde(rename_all = "snake_case")]
 pub enum MutationOutcome {
     Pending,
+    Started,
     Accepted,
     Unknown,
     Rejected,
@@ -159,10 +160,10 @@ Available tools: {}",
         if state.rounds >= self.limits.max_rounds {
             return Err(ProtocolError::RoundLimit);
         }
+        state.rounds += 1;
         let source = unfence(text)?;
         let envelope: ModelEnvelope =
             serde_json::from_str(source).map_err(|_| ProtocolError::InvalidEnvelope)?;
-        state.rounds += 1;
         match &envelope {
             ModelEnvelope::Final { output } => {
                 if self
@@ -174,10 +175,9 @@ Available tools: {}",
                 }
             }
             ModelEnvelope::ToolCalls { calls } => {
-                if calls.is_empty()
-                    || state.tool_calls.saturating_add(calls.len() as u16)
-                        > self.limits.max_tool_calls
-                {
+                let remaining =
+                    usize::from(self.limits.max_tool_calls.saturating_sub(state.tool_calls));
+                if calls.is_empty() || calls.len() > remaining {
                     return Err(ProtocolError::ToolCountLimit);
                 }
                 let mut ids = BTreeSet::new();
@@ -197,6 +197,7 @@ Available tools: {}",
                             matches!(
                                 outcome,
                                 MutationOutcome::Accepted
+                                    | MutationOutcome::Started
                                     | MutationOutcome::Unknown
                                     | MutationOutcome::Pending
                             )
@@ -205,7 +206,8 @@ Available tools: {}",
                         }
                     }
                 }
-                state.tool_calls += calls.len() as u16;
+                state.tool_calls +=
+                    u16::try_from(calls.len()).map_err(|_| ProtocolError::ToolCountLimit)?;
             }
         }
         Ok(envelope)

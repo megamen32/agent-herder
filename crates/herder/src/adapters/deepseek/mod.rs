@@ -250,6 +250,16 @@ impl DeepSeekReader {
         } else if !self.fresh_blank {
             return Err(BrowserSubmitError::BeforeSend);
         }
+        let previous_messages = match remote {
+            Some(id) => self
+                .read_chat(id)
+                .await
+                .map_err(|_| BrowserSubmitError::BeforeSend)?
+                .into_iter()
+                .map(|message| message.id)
+                .collect::<std::collections::BTreeSet<_>>(),
+            None => std::collections::BTreeSet::new(),
+        };
         let ticket = format!(
             "deepseek-{}",
             std::time::SystemTime::now()
@@ -270,7 +280,10 @@ impl DeepSeekReader {
         if filled.as_bool() != Some(true) {
             return Err(BrowserSubmitError::BeforeSend);
         }
-        self.cdp.site("click", Value::Null, || "(()=>{if(!document.activeElement?.matches('textarea[placeholder=\"Message DeepSeek\"],[contenteditable=\"true\"]')||!globalThis.__herderDeepSeekTicket)return false;const send=[...document.querySelectorAll('[role=\"button\"],button')].filter(e=>e.getClientRects().length&&!e.classList.contains('ds-button--disabled')).at(-1);if(!send)return false;send.click();return true})()".into()).await.map_err(|_| BrowserSubmitError::Unknown)?;
+        let clicked = self.cdp.site("click", Value::Null, || "(()=>{if(!document.activeElement?.matches('textarea[placeholder=\"Message DeepSeek\"],[contenteditable=\"true\"]')||!globalThis.__herderDeepSeekTicket)return false;const send=[...document.querySelectorAll('[role=\"button\"],button')].filter(e=>e.getClientRects().length&&!e.classList.contains('ds-button--disabled')).at(-1);if(!send)return false;send.click();return true})()".into()).await.map_err(|_| BrowserSubmitError::Unknown)?;
+        if clicked.as_bool() != Some(true) {
+            return Err(BrowserSubmitError::BeforeSend);
+        }
         for _ in 0..40 {
             let location = self
                 .cdp
@@ -282,10 +295,11 @@ impl DeepSeekReader {
                 .and_then(|p| p.strip_prefix("/a/chat/s/"))
                 .filter(|id| valid_id(id))
                 && let Ok(rows) = self.read_chat(id).await
-                && let Some(message) = rows
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == Role::User && m.text.trim() == text.trim())
+                && let Some(message) = rows.iter().rev().find(|m| {
+                    m.role == Role::User
+                        && m.text.trim() == text.trim()
+                        && !previous_messages.contains(&m.id)
+                })
             {
                 self.fresh_blank = false;
                 return Ok((id.to_owned(), message.id.clone()));
