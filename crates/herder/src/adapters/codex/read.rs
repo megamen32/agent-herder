@@ -287,12 +287,12 @@ impl CodexReader {
         let deadline = Instant::now()
             .checked_add(self.timeout)
             .ok_or(CodexReadError::ReceiptDeadline)?;
-        if self.shared_connection_closed() {
+        if self.connection.unavailable() {
             self.reopen_with_deadline(Some(deadline))?;
         }
         let result = self.read_workflow_turn_before(thread_id, expected_turn, deadline);
-        if matches!(&result, Err(CodexReadError::Rpc(error)) if is_stale_history_lineage(error))
-            || (result.is_err() && self.shared_connection_closed())
+        if matches!(&result, Err(CodexReadError::Rpc(error)) if matches!(error, RpcError::NotRunning) || is_stale_history_lineage(error))
+            || (result.is_err() && self.connection.unavailable())
         {
             self.reopen_with_deadline(Some(deadline))?;
             return self.read_workflow_turn_before(thread_id, expected_turn, deadline);
@@ -703,9 +703,58 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
+        assert_eq!(reader.read_thread_status("child").unwrap()["status"]["type"], "idle");
+    }
+
+    #[test]
+    fn workflow_read_reopens_exited_stdio_reader() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let executable = home.path().join("codex");
+        fs::write(
+            &executable,
+            r#"#!/usr/bin/python3
+import json, os, sys
+home = os.path.realpath(os.environ['CODEX_HOME'])
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' not in req: continue
+    if req['method'] == 'fixture/exit': break
+    if req['method'] == 'initialize': result = {'codexHome': home}
+    elif req['method'] == 'thread/turns/list':
+        result = {'data': [{'id': 'turn', 'status': 'inProgress'}], 'nextCursor': None}
+    elif req['method'] == 'thread/items/list': result = {'data': [], 'nextCursor': None}
+    else: raise AssertionError(req)
+    print(json.dumps({'id': req['id'], 'result': result}), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut reader = CodexReader::open(
+            CodexInstance {
+                instance_id: "fixture".into(),
+                executable,
+                code_home: home.path().into(),
+                cwd: home.path().into(),
+                socket_path: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            reader
+                .connection
+                .request("fixture/exit", json!({}), Duration::from_secs(2))
+                .is_err()
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while reader.connection.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
-            reader.read_thread_status("child").unwrap()["status"]["type"],
-            "idle"
+            reader.read_workflow_turn("thread", Some("turn")).unwrap()["turns"][0]["id"],
+            "turn"
         );
     }
 

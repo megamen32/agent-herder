@@ -11,6 +11,9 @@ use tokio::time::{Duration, Instant, sleep, timeout_at};
 
 // Leave time for target cleanup and for the reply to cross the owner RPC boundary.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
+// Closing the sending tab, loading a fresh home page and letting the site
+// persist the cleared draft.
+const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
 
 fn poll_deadline() -> Instant {
@@ -916,7 +919,27 @@ impl Sessions {
                     .bind(key, &remote, &message, fresh.target())
                     .map_err(|_| Unknown)?;
                 self.release_writer().await;
-                self.writer = Some((remote, fresh));
+                if config.provider == Provider::ChatGpt {
+                    // The sending tab keeps the sent text as the home draft in
+                    // memory and would write it back after any cleanup. Close
+                    // it first.
+                    // Bounded from now, not from the send deadline, so a fast
+                    // confirmed send is not held back by a slow cleanup.
+                    let cleanup =
+                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
+                    let _ = timeout_at(cleanup, async {
+                        fresh.close_created().await;
+                        clear_home_draft(config, text).await;
+                    })
+                    .await;
+                    // Reopen the chat in a fresh tab that loads the cleaned
+                    // state, so Stop and the next send find it at once.
+                    let reopen =
+                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
+                    let _ = timeout_at(reopen, self.writer_for(config, &remote, None)).await;
+                } else {
+                    self.writer = Some((remote, fresh));
+                }
                 Ok(message)
             }
             Err(BeforeSend) => {
@@ -994,6 +1017,17 @@ impl Sessions {
             return Err(Unknown);
         }
         Ok(message)
+    }
+}
+
+/// A Send from a background ChatGPT tab can leave the sent text as the shared
+/// home draft in every tab of the profile. Remove it in a short-lived tab of
+/// Herder's own; a draft with any other text is left alone. The tab that sent
+/// must already be closed, or it writes the stale draft back.
+async fn clear_home_draft(config: &Config, text: &str) {
+    if let Ok(mut page) = Page::create(config).await {
+        page.clear_home_draft(text).await;
+        page.close_created().await;
     }
 }
 

@@ -548,6 +548,13 @@ for line in sys.stdin:
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'includeTurns unavailable before first message'}}),flush=True);continue
   turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
   v={'thread':{'id':'fake-thread','status':{'type':'idle'},'path':os.path.join(home,'sessions','fixture.jsonl'),'turns':turns,**current()}}
+  if os.path.exists(os.path.join(home,'active-fixture')):
+   v['thread']['status']={'type':'active'}
+   v['thread']['turns']=[{'id':'active-turn','status':'inProgress'}] if p.get('includeTurns') else []
+ elif m=='turn/steer':
+  assert p['threadId']=='fake-thread' and p['expectedTurnId']=='active-turn',p
+  open(os.path.join(home,'steered'),'w').close()
+  v={'turnId':'active-turn'}
  elif m=='turn/start':
   update({k:p[n] for k,n in [('reasoningEffort','effort'),('model','model'),('serviceTier','serviceTier')] if n in p})
   with open(os.path.join(home,'turn-efforts'),'a') as trace:trace.write(str(p.get('effort'))+'\n')
@@ -1130,7 +1137,9 @@ fn opencode_fixture_rpc(
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
-    params["_meta"] = recovery_client_meta();
+    if params["_meta"].is_null() {
+        params["_meta"] = recovery_client_meta();
+    }
     if method == "tasks/get" {
         params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
             json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
@@ -1187,6 +1196,59 @@ fn call_opencode_fixture(
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn trusted_codex_owner_steers_only_the_exact_active_turn() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let mut owner = FixtureChild(launch_recovery_owner(&f));
+    let mut meta = recovery_client_meta();
+    meta["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+    let created = opencode_fixture_rpc(
+        &mut owner.0,
+        "tools/call",
+        json!({
+            "_meta":meta, "name":"session_create", "arguments":{
+                "instance_ref":"codex-test", "prompt":"First turn", "request_key":"create-for-steering"
+            }
+        }),
+    );
+    assert_eq!(created["resultType"], "task", "{created}");
+    assert!(f.root.join("sent").exists(), "{created}");
+    let session: String = Connection::open(&f.db)
+        .unwrap()
+        .query_row("SELECT session_ref FROM session_bindings", [], |row| row.get(0))
+        .unwrap();
+    fs::write(f.root.join("active-fixture"), "").unwrap();
+    let mut steer = |key, turn| {
+        call_opencode_fixture(
+            &mut owner.0,
+            "deliver_message",
+            json!({
+                "session_ref":session,"message":"Fixture idle probe","request_key":key,
+                "mode":"current","expected_turn":turn
+            }),
+        )
+    };
+    assert_eq!(steer("stale-steer-fixture", "stale-turn")["effect"], "none");
+    assert!(!f.root.join("steered").exists());
+    let steered = steer("exact-steer-fixture", "active-turn");
+    assert!(f.root.join("steered").exists(), "{steered}");
+    let receipt = call_opencode_fixture(
+        &mut owner.0,
+        "deliver_receipt",
+        json!({
+            "session_ref":session,"request_key":"exact-steer-fixture"
+        }),
+    );
+    assert_eq!(
+        receipt["native_receipt"]["native_id"], "active-turn",
+        "{receipt}"
+    );
 }
 
 fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_json::Value) {
