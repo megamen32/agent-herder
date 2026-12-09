@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde_json::{Value, json};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError, NormalizedMessage};
 use crate::adapters::browser::{
@@ -215,21 +215,37 @@ impl ChatGptReader {
     pub(crate) async fn first_send_route(
         &mut self,
         ticket: &str,
+        deadline: Instant,
     ) -> Result<Option<String>, ChatGptReadError> {
-        let value = self
-            .native("witness", json!({"id": Value::Null, "ticket": ticket}))
-            .await?;
-        match value {
-            Value::Null => Ok(None),
-            Value::Object(object) => object
-                .get("route")
-                .and_then(Value::as_str)
-                .filter(|id| native_id(id))
-                .map(str::to_owned)
-                .map(Some)
-                .ok_or(ChatGptReadError::InvalidResponse),
-            _ => Err(ChatGptReadError::InvalidResponse),
+        if Instant::now() >= deadline {
+            return Ok(None);
         }
+        timeout_at(deadline, async {
+            for attempt in 0..30 {
+                if attempt != 0 {
+                    sleep(Duration::from_millis(200 * attempt)).await;
+                }
+                let value = self
+                    .native("witness", json!({"id": Value::Null, "ticket": ticket}))
+                    .await?;
+                match value {
+                    Value::Null => {}
+                    Value::Object(object) => {
+                        return object
+                            .get("route")
+                            .and_then(Value::as_str)
+                            .filter(|id| native_id(id))
+                            .map(str::to_owned)
+                            .map(Some)
+                            .ok_or(ChatGptReadError::InvalidResponse);
+                    }
+                    _ => return Err(ChatGptReadError::InvalidResponse),
+                }
+            }
+            Ok(None)
+        })
+        .await
+        .unwrap_or(Ok(None))
     }
 
     pub async fn read_attachment(
@@ -342,7 +358,7 @@ impl ChatGptReader {
         attachments: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
         request_key: Option<&str>,
-        mut arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
+        arm_attempt: Option<&mut dyn FnMut(&[String], &str) -> Result<(), BrowserSubmitError>>,
     ) -> Result<(String, String), BrowserSubmitError> {
         use BrowserSubmitError::{BeforeSend, Unknown};
         if (text.trim().is_empty() && attachments.is_empty())
@@ -395,7 +411,7 @@ impl ChatGptReader {
         {
             return Err(BeforeSend);
         }
-        if let Some(arm_attempt) = arm_attempt.as_deref_mut() {
+        if let Some(arm_attempt) = arm_attempt {
             arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();
@@ -474,7 +490,7 @@ mod tests {
         assert!(COMPOSER.contains("witness.navigation"));
         assert!(COMPOSER.contains("navigation?.abort"));
         assert!(COMPOSER.contains("cdpInserted"));
-        assert!(COMPOSER.contains("request.cdpClick"));
+        assert!(COMPOSER.contains("button.click()"));
         assert!(!COMPOSER.contains("AbortSignal.timeout(15000)"));
     }
 
@@ -483,7 +499,19 @@ mod tests {
         assert!(COMPOSER.contains("request.op === 'witness'"));
         assert!(COMPOSER.contains("witness.ticket !== request.ticket"));
         assert!(COMPOSER.contains("witness.complete"));
-        assert!(COMPOSER.contains("witness.known.has(witness.route)"));
-        assert!(COMPOSER.contains("location.pathname !== '/c/' + witness.route"));
+        assert!(COMPOSER.contains("witness.known.has(route)"));
+        assert!(COMPOSER.contains("location.pathname !== '/c/' + route"));
+    }
+
+    #[test]
+    fn first_send_route_waits_for_late_provider_navigation() {
+        let source = include_str!("native.rs");
+        let function = source
+            .split("pub(crate) async fn first_send_route")
+            .nth(1)
+            .and_then(|tail| tail.split("pub async fn read_attachment").next())
+            .expect("first_send_route source");
+        assert!(function.contains("for attempt in 0..30"));
+        assert!(function.contains("sleep(Duration::from_millis(200 * attempt)).await"));
     }
 }

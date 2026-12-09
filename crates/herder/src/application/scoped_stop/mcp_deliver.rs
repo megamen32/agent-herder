@@ -1,4 +1,5 @@
 //! Fenced delivery adapter for an authenticated NativeServer application.
+use super::task_reconcile::{ScopedReceiptReconciler, TaskReconciler};
 use crate::{
     application::{
         delivery_keys::DeliveryKeyRegistry,
@@ -165,13 +166,7 @@ impl<R, C> ScopedDeliverApplication<R, C> {
         } else {
             None
         };
-        let raw =
-            serde_json::to_vec(&("mcp-deliver-v1", &principal.id.0, &session.0, &request_key))
-                .map_err(|_| "invalid_request")?;
-        let suffix = Sha256::digest(raw)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let suffix = delivery_suffix(&principal.id.0, &session.0, &request_key);
         let task_ref = format!("mcp-delivery-task:{suffix}");
         let intent_ref = format!("mcp-delivery-intent:{suffix}");
         let writer = self
@@ -361,6 +356,15 @@ pub(super) fn utc_now() -> Result<String, ()> {
         tm.tm_sec
     ))
 }
+fn delivery_suffix(principal: &str, session_ref: &str, request_key: &str) -> String {
+    let identity = serde_json::to_vec(&("mcp-deliver-v1", principal, session_ref, request_key))
+        .expect("string tuple serializes");
+    Sha256::digest(identity)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 impl<R, C> ApplicationPort for ScopedDeliverApplication<R, C>
 where
     R: NativeSessionReader + Send + Sync + 'static,
@@ -375,8 +379,25 @@ where
             if let catalog::Request::Deliver(catalog::Deliver::Receipt {
                 session_ref,
                 request_key,
+                reconcile,
             }) = &request
             {
+                if *reconcile && let Caller::Principal(principal) = identity.caller() {
+                    let suffix = delivery_suffix(&principal.id.0, session_ref, request_key);
+                    let reconciler =
+                        ScopedReceiptReconciler::new(self.authority.clone(), self.reader.clone());
+                    let (identity, grants, policy) =
+                        (identity.clone(), self.grants.clone(), self.policy.clone());
+                    let _ = tokio::task::spawn_blocking(move || {
+                        reconciler.reconcile(
+                            identity,
+                            grants,
+                            format!("mcp-delivery-task:{suffix}"),
+                            policy,
+                        );
+                    })
+                    .await;
+                }
                 return Some(
                     match self.read_receipt(identity, session_ref.clone(), request_key.clone()) {
                         Ok(value) => CallToolResult::structured(value),
@@ -394,6 +415,7 @@ where
                 mode,
                 request_key,
                 sender,
+                expected_turn,
             }) = request
             else {
                 return None;
@@ -443,6 +465,12 @@ where
                 || request_key.len() > 4096
                 || request_key.chars().any(char::is_control)
                 || (message.is_empty() && attachments.is_empty())
+                || expected_turn.as_deref().is_some_and(|turn| {
+                    mode != catalog::DeliveryMode::Current
+                        || turn.is_empty()
+                        || turn.len() > 4096
+                        || turn.chars().any(char::is_control)
+                })
             {
                 return Some(CallToolResult::structured_error(
                     json!({"code":"invalid_request","effect":"none"}),
@@ -456,23 +484,7 @@ where
                 catalog::DeliveryMode::Queue => SendMode::Queue,
                 catalog::DeliveryMode::Start => SendMode::Start,
             };
-            let raw = match serde_json::to_vec(&(
-                "mcp-deliver-v1",
-                &principal.id.0,
-                &session.0,
-                &request_key,
-            )) {
-                Ok(v) => v,
-                Err(_) => {
-                    return Some(CallToolResult::structured_error(
-                        json!({"code":"invalid_request","effect":"none"}),
-                    ));
-                }
-            };
-            let suffix = Sha256::digest(raw)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>();
+            let suffix = delivery_suffix(&principal.id.0, &session.0, &request_key);
             let intent_id = format!("mcp-delivery-intent:{suffix}");
             let task_id = format!("mcp-delivery-task:{suffix}");
             let now = match utc_now() {
@@ -504,7 +516,7 @@ where
                     .map_err(GateError::InvalidAttachments)?.with_settings(settings.as_ref());
                 let attachment_check = control.check_attachment_support(payload);
                 let expected = dispatch_payload_binding_with_sender(
-                    &DispatchPlan { target: address.clone(), mode, expected_turn: None },
+                    &DispatchPlan { target: address.clone(), mode, expected_turn: expected_turn.clone() },
                     payload, sender.as_ref(),
                 );
                 let lookup = || -> Result<Option<String>, GateError> {
@@ -560,7 +572,8 @@ where
                     now: &now, retain_until: &retain,
                 };
                 let result = runtime.block_on(deliver_scoped(
-                    &authority, &instance, &identity, &grants, reader.as_ref(), &fenced, request,
+                    &authority, &instance, &identity, &grants, reader.as_ref(), &fenced,
+                    expected_turn.as_deref(), request,
                 ));
                 if let Ok(crate::application::reconcile::DurableDispatch::Admitted(receipt)) = &result {
                     let _ = authority.record_first_delivery(&session.0, delivery_caller.as_ref());

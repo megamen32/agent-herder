@@ -833,6 +833,12 @@ impl AutomationTick for SessionRecovery {
                     .as_ref()
                     .is_some_and(|handoff| !handoff.released())
                 {
+                    // A legacy owner may have scanned the native session before the
+                    // handoff was activated. Do not let that 30-second cooldown delay
+                    // the first recovery scan after activation.
+                    if let Ok(mut scan) = authority.scan.lock() {
+                        scan.last_tick = None;
+                    }
                     return;
                 }
                 let Ok(mut scan) = authority.scan.lock() else {

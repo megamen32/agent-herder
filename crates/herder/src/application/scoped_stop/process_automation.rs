@@ -1092,6 +1092,7 @@ impl ProcessAutomationApplication {
                     mode: self.delivery_mode.clone(),
                     request_key: Self::task_key(rule),
                     sender: None,
+                    expected_turn: None,
                 }),
             )
             .await;

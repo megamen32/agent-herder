@@ -216,6 +216,7 @@ pub(super) async fn deliver_to_owner(
         mode,
         request_key: input_id,
         sender: Some(sender),
+        expected_turn: None,
     };
     writer
         .call(identity, catalog::Request::Deliver(session))
@@ -542,34 +543,6 @@ impl ApplicationPort for App {
             if matches!(&request, catalog::Request::Automation(_)) {
                 return self.automation.call(identity, request).await;
             }
-            if let catalog::Request::Export(catalog::Export::Export { format: catalog::ExportFormat::ClaudeProject, options, .. }) = &request {
-                let Some(output_dir) = options.output_dir.as_deref() else {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"output_dir_required","effect":"none"}),
-                    ));
-                };
-                if !herder::application::claude_project_export::valid_output_dir(std::path::Path::new(output_dir)) {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"invalid_output_dir","effect":"none"}),
-                    ));
-                }
-                let Some(document) = options.document.as_ref() else {
-                    return Some(rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"document_required","effect":"none"}),
-                    ));
-                };
-                return Some(match herder::application::claude_project_export::export(
-                    document, std::path::Path::new(output_dir)
-                ) {
-                    Ok(result) => rmcp::model::CallToolResult::structured(serde_json::json!({
-                        "project_id": result.project_id, "thread_count": result.thread_count,
-                        "files": result.files
-                    })),
-                    Err(error) => rmcp::model::CallToolResult::structured_error(
-                        serde_json::json!({"code":"claude_project_export_failed","effect":"none","message":error}),
-                    ),
-                });
-            }
             let session = match &request {
                 catalog::Request::Session(
                     catalog::Session::Messages { session_ref, .. }
@@ -782,15 +755,15 @@ pub(super) fn open_adapter(
         // (inventory, pinned-page lookup, account verification). The outer
         // deadline must not kill a healthy inner call after only 20 seconds.
         // Expiry still poisons the runner and never retries a mutation.
-        timeout: Duration::from_secs(if matches!(harness.as_str(), "chatgpt" | "deepseek" | "zai") {
-            120
+        timeout: if matches!(harness.as_str(), "chatgpt" | "deepseek" | "zai") {
+            herder::adapters::browser::BROWSER_RPC_TIMEOUT
         } else if harness == "claude" {
             // The SDK waits 30s for the queued user echo. Let it return its
             // receipt timeout while the native turn continues to a terminal reply.
-            40
+            Duration::from_secs(40)
         } else {
-            20
-        }),
+            Duration::from_secs(20)
+        },
     };
     // The MCP controller gives Close -> Start ten seconds in total. Reserve
     // three seconds for core/compat startup after bounded owner handshakes.
@@ -1035,9 +1008,7 @@ pub fn build_with_registry(
         policy.clone(),
         adapter.clone(),
     ));
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
-        &policy.db,
-    ))?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1086,6 +1057,8 @@ pub fn build_with_registry(
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {

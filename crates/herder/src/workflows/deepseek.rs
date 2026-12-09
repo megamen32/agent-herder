@@ -207,7 +207,8 @@ impl WorkflowApplication {
             return;
         }
         let sent_at = saved["sent_at"].as_u64().unwrap_or(0);
-        let answer = match self.read_deepseek_answer(&session_ref, sent_at).await {
+        let last_message_id = saved["last_message_id"].as_str();
+        let answer = match self.read_deepseek_answer(&session_ref, last_message_id).await {
             Ok(Some(value)) => value,
             Ok(None) if unix_ms().saturating_sub(sent_at) <= options.timeout_ms => return,
             Ok(None) => {
@@ -224,9 +225,12 @@ impl WorkflowApplication {
                 return self.fail_deepseek(&id, &source, &journal, &pending, &call, error);
             }
         };
+        let _ = self.jobs.update(&id, |job| if let Some(result) = job.result.as_mut() {
+            result["dispatch"][&call.key]["last_message_id"] = json!(answer.message_id);
+        });
         let envelope = match loop_.accept(
             &mut state,
-            &answer,
+            &answer.text,
             &format!("workflow:{id}:{}", call.key),
         ) {
             Ok(value) => value,
@@ -402,6 +406,7 @@ impl WorkflowApplication {
                     mode: catalog::DeliveryMode::Start,
                     request_key,
                     sender: None,
+                    expected_turn: None,
                 }),
             )
             .await
@@ -435,8 +440,8 @@ impl WorkflowApplication {
     async fn read_deepseek_answer(
         &self,
         session_ref: &str,
-        since: u64,
-    ) -> Result<Option<String>, String> {
+        last_message_id: Option<&str>,
+    ) -> Result<Option<WorkflowCompletion>, String> {
         let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
         if let Some(fleet) = FLEET.get() {
             let status = fleet
@@ -460,9 +465,9 @@ impl WorkflowApplication {
                 .await
                 .and_then(|r| r.structured_content)
                 .unwrap_or(Value::Null);
-            remote_answer(&status, &messages, since)
+            remote_answer(&status, &messages, last_message_id, None)
         } else {
-            host.reader.completion(session_ref)
+            host.reader.completion(session_ref, last_message_id)
         }
     }
 
@@ -659,16 +664,17 @@ mod tests {
         path: String,
     }
     impl WorkflowCompletionReader for FakeAnswers {
-        fn completion(&self, _: &str) -> Result<Option<String>, String> {
-            Ok(match self.sends.load(Ordering::SeqCst) {
-                1 => Some(json!({"type":"tool_calls","calls":[
+        fn completion(&self, _: &str, last_message_id: Option<&str>) -> Result<Option<WorkflowCompletion>, String> {
+            let (message_id, text) = match self.sends.load(Ordering::SeqCst) {
+                1 => ("one", json!({"type":"tool_calls","calls":[
                     {"id":"a","tool":"git","arguments":{"op":"branches","path":self.path}},
                     {"id":"b","tool":"git","arguments":{"op":"branches","path":self.path}},
                     {"id":"c","tool":"callback","arguments":{"sessionId":"safe","text":"one effect"}}
                 ]}).to_string()),
-                n if n >= 2 => Some(r#"{"type":"final","output":{"done":true}}"#.into()),
-                _ => None,
-            })
+                n if n >= 2 => ("two", r#"{"type":"final","output":{"done":true}}"#.into()),
+                _ => return Ok(None),
+            };
+            Ok((last_message_id != Some(message_id)).then(|| WorkflowCompletion { message_id: message_id.into(), text }))
         }
     }
 

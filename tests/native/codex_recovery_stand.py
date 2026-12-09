@@ -28,6 +28,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from http.server import ThreadingHTTPServer
 
 
@@ -432,6 +433,52 @@ def make_owner_profile(root, codex, home, project, socket_path):
     return {"database": str(database), "gate": str(gate), "generation": "fixture", "owner": binding}
 
 
+def exercise_full_create(root, codex, owner, model_url, answer):
+    from ahap_opencode_stand import rpc_tool
+    from v1_codex_stand import confirmed_receipt, wait_readback, wait_task
+    root.mkdir(mode=0o700)
+    home, project = root / "codex-home", root / "project"
+    home.mkdir(mode=0o700); project.mkdir(mode=0o700)
+    env = {"HOME": str(home), "CODEX_HOME": str(home), "PATH": "/usr/bin:/bin"}
+    private_write(home / "config.toml", f'''model = "required-create"
+model_provider = "fixture"
+approval_policy = "never"
+sandbox_mode = "read-only"
+[model_providers.fixture]
+name = "Required create fixture"
+base_url = "{model_url}"
+wire_api = "responses"
+requires_openai_auth = false
+''')
+    endpoint = root / "codex.sock"
+    with codex_server(codex, endpoint, env, project):
+        data = make_owner_profile(root, codex, home, project, endpoint)
+        profile = root / "owner.json"; private_write(profile, json.dumps(data))
+        arguments = {"instance_ref": INSTANCE, "prompt": "CODEX_REQUIRED_CREATE",
+                     "request_key": "codex-required-create"}
+        with owner_client(owner, profile, env) as client:
+            created = rpc_tool(client, "session_create", arguments)
+            require(created.get("resultType") == "task", f"full Codex create returned no task: {created}")
+            task = wait_task(client, created["taskId"])
+            content = task.get("result", {}).get("structuredContent", {})
+            session_ref = content.get("create", {}).get("session_ref")
+            receipt = content.get("prompt", {})
+            require(isinstance(session_ref, str) and confirmed_receipt(task),
+                    f"full Codex create was not confirmed: {task}")
+            wait_readback(client, session_ref, ["CODEX_REQUIRED_CREATE"], [receipt])
+        with urllib.request.urlopen(model_url.removesuffix("/v1") + "/_stats", timeout=5) as response:
+            before_restart = json.load(response)["requests"]
+        with owner_client(owner, profile, env) as reopened:
+            wait_readback(reopened, session_ref, ["CODEX_REQUIRED_CREATE"], [receipt])
+            replay = rpc_tool(reopened, "session_create", arguments)
+            require(created["taskId"] in json.dumps(replay) or session_ref in json.dumps(replay),
+                    f"full Codex create replay lost its durable result: {replay}")
+        with urllib.request.urlopen(model_url.removesuffix("/v1") + "/_stats", timeout=5) as response:
+            after_restart = json.load(response)["requests"]
+        require(before_restart == after_restart == 1, "Codex create restarted or replayed native work")
+    return {"full_create": "confirmed_restart_no_replay", "session_ref": session_ref}
+
+
 def exercise(root, codex, owner, source_url, fallback_url, source, fallback, answer,
              source_token, fallback_token):
     home, project = root / "codex-home", root / "project"
@@ -656,8 +703,10 @@ def verify_crash(read, active, database, thread, interrupted, ref, original_prom
             "recovery dispatch preceded the ownership handoff")
     private_write(activation, "true\n")
     try:
+        # The owner scans native sessions every 30 seconds. Allow a complete
+        # scan interval after the app-server restart before declaring recovery lost.
         receipt = wait_for("Codex did not reconcile the crash turn with the same owner",
-                           lambda: crash_receipt(read, database, thread), seconds=45)
+                           lambda: crash_receipt(read, database, thread), seconds=90)
     except TimeoutError as error:
         retained = [row[1] for row in receipt_rows(database) if row[0] == thread]
         statuses = [turn["status"] for turn in turns(read, thread)]
@@ -1112,6 +1161,10 @@ def inside(parent_namespace, same_route_only=False, quota_profile=False):
         proof = exercise(root, codex, owner, primary_url, fallback_url, source,
                          fallback, module.ANSWER, source_token, fallback_token)
         proof.update(exercise_crash(root, codex, owner, source, fallback, module.ANSWER))
+    class Success(module.Handler):
+        pass
+    with http_fixture(Success) as success_url:
+        proof.update(exercise_full_create(root / "required-create", codex, owner, success_url, module.ANSWER))
     proof.update({"codex_sha256": digest(codex), "owner_sha256": digest(owner), "network": "loopback-only"})
     print(json.dumps(proof, sort_keys=True), flush=True)
 

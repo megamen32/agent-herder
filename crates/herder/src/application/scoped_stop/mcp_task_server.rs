@@ -118,6 +118,22 @@ impl ScopedTaskServer {
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.inner.set_node_slots(slots);
     }
+    pub fn with_request_limit(mut self, limit: usize) -> Self {
+        self.inner.set_owner_request_limit(limit);
+        self
+    }
+    pub fn with_owner_label(mut self, label: String) -> Self {
+        self.inner.set_owner_label(label);
+        self
+    }
+    pub fn with_create_queue(mut self, create: Arc<dyn ApplicationPort>) -> Self {
+        self.inner.set_create_queue_application(create);
+        self
+    }
+    pub fn with_saturated_stop_hold(mut self) -> Self {
+        self.inner.enable_saturated_stop_hold();
+        self
+    }
 
     /// Read-only routing lookup. A multi-instance ingress must select exactly
     /// one owner before invoking reconciliation; this method performs no native I/O.
@@ -137,16 +153,18 @@ impl ScopedTaskServer {
                 .get_delivery_task(&self.identity, &grants, id)
                 .map(|task| task.is_some())
                 .map_err(|_| ()),
-            None => self
-                .authority
-                .get_create_task_with_policy(
-                    &self.identity,
-                    &self.grants,
-                    id,
-                    self.create_policy.as_deref(),
-                )
-                .map(|task| task.is_some())
-                .map_err(|_| ()),
+            None => match self.authority.get_create_task_with_policy(
+                &self.identity,
+                &self.grants,
+                id,
+                self.create_policy.as_deref(),
+            ) {
+                Ok(task) => Ok(task.is_some()),
+                // A shared store can contain a task for a different owner. Only
+                // its exact instance grant may match during fleet routing.
+                Err(super::GateError::Invalid) => Ok(false),
+                Err(_) => Err(()),
+            },
         }
     }
 
@@ -191,6 +209,7 @@ impl ScopedTaskServer {
             mode,
             request_key,
             sender: None,
+            expected_turn: None,
         });
         let dispatched = catalog::Dispatched {
             request,
@@ -316,6 +335,26 @@ impl ScopedTaskServer {
                 request: catalog::Request::Workflow(catalog::Workflow::Trigger {
                     event,
                     instance_ref: None,
+                }),
+                access: catalog::Access::Mutate,
+            })
+            .await
+    }
+    /// Internal ingress only; the verified operation has no public MCP action.
+    pub async fn coderabbit_finding(
+        &self,
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: Value,
+    ) -> Option<CallToolResult> {
+        self.inner
+            .call_application_entry(catalog::Dispatched {
+                request: catalog::Request::Workflow(catalog::Workflow::VerifiedCodeRabbit {
+                    repository_id,
+                    comment_id,
+                    delivery,
+                    args,
                 }),
                 access: catalog::Access::Mutate,
             })
@@ -519,6 +558,12 @@ impl ServerHandler for ScopedTaskServer {
             return Ok(handle.into());
         }
 
+        if is_create && content["state"] == "queued" {
+            return Ok(CallToolResult::structured(
+                json!({"state":"queued","effect":"pending","task_ref":id}),
+            )
+            .into());
+        }
         Ok(self.completed_tool_result(id, is_create).await.into())
     }
     async fn get_task(

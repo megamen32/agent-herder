@@ -41,6 +41,11 @@ pub struct FleetPeerProfile {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
+    #[serde(
+        default = "default_owner_request_limit",
+        deserialize_with = "owner_request_limit"
+    )]
+    pub request_limit: usize,
     #[serde(default)]
     pub fleet_peers: Vec<FleetPeerProfile>,
     /// Explicitly allow metadata inventory of this profile by its owning principal.
@@ -87,6 +92,20 @@ pub struct OwnerProfile {
         Option<herder::application::scoped_stop::session_recovery::RecoveryProfile>,
 }
 
+fn default_owner_request_limit() -> usize {
+    herder::mcp::transport::DEFAULT_OWNER_REQUEST_LIMIT
+}
+fn owner_request_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<usize, D::Error> {
+    let value = usize::deserialize(deserializer)?;
+    if !(1..=herder::mcp::transport::MAX_OWNER_REQUEST_LIMIT).contains(&value) {
+        return Err(serde::de::Error::custom(
+            "owner request_limit must be between 1 and 8",
+        ));
+    }
+    Ok(value)
+}
 impl OwnerProfile {
     pub fn is_extra_harness(&self) -> bool {
         herder::application::scoped_stop::registration::extra_harness_kind(&self.kind)
@@ -997,6 +1016,7 @@ mod enrollment_tests {
     use herder::application::scoped_stop::enroll::ExistingSessionApproval;
     fn owner() -> OwnerProfile {
         OwnerProfile {
+            request_limit: default_owner_request_limit(),
             fleet_peers: Vec::new(),
             codex_metadata_inventory: false,
             fresh_remote_codex_authority: false,

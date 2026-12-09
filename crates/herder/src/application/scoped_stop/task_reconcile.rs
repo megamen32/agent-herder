@@ -17,7 +17,7 @@ use crate::{
 use rmcp::model::CallToolResult;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 /// Compare every intent byte and its task/native authority binding after I/O.
 /// A changed payload, timestamp or retained diagnostic is a conflict too.
@@ -167,7 +167,11 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         };
         let (snapshot, persisted) = {
-            let (_guard, writer) = self.lock()?;
+            let writer = self.read_snapshot()?;
+            writer
+                .connection()
+                .execute_batch("BEGIN DEFERRED")
+                .map_err(|_| GateError::Store)?;
             let Some(snapshot) = delivery_snapshot(
                 writer.connection(),
                 task_id,
@@ -204,9 +208,11 @@ impl ScopedAuthority {
                 None => None,
             };
             if let Some(receipt) = &persisted
-                && snapshot.already_confirmed(receipt) && !snapshot.dispatch_needs_finalization() {
-                    return Ok(Reconciliation::Confirmed(receipt.clone()));
-                }
+                && snapshot.already_confirmed(receipt)
+                && !snapshot.dispatch_needs_finalization()
+            {
+                return Ok(Reconciliation::Confirmed(receipt.clone()));
+            }
             if snapshot.task_status == "completed"
                 && !snapshot.completed_unknown()
                 && !persisted
@@ -362,12 +368,20 @@ impl<R: NativeSessionReader + Send + Sync + 'static> TaskReconciler for ScopedRe
             .enable_all()
             .build()
         {
-            let _ = runtime.block_on(self.authority.reconcile_delivery_task(
-                &identity,
-                &grants,
-                &target,
-                self.reader.as_ref(),
-            ));
+            for attempt in 0..4 {
+                let result = runtime.block_on(self.authority.reconcile_delivery_task(
+                    &identity,
+                    &grants,
+                    &target,
+                    self.reader.as_ref(),
+                ));
+                if !matches!(result, Ok(Reconciliation::Unknown)) {
+                    break;
+                }
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
         }
     }
 }

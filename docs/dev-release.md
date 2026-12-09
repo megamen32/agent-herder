@@ -7,8 +7,8 @@
     cargo build --locked --release --manifest-path crates/herder-http/Cargo.toml
     python3 deploy/fleet/dev-release.py --rust-binary crates/herder-http/target/release/herder-http build --sha HEAD
     python3 deploy/fleet/dev-release.py green --sha <sha> --apply
-    python3 deploy/fleet/dev-release.py --release-proof <proof> promote --sha <sha> --apply
-    python3 deploy/fleet/dev-release.py --release-proof <proof> rollback --apply
+    python3 deploy/fleet/dev-release.py promote --sha <sha> --apply
+    python3 deploy/fleet/dev-release.py rollback --apply
     python3 deploy/fleet/dev-release.py stop --apply
 
 В status установленный релиз называется blue, staged-кандидат — green.
