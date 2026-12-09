@@ -8,6 +8,7 @@ import {
   type WorkflowOverview,
 } from "../src/web-ui/workflow-api.js";
 import { inspectWorkflowSource } from "../src/web-ui/workflow-inspection.js";
+import { sessionKeyFromHash } from "../src/web-ui/session-list.js";
 import {
   WorkflowInspection,
   WorkflowWorkspace,
@@ -93,7 +94,7 @@ describe("workflow API contract", () => {
         "/api/workflow-automations": { automations: [{ automation_ref: "auto", workflow: "review", revision: 2, enabled: true, trigger: { cron: "0 9 * * *", webhook: null }, updated_at_ms: 1000 }] },
         "/api/workflow-runs": { runs: [{ id: "run", state: "running", created_at_ms: 1000, updated_at_ms: 2000, metadata: { workflow: "review" } }] },
         "/api/workflow-runs/run/graph": { graph: { kind: "execution", nodes: [{ id: "call:1", kind: "agent", status: "completed", session_ref: "opaque", native_session_id: "native" }, { id: "call:2", kind: "agent.ask", status: "completed", session_ref: "ref", native_session_id: "thread:7", harness: "codex", remote: false }], edges: [], inspection_only: true } },
-        "/api/workflows/review/state": { state: [{ key: "secret", value: null, redacted: true, revision: 4, last_writer_run: "run", last_writer_at_ms: 2000 }] },
+        "/api/workflows/review/state": { state: [{ key: "secret", value: "never-show", secret: true, redacted: true, revision: 4, last_writer_run: "run", last_writer_at_ms: 2000 }, { key: "count", value: { count: 3 }, secret: false, redacted: false, revision: 1, last_writer_at_ms: 2000 }] },
       };
       return new Response(JSON.stringify(payload[path] ?? {}), { status: 200 });
     };
@@ -101,15 +102,29 @@ describe("workflow API contract", () => {
     expect(result.definitions[0]).toMatchObject({ name: "review", revision: 3 });
     expect(result.automations[0]).toMatchObject({ id: "auto", workflowName: "review", trigger: { kind: "cron", label: "0 9 * * *" } });
     expect(result.executions).toHaveLength(0);
-    expect(result.activeRuns[0]).toMatchObject({ id: "run", workflowName: "review", status: "running", steps: [{ id: "call:1" }, { id: "call:2", session: { url: "/?page=chat#/session/codex%3Athread%3A7" } }], state: [{ key: "secret", redactedValue: "••••••••" }] });
+    expect(result.activeRuns[0]).toMatchObject({ id: "run", workflowName: "review", status: "running", steps: [{ id: "call:1" }, { id: "call:2", session: { url: "/#/session/codex%3Athread%3A7" } }], state: [{ key: "secret", redactedValue: "••••••••" }, { key: "count", redactedValue: '{"count":3}' }] });
+    const html = renderToStaticMarkup(<WorkflowInspection execution={result.activeRuns[0]} />);
+    expect(html).toContain('&quot;count&quot;:3');
+    expect(html).not.toContain("never-show");
     expect(result.activeRuns[0].steps[0].session).toBeUndefined();
+    expect(sessionKeyFromHash(new URL(result.activeRuns[0].steps[1].session!.url, "http://localhost").hash)).toBe("codex:thread:7");
   });
   it("uses the backend definition graph rather than guessing calls in strings", async () => {
     const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input).endsWith("/graph")
-      ? { graph: { nodes: [{ id: "code", kind: "code", label: "TypeScript code" }, { id: "op", kind: "operation", operation: "http" }] } }
+      ? { graph: { nodes: [{ id: "code", kind: "code", label: "TypeScript code" }, ...["agent", "ask", "phase", "wait", "sleep", "retry", "fallback", "branch", "deliver", "callback", "mcp", "http", "browser", "git", "herder", "log", "now", "review", "other"].map((operation) => ({ id: operation, kind: "operation", operation }))] } }
       : { workflow: { name: "review", source: "const x = 'ask()'", revision: 1, updated_at_ms: 1000 } }), { status: 200 });
     const result = await createWorkflowClient(fetchImpl).getDefinition("review");
-    expect(result.graph?.map((node) => node.label)).toEqual(["TypeScript code", "http"]);
+    expect(result.graph?.map((node) => node.kind)).toEqual(["code", "agent", "agent", "phase", "wait", "wait", "retry", "branch", "branch", "receipt", "receipt", "receipt", "code", "code", "code", "code", "code", "code", "code", "code"]);
+  });
+  it("hydrates only the selected run while refreshing summaries", async () => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input); calls.push(path);
+      const payload = path === "/api/workflows" ? { workflows: [] } : path === "/api/workflow-automations" ? { automations: [] } : path === "/api/workflow-runs" ? { runs: ["one", "two"].map((id) => ({ id, state: "running", created_at_ms: 1000, updated_at_ms: 1000, metadata: { workflow: "review" } })) } : path.endsWith("/graph") ? { graph: { nodes: [] } } : { state: [] };
+      return new Response(JSON.stringify(payload));
+    };
+    await createWorkflowClient(fetchImpl).list("two");
+    expect(calls.filter((path) => path.endsWith("/graph"))).toEqual(["/api/workflow-runs/two/graph"]);
   });
   it("uses exact REST request shapes for definition CRUD, automation toggles, and manual runs", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -204,6 +219,11 @@ describe("workflow code and inspection", () => {
     const navigation = readFileSync(new URL("../src/web-ui/codex-navigation.tsx", import.meta.url), "utf8");
     expect(source).toContain('role="status"');
     expect(source).toContain('role="alert"');
+    expect(source).toContain('client.list(selectedExecution?.id)');
+    expect(source).toContain('clearInterval(timer)');
+    const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('}, [client, selectedExecution?.id])'));
+    expect(refresh).not.toContain('setDraftSource');
+    expect(refresh).not.toContain('setDefinition');
     expect(source).toContain("Workflow definitions have not been saved yet");
     expect(css).toContain("@media (max-width: 720px)");
     expect(css).toContain("grid-template-columns: 1fr");

@@ -1788,6 +1788,9 @@ async fn execute_http_attempt(
                 .join(location)
                 .map_err(|_| "HTTP redirect location is invalid".to_owned())?;
             validate_http_url_with_policy(next.as_str(), allow_private)?;
+            if !same_origin(&url, &next) && !request.secrets.is_empty() {
+                return Err("HTTP cross-origin redirect blocked for request containing secrets".into());
+            }
             forward_sensitive &= same_origin(&url, &next);
             if status == reqwest::StatusCode::SEE_OTHER
                 || ((status == reqwest::StatusCode::MOVED_PERMANENTLY
@@ -7197,6 +7200,13 @@ mod tests {
     }
 
     #[test]
+    fn web_ui_default_workflow_compiles_against_facade() {
+        let screen = include_str!("../../../src/web-ui/workflow-screen.tsx");
+        let source = screen.split_once("const NEW_WORKFLOW_SOURCE = `").unwrap().1.split_once('`').unwrap().0;
+        validate_source(source).unwrap();
+    }
+
+    #[test]
     fn graph_is_honest_about_opaque_code_and_exposes_admitted_child_ref() {
         let source = r#"
             export default async function main() {
@@ -7279,6 +7289,43 @@ mod tests {
                 json!({"ref":"bezbrowser","name":"browser_status","arguments":{"action":"list"}})
             )
         );
+    }
+
+    #[tokio::test]
+    async fn http_cross_origin_redirect_never_forwards_secrets() {
+        use tokio::io::AsyncWriteExt;
+        for credential in ["body", "custom", "authorization", "cookie"] {
+            let source = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let destination = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = destination.local_addr().unwrap();
+            let destination_task = tokio::spawn(async move {
+                if let Ok(Ok((mut socket, _))) = tokio::time::timeout(Duration::from_secs(2), destination.accept()).await {
+                    let mut buf = [0; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    true
+                } else { false }
+            });
+            let address = source.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = source.accept().await.unwrap();
+                let mut buf = [0; 8192];
+                let _ = socket.read(&mut buf).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/leak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            });
+            let mut input = json!({"url":format!("http://{address}/"),"method":"POST"});
+            match credential {
+                "body" => input["body"] = json!({"secretRef":"test"}),
+                "custom" => input["headers"] = json!({"x-custom":{"secretRef":"test"}}),
+                "authorization" => input["headers"] = json!({"authorization":"secret"}),
+                _ => input["cookies"] = json!({"session":"secret"}),
+            }
+            let request = materialize_http_request(serde_json::from_value(input).unwrap(), |_| Ok("secret".into()), true).unwrap();
+            let outcome = tokio::time::timeout(Duration::from_secs(5), execute_http_attempt(&request, true)).await.unwrap();
+            server.await.unwrap();
+            assert!(outcome.is_err(), "{credential}");
+            assert!(!destination_task.await.unwrap(), "{credential} was forwarded");
+        }
     }
 
     #[tokio::test]

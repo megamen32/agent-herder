@@ -1,3 +1,5 @@
+import { sessionUrl } from "./session-list.js";
+
 export type WorkflowRunStatus = "queued" | "running" | "waiting" | "cancelling" | "completed" | "failed" | "cancelled" | "interrupted";
 export type WorkflowStepStatus = "pending" | "running" | "waiting" | "completed" | "failed" | "skipped" | "unknown";
 export type WorkflowStepKind = "trigger" | "phase" | "agent" | "branch" | "wait" | "retry" | "receipt" | "code";
@@ -87,7 +89,7 @@ export interface WorkflowOverview {
 }
 
 export interface WorkflowClient {
-  list(): Promise<WorkflowOverview>;
+  list(selectedRunId?: string): Promise<WorkflowOverview>;
   getDefinition(name: string): Promise<WorkflowDefinition>;
   createDefinition(input: { name: string; source: string }): Promise<WorkflowDefinition>;
   updateDefinition(name: string, input: { source: string; expectedRevision: number }): Promise<WorkflowDefinition>;
@@ -102,7 +104,8 @@ type RuntimeDefinition = { name: string; source: string; revision: number; updat
 type RuntimeAutomation = { automation_ref: string; workflow: string; enabled: boolean; revision: number; trigger: { cron?: string | null; webhook?: unknown; kind?: string; label?: string; resource?: WorkflowResourceTriggerState }; updated_at_ms: number; next_fire_at_ms?: number | null };
 type RuntimeRun = { id: string; state: WorkflowRunStatus; created_at_ms: number; updated_at_ms: number; metadata?: { workflow?: string } | null; error?: string | null };
 type RuntimeNode = { id: string; kind: string; label?: string; operation?: string; status?: string; session?: { label: string; url: string }; native_session_id?: string; harness?: string; remote?: boolean };
-type RuntimeState = { key: string; revision: number; last_writer_run?: string | null; last_writer_at_ms: number };
+type RuntimeState = { key: string; value: unknown; secret: boolean; redacted: boolean; revision: number; last_writer_run?: string | null; last_writer_at_ms: number };
+const operationKind = (operation: string): WorkflowStepKind => ({ agent: "agent", ask: "agent", phase: "phase", wait: "wait", sleep: "wait", retry: "retry", fallback: "branch", branch: "branch", deliver: "receipt", callback: "receipt", mcp: "receipt" } as Record<string, WorkflowStepKind>)[operation] ?? "code";
 const date = (value: number) => new Date(value).toISOString();
 const definitionView = (value: RuntimeDefinition): WorkflowDefinition => ({ name: value.name, source: value.source, revision: value.revision, updatedAt: date(value.updated_at_ms) });
 const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
@@ -117,8 +120,8 @@ const runView = (value: RuntimeRun, nodes: RuntimeNode[] = [], state: RuntimeSta
   id: value.id, workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
   startedAt: date(value.created_at_ms), finishedAt: ["completed", "failed", "cancelled", "interrupted"].includes(value.state) ? date(value.updated_at_ms) : undefined,
   error: value.error ?? undefined,
-  steps: nodes.map((node) => ({ id: node.id, kind: (node.kind === "agent.ask" ? "agent" : ["trigger", "phase", "agent", "branch", "wait", "retry", "receipt"].includes(node.kind) ? node.kind : "code") as WorkflowStepKind, label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: `/?page=chat#/session/${encodeURIComponent(`${node.harness}:${node.native_session_id}`)}` } : undefined) })),
-  state: state.map((item) => ({ key: item.key, redactedValue: "••••••••", revision: item.revision, lastWriter: item.last_writer_run ?? "—", lastWrittenAt: date(item.last_writer_at_ms) })),
+  steps: nodes.map((node) => ({ id: node.id, kind: (node.kind === "agent.ask" ? "agent" : ["trigger", "phase", "agent", "branch", "wait", "retry", "receipt"].includes(node.kind) ? node.kind : "code") as WorkflowStepKind, label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: sessionUrl({ harness: node.harness, id: node.native_session_id }) } : undefined) })),
+  state: state.map((item) => ({ key: item.key, redactedValue: item.secret || item.redacted || item.secret === undefined || item.redacted === undefined ? "••••••••" : JSON.stringify(item.value) ?? "null", revision: item.revision, lastWriter: item.last_writer_run ?? "—", lastWrittenAt: date(item.last_writer_at_ms) })),
 });
 
 export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowClient {
@@ -136,13 +139,15 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
   const definitionPath = (name: string) => `/api/workflows/${encodeURIComponent(name)}`;
 
   return {
-    list: async () => {
+    list: async (selectedRunId) => {
       const [definitions, automations, runs] = await Promise.all([
         request<{ workflows: RuntimeDefinition[] }>("/api/workflows"),
         request<{ automations: RuntimeAutomation[] }>("/api/workflow-automations"),
         request<{ runs: RuntimeRun[] }>("/api/workflow-runs"),
       ]);
+      const selected = runs.runs.find((run) => run.id === selectedRunId) ?? runs.runs[0];
       const executions = await Promise.all(runs.runs.map(async (run) => {
+        if (run.id !== selected?.id) return runView(run);
         const [graph, state] = await Promise.all([
           request<{ graph: { nodes: RuntimeNode[] } }>(`/api/workflow-runs/${encodeURIComponent(run.id)}/graph`),
           run.metadata?.workflow ? request<{ state: RuntimeState[] }>(`${definitionPath(run.metadata.workflow)}/state`) : Promise.resolve({ state: [] }),
@@ -157,7 +162,7 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
         request<{ workflow: RuntimeDefinition }>(definitionPath(name)),
         request<{ graph: { nodes: RuntimeNode[] } }>(`${definitionPath(name)}/graph`),
       ]);
-      return { ...definitionView(definition.workflow), graph: graph.graph.nodes.map((node) => ({ id: node.id, kind: node.kind === "code" ? "code" : "receipt", label: node.operation ?? node.label ?? node.kind, status: "unknown" })) };
+      return { ...definitionView(definition.workflow), graph: graph.graph.nodes.map((node) => ({ id: node.id, kind: operationKind(node.operation ?? node.kind), label: node.operation ?? node.label ?? node.kind, status: "unknown" })) };
     },
     createDefinition: async (input) => definitionView((await request<{ workflow: RuntimeDefinition }>("/api/workflows", {
       method: "POST",

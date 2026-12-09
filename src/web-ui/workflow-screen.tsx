@@ -15,9 +15,9 @@ import "./workflow-screen.css";
 type WorkflowSection = "definitions" | "automations" | "executions" | "active";
 
 const EMPTY_OVERVIEW: WorkflowOverview = { definitions: [], automations: [], executions: [], activeRuns: [] };
-const NEW_WORKFLOW_SOURCE = `export async function main(args: unknown) {
-  phase("Start");
-  log("Workflow started", args);
+const NEW_WORKFLOW_SOURCE = `export default async function main() {
+  await phase("Start");
+  await log("Workflow started");
 }
 `;
 
@@ -93,7 +93,7 @@ export function WorkflowInspection({ definition, execution }: { definition?: Wor
     <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual />
     {execution?.error && <div className="workflow-run-error" role="alert">{execution.error}</div>}
     <section className="workflow-state" aria-label="Состояние workflow только для чтения">
-      <div className="workflow-step-heading"><h4>Durable state</h4><small>Текущее состояние workflow, значения скрыты</small></div>
+      <div className="workflow-step-heading"><h4>Durable state</h4><small>Текущее состояние workflow, секреты скрыты</small></div>
       {!execution?.state.length
         ? <p className="workflow-empty-inline">Сохранённых переменных нет.</p>
         : <dl>{execution.state.map((variable) => <div key={variable.key}>
@@ -230,7 +230,8 @@ export function WorkflowWorkspace({
   </div>;
 }
 
-export function WorkflowScreen({ client = createWorkflowClient() }: { client?: WorkflowClient }) {
+const defaultClient = createWorkflowClient();
+export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowClient }) {
   const [overview, setOverview] = React.useState<WorkflowOverview>(EMPTY_OVERVIEW);
   const [definition, setDefinition] = React.useState<WorkflowDefinition>();
   const [draftName, setDraftName] = React.useState("");
@@ -258,6 +259,23 @@ export function WorkflowScreen({ client = createWorkflowClient() }: { client?: W
     finally { setLoading(false); }
   }, [client, definition?.name, openDefinition]);
   React.useEffect(() => { void load(); }, []);
+  React.useEffect(() => {
+    let active = true;
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const next = await client.list(selectedExecution?.id);
+        if (active) {
+          setOverview(next);
+          setSelectedExecution((current) => [...next.activeRuns, ...next.executions].find((run) => run.id === current?.id) ?? next.activeRuns[0] ?? next.executions[0]);
+        }
+      } catch { /* Keep the last snapshot; the next refresh will retry. */ }
+      finally { pending = false; }
+    }, 10000);
+    return () => { active = false; clearInterval(timer); };
+  }, [client, selectedExecution?.id]);
 
   const operate = async (operation: () => Promise<void>) => {
     setBusy(true); setOperationError("");
@@ -291,5 +309,5 @@ export function WorkflowScreen({ client = createWorkflowClient() }: { client?: W
     onSelectDefinition={(name) => { setOperationError(""); void openDefinition(name).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось открыть workflow")); }}
     onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}
     onCreate={() => { setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
-    onSave={() => void save()} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={setSelectedExecution} />;
+    onSave={() => void save()} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={(execution) => { setSelectedExecution(execution); void client.list(execution.id).then((next) => { setOverview(next); setSelectedExecution((current) => current?.id === execution.id ? [...next.activeRuns, ...next.executions].find((run) => run.id === current.id) ?? current : current); }).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось загрузить запуск")); }} />;
 }
