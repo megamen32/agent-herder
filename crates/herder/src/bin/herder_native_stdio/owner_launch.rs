@@ -1521,7 +1521,7 @@ fn build_owner(
         policy: policy.clone(),
         messages,
         reader,
-        create,
+        create: create.clone(),
         deliver,
         resources,
         interrupt: control.clone(),
@@ -1534,6 +1534,10 @@ fn build_owner(
     let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
+        .with_create_queue(create)
+        .with_saturated_stop_hold()
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {

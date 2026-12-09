@@ -228,22 +228,25 @@ impl BoundedFreshRootCreate for NativeControl {
     fn create_root_with_options(
         &self,
         key: &str,
-        spec: &str,
+        _spec: &str,
         options: &herder::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
+        let mut body = json!({});
         if let Some(name) = &options.name {
-            let mut body = json!({"title":name,"location":{"directory":options.cwd}});
-            if let Some(model) = &options.model {
-                let Some((provider, id)) = model.split_once('/') else {
-                    return Err(SubmitError::DefinitelyNotSent {
-                        reason: "expected provider/model".into(),
-                    });
-                };
-                body["model"] = json!({"providerID":provider,"id":id});
-            }
-            return self.create_root_bounded(key, &body.to_string());
+            body["title"] = json!(name);
         }
-        self.create_root_bounded(key, spec)
+        if let Some(cwd) = &options.cwd {
+            body["location"] = json!({"directory":cwd});
+        }
+        if let Some(model) = &options.model {
+            let Some((provider, id)) = model.split_once('/') else {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "expected provider/model".into(),
+                });
+            };
+            body["model"] = json!({"providerID":provider,"id":id});
+        }
+        self.create_root_bounded(key, &body.to_string())
     }
     fn instance(&self) -> &InstanceRef {
         self.create.instance()
@@ -254,7 +257,7 @@ impl BoundedFreshRootCreate for NativeControl {
         request_key: &str,
         specification: &str,
     ) -> Result<SessionAddress, herder::domain::adapter::SubmitError> {
-        match self.block(self.create.create_once(request_key, specification)) {
+        match thread_block_on(self.create.create_once(request_key, specification)) {
             NativeCreateOutcome::Confirmed {
                 instance,
                 native_session_id,
@@ -570,6 +573,24 @@ impl ApplicationPort for OwnerApp {
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
                 return Some(result);
             }
+            if matches!(
+                &request,
+                catalog::Request::Session(catalog::Session::Context { .. })
+            ) {
+                return super::owner_reads::handle(
+                    identity,
+                    self.authority.caller_session(),
+                    &request,
+                    &self.policy,
+                    &self.instance,
+                    &self.workspace,
+                    &|_, _| {
+                        Err(ReadError(
+                            "session context does not read the native adapter".into(),
+                        ))
+                    },
+                );
+            }
             if let Some(result) = super::owner_reads::native_search(
                 identity,
                 &request,
@@ -870,6 +891,9 @@ pub async fn build(
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
+        .with_saturated_stop_hold()
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(BoundOwner {

@@ -192,15 +192,19 @@ def receipt_reference(value):
     return (parsed['kind'], parsed['native_id'])
 
 
+def turn_id(row):
+    return row.get('turn_id', row.get('turnId'))
+
+
 def correlated_pairs(rows, markers, receipts):
     if len(markers) != 2 or len(receipts) != 2 or not all(isinstance(r, dict) and r.get('outcome') == 'confirmed' for r in receipts): return False
     refs = [receipt_reference(r.get('native_receipt_id')) for r in receipts]
     if None in refs or refs[0] == refs[1] or markers[0] == markers[1]: return False
     cursor = 0
     for marker, (kind, native_id) in zip(markers, refs):
-        user = next((i for i in range(cursor, len(rows)) if rows[i].get('role') == 'user' and rows[i].get('text') == marker and (rows[i].get('turnId') == native_id if kind == 'turn' else rows[i].get('id') == native_id)), None)
+        user = next((i for i in range(cursor, len(rows)) if rows[i].get('role') == 'user' and rows[i].get('text') == marker and (turn_id(rows[i]) == native_id if kind == 'turn' else rows[i].get('id') == native_id or turn_id(rows[i]) == native_id)), None)
         if user is None: return False
-        assistant = next((i for i in range(user + 1, len(rows)) if rows[i].get('role') == 'assistant' and rows[i].get('text') == 'HERDER_TEST_MODEL_OK' and isinstance(rows[i].get('id'), str) and rows[i]['id'] and (kind != 'turn' or rows[i].get('turnId') == native_id)), None)
+        assistant = next((i for i in range(user + 1, len(rows)) if rows[i].get('role') == 'assistant' and rows[i].get('text') == 'HERDER_TEST_MODEL_OK' and isinstance(rows[i].get('id'), str) and rows[i]['id'] and (kind != 'turn' or turn_id(rows[i]) == native_id)), None)
         if assistant is None or any(rows[i].get('role') == 'user' for i in range(user + 1, assistant)): return False
         cursor = assistant + 1
     return True
@@ -245,11 +249,13 @@ def wait_readback(core, session, markers, receipts, timeout=75):
         rows = message_records(wire)
         if len(markers) == 1:
             ref = receipt_reference(receipts[0].get('native_receipt_id'))
-            ok = bool(ref) and any(row.get('role') == 'user' and row.get('text') == markers[0] and (row.get('turnId') == ref[1] if ref[0] == 'turn' else row.get('id') == ref[1]) for row in rows) and any(row.get('role') == 'assistant' and row.get('text') == 'HERDER_TEST_MODEL_OK' and (ref[0] != 'turn' or row.get('turnId') == ref[1]) for row in rows)
+            ok = bool(ref) and any(row.get('role') == 'user' and row.get('text') == markers[0] and (turn_id(row) == ref[1] if ref[0] == 'turn' else row.get('id') == ref[1] or turn_id(row) == ref[1]) for row in rows) and any(row.get('role') == 'assistant' and row.get('text') == 'HERDER_TEST_MODEL_OK' and (ref[0] != 'turn' or turn_id(row) == ref[1]) for row in rows)
         else:
             ok = correlated_pairs(rows, markers, receipts)
         if ok: return wire, rows
-        if time.monotonic() >= deadline: raise TimeoutError('public transcript not confirmed; no resend')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('public transcript not confirmed; no resend; receipts='
+                               + json.dumps(receipts)[:2000] + '; readback=' + json.dumps(wire)[:4000])
         time.sleep(.5)
 
 
@@ -267,6 +273,8 @@ def main():
     parser.add_argument('--transport', choices=('bin', 'socket'), default='bin')
     parser.add_argument('--native-rust', action='store_true',
                         help='run the script-less Rust Codex adapter instead of AHAP')
+    parser.add_argument('--create-only', action='store_true',
+                        help='stop after create, native send, restart, and no-resend proof')
     args = parser.parse_args()
     if args.native_rust and args.transport != 'bin':
         raise ValueError('Rust Codex adapter requires the direct app-server binary transport')
@@ -399,6 +407,26 @@ def main():
                                 'export_native_complete':'UNKNOWN','search_with_coverage':'UNKNOWN',
                                 'projects_with_provenance':'UNKNOWN','reopen_without_resend':'UNKNOWN'})
         persist_evidence(evidence_path, evidence)
+        if args.create_only:
+            with urllib.request.urlopen(base[:-3] + '/_stats', timeout=5) as response:
+                before_restart = json.load(response)['requests']
+            core.close()
+            core = RpcProcess(args.core, profile_path, dict(os.environ))
+            probe_native_tools(core)
+            after_wire, _ = wait_readback(core, session, [marker, second], [receipt, second_receipt])
+            after_tasks = [wait_task(core, task_id) for task_id in (created['taskId'], second_id)]
+            if any(confirmed_receipt(task) is None for task in after_tasks):
+                raise RuntimeError('restart did not preserve confirmed create/send receipts')
+            with urllib.request.urlopen(base[:-3] + '/_stats', timeout=5) as response:
+                after_restart = json.load(response)['requests']
+            if after_restart != before_restart:
+                raise RuntimeError('restart repeated a native Codex send')
+            evidence.update(phase='create_only_completed', result='PASS', reopen_read=after_wire,
+                            requests_before_restart=before_restart,
+                            requests_after_restart=after_restart)
+            persist_evidence(evidence_path, evidence)
+            print(json.dumps(success_receipt(evidence), sort_keys=True), flush=True)
+            return 0
         export_args = {'session_ref':session, 'format':'native', 'inline':True}
         exported = rpc_tool(core, 'session_export', export_args)
         evidence['native_export'] = exported

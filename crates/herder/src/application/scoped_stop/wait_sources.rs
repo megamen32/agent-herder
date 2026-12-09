@@ -156,7 +156,7 @@ impl DependencySource {
             return Ok(None);
         }
         let rows = {
-            let (_gate, writer) = self.authority.lock().map_err(|_| "scope_unavailable")?;
+            let writer = self.authority.read_snapshot().map_err(|_| "scope_unavailable")?;
             let mut stmt=writer.connection().prepare("SELECT session_ref FROM session_bindings WHERE node_ref=?1 AND instance_id=?2 AND native_session_id=?3")
                 .map_err(|_|"store_unavailable")?;
 

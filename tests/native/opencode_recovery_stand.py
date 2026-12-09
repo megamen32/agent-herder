@@ -21,7 +21,7 @@ from codex_recovery_stand import (
     model_fixture, namespace, owner_client, private_write, quota_backup, require,
     session_tool, wait_for,
 )
-from opencode_mcp_create_stand import api
+from opencode_mcp_create_stand import api, native_session_for
 
 INSTANCE = "opencode-recovery-fixture"
 CRASH_MODEL = "recover-after-crash"
@@ -33,6 +33,7 @@ UNKNOWN_FAILURE_MODEL = "unknown-terminal-native-failure"
 STOPPED_MODEL = "human-stop"
 QUESTION_MODEL = "pending-human-request"
 AMBIGUOUS_MODEL = "legacy-delivery-unknown"
+CREATE_MODEL = "full-create-success"
 PROTECTED_MODELS = (STOPPED_MODEL, QUESTION_MODEL, AMBIGUOUS_MODEL)
 QUOTA_MODEL = "terminal-quota"
 FALLBACK_PROVIDER = "fixture-reserve"
@@ -81,8 +82,10 @@ def providers(model, token):
                 return
             if selected == QUOTA_MODEL:
                 error = {"error": {"type": "insufficient_quota", "code": "insufficient_quota",
-                                   "message": "Fixture account quota exhausted"}}
+                                    "message": "Fixture account quota exhausted"}}
                 return self.reply(429, "application/json", json.dumps(error).encode())
+            if selected == CREATE_MODEL:
+                return super().chat(request, sequence)
             raise RuntimeError("unexpected request on the primary route")
 
     class Reserve(model.Handler):
@@ -134,6 +137,29 @@ def call(endpoint, path, body=None, status=200):
     response, value = api(endpoint, path, body)
     require(response == status, f"unexpected native status {response} for {path}")
     return value.get("data", value) if isinstance(value, dict) else value
+
+
+def full_create(client, endpoint, database):
+    arguments = {"instance_ref": INSTANCE, "request_key": "opencode-required-create",
+                 "prompt": "OPENCODE_REQUIRED_CREATE"}
+    submitted = client.request("tools/call", {"_meta": MCP_META, "name": "session_create",
+                                               "arguments": arguments})
+    task_id = submitted.get("taskId")
+    if isinstance(task_id, str):
+        def completed():
+            task = client.request("tasks/get", {"_meta": MCP_META, "taskId": task_id})
+            return task if task.get("status") == "completed" else None
+        content = wait_for("full OpenCode create did not complete", completed,
+                           seconds=45)["result"]["structuredContent"]
+    else:
+        content = submitted.get("structuredContent", {})
+    session_ref = content.get("create", {}).get("session_ref")
+    require(isinstance(session_ref, str) and content.get("prompt", {}).get("outcome") == "confirmed",
+            f"full OpenCode create was not confirmed: {content}")
+    with closing(sqlite3.connect(database)) as conn:
+        counts = conn.execute("SELECT (SELECT count(*) FROM tasks),(SELECT count(*) FROM intents),"
+                              "(SELECT count(*) FROM session_bindings)").fetchone()
+    return arguments, task_id, session_ref, counts
 
 
 def seed(endpoint, project, model):
@@ -247,9 +273,10 @@ def main():
     token = "fixture-" + secrets.token_hex(24)
     primary, reserve, interruptions, throttle_cleared = providers(module, token)
     with http_fixture(primary) as primary_url, http_fixture(reserve) as reserve_url:
-        primary_models = [*interruptions, THROTTLED_MODEL, CHAIN_MODEL, UNKNOWN_FAILURE_MODEL,
+        primary_models = [*interruptions, THROTTLED_MODEL, CHAIN_MODEL, UNKNOWN_FAILURE_MODEL, CREATE_MODEL,
                           QUOTA_MODEL, *PROTECTED_MODELS]
-        private_write(project / "opencode.json", json.dumps({"autoupdate": False, "provider": {
+        private_write(project / "opencode.json", json.dumps({"autoupdate": False,
+            "model": f"fixture-primary/{CREATE_MODEL}", "provider": {
             "fixture-primary": provider(primary_url, "fixture-primary-only", primary_models),
             FALLBACK_PROVIDER: provider(reserve_url, token, [FALLBACK_MODEL]),
         }}))
@@ -328,6 +355,15 @@ def main():
                 })
                 require(not stopped.get("isError") and stopped["structuredContent"]["hold"] == "active",
                         "OpenCode owner did not record the operator stop")
+                native_id = protected[STOPPED_MODEL]
+                context = provision.request("tools/call", {
+                    "_meta": MCP_META, "name": "session_context",
+                    "arguments": {"session_ref": refs[native_id]},
+                }).get("structuredContent", {})
+                require(context.get("session_ref") == refs[native_id]
+                        and context.get("address", {}).get("native_session_id") == native_id
+                        and context.get("human_stop", {}).get("held") is True,
+                        "native OpenCode context lost the exact registered session or its stop")
             wrong, exact = root / "foreign-quota.sqlite", root / "exact-quota.sqlite"
             quota_backup(wrong, token, OTHER_ACCOUNT)
             quota_backup(exact, token, ACCOUNT)
@@ -433,6 +469,27 @@ def main():
                 require(verified(reopened, endpoint, database, shutdown, refs[shutdown], shutdown_input,
                                  module.ANSWER, "fixture-primary", SHUTDOWN_MODEL) == shutdown_receipt,
                         "owner restart did not retain the recovery after SIGTERM")
+                create_arguments, create_task, create_ref, create_counts = full_create(
+                    reopened, endpoint, database)
+            with owner_client(args.core, profile, env) as create_reopened:
+                context = create_reopened.request("tools/call", {"_meta": MCP_META,
+                    "name": "session_context", "arguments": {"session_ref": create_ref}})
+                require(context.get("structuredContent", {}).get("session_ref") == create_ref,
+                        "OpenCode owner restart lost the durable create binding")
+                native_id = native_session_for(database, create_ref)
+                transcript = json.dumps(messages(endpoint, native_id))
+                require("OPENCODE_REQUIRED_CREATE" in transcript and module.ANSWER in transcript,
+                        f"OpenCode restart lost the exact native create transcript: {transcript[-3000:]}")
+                replay = create_reopened.request("tools/call", {"_meta": MCP_META,
+                    "name": "session_create", "arguments": create_arguments})
+                replay_text = json.dumps(replay)
+                require((isinstance(create_task, str) and create_task in replay_text)
+                        or create_ref in replay_text or "idempotency_conflict" in replay_text,
+                        f"OpenCode create replay lost its durable result: {replay}")
+                with closing(sqlite3.connect(database)) as conn:
+                    replay_counts = conn.execute("SELECT (SELECT count(*) FROM tasks),"
+                        "(SELECT count(*) FROM intents),(SELECT count(*) FROM session_bindings)").fetchone()
+                require(replay_counts == create_counts, "OpenCode create replay changed durable rows")
             require(durable(database, exhausted) == exhausted_rows
                     and primary.received.count(CRASH_MODEL) == 2 and primary.received.count(QUOTA_MODEL) == failures
                     and primary.received.count(THROTTLED_MODEL) == 2
@@ -454,6 +511,7 @@ def main():
                               "same_model_429_receipt": throttle_receipt, "same_model_429_requests": 2,
                               "fallback_receipt": fallback_receipt, "fallback_requests": reserve.count,
                               "protected_continuations": {model: 0 for model in protected},
+                              "full_create": "confirmed_restart_no_replay",
                               "replayed": 0}), flush=True)
 
 

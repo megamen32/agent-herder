@@ -9,7 +9,7 @@ use rusqlite::{OptionalExtension, params};
 impl ScopedAuthority {
     /// A missing row means this is not a delivery task owned by the caller.
     /// Policy is consulted only after the authoritative binding is read and
-    /// the gate released; lineage never creates a grant by itself.
+    /// the read snapshot released; lineage never creates a grant by itself.
     pub(super) fn current_task_read_grants(
         &self,
         identity: &ConnectionIdentity,
@@ -21,7 +21,7 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         };
         let row = {
-            let (_guard, writer) = self.lock()?;
+            let writer = self.read_snapshot()?;
             writer.connection().query_row("SELECT i.target,b.node_ref,b.instance_id FROM intents i JOIN tasks t ON t.task_id=i.task_id JOIN session_bindings b ON b.session_ref=i.target JOIN humanstop_sessions s ON s.session_ref=b.session_ref WHERE t.task_id=?1 AND t.principal=?2 AND i.principal=?2 AND s.authority_generation=?3 AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='global') AND EXISTS(SELECT 1 FROM humanstop_scopes WHERE session_ref=s.session_ref AND scope_ref='session:'||s.session_ref)",params![task_id,principal.id.0,self.generation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?))).optional().map_err(|_|GateError::Store)?
         };
         let Some((target, node, instance)) = row else {

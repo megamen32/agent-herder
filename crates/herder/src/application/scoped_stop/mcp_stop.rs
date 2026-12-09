@@ -147,6 +147,7 @@ impl<C: BoundedNativeInterrupt + Send + Sync + 'static> ApplicationPort
                 )
             };
             let result = match &self.control {
+                _ if crate::mcp::transport::hold_only_stop() => stop_exact(None),
                 StopControl::HoldOnly => stop_exact(None),
                 StopControl::BrowserInput(control) => stop_exact(Some(control.as_ref())),
                 StopControl::Turn(control) => {

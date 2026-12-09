@@ -43,17 +43,20 @@ class ToolCallTest(unittest.TestCase):
             request = urllib.request.Request(
                 f'http://127.0.0.1:{port}/v1/chat/completions',
                 json.dumps({'model': 'herder-test', 'stream': False,
-                            'tools': [{'type': 'function', 'function': {
-                                'name': 'herder_native_stdio_create'}}]}).encode(),
+                             'tools': [
+                                 {'type': 'function', 'function': {'name': 'herder_native_stdio_automation_create'}},
+                                 {'type': 'function', 'function': {'name': 'herder_native_stdio_session_create'}},
+                             ]}).encode(),
                 {'Content-Type': 'application/json'})
             with urllib.request.urlopen(request, timeout=5) as response:
                 body = response.read().decode()
-            self.assertIn('herder_native_stdio_create', body)
+            self.assertIn('herder_native_stdio_session_create', body)
             self.assertIn('OPENCODE_MCP_CREATE_FIXTURE', body)
             with urllib.request.urlopen(f'http://127.0.0.1:{port}/_stats', timeout=5) as response:
                 stats = json.loads(response.read().decode())
-            self.assertEqual(stats['tool_request_tools'], [['herder_native_stdio_create']])
-            self.assertEqual(stats['tool_calls'][0]['name'], 'herder_native_stdio_create')
+            self.assertEqual(stats['tool_request_tools'], [[
+                'herder_native_stdio_automation_create', 'herder_native_stdio_session_create']])
+            self.assertEqual(stats['tool_calls'][0]['name'], 'herder_native_stdio_session_create')
         finally:
             proc.terminate()
             proc.wait(timeout=5)

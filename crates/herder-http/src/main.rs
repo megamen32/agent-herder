@@ -50,6 +50,10 @@ mod sso_owner_tests {
     }
 }
 
+#[cfg(test)]
+#[path = "../tests/owner_admission.rs"]
+mod owner_admission;
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn main() -> Result<(), &'static str> {
     Err("trusted owner profiles require Linux or macOS")
@@ -125,12 +129,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         format!("{origin}/mcp"),
     );
     // The previous server's public registrations belong only to this issuer and owner store.
-    if origin == "https://agent.bezrabotnyi.com" && !auth_config_supplied
+    if origin == "https://agent.bezrabotnyi.com"
+        && !auth_config_supplied
         && std::env::var_os("AGENT_HERDER_OAUTH_STATE").is_none()
     {
-        oauth.legacy_registry = std::env::home_dir().map(|home| {
-            home.join(".local/state/agent-herder/settings/mcp-oauth-tokens.json")
-        });
+        oauth.legacy_registry = std::env::home_dir()
+            .map(|home| home.join(".local/state/agent-herder/settings/mcp-oauth-tokens.json"));
     }
     let oauth = Arc::new(oauth);
     if matches!(cfg, access::Config::None)
@@ -187,8 +191,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (handler, server) = local_owner::owner_multi::build_http(profiles).await?;
     serve_http(
-        listener, address, origin, web, cfg, insecure, owner, accepts_opencode_caller, handler,
-        server, oauth,
+        listener,
+        address,
+        origin,
+        web,
+        cfg,
+        insecure,
+        owner,
+        accepts_opencode_caller,
+        handler,
+        server,
+        oauth,
     )
     .await
 }
@@ -219,6 +232,30 @@ mod caller_profile_tests {
     }
 
     #[test]
+    fn owner_request_limit_defaults_to_node_capacity_and_rejects_invalid_values() {
+        use serde_json::json;
+        let mut profile = json!({"kind":"codex","node":"local","principal":"owner","instance":"codex",
+            "executable":"/fixture/runner","code_home":"/fixture","cwd":"/fixture"});
+        assert_eq!(
+            serde_json::from_value::<OwnerProfile>(profile.clone())
+                .unwrap()
+                .request_limit,
+            8
+        );
+        profile["request_limit"] = json!(2);
+        assert_eq!(
+            serde_json::from_value::<OwnerProfile>(profile.clone())
+                .unwrap()
+                .request_limit,
+            2
+        );
+        for invalid in [json!(0), json!(9), json!("4"), json!(-1), json!(null)] {
+            profile["request_limit"] = invalid;
+            assert!(serde_json::from_value::<OwnerProfile>(profile.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn codex_primary_uses_only_the_same_owner_and_node_opencode_binding() {
         let codex = profile("codex", "local", "owner");
         let zcode = profile("zcode", "local", "owner");
@@ -227,9 +264,18 @@ mod caller_profile_tests {
         let other_owner = profile("opencode", "local", "other");
         let opencode = profile("opencode", "local", "owner");
 
-        assert!(!has_local_opencode_caller(&codex, [&codex, &zcode, &chatgpt]));
-        assert!(!has_local_opencode_caller(&codex, [&codex, &remote, &other_owner]));
-        assert!(has_local_opencode_caller(&codex, [&codex, &zcode, &chatgpt, &opencode]));
+        assert!(!has_local_opencode_caller(
+            &codex,
+            [&codex, &zcode, &chatgpt]
+        ));
+        assert!(!has_local_opencode_caller(
+            &codex,
+            [&codex, &remote, &other_owner]
+        ));
+        assert!(has_local_opencode_caller(
+            &codex,
+            [&codex, &zcode, &chatgpt, &opencode]
+        ));
         assert!(has_local_opencode_caller(&opencode, [&opencode]));
     }
 }

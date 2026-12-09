@@ -150,6 +150,33 @@ Mcp-Name: <tool name or task id>
 `tasks/get`, передавая тот же `taskId` в `Mcp-Name`. Не подставляйте реальные
 токены или значения конфигов в probe-скрипты.
 
+## Owner request admission canary
+
+`owner.request_limit` in a trusted owner profile accepts an integer from 1 to 8
+and defaults to 8. The shared node limit stays at 8. The journal's
+`herder_owner_admission` start/end events correlate by process and opaque
+request number. They contain method, owner, principal, timestamp/elapsed time
+and end reason only. A start without an end in the current process is still
+holding capacity; a caller timeout alone does not release it.
+
+In a private HTTP fixture, set one Codex owner to a limit of 1 and hold an
+authorized native read at the fixture adapter. Send one `session_create` with
+an isolated prompt, `on_complete: "none"`, and a fresh stable `request_key`.
+It should promptly return a queued task. A duplicate attaches to that task.
+Release the read, use `tasks/get` on the original task, and verify one native
+thread start, one first-turn receipt, and both admission leases returned.
+Exact registry `session_resolve` should still work while the Codex owner is
+saturated. A queue ticket survives a client disconnect; a Herder restart never
+replays it. Reconcile interrupted or UNKNOWN receipts before considering a retry.
+
+For deployment acceptance, use only a separately authorized disposable Codex
+target and natural concurrent traffic. Keep the existing node cap and auth mode.
+Read the receipt before considering another request; never simulate pressure on
+production or repeat an uncertain create. A scoped STOP still routes to its
+registered owner. Saturated native Codex/OpenCode owners can persist the scoped
+hold without issuing a native interrupt. A later exact stop can use the normal
+interrupt path once capacity returns.
+
 ## Четыре рецепта в одном формате
 
 Все четыре записи прочитаны: `/tmp/opencode/herder-admission/DEV-RECIPE.md`,
