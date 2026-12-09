@@ -117,7 +117,7 @@ const runView = (value: RuntimeRun, nodes: RuntimeNode[] = [], state: RuntimeSta
   id: value.id, workflowName: value.metadata?.workflow ?? "", status: value.state, trigger: "Manual / automation",
   startedAt: date(value.created_at_ms), finishedAt: ["completed", "failed", "cancelled", "interrupted"].includes(value.state) ? date(value.updated_at_ms) : undefined,
   error: value.error ?? undefined,
-  steps: nodes.map((node) => ({ id: node.id, kind: (node.kind === "agent.ask" ? "agent" : ["trigger", "phase", "agent", "branch", "wait", "retry", "receipt"].includes(node.kind) ? node.kind : "code") as WorkflowStepKind, label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: `#/session/${encodeURIComponent(`${node.harness}:${node.native_session_id}`)}` } : undefined) })),
+  steps: nodes.map((node) => ({ id: node.id, kind: (node.kind === "agent.ask" ? "agent" : ["trigger", "phase", "agent", "branch", "wait", "retry", "receipt"].includes(node.kind) ? node.kind : "code") as WorkflowStepKind, label: node.kind, status: (["pending", "running", "waiting", "completed", "failed", "skipped"].includes(node.status ?? "") ? node.status : "unknown") as WorkflowStepStatus, session: node.session ?? (node.remote === false && node.harness && node.native_session_id ? { label: node.native_session_id, url: `/?page=chat#/session/${encodeURIComponent(`${node.harness}:${node.native_session_id}`)}` } : undefined) })),
   state: state.map((item) => ({ key: item.key, redactedValue: "••••••••", revision: item.revision, lastWriter: item.last_writer_run ?? "—", lastWrittenAt: date(item.last_writer_at_ms) })),
 });
 
@@ -181,7 +181,8 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       method: "POST",
       body: JSON.stringify({ args }),
       });
-      return runView({ id: started.run_id, state: started.status, created_at_ms: Date.now(), updated_at_ms: Date.now(), metadata: { workflow: name } });
+      const current = await request<{ run: RuntimeRun }>(`/api/workflow-runs/${encodeURIComponent(started.run_id)}`);
+      return runView(current.run);
     },
   };
 }

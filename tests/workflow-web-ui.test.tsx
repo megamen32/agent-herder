@@ -101,7 +101,7 @@ describe("workflow API contract", () => {
     expect(result.definitions[0]).toMatchObject({ name: "review", revision: 3 });
     expect(result.automations[0]).toMatchObject({ id: "auto", workflowName: "review", trigger: { kind: "cron", label: "0 9 * * *" } });
     expect(result.executions).toHaveLength(0);
-    expect(result.activeRuns[0]).toMatchObject({ id: "run", workflowName: "review", status: "running", steps: [{ id: "call:1" }, { id: "call:2", session: { url: "#/session/codex%3Athread%3A7" } }], state: [{ key: "secret", redactedValue: "••••••••" }] });
+    expect(result.activeRuns[0]).toMatchObject({ id: "run", workflowName: "review", status: "running", steps: [{ id: "call:1" }, { id: "call:2", session: { url: "/?page=chat#/session/codex%3Athread%3A7" } }], state: [{ key: "secret", redactedValue: "••••••••" }] });
     expect(result.activeRuns[0].steps[0].session).toBeUndefined();
   });
   it("uses the backend definition graph rather than guessing calls in strings", async () => {
@@ -140,6 +140,7 @@ describe("workflow API contract", () => {
       { url: "/api/workflows/review-release?revision=4", method: "DELETE", body: undefined },
       { url: "/api/workflow-automations/automation-review", method: "PATCH", body: JSON.stringify({ enabled: true, revision: 2 }) },
       { url: "/api/workflows/review-release/runs", method: "POST", body: JSON.stringify({ args: { branch: "main" } }) },
+      { url: "/api/workflow-runs/run", method: "GET", body: undefined },
     ]);
   });
 });

@@ -251,7 +251,7 @@ export function WorkflowScreen({ client = createWorkflowClient() }: { client?: W
     try {
       const next = await client.list();
       setOverview(next);
-      setSelectedExecution((current) => current && [...next.activeRuns, ...next.executions].some((run) => run.id === current.id) ? current : next.activeRuns[0] ?? next.executions[0]);
+      setSelectedExecution((current) => [...next.activeRuns, ...next.executions].find((run) => run.id === current?.id) ?? next.activeRuns[0] ?? next.executions[0]);
       const selectedName = definition?.name && next.definitions.some((item) => item.name === definition.name) ? definition.name : next.definitions[0]?.name;
       if (selectedName) await openDefinition(selectedName); else { setDefinition(undefined); setDraftName(""); setDraftSource(""); }
     } catch (cause) { setError(cause instanceof Error ? cause.message : "Не удалось загрузить workflows"); }
@@ -278,7 +278,7 @@ export function WorkflowScreen({ client = createWorkflowClient() }: { client?: W
   };
   const run = () => {
     if (!definition) return;
-    void operate(async () => { const execution = await client.run(definition.name, {}); setSelectedExecution(execution); setOverview(await client.list()); });
+    void operate(async () => { const execution = await client.run(definition.name, {}); const next = await client.list(); setSelectedExecution([...next.activeRuns, ...next.executions].find((run) => run.id === execution.id) ?? execution); setOverview(next); });
   };
   const toggleAutomation = (automation: WorkflowAutomation) => void operate(async () => {
     await client.setAutomationEnabled(automation.id, { enabled: !automation.enabled, expectedRevision: automation.revision });
