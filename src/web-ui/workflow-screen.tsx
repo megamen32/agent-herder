@@ -32,9 +32,11 @@ const statusLabel: Record<WorkflowRunStatus, string> = {
   queued: "В очереди",
   running: "Работает",
   waiting: "Ждёт",
+  cancelling: "Отменяется",
   completed: "Завершён",
   failed: "Ошибка",
   cancelled: "Отменён",
+  interrupted: "Прерван",
 };
 
 const formatDate = (value?: string): string => {
@@ -91,9 +93,9 @@ export function WorkflowInspection({ definition, execution }: { definition?: Wor
     <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual />
     {execution?.error && <div className="workflow-run-error" role="alert">{execution.error}</div>}
     <section className="workflow-state" aria-label="Состояние workflow только для чтения">
-      <div className="workflow-step-heading"><h4>Durable state</h4><small>Значения редактировать нельзя</small></div>
+      <div className="workflow-step-heading"><h4>Durable state</h4><small>Текущее состояние workflow, значения скрыты</small></div>
       {!execution?.state.length
-        ? <p className="workflow-empty-inline">Сохранённых переменных в этом запуске нет.</p>
+        ? <p className="workflow-empty-inline">Сохранённых переменных нет.</p>
         : <dl>{execution.state.map((variable) => <div key={variable.key}>
           <dt><code>{variable.key}</code><strong>{variable.redactedValue}</strong></dt>
           <dd>Ревизия {variable.revision} · {variable.lastWriter} · {formatDate(variable.lastWrittenAt)}</dd>

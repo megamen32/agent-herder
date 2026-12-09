@@ -5940,6 +5940,12 @@ pub fn execution_graph(run: &JobRecord) -> Value {
             if let Some(native) = dispatch["native_session_id"].as_str() {
                 node["native_session_id"] = json!(native);
             }
+            if let Some(harness) = dispatch["harness"].as_str() {
+                node["harness"] = json!(harness);
+            }
+            if let Some(remote) = dispatch["remote"].as_bool() {
+                node["remote"] = json!(remote);
+            }
         }
         if index > 0 {
             edges.push(json!({
@@ -7232,7 +7238,7 @@ mod tests {
             result: Some(json!({
                 "journal": {},
                 "pending": [{"key":"0:agent.ask","kind":"agent.ask","args":{}}],
-                "dispatch": {"0:agent.ask":{"session_ref":"codex://host/thread-7","native_session_id":"thread-7"}}
+                "dispatch": {"0:agent.ask":{"session_ref":"codex://host/thread-7","native_session_id":"thread-7","harness":"codex","remote":false}}
             })),
             metadata: Some(json!({
                 "workflow":"sample",
@@ -7244,6 +7250,8 @@ mod tests {
         let trace = execution_graph(&run);
         assert_eq!(trace["nodes"][0]["session_ref"], "codex://host/thread-7");
         assert_eq!(trace["nodes"][0]["native_session_id"], "thread-7");
+        assert_eq!(trace["nodes"][0]["harness"], "codex");
+        assert_eq!(trace["nodes"][0]["remote"], false);
         assert!(!trace.to_string().contains("never-in-graph"));
     }
 

@@ -85,14 +85,39 @@ const overview: WorkflowOverview = {
 };
 
 describe("workflow API contract", () => {
+  it("adapts runtime overview, graphs and redacted state without inventing session links", async () => {
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input);
+      const payload: Record<string, unknown> = {
+        "/api/workflows": { workflows: [{ name: "review", revision: 3, updated_at_ms: 1000 }] },
+        "/api/workflow-automations": { automations: [{ automation_ref: "auto", workflow: "review", revision: 2, enabled: true, trigger: { cron: "0 9 * * *", webhook: null }, updated_at_ms: 1000 }] },
+        "/api/workflow-runs": { runs: [{ id: "run", state: "running", created_at_ms: 1000, updated_at_ms: 2000, metadata: { workflow: "review" } }] },
+        "/api/workflow-runs/run/graph": { graph: { kind: "execution", nodes: [{ id: "call:1", kind: "agent", status: "completed", session_ref: "opaque", native_session_id: "native" }, { id: "call:2", kind: "agent.ask", status: "completed", session_ref: "ref", native_session_id: "thread:7", harness: "codex", remote: false }], edges: [], inspection_only: true } },
+        "/api/workflows/review/state": { state: [{ key: "secret", value: null, redacted: true, revision: 4, last_writer_run: "run", last_writer_at_ms: 2000 }] },
+      };
+      return new Response(JSON.stringify(payload[path] ?? {}), { status: 200 });
+    };
+    const result = await createWorkflowClient(fetchImpl).list();
+    expect(result.definitions[0]).toMatchObject({ name: "review", revision: 3 });
+    expect(result.automations[0]).toMatchObject({ id: "auto", workflowName: "review", trigger: { kind: "cron", label: "0 9 * * *" } });
+    expect(result.executions).toHaveLength(0);
+    expect(result.activeRuns[0]).toMatchObject({ id: "run", workflowName: "review", status: "running", steps: [{ id: "call:1" }, { id: "call:2", session: { url: "#/session/codex%3Athread%3A7" } }], state: [{ key: "secret", redactedValue: "••••••••" }] });
+    expect(result.activeRuns[0].steps[0].session).toBeUndefined();
+  });
+  it("uses the backend definition graph rather than guessing calls in strings", async () => {
+    const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input).endsWith("/graph")
+      ? { graph: { nodes: [{ id: "code", kind: "code", label: "TypeScript code" }, { id: "op", kind: "operation", operation: "http" }] } }
+      : { workflow: { name: "review", source: "const x = 'ask()'", revision: 1, updated_at_ms: 1000 } }), { status: 200 });
+    const result = await createWorkflowClient(fetchImpl).getDefinition("review");
+    expect(result.graph?.map((node) => node.label)).toEqual(["TypeScript code", "http"]);
+  });
   it("uses exact REST request shapes for definition CRUD, automation toggles, and manual runs", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchImpl: typeof fetch = async (input, init) => {
       calls.push({ url: String(input), init });
-      return new Response(JSON.stringify({
-        definitions: [], automations: [], executions: [], activeRuns: [],
-        definition, automation: overview.automations[0], execution: overview.executions[0], deleted: true,
-      }), { status: 200, headers: { "content-type": "application/json" } });
+      const workflow = { name: definition.name, source: definition.source, revision: 4, updated_at_ms: 1000 };
+      const automation = { automation_ref: "automation-review", workflow: "review-release", trigger: { cron: "daily" }, revision: 2, updated_at_ms: 1000, enabled: true };
+      return new Response(JSON.stringify({ workflows: [], automations: [], runs: [], workflow, automation, graph: { nodes: [] }, run_id: "run", status: "queued", run: { id: "run", state: "queued", metadata: { workflow: "review-release" }, created_at_ms: 1000 } }), { status: 200, headers: { "content-type": "application/json" } });
     };
     const client = createWorkflowClient(fetchImpl);
 
@@ -106,11 +131,14 @@ describe("workflow API contract", () => {
 
     expect(calls.map(({ url, init }) => ({ url, method: init?.method ?? "GET", body: init?.body }))).toEqual([
       { url: "/api/workflows", method: "GET", body: undefined },
+      { url: "/api/workflow-automations", method: "GET", body: undefined },
+      { url: "/api/workflow-runs", method: "GET", body: undefined },
       { url: "/api/workflows/review%2Frelease", method: "GET", body: undefined },
+      { url: "/api/workflows/review%2Frelease/graph", method: "GET", body: undefined },
       { url: "/api/workflows", method: "POST", body: JSON.stringify({ name: "review-release", source: "phase('Review')" }) },
       { url: "/api/workflows/review-release", method: "PUT", body: JSON.stringify({ source: "phase('Ship')", expectedRevision: 4 }) },
-      { url: "/api/workflows/review-release", method: "DELETE", body: JSON.stringify({ expectedRevision: 4 }) },
-      { url: "/api/workflow-automations/automation-review", method: "PATCH", body: JSON.stringify({ enabled: true, expectedRevision: 2 }) },
+      { url: "/api/workflows/review-release?revision=4", method: "DELETE", body: undefined },
+      { url: "/api/workflow-automations/automation-review", method: "PATCH", body: JSON.stringify({ enabled: true, revision: 2 }) },
       { url: "/api/workflows/review-release/runs", method: "POST", body: JSON.stringify({ args: { branch: "main" } }) },
     ]);
   });

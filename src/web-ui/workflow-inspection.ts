@@ -33,5 +33,5 @@ export function inspectWorkflowSource(source: string): WorkflowStep[] {
 }
 
 export function declaredSteps(definition?: WorkflowDefinition): WorkflowStep[] {
-  return definition ? inspectWorkflowSource(definition.source) : [];
+  return definition?.graph ?? (definition ? [{ id: "code", kind: "code", label: "TypeScript code", status: "unknown" }] : []);
 }
