@@ -150,6 +150,7 @@ pub struct NativeServer {
     application: Option<Arc<dyn ApplicationPort>>,
     isolation: Option<Arc<OwnerIsolation>>,
     node_slots: Option<Arc<tokio::sync::Semaphore>>,
+    workflow_save_waiter: Option<Arc<tokio::sync::Mutex<()>>>,
 }
 
 impl Default for NativeServer {
@@ -159,6 +160,7 @@ impl Default for NativeServer {
             application: None,
             isolation: None,
             node_slots: None,
+            workflow_save_waiter: None,
         }
     }
 }
@@ -179,6 +181,7 @@ impl NativeServer {
             application: Some(application),
             isolation: None,
             node_slots: None,
+            workflow_save_waiter: None,
         }
     }
 
@@ -197,6 +200,10 @@ impl NativeServer {
     pub fn set_node_slots(&mut self, slots: Arc<tokio::sync::Semaphore>) {
         self.node_slots = Some(slots);
     }
+    pub(crate) fn with_workflow_save_wait(mut self) -> Self {
+        self.workflow_save_waiter = Some(Arc::new(tokio::sync::Mutex::new(())));
+        self
+    }
 
     /// Narrow internal entry for a trusted application-internal caller.
     /// Same isolation, admission and fence as ordinary tool calls; never
@@ -206,7 +213,7 @@ impl NativeServer {
         request: catalog::Dispatched,
     ) -> Option<CallToolResult> {
         let application = self.application.as_ref()?;
-        self.call_application(application, request).await
+        self.call_application(application, request, None).await
     }
 
     /// Effectful edge of `wait_await`: repeat the pure probe until the
@@ -237,7 +244,7 @@ impl NativeServer {
                 request: await_turn::probe(target),
                 access: catalog::Access::Read,
             };
-            let read = self.call_application(application, probe).await;
+            let read = self.call_application(application, probe, None).await;
             let (content, is_error) = match read {
                 Some(result) => (
                     result.structured_content.unwrap_or(Value::Null),
@@ -274,6 +281,7 @@ impl NativeServer {
         &self,
         application: &Arc<dyn ApplicationPort>,
         request: catalog::Dispatched,
+        ctx: Option<&RequestContext<RoleServer>>,
     ) -> Option<CallToolResult> {
         // These owner-policy operations use verified configuration only, so
         // discovery remains available even when this owner's adapter is busy.
@@ -298,25 +306,59 @@ impl NativeServer {
                 json!({"code":"owner_read_cooling_down","effect":"none"}),
             ));
         }
-        let node_permit = match self
-            .node_slots
-            .clone()
-            .map(|slots| slots.try_acquire_owned())
-            .transpose()
-        {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Some(CallToolResult::structured_error(
-                    json!({"code":"node_busy","effect":"none"}),
-                ));
-            }
+        let started = tokio::time::Instant::now();
+        let acquire_node = || {
+            self.node_slots
+                .clone()
+                .map(|slots| slots.try_acquire_owned())
+                .transpose()
         };
-        let permit = match isolation.slots.clone().try_acquire_owned() {
-            Ok(permit) => permit,
+        let node_busy = || {
+            Some(CallToolResult::structured_error(
+                json!({"code":"node_busy","effect":"none"}),
+            ))
+        };
+        let owner_busy = || {
+            Some(CallToolResult::structured_error(
+                json!({"code":"owner_busy","effect":"none","message":"This owner has too many active requests"}),
+            ))
+        };
+        let Ok(node_permit) = acquire_node() else {
+            return node_busy();
+        };
+        let (permit, node_permit) = match isolation.slots.clone().try_acquire_owned() {
+            Ok(permit) => (permit, node_permit),
             Err(_) => {
-                return Some(CallToolResult::structured_error(
-                    json!({"code":"owner_busy","effect":"none","message":"This owner has too many active requests"}),
-                ));
+                let (
+                    Some(waiter),
+                    Some(ctx),
+                    catalog::Request::Workflow(catalog::Workflow::Save { .. }),
+                ) = (&self.workflow_save_waiter, ctx, &request.request)
+                else {
+                    return owner_busy();
+                };
+                // One live save may wait without tying up shared node capacity.
+                drop(node_permit);
+                let Ok(_waiter) = waiter.try_lock() else {
+                    return owner_busy();
+                };
+                let permit = tokio::select! {
+                    biased;
+                    _ = ctx.ct.cancelled() => {
+                        return Some(CallToolResult::structured_error(json!({"code":"cancelled","effect":"none"})));
+                    }
+                    result = tokio::time::timeout(
+                        isolation.read_timeout,
+                        isolation.slots.clone().acquire_owned(),
+                    ) => {
+                        let Ok(Ok(permit)) = result else { return owner_busy(); };
+                        permit
+                    }
+                };
+                let Ok(node_permit) = acquire_node() else {
+                    return node_busy();
+                };
+                (permit, node_permit)
             }
         };
         let application = application.clone();
@@ -362,7 +404,7 @@ impl NativeServer {
         } else {
             // Submitted mutations retain their durable receipt and execution
             // guard until the adapter reports its bounded outcome. Never replay.
-            match tokio::time::timeout(isolation.mutation_timeout, &mut task).await {
+            match tokio::time::timeout_at(started + isolation.mutation_timeout, &mut task).await {
                 Ok(result) => result,
                 Err(_) => {
                     task.abort(); // Cancels only work that has not started.
@@ -596,7 +638,7 @@ impl ServerHandler for NativeServer {
             let result = tokio::select! {
                 biased;
                 _ = ctx.ct.cancelled(), if read => return Err(ErrorData::internal_error("Read cancelled", None)),
-                result = server.call_application(application, parsed) => result,
+                result = server.call_application(application, parsed, Some(&ctx)) => result,
             };
             if let Some(result) = result {
                 if interactive
@@ -672,7 +714,7 @@ mod wire_tests {
         }));
         let read = || catalog::dispatch("discover_projects", json!({})).unwrap();
         let started = std::time::Instant::now();
-        let result = server.call_application(&app, read()).await.unwrap();
+        let result = server.call_application(&app, read(), None).await.unwrap();
         assert_eq!(
             result.structured_content.unwrap()["code"],
             "owner_read_timeout"
@@ -682,7 +724,7 @@ mod wire_tests {
             server.isolation.as_ref().unwrap().slots.available_permits(),
             3
         );
-        let result = server.call_application(&app, read()).await.unwrap();
+        let result = server.call_application(&app, read(), None).await.unwrap();
         assert_eq!(
             result.structured_content.unwrap()["code"],
             "owner_read_cooling_down"
@@ -695,7 +737,7 @@ mod wire_tests {
             json!({"session_ref":"fixture","request_key":"fixture"}),
         )
         .unwrap();
-        let result = server.call_application(&app, mutation).await.unwrap();
+        let result = server.call_application(&app, mutation, None).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["completed"], true);
         assert_eq!(concrete.calls.load(Ordering::SeqCst), 2);
     }
@@ -721,10 +763,10 @@ mod wire_tests {
             json!({"session_ref":"fixture","request_key":"fixture"}),
         )
         .unwrap();
-        let result = owner.call_application(&app, mutation).await.unwrap();
+        let result = owner.call_application(&app, mutation, None).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["retry"], "read_receipt");
         let read = catalog::dispatch("discover_projects", json!({})).unwrap();
-        let result = sibling.call_application(&app, read).await.unwrap();
+        let result = sibling.call_application(&app, read, None).await.unwrap();
         assert_eq!(result.structured_content.unwrap()["code"], "node_busy");
         // The worker returns the slot when the submitted operation finishes.
         let _permit = tokio::time::timeout(Duration::from_secs(2), node.acquire())
@@ -983,6 +1025,163 @@ mod wire_tests {
             .await
             .unwrap();
         serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap()
+    }
+
+    struct WorkflowWithHeldReads {
+        workflows: crate::workflows::WorkflowApplication,
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl ApplicationPort for WorkflowWithHeldReads {
+        fn call<'a>(
+            &'a self,
+            identity: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                if matches!(
+                    request,
+                    catalog::Request::Session(catalog::Session::Messages { .. })
+                ) {
+                    self.started.add_permits(1);
+                    self.release.acquire().await.unwrap().forget();
+                    return Some(CallToolResult::structured(json!({"messages":[]})));
+                }
+                self.workflows.call(identity, request).await
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_save_waits_for_existing_owner_capacity() {
+        use crate::application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("state.db");
+        let authority = Arc::new(
+            ScopedAuthority::new(
+                database.clone(),
+                directory.path().join("gate"),
+                "test".into(),
+            )
+            .unwrap(),
+        );
+        let app = Arc::new(WorkflowWithHeldReads {
+            workflows: crate::workflows::WorkflowApplication::open(&database).unwrap(),
+            started: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let identity = ConnectionIdentity::new(
+            Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("test-owner".into()),
+            }),
+            None,
+        );
+        let mut server = ScopedTaskServer::new(identity, vec![], authority, app.clone())
+            .with_workflow_save_wait();
+        let node = Arc::new(tokio::sync::Semaphore::new(8));
+        server.set_node_slots(node.clone());
+        let (client, io) = tokio::io::duplex(65536);
+        let task =
+            tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28", "io.modelcontextprotocol/clientCapabilities":{}, "io.modelcontextprotocol/clientInfo":{"name":"admission-test","version":"1"}});
+        let call = |id, name, arguments| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":name,"arguments":arguments}});
+        for id in 1..=4 {
+            let read = call(
+                id,
+                "session_messages",
+                json!({"session_ref":"session:fixture"}),
+            );
+            write
+                .write_all(format!("{read}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), app.started.acquire_many(4))
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert_eq!(node.available_permits(), 4);
+
+        let source = "export default async function main() { return 'fixture'; }";
+        let args = json!({"name":"admission-fixture","source":source,"triggers":[]});
+        let save = call(5, "workflow_save", args.clone());
+        write
+            .write_all(format!("{save}\n").as_bytes())
+            .await
+            .unwrap();
+        let early = tokio::time::timeout(Duration::from_millis(100), lines.next_line()).await;
+        assert!(
+            early.is_err(),
+            "save replied before an owner slot returned: {early:?}"
+        );
+        assert_eq!(
+            node.available_permits(),
+            4,
+            "waiting must not hold node capacity"
+        );
+        let second = call(
+            8,
+            "workflow_save",
+            json!({"name":"refused-fixture","source":source}),
+        );
+        let refused = wire_exchange(&mut write, &mut lines, &second).await;
+        assert_eq!(refused["id"], 8, "{refused}");
+        assert_eq!(
+            refused["result"]["structuredContent"]["code"], "owner_busy",
+            "{refused}"
+        );
+        assert_eq!(refused["result"]["structuredContent"]["effect"], "none");
+        assert!(!database.with_extension("workflows.json").exists());
+
+        app.release.add_permits(1);
+        let mut saved = None;
+        for _ in 0..2 {
+            let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            if response["id"] == 5 {
+                saved = Some(response);
+            }
+        }
+        let saved = saved.expect("one response must be the admitted save");
+        assert_eq!(
+            saved["result"]["structuredContent"]["workflow"]["source"], source,
+            "{saved}"
+        );
+        assert_eq!(
+            node.available_permits(),
+            5,
+            "three reads still hold their leases"
+        );
+
+        app.release.add_permits(3);
+        for _ in 0..3 {
+            lines.next_line().await.unwrap().unwrap();
+        }
+        let replay = wire_exchange(&mut write, &mut lines, &call(6, "workflow_save", args)).await;
+        let get = call(7, "workflow_get", json!({"name":"admission-fixture"}));
+        let readback = wire_exchange(&mut write, &mut lines, &get).await;
+        let saved = &readback["result"]["structuredContent"]["workflow"];
+        assert_eq!(saved["source"], source, "{readback}");
+        assert_eq!(saved["triggers"], json!([]));
+        assert_eq!(&replay["result"]["structuredContent"]["workflow"], saved);
+        let refused = call(9, "workflow_get", json!({"name":"refused-fixture"}));
+        let missing = wire_exchange(&mut write, &mut lines, &refused).await;
+        assert_eq!(
+            missing["result"]["structuredContent"]["code"], "workflow_not_found",
+            "{missing}"
+        );
+        drop(write);
+        drop(lines);
+        task.await.unwrap();
     }
 
     #[tokio::test]

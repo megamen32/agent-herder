@@ -1513,7 +1513,8 @@ fn build_owner(
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
         .with_create_policy(policy.clone())
-        .with_reconciler(reconciler);
+        .with_reconciler(reconciler)
+        .with_workflow_save_wait();
     Ok(super::owner_opencode::BoundOwner {
         callback_mode: Some(catalog::DeliveryMode::Start),
         callback_control: Some(super::owner_opencode::CallbackCodex {
