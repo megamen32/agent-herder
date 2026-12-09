@@ -108,6 +108,24 @@ pub enum StepResult {
 
 pub type Journal = BTreeMap<String, JournalValue>;
 
+pub type ResourceFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+pub struct ResourceSubscription {
+    pub id: String,
+    pub accepted_uris: Vec<String>,
+    pub notifications: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+pub trait WorkflowResourceTransport: Send + Sync {
+    fn subscribe<'a>(
+        &'a self,
+        target: &'a str,
+        uri: &'a str,
+    ) -> ResourceFuture<'a, ResourceSubscription>;
+    fn read<'a>(&'a self, target: &'a str, uri: &'a str) -> ResourceFuture<'a, Option<Value>>;
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
     pub name: String,
@@ -147,8 +165,7 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   at most two same-session corrections before the route falls back.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
 //   example herder("session_list", {}). Only operations that read are accepted; 20 s.
-// Resource waits and resource trigger metadata are source contracts only: runtime subscription,
-// wakeup, and trigger dispatch are not implemented. See example.bezbrowser-inbox.
+// Resource waits require an explicitly attached transport; resource triggers are not implemented.
 // Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
 //   example.lead-sessions-stalled.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
@@ -616,7 +633,7 @@ declare var workflowGlobal: any;
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
-/** Runtime currently supports only timer. mcpResource is a source contract, not yet executable. The engine must subscribe, receive a non-empty acknowledgement, then read; notifications only wake a reread. */
+/** Resource waits require an attached transport; notifications only wake a reread. */
 interface WorkflowResourceWait { kind: "mcpResource"; target: string; uri: string }
 declare function wait(condition: unknown): Promise<any>;
 /** Call an MCP tool through the owner's GPTAdmin binding; `target` is the server reference, for example "shell:<host>". Not limited to reads and not idempotent. */
@@ -916,6 +933,7 @@ pub struct WorkflowApplication {
     host: Option<Arc<WorkflowHost>>,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
     slots: Arc<Mutex<ModelSlots>>,
+    resource_transport: Option<Arc<dyn WorkflowResourceTransport>>,
     #[cfg(target_os = "linux")]
     isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
@@ -1651,6 +1669,7 @@ impl WorkflowApplication {
             host: None,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
+            resource_transport: None,
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
@@ -1658,6 +1677,13 @@ impl WorkflowApplication {
 
     pub fn with_host(mut self, host: WorkflowHost) -> Self {
         self.host = Some(Arc::new(host));
+        self
+    }
+    pub fn with_resource_transport(
+        mut self,
+        transport: Arc<dyn WorkflowResourceTransport>,
+    ) -> Self {
+        self.resource_transport = Some(transport);
         self
     }
 
@@ -1679,6 +1705,7 @@ impl WorkflowApplication {
             host: self.host.clone(),
             inflight: Arc::clone(&self.inflight),
             slots: Arc::clone(&self.slots),
+            resource_transport: self.resource_transport.clone(),
             #[cfg(target_os = "linux")]
             isolated_repair: self.isolated_repair.clone(),
         })
@@ -1992,6 +2019,20 @@ impl WorkflowApplication {
             };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+            if pending.iter().any(|call| {
+                call.kind == "wait"
+                    && call.args["kind"] == "mcpResource"
+                    && journal.contains_key(&call.key)
+            }) {
+                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
+                continue;
+            }
+            for call in pending
+                .iter()
+                .filter(|call| call.kind == "wait" && call.args["kind"] == "mcpResource")
+            {
+                self.arm_resource(&job.id, source, call);
+            }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
                 let reserved_worker = repair_worker(job)
                     .filter(|(_, key)| *key == call.key)
@@ -2051,18 +2092,30 @@ impl WorkflowApplication {
                 } else if dispatch["dispatched"] == true && dispatch["remote"] == true {
                     self.poll_remote(&job.id, source, &journal, call, dispatch);
                 } else if dispatch["dispatched"] == true || reserved_worker.is_some() {
-                    if self.inflight.lock().expect("workflow dispatch state is not poisoned")
-                        .contains_key(&format!("{}:{}", job.id, call.key)) {
+                    if self
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned")
+                        .contains_key(&format!("{}:{}", job.id, call.key))
+                    {
                         continue;
                     }
-                    let Some(native_session_id) = reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
+                    let Some(native_session_id) =
+                        reserved_worker.or_else(|| dispatch["native_session_id"].as_str())
                     else {
                         continue;
                     };
                     self.poll_local(&job.id, source, &journal, call, dispatch, native_session_id);
                 } else if let Some(host) = &self.host {
                     if dispatch["attempts"].as_u64().unwrap_or(0) >= 5 {
-                        self.fail_ask_with_retry(&job.id, source, &journal, call, "workflow dispatch attempt limit reached", false);
+                        self.fail_ask_with_retry(
+                            &job.id,
+                            source,
+                            &journal,
+                            call,
+                            "workflow dispatch attempt limit reached",
+                            false,
+                        );
                         continue;
                     }
                     if dispatch["create_check_at"]
@@ -2165,6 +2218,130 @@ impl WorkflowApplication {
                 }
                 self.spawn_advance(job.id.clone(), source.to_owned(), next);
             }
+        }
+    }
+
+    fn arm_resource(&self, id: &str, source: &str, call: &PendingCall) {
+        let Some(transport) = self.resource_transport.clone() else {
+            return;
+        };
+        let (Some(target), Some(uri)) = (call.args["target"].as_str(), call.args["uri"].as_str())
+        else {
+            return;
+        };
+        if target.is_empty() || uri.is_empty() {
+            return;
+        }
+        let key = format!("resource:{id}:{}", call.key);
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&key) {
+                return;
+            }
+            inflight.insert(key.clone(), id.to_owned());
+        }
+        let (id, source, target, uri, call_key) = (
+            id.to_owned(),
+            source.to_owned(),
+            target.to_owned(),
+            uri.to_owned(),
+            call.key.clone(),
+        );
+        let app = self.clone_for_task();
+        tokio::spawn(async move {
+            let subscribed = tokio::select! {
+                result = transport.subscribe(&target, &uri) => Some(result),
+                _ = app.wait_resource_stopped(&id) => None,
+            };
+            if let Some(Ok(mut subscription)) = subscribed
+                && !subscription.id.is_empty()
+                && subscription
+                    .accepted_uris
+                    .iter()
+                    .any(|accepted| accepted == &uri)
+            {
+                let mut read = true;
+                loop {
+                    if read {
+                        let outcome = tokio::select! {
+                            result = transport.read(&target, &uri) => Some(result),
+                            _ = app.wait_resource_stopped(&id) => None,
+                        };
+                        match outcome {
+                            Some(Ok(Some(value))) => {
+                                let mut resume = None;
+                                let persisted = app.jobs.update(&id, |job| {
+                                    if job.state != JobState::Waiting {
+                                        return;
+                                    }
+                                    let Some(result) = job.result.as_mut() else {
+                                        return;
+                                    };
+                                    if !result["pending"].as_array().is_some_and(|calls| {
+                                        calls.iter().any(|call| call["key"] == call_key)
+                                    }) {
+                                        return;
+                                    }
+                                    let Ok(mut journal) = serde_json::from_value::<Journal>(
+                                        result["journal"].clone(),
+                                    ) else {
+                                        return;
+                                    };
+                                    journal.insert(
+                                        call_key.clone(),
+                                        JournalValue::Ok {
+                                            ok: true,
+                                            value: value.clone(),
+                                        },
+                                    );
+                                    result["journal"] = json!(journal);
+                                    resume = Some(journal);
+                                });
+                                if persisted.is_ok()
+                                    && let Some(journal) = resume
+                                {
+                                    app.spawn_advance(id.clone(), source.clone(), journal);
+                                }
+                                break;
+                            }
+                            Some(Ok(None)) => read = false,
+                            _ => break,
+                        }
+                    }
+                    tokio::select! {
+                        notification = subscription.notifications.recv() => {
+                            if notification.is_none() { break; }
+                            while subscription.notifications.try_recv().is_ok() {}
+                            read = true;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if !app.jobs.get(&id).ok().flatten().is_some_and(|job| job.state == JobState::Waiting) { break; }
+                        }
+                    }
+                }
+            }
+            app.inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&key);
+        });
+    }
+
+    async fn wait_resource_stopped(&self, id: &str) {
+        loop {
+            if !self
+                .jobs
+                .get(id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.state == JobState::Waiting)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -2320,7 +2497,12 @@ impl WorkflowApplication {
             if let Some(result) = result {
                 job.result = Some(result);
             }
-            for key in ["github", "worktree_identity", "repair_worker", "stable_ask_keys"] {
+            for key in [
+                "github",
+                "worktree_identity",
+                "repair_worker",
+                "stable_ask_keys",
+            ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
                 }
@@ -2396,7 +2578,7 @@ impl WorkflowApplication {
                         .iter()
                         .filter(|call| call.kind == "wait")
                         .filter_map(|call| call.args["kind"].as_str())
-                        .find(|kind| *kind != "timer")
+                        .find(|kind| *kind != "timer" && *kind != "mcpResource")
                     {
                         let (_, metadata) = self.snapshot(
                             &id,
@@ -3167,7 +3349,8 @@ impl WorkflowApplication {
             // Named create is durable and idempotent on this unchanged name and cwd.
             let _ = self.jobs.update(&id, |job| {
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
-                    result["dispatch"][&call.key]["create_check_at"] = json!(unix_ms().saturating_add(5_000));
+                    result["dispatch"][&call.key]["create_check_at"] =
+                        json!(unix_ms().saturating_add(5_000));
                 }
             });
         };
@@ -3416,7 +3599,8 @@ impl WorkflowApplication {
             fail("deliver unsupported");
             return;
         };
-        if !mutating && result.is_error == Some(true)
+        if !mutating
+            && result.is_error == Some(true)
             && result.structured_content.as_ref().is_some_and(|content| {
                 content["code"] == "scope_busy" && content["effect"] == "none"
             })
@@ -3430,7 +3614,12 @@ impl WorkflowApplication {
             return;
         }
         if result.is_error == Some(true) && !delivery_may_have_landed(&result) {
-            if mutating && result.structured_content.as_ref().is_some_and(|value| value["effect"] == "none") {
+            if mutating
+                && result
+                    .structured_content
+                    .as_ref()
+                    .is_some_and(|value| value["effect"] == "none")
+            {
                 self.confirm_repair_worker(&id, &call.key);
             }
             fail(&format!(
@@ -3609,7 +3798,9 @@ impl WorkflowApplication {
                     return;
                 };
                 let previous = call.args["continue_key"].as_str();
-                let attempts = result["dispatch"][&call.key]["attempts"].as_u64().unwrap_or(0);
+                let attempts = result["dispatch"][&call.key]["attempts"]
+                    .as_u64()
+                    .unwrap_or(0);
                 if attempts >= 5 {
                     return;
                 }
@@ -5553,6 +5744,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resource_wait_persists_and_only_reads_on_notification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Fake {
+            reads: AtomicUsize,
+            receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+        }
+        impl WorkflowResourceTransport for Fake {
+            fn subscribe<'a>(
+                &'a self,
+                _: &'a str,
+                uri: &'a str,
+            ) -> ResourceFuture<'a, ResourceSubscription> {
+                Box::pin(async move {
+                    Ok(ResourceSubscription {
+                        accepted_uris: vec![uri.into()],
+                        id: "fixture".into(),
+                        notifications: self.receiver.lock().unwrap().take().unwrap(),
+                    })
+                })
+            }
+            fn read<'a>(&'a self, _: &'a str, _: &'a str) -> ResourceFuture<'a, Option<Value>> {
+                Box::pin(async move {
+                    let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                    Ok((n > 0).then(|| json!("ready")))
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let fake = Arc::new(Fake {
+            reads: AtomicUsize::new(0),
+            receiver: Mutex::new(Some(receiver)),
+        });
+        let app = WorkflowApplication::open(&database)
+            .unwrap()
+            .with_resource_transport(fake.clone());
+        let job = app.jobs.start("workflow", "resource-test", None).unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        assert_eq!(
+            app.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        app.tick();
+        for _ in 0..100 {
+            if fake.reads.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        for _ in 0..3 {
+            app.tick();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        assert_eq!(
+            reopened.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        sender.send(()).unwrap();
+        for _ in 0..100 {
+            if app.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved = app.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("ready")));
+        assert_eq!(
+            saved.metadata.unwrap()["journal"]["0:wait"]["value"],
+            "ready"
+        );
+        let recovered = WorkflowApplication::open(&database).unwrap();
+        let saved = recovered.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("ready")));
+    }
+    #[tokio::test]
+    async fn resource_journal_answer_survives_restart_before_continuation() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let job = app.jobs.start("workflow", "resource-replay", None).unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["journal"]["0:wait"] =
+                    json!({"ok":true,"value":"saved"});
+            })
+            .unwrap();
+        drop(app);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        reopened.tick();
+        for _ in 0..100 {
+            if reopened.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved = reopened.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("saved")));
+    }
+    #[tokio::test]
     async fn workflow_run_persists_waiting_sleep_state() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
@@ -5652,14 +5950,24 @@ mod tests {
     fn dispatch_attempts_are_persisted_before_send_and_stop_after_five() {
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let job = application.jobs.start("workflow", "dispatch-attempt-test", None).unwrap();
-        let call = PendingCall { key: "0:agent.ask".into(), kind: "agent.ask".into(), args: json!({}) };
+        let job = application
+            .jobs
+            .start("workflow", "dispatch-attempt-test", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
         let slot = json!(["instance", "model"]);
         assert!(!application.record_dispatch_attempt(&job.id, &call, slot.clone()));
-        application.jobs.update(&job.id, |job| {
-            job.state = JobState::Waiting;
-            job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
-        }).unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"dispatch": {"0:agent.ask": {}}}));
+            })
+            .unwrap();
         for _ in 0..5 {
             assert!(application.record_dispatch_attempt(&job.id, &call, slot.clone()));
         }
@@ -6442,17 +6750,13 @@ mod tests {
                 kind: "agent.ask".into(),
                 args: json!({"prompt":"fixture","mutating":true}),
             };
-            app.jobs.update(&job.id, |job| {
-                job.result = Some(json!({"pending": [&call], "dispatch": {}}));
-            }).unwrap();
-            app.dispatch_agent(
-                job.id.clone(),
-                String::new(),
-                Journal::new(),
-                call,
-                host,
-            )
-            .await;
+            app.jobs
+                .update(&job.id, |job| {
+                    job.result = Some(json!({"pending": [&call], "dispatch": {}}));
+                })
+                .unwrap();
+            app.dispatch_agent(job.id.clone(), String::new(), Journal::new(), call, host)
+                .await;
             let stopped = app.jobs.get(&job.id).unwrap().unwrap();
             assert_eq!(stopped.state, JobState::Cancelling, "delivered={delivered}");
             assert_eq!(
