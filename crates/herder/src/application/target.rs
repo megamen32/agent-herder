@@ -403,6 +403,7 @@ pub async fn deliver_scoped<
     grants: &[Grant],
     reader: &N,
     control: &C,
+    expected_turn: Option<&str>,
     request: DeliverRequest<'a, impl Into<SendPayload<'a>>>,
 ) -> Result<DurableDispatch, TargetError> {
     use crate::application::scoped_stop::GateError;
@@ -447,15 +448,20 @@ pub async fn deliver_scoped<
     }
     // The caller must not guess a transport mode. The adapter's advertised
     // capabilities decide; the requested mode wins when it is supported.
-    let mode = negotiate_delivery_mode(
-        &snapshot,
-        request.command.mode,
-        control.preferred_delivery_mode(),
-    )
-    .map_err(TargetError::Decision)?;
-    // decide_send binds a queued input to no turn, so a busy target no longer
-    // needs the former idle-only restriction for Queue.
+    let mode = if expected_turn.is_some() {
+        SendMode::Current
+    } else {
+        negotiate_delivery_mode(
+            &snapshot,
+            request.command.mode,
+            control.preferred_delivery_mode(),
+        )
+        .map_err(TargetError::Decision)?
+    };
     let plan = decide_send(&snapshot, &SendCommand { mode }).map_err(TargetError::Decision)?;
+    if expected_turn.is_some_and(|expected| plan.expected_turn.as_deref() != Some(expected)) {
+        return Err(TargetError::SnapshotMismatch);
+    }
     let initial = ReceiptBinding {
         intent_id: request.intent_id,
         principal: &principal.id.0,

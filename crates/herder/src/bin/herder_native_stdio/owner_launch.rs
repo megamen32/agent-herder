@@ -6,7 +6,7 @@ use herder::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
-        read::{CodexReader, NativeMessageRole, QuotaConfigReader},
+        read::{CodexReader, QuotaConfigReader},
     },
     application::automation_jobs::JobRegistry,
     application::{
@@ -45,7 +45,7 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost},
+    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost, WorkflowReadError},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -569,42 +569,58 @@ struct OwnerNativeReader {
 
 struct CodexWorkflowReader {
     messages: Arc<Mutex<CodexReader>>,
+    control: Option<Arc<Control>>,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
+    fn mutation_finished(&self, native_session_id: &str, request_key: &str) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let native = control.create.native_control();
+        let target = SessionAddress {
+            instance: native.instance().clone(),
+            native_session_id: native_session_id.to_owned(),
+        };
+        native.request_finished(&target, &RequestKey(request_key.to_owned()))
+    }
+
     fn completion(
         &self,
         native_session_id: &str,
         last_message_id: Option<&str>,
     ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
-        let Ok(mut messages) = self.messages.try_lock() else { return Ok(None); };
-        let thread = match messages.read_thread_status(native_session_id) {
-            Ok(thread) => thread,
-            Err(herder::adapters::codex::read::CodexReadError::Rpc(herder::adapters::codex::connection::RpcError::Timeout { .. })) => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        };
-        let status = thread["status"]["type"].as_str().unwrap_or_default();
-        if matches!(status, "failed" | "error" | "systemError") {
-            return Err("Codex turn reported an error".into());
+        let observed = self.observe(native_session_id, None, last_message_id);
+        match observed.read_error {
+            Some(error) => Err(error.summary().into()),
+            None => observed.outcome,
         }
-        if !matches!(status, "idle" | "completed" | "finished") {
-            return Ok(None);
+    }
+
+    fn observe(
+        &self,
+        native_session_id: &str,
+        turn_id: Option<&str>,
+        last_message_id: Option<&str>,
+    ) -> herder::workflows::AskObservation {
+        use herder::workflows::{AskObservation, codex_ask_observation};
+
+        let result = self
+            .messages
+            .lock()
+            .map_err(|_| WorkflowReadError::ConnectionUnavailable)
+            .and_then(|mut reader| {
+                reader
+                    .read_workflow_turn(native_session_id, turn_id)
+                    .map_err(herder::workflows::workflow_read_error)
+            });
+        match result {
+            Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(error) => AskObservation {
+                read_error: Some(error),
+                ..AskObservation::default()
+            },
         }
-        let page = match messages.list_messages(native_session_id, None, 200) {
-            Ok(page) => page,
-            Err(herder::adapters::codex::read::CodexReadError::Rpc(herder::adapters::codex::connection::RpcError::Timeout { .. })) => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        };
-        let Some(message) = page.data.into_iter().rev().find(|message| {
-            matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
-        }) else {
-            return Ok(None);
-        };
-        Ok(herder::workflows::take_unseen_completion(
-            last_message_id,
-            &message.id,
-            message.text,
-        ))
     }
 }
 #[cfg(test)]
@@ -655,6 +671,21 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_workflow_turn(
+        &mut self,
+        address: &SessionAddress,
+        expected_turn: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, WorkflowReadError> {
+        ScopedMessageReader::read_workflow_turn(
+            &mut *self
+                .0
+                .lock()
+                .map_err(|_| WorkflowReadError::ConnectionUnavailable)?,
+            address,
+            expected_turn,
+        )
+    }
+
     fn read_messages(&mut self, a: &SessionAddress) -> Result<serde_json::Value, ()> {
         let mut r = self.0.lock().map_err(|_| ())?;
         ScopedMessageReader::read_messages(&mut *r, a)
@@ -1291,7 +1322,10 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
-    let workflow_messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), Duration::from_secs(2))?));
+    let workflow_messages = Arc::new(Mutex::new(CodexReader::open(
+        process.clone(),
+        Duration::from_secs(2),
+    )?));
     let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
@@ -1387,9 +1421,7 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
-        &policy.db,
-    ))?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1471,6 +1503,7 @@ fn build_owner(
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
                 messages: workflow_messages,
+                control: Some(control.clone()),
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
@@ -1492,7 +1525,7 @@ fn build_owner(
         policy: policy.clone(),
         messages,
         reader,
-        create,
+        create: create.clone(),
         deliver,
         resources,
         interrupt: control.clone(),
@@ -1505,6 +1538,10 @@ fn build_owner(
     let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
+        .with_create_queue(create)
+        .with_saturated_stop_hold()
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {

@@ -287,9 +287,13 @@ impl Page {
     pub(super) async fn first_send_route(
         &mut self,
         ticket: &str,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<String>, RpcError> {
         match self {
-            Self::ChatGpt(page) => page.first_send_route(ticket).await.map_err(RpcError::from),
+            Self::ChatGpt(page) => page
+                .first_send_route(ticket, deadline)
+                .await
+                .map_err(RpcError::from),
             Self::Zai(_) => Ok(None),
         }
     }

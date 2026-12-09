@@ -12,7 +12,9 @@ use herder::{
     mcp::catalog::{Request, Session},
 };
 use rmcp::model::CallToolResult;
+use rusqlite::ErrorCode;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub fn call<P: BoundedSessionProbe>(
@@ -31,11 +33,15 @@ pub fn call<P: BoundedSessionProbe>(
         return None;
     }
     let Caller::Principal(principal) = identity.caller() else {
-        return Some(error(RegistrationError::Unauthorized));
+        return Some(error(RegistrationError::Unauthorized, None));
     };
     if principal.id != policy.principal || instance != &policy.instance {
-        return Some(error(RegistrationError::Unauthorized));
+        return Some(error(RegistrationError::Unauthorized, None));
     }
+    let registration_key = match request {
+        Request::Session(Session::Register { request_key, .. }) => Some(request_key.as_str()),
+        _ => None,
+    };
     let result = (|| {
         let now = registration::utc_now()?;
         match request {
@@ -108,11 +114,11 @@ pub fn call<P: BoundedSessionProbe>(
     })();
     Some(match result {
         Ok(value) => CallToolResult::structured(value),
-        Err(failure) => error(failure),
+        Err(failure) => error(failure, registration_key),
     })
 }
 
-fn error(error: RegistrationError) -> CallToolResult {
+fn error(error: RegistrationError, registration_key: Option<&str>) -> CallToolResult {
     let (code, message, correction) = match &error {
         RegistrationError::Unauthorized => (
             "unauthorized",
@@ -144,13 +150,70 @@ fn error(error: RegistrationError) -> CallToolResult {
             "Another scoped operation currently holds the session authority gate.",
             "Retry the same request_key after the current operation finishes.",
         ),
-        RegistrationError::Gate(_) | RegistrationError::Store => (
+        RegistrationError::Gate(_)
+        | RegistrationError::Store
+        | RegistrationError::Sqlite { .. } => (
             "registration_store_unavailable",
             "The authoritative registration store could not complete this operation.",
             "Check the pinned owner authority and read the session registry before replaying the same request_key.",
         ),
     };
-    CallToolResult::structured_error(json!({"code":code,"message":message,
-        "effect":if matches!(error, RegistrationError::Store) {"unknown"} else {"none"},
-        "correction":correction}))
+    let mut receipt =
+        json!({"code":code,"message":message,"effect":"none","correction":correction});
+    if let Some(key) = registration_key {
+        let (class, sqlite_code, retryable, effect_unknown) = match error {
+            RegistrationError::Sqlite {
+                code,
+                extended_code,
+                commit_unverified,
+            } => {
+                let class = match code {
+                    Some(ErrorCode::DatabaseBusy) => "sqlite_busy",
+                    Some(ErrorCode::DatabaseLocked) => "sqlite_locked",
+                    Some(ErrorCode::ConstraintViolation) => "sqlite_constraint",
+                    Some(ErrorCode::ReadOnly) => "sqlite_readonly",
+                    Some(ErrorCode::SystemIoFailure) => "sqlite_io",
+                    Some(ErrorCode::DiskFull) => "sqlite_full",
+                    Some(ErrorCode::DatabaseCorrupt) => "sqlite_corrupt",
+                    Some(ErrorCode::CannotOpen) => "sqlite_cannot_open",
+                    Some(ErrorCode::SchemaChanged) => "sqlite_schema",
+                    _ => "sqlite_error",
+                };
+                let retryable = !commit_unverified
+                    && matches!(
+                        code,
+                        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+                    );
+                (class, extended_code, retryable, commit_unverified)
+            }
+            RegistrationError::Store => ("registration_store", None, false, false),
+            _ => return CallToolResult::structured_error(receipt),
+        };
+        let effect = if effect_unknown { "unknown" } else { "none" };
+        receipt["effect"] = json!(effect);
+        receipt["error_class"] = json!(class);
+        receipt["sqlite_code"] = json!(sqlite_code);
+        receipt["retryable"] = json!(retryable);
+        if retryable {
+            receipt["correction"] =
+                json!("Retry the same request_key after database contention clears.");
+        }
+        let fingerprint: String = Sha256::digest(key)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        eprintln!(
+            "herder registration_failure {}",
+            json!({
+                "tool":"session_register", "request_key_sha256":fingerprint,
+                "code":code, "error_class":class, "sqlite_code":sqlite_code, "retryable":retryable, "effect":effect,
+            })
+        );
+    } else if matches!(
+        error,
+        RegistrationError::Store | RegistrationError::Sqlite { .. }
+    ) {
+        receipt["effect"] = json!("unknown");
+    }
+    CallToolResult::structured_error(receipt)
 }

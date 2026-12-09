@@ -277,6 +277,106 @@ impl CodexReader {
         result
     }
 
+    /// Bounded workflow read. Summary turns omit item progress and can omit
+    /// the item following commentary, so read the bound turn's actual tail.
+    pub fn read_workflow_turn(
+        &mut self,
+        thread_id: &str,
+        expected_turn: Option<&str>,
+    ) -> Result<Value, CodexReadError> {
+        let deadline = Instant::now()
+            .checked_add(self.timeout)
+            .ok_or(CodexReadError::ReceiptDeadline)?;
+        if self.shared_connection_closed() {
+            self.reopen_with_deadline(Some(deadline))?;
+        }
+        let result = self.read_workflow_turn_before(thread_id, expected_turn, deadline);
+        if matches!(&result, Err(CodexReadError::Rpc(error)) if is_stale_history_lineage(error))
+            || (result.is_err() && self.shared_connection_closed())
+        {
+            self.reopen_with_deadline(Some(deadline))?;
+            return self.read_workflow_turn_before(thread_id, expected_turn, deadline);
+        }
+        result
+    }
+
+    fn read_workflow_turn_before(
+        &mut self,
+        thread_id: &str,
+        expected_turn: Option<&str>,
+        deadline: Instant,
+    ) -> Result<Value, CodexReadError> {
+        let mut request = |method, params| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CodexReadError::ReceiptDeadline);
+            }
+            self.connection
+                .request(method, params, remaining)
+                .map_err(CodexReadError::from)
+        };
+        let mut seen = HashSet::new();
+        let mut cursor = None;
+        let limit = if expected_turn.is_some() { 100 } else { 1 };
+        let mut turn = loop {
+            let page = request(
+                "thread/turns/list",
+                json!({
+                    "threadId": thread_id, "limit": limit, "cursor": cursor,
+                    "sortDirection": "desc", "itemsView": "notLoaded"
+                }),
+            )?;
+            let rows = page["data"].as_array().ok_or_else(|| {
+                CodexReadError::InvalidThreadList("workflow turn list omitted data".into())
+            })?;
+            if let Some(turn) = rows
+                .iter()
+                .find(|row| expected_turn.is_none_or(|id| row["id"] == id))
+            {
+                break turn.clone();
+            }
+            let Some(next) = page["nextCursor"]
+                .as_str()
+                .filter(|_| expected_turn.is_some())
+            else {
+                return Ok(json!({"turns":[]}));
+            };
+            if !seen.insert(next.to_owned()) {
+                return Err(CodexReadError::InvalidThreadList(
+                    "workflow turn list repeated a cursor".into(),
+                ));
+            }
+            cursor = Some(next.to_owned());
+        };
+        let turn_id = turn["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| CodexReadError::InvalidThreadList("workflow turn has no id".into()))?;
+        let page = request(
+            "thread/items/list",
+            json!({"threadId":thread_id,"turnId":turn_id,"limit":32,"sortDirection":"desc"}),
+        )?;
+        let rows = page["data"].as_array().ok_or_else(|| {
+            CodexReadError::InvalidThreadList("workflow turn omitted items".into())
+        })?;
+        let items = rows
+            .iter()
+            .rev()
+            .map(|row| {
+                row.get("item")
+                    .filter(|_| row["turnId"] == turn_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        CodexReadError::InvalidThreadList(
+                            "workflow item missing or belongs to another turn".into(),
+                        )
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        turn["items"] = json!(items);
+        Ok(json!({"turns":[turn]}))
+    }
+
     pub fn read_thread_status(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
         if self.shared_connection_closed() {
             self.reopen()?;
@@ -592,11 +692,21 @@ mod tests {
         let executable = directory.path().join("fake-codex");
         fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'status':{'type':'idle'}}}\n else: raise Exception(m)\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let mut reader = CodexReader::open(CodexInstance {
-            instance_id: "test".into(), executable, code_home: directory.path().to_owned(),
-            cwd: directory.path().to_owned(), socket_path: None,
-        }, Duration::from_secs(2)).unwrap();
-        assert_eq!(reader.read_thread_status("child").unwrap()["status"]["type"], "idle");
+        let mut reader = CodexReader::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable,
+                code_home: directory.path().to_owned(),
+                cwd: directory.path().to_owned(),
+                socket_path: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            reader.read_thread_status("child").unwrap()["status"]["type"],
+            "idle"
+        );
     }
 
     #[test]

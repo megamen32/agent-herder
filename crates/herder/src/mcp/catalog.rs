@@ -1609,8 +1609,8 @@ pub enum DeliveryMode {
     Start,
 }
 actions!(Deliver {
-    Receipt { session_ref: String, request_key: String },
-    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
+    Receipt { session_ref: String, request_key: String, #[serde(skip)] reconcile: bool },
+    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer>, #[serde(default, skip_serializing_if = "Option::is_none")] expected_turn: Option<String> },
     ReplyTo { reply_to: String, message: String, mode: DeliveryMode, request_key: String },
     Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
@@ -1839,6 +1839,14 @@ pub enum Workflow {
     Trigger {
         instance_ref: Option<String>,
         event: serde_json::Value,
+    },
+    #[serde(skip)]
+    #[schemars(skip)]
+    VerifiedCodeRabbit {
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: serde_json::Value,
     },
 }
 

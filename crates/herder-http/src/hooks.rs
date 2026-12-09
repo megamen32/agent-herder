@@ -8,13 +8,15 @@ use axum::{
 };
 use herder::application::scoped_stop::mcp_task_server::ScopedTaskServer;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
+mod coderabbit;
+pub use coderabbit::CodeRabbit;
 
 #[derive(Clone)]
 pub struct HookState {
     pub server: Arc<ScopedTaskServer>,
     pub github_secret_file: Option<PathBuf>,
+    pub coderabbit: Option<Arc<CodeRabbit>>,
 }
 
 pub fn router(state: HookState) -> Router {
@@ -38,6 +40,15 @@ async fn receive(
         Ok(payload) => payload,
         Err(_) => return (StatusCode::BAD_REQUEST, "invalid webhook JSON").into_response(),
     };
+    if source == "github"
+        && headers
+            .get("X-GitHub-Event")
+            .is_some_and(|event| event == "pull_request_review_comment")
+        && let Some(config) = &state.coderabbit
+        && let Some(response) = config.receive(&state.server, &headers, &payload).await
+    {
+        return response;
+    }
     let event = serde_json::json!({
         "source": source,
         "event": headers.get("X-GitHub-Event").and_then(|value| value.to_str().ok()),
@@ -76,23 +87,7 @@ fn github_signature_valid(
     else {
         return false;
     };
-    let expected = format!(
-        "sha256={}",
-        Sha256::new()
-            .chain_update(secret)
-            .chain_update(body)
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
-    );
-    signature.as_bytes().len() == expected.len()
-        && signature
-            .as_bytes()
-            .iter()
-            .zip(expected.as_bytes())
-            .fold(0u8, |diff, (left, right)| diff | (left ^ right))
-            == 0
+    !secret.is_empty() && herder::workflows::verify_github_signature(&secret, body, signature)
 }
 
 #[cfg(test)]
@@ -105,17 +100,7 @@ mod tests {
         let secret_file = directory.path().join("secret");
         std::fs::write(&secret_file, b"secret").unwrap();
         let body = br#"{"action":"completed"}"#;
-        let digest = Sha256::new()
-            .chain_update(b"secret")
-            .chain_update(body)
-            .finalize();
-        let signature = format!(
-            "sha256={}",
-            digest
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        );
+        let signature = "sha256=d72a2de7c93675b47d8c0c26e9958efbf19f6ea07b3eaa253a9fa1050bbd29f5";
         let headers = HeaderMap::from_iter([(
             HeaderName::from_static("x-hub-signature-256"),
             signature.parse().unwrap(),

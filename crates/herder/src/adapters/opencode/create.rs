@@ -40,11 +40,6 @@ struct SessionCreateSpec {
 }
 
 #[derive(Deserialize)]
-struct CreateResponse {
-    data: CreatedSession,
-}
-
-#[derive(Deserialize)]
 struct CreatedSession {
     id: String,
     #[serde(rename = "parentID")]
@@ -106,8 +101,12 @@ impl NativeCreateControl for OpenCodeCreateControl {
             Ok(response) if response.status().is_success() => response,
             _ => return NativeCreateOutcome::Unknown,
         };
-        let created = match response.json::<CreateResponse>().await {
-            Ok(created) => created.data,
+        let value = match response.json::<Value>().await {
+            Ok(value) => value,
+            Err(_) => return NativeCreateOutcome::Unknown,
+        };
+        let created = match decode_created(value) {
+            Ok(created) => created,
             Err(_) => return NativeCreateOutcome::Unknown,
         };
         if !valid_native_session_id(&created.id)
@@ -126,6 +125,10 @@ impl NativeCreateControl for OpenCodeCreateControl {
             parent_ref: created.parent_id,
         }
     }
+}
+
+fn decode_created(value: Value) -> Result<CreatedSession, serde_json::Error> {
+    serde_json::from_value(value.get("data").cloned().unwrap_or(value))
 }
 
 fn valid_native_session_id(value: &str) -> bool {
@@ -304,6 +307,15 @@ mod tests {
             "native create fixture"
         );
         drop(control);
+    }
+
+    #[test]
+    fn accepts_the_direct_session_shape_returned_by_opencode_v2() {
+        let created = decode_created(serde_json::json!({
+            "id":"ses_fixture_direct", "parentID":null
+        }))
+        .unwrap();
+        assert_eq!(created.id, "ses_fixture_direct");
     }
 
     #[tokio::test]
