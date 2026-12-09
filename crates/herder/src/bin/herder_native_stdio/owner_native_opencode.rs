@@ -541,12 +541,43 @@ impl OwnerApp {
         let recent = if running {
             None
         } else {
-            self.reader
+            match self
+                .reader
                 .reader
                 .recent_messages(&address, "herder-owner-status-result")
                 .await
-                .ok()
+            {
+                Ok(recent) => Some(recent),
+                Err(_) => {
+                    return CallToolResult::structured_error(
+                        json!({"code":"source_unavailable","effect":"none"}),
+                    );
+                }
+            }
         };
+        if !running {
+            let after = match self
+                .reader
+                .reader
+                .get_session(&address, "herder-owner-status-after-result")
+                .await
+            {
+                Ok(session) => session,
+                Err(_) => {
+                    return CallToolResult::structured_error(
+                        json!({"code":"source_unavailable","effect":"none"}),
+                    );
+                }
+            };
+            if after.time.updated != session.time.updated {
+                return CallToolResult::structured(json!({
+                    "session_ref": canonical.0,
+                    "status": "running",
+                    "complete": false,
+                    "source": {"kind":"native-session-resource","bounded":true,"changedDuringRead":true}
+                }));
+            }
+        }
         let assistant = recent
             .as_ref()
             .and_then(|messages| messages.assistant.as_ref());
