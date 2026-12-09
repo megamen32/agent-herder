@@ -176,4 +176,48 @@ mod tests {
         add(&mut journal, "4:mcp", json!(5));
         assert_eq!(run_step(source, &journal), StepResult::Completed(json!([1, 2, null, 4, 5])));
     }
+
+    #[test]
+    fn compose_source_concatenates_blocks_and_keeps_user_source_last() {
+        let block = BlockDefinition {
+            name: "helper".into(),
+            signature: "helper(): Promise<void>".into(),
+            source: "globalThis.helper = async () => 1;".into(),
+        };
+        let user = "async function main() { return await helper(); }";
+        let composed = compose_source(&[block], user);
+        let expected = format!(
+            "{}\n{}",
+            "globalThis.helper = async () => 1;",
+            user
+        );
+        assert_eq!(composed, expected);
+        validate_source(&composed).unwrap();
+    }
+
+    #[test]
+    fn compose_source_with_no_blocks_returns_user_source_unchanged() {
+        let user = "async function main() { return await now(); }";
+        assert_eq!(compose_source(&[], user), user);
+        validate_source(user).unwrap();
+    }
+
+    #[test]
+    fn compose_source_preserves_block_order_and_isolates_fragments_with_semicolons() {
+        let first = BlockDefinition {
+            name: "a".into(),
+            signature: "a(): void".into(),
+            source: "globalThis.a = 1".into(),
+        };
+        let second = BlockDefinition {
+            name: "b".into(),
+            signature: "b(): void".into(),
+            source: "globalThis.b = 2".into(),
+        };
+        let user = "async function main() { return a + b; }";
+        let composed = compose_source(&[first, second], user);
+        let expected = "globalThis.a = 1\nglobalThis.b = 2\nasync function main() { return a + b; }";
+        assert_eq!(composed, expected);
+        validate_source(&composed).unwrap();
+    }
 }
