@@ -83,6 +83,8 @@ enum Transition<'a> {
     MarkChatGptUncertain(&'a str),
     ResetBeforeClick(&'a str),
     MarkUncertain,
+    /// A ChatGPT chat moved to another Herder tab after its first send.
+    Retarget(&'a str),
     Confirm {
         remote: &'a str,
         message: &'a str,
@@ -268,6 +270,16 @@ impl Record {
                     native_reservation: None,
                     zai_attempt: None,
                     chatgpt_attempt: None,
+                    ..self
+                })
+            }
+            (Admitted, Transition::Retarget(target))
+                if provider == Provider::ChatGpt
+                    && valid_route(target)
+                    && self.target_id.is_some() =>
+            {
+                Ok(Self {
+                    target_id: Some(target.into()),
                     ..self
                 })
             }
@@ -816,6 +828,12 @@ impl DraftStore {
         self.update(id, Transition::MarkUncertain)
     }
 
+    /// Point a confirmed ChatGPT chat at the Herder tab that now shows it, so
+    /// a later owner process attaches to it for status and sends.
+    pub(super) fn retarget(&self, id: &str, target_id: &str) -> io::Result<()> {
+        self.update(id, Transition::Retarget(target_id))
+    }
+
     pub(super) fn bind(
         &self,
         id: &str,
@@ -1091,6 +1109,12 @@ mod tests {
         );
         assert!(contender.bind(id, MESSAGE, REMOTE, "other-page").is_err());
         assert_eq!(home.disk("chatgpt", id), disk);
+        assert!(contender.retarget(id, "../tab").is_err());
+        contender.retarget(id, "reopened-tab").unwrap();
+        let moved = store.get(id).unwrap();
+        assert_eq!(moved.state, DraftState::Admitted);
+        assert_eq!(moved.remote_id.as_deref(), Some(REMOTE));
+        assert_eq!(moved.target_id.as_deref(), Some("reopened-tab"));
     }
 
     #[test]

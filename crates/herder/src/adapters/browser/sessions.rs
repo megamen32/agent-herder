@@ -936,7 +936,14 @@ impl Sessions {
                     // state, so Stop and the next send find it at once.
                     let reopen =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    let _ = timeout_at(reopen, self.writer_for(config, &remote, None)).await;
+                    // Each owner call may run in a new process: record the
+                    // new tab, or later status reads cannot find the chat.
+                    if let Ok(Ok(page)) =
+                        timeout_at(reopen, self.writer_for(config, &remote, None)).await
+                    {
+                        let target = page.target().to_owned();
+                        let _ = self.drafts.retarget(key, &target);
+                    }
                 } else {
                     self.writer = Some((remote, fresh));
                 }
