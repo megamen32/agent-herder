@@ -1578,7 +1578,14 @@ fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
                 .collect::<Vec<_>>()
                 .join(" ")
         });
-    let tail: String = tail.chars().take(40).collect();
+    let tail = if tail.chars().count() > 40 {
+        let shortened: String = tail.chars().take(40).collect();
+        shortened
+            .rsplit_once(' ')
+            .map_or(shortened.clone(), |(words, _)| words.to_owned())
+    } else {
+        tail
+    };
     let workflow = workflow.replace("job-", "");
     let room = 60usize.saturating_sub(tail.chars().count() + 3);
     let head: String = workflow.chars().take(room).collect();
@@ -1604,7 +1611,12 @@ impl WorkflowApplication {
         let job = self.jobs.get(id).ok().flatten();
         let workflow = job
             .as_ref()
-            .and_then(|job| job.request_key.rsplit_once(':').map(|(name, _)| name))
+            .and_then(|job| {
+                job.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["workflow_name"].as_str())
+                    .or_else(|| job.request_key.split(':').next())
+            })
             .unwrap_or("workflow");
         let phase = job
             .as_ref()
@@ -1728,8 +1740,7 @@ impl WorkflowApplication {
                 return Ok(job);
             }
         }
-        let mut metadata =
-            json!({"args": args, "stable_ask_keys": true, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
+        let mut metadata = json!({"args": args, "stable_ask_keys": true, "workflow_name": name, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
         {
@@ -2389,9 +2400,14 @@ impl WorkflowApplication {
                     None
                 };
                 let outcome = match result {
-                    Some(result) if result.is_error != Some(true) => "confirmed",
-                    Some(_) => "failed",
-                    None => "unavailable",
+                    Some(result) if result.is_error != Some(true) => result
+                        .structured_content
+                        .as_ref()
+                        .and_then(|content| content["outcome"].as_str())
+                        .unwrap_or("accepted")
+                        .to_owned(),
+                    Some(_) => "failed".to_owned(),
+                    None => "unavailable".to_owned(),
                 };
                 let _ = application.jobs.update(&id, |job| {
                     if let Some(events) = job
@@ -2529,6 +2545,7 @@ impl WorkflowApplication {
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
+                "workflow_name",
                 "cpu_limit_ms",
                 "cpu_ms",
             ] {
@@ -6156,6 +6173,24 @@ mod tests {
 
     struct SlowCompletion;
 
+    struct HeldCompletion(Arc<AtomicBool>, Arc<AtomicBool>);
+    impl WorkflowCompletionReader for HeldCompletion {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            self.0.store(true, Ordering::SeqCst);
+            while !self.1.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Some(WorkflowCompletion {
+                message_id: "old".into(),
+                text: "late".into(),
+            }))
+        }
+    }
+
     impl WorkflowCompletionReader for SlowCompletion {
         fn completion(
             &self,
@@ -7048,6 +7083,14 @@ mod tests {
             child_title("review", None, "Fix, the tests!\nextra"),
             "review · Fix the tests"
         );
+        assert_eq!(
+            child_title(
+                "review",
+                None,
+                "one two three four five six seven eight nine ten"
+            ),
+            "review · one two three four five six seven eight"
+        );
         let title = child_title(
             "a-very-long-workflow-name-that-should-be-shortened-significantly",
             Some("development"),
@@ -7159,6 +7202,85 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stale_reader_result_is_discarded_after_child_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let port: Arc<dyn ApplicationPort> =
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+        let application = WorkflowApplication::open(&directory.path().join("owner.db"))
+            .unwrap()
+            .with_host(WorkflowHost {
+                identity: principal(),
+                create: port.clone(),
+                create_resolver: None,
+                deliver: port,
+                mcp: None,
+                callback: None,
+                reader: Arc::new(HeldCompletion(started.clone(), release.clone())),
+                instance_ref: "test".into(),
+                cwd: directory.path().to_string_lossy().into_owned(),
+                reads: OnceLock::new(),
+            });
+        let job = application
+            .jobs
+            .start("workflow", "stale-reader", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({"native_session_id":"old", "session_ref":"child", "dispatched":true});
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(
+                    json!({"pending":[call], "dispatch":{"0:agent.ask":dispatch}, "journal":{}}),
+                );
+            })
+            .unwrap();
+        application.poll_local(
+            &job.id,
+            "async function main() {}",
+            &Journal::new(),
+            &call,
+            &dispatch,
+            "old",
+        );
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !started.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["native_session_id"] =
+                    json!("new")
+            })
+            .unwrap();
+        release.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while application
+                .inflight
+                .lock()
+                .unwrap()
+                .contains_key(&format!("poll:{}:0:agent.ask", job.id))
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let after = application.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(after.state, JobState::Waiting);
+        assert_eq!(after.result.unwrap()["journal"], json!({}));
+    }
     #[tokio::test]
     async fn spinner_status_and_cancel_remain_responsive() {
         let directory = tempfile::tempdir().unwrap();

@@ -703,7 +703,10 @@ mod tests {
             Duration::from_secs(2),
         )
         .unwrap();
-        assert_eq!(reader.read_thread_status("child").unwrap()["status"]["type"], "idle");
+        assert_eq!(
+            reader.read_thread_status("child").unwrap()["status"]["type"],
+            "idle"
+        );
     }
 
     #[test]
