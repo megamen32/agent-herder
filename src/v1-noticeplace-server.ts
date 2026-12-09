@@ -36,6 +36,8 @@ export type NoticePlaceAutopilotPort = {
 };
 
 export type V1NoticePlaceServerOptions = {
+  /** Explicit protected recovery mode; ordinary callers retain the strict autopilot gate. */
+  executionMode?:'diagnosis_once';
   /** Native read model is independent of control registration and legacy daemon startup. */
   uiRead?: V1UiReadPort;
   policyStore: AutomationLaunchPolicyStore;
@@ -101,6 +103,9 @@ function incidentIdentity(body: Record<string, unknown>, message: string): strin
 
 /** Standalone compatibility HTTP facade; deliberately separate from the legacy daemon and shared web server. */
 export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): Server {
+  const diagnosisOnce=options.executionMode==='diagnosis_once';
+  const continuation={available:false,reason:'native_idle_turn_admission_unavailable'};
+  const unsupported={ok:false,outcome:'not_sent',effect:'none',code:'automatic_continuation_unavailable',execution_mode:'diagnosis_once',autopilot_armed:false,automatic_continuation:continuation};
   return createServer((request, response) => {
     void (async () => {
       const url = new URL(request.url ?? '/', 'http://127.0.0.1');
@@ -112,6 +117,7 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
       }
       const resumeMatch=path.match(SESSION_RESUME_PATH);
       if(request.method==='POST'&&resumeMatch){
+        if(diagnosisOnce)return send(response,409,unsupported);
         let harness:string,sessionId:string;
         try{harness=decodeURIComponent(resumeMatch[1]!);sessionId=decodeURIComponent(resumeMatch[2]!);}catch{return send(response,400,{error:'invalid session reference'});}
         if(harness!=='opencode'||!sessionId||sessionId.length>512||/[\/\r\n\0]/u.test(sessionId))return send(response,400,{error:'unsupported harness or invalid session id'});
@@ -170,6 +176,7 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
       }
       const autopilotMatch = path.match(AUTOPILOT_PATH);
       if (autopilotMatch && (request.method === 'GET' || request.method === 'PUT')) {
+        if(diagnosisOnce)return send(response,request.method==='GET'?200:409,{...unsupported,enabled:false});
         if (!options.autopilot) return send(response,503,{error:'Autopilot judge/observer port is unavailable; state is UNKNOWN'});
         const harness = decodeURIComponent(autopilotMatch[1]);
         const requestedId = decodeURIComponent(autopilotMatch[2]);
@@ -212,6 +219,8 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
       if (!hasNoticeplaceHealthBearer(request.headers.authorization)) return send(response,403,{error:'NoticePlace incident launch is not authorized'});
       const input = await bodyOf(request);
       if (input.purpose !== NOTICEPLACE_HEALTH_PURPOSE) return send(response,403,{error:'unsupported launch purpose'});
+      if(diagnosisOnce&&input.execution_mode!=='diagnosis_once')return send(response,409,{ok:false,code:'execution_mode_required',effect:'none'});
+      if(!diagnosisOnce&&input.execution_mode==='diagnosis_once')return send(response,409,{ok:false,code:'execution_mode_unavailable',effect:'none'});
       const project = textField(input,'project',4096), cwd = textField(input,'cwd',4096);
       const rawMessage = input.message;
       const message = typeof rawMessage === 'string' && rawMessage.trim() && Buffer.byteLength(rawMessage) <= BODY_LIMIT && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(rawMessage) ? rawMessage : undefined;
@@ -221,10 +230,10 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
       const model = input.model;
       if (!project || !cwd || !message || !operationId || !incidentId || harness !== 'opencode' || model !== NOTICEPLACE_V1_MODEL)
         return send(response,400,{error:'project, cwd, original incident identity, stable operation_id and exact OpenCode MiniMax route are required'});
-      const ownerState = validateNoticePlaceOwnerState(await options.ownerState.read());
+      const ownerState = validateNoticePlaceOwnerState(await options.ownerState.read(),cwd);
       if (!ownerState) return send(response,503,{outcome:'human_hold',error:'Fleet owner STOP is active or owner state is unknown; launch was not attempted'});
-      if (!options.autopilot) return send(response,503,{outcome:'admission_unknown',error:'Autopilot judge/observer port is not wired; launch was not attempted'});
-      if (options.autopilot.ready && !await options.autopilot.ready()) return send(response,503,{outcome:'admission_unknown',error:'Authoritative Rust snapshot, native completion, or judge port is UNKNOWN; launch was not attempted'});
+      if (!diagnosisOnce&&!options.autopilot) return send(response,503,{outcome:'admission_unknown',error:'Autopilot judge/observer port is not wired; launch was not attempted'});
+      if (!diagnosisOnce&&options.autopilot?.ready && !await options.autopilot.ready()) return send(response,503,{outcome:'admission_unknown',error:'Authoritative Rust snapshot, native completion, or judge port is UNKNOWN; launch was not attempted'});
       let policy;
       try {
         policy = incidentSessionPolicy(input.incident_session_policy);
@@ -239,7 +248,7 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
         policy:loaded.policy,
         project,cwd,message,operationId,harness,model,mode,
         incidentSessionPolicy:policy,
-      },options.attempts,options.runner);
+      },options.attempts,diagnosisOnce?request=>options.runner({...request,incidentRouting:false}):options.runner);
       const present=(value:unknown):value is Record<string,unknown>=>Boolean(value&&typeof value==='object'&&!Array.isArray(value));
       const toNative=async(coreRef:string):Promise<string|null>=>{
         try{return await options.identity.toNativeId(coreRef);}catch{return null;}
@@ -254,7 +263,7 @@ export function createV1NoticePlaceServer(options: V1NoticePlaceServerOptions): 
         delete unresolved.session_id;
         return unresolved;
       };
-      const responseResult=await mapped({...result,incidentId,purpose:NOTICEPLACE_HEALTH_PURPOSE});
+      const responseResult=await mapped({...result,incidentId,purpose:NOTICEPLACE_HEALTH_PURPOSE,...(diagnosisOnce?{execution_mode:'diagnosis_once',autopilot_armed:false,automatic_continuation:continuation}:{})});
       const identityUnknown=responseResult.identity==='unknown';
       if(identityUnknown)responseResult.outcome='admission_unknown';
       if(Array.isArray(result.attempts)){

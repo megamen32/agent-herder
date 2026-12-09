@@ -11,12 +11,18 @@ export interface NoticePlaceOwnerStateProvider {
 }
 
 /** Production provider using Herder's existing durable store and protected fleet read transport. */
-export function createExistingNoticePlaceOwnerStateProvider(): NoticePlaceOwnerStateProvider {
+export function createExistingNoticePlaceOwnerStateProvider(options:{localRead?:()=>Promise<unknown>}={}): NoticePlaceOwnerStateProvider {
   return { async read(): Promise<unknown> {
     const localPath = '/home/roomhacker/.local/state/agent-herder/autopilot-live/automation-disarm.json';
     const remotePath = '/home/roomhacker/.local/state/agent-herder/fleet-node/autopilot/automation-disarm.json';
     const readNode = async (node: '100'|'44'|'88'): Promise<{hostId:string;status:string;state?:unknown}> => {
       try {
+        if(node==='100'&&options.localRead){
+          const value=record(await options.localRead()),state=record(value?.state);
+          const reports=Array.isArray(value?.nodes)?value.nodes.map(record).filter(row=>row&&hostKey(row.hostId)==='server-100'):[];
+          if(value?.ok!==true||!state||reports.length!==1||reports[0]?.status!=='confirmed')throw new Error('canonical_owner_state_unknown');
+          return {hostId:'server-100',status:noticePlaceOwnerNodeStatus(state),state};
+        }
         const raw = node === '100'
           ? await readFile(localPath,'utf8')
           : (await execFileAsync('ssh', ['-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o','ConnectTimeout=4','-o','ConnectionAttempts=1',`roomhacker@192.168.2.${node==='44'?'5':'75'}`,'cat',remotePath], {timeout:7000,maxBuffer:65536})).stdout;
@@ -41,11 +47,12 @@ function hostKey(value: unknown): string {
 }
 
 /** Validate the installed NoticePlace helper's exact fail-closed predicate. */
-export function validateNoticePlaceOwnerState(value: unknown): NoticePlaceOwnerStateRead | undefined {
+export function validateNoticePlaceOwnerState(value: unknown, cwd?:string): NoticePlaceOwnerStateRead | undefined {
   const root = record(value), state = record(root?.state);
   if (root?.ok !== true || !state || state.disarmed !== false || !Array.isArray(state.records) || !Array.isArray(root.nodes)) return;
   const globals = state.records.map(record).filter((item): item is Record<string, unknown> => Boolean(item && item.scope === '*'));
   if (globals.length !== 1 || typeof globals[0].forbidden !== 'boolean' || globals[0].forbidden !== false) return;
+  if(cwd&&state.records.map(record).some(item=>item?.forbidden===true&&typeof item.scope==='string'&&(item.scope==='*'||cwd===item.scope||cwd.startsWith(item.scope.replace(/\/+$/u,'')+'/'))))return;
   const byHost = new Map<string, Record<string, unknown>[]>();
   for (const item of root.nodes.map(record)) {
     if (!item) continue;

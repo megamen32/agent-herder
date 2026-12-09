@@ -745,6 +745,19 @@ export class ProjectLaunchAttemptLog {
     return this.serial(async () => (await this.read()).projects[project]?.[operationId] ?? []);
   }
 
+  /** Exact successful fresh-create admission from this ledger; no inference from an idle session. */
+  async freshSessionAdmission(sessionId:string):Promise<{operationId:string;inputId:string;nativeReceiptId:string}|null> {
+    return this.serial(async()=>{
+      const file=await this.read();
+      const found=Object.values(file.projects).flatMap(operations=>Object.entries(operations)
+        .flatMap(([operationId,attempts])=>attempts.map(attempt=>({operationId,result:attempt.result}))))
+        .filter(({operationId,result})=>operationId.trim()&&result?.sessionId===sessionId&&result.created===true
+          &&result.ok===true&&result.delivery==='accepted'&&typeof result.inputId==='string'&&typeof result.nativeReceiptId==='string');
+      const accepted=found.length===1?found[0]:undefined;
+      return accepted?{operationId:accepted.operationId,inputId:accepted.result!.inputId!,nativeReceiptId:accepted.result!.nativeReceiptId!}:null;
+    });
+  }
+
   /**
    * Reserve one attempt before any native call, atomically.
    *

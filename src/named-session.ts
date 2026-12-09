@@ -70,6 +70,8 @@ export interface NamedSessionResult {
   admitted?: boolean;
   inputId?: string;
   turnId?: string;
+  /** Exact native input receipt, retained for correlation of a diagnostic turn. */
+  nativeReceiptId?: string;
   admissionUnknown?: boolean;
   nonRetryable?: boolean;
   pending?: boolean;

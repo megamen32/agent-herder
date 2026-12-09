@@ -45,3 +45,65 @@ describe('NoticePlace ordinary session reads through Rust',()=>{
     expect(after.fingerprint).not.toBe(before.fingerprint);
   });
 });
+
+
+describe('one diagnostic turn readback',()=>{
+  const receipt='ahap-receipt:v1:{"kind":"message","native_id":"msg_initial"}';
+  function once(messages:unknown[], admission:unknown={operationId:'operation:once',inputId:'input:once',nativeReceiptId:receipt}) {
+    const f=fixture();
+    const call=async(name:string,args:Record<string,unknown>)=>name==='session_messages'?{session_ref:'session:repair',page:{messages:messages.map((m:any,index:number)=>({created:index+1,...m})),complete:false}}:f.call(name,args);
+    return {f,reader:createNoticePlaceSessionRead({port:{call},instanceRef:'opencode-noticeplace-local',cwd:'/project',diagnosisAdmission:async()=>admission})};
+  }
+  it('does not present create-idle or an old assistant answer as completion',async()=>{
+    const {reader}=once([{id:'old',role:'assistant',phase:'stop',text:'old response'}]);
+    expect(await reader.read('session:repair','details')).toMatchObject({session:{status:'running'},messages:[]});
+  });
+  it('returns only the terminal answer following this exact native input',async()=>{
+    const {reader}=once([{id:'old',role:'assistant',phase:'stop',text:'old response'},{id:'msg_initial',role:'user',text:'diagnose'},{id:'answer',role:'assistant',phase:'stop',text:'diagnostic outcome'}]);
+    const value:any=await reader.read('session:repair','details');
+    expect(value.session.status).toBe('idle');
+    expect(value.messages.map((m:any)=>m.id)).toEqual(['msg_initial','answer']);
+    expect(value.diagnosis).toMatchObject({inputId:'input:once',terminal:true});
+  });
+  it('keeps a streaming assistant busy even if the native session momentarily says idle',async()=>{
+    const {reader}=once([{id:'msg_initial',role:'user',text:'diagnose'},{id:'answer',role:'assistant',phase:'streaming',text:'working'}]);
+    expect(await reader.read('session:repair','progress')).toMatchObject({session:{status:'running'}});
+  });
+  it('returns durable operation and native identity on both observer views',async()=>{
+    const {reader}=once([{id:'msg_initial',role:'user',text:'diagnose'},{id:'answer',role:'assistant',phase:'stop',text:'done'}]);
+    for(const kind of ['progress','details'] as const) {
+      expect(await reader.read('session:repair',kind)).toMatchObject({
+        nativeSessionId:'ses_native',humanStopHeld:false,
+        diagnosis:{operationId:'operation:once',inputId:'input:once',nativeReceiptId:receipt,terminal:true},
+      });
+    }
+  });
+  it('refuses an observer receipt without its original operation binding',async()=>{
+    const {reader}=once([{id:'msg_initial',role:'user',text:'diagnose'}],{inputId:'input:once',nativeReceiptId:receipt});
+    await expect(reader.read('session:repair','details')).rejects.toThrow('diagnosis_admission_unavailable');
+  });
+  it('rejects sessions without the admitted fresh create receipt',async()=>{
+    const {reader}=once([],null);
+    await expect(reader.read('session:repair','details')).rejects.toThrow('diagnosis_admission_unavailable');
+  });
+  it('fails closed if a later user turn supersedes the admitted diagnostic turn',async()=>{
+    const {reader}=once([{id:'msg_initial',role:'user',text:'diagnose'},{id:'later',role:'user',text:'foreign follow-up'},{id:'answer',role:'assistant',phase:'stop',text:'wrong answer'}]);
+    await expect(reader.read('session:repair','details')).rejects.toThrow('diagnosis_turn_superseded');
+  });
+});
+
+
+it('normalizes current native newest-first pages around the exact initial input',async()=>{
+  const f=fixture();
+  const call=async(name:string,args:Record<string,unknown>)=>name==='session_messages'?{session_ref:'session:repair',page:{messages:[{id:'answer',role:'assistant',phase:'stop',text:'current answer',created:30},{id:'msg_initial',role:'user',text:'diagnose',created:20},{id:'old',role:'assistant',phase:'stop',text:'old',created:10}],complete:true,next_cursor:null}}:f.call(name,args);
+  const reader=createNoticePlaceSessionRead({port:{call},instanceRef:'opencode-noticeplace-local',cwd:'/project',diagnosisAdmission:async()=>({operationId:'operation:once',inputId:'input',nativeReceiptId:'msg_initial'})});
+  const result:any=await reader.read('session:repair','details');
+  expect(result.session.status).toBe('idle');expect(result.messages.map((m:any)=>m.id)).toEqual(['msg_initial','answer']);
+});
+it('reads bounded older pages until the initial receipt is present, preserving exact session binding',async()=>{
+  const f=fixture();
+  const call=vi.fn(async(name:string,args:Record<string,unknown>)=>name==='session_messages'?{session_ref:'session:repair',page:args.cursor?{messages:[{id:'msg_initial',role:'user',created:10,text:'diagnose'}],complete:true,next_cursor:null}:{messages:[{id:'answer',role:'assistant',phase:'stop',created:20,text:'done'}],complete:false,next_cursor:'older'}}:f.call(name,args));
+  const reader=createNoticePlaceSessionRead({port:{call},instanceRef:'opencode-noticeplace-local',cwd:'/project',diagnosisAdmission:async()=>({operationId:'operation:once',inputId:'input',nativeReceiptId:'msg_initial'})});
+  expect(await reader.read('session:repair','details')).toMatchObject({session:{status:'idle'},diagnosis:{terminal:true}});
+  expect(call).toHaveBeenCalledWith('session_messages',{session_ref:'session:repair',cursor:'older'});
+});

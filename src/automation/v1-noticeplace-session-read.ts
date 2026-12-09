@@ -1,3 +1,4 @@
+import { readNoticePlaceDiagnosisMessages } from './v1-noticeplace-diagnosis-messages.js';
 import { buildSessionProgress } from '../health-progress.js';
 import type { AgentSession, SessionDetails, SessionMessageView } from '../types/index.js';
 
@@ -6,6 +7,8 @@ type Options = {
   port: {call(name: 'session_list' | 'session_messages', args: Record<string, unknown>): Promise<unknown>};
   instanceRef: string;
   cwd: string;
+  /** Required in diagnosis_once: only this durable fresh-create receipt can authorize a completion. */
+  diagnosisAdmission?:(sessionRef:string)=>Promise<unknown>;
 };
 function object(value: unknown): ObjectValue {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid_rust_read');
@@ -26,7 +29,7 @@ function message(value: unknown): SessionMessageView {
 }
 
 /** Existing NoticePlace helper shapes; all data comes from scoped Rust reads. */
-export function createNoticePlaceSessionRead({port, instanceRef, cwd}: Options) {
+export function createNoticePlaceSessionRead({port, instanceRef, cwd, diagnosisAdmission}: Options) {
   required(instanceRef); required(cwd);
   return {async read(sessionRef: string, kind: 'progress' | 'details') {
     required(sessionRef);
@@ -53,8 +56,22 @@ export function createNoticePlaceSessionRead({port, instanceRef, cwd}: Options) 
     if (response.session_ref!==sessionRef) throw new Error('rust_messages_binding_mismatch');
     const page=object(response.page);
     if (!Array.isArray(page.messages)) throw new Error('rust_messages_unavailable');
-    const messages=page.messages.map(message);
-    const session: AgentSession={id:sessionRef,harness:'opencode',cwd,status:native.status as AgentSession['status'],
+    let messages=page.messages.map(message);
+    let diagnosis:Record<string,unknown>|undefined;
+    let status=native.status as AgentSession['status'];
+    if(diagnosisAdmission){
+      const accepted=await readNoticePlaceDiagnosisMessages({
+        sessionRef,initial:response,admission:await diagnosisAdmission(sessionRef),
+        readPage:cursor=>port.call('session_messages',{session_ref:sessionRef,cursor}),
+      });
+      messages=accepted.messages.map(message);
+      const lastAssistant=[...messages].reverse().find(m=>m.role==='assistant');
+      const terminal=Boolean(lastAssistant?.phase==='stop'&&status==='idle'&&!hold.held);
+      if(hold.held)status='stopped';
+      else if(status==='idle'&&!terminal)status='running';
+      diagnosis={operationId:accepted.operationId,inputId:accepted.inputId,nativeReceiptId:accepted.nativeReceiptId,terminal};
+    }
+    const session: AgentSession={id:sessionRef,harness:'opencode',cwd,status,
       title:typeof native.title==='string'?native.title:'',hostId:required(native.hostId),
       lastActivity:required(native.lastActivity),needsPermission:native.needsPermission,
       ...(typeof native.model==='string'?{model:native.model}:{}),
@@ -62,6 +79,7 @@ export function createNoticePlaceSessionRead({port, instanceRef, cwd}: Options) 
       lastMessage:messages.at(-1)?.text};
     const details: SessionDetails={session,lineage:{kind:'unknown'},children:[],messages,
       history:{source:'live-cache',complete:false,warning:'Bounded native message tail via Rust; full transcript completeness is not claimed.'}};
-    return kind==='progress'?buildSessionProgress(details,5):{...details,nativeSessionId:nativeId,humanStopHeld:hold.held};
+    const value=kind==='progress'?buildSessionProgress(details,5):details;
+    return {...value,nativeSessionId:nativeId,humanStopHeld:hold.held,...(diagnosis?{diagnosis}:{})};
   }};
 }
