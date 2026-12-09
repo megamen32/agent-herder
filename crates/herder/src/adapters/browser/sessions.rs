@@ -916,10 +916,17 @@ impl Sessions {
                     .bind(key, &remote, &message, fresh.target())
                     .map_err(|_| Unknown)?;
                 self.release_writer().await;
-                self.writer = Some((remote, fresh));
                 if config.provider == Provider::ChatGpt {
-                    let _ =
-                        timeout_at(deadline + CLEANUP_BUDGET, clear_home_draft(config, text)).await;
+                    // The sending tab keeps the sent text as the home draft in
+                    // memory and would write it back after any cleanup. Close
+                    // it first; the next send opens the chat in a fresh tab.
+                    let _ = timeout_at(deadline + CLEANUP_BUDGET, async {
+                        fresh.close_created().await;
+                        clear_home_draft(config, text).await;
+                    })
+                    .await;
+                } else {
+                    self.writer = Some((remote, fresh));
                 }
                 Ok(message)
             }
@@ -940,8 +947,6 @@ impl Sessions {
                     let _ = self.drafts.uncertain_chatgpt(key, &remote);
                     let _ = timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;
                     self.writer = Some((remote, fresh));
-                    let _ =
-                        timeout_at(deadline + CLEANUP_BUDGET, clear_home_draft(config, text)).await;
                     return Err(Unknown);
                 }
                 // An armed ChatGPT attempt keeps its tab: receipt recovery
@@ -1005,7 +1010,8 @@ impl Sessions {
 
 /// A Send from a background ChatGPT tab can leave the sent text as the shared
 /// home draft in every tab of the profile. Remove it in a short-lived tab of
-/// Herder's own; a draft with any other text is left alone.
+/// Herder's own; a draft with any other text is left alone. The tab that sent
+/// must already be closed, or it writes the stale draft back.
 async fn clear_home_draft(config: &Config, text: &str) {
     if let Ok(mut page) = Page::create(config).await {
         page.clear_home_draft(text).await;

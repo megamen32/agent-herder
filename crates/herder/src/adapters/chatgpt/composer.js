@@ -209,7 +209,10 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     editor.focus();
     document.execCommand('selectAll');
     document.execCommand('delete');
-    return empty(editor);
+    if (!empty(editor)) return false;
+    // The site persists the draft asynchronously; keep the page alive for it.
+    await pause(2000);
+    return true;
   }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
