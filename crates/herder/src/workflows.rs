@@ -1564,6 +1564,17 @@ fn normalize_workflow_args(args: Value) -> Value {
     }
 }
 
+fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
+    job.state == JobState::Waiting
+        && job.result.as_ref().is_some_and(|result| {
+            result["pending"]
+                .as_array()
+                .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == key))
+                && result["dispatch"][key]["native_session_id"] == expected["native_session_id"]
+                && result["dispatch"][key]["session_ref"] == expected["session_ref"]
+                && result["journal"].get(key).is_none()
+        })
+}
 fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     let tail = phase
         .filter(|phase| !phase.trim().is_empty())
@@ -2101,6 +2112,7 @@ impl WorkflowApplication {
                             call,
                             "workflow dispatch attempt limit reached",
                             false,
+                            None,
                         );
                         continue;
                     }
@@ -2973,7 +2985,7 @@ impl WorkflowApplication {
     ) {
         self.confirm_repair_worker(id, &call.key);
         if let Some(error) = wall_timeout(call, dispatch) {
-            self.fail_ask(id, source, journal, call, &error);
+            self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             return;
         }
         let value = match dispatch["schema"].as_object() {
@@ -2987,7 +2999,15 @@ impl WorkflowApplication {
                     let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
                     let retries = dispatch["schema_retries"].as_u64().unwrap_or(2);
                     let fail_schema_correction = |error: &str| {
-                        self.fail_ask(id, source, journal, call, error);
+                        self.fail_ask_with_retry(
+                            id,
+                            source,
+                            journal,
+                            call,
+                            error,
+                            true,
+                            Some(dispatch),
+                        );
                     };
                     if attempts >= retries {
                         fail_schema_correction(&format!("schema_mismatch: {}", errors.join("; ")));
@@ -3031,15 +3051,7 @@ impl WorkflowApplication {
                             output_schema: Some(dispatch["schema"].clone()),
                         }
                     });
-                    let is_active = |job: &JobRecord| {
-                        job.state == JobState::Waiting
-                            && job.result.as_ref().is_some_and(|result| {
-                                result["pending"].as_array().is_some_and(|pending| {
-                                    pending.iter().any(|pending| pending["key"] == call.key)
-                                }) && result["dispatch"][&call.key]["session_ref"]
-                                    == dispatch["session_ref"]
-                            })
-                    };
+                    let is_active = |job: &JobRecord| poll_matches(job, &call.key, dispatch);
                     if !self
                         .jobs
                         .get(id)
@@ -3094,6 +3106,9 @@ impl WorkflowApplication {
                 .unwrap_or(Value::String(completion.text.clone())),
         };
         let _ = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, dispatch) {
+                return;
+            }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                 let dispatch = &mut result["dispatch"][&call.key];
                 if let Ok(key) = serde_json::from_value::<SlotKey>(dispatch["slot"].take()) {
@@ -3186,29 +3201,23 @@ impl WorkflowApplication {
         observed: AskObservation,
         host: Arc<WorkflowHost>,
     ) {
-        let current = self.jobs.get(id).ok().flatten().is_some_and(|job| {
-            job.state == JobState::Waiting
-                && job.result.is_some_and(|result| {
-                    result["pending"]
-                        .as_array()
-                        .is_some_and(|pending| pending.iter().any(|entry| entry["key"] == call.key))
-                        && result["dispatch"][&call.key]["native_session_id"]
-                            == dispatch["native_session_id"]
-                        && result["dispatch"][&call.key]["session_ref"] == dispatch["session_ref"]
-                        && result["journal"].get(&call.key).is_none()
-                })
-        });
+        let current = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .is_some_and(|job| poll_matches(&job, &call.key, dispatch));
         if !current {
             eprintln!("[workflow {id}] discarded stale poll for {}", call.key);
             return;
         }
         let remote_wait = if let Some(error) = wall_timeout(call, dispatch) {
             if observed.terminal_turn {
-                self.fail_ask(id, source, journal, call, &error);
+                self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             }
             !observed.terminal_turn
         } else if let Some(error) = observed.read_error {
-            self.record_ask_read_error(id, source, journal, call, error);
+            self.record_ask_read_error(id, source, journal, call, dispatch, error);
             false
         } else {
             let dispatch = self.record_ask_activity(id, &call.key, dispatch, &observed);
@@ -3218,7 +3227,15 @@ impl WorkflowApplication {
                         .await
                 }
                 Ok(None) => self.poll_ask_timeout(id, source, journal, call, &dispatch, &host),
-                Err(ref error) => self.fail_ask(id, source, journal, call, error),
+                Err(ref error) => self.fail_ask_with_retry(
+                    id,
+                    source,
+                    journal,
+                    call,
+                    error,
+                    true,
+                    Some(&dispatch),
+                ),
             }
             matches!(observed.outcome, Ok(None))
         };
@@ -3283,11 +3300,12 @@ impl WorkflowApplication {
             session_ref: session_ref.into(),
             request_key,
         });
-        let (id, source, journal, call) = (
+        let (id, source, journal, call, expected) = (
             id.to_owned(),
             source.to_owned(),
             journal.clone(),
             call.clone(),
+            dispatch.clone(),
         );
         tokio::spawn(async move {
             let confirmed = port
@@ -3300,6 +3318,9 @@ impl WorkflowApplication {
                         || content["outcome"] == "confirmed"
                 });
             let _ = application.jobs.update(&id, |job| {
+                if !poll_matches(job, &call.key, &expected) {
+                    return;
+                }
                 if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                     let dispatch = &mut result["dispatch"][&call.key];
                     if confirmed {
@@ -3309,8 +3330,16 @@ impl WorkflowApplication {
                     }
                 }
             });
-            if confirmed && application.ask_pending(&id, &call.key) {
-                application.fail_ask(&id, &source, &journal, &call, &error);
+            if confirmed {
+                application.fail_ask_with_retry(
+                    &id,
+                    &source,
+                    &journal,
+                    &call,
+                    &error,
+                    true,
+                    Some(&expected),
+                );
             }
             application
                 .inflight
@@ -3832,7 +3861,7 @@ impl WorkflowApplication {
     }
 
     fn fail_ask(&self, id: &str, source: &str, journal: &Journal, call: &PendingCall, error: &str) {
-        self.fail_ask_with_retry(id, source, journal, call, error, true);
+        self.fail_ask_with_retry(id, source, journal, call, error, true, None);
     }
 
     fn fail_ask_with_retry(
@@ -3843,6 +3872,7 @@ impl WorkflowApplication {
         call: &PendingCall,
         error: &str,
         allow_retry: bool,
+        expected: Option<&Value>,
     ) {
         let allow_retry = allow_retry && call.args["mutating"] != true;
         let class = classify(error);
@@ -3866,7 +3896,8 @@ impl WorkflowApplication {
         };
         let mut active = false;
         let saved = self.jobs.update(id, |job| {
-            if job.state == JobState::Waiting
+            if expected.is_none_or(|expected| poll_matches(job, &call.key, expected))
+                && job.state == JobState::Waiting
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 active = true;
@@ -3904,7 +3935,18 @@ impl WorkflowApplication {
                 error: format!("workflow_ask:{}", json!({"action":action,"error":error})),
             },
         );
-        self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+        if let Some(expected) = expected {
+            self.spawn_advance_from_poll(
+                id.to_owned(),
+                source.to_owned(),
+                failed,
+                call.key.clone(),
+                expected.clone(),
+                None,
+            );
+        } else {
+            self.spawn_advance(id.to_owned(), source.to_owned(), failed);
+        }
     }
 
     fn record_dispatch_attempt(&self, id: &str, call: &PendingCall, slot: Value) -> bool {
@@ -4075,6 +4117,7 @@ impl WorkflowApplication {
                     &call,
                     "delivery outcome unknown: receipt deadline elapsed",
                     false,
+                    None,
                 );
             }
             application
@@ -4091,11 +4134,17 @@ impl WorkflowApplication {
         source: &str,
         journal: &Journal,
         call: &PendingCall,
+        expected: &Value,
         error: WorkflowReadError,
     ) {
         let mut exhausted = false;
+        let mut active = false;
         let saved = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, expected) {
+                return;
+            }
             if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                active = true;
                 let dispatch = &mut result["dispatch"][&call.key];
                 dispatch["read_error"] = json!({"code": error, "summary": error.summary()});
                 if error.retryable() {
@@ -4109,8 +4158,16 @@ impl WorkflowApplication {
                 }
             }
         });
-        if saved.is_ok() && (!error.retryable() || exhausted) {
-            self.fail_ask_with_retry(id, source, journal, call, error.summary(), !exhausted);
+        if saved.is_ok() && active && (!error.retryable() || exhausted) {
+            self.fail_ask_with_retry(
+                id,
+                source,
+                journal,
+                call,
+                error.summary(),
+                !exhausted,
+                Some(expected),
+            );
         }
     }
 
@@ -4121,7 +4178,8 @@ impl WorkflowApplication {
         dispatch: &Value,
         observed: &AskObservation,
     ) -> Value {
-        let mut dispatch = dispatch.clone();
+        let expected = dispatch.clone();
+        let mut dispatch = expected.clone();
         let mut changed = false;
         if let Some(activity) = &observed.activity
             && dispatch["activity"] != *activity
@@ -4137,7 +4195,7 @@ impl WorkflowApplication {
         }
         if changed || dispatch["read_retry_started_at"].is_number() {
             let _ = self.jobs.update(id, |job| {
-                if job.state == JobState::Waiting
+                if poll_matches(job, key, &expected)
                     && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
                 {
                     let stored = &mut result["dispatch"][key];
@@ -4178,19 +4236,21 @@ impl WorkflowApplication {
             return;
         }
         if dispatch["idle_probe"] == true {
-            self.fail_ask(id, source, journal, call, &error);
+            self.fail_ask_with_retry(id, source, journal, call, &error, true, Some(dispatch));
             return;
         }
         let Some(session_ref) = dispatch["session_ref"].as_str() else {
             return;
         };
         let Some(turn_id) = dispatch["turn_id"].as_str() else {
-            self.fail_ask(
+            self.fail_ask_with_retry(
                 id,
                 source,
                 journal,
                 call,
                 "idle probe requires the original turn",
+                true,
+                Some(dispatch),
             );
             return;
         };
@@ -4223,7 +4283,7 @@ impl WorkflowApplication {
         }
         let mut claimed = false;
         let saved = self.jobs.update(id, |job| {
-            if job.state == JobState::Waiting
+            if poll_matches(job, &call.key, dispatch)
                 && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
             {
                 let dispatch = &mut result["dispatch"][&call.key];
@@ -7266,6 +7326,11 @@ mod tests {
                 );
             })
             .unwrap();
+        assert!(poll_matches(
+            &application.jobs.get(&job.id).unwrap().unwrap(),
+            &call.key,
+            &dispatch
+        ));
         application.poll_local(
             &job.id,
             "async function main() {}",
@@ -7303,6 +7368,7 @@ mod tests {
         .unwrap();
         let after = application.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(after.state, JobState::Waiting);
+        assert!(!poll_matches(&after, &call.key, &dispatch));
         assert_eq!(after.result.unwrap()["journal"], json!({}));
     }
     #[tokio::test]
