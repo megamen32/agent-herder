@@ -891,7 +891,15 @@ impl Sessions {
                 }),
             )
             .await
-            .unwrap_or(Err(Unknown)),
+            // A deadline that expires before the attempt was armed cannot have
+            // typed or clicked anything: keep the draft retryable.
+            .unwrap_or_else(|_| {
+                if self.chatgpt_armed(key) {
+                    Err(Unknown)
+                } else {
+                    Err(BeforeSend)
+                }
+            }),
         };
         match submitted {
             Ok((remote, message)) if valid_route(&remote) && super::valid_label(&message) => {
@@ -921,13 +929,23 @@ impl Sessions {
                     self.writer = Some((remote, fresh));
                     return Err(Unknown);
                 }
+                // An armed ChatGPT attempt keeps its tab: receipt recovery
+                // must reattach to exactly that target, read-only.
+                let armed = self.chatgpt_armed(key);
                 let _ = self.drafts.uncertain(key);
-                if should_close_unknown_target(config.provider) {
+                if should_close_unknown_target(config.provider) && !armed {
                     let _ = timeout_at(deadline + CLEANUP_BUDGET, fresh.close_created()).await;
                 }
                 Err(Unknown)
             }
         }
+    }
+
+    fn chatgpt_armed(&self, key: &str) -> bool {
+        self.drafts
+            .get(key)
+            .ok()
+            .is_some_and(|draft| draft.chatgpt_attempt.is_some())
     }
 
     pub(super) async fn send(
