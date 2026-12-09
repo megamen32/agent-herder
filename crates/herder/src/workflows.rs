@@ -2817,14 +2817,18 @@ where
     let mut buffer = [0u8; 8192];
     let mut truncated = false;
     loop {
-        let read = reader.read(&mut buffer).await?;
+        let available = limit.saturating_sub(output.len());
+        let read_limit = available.saturating_add(1).min(buffer.len());
+        let read = reader.read(&mut buffer[..read_limit]).await?;
         if read == 0 {
             break;
         }
-        let available = limit.saturating_sub(output.len());
         let kept = available.min(read);
         output.extend_from_slice(&buffer[..kept]);
         truncated |= kept < read;
+        if truncated {
+            break;
+        }
     }
     Ok((output, truncated))
 }
@@ -3913,6 +3917,15 @@ globalThis.__error = undefined;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bounded_reader_stops_after_detecting_the_first_excess_byte() {
+        let mut input = std::io::Cursor::new(vec![b'x'; 32 * 1024]);
+        let (output, truncated) = read_bounded(&mut input, 8).await.unwrap();
+        assert_eq!(output, vec![b'x'; 8]);
+        assert!(truncated);
+        assert_eq!(input.position(), 9);
+    }
     use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
