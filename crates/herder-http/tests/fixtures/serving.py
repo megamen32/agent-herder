@@ -299,6 +299,12 @@ def oauth_lock():
         for path in ("/.well-known/oauth-protected-resource", metadata_path):
             status, _, body = request("GET", path, (("Host", "agent.bezrabotnyi.com"),))
             assert status == 200 and json.loads(body)["resource"] == origin + "/mcp", (path, status, body)
+            assert json.loads(body)["authorization_servers"] == [origin]
+        status, _, body = request("GET", "/.well-known/oauth-authorization-server", host)
+        assert status == 200
+        discovery = json.loads(body)
+        assert discovery["issuer"] == origin
+        assert discovery["authorization_response_iss_parameter_supported"] is True
 
         mcp_headers = (("Host", "agent.bezrabotnyi.com"), ("Accept", "application/json, text/event-stream"),
                        ("Content-Type", "application/json"), ("MCP-Protocol-Version", "2026-07-28"),
@@ -400,10 +406,13 @@ def oauth_lock():
         form = urllib.parse.urlencode({"transaction": transaction, "client_id": client["client_id"],
                                        "redirect_uri": redirect, "state": state}).encode()
         status, headers, _ = request("POST", "/oauth/consent", form_headers + owner_cookie, form)
-        assert status == 307, status
+        assert status == 303, status
         watch(headers, "consent", status, "consent_granted", client["client_id"])
         location = next(value for key, value in headers.items() if key.lower() == "location")
-        token["code"] = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)["code"][0]
+        callback = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+        assert callback["iss"] == [discovery["issuer"]] and callback["state"] == [state]
+        assert callback["fixture-private-redirect"] == ["1"]
+        token["code"] = callback["code"][0]
         sensitive.append(token["code"])
 
         no_verifier = {key: value for key, value in token.items() if key != "code_verifier"}

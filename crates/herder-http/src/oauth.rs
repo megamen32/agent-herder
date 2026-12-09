@@ -771,9 +771,19 @@ impl OAuthService {
 }
 
 async fn as_metadata(State(service): State<Arc<OAuthService>>) -> Json<Value> {
-    Json(
-        json!({"issuer":service.issuer,"authorization_endpoint":format!("{}/oauth/authorize",service.issuer),"token_endpoint":format!("{}/oauth/token",service.issuer),"registration_endpoint":format!("{}/oauth/register",service.issuer),"revocation_endpoint":format!("{}/oauth/revoke",service.issuer),"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"token_endpoint_auth_methods_supported":["none"],"code_challenge_methods_supported":["S256"],"scopes_supported":[OWNER_SCOPE,OFFLINE_SCOPE]}),
-    )
+    Json(json!({
+        "issuer": service.issuer,
+        "authorization_response_iss_parameter_supported": true,
+        "authorization_endpoint": format!("{}/oauth/authorize", service.issuer),
+        "token_endpoint": format!("{}/oauth/token", service.issuer),
+        "registration_endpoint": format!("{}/oauth/register", service.issuer),
+        "revocation_endpoint": format!("{}/oauth/revoke", service.issuer),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": [OWNER_SCOPE, OFFLINE_SCOPE],
+    }))
 }
 async fn register(
     State(service): State<Arc<OAuthService>>,
@@ -929,7 +939,8 @@ async fn consent(
                 .append_pair("iss", service.issuer());
             (
                 "consent_granted",
-                Redirect::temporary(location.as_str()).into_response(),
+                // The callback must receive a GET, not the owner's consent POST.
+                Redirect::to(location.as_str()).into_response(),
             )
         }
         Err(error) => (error.reason, oauth_error(error)),
@@ -1331,11 +1342,8 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// The shape claude.ai's connector sends: DCR with a client_secret_post
-    /// request, authorize/token without `resource`, client id over HTTP Basic,
-    /// and an owner who is not signed in to SSO yet.
     #[tokio::test]
-    async fn claude_connector_flow_completes() {
+    async fn connector_callbacks_complete_with_the_discovered_issuer() {
         let sso = serve(Router::new().route(
             "/check",
             get(|headers: HeaderMap| async move {
@@ -1368,6 +1376,7 @@ mod tests {
             .build()
             .unwrap();
 
+        let mut discovery = Vec::new();
         for path in [
             "/.well-known/oauth-authorization-server",
             "/.well-known/oauth-authorization-server/mcp",
@@ -1381,6 +1390,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(meta["issuer"], "https://agent.example");
+            discovery.push(meta);
         }
 
         const CLAUDE: &str = "https://claude.ai/api/mcp/auth_callback";
@@ -1394,87 +1404,184 @@ mod tests {
         let reg: Value = reg.json().await.unwrap();
         assert_eq!(reg["token_endpoint_auth_method"], "none");
         let client_id = reg["client_id"].as_str().unwrap().to_owned();
+        let callback = format!(
+            "{}/callback",
+            serve(Router::new().route("/callback", get(|| async { StatusCode::NO_CONTENT }),)).await
+        );
+        let browser = reqwest::Client::builder().no_proxy().build().unwrap();
         let legacy = root.path().join("mcp-oauth-tokens.json");
-        std::fs::write(&legacy, json!({"schemaVersion":1,"clients":[{"clientId":"ahc_fixture","redirectUri":CHATGPT_REDIRECT}]}).to_string()).unwrap();
+        std::fs::write(&legacy, json!({"schemaVersion":1,"clients":[{"clientId":"ahc_fixture","redirectUri":CHATGPT_REDIRECT},{"clientId":"ahc_loopback","redirectUri":callback}]}).to_string()).unwrap();
         std::fs::set_permissions(&legacy, std::fs::Permissions::from_mode(0o600)).unwrap();
         for (client_id, redirect, accepted) in [
+            ("ahc_loopback".into(), callback.as_str(), true),
             (client_id, CLAUDE, true),
             ("ahc_fixture".into(), CHATGPT_REDIRECT, true),
             ("ahc_fixture".into(), CLAUDE, false),
             ("ahc_unknown".into(), CHATGPT_REDIRECT, false),
         ] {
+            let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+            let state = "fixture+state /=%";
+            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+            let mut authorize = reqwest::Url::parse(&format!("{base}/oauth/authorize")).unwrap();
+            authorize
+                .query_pairs_mut()
+                .append_pair("response_type", "code")
+                .append_pair("client_id", &client_id)
+                .append_pair("redirect_uri", redirect)
+                .append_pair("code_challenge", &challenge)
+                .append_pair("code_challenge_method", "S256")
+                .append_pair("state", state)
+                .append_pair("scope", "agent-herder:owner offline_access");
+            if redirect == CHATGPT_REDIRECT {
+                authorize
+                    .query_pairs_mut()
+                    .append_pair("resource", service.resource());
+            }
 
-        let verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        let mut authorize = reqwest::Url::parse(&format!("{base}/oauth/authorize")).unwrap();
-        authorize
-            .query_pairs_mut()
-            .append_pair("response_type", "code")
-            .append_pair("client_id", &client_id)
-            .append_pair("redirect_uri", redirect)
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("state", "st-1")
-            .append_pair("scope", "agent-herder:owner offline_access");
+            // Not signed in: we redirect to SSO with the whole authorize URL in rd.
+            let anon = http.get(authorize.clone()).send().await.unwrap();
+            assert_eq!(anon.status(), StatusCode::SEE_OTHER);
+            let login =
+                reqwest::Url::parse(anon.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+            let rd = login
+                .query_pairs()
+                .find(|(k, _)| k == "rd")
+                .unwrap()
+                .1
+                .into_owned();
+            assert!(rd.starts_with("https://agent.example/oauth/authorize?"));
+            assert!(rd.contains(&client_id) && rd.contains("code_challenge_method=S256"));
 
-        // Not signed in: we redirect to SSO with the whole authorize URL in rd.
-        let anon = http.get(authorize.clone()).send().await.unwrap();
-        assert_eq!(anon.status(), StatusCode::SEE_OTHER);
-        let login = reqwest::Url::parse(anon.headers()[header::LOCATION].to_str().unwrap()).unwrap();
-        let rd = login.query_pairs().find(|(k, _)| k == "rd").unwrap().1.into_owned();
-        assert!(rd.starts_with("https://agent.example/oauth/authorize?"));
-        assert!(rd.contains(&client_id) && rd.contains("code_challenge_method=S256"));
-
-        let page = http
-            .get(authorize)
-            .header(header::COOKIE, "sso=ok")
-            .send()
-            .await
-            .unwrap();
-        if !accepted {
-            assert_eq!(page.status(), StatusCode::BAD_REQUEST);
-            assert_eq!(page.json::<Value>().await.unwrap()["error"], "invalid_client");
-            continue;
-        }
-        assert_eq!(page.status(), StatusCode::OK);
-        let html = page.text().await.unwrap();
-        let transaction = html
-            .split("name=\"transaction\" value=\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .unwrap()
-            .to_owned();
-        let consent = http
-            .post(format!("{base}/oauth/consent"))
-            .header(header::COOKIE, "sso=ok")
-            .form(&[
+            let page = http
+                .get(authorize)
+                .header(header::COOKIE, "sso=ok")
+                .send()
+                .await
+                .unwrap();
+            if !accepted {
+                assert_eq!(page.status(), StatusCode::BAD_REQUEST);
+                assert!(!page.headers().contains_key(header::LOCATION));
+                assert_eq!(
+                    page.json::<Value>().await.unwrap()["error"],
+                    "invalid_client"
+                );
+                continue;
+            }
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = page.text().await.unwrap();
+            let transaction = html
+                .split("name=\"transaction\" value=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap()
+                .to_owned();
+            let form = [
                 ("transaction", transaction.as_str()),
                 ("client_id", client_id.as_str()),
                 ("redirect_uri", redirect),
-                ("state", "st-1"),
-            ])
-            .send()
-            .await
-            .unwrap();
-        let back = reqwest::Url::parse(consent.headers()[header::LOCATION].to_str().unwrap()).unwrap();
-        assert!(back.as_str().starts_with(redirect));
-        let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+                ("state", state),
+            ];
+            let denied = http
+                .post(format!("{base}/oauth/consent"))
+                .form(&form)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+            assert!(!denied.headers().contains_key(header::LOCATION));
+            let mut tampered = form;
+            tampered[3].1 = "wrong-state";
+            let invalid = http
+                .post(format!("{base}/oauth/consent"))
+                .header(header::COOKIE, "sso=ok")
+                .form(&tampered)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert!(!invalid.headers().contains_key(header::LOCATION));
+            let back_status = if redirect == callback {
+                &browser
+            } else {
+                &http
+            };
+            let consent = back_status
+                .post(format!("{base}/oauth/consent"))
+                .header(header::COOKIE, "sso=ok")
+                .form(&form)
+                .send()
+                .await
+                .unwrap();
+            let back = if redirect == callback {
+                assert_eq!(
+                    consent.status(),
+                    StatusCode::NO_CONTENT,
+                    "callback must receive GET, not the consent POST"
+                );
+                consent.url().clone()
+            } else {
+                assert_eq!(consent.status(), StatusCode::SEE_OTHER);
+                reqwest::Url::parse(consent.headers()[header::LOCATION].to_str().unwrap()).unwrap()
+            };
+            let mut returned_redirect = back.clone();
+            returned_redirect.set_query(None);
+            assert_eq!(returned_redirect.as_str(), redirect);
+            let returned_issuers: Vec<_> = back
+                .query_pairs()
+                .filter_map(|(k, v)| (k == "iss").then_some(v))
+                .collect();
+            assert_eq!(returned_issuers, [service.issuer()]);
+            let returned_states: Vec<_> = back
+                .query_pairs()
+                .filter_map(|(k, v)| (k == "state").then_some(v))
+                .collect();
+            assert_eq!(returned_states, [state]);
+            let code = back
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned();
 
-        let tokens = http
-            .post(format!("{base}/oauth/token"))
-            .basic_auth(&client_id, Some(""))
-            .form(&[
+            let mut exchange = vec![
                 ("grant_type", "authorization_code"),
                 ("code", code.as_str()),
                 ("redirect_uri", redirect),
                 ("code_verifier", verifier),
-            ])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(tokens.status(), StatusCode::OK);
-        let tokens: Value = tokens.json().await.unwrap();
-         assert_eq!(service.verify_access_token(tokens["access_token"].as_str().unwrap()).await.unwrap().as_deref(), Some(client_id.as_str()));
+            ];
+            let token = http.post(format!("{base}/oauth/token"));
+            let token = if redirect == CHATGPT_REDIRECT {
+                exchange.extend([
+                    ("client_id", client_id.as_str()),
+                    ("resource", service.resource()),
+                ]);
+                let mut wrong_resource = exchange.clone();
+                wrong_resource.last_mut().unwrap().1 = "https://agent.example/other";
+                let rejected = http
+                    .post(format!("{base}/oauth/token"))
+                    .form(&wrong_resource)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+                token
+            } else {
+                token.basic_auth(&client_id, Some(""))
+            };
+            let tokens = token.form(&exchange).send().await.unwrap();
+            assert_eq!(tokens.status(), StatusCode::OK);
+            let tokens: Value = tokens.json().await.unwrap();
+            assert_eq!(
+                service
+                    .verify_access_token(tokens["access_token"].as_str().unwrap())
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(client_id.as_str())
+            );
+        }
+        for meta in discovery {
+            assert_eq!(meta["authorization_response_iss_parameter_supported"], true);
         }
     }
 
