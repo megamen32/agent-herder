@@ -8470,7 +8470,13 @@ mod tests {
             "complete": false,
             "messages": vec![json!({"role": "assistant", "id": "answer", "text": "done"}); 200]
         }});
-        let error = remote_answer(&json!({"status": "idle"}), &messages, None, None).unwrap_err();
+        let error = remote_answer(
+            &json!({"status": "idle", "event": "completed"}),
+            &messages,
+            None,
+            None,
+        )
+        .unwrap_err();
         assert!(error.contains("user prompt"), "{error}");
     }
 
