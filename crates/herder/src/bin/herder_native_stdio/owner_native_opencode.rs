@@ -571,6 +571,20 @@ impl ApplicationPort for OwnerApp {
             if let Some(result) = self.policy.discover_instance(identity, &request, None) {
                 return Some(result);
             }
+            if matches!(
+                &request,
+                catalog::Request::Session(catalog::Session::Context { .. })
+            ) {
+                return super::owner_reads::handle(
+                    identity,
+                    self.authority.caller_session(),
+                    &request,
+                    &self.policy,
+                    &self.instance,
+                    &self.workspace,
+                    &|_, _| Err(ReadError("session context does not read the native adapter".into())),
+                );
+            }
             if let Some(result) = super::owner_reads::native_search(
                 identity,
                 &request,

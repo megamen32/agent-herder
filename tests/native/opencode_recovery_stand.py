@@ -328,6 +328,15 @@ def main():
                 })
                 require(not stopped.get("isError") and stopped["structuredContent"]["hold"] == "active",
                         "OpenCode owner did not record the operator stop")
+                native_id = protected[STOPPED_MODEL]
+                context = provision.request("tools/call", {
+                    "_meta": MCP_META, "name": "session_context",
+                    "arguments": {"session_ref": refs[native_id]},
+                }).get("structuredContent", {})
+                require(context.get("session_ref") == refs[native_id]
+                        and context.get("address", {}).get("native_session_id") == native_id
+                        and context.get("human_stop", {}).get("held") is True,
+                        "native OpenCode context lost the exact registered session or its stop")
             wrong, exact = root / "foreign-quota.sqlite", root / "exact-quota.sqlite"
             quota_backup(wrong, token, OTHER_ACCOUNT)
             quota_backup(exact, token, ACCOUNT)
