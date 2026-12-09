@@ -634,7 +634,7 @@ declare function agent(harness: string, model?: string): { ask<T = string>(promp
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
 /** Resource waits require an attached transport; notifications only wake a reread. */
-interface WorkflowResourceWait { kind: "mcpResource"; target: string; uri: string }
+interface WorkflowResourceWait { kind: "mcpResource"; target: string; uri: string; deadlineMs?: number }
 declare function wait(condition: unknown): Promise<any>;
 /** Call an MCP tool through the owner's GPTAdmin binding; `target` is the server reference, for example "shell:<host>". Not limited to reads and not idempotent. */
 declare function mcp(target: string, tool: string, args: unknown): Promise<any>;
@@ -2019,6 +2019,43 @@ impl WorkflowApplication {
             };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+            if let Some(call) = pending.iter().find(|call| {
+                call.kind == "wait"
+                    && call.args["kind"] == "mcpResource"
+                    && !journal.contains_key(&call.key)
+                    && call.args["deadlineMs"]
+                        .as_u64()
+                        .is_some_and(|deadline| deadline <= unix_ms())
+            }) {
+                let mut next = None;
+                let saved = self.jobs.update(&job.id, |job| {
+                    if job.state == JobState::Waiting
+                        && let Some(result) = job.result.as_mut()
+                    {
+                        if let Ok(mut current) =
+                            serde_json::from_value::<Journal>(result["journal"].clone())
+                        {
+                            if !current.contains_key(&call.key) {
+                                current.insert(
+                                    call.key.clone(),
+                                    JournalValue::Err {
+                                        ok: false,
+                                        error: "resource wait deadline exceeded".into(),
+                                    },
+                                );
+                                result["journal"] = json!(current);
+                                next = Some(current);
+                            }
+                        }
+                    }
+                });
+                if saved.is_ok()
+                    && let Some(next) = next
+                {
+                    self.spawn_advance(job.id.clone(), source.to_owned(), next);
+                }
+                continue;
+            }
             if pending.iter().any(|call| {
                 call.kind == "wait"
                     && call.args["kind"] == "mcpResource"
@@ -2262,7 +2299,12 @@ impl WorkflowApplication {
                     .accepted_uris
                     .iter()
                     .any(|accepted| accepted == &uri)
+                && subscription
+                    .accepted_uris
+                    .iter()
+                    .all(|accepted| accepted == &uri)
             {
+                app.resource_status(&id, &call_key, "active");
                 let mut read = true;
                 loop {
                     if read {
@@ -2290,6 +2332,9 @@ impl WorkflowApplication {
                                     ) else {
                                         return;
                                     };
+                                    if journal.contains_key(&call_key) {
+                                        return;
+                                    }
                                     journal.insert(
                                         call_key.clone(),
                                         JournalValue::Ok {
@@ -2327,6 +2372,24 @@ impl WorkflowApplication {
                 .lock()
                 .expect("workflow dispatch state is not poisoned")
                 .remove(&key);
+            app.resource_status(&id, &call_key, "reconnecting");
+        });
+    }
+
+    fn resource_status(&self, id: &str, key: &str, status: &str) {
+        let _ = self.jobs.update(id, |job| {
+            if job.state != JobState::Waiting {
+                return;
+            }
+            if let Some(waits) = job
+                .metadata
+                .as_mut()
+                .and_then(|m| m["armed_waits"].as_array_mut())
+            {
+                if let Some(wait) = waits.iter_mut().find(|wait| wait["position"] == key) {
+                    wait["status"] = json!(status);
+                }
+            }
         });
     }
 
@@ -2444,6 +2507,9 @@ impl WorkflowApplication {
             Some((pending, due_at)) => {
                 metadata["pending"] = json!(pending);
                 metadata["due_at"] = json!(due_at);
+                metadata["armed_waits"] = json!(pending.iter().filter(|call| call.kind == "wait" && call.args["kind"] == "mcpResource").map(|call| json!({
+                    "position": call.key, "mode": "push", "status": "subscribing", "deadline_ms": call.args["deadlineMs"],
+                })).collect::<Vec<_>>());
                 json!({
                     "source": source,
                     "journal": journal,
@@ -5057,7 +5123,12 @@ impl ApplicationPort for WorkflowApplication {
                     .get(&run_id)
                     .ok()
                     .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": job})))
+                    .map(|job| {
+                        let waits = job.metadata.as_ref().and_then(|m| m.get("armed_waits")).cloned().unwrap_or_else(|| json!([]));
+                        let mut run = json!(job);
+                        run["armed_waits"] = waits;
+                        CallToolResult::structured(json!({"run": run}))
+                    })
                     .or(Some(Self::error("workflow_run_not_found"))),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => self
                     .jobs
@@ -5823,6 +5894,127 @@ mod tests {
         let saved = recovered.jobs.get(&job.id).unwrap().unwrap();
         assert_eq!(saved.state, JobState::Completed);
         assert_eq!(saved.result, Some(json!("ready")));
+    }
+    #[tokio::test]
+    async fn resource_disconnect_reconciles_and_cancel_closes_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Fake {
+            reads: AtomicUsize,
+            streams: Mutex<std::collections::VecDeque<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+        }
+        impl WorkflowResourceTransport for Fake {
+            fn subscribe<'a>(
+                &'a self,
+                _: &'a str,
+                uri: &'a str,
+            ) -> ResourceFuture<'a, ResourceSubscription> {
+                Box::pin(async move {
+                    Ok(ResourceSubscription {
+                        id: "private-id".into(),
+                        accepted_uris: vec![uri.into()],
+                        notifications: self.streams.lock().unwrap().pop_front().ok_or("offline")?,
+                    })
+                })
+            }
+            fn read<'a>(&'a self, _: &'a str, _: &'a str) -> ResourceFuture<'a, Option<Value>> {
+                Box::pin(async move {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    Ok(None)
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (first_tx, first_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (second_tx, second_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fake = Arc::new(Fake {
+            reads: AtomicUsize::new(0),
+            streams: Mutex::new([first_rx, second_rx].into()),
+        });
+        let app = WorkflowApplication::open(&dir.path().join("owner.db"))
+            .unwrap()
+            .with_resource_transport(fake.clone());
+        let job = app.jobs.start("workflow", "reconnect", None).unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.tick();
+        for _ in 0..100 {
+            if fake.reads.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.jobs.get(&job.id).unwrap().unwrap().metadata.unwrap()["armed_waits"][0]["status"],
+            "active"
+        );
+        drop(first_tx);
+        for _ in 0..100 {
+            if app.jobs.get(&job.id).unwrap().unwrap().metadata.unwrap()["armed_waits"][0]["status"]
+                == "reconnecting"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.tick();
+        for _ in 0..100 {
+            if fake.reads.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 2);
+        let status =
+            app.jobs.get(&job.id).unwrap().unwrap().metadata.unwrap()["armed_waits"].to_string();
+        assert!(!status.contains("private-id") && !status.contains("fixture"));
+        app.jobs.cancel(&job.id).unwrap();
+        app.tick();
+        for _ in 0..100 {
+            if second_tx.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(second_tx.is_closed());
+    }
+    #[tokio::test]
+    async fn resource_deadline_and_status_survive_registry_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("owner.db");
+        let app = WorkflowApplication::open(&db).unwrap();
+        let job = app.jobs.start("workflow", "deadline", None).unwrap();
+        let deadline = unix_ms() + 100;
+        let source = format!(
+            "async function main() {{ try {{ await wait({{kind:'mcpResource',target:'fixture',uri:'fixture://inbox',deadlineMs:{deadline}}}); }} catch (e) {{ return 'expired'; }} }}"
+        );
+        app.advance(job.id.clone(), source, Journal::new()).await;
+        let saved = app.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(
+            saved.metadata.as_ref().unwrap()["armed_waits"][0]["deadline_ms"],
+            deadline
+        );
+        assert!(
+            !saved.metadata.as_ref().unwrap()["armed_waits"]
+                .to_string()
+                .contains("fixture")
+        );
+        drop(app);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let reopened = WorkflowApplication::open(&db).unwrap();
+        reopened.tick();
+        for _ in 0..100 {
+            if reopened.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved = reopened.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("expired")));
+        assert_eq!(
+            saved.metadata.unwrap()["journal"]["0:wait"]["error"],
+            "resource wait deadline exceeded"
+        );
     }
     #[tokio::test]
     async fn resource_journal_answer_survives_restart_before_continuation() {
