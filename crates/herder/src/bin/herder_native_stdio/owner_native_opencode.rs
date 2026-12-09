@@ -447,6 +447,58 @@ struct OwnerApp {
 }
 
 impl OwnerApp {
+    async fn status(
+        &self,
+        identity: &ConnectionIdentity,
+        session_ref: &str,
+    ) -> rmcp::model::CallToolResult {
+        use rmcp::model::CallToolResult;
+        let (canonical, address, _) = match super::owner_reads::authorize_reference(
+            identity,
+            &self.policy,
+            &self.instance,
+            session_ref,
+        ) {
+            Ok(value) => value,
+            Err(code) => {
+                return CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
+            }
+        };
+        let session = match self
+            .reader
+            .reader
+            .get_session(&address, "herder-owner-status")
+            .await
+        {
+            Ok(session) => session,
+            Err(_) => {
+                return CallToolResult::structured_error(
+                    json!({"code":"source_unavailable","effect":"none"}),
+                );
+            }
+        };
+        let status = if session.needs_permission == Some(true) {
+            "needs_input"
+        } else if session.time.archived.is_some() {
+            "stopped"
+        } else {
+            match session.time.is_busy() {
+                Some(true) => "running",
+                Some(false) => "idle",
+                None => "unknown",
+            }
+        };
+        CallToolResult::structured(json!({
+            "session_ref": canonical.0,
+            "status": status,
+            "native_session_id": address.native_session_id,
+            "lastActivityAt": session.time.updated as i64,
+            "model": session.model,
+            "complete": true,
+            "source": {"kind":"native-session-resource","bounded":true}
+        }))
+    }
+
     async fn export(
         &self,
         identity: &ConnectionIdentity,
@@ -531,6 +583,9 @@ impl ApplicationPort for OwnerApp {
                     )
                     .await,
                 );
+            }
+            if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
+                return Some(self.status(identity, session_ref).await);
             }
             let request = request.into_owner_read();
             let request = match request {
