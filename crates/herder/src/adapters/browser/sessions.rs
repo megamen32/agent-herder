@@ -872,6 +872,9 @@ impl Sessions {
             }
         };
         let target = fresh.target().to_owned();
+        // Set only after the attempt is durably armed; a later read error must
+        // never be mistaken for "nothing could have been sent".
+        let armed = std::cell::Cell::new(false);
         let submitted = match &mut fresh {
             Page::Zai(page) => {
                 let target = page.identity().target_id.clone();
@@ -887,6 +890,10 @@ impl Sessions {
                 page.submit_first(text, files, input, |boundary, ticket| {
                     self.drafts
                         .arm_chatgpt(key, input, text, ticket, &target, boundary.to_vec())
+                        .map(|armed_now| {
+                            armed.set(true);
+                            armed_now
+                        })
                         .map_err(|_| BeforeSend)
                 }),
             )
@@ -894,7 +901,7 @@ impl Sessions {
             // A deadline that expires before the attempt was armed cannot have
             // typed or clicked anything: keep the draft retryable.
             .unwrap_or_else(|_| {
-                if self.chatgpt_armed(key) {
+                if armed.get() {
                     Err(Unknown)
                 } else {
                     Err(BeforeSend)
@@ -931,21 +938,13 @@ impl Sessions {
                 }
                 // An armed ChatGPT attempt keeps its tab: receipt recovery
                 // must reattach to exactly that target, read-only.
-                let armed = self.chatgpt_armed(key);
                 let _ = self.drafts.uncertain(key);
-                if should_close_unknown_target(config.provider) && !armed {
+                if should_close_unknown_target(config.provider) && !armed.get() {
                     let _ = timeout_at(deadline + CLEANUP_BUDGET, fresh.close_created()).await;
                 }
                 Err(Unknown)
             }
         }
-    }
-
-    fn chatgpt_armed(&self, key: &str) -> bool {
-        self.drafts
-            .get(key)
-            .ok()
-            .is_some_and(|draft| draft.chatgpt_attempt.is_some())
     }
 
     pub(super) async fn send(
