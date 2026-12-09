@@ -570,6 +570,7 @@ impl DraftStore {
             .unwrap_or_else(|| home.join(DEFAULT_ROOT));
         let provider = match harness {
             "chatgpt" => Some(Provider::ChatGpt),
+            "deepseek" => Some(Provider::DeepSeek),
             "zai" => Some(Provider::Zai),
             _ => None,
         };
@@ -990,6 +991,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deepseek_draft_can_be_created_and_read() {
+        let home = Home::new();
+        let store = home.store("deepseek");
+        let draft = store.create("test").unwrap();
+        assert_eq!(store.get(&draft.id).unwrap().id, draft.id);
+    }
     #[test]
     fn retarget_does_not_wait_for_a_contended_account_lock() {
         let home = Home::new();
