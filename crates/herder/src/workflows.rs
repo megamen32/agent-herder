@@ -131,6 +131,10 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - Every call below is journaled by its position in the call order. After a restart the run replays
 //   the journal and only missing calls execute, so keep the call order stable and branch on journaled
 //   values rather than on anything external.
+// - For concurrent fan-out use Promise.all over task factories; there is no parallel() helper:
+//     const tasks = [() => ask("inspect A"), () => ask("inspect B")];
+//     const results = await Promise.all(tasks.map(task => task()));
+//   Keep the factory order stable because replay identifies calls by their order.
 // - log() and phase() entries are read from run.metadata.events.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
@@ -6804,6 +6808,50 @@ mod tests {
         .await;
         assert_ne!(eager.is_error, Some(true), "{eager:?}");
         assert!(application.workflows.get("eager-args").unwrap().is_some());
+    }
+
+    #[test]
+    fn builtin_api_documents_parallel_ask_factories() {
+        let reference = builtin_workflows()
+            .into_iter()
+            .find(|workflow| workflow.name == "example.api")
+            .unwrap()
+            .source;
+        assert!(reference.contains("Promise.all(tasks.map(task => task()))"));
+    }
+
+    #[test]
+    fn parallel_ask_factories_replay_in_stable_order() {
+        let compiled = compile_workflow(
+            r#"export default async function main() {
+  const tasks = [() => ask("first"), () => ask("second")];
+  return await Promise.all(tasks.map(task => task()));
+}"#,
+        )
+        .unwrap();
+        let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null)
+        else {
+            panic!("both asks should be pending");
+        };
+        assert_eq!(
+            pending
+                .iter()
+                .map(|call| call.key.as_str())
+                .collect::<Vec<_>>(),
+            ["0:agent.ask", "1:agent.ask"]
+        );
+        let mut journal = Journal::new();
+        add(&mut journal, "1:agent.ask", json!("second done"));
+        let StepResult::Suspended(pending) = run_step(&compiled, &journal, &Value::Null) else {
+            panic!("the first ask should still be pending");
+        };
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].key, "0:agent.ask");
+        add(&mut journal, "0:agent.ask", json!("first done"));
+        assert_eq!(
+            run_step(&compiled, &journal, &Value::Null),
+            StepResult::Completed(json!(["first done", "second done"]))
+        );
     }
 
     #[tokio::test]
