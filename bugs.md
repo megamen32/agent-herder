@@ -73,3 +73,10 @@
 ## 2026-12-01 — сбой теста повторного create_with_prompt
 
 При проверке архивации прогон `cargo test --locked -j1 --manifest-path crates/herder/Cargo.toml --test scoped_stop_gate` дал отказ `create_prompt_success_and_unknown_create_are_never_replayed` на проверке `creator.calls`, получено 1 вместо 0. Расположение — `crates/herder/tests/scoped_stop_gate.rs:2894`. Остальные 43 теста прошли, один пропущен. Базовая версия отдельно не проверялась. Журнал находится в `/home/roomhacker/herder-artifacts/hx-session-archive/targeted.log`.
+
+## 2026-12-05 — Claude SessionEnd hook ссылается на отсутствующий файл
+
+- **Симптом.** После успешной команды `claude mcp get agent-herder` CLI выводит ошибку SessionEnd hook: `Cannot find module '/home/roomhacker/agents-projects/mcp/Claude-Code-Agent-Monitor/scripts/hook-handler.js'`.
+- **Расположение.** Конфигурация hook указывает на `/home/roomhacker/agents-projects/mcp/Claude-Code-Agent-Monitor/scripts/hook-handler.js`, но файл отсутствует.
+- **Воспроизведение.** Выполнить `claude mcp get agent-herder` в окружении Agent Herder.
+- **Контекст.** MCP подключается к `https://agent.bezrabotnyi.com/mcp` и возвращает `Connected`; ошибка относится к завершению Claude-сессии и не блокирует `tools/list`.
