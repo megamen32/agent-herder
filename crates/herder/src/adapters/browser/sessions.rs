@@ -11,6 +11,9 @@ use tokio::time::{Duration, Instant, sleep, timeout_at};
 
 // Leave time for target cleanup and for the reply to cross the owner RPC boundary.
 const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
+// Closing the sending tab, loading a fresh home page and letting the site
+// persist the cleared draft.
+const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
 
 fn poll_deadline() -> Instant {
@@ -920,7 +923,11 @@ impl Sessions {
                     // The sending tab keeps the sent text as the home draft in
                     // memory and would write it back after any cleanup. Close
                     // it first; the next send opens the chat in a fresh tab.
-                    let _ = timeout_at(deadline + CLEANUP_BUDGET, async {
+                    // Bounded from now, not from the send deadline, so a fast
+                    // confirmed send is not held back by a slow cleanup.
+                    let cleanup =
+                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
+                    let _ = timeout_at(cleanup, async {
                         fresh.close_created().await;
                         clear_home_draft(config, text).await;
                     })

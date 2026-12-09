@@ -224,6 +224,9 @@ test('clearing the shared home draft removes only the text Herder sent', async t
   await page.evaluate(() => { document.querySelector('textarea').value = 'a person typed this'; });
   assert.equal((await call('clearDraft')).value, false);
   assert.equal(await page.evaluate(() => document.querySelector('textarea').value), 'a person typed this');
+  await page.evaluate(() => { document.querySelector('textarea').value = '  same prompt\n'; });
+  assert.equal((await call('clearDraft')).value, false);
+  assert.equal(await page.evaluate(() => document.querySelector('textarea').value), '  same prompt\n');
   await page.evaluate(() => { document.querySelector('textarea').value = 'same prompt'; });
   assert.equal((await call('clearDraft')).value, true);
   assert.equal(await page.evaluate(() => document.querySelector('textarea').value), '');

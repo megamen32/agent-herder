@@ -205,7 +205,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
   if (request.op === 'clearDraft') {
     for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
     const {editor} = controls(null);
-    if (!editor || typeof text !== 'string' || !text.trim() || draft(editor).trim() !== text.trim()) return false;
+    if (!editor || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
     editor.focus();
     document.execCommand('selectAll');
     document.execCommand('delete');
