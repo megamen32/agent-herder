@@ -865,6 +865,46 @@ pub struct AskObservation {
     pub last_assistant: Option<String>,
     pub terminal_turn: bool,
     pub outcome: Result<Option<WorkflowCompletion>, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_error: Option<WorkflowReadError>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowReadError {
+    ConnectionUnavailable,
+    Timeout,
+    RateLimited,
+    ServiceUnavailable,
+    Unauthorized,
+    InvalidResponse,
+    RequestRejected,
+    SessionMissing,
+}
+
+impl WorkflowReadError {
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::ConnectionUnavailable => "Codex read connection unavailable",
+            Self::Timeout => "Codex read timed out",
+            Self::RateLimited => "Codex read rate limited (429)",
+            Self::ServiceUnavailable => "Codex read service unavailable",
+            Self::Unauthorized => "Codex read unauthorized",
+            Self::InvalidResponse => "Codex read returned an invalid response",
+            Self::RequestRejected => "Codex read request was rejected",
+            Self::SessionMissing => "Codex thread not found",
+        }
+    }
+
+    fn retryable(self) -> bool {
+        matches!(
+            self,
+            Self::ConnectionUnavailable
+                | Self::Timeout
+                | Self::RateLimited
+                | Self::ServiceUnavailable
+        )
+    }
 }
 
 impl Default for AskObservation {
@@ -874,6 +914,7 @@ impl Default for AskObservation {
             last_assistant: None,
             terminal_turn: false,
             outcome: Ok(None),
+            read_error: None,
         }
     }
 }
@@ -1023,11 +1064,13 @@ fn remote_last_assistant(messages: &Value) -> Option<&str> {
 /// already used, may have reached the child: treat it as sent and read the
 /// answer, instead of prompting the child again with the same request.
 fn delivery_may_have_landed(result: &CallToolResult) -> bool {
-    let code = result
-        .structured_content
-        .as_ref()
-        .and_then(|content| content["code"].as_str());
-    matches!(code, Some("outcome_unknown" | "idempotency_conflict"))
+    result.structured_content.as_ref().is_some_and(|content| {
+        content["effect"] == "unknown"
+            || matches!(
+                content["code"].as_str(),
+                Some("outcome_unknown" | "idempotency_conflict")
+            )
+    })
 }
 
 fn native_delivery_id(result: &CallToolResult) -> Option<&str> {
@@ -1280,6 +1323,14 @@ fn wall_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
         .then(|| format!("wall clock limit: ask reached {max} ms"))
 }
 
+fn idle_delivery_pending(dispatch: &Value) -> bool {
+    // Older runs marked the probe without recording its deterministic request key.
+    dispatch["idle_probe"] == true
+        && dispatch
+            .get("idle_delivery_key")
+            .is_none_or(Value::is_string)
+}
+
 fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
     if let Some(error) = wall_timeout(call, dispatch) {
         return Some(error);
@@ -1363,6 +1414,7 @@ pub fn codex_ask_observation(
                 .map(str::to_owned)
         }),
         outcome,
+        read_error: None,
     }
 }
 
@@ -1553,8 +1605,13 @@ impl WorkflowApplication {
                     self.fail_ask(&job.id, source, &journal, call, &error);
                     continue;
                 }
-                if dispatch["awaiting_receipt"] == true {
+                if dispatch["awaiting_receipt"] == true || idle_delivery_pending(dispatch) {
                     self.poll_delivery_receipt(&job.id, source, &journal, call, dispatch);
+                } else if dispatch["read_retry_at"]
+                    .as_u64()
+                    .is_some_and(|next| next > unix_ms())
+                {
+                    continue;
                 } else if result["dispatch"][&call.key]["dispatched"] == json!(true)
                     && result["dispatch"][&call.key]["remote"] == json!(true)
                 {
@@ -1586,6 +1643,10 @@ impl WorkflowApplication {
                             dispatch["turn_id"].as_str(),
                             dispatch["last_message_id"].as_str(),
                         );
+                        if let Some(error) = observed.read_error {
+                            self.record_ask_read_error(&job.id, source, &journal, call, error);
+                            continue;
+                        }
                         let dispatch =
                             self.record_ask_activity(&job.id, &call.key, dispatch, &observed);
                         match observed.outcome {
@@ -2396,6 +2457,13 @@ impl WorkflowApplication {
                     status["status"].as_str(),
                     Some("running" | "active")
                 ),
+                read_error: match messages["code"].as_str() {
+                    Some("owner_read_timeout") => Some(WorkflowReadError::Timeout),
+                    Some("source_unavailable" | "owner_busy" | "owner_execution_unavailable") => {
+                        Some(WorkflowReadError::ConnectionUnavailable)
+                    }
+                    _ => None,
+                },
                 outcome: remote_answer(
                     &status,
                     &messages,
@@ -2420,25 +2488,31 @@ impl WorkflowApplication {
                     observed.outcome = Ok(None);
                 }
             }
-            let dispatch = application.record_ask_activity(&id, &call.key, &dispatch, &observed);
-            match observed.outcome {
-                Ok(Some(completion)) => {
-                    application
-                        .settle_agent_answer(
-                            &id,
-                            &source,
-                            &journal,
-                            &call,
-                            &dispatch,
-                            &completion,
-                            Arc::clone(&host),
-                        )
-                        .await;
-                }
-                Err(error) => application.fail_ask(&id, &source, &journal, &call, &error),
-                Ok(None) => {
-                    application.poll_ask_timeout(&id, &source, &journal, &call, &dispatch, &host);
-                    tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
+            if let Some(error) = observed.read_error {
+                application.record_ask_read_error(&id, &source, &journal, &call, error);
+            } else {
+                let dispatch =
+                    application.record_ask_activity(&id, &call.key, &dispatch, &observed);
+                match observed.outcome {
+                    Ok(Some(completion)) => {
+                        application
+                            .settle_agent_answer(
+                                &id,
+                                &source,
+                                &journal,
+                                &call,
+                                &dispatch,
+                                &completion,
+                                Arc::clone(&host),
+                            )
+                            .await;
+                    }
+                    Err(error) => application.fail_ask(&id, &source, &journal, &call, &error),
+                    Ok(None) => {
+                        application
+                            .poll_ask_timeout(&id, &source, &journal, &call, &dispatch, &host);
+                        tokio::time::sleep(Duration::from_millis(REMOTE_POLL_MS)).await;
+                    }
                 }
             }
             application
@@ -2901,9 +2975,17 @@ impl WorkflowApplication {
         }) else {
             return;
         };
+        let idle_key = idle_delivery_pending(dispatch).then(|| {
+            dispatch["idle_delivery_key"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("{id}:{}:idle", call.key))
+        });
         let (Some(session_ref), Some(request_key)) = (
             dispatch["session_ref"].as_str(),
-            dispatch["delivery_key"].as_str(),
+            idle_key
+                .as_deref()
+                .or_else(|| dispatch["delivery_key"].as_str()),
         ) else {
             return;
         };
@@ -2930,6 +3012,7 @@ impl WorkflowApplication {
         let request = catalog::Request::Deliver(catalog::Deliver::Receipt {
             session_ref: session_ref.to_owned(),
             request_key: request_key.to_owned(),
+            reconcile: true,
         });
         tokio::spawn(async move {
             if let Some(content) = port
@@ -2937,10 +3020,20 @@ impl WorkflowApplication {
                 .await
                 .and_then(|result| result.structured_content)
             {
-                if let Some(turn_id) = content["native_receipt"]["native_id"]
+                let rejected = matches!(
+                    content["state"].as_str(),
+                    Some("refused" | "failed" | "rejected" | "definitely_not_sent")
+                );
+                let turn_id = content["native_receipt"]["native_id"]
                     .as_str()
-                    .filter(|id| !id.starts_with("queued:"))
-                {
+                    .filter(|id| !id.is_empty() && !id.starts_with("queued:"));
+                if let Some(idle_key) = idle_key {
+                    if rejected {
+                        application.settle_idle_delivery(&id, &call.key, &idle_key, None);
+                    } else if turn_id.is_some() {
+                        application.settle_idle_delivery(&id, &call.key, &idle_key, turn_id);
+                    }
+                } else if let Some(turn_id) = turn_id.filter(|_| !rejected) {
                     let _ = application.jobs.update(&id, |job| {
                         if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
                             let dispatch = &mut result["dispatch"][&call.key];
@@ -2949,10 +3042,7 @@ impl WorkflowApplication {
                             dispatch["last_activity_at"] = json!(unix_ms());
                         }
                     });
-                } else if matches!(
-                    content["state"].as_str(),
-                    Some("refused" | "failed" | "rejected" | "definitely_not_sent")
-                ) {
+                } else if rejected {
                     application.fail_ask(
                         &id,
                         &source,
@@ -2968,6 +3058,28 @@ impl WorkflowApplication {
                 .expect("workflow dispatch state is not poisoned")
                 .remove(&inflight_key);
         });
+    }
+
+    fn record_ask_read_error(
+        &self,
+        id: &str,
+        source: &str,
+        journal: &Journal,
+        call: &PendingCall,
+        error: WorkflowReadError,
+    ) {
+        let _ = self.jobs.update(id, |job| {
+            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                let dispatch = &mut result["dispatch"][&call.key];
+                dispatch["read_error"] = json!({"code": error, "summary": error.summary()});
+                if error.retryable() {
+                    dispatch["read_retry_at"] = json!(unix_ms().saturating_add(1000));
+                }
+            }
+        });
+        if !error.retryable() {
+            self.fail_ask(id, source, journal, call, error.summary());
+        }
     }
 
     fn record_ask_activity(
@@ -3024,28 +3136,81 @@ impl WorkflowApplication {
         let Some(port) = port.cloned() else {
             return;
         };
+        let request_key = format!("{id}:{}:idle", call.key);
         let request = catalog::Request::Deliver(catalog::Deliver::Session {
             settings: None,
             session_ref: session_ref.to_owned(),
             message: "Report status and continue the same task.".into(),
             attachments: None,
             mode: catalog::DeliveryMode::Current,
-            request_key: format!("{id}:{}:idle", call.key),
+            request_key: request_key.clone(),
             sender: None,
         });
-        let identity = host.identity.clone();
-        let marked = self.jobs.update(id, |job| {
-            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+        let receipt_guard = format!("receipt:{id}:{}", call.key);
+        let mut inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        if inflight.contains_key(&receipt_guard) {
+            return;
+        }
+        let mut claimed = false;
+        let _ = self.jobs.update(id, |job| {
+            if job.state == JobState::Waiting
+                && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+            {
                 let dispatch = &mut result["dispatch"][&call.key];
-                dispatch["idle_probe"] = json!(true);
-                dispatch["last_activity_at"] = json!(unix_ms());
+                if dispatch["idle_probe"] != true {
+                    dispatch["idle_probe"] = json!(true);
+                    dispatch["idle_delivery_key"] = json!(request_key);
+                    dispatch["last_activity_at"] = json!(unix_ms());
+                    claimed = true;
+                }
             }
         });
-        if marked.is_ok() {
-            tokio::spawn(async move {
-                port.call(&identity, request).await;
-            });
+        if !claimed {
+            return;
         }
+        inflight.insert(receipt_guard.clone(), id.to_owned());
+        let application = self.clone_for_task();
+        let identity = host.identity.clone();
+        let (id, key) = (id.to_owned(), call.key.clone());
+        tokio::spawn(async move {
+            match port.call(&identity, request).await {
+                None => application.settle_idle_delivery(&id, &key, &request_key, None),
+                Some(result) if !delivery_requires_receipt(&result) => {
+                    let turn = native_delivery_id(&result);
+                    if turn.is_some() || result.is_error == Some(true) {
+                        application.settle_idle_delivery(&id, &key, &request_key, turn);
+                    }
+                }
+                _ => {}
+            }
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&receipt_guard);
+        });
+    }
+
+    fn settle_idle_delivery(&self, id: &str, key: &str, delivery_key: &str, turn_id: Option<&str>) {
+        let _ = self.jobs.update(id, |job| {
+            if job.state == JobState::Waiting
+                && let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+            {
+                let dispatch = &mut result["dispatch"][key];
+                if idle_delivery_pending(dispatch) {
+                    dispatch["idle_delivery_key"] = Value::Null;
+                    if let Some(turn_id) = turn_id {
+                        dispatch["delivery_key"] = json!(delivery_key);
+                        dispatch["turn_id"] = json!(turn_id);
+                        dispatch["terminal_turn"] = json!(false);
+                        dispatch["last_activity_at"] = json!(unix_ms());
+                    }
+                }
+            }
+        });
     }
 
     fn error(code: &str) -> CallToolResult {
@@ -4473,58 +4638,73 @@ mod tests {
         );
     }
 
-    #[test]
-    fn workflow_model_slots_queue_and_recover_with_aimd() {
-        let directory = tempfile::tempdir().unwrap();
-        let application = hosted(
-            directory.path(),
-            Arc::new(FakeChild(Arc::new(AtomicUsize::new(0)))),
-        );
-        let host = application.host.as_ref().unwrap();
-        let call = PendingCall {
-            key: "0:agent.ask".into(),
-            kind: "agent.ask".into(),
-            args: json!({"model":"sol"}),
-        };
-        let key = slot_key(&call, host);
-        {
-            let mut slots = application.slots.lock().unwrap();
-            slots.feedback(key.clone(), 8, true);
-            slots.feedback(key.clone(), 8, true);
-            slots.feedback(key.clone(), 8, true);
-            assert_eq!(slots.limits[&key], 1);
+    #[tokio::test]
+    async fn workflow_model_slots_queue_and_recover_with_aimd() {
+        struct ControlledTurns(std::sync::atomic::AtomicBool);
+        impl WorkflowCompletionReader for ControlledTurns {
+            fn completion(
+                &self,
+                native: &str,
+                _: Option<&str>,
+            ) -> Result<Option<WorkflowCompletion>, String> {
+                if native == "native-0" {
+                    return Err("429".into());
+                }
+                Ok(
+                    (native == "native-1" && self.0.load(Ordering::SeqCst)).then(|| {
+                        WorkflowCompletion {
+                            message_id: "final".into(),
+                            text: "done".into(),
+                        }
+                    }),
+                )
+            }
         }
-        let job = |key| {
-            let job = application.jobs.start("workflow", key, None).unwrap();
-            application
-                .jobs
-                .update(&job.id, |job| job.result = Some(json!({"dispatch":{}})))
-                .unwrap();
-            job.id
-        };
-        let first = job("first");
-        let second = job("second");
-        assert!(application.record_dispatch_attempt(&first, &call, host));
-        assert!(!application.record_dispatch_attempt(&second, &call, host));
-        let queued = application
-            .jobs
-            .get(&second)
-            .unwrap()
-            .unwrap()
-            .result
-            .unwrap();
-        assert_eq!(queued["dispatch"][&call.key]["queued_for_slot"], true);
+
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(RetryingChild::default());
+        let turns = Arc::new(ControlledTurns(false.into()));
+        let application = retry_host(directory.path(), &child, turns.clone());
+        let key = ("test-instance".to_owned(), "sol".to_owned());
         application
             .slots
             .lock()
             .unwrap()
-            .feedback(key.clone(), 8, false);
-        assert!(application.record_dispatch_attempt(&second, &call, host));
-        let another = PendingCall {
-            args: json!({"model":"terra"}),
-            ..call
+            .limits
+            .insert(key.clone(), 2);
+        let start = |name: &str, model| {
+            application.start_run(
+                name.into(),
+                format!("async function main() {{ return await ask('work', {{ model: '{model}', retries: 0 }}); }}"),
+                Value::Null,
+            ).unwrap()
         };
-        assert!(application.record_dispatch_attempt(&job("other-model"), &another, host));
+        let throttled = start("throttled", "sol");
+        assert_eq!(
+            terminal_with_ticks(&application, &throttled.id).await.state,
+            JobState::Failed
+        );
+        assert_eq!(application.slots.lock().unwrap().limits[&key], 1);
+
+        let first = start("first", "sol");
+        wait_for_dispatch(&application, &first.id, "dispatched").await;
+        let second = start("second", "sol");
+        let other = start("other", "terra");
+        wait_for_dispatch(&application, &second.id, "queued_for_slot").await;
+        wait_for_dispatch(&application, &other.id, "dispatched").await;
+        assert_eq!(
+            first_dispatch(&application, &second.id)["queued_for_slot"],
+            true
+        );
+        assert_ne!(first_dispatch(&application, &second.id)["dispatched"], true);
+
+        turns.0.store(true, Ordering::SeqCst);
+        assert_eq!(
+            terminal_with_ticks(&application, &first.id).await.state,
+            JobState::Completed
+        );
+        assert_eq!(application.slots.lock().unwrap().limits[&key], 2);
+        wait_for_dispatch(&application, &second.id, "dispatched").await;
     }
 
     #[test]
@@ -4689,8 +4869,14 @@ mod tests {
                     catalog::Request::Create(catalog::Create::Named { .. }) => {
                         json!({"session_ref":"child-session","native_session_id":"child-native"})
                     }
-                    catalog::Request::Deliver(catalog::Deliver::Session { .. }) => {
-                        json!({"outcome":"confirmed"})
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        request_key, ..
+                    }) => {
+                        if request_key.ends_with(":idle") {
+                            json!({"outcome":"confirmed","native_receipt_id":"probe-turn"})
+                        } else {
+                            json!({"outcome":"confirmed"})
+                        }
                     }
                     _ => json!({"outcome":"confirmed"}),
                 };
@@ -6680,6 +6866,144 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
+    struct LostAckChild {
+        idle: bool,
+        history: Mutex<BTreeMap<String, String>>,
+    }
+
+    impl ApplicationPort for LostAckChild {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                match request {
+                    catalog::Request::Create(catalog::Create::Named { .. }) => {
+                        Some(CallToolResult::structured(json!({
+                            "session_ref":"child-session","native_session_id":"child-native"
+                        })))
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        request_key, ..
+                    }) => {
+                        let lost = !self.idle || request_key.ends_with(":idle");
+                        assert!(
+                            self.history
+                                .lock()
+                                .unwrap()
+                                .insert(
+                                    request_key,
+                                    if lost { "recovered" } else { "initial" }.into()
+                                )
+                                .is_none()
+                        );
+                        Some(if lost {
+                            let code = if self.idle {
+                                "owner_response_timeout"
+                            } else {
+                                "outcome_unknown"
+                            };
+                            CallToolResult::structured_error(
+                                json!({"code":code,"effect":"unknown"}),
+                            )
+                        } else {
+                            CallToolResult::structured(
+                                json!({"outcome":"confirmed","native_receipt_id":"initial"}),
+                            )
+                        })
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Receipt {
+                        request_key,
+                        reconcile,
+                        ..
+                    }) => {
+                        assert!(reconcile);
+                        let history = self.history.lock().unwrap();
+                        let native_id = &history[&request_key];
+                        Some(CallToolResult::structured(
+                            json!({"state":"confirmed","native_receipt":{"native_id": native_id}}),
+                        ))
+                    }
+                    _ => panic!("unexpected request: {request:?}"),
+                }
+            })
+        }
+    }
+
+    impl WorkflowCompletionReader for LostAckChild {
+        fn completion(
+            &self,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            unreachable!("workflow must observe the bound native turn")
+        }
+
+        fn observe(&self, _: &str, turn: Option<&str>, _: Option<&str>) -> AskObservation {
+            AskObservation {
+                outcome: Ok((turn == Some("recovered")).then(|| WorkflowCompletion {
+                    message_id: "final".into(),
+                    text: "original work completed".into(),
+                })),
+                ..AskObservation::default()
+            }
+        }
+    }
+
+    async fn lost_ack_case(idle: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(LostAckChild {
+            idle,
+            history: Mutex::default(),
+        });
+        let mut application = hosted(directory.path(), child.clone());
+        Arc::get_mut(
+            Arc::get_mut(&mut application)
+                .unwrap()
+                .host
+                .as_mut()
+                .unwrap(),
+        )
+        .unwrap()
+        .reader = child.clone();
+        let run = application.start_run(
+            "lost-ack".into(),
+            "async function main() { return await ask('work', { timeoutMs: 1000, maxMs: 5000 }); }".into(),
+            Value::Null,
+        ).unwrap();
+        wait_for_dispatch(&application, &run.id, "dispatched").await;
+        if idle {
+            application
+                .jobs
+                .update(&run.id, |job| {
+                    job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["last_activity_at"] =
+                        json!(1);
+                })
+                .unwrap();
+        }
+        let done = terminal_with_ticks(&application, &run.id).await;
+        assert_eq!(
+            done.result,
+            Some(json!("original work completed")),
+            "{done:?}"
+        );
+        let history = child.history.lock().unwrap();
+        assert_eq!(history.len(), if idle { 2 } else { 1 });
+        let request_key = format!("{}:0:agent.ask{}", run.id, if idle { ":idle" } else { "" });
+        assert_eq!(history[&request_key], "recovered");
+    }
+
+    #[tokio::test]
+    async fn workflow_reconciles_original_delivery_before_polling_receipt() {
+        lost_ack_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn workflow_reconciles_idle_probe_and_observes_its_turn() {
+        lost_ack_case(true).await;
+    }
+
     #[derive(Default)]
     struct RetryingChild(Mutex<Vec<Value>>);
 
@@ -6706,7 +7030,7 @@ mod tests {
                         ..
                     }) => {
                         events.push(json!({"op":"deliver","ref":session_ref,"text":message}));
-                        json!({"outcome":"confirmed"})
+                        json!({"outcome":"confirmed","native_receipt_id":"fixture-turn"})
                     }
                     catalog::Request::Stop(catalog::Stop::Stop { session_ref, .. }) => {
                         events.push(json!({"op":"stop","ref":session_ref}));
@@ -6722,6 +7046,7 @@ mod tests {
     struct RetryObservation {
         events: Arc<RetryingChild>,
         error: &'static str,
+        terminal: bool,
     }
 
     impl WorkflowCompletionReader for RetryObservation {
@@ -6733,15 +7058,18 @@ mod tests {
             self.observe(native, None, None).outcome
         }
 
-        fn observe(&self, native: &str, _: Option<&str>, _: Option<&str>) -> AskObservation {
+        fn observe(&self, native: &str, turn: Option<&str>, _: Option<&str>) -> AskObservation {
             let mut events = self.events.0.lock().unwrap();
             let first = !events.iter().any(|event| event["op"] == "observe");
-            events.push(json!({"op":"observe","native":native}));
+            events.push(json!({"op":"observe","native":native,"turn":turn}));
             AskObservation {
                 activity: Some(if first { "failed" } else { "completed" }.into()),
                 last_assistant: Some("left a commit".into()),
-                terminal_turn: true,
-                outcome: if first {
+                terminal_turn: !first || self.terminal,
+                read_error: (first && !self.terminal).then_some(WorkflowReadError::Timeout),
+                outcome: if first && !self.terminal {
+                    Ok(None)
+                } else if first {
                     Err(self.error.into())
                 } else {
                     Ok(Some(WorkflowCompletion {
@@ -6753,10 +7081,12 @@ mod tests {
         }
     }
 
-    async fn workflow_retry_case(error: &'static str, route: &str) -> (JobRecord, Vec<Value>) {
-        let directory = tempfile::tempdir().unwrap();
-        let child = Arc::new(RetryingChild::default());
-        let application = WorkflowApplication::open(&directory.path().join("owner.db"))
+    fn retry_host(
+        directory: &Path,
+        child: &Arc<RetryingChild>,
+        reader: Arc<dyn WorkflowCompletionReader>,
+    ) -> WorkflowApplication {
+        WorkflowApplication::open(&directory.join("owner.db"))
             .unwrap()
             .with_host(WorkflowHost {
                 identity: principal(),
@@ -6765,14 +7095,93 @@ mod tests {
                 deliver: child.clone(),
                 mcp: None,
                 callback: None,
-                reader: Arc::new(RetryObservation {
-                    events: child.clone(),
-                    error,
-                }),
+                reader,
                 instance_ref: "test-instance".into(),
-                cwd: directory.path().to_string_lossy().into_owned(),
+                cwd: directory.to_string_lossy().into_owned(),
                 reads: OnceLock::new(),
-            });
+            })
+    }
+
+    fn first_dispatch(application: &WorkflowApplication, id: &str) -> Value {
+        application
+            .jobs
+            .get(id)
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap_or_default()["dispatch"]["0:agent.ask"]
+            .clone()
+    }
+
+    async fn wait_for_dispatch(application: &WorkflowApplication, id: &str, field: &str) {
+        for _ in 0..100 {
+            if first_dispatch(application, id)[field] == true {
+                return;
+            }
+            application.tick();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "dispatch did not set {field}: {:?}",
+            first_dispatch(application, id)
+        );
+    }
+
+    #[tokio::test]
+    async fn workflow_read_retry_consumes_original_turn_answer() {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(RetryingChild::default());
+        let application = retry_host(
+            directory.path(),
+            &child,
+            Arc::new(RetryObservation {
+                events: child.clone(),
+                error: "transport timeout",
+                terminal: false,
+            }),
+        );
+        let run = application
+            .start_run(
+                "read-retry".into(),
+                "async function main() { return await ask('work', { backoffMs: 1 }); }".into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &run.id).await;
+        assert_eq!(done.result, Some(json!("done")), "{done:?}");
+        let events = child.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["op"] == "deliver")
+                .count(),
+            1,
+            "{events:?}"
+        );
+        let reads: Vec<_> = events
+            .iter()
+            .filter(|event| event["op"] == "observe")
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|event| event["turn"] == "fixture-turn"));
+        assert_eq!(
+            done.metadata.unwrap()["dispatch"]["0:agent.ask"]["read_error"],
+            json!({"code":"timeout","summary":"Codex read timed out"})
+        );
+    }
+
+    async fn workflow_retry_case(error: &'static str, route: &str) -> (JobRecord, Vec<Value>) {
+        let directory = tempfile::tempdir().unwrap();
+        let child = Arc::new(RetryingChild::default());
+        let application = retry_host(
+            directory.path(),
+            &child,
+            Arc::new(RetryObservation {
+                events: child.clone(),
+                error,
+                terminal: true,
+            }),
+        );
         let source = format!(
             "async function main() {{ return await ask('original prompt', {{ route: {route} }}); }}"
         );

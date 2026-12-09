@@ -1191,6 +1191,7 @@ fn receipt_read_app(
 }
 fn receipt_read_request(key: &str) -> herder::mcp::catalog::Request {
     herder::mcp::catalog::Request::Deliver(herder::mcp::catalog::Deliver::Receipt {
+        reconcile: false,
         session_ref: "issued".into(),
         request_key: key.into(),
     })
@@ -1448,6 +1449,7 @@ async fn compatibility_key_target_switch_is_rejected_before_a_second_native_subm
         .call(
             &identity("alice"),
             catalog::Request::Deliver(catalog::Deliver::Receipt {
+                reconcile: false,
                 session_ref: "other-issued".into(),
                 request_key: key.clone(),
             }),
@@ -1607,4 +1609,46 @@ fn legacy_pending_root_reports_working_only_for_the_exact_dispatch() {
     )
     .unwrap();
     assert_eq!(read(), "completed");
+}
+
+#[tokio::test]
+async fn workflow_receipt_reconciles_original_task_before_returning_native_turn() {
+    use herder::{
+        application::scoped_stop::mcp_deliver::ScopedDeliverApplication,
+        mcp::{
+            catalog::{Deliver, Request},
+            transport::ApplicationPort,
+        },
+    };
+    let (fixture, task, _) = canonical_receipt_fixture(false);
+    let native = Arc::new(CombinedReader {
+        key: "original-key".into(),
+        reads: 0.into(),
+    });
+    let application = ScopedDeliverApplication::new(
+        Arc::new(fixture.authority()),
+        address().instance,
+        grants("alice"),
+        native.clone(),
+        Arc::new(ReceiptReadOnlyNative),
+        "retain".into(),
+    )
+    .unwrap();
+    let result = application
+        .call(
+            &identity("alice"),
+            Request::Deliver(Deliver::Receipt {
+                reconcile: true,
+                session_ref: "issued".into(),
+                request_key: "original-key".into(),
+            }),
+        )
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(result["task_ref"], task);
+    assert_eq!(result["state"], "confirmed");
+    assert_eq!(result["native_receipt"]["native_id"], "native-message-7");
+    assert_eq!(native.reads.load(Ordering::SeqCst), 1);
 }

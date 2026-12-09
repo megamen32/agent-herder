@@ -162,6 +162,7 @@ async fn handle(
     drop(store);
     let key = delivery_key(&id);
     let lookup = Deliver::Receipt {
+        reconcile: false,
         session_ref: scope.session_ref.clone(),
         request_key: key.clone(),
     };

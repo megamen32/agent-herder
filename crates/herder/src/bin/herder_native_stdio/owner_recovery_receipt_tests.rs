@@ -251,6 +251,9 @@ for line in sys.stdin:
                 result = {'thread':{'id':'foreign' if case=='wrong-thread' else 'thread',
                                     'path':str(home/'sessions'/'rollout-thread.jsonl')}}
             elif method == 'thread/turns/list':
+                if case=='workflow-rpc-error':
+                    print(json.dumps(dict(id=req['id'],error=dict(code=503,message='fixture-secret'))),flush=True)
+                    continue
                 assert p['sortDirection']=='desc' and p['itemsView']=='notLoaded' and 0 < p['limit'] <= 100
                 cursor = p.get('cursor')
                 if case=='deadline': time.sleep(0.85)
@@ -327,3 +330,31 @@ for line in sys.stdin:
             continue
     print(json.dumps(dict(id=req['id'],result=result)),flush=True)
 "#;
+
+#[test]
+fn workflow_reader_sanitizes_remote_rpc_errors() {
+    let home = Home(std::env::temp_dir().join(format!("workflow-rpc-{}", std::process::id())));
+    fs::create_dir(&home.0).unwrap();
+    fs::write(home.0.join("app-server"), CODEX_FIXTURE).unwrap();
+    fs::write(home.0.join("case"), "workflow-rpc-error").unwrap();
+    let process = CodexInstance {
+        instance_id: "workflow-fixture".into(),
+        executable: "/usr/bin/python3".into(),
+        code_home: home.0.clone(),
+        cwd: home.0.clone(),
+        socket_path: None,
+    };
+    let reader = CodexWorkflowReader {
+        messages: Arc::new(Mutex::new(
+            CodexReader::open(process, Duration::from_secs(2)).unwrap(),
+        )),
+    };
+    let observed = reader.observe("thread", Some("original-turn"), None);
+    let status = serde_json::to_value(observed).unwrap();
+    assert_eq!(status["read_error"], "service_unavailable");
+    assert!(!status.to_string().contains("fixture-secret"));
+    assert_eq!(
+        reader.completion("thread", None).unwrap_err(),
+        "Codex read service unavailable"
+    );
+}

@@ -498,6 +498,7 @@ fn the_receipt_is_readable_and_names_the_effective_delivery_mode() {
     let receipt = runtime.block_on(app.call(
         &identity(),
         catalog::Request::Deliver(catalog::Deliver::Receipt {
+            reconcile: false,
             session_ref: session.clone(),
             request_key: "receipt-key".into(),
         }),
@@ -546,6 +547,7 @@ fn the_receipt_survives_a_restart() {
     let receipt = runtime.block_on(restarted.call(
         &identity(),
         catalog::Request::Deliver(catalog::Deliver::Receipt {
+            reconcile: false,
             session_ref: session.clone(),
             request_key: "restart-key".into(),
         }),
@@ -584,6 +586,7 @@ fn the_delivery_mode_is_negotiated_from_the_adapter() {
     let receipt = runtime.block_on(app.call(
         &identity(),
         catalog::Request::Deliver(catalog::Deliver::Receipt {
+            reconcile: false,
             session_ref: session.clone(),
             request_key: "queue-key".into(),
         }),
