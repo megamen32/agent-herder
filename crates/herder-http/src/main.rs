@@ -370,7 +370,19 @@ async fn serve_http<H: ServerHandler + 'static>(
                             ),
                         );
                     }
-                    next.run(request).await
+                    let trace = (auth_mode == "none" && request.uri().path() == "/mcp")
+                        .then(|| auth_trace::RequestId::from_request(&request));
+                    let response = next.run(request).await;
+                    match trace {
+                        Some(id) => id.respond(
+                            auth_mode,
+                            ("mcp_entry", "/mcp"),
+                            "auth_not_required",
+                            None,
+                            response,
+                        ),
+                        None => response,
+                    }
                 } else {
                     let response = StatusCode::FORBIDDEN.into_response();
                     if request.uri().path() == "/mcp" {

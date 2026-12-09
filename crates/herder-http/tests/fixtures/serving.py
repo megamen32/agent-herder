@@ -461,10 +461,21 @@ def https_origin():
     with launcher(None, extra) as base:
         curl(base,"/.well-known/oauth-protected-resource/mcp","https origin publishes oauth metadata",200,host)
         curl(base,"/mcp","https origin challenges a tokenless client",401,wire,standard)
-    with launcher({"mode":"none"}, extra) as base:
+    stderr = []
+    with launcher({"mode":"none"}, extra, stderr=stderr) as base:
         curl(base,"/.well-known/oauth-protected-resource/mcp","explicit mode none publishes no oauth metadata",404,host)
-        assert curl(base,"/mcp","explicit mode none answers a standard initialize",200,wire,standard)["result"]["protocolVersion"]=="2025-06-18"
+        status, headers, body = http_call(base, "POST", "/mcp", (
+            ("Host", "herder.example.test"), ("Accept", "application/json, text/event-stream"),
+            ("Content-Type", "application/json")), json.dumps(standard).encode())
+        assert status == 200 and json.loads(body)["result"]["protocolVersion"] == "2025-06-18"
+        request_id = next(value for key, value in headers.items() if key.lower() == "x-herder-request-id")
         assert tool(base,"discover_nodes",{},headers=host)["nodes"][0]["node_ref"]=="http-node"
+    prefix = "herder-http auth_trace "
+    events = [json.loads(line[len(prefix):]) for line in stderr if line.startswith(prefix)]
+    assert [event for event in events if event["request_id"] == request_id] == [{
+        "request_id": request_id, "mode": "none", "step": "mcp_entry", "route": "/mcp",
+        "status": 200, "reason": "auth_not_required",
+    }]
 
 
 {"none":serving,"forward-auth":forward,"oidc":oidc,"oauth-lock":oauth_lock,"https-origin":https_origin}[mode]()
