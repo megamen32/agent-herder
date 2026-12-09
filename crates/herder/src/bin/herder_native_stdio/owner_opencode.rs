@@ -755,15 +755,15 @@ pub(super) fn open_adapter(
         // (inventory, pinned-page lookup, account verification). The outer
         // deadline must not kill a healthy inner call after only 20 seconds.
         // Expiry still poisons the runner and never retries a mutation.
-        timeout: Duration::from_secs(if matches!(harness.as_str(), "chatgpt" | "zai") {
-            120
+        timeout: if matches!(harness.as_str(), "chatgpt" | "zai") {
+            herder::adapters::browser::BROWSER_RPC_TIMEOUT
         } else if harness == "claude" {
             // The SDK waits 30s for the queued user echo. Let it return its
             // receipt timeout while the native turn continues to a terminal reply.
-            40
+            Duration::from_secs(40)
         } else {
-            20
-        }),
+            Duration::from_secs(20)
+        },
     };
     // The MCP controller gives Close -> Start ten seconds in total. Reserve
     // three seconds for core/compat startup after bounded owner handshakes.
