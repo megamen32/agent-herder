@@ -569,11 +569,15 @@ struct OwnerNativeReader {
 
 struct CodexWorkflowReader {
     messages: Arc<Mutex<CodexReader>>,
+    control: Option<Arc<Control>>,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
     fn mutation_finished(&self, native_session_id: &str, request_key: &str) -> bool {
-        let native = self.control.create.native_control();
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let native = control.create.native_control();
         let target = SessionAddress {
             instance: native.instance().clone(),
             native_session_id: native_session_id.to_owned(),
@@ -1495,6 +1499,7 @@ fn build_owner(
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
                 messages: messages.clone(),
+                control: Some(control.clone()),
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),

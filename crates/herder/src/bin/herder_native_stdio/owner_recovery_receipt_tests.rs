@@ -355,6 +355,7 @@ fn workflow_reader_sanitizes_remote_rpc_errors() {
         socket_path: None,
     };
     let reader = CodexWorkflowReader {
+        control: None,
         messages: Arc::new(Mutex::new(
             CodexReader::open(process, Duration::from_secs(2)).unwrap(),
         )),
@@ -376,6 +377,7 @@ fn workflow_history_read(
     fs::write(home.path().join("app-server"), CODEX_FIXTURE).unwrap();
     fs::write(home.path().join("case"), case).unwrap();
     let reader = CodexWorkflowReader {
+        control: None,
         messages: Arc::new(Mutex::new(
             CodexReader::open(
                 CodexInstance {
