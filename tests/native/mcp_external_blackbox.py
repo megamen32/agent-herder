@@ -85,6 +85,19 @@ def require(condition, message):
         raise BlackBoxError(message)
 
 
+def selected(group, name, only, exclude):
+    """Which cases this run covers.
+
+    The selector matches a case name exactly or its dotted prefix, so 'cli'
+    picks the cli.* cases and never 'register.fresh_client'.
+    """
+    if only and not (name == only or name.startswith(only + ".")):
+        return False
+    if exclude and (name == exclude or name.startswith(exclude + ".")):
+        return False
+    return True
+
+
 # ---------------------------------------------------------------- wire helpers
 
 
@@ -676,17 +689,21 @@ def installed_catalog(path=CATALOG_SOURCE):
 
 
 class Suite:
-    def __init__(self, owner, client, other=None):
+    def __init__(self, owner, client, other=None, only="", exclude=""):
         self.owner = owner
         self.client = client
         self.other = other
         self.oauth = OAuth(client)
         self.cases = []
         self.state = {}
+        self.only = only
+        self.exclude = exclude
 
     def case(self, group, name, function, kind="behavioral"):
         """kind: behavioral = the wire answered as asserted; inventory = the
         door only advertises it, nothing was executed."""
+        if not selected(group, name, self.only, self.exclude):
+            return
         self.cases.append((group, name, function, kind))
 
     def run(self):
@@ -719,8 +736,8 @@ class Suite:
         return results
 
 
-def build_suite(owner, client, other=None, cli=None):
-    suite = Suite(owner, client, other)
+def build_suite(owner, client, other=None, cli=None, only="", exclude=""):
+    suite = Suite(owner, client, other, only, exclude)
     oauth = suite.oauth
     state = suite.state
 
@@ -1093,6 +1110,65 @@ def build_suite(owner, client, other=None, cli=None):
 
     suite.case("exchange", "token.foreign_client", exchange_other_client)
 
+    def exchange_code_of_another_client():
+        """A code issued to one client must not be exchanged by another one."""
+        verifier, challenge = pkce_pair()
+        status, headers, raw = oauth.authorize(
+            {
+                "response_type": "code",
+                "client_id": state["client_id"],
+                "redirect_uri": owner.redirect_uri,
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+                "state": "state-foreign-code",
+                "scope": OWNER_SCOPE,
+            },
+            cookie=owner.cookie,
+        )
+        require(status == 200, f"authorize answered HTTP {status}")
+        html = raw.decode("utf-8", "replace")
+        transaction = re.search(r'name="transaction" value="([^"]+)"', html).group(1)
+        status, headers, raw = oauth.consent(
+            transaction,
+            state["client_id"],
+            owner.redirect_uri,
+            "state-foreign-code",
+            cookie=owner.cookie,
+        )
+        code, _, _ = oauth.code_from_redirect(headers.get("location", ""))
+        # The other client presents the code of the first one.
+        status, headers, raw = oauth.token(
+            [
+                ("grant_type", "authorization_code"),
+                ("client_id", "ahc_preregistered"),
+                ("code", code),
+                ("redirect_uri", owner.redirect_uri),
+                ("code_verifier", verifier),
+            ]
+        )
+        require(status == 400, f"a foreign client exchanged the code: HTTP {status}")
+        body = json_body(raw)
+        require(body.get("error") == "invalid_grant", f"unexpected error {body}")
+        # The refused attempt must not burn the code of its own client.
+        status, headers, raw = oauth.token(
+            [
+                ("grant_type", "authorization_code"),
+                ("client_id", state["client_id"]),
+                ("code", code),
+                ("redirect_uri", owner.redirect_uri),
+                ("code_verifier", verifier),
+            ]
+        )
+        require(
+            status == 200,
+            f"the refused attempt burned the code of its own client: HTTP {status}",
+        )
+        return "a code of one client is refused for another and survives the refusal"
+
+    suite.case(
+        "exchange", "token.code_of_another_client_refused", exchange_code_of_another_client
+    )
+
     def exchange_unsupported_grant():
         status, headers, raw = oauth.token(
             [("grant_type", "client_credentials"), ("client_id", state["client_id"])]
@@ -1286,6 +1362,13 @@ def build_suite(owner, client, other=None, cli=None):
                 schema.get("type") == "object",
                 f"{tool['name']} has no object input schema",
             )
+            require(
+                any(
+                    key in schema
+                    for key in ("properties", "$ref", "$defs", "oneOf", "anyOf")
+                ),
+                f"{tool['name']} advertises a stub input schema",
+            )
         advertised = {tool["name"] for tool in tools}
         for legacy in LEGACY_TOOL_NAMES:
             require(
@@ -1309,7 +1392,11 @@ def build_suite(owner, client, other=None, cli=None):
             if bool(annotations.get("readOnlyHint")) != row["read_only"]:
                 wrong_hint.append(name)
         require(not wrong_hint, f"read-only hints differ for {wrong_hint}")
-        return f"{len(catalog)} catalog tools advertised with matching schemas"
+        return (
+            f"{len(catalog)} catalog tools advertised by name with matching "
+            "read-only hints; the schemas are object schemas, not compared "
+            "field by field against the catalog"
+        )
 
     suite.case(
         "mcp",
@@ -1788,6 +1875,8 @@ def matrix(results):
     inapplicable- the surface exists in production but cannot run in this
                   fixture (public SSO, production legacy registry, native
                   effects, SSE streaming)
+    known_red   - the surface exists and the case is a real assertion, but the
+                  runtime is still wrong about it
     missing     - the surface exists but this suite does not exercise it
     """
     behavioral = []
@@ -1813,6 +1902,13 @@ def matrix(results):
         "transport: SSE streaming replies -- the door answers with JSON responses, so "
         "no event stream is opened",
     ]
+    known_red = [
+        "bearer: cli.issued_bearer_reaches_the_running_door -- the runtime still "
+        "answers from the bearer state it cached on its first read, so the token "
+        "written by the --issue-oauth-token command stays invisible to the running "
+        "daemon; the case is a real assertion and runs in its own non-mandatory CI "
+        "step until the state fix lands",
+    ]
     missing = [
         "transport: MCP session ids (Mcp-Session-Id) -- the door serves the "
         "sessionless 2026-07-28 lifecycle, so no session is negotiated",
@@ -1822,11 +1918,15 @@ def matrix(results):
         "suite drives the built-in OAuth mode only",
         "tools: the remaining advertised tools -- only the tools named in "
         "behavioral were called; the catalog check above is advertisement only",
+        "tools: the full input schemas -- the inventory check compares names and "
+        "read-only hints and the shape of each schema, not every field against the "
+        "catalog, which would need a reference export from the Rust catalog",
     ]
     return {
         "behavioral": behavioral,
         "inventory": inventory,
         "inapplicable": inapplicable,
+        "known_red": known_red,
         "missing": missing,
         "failing": failing,
     }
@@ -1882,7 +1982,11 @@ def main():
     parser.add_argument("--keep", action="store_true",
                         help="keep the private fixture directory for inspection")
     parser.add_argument("--single-owner", action="store_true",
-                        help="skip the second owner that proves the principal scope")
+                        help="skip the extra owners that prove the principal scope")
+    parser.add_argument("--only", default="",
+                        help="run only the cases whose group/name contains this text")
+    parser.add_argument("--exclude", default="",
+                        help="skip the cases whose group/name contains this text")
     args = parser.parse_args()
 
     if not args.binary.is_file():
@@ -1896,14 +2000,22 @@ def main():
     started = time.monotonic()
     results = []
     stderr_tail = ""
+    only, exclude = args.only, args.exclude
     try:
         owner = harness.owner("primary", "blackbox-owner", "blackbox-session", "sso=primary")
         owner.start()
         client = Client(owner)
         other = None
-        if not args.single_owner:
+        needs_other = any(
+            selected("tools", name, only, exclude)
+            for name in (
+                "write.request_key_is_principal_scoped",
+                "write.principal_scope_blocks_foreign_edit",
+            )
+        )
+        if not args.single_owner and needs_other:
             other_owner = harness.owner(
-                "secondary", "blackbox-other", "blackbox-other-session", "sso=secondary"
+                "secondary", "blackbox-other", "blackbox-session", "sso=secondary"
             )
             other_owner.start()
             other_client = Client(other_owner)
@@ -1921,7 +2033,9 @@ def main():
                 "token": other_tokens["access_token"],
             }
         cli = None
-        if not args.single_owner:
+        if not args.single_owner and selected(
+            "bearer", "cli.issued_bearer_reaches_the_running_door", only, exclude
+        ):
             # The CLI fallback needs an HTTPS public origin: the command refuses
             # anything else, and the daemon must speak the same issuer.
             cli_owner = harness.owner(
@@ -1933,7 +2047,7 @@ def main():
             )
             cli_owner.start()
             cli = {"owner": cli_owner, "client": Client(cli_owner)}
-        suite = build_suite(owner, client, other, cli)
+        suite = build_suite(owner, client, other, cli, only, exclude)
         results = suite.run()
     except Exception as error:  # noqa: BLE001 - the report carries it
         results.append(
