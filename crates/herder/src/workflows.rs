@@ -1236,7 +1236,11 @@ fn session_is_gone(error: &str) -> bool {
 fn classify(error: &str) -> AskError {
     let error = error.to_ascii_lowercase();
     let contains = |markers: &[&str]| markers.iter().any(|marker| error.contains(marker));
-    if error.trim() == "quota"
+    if error.starts_with("code: model_catalog_unavailable") {
+        AskError::Transient
+    } else if error.starts_with("code: unsupported_model") {
+        AskError::Permanent
+    } else if error.trim() == "quota"
         || contains(&[
             "quota exhausted",
             "quota_exhausted",
@@ -3500,6 +3504,8 @@ impl WorkflowApplication {
             "fail"
         } else if next_at.is_some() {
             "retry"
+        } else if error.starts_with("code: unsupported_model") {
+            "model_fallback"
         } else if class != AskError::Permanent || error.starts_with("schema") {
             "fallback"
         } else {
@@ -4955,6 +4961,7 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
           if (mutating) throw new Error(lastError);
           if (failure.action === "retry") continue;
           if (failure.action === "fail") throw new Error(lastError);
+          if (failure.action === "model_fallback" && !/^gpt-/i.test(route[index + 1]?.model ?? "")) throw new Error(lastError);
         } else if (askKey === null) {
           // Raw errors predate stable keys and consumed sleep/log journal entries.
           previous = null;
@@ -8736,6 +8743,106 @@ mod tests {
             .result
             .unwrap_or_default()["dispatch"]["0:agent.ask"]
             .clone()
+    }
+
+    #[tokio::test]
+    async fn workflow_catalog_refusal_retries_or_uses_explicit_fallback() {
+        struct CatalogChild {
+            child: Arc<RetryingChild>,
+            code: &'static str,
+            models: Mutex<Vec<Option<String>>>,
+        }
+        impl ApplicationPort for CatalogChild {
+            fn call<'a>(
+                &'a self,
+                identity: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    if let catalog::Request::Create(catalog::Create::Named { model, .. }) = &request
+                    {
+                        let first = {
+                            let mut models = self.models.lock().unwrap();
+                            models.push(model.clone());
+                            models.len() == 1
+                        };
+                        if first {
+                            return Some(CallToolResult::structured_error(
+                                json!({"code":self.code,"effect":"none","message":"catalog unavailable"}),
+                            ));
+                        }
+                    }
+                    self.child.call(identity, request).await
+                })
+            }
+        }
+        struct Completed;
+        impl WorkflowCompletionReader for Completed {
+            fn completion(
+                &self,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<Option<WorkflowCompletion>, String> {
+                Ok(Some(WorkflowCompletion {
+                    message_id: "final".into(),
+                    text: "done".into(),
+                }))
+            }
+        }
+        for (code, route, expected, state) in [
+            (
+                "model_catalog_unavailable",
+                "[{ model: 'gpt-6.1-terra', retries: 2, backoffMs: 1 }]",
+                vec!["gpt-6.1-terra", "gpt-6.1-terra"],
+                JobState::Completed,
+            ),
+            (
+                "unsupported_model",
+                "[{ model: 'gpt-6.1-terra', retries: 2 }, { model: 'gpt-6.2-sol' }]",
+                vec!["gpt-6.1-terra", "gpt-6.2-sol"],
+                JobState::Completed,
+            ),
+            (
+                "unsupported_model",
+                "[{ model: 'gpt-6.1-terra' }, {}]",
+                vec!["gpt-6.1-terra"],
+                JobState::Failed,
+            ),
+            (
+                "unsupported_model",
+                "[{ model: 'gpt-6.1-terra' }, { model: 'other-model' }]",
+                vec!["gpt-6.1-terra"],
+                JobState::Failed,
+            ),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let child = Arc::new(RetryingChild::default());
+            let catalog = Arc::new(CatalogChild {
+                child: child.clone(),
+                code,
+                models: Mutex::new(Vec::new()),
+            });
+            let mut application = retry_host(directory.path(), &child, Arc::new(Completed));
+            Arc::get_mut(application.host.as_mut().unwrap())
+                .unwrap()
+                .create = catalog.clone();
+            let source = format!(
+                "async function main() {{ return await ask('work', {{ route: {route} }}); }}"
+            );
+            compile_workflow(&source).unwrap();
+            let run = application
+                .start_run("catalog-retry".into(), source, Value::Null)
+                .unwrap();
+            let done = terminal_with_ticks(&application, &run.id).await;
+            assert_eq!(done.state, state, "{code}: {:?}", done.error);
+            assert_eq!(
+                *catalog.models.lock().unwrap(),
+                expected
+                    .into_iter()
+                    .map(|s| Some(s.to_owned()))
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     async fn wait_for_dispatch(application: &WorkflowApplication, id: &str, field: &str) {
