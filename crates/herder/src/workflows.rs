@@ -502,6 +502,14 @@ fn model_for_create(is_codex: bool, remote: bool, model: Option<&str>) -> Option
 
 /// Parse and validate the one structured answer accepted from a child.
 pub fn parse_structured(text: &str, schema: &Value) -> Result<Value, Vec<String>> {
+    parse_structured_with_constraint(text, schema, None)
+}
+
+fn parse_structured_with_constraint(
+    text: &str,
+    schema: &Value,
+    constraint: Option<&Value>,
+) -> Result<Value, Vec<String>> {
     let trimmed = text.trim();
     let body = if trimmed.starts_with("```") {
         trimmed
@@ -552,19 +560,18 @@ pub fn parse_structured(text: &str, schema: &Value) -> Result<Value, Vec<String>
         Ok(value) => value,
         Err(error) => return Err(vec![format!("structured JSON is invalid: {error}")]),
     };
-    let validator = match jsonschema::validator_for(schema) {
-        Ok(validator) => validator,
-        Err(error) => return Err(vec![format!("schema is invalid: {error}")]),
-    };
-    let errors: Vec<String> = validator
-        .iter_errors(&value)
-        .map(|error| error.to_string())
-        .collect();
-    if errors.is_empty() {
-        Ok(value)
-    } else {
-        Err(errors)
+    for schema in std::iter::once(schema).chain(constraint) {
+        let validator = jsonschema::validator_for(schema)
+            .map_err(|error| vec![format!("schema is invalid: {error}")])?;
+        let errors: Vec<String> = validator
+            .iter_errors(&value)
+            .map(|error| error.to_string())
+            .collect();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
     }
+    Ok(value)
 }
 
 const FACADE_DTS: &str = r#"
@@ -623,7 +630,7 @@ declare function ask<T = string>(prompt: string, options?: { model?: string; rou
 declare const REVIEW_SCHEMA: object;
 declare function review(options: { path: string; base: string; head: string; files?: string[]; focus: string; acceptance: string; route?: AskStep[]; schema?: object; mode?: "bounded" | "full" }): Promise<{ verdict: "approve" | "request_changes"; findings: Array<{ file: string; line: number; severity: "blocker" | "major" | "minor"; message: string; fix: string }> }>;
 interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
-interface GitDiff { files: GitDiffFile[]; diff: string; truncated: boolean; omitted: string[]; }
+interface GitDiff { base_commit: string; head_commit: string; files: GitDiffFile[]; diff: string; truncated: boolean; omitted: string[]; }
 /** Read-only git for one repository on this host. */
 declare function git(operation: { op: "branches"; path: string; main?: string }): Promise<GitBranches>;
 declare function git(operation: { op: "diff"; path: string; base: string; head: string; files?: string[]; max_bytes?: number; full?: boolean }): Promise<GitDiff>;
@@ -930,6 +937,11 @@ fn remote_answer(
         .rev()
         .find_map(|(index, message)| (message["role"] == "user").then_some(index))
     else {
+        if messages["page"]["complete"] == false || messages["complete"] == false {
+            return Err(
+                "completed child turn has no user prompt in the incomplete message page".into(),
+            );
+        }
         return Ok(None);
     };
     Ok(list
@@ -1293,7 +1305,7 @@ impl WorkflowApplication {
         &self,
         id: String,
         source: String,
-        journal: Journal,
+        mut journal: Journal,
         completion_cursor: Option<(String, String)>,
     ) {
         let mut claimed = false;
@@ -1302,6 +1314,12 @@ impl WorkflowApplication {
                 job.state,
                 JobState::Queued | JobState::Waiting | JobState::Interrupted
             ) {
+                if let Some(result) = &job.result
+                    && let Ok(stored) = serde_json::from_value::<Journal>(result["journal"].clone())
+                {
+                    // Stored answers take precedence over the polling task's snapshot.
+                    journal.extend(stored);
+                }
                 job.state = JobState::Running;
                 job.status_message = Some("workflow running".into());
                 claimed = true;
@@ -1851,7 +1869,11 @@ impl WorkflowApplication {
         host: Arc<WorkflowHost>,
     ) {
         let value = match dispatch["schema"].as_object() {
-            Some(_) => match parse_structured(&completion.text, &dispatch["schema"]) {
+            Some(_) => match parse_structured_with_constraint(
+                &completion.text,
+                &dispatch["schema"],
+                call.args.get("schema_constraint"),
+            ) {
                 Ok(value) => value,
                 Err(errors) => {
                     let attempts = dispatch["schema_attempts"].as_u64().unwrap_or(0);
@@ -1933,6 +1955,25 @@ impl WorkflowApplication {
                             output_schema: Some(dispatch["schema"].clone()),
                         }
                     });
+                    let is_active = |job: &JobRecord| {
+                        job.state == JobState::Waiting
+                            && job.result.as_ref().is_some_and(|result| {
+                                result["pending"].as_array().is_some_and(|pending| {
+                                    pending.iter().any(|pending| pending["key"] == call.key)
+                                }) && result["dispatch"][&call.key]["session_ref"]
+                                    == dispatch["session_ref"]
+                            })
+                    };
+                    if !self
+                        .jobs
+                        .get(id)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .is_some_and(is_active)
+                    {
+                        return;
+                    }
                     let request = catalog::Request::Deliver(catalog::Deliver::Session {
                         settings,
                         session_ref: session_ref.to_owned(),
@@ -1951,14 +1992,7 @@ impl WorkflowApplication {
                         return;
                     }
                     let _ = self.jobs.update(id, |job| {
-                        let active = job.state == JobState::Waiting
-                            && job.result.as_ref().is_some_and(|result| {
-                                result["pending"].as_array().is_some_and(|pending| {
-                                    pending.iter().any(|pending| pending["key"] == call.key)
-                                }) && result["dispatch"][&call.key]["session_ref"]
-                                    == dispatch["session_ref"]
-                            });
-                        if !active {
+                        if !is_active(job) {
                             return;
                         }
                         let mut result = job.result.clone().unwrap_or_else(|| json!({}));
@@ -2646,7 +2680,12 @@ fn valid_repo_path(path: &str) -> bool {
         && !path.chars().any(char::is_control)
 }
 
-fn diff_omitted_paths(diff: &str, limit: usize, files: &[String]) -> Vec<String> {
+fn diff_omitted_paths(
+    diff: &str,
+    limit: usize,
+    files: &[String],
+    raw_truncated: bool,
+) -> Vec<String> {
     let mut headers: Vec<(usize, String)> = diff
         .lines()
         .enumerate()
@@ -2672,7 +2711,7 @@ fn diff_omitted_paths(diff: &str, limit: usize, files: &[String]) -> Vec<String>
                 .get(index + 1)
                 .map(|header| header.0)
                 .unwrap_or(diff.len());
-            start >= limit || end > limit
+            start >= limit || end > limit || (raw_truncated && index + 1 == headers.len())
         })
         .cloned()
         .collect()
@@ -2731,25 +2770,25 @@ async fn git_diff(
         context,
         range.as_str(),
     ];
-    let file_args: Vec<&str> = files
+    let file_args: Vec<String> = files
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .map(String::as_str)
+        .map(|file| format!(":(literal){file}"))
         .collect();
     if !file_args.is_empty() {
         name_args.push("--");
-        name_args.extend(file_args.iter().copied());
+        name_args.extend(file_args.iter().map(String::as_str));
         numstat_args.push("--");
-        numstat_args.extend(file_args.iter().copied());
+        numstat_args.extend(file_args.iter().map(String::as_str));
         diff_args.push("--");
-        diff_args.extend(file_args.iter().copied());
+        diff_args.extend(file_args.iter().map(String::as_str));
     }
     let names = git(repo, GIT_OUTPUT_LIMIT, &name_args).await?;
     let stats = git(repo, GIT_OUTPUT_LIMIT, &numstat_args).await?;
     let (raw_diff, raw_truncated) = git_diff_output(repo, &diff_args, max_bytes).await?;
     let mut full_diff = String::from_utf8_lossy(&raw_diff).into_owned();
-    if !full {
+    if !full && !raw_truncated && full_diff.len() < max_bytes {
         let changed_signatures: Vec<String> = full_diff
             .lines()
             .filter_map(|line| line.strip_prefix('+'))
@@ -2780,6 +2819,10 @@ async fn git_diff(
             })
             .collect();
         for name in changed_signatures {
+            let remaining = max_bytes - full_diff.len();
+            if remaining == 0 {
+                break;
+            }
             let grep_args = [
                 "grep",
                 "-n",
@@ -2791,11 +2834,11 @@ async fn git_diff(
             if let Ok(callsites) = git(repo, GIT_OUTPUT_LIMIT, &grep_args).await
                 && !callsites.is_empty()
             {
-                full_diff.push_str("\n--- bounded call sites for ");
-                full_diff.push_str(&name);
-                full_diff.push_str(" ---\n");
-                full_diff.push_str(&callsites.lines().take(30).collect::<Vec<_>>().join("\n"));
-                full_diff.push('\n');
+                let lines = callsites.lines().take(30).collect::<Vec<_>>().join("\n");
+                let context = format!("\n--- bounded call sites for {name} ---\n{lines}\n");
+                if context.len() <= remaining {
+                    full_diff.push_str(&context);
+                }
             }
         }
     }
@@ -2831,10 +2874,12 @@ async fn git_diff(
         }));
     }
     Ok(json!({
+        "base_commit": base_commit,
+        "head_commit": head_commit,
         "files": rows,
         "diff": diff,
         "truncated": truncated,
-        "omitted": if truncated { diff_omitted_paths(&full_diff, end, &files_for_omission) } else { Vec::new() },
+        "omitted": if truncated { diff_omitted_paths(&full_diff, end, &files_for_omission, raw_truncated) } else { Vec::new() },
     }))
 }
 
@@ -3348,7 +3393,7 @@ const fallback = async (...fns) => {
   }
   throw last;
 };
-const ask = async (prompt, options = {}) => {
+const ask = async (prompt, options = {}, schemaConstraint) => {
   const route = options.route && options.route.length ? options.route : [{ model: options.model }];
   const errors = [];
   for (const step of route) {
@@ -3359,7 +3404,7 @@ const ask = async (prompt, options = {}) => {
     const schemaRetries = step.schemaRetries ?? options.schemaRetries ?? 2;
     for (let attempt = 1; attempt <= tries; attempt++) {
       try {
-        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs, effort, options_effort: options.effort ?? null, schema: options.schema ?? null, schema_retries: schemaRetries });
+        const value = await __c("agent.ask", { harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null, cwd: step.cwd ?? null, prompt, timeout_ms: timeoutMs, effort, options_effort: options.effort ?? null, schema: options.schema ?? null, schema_constraint: schemaConstraint, schema_retries: schemaRetries });
         if (errors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: errors });
         return value;
       } catch (error) {
@@ -3405,15 +3450,17 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
   const reviewRoute = (route ?? [{ model: "gpt-6.2-sol" }]).map(step =>
     mode === "full" && step.effort == null ? { ...step, effort: "high" } : step
   );
+  const additionalConstraints = schema == null ? "" : ` Also satisfy these constraints: ${JSON.stringify(schema)}`;
   const askOne = async part => {
     if (part.truncated) {
       throw new Error(`${mode} review input is truncated for ${part.files.map(file => file.path).join(", ")}`);
     }
     const result = await ask(
-      `Worktree: ${path}\nReview ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.`,
-      { schema: schema ?? globalThis.REVIEW_SCHEMA, route: reviewRoute.map(step =>
+      `Worktree: ${path}\nReview ONLY these ${mode === "full" ? "touched files" : "diff hunks"}: ${part.files.map(file => file.path).join(", ")}\n\n${part.diff}\n\nFocus: ${focus}\nAcceptance: ${acceptance}\nDo not change anything or explore other files. You may open only the listed files for context. Return the review schema object.${additionalConstraints}`,
+      { schema: globalThis.REVIEW_SCHEMA, route: reviewRoute.map(step =>
         step.cwd == null && step.instance == null ? { ...step, cwd: path } : step
-      ) }
+      ) },
+      schema ?? undefined
     );
     const allowed = new Set(part.files.map(file => file.path));
     const dropped = result.findings.filter(finding => !allowed.has(finding.file));
@@ -3427,7 +3474,7 @@ const review = async ({ path, base, head, files, focus, acceptance, route, schem
   if (!diff.truncated) return askOne(diff);
   const parts = [];
   for (const file of diff.files) {
-    const part = await git({ op: "diff", path, base, head, files: [file.path], max_bytes: 120000, full: mode === "full" });
+    const part = await git({ op: "diff", path, base: diff.base_commit, head: diff.head_commit, files: [file.path], max_bytes: 120000, full: mode === "full" });
     parts.push({ files: [file], diff: part.diff, truncated: part.truncated });
   }
   return mergeReviews(await Promise.all(parts.map(askOne)));
@@ -4525,6 +4572,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_remote_answers_keep_both_journal_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(directory.path(), Arc::new(FakeChild(Arc::default())));
+        let source =
+            "async function main() { return await Promise.all([ask('first'), ask('second')]); }";
+        let initial = Journal::new();
+        let StepResult::Suspended(pending) = run_step(source, &initial, &Value::Null) else {
+            panic!("both asks should be pending");
+        };
+        let job = application
+            .jobs
+            .start("workflow", "parallel", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result =
+                    Some(json!({"source": source, "journal": initial, "pending": pending}));
+            })
+            .unwrap();
+
+        // Both remote polls started before either answer was stored.
+        let settle = |index: usize| {
+            let call = &pending[index];
+            let completion = WorkflowCompletion {
+                message_id: format!("message-{index}"),
+                text: index.to_string(),
+            };
+            let dispatch = json!({"remote": true});
+            let application = &application;
+            let id = &job.id;
+            let initial = &initial;
+            async move {
+                application
+                    .settle_agent_answer(
+                        id,
+                        source,
+                        initial,
+                        call,
+                        &dispatch,
+                        &completion,
+                        application.host.as_ref().unwrap().clone(),
+                    )
+                    .await;
+            }
+        };
+        settle(0).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let stored = application.jobs.get(&job.id).unwrap().unwrap();
+                if stored.state == JobState::Waiting {
+                    assert_eq!(stored.result.unwrap()["journal"]["0:agent.ask"]["value"], 0);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        settle(1).await;
+        let done = tokio::time::timeout(Duration::from_secs(2), terminal(&application, &job.id))
+            .await
+            .expect("both remote answers should complete the workflow");
+        assert_eq!(done.state, JobState::Completed);
+        assert_eq!(done.result.unwrap(), json!([0, 1]));
+    }
+
+    #[tokio::test]
     async fn schema_correction_does_not_reopen_a_cancelling_workflow() {
         let directory = tempfile::tempdir().unwrap();
         let child = Arc::new(RecordingChild(Arc::new(Mutex::new(Vec::new()))));
@@ -4535,7 +4651,7 @@ mod tests {
                     identity: principal(),
                     create: child.clone(),
                     create_resolver: None,
-                    deliver: child,
+                    deliver: child.clone(),
                     mcp: None,
                     callback: None,
                     reader: Arc::new(NoCompletion),
@@ -4591,7 +4707,11 @@ mod tests {
                 application.host.as_ref().unwrap().clone(),
             )
             .await;
-        assert_eq!(application.jobs.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+        assert!(child.0.lock().unwrap().is_empty());
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
     }
 
     #[tokio::test]
@@ -5160,7 +5280,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn git_diff_returns_unquoted_non_ascii_paths() {
+    async fn git_diff_preserves_non_ascii_and_literal_pathspecs() {
         let directory = tempfile::tempdir().unwrap();
         let repo = directory.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -5188,6 +5308,8 @@ mod tests {
         git(&["commit", "-q", "-m", "base"]);
         git(&["switch", "-q", "-c", "feature"]);
         std::fs::write(repo.join("café.txt"), "changed\n").unwrap();
+        std::fs::write(repo.join("a[1].txt"), "literal\n").unwrap();
+        std::fs::write(repo.join("a1.txt"), "decoy\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "change"]);
         let report = git_diff(
@@ -5200,7 +5322,112 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(report["files"][0]["path"], json!("café.txt"));
+        assert!(
+            report["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|file| file["path"] == "café.txt")
+        );
+
+        let report = git_diff(
+            &repo.to_string_lossy(),
+            "main",
+            "feature",
+            Some(vec!["a[1].txt".into()]),
+            120_000,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report["files"],
+            json!([
+                {"path": "a[1].txt", "status": "A", "additions": 1, "deletions": 0}
+            ])
+        );
+        let diff = report["diff"].as_str().unwrap();
+        assert!(diff.contains("diff --git a/a[1].txt b/a[1].txt"));
+        assert!(!diff.contains("a1.txt"));
+    }
+
+    #[tokio::test]
+    async fn git_diff_omits_a_partially_visible_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let path = repo.to_str().unwrap();
+        let selected = Some(vec!["d.txt".into()]);
+        let full = git_diff(path, "main", "ahead", selected.clone(), 120_000, true)
+            .await
+            .unwrap();
+        let in_hunk = full["diff"].as_str().unwrap().find("+d").unwrap() + 1;
+        for limit in [1, in_hunk] {
+            let report = git_diff(path, "main", "ahead", selected.clone(), limit, true)
+                .await
+                .unwrap();
+            assert_eq!(report["truncated"], true);
+            assert_eq!(report["omitted"], json!(["d.txt"]), "limit {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn split_review_uses_the_initial_git_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = directory.path().join("repo");
+        fixture_repository(&repo);
+        let path = repo.to_str().unwrap();
+        let source = "async function main(path) { return await review({ path, base: 'main', head: 'ahead', focus: 'bugs', acceptance: 'safe' }); }";
+        let initial = git_diff(path, "main", "ahead", None, 1, false)
+            .await
+            .unwrap();
+        git(
+            &repo,
+            GIT_OUTPUT_LIMIT,
+            &["update-ref", "refs/heads/ahead", "main"],
+        )
+        .await
+        .unwrap();
+        let mut journal = Journal::new();
+        add(&mut journal, "0:git", initial);
+        for file in ["d.txt", "e.txt"] {
+            let StepResult::Suspended(pending) = run_step(source, &journal, &json!(path)) else {
+                panic!("expected a per-file diff for {file}");
+            };
+            let call = &pending[0];
+            assert_eq!(call.args["files"], json!([file]));
+            let report = git_diff(
+                path,
+                call.args["base"].as_str().unwrap(),
+                call.args["head"].as_str().unwrap(),
+                Some(vec![file.into()]),
+                120_000,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report["files"][0]["path"], file);
+            assert!(
+                report["diff"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("b/{file}"))
+            );
+            add(&mut journal, &call.key, report);
+        }
+        let StepResult::Suspended(pending) = run_step(source, &journal, &json!(path)) else {
+            panic!("expected asks for both reviewed files");
+        };
+        assert_eq!(pending.len(), 2);
+        for (call, file) in pending.iter().zip(["d.txt", "e.txt"]) {
+            assert_eq!(call.kind, "agent.ask");
+            assert!(
+                call.args["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("b/{file}"))
+            );
+        }
     }
 
     #[tokio::test]
@@ -5254,6 +5481,32 @@ mod tests {
                 .unwrap()
                 .contains("--- bounded call sites for exportedValue ---")
         );
+        let path = repo.to_str().unwrap();
+        let patch = git_diff(path, "main", "HEAD", None, 120_000, true)
+            .await
+            .unwrap();
+        let patch_len = patch["diff"].as_str().unwrap().len();
+        let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'HEAD', focus: 'bugs', acceptance: 'safe' }); }";
+        for (limit, expected_truncated) in [(patch_len + 5, false), (patch_len - 1, true)] {
+            let bounded = git_diff(path, "main", "HEAD", None, limit, false)
+                .await
+                .unwrap();
+            assert_eq!(bounded["truncated"], expected_truncated);
+            assert!(bounded["diff"].as_str().unwrap().len() <= limit);
+            let mut journal = Journal::new();
+            add(&mut journal, "0:git", bounded.clone());
+            add(&mut journal, "1:git", bounded);
+            let result = run_step(source, &journal, &Value::Null);
+            if expected_truncated {
+                assert!(
+                    matches!(result, StepResult::Failed(e) if e.contains("review input is truncated"))
+                );
+            } else {
+                assert!(
+                    matches!(result, StepResult::Suspended(calls) if calls[0].kind == "agent.ask")
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -5980,6 +6233,43 @@ mod tests {
     }
 
     #[test]
+    fn custom_review_schema_preserves_mandatory_fields() {
+        let source = r#"async function main() {
+            return await review({
+                path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe',
+                schema: {
+                    required: ['verdict'],
+                    properties: { verdict: { $ref: '#/$defs/approve' } },
+                    $defs: { approve: { const: 'approve' } }
+                }
+            });
+        }"#;
+        let mut journal = Journal::new();
+        add(
+            &mut journal,
+            "0:git",
+            json!({
+                "files": [{"path": "file.txt"}], "diff": "complete", "truncated": false,
+            }),
+        );
+        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
+            panic!("expected a review ask");
+        };
+        let args = &pending[0].args;
+        let parse_answer = |answer| {
+            parse_structured_with_constraint(answer, &args["schema"], args.get("schema_constraint"))
+        };
+        assert!(parse_answer(r#"{"verdict":"approve"}"#).is_err());
+        assert!(parse_answer(r#"{"verdict":"request_changes","findings":[]}"#).is_err());
+        let answer = parse_answer(r#"{"verdict":"approve","findings":[]}"#).unwrap();
+        add(&mut journal, &pending[0].key, answer.clone());
+        assert_eq!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(answer)
+        );
+    }
+
+    #[test]
     fn full_review_refuses_a_truncated_file() {
         let report = json!({
             "files": [{"path": "large.rs", "status": "M", "additions": 1, "deletions": 0}],
@@ -6190,6 +6480,16 @@ mod tests {
     #[test]
     fn checked_in_review_workflow_type_checks_against_the_facade() {
         validate_source(include_str!("../../../deploy/workflows/code-review-ci.ts")).unwrap();
+    }
+
+    #[test]
+    fn remote_answer_errors_when_completed_turn_has_no_prompt_in_incomplete_page() {
+        let messages = json!({"page": {
+            "complete": false,
+            "messages": vec![json!({"role": "assistant", "id": "answer", "text": "done"}); 200]
+        }});
+        let error = remote_answer(&json!({"status": "idle"}), &messages, None).unwrap_err();
+        assert!(error.contains("user prompt"), "{error}");
     }
 
     #[test]
