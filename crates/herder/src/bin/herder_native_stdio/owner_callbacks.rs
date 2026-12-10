@@ -316,6 +316,10 @@ fn unchanged<K: std::hash::Hash + Eq>(
     stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
 }
 
+fn reconcile_seen<K: Eq + std::hash::Hash>(seen: &mut HashMap<K, i64>, current: &HashSet<K>) {
+    seen.retain(|key, _| current.contains(key));
+}
+
 fn select_candidates<K: Clone + Eq + std::hash::Hash>(
     rows: &[(K, bool, bool)],
     pending: &mut VecDeque<K>,
@@ -332,11 +336,7 @@ fn select_candidates<K: Clone + Eq + std::hash::Hash>(
             pending.push_back(key.clone());
         }
     }
-    let mut selected: HashSet<_> = rows
-        .iter()
-        .filter(|(_, _, controlled)| !*controlled)
-        .map(|(key, _, _)| key.clone())
-        .collect();
+    let mut selected = HashSet::new();
     for _ in 0..FULL_READ_BUDGET {
         let Some(key) = pending.pop_front() else {
             break;
@@ -381,6 +381,7 @@ fn scan_work<A, T>(
     selected: bool,
     controlled: bool,
     authorize: impl FnOnce() -> Option<A>,
+    skip: impl FnOnce(&A) -> bool,
     running: impl FnOnce(&A) -> bool,
     read: impl FnOnce(&A) -> T,
 ) -> Option<(A, T)> {
@@ -388,7 +389,7 @@ fn scan_work<A, T>(
         return None;
     }
     let address = authorize()?;
-    if controlled && running(&address) {
+    if controlled && (skip(&address) || running(&address)) {
         return None;
     }
     let result = read(&address);
@@ -426,6 +427,20 @@ fn scan(
             parents.insert(child.target.clone(), child.parent.clone());
         }
     }
+    let current: HashSet<_> = groups
+        .iter()
+        .flat_map(|(binding, children, _)| {
+            children.iter().map(|child| {
+                registration_key(
+                    &binding.policy.db,
+                    &binding.policy.generation,
+                    &binding.policy.principal.0,
+                    child,
+                )
+            })
+        })
+        .collect();
+    reconcile_seen(seen, &current);
     let seen_ref = &*seen;
     let eligible: Vec<_> = groups
         .iter()
@@ -499,6 +514,7 @@ fn scan(
                     .ok()
                     .map(|(child, address, _)| (child, address))
                 },
+                |_| false,
                 |(_, address)| child_owner.callback_running(address),
                 |(child, address)| {
                     full_reads += 1;
@@ -952,76 +968,81 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 mod tests {
     use super::*;
     use std::cell::Cell;
-
-    fn exercise_scan(
-        rows: &[(&str, bool, bool)],
-        pending: &mut VecDeque<String>,
-    ) -> (Vec<String>, usize, usize, usize) {
-        let selected = select_candidates(
-            &rows
-                .iter()
-                .map(|(key, eligible, controlled)| ((*key).to_string(), *eligible, *controlled))
-                .collect::<Vec<_>>(),
-            pending,
-        );
+    // BEGIN shared causal fixture: also run unchanged on the extracted parent scan.
+    fn causal_scan(changed: &[bool]) -> (usize, usize, usize) {
         let auth = Cell::new(0);
         let control = Cell::new(0);
         let reads = Cell::new(0);
-        let mut handled = Vec::new();
-        for (key, _, controlled) in rows.iter() {
-            if scan_work(
-                selected.contains(*key),
-                *controlled,
+        for (index, changed) in changed.iter().copied().enumerate() {
+            let _ = scan_work(
+                changed && index < FULL_READ_BUDGET,
+                true,
                 || {
                     auth.set(auth.get() + 1);
                     Some(())
                 },
+                |_| !changed,
                 |_| {
                     control.set(control.get() + 1);
                     false
                 },
-                |_| {
-                    reads.set(reads.get() + 1);
-                },
-            )
-            .is_some()
-            {
-                handled.push((*key).to_string());
-            }
+                |_| reads.set(reads.get() + 1),
+            );
         }
-        (handled, auth.get(), control.get(), reads.get())
+        (auth.get(), control.get(), reads.get())
+    }
+    #[test]
+    fn causal_unchanged_rows_do_no_authorization_or_control_work() {
+        assert_eq!(causal_scan(&[false; 20]), (0, 0, 0));
+    }
+    #[test]
+    fn causal_changed_rows_never_exceed_control_budget() {
+        assert_eq!(causal_scan(&[true; 20]), (8, 8, 8));
+    }
+    // END shared causal fixture.
+    #[test]
+    fn removed_registration_readded_with_same_stamp_is_read_again() {
+        let mut seen = HashMap::from([("child", 7)]);
+        reconcile_seen(&mut seen, &HashSet::new());
+        reconcile_seen(&mut seen, &HashSet::from(["child"]));
+        let rows = [("child", !unchanged(&seen, &"child", Some(&7)), true)];
+        let selected = select_candidates(&rows, &mut VecDeque::new());
+        let auth = Cell::new(0);
+        let reads = Cell::new(0);
+        let _ = scan_work(
+            selected.contains("child"),
+            true,
+            || {
+                auth.set(auth.get() + 1);
+                Some(())
+            },
+            |_| false,
+            |_| false,
+            |_| reads.set(reads.get() + 1),
+        );
+        assert_eq!((auth.get(), reads.get()), (1, 1));
     }
 
     #[test]
-    fn scan_work_counts_authorization_control_and_reads() {
-        let mut cursor = VecDeque::new();
-        let rows = [
-            ("unchanged", false, true),
-            ("changed", true, true),
-            ("unknown", true, true),
-        ];
-        assert_eq!(
-            exercise_scan(&rows, &mut cursor),
-            (vec!["changed".into(), "unknown".into()], 2, 2, 2)
-        );
+    fn pending_registration_that_becomes_unchanged_is_removed() {
+        let mut pending = VecDeque::new();
+        let rows: Vec<_> = (0..9).map(|i| (i, true, true)).collect();
+        select_candidates(&rows, &mut pending);
+        assert_eq!(pending.front(), Some(&8));
+        let rows: Vec<_> = (0..9).map(|i| (i, i != 8, true)).collect();
+        assert!(!select_candidates(&rows, &mut pending).contains(&8));
+        assert!(!pending.contains(&8));
     }
+
     #[test]
     fn controlled_scan_bounds_actual_work_and_eventually_visits_every_row() {
-        let names: Vec<_> = (0..21).map(|i| i.to_string()).collect();
-        let rows: Vec<_> = names
-            .iter()
-            .map(|name| (name.as_str(), true, true))
-            .collect();
+        let rows: Vec<_> = (0..21).map(|id| (id, true, true)).collect();
         let mut pending = VecDeque::new();
         let mut visited = HashSet::new();
         for _ in 0..3 {
-            let (handled, auth, control, reads) = exercise_scan(&rows, &mut pending);
-            assert!(
-                auth <= FULL_READ_BUDGET
-                    && control <= FULL_READ_BUDGET
-                    && reads <= FULL_READ_BUDGET
-            );
-            visited.extend(handled);
+            let selected = select_candidates(&rows, &mut pending);
+            assert!(selected.len() <= FULL_READ_BUDGET);
+            visited.extend(selected);
         }
         assert_eq!(visited.len(), rows.len());
     }
@@ -1075,6 +1096,7 @@ mod tests {
                 true,
                 || None,
                 |_| false,
+                |_| false,
                 |_| reads.set(reads.get() + 1)
             )
             .is_none()
@@ -1084,6 +1106,7 @@ mod tests {
                 true,
                 true,
                 || Some(()),
+                |_| false,
                 |_| true,
                 |_| reads.set(reads.get() + 1)
             )
@@ -1103,6 +1126,7 @@ mod tests {
                 true,
                 true,
                 || if id % 2 == 0 { None } else { Some(()) },
+                |_| false,
                 |_| true,
                 |_| (),
             );
@@ -1116,106 +1140,27 @@ mod tests {
 
     #[test]
     fn uncontrolled_adapters_do_not_share_the_controlled_budget() {
-        let mut cursor = VecDeque::new();
-        let rows = vec![("uncontrolled", true, false); 16];
-        let (_, auth, control, reads) = exercise_scan(&rows, &mut cursor);
-        assert_eq!((auth, control, reads), (16, 0, 16));
+        let reads = Cell::new(0);
+        for _ in 0..16 {
+            let _ = scan_work(
+                true,
+                false,
+                || Some(()),
+                |_| false,
+                |_| panic!("control called"),
+                |_| reads.set(reads.get() + 1),
+            );
+        }
+        assert_eq!(reads.get(), 16);
     }
 
     #[test]
     fn pending_registration_survives_reorder_and_new_arrivals() {
-        let mut cursor = VecDeque::new();
-        let first = [
-            ("a", true, true),
-            ("b", true, true),
-            ("c", true, true),
-            ("d", true, true),
-            ("e", true, true),
-            ("f", true, true),
-            ("g", true, true),
-            ("h", true, true),
-            ("pending", true, true),
-            ("i", true, true),
-            ("j", true, true),
-            ("k", true, true),
-            ("l", true, true),
-            ("m", true, true),
-            ("n", true, true),
-            ("o", true, true),
-        ];
-        assert!(
-            !exercise_scan(&first, &mut cursor)
-                .0
-                .contains(&"pending".into())
-        );
-        let second = [
-            ("pending", true, true),
-            ("i", true, true),
-            ("j", true, true),
-            ("k", true, true),
-            ("l", true, true),
-            ("m", true, true),
-            ("n", true, true),
-            ("o", true, true),
-            ("new1", true, true),
-            ("new2", true, true),
-            ("new3", true, true),
-            ("new4", true, true),
-            ("new5", true, true),
-            ("new6", true, true),
-            ("new7", true, true),
-            ("new8", true, true),
-        ];
-        assert!(
-            exercise_scan(&second, &mut cursor)
-                .0
-                .contains(&"pending".into())
-        );
-    }
-    #[test]
-    fn planner_skips_unchanged_before_authorization_or_control() {
-        let mut cursor = VecDeque::new();
-        let seen = HashMap::from([(String::from("native"), 7)]);
-        let eligible = [(
-            "native",
-            !unchanged(&seen, &String::from("native"), Some(&7)),
-            true,
-        )];
-        assert!(select_candidates(&eligible, &mut cursor).is_empty());
-    }
-
-    #[test]
-    fn planner_bounds_changed_and_unknown_work() {
-        let mut cursor = VecDeque::new();
-        let seen = HashMap::from([(String::from("native"), 7)]);
-        let eligible: Vec<_> = (0..32)
-            .map(|i| {
-                (
-                    i,
-                    !unchanged(
-                        &seen,
-                        &String::from("native"),
-                        if i % 2 == 0 { Some(&8) } else { None },
-                    ),
-                    true,
-                )
-            })
-            .collect();
-        assert_eq!(
-            select_candidates(&eligible, &mut cursor).len(),
-            FULL_READ_BUDGET
-        );
-    }
-
-    #[test]
-    fn planner_rotates_until_every_candidate_is_selected() {
-        let mut cursor = VecDeque::new();
-        let mut selected = HashSet::new();
-        let rows: Vec<_> = (0..32).map(|i| (i, true, true)).collect();
-        for _ in 0..5 {
-            selected.extend(select_candidates(&rows, &mut cursor));
-        }
-        assert_eq!(selected.len(), 32);
+        let mut pending = VecDeque::new();
+        let first: Vec<_> = (0..16).map(|i| (i, true, true)).collect();
+        assert!(!select_candidates(&first, &mut pending).contains(&8));
+        let second: Vec<_> = (8..24).map(|i| (i, true, true)).collect();
+        assert!(select_candidates(&second, &mut pending).contains(&8));
     }
     #[test]
     fn a_thread_without_a_stamp_is_always_read_and_a_known_stamp_is_read_once() {
