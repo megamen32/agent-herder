@@ -634,8 +634,12 @@ impl WorkflowRepository {
     }
 
     pub fn list_state(&self, workflow: &str) -> io::Result<Vec<WorkflowStateView>> {
+        self.list_state_for_revision(workflow, None)
+    }
+
+    fn list_state_for_revision(&self, workflow: &str, revision: Option<u64>) -> io::Result<Vec<WorkflowStateView>> {
         let mut state: Vec<_> = self
-            .read()?
+            .read_state_snapshot(workflow, revision)?
             .state
             .iter()
             .filter(|item| item.workflow == workflow)
@@ -829,9 +833,19 @@ impl WorkflowRepository {
         Ok(Some(removed))
     }
 
-    fn state_value(&self, workflow: &str, key: &str) -> io::Result<Option<Value>> {
+    fn read_state_snapshot(&self, workflow: &str, revision: Option<u64>) -> io::Result<WorkflowFile> {
+        // Atomic replacement gives the fence and state entries the same snapshot.
+        let file = self.read()?;
+        if revision == Some(0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow run has no definition revision"));
+        }
+        check_state_lifetime(&file, workflow, revision)?;
+        Ok(file)
+    }
+
+    fn state_value(&self, workflow: &str, key: &str, revision: u64) -> io::Result<Option<Value>> {
         Ok(self
-            .read()?
+            .read_state_snapshot(workflow, Some(revision))?
             .state
             .into_iter()
             .find(|item| item.workflow == workflow && item.key == key)
@@ -841,9 +855,9 @@ impl WorkflowRepository {
             }))
     }
 
-    fn resolve_secret(&self, workflow: &str, origin: &str, secret_ref: &str) -> io::Result<Option<String>> {
+    fn resolve_secret(&self, workflow: &str, origin: &str, secret_ref: &str, revision: u64) -> io::Result<Option<String>> {
         let value = self
-            .read()?
+            .read_state_snapshot(workflow, Some(revision))?
             .state
             .into_iter()
             .find(|item| {
@@ -4933,7 +4947,7 @@ impl WorkflowApplication {
                     .map_err(|_| "invalid HTTP request".to_owned())?;
                 let url = validate_http_url(&request.url)?;
                 let origin = url.origin().ascii_serialization();
-                let workflow = self.workflow_for_run(run_id)?;
+                let identity = self.workflow_identity_for_run(run_id)?;
                 let capture_origin = if request.capture_cookies {
                     if url.scheme() != "https" {
                         return Err("HTTP cookie capture requires HTTPS".into());
@@ -4944,7 +4958,7 @@ impl WorkflowApplication {
                 };
                 let response = execute_http_request(
                     request,
-                    |secret_ref| self.resolve_secret_ref(&workflow, &origin, secret_ref),
+                    |secret_ref| self.resolve_secret_ref(&identity, &origin, secret_ref),
                     false,
                 )
                 .await?;
@@ -4980,19 +4994,24 @@ impl WorkflowApplication {
     }
 
     fn workflow_for_run(&self, run_id: &str) -> Result<String, String> {
+        self.workflow_identity_for_run(run_id).map(|(workflow, _)| workflow)
+    }
+
+    fn workflow_identity_for_run(&self, run_id: &str) -> Result<(String, u64), String> {
         self.jobs
             .get(run_id)
             .map_err(|_| "workflow store unavailable".to_owned())?
             .and_then(|job| job.metadata)
-            .and_then(|metadata| metadata["workflow"].as_str().map(str::to_owned))
+            .and_then(|metadata| {
+                let workflow = metadata["workflow"].as_str()?.to_owned();
+                let revision = metadata["definition_revision"].as_u64().unwrap_or(0);
+                Some((workflow, revision))
+            })
             .ok_or_else(|| "workflow run has no definition identity".to_owned())
     }
 
     fn execute_state(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
-        let workflow = self.workflow_for_run(run_id)?;
-        let definition_revision = self.jobs.get(run_id).map_err(|_| "workflow store unavailable".to_owned())?
-            .and_then(|job| job.metadata)
-            .and_then(|metadata| metadata["definition_revision"].as_u64()).unwrap_or(0);
+        let (workflow, definition_revision) = self.workflow_identity_for_run(run_id)?;
         let key = || {
             call.args["key"]
                 .as_str()
@@ -5001,12 +5020,12 @@ impl WorkflowApplication {
         match call.kind.as_str() {
             "state.get" => self
                 .workflows
-                .state_value(&workflow, key()?)
+                .state_value(&workflow, key()?, definition_revision)
                 .map(|value| value.unwrap_or(Value::Null))
                 .map_err(|_| "workflow state unavailable".to_owned()),
             "state.list" => self
                 .workflows
-                .list_state(&workflow)
+                .list_state_for_revision(&workflow, Some(definition_revision))
                 .and_then(|state| serde_json::to_value(state).map_err(invalid_data))
                 .map_err(|_| "workflow state unavailable".to_owned()),
             "state.set" => {
@@ -5053,9 +5072,9 @@ impl WorkflowApplication {
         }
     }
 
-    fn resolve_secret_ref(&self, workflow: &str, origin: &str, secret_ref: &str) -> Result<String, String> {
+    fn resolve_secret_ref(&self, (workflow, revision): &(String, u64), origin: &str, secret_ref: &str) -> Result<String, String> {
         self.workflows
-            .resolve_secret(workflow, origin, secret_ref)
+            .resolve_secret(workflow, origin, secret_ref, *revision)
             .map_err(|_| "workflow secret store is unavailable".to_owned())?
             .ok_or_else(|| "workflow secret reference is unavailable".to_owned())
     }
@@ -9197,8 +9216,8 @@ mod tests {
         let state = repo.set_state(&name, &key, value, secret, metadata, None, None, "grant").unwrap();
         assert!(state.value.is_none());
         let reference = state.secret_ref.unwrap();
-        assert_eq!(repo.resolve_secret(&name, "https://example.com", &reference).unwrap().as_deref(), Some("credential"));
-        assert!(repo.resolve_secret(&name, "https://example.com:8443", &reference).unwrap().is_none());
+        assert_eq!(repo.resolve_secret(&name, "https://example.com", &reference, 1).unwrap().as_deref(), Some("credential"));
+        assert!(repo.resolve_secret(&name, "https://example.com:8443", &reference, 1).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -9214,13 +9233,14 @@ mod tests {
             refs.push(app.project_http_response(&run.id, "0:http", Some(origin), response).unwrap()["cookies"][0]["value"]["secretRef"].as_str().unwrap().to_owned());
         }
         assert_ne!(refs[0], refs[1]);
-        assert_eq!(app.resolve_secret_ref("sample", origin, &refs[0]).unwrap(), "first");
-        assert_eq!(app.resolve_secret_ref("sample", origin, &refs[1]).unwrap(), "second");
-        assert!(app.resolve_secret_ref("other", origin, &refs[0]).is_err());
-        assert!(app.resolve_secret_ref("sample", "https://other.example", &refs[0]).is_err());
-        assert!(app.resolve_secret_ref("sample", origin, "env:PATH").is_err());
+        let identity = ("sample".into(), definition.revision);
+        assert_eq!(app.resolve_secret_ref(&identity, origin, &refs[0]).unwrap(), "first");
+        assert_eq!(app.resolve_secret_ref(&identity, origin, &refs[1]).unwrap(), "second");
+        assert!(app.resolve_secret_ref(&("other".into(), definition.revision), origin, &refs[0]).is_err());
+        assert!(app.resolve_secret_ref(&identity, "https://other.example", &refs[0]).is_err());
+        assert!(app.resolve_secret_ref(&identity, origin, "env:PATH").is_err());
         app.workflows.delete("sample", definition.revision).unwrap();
-        assert!(app.resolve_secret_ref("sample", origin, &refs[0]).is_err());
+        assert!(app.resolve_secret_ref(&identity, origin, &refs[0]).is_err());
     }
 
     #[tokio::test]
@@ -9267,7 +9287,7 @@ mod tests {
         let repo = WorkflowRepository::open(&path).unwrap();
         let replay = repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
         assert_eq!(replay, first);
-        assert_eq!(repo.state_value("sample", "cursor").unwrap(), Some(json!(2)));
+        assert_eq!(repo.list_state("sample").unwrap()[0].value, Some(json!(2)));
     }
     #[test]
     fn recreated_workflow_does_not_inherit_state() {
@@ -9282,7 +9302,67 @@ mod tests {
         assert!(repo.set_state_for_revision("sample", "cursor", json!(3), false, None, None, Some("old"), "old-write", Some(first.revision), true).is_err());
         let current = repo.list_state("sample").unwrap()[0].revision;
         assert!(repo.delete_state_for_revision("sample", "cursor", current, Some("old-delete"), Some(first.revision)).is_err());
-        assert_eq!(repo.state_value("sample", "cursor").unwrap(), Some(json!(2)));
+        assert_eq!(repo.list_state("sample").unwrap()[0].value, Some(json!(2)));
+    }
+
+    #[test]
+    fn resumed_http_credential_lookup_requires_the_original_definition_lifetime() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let origin = "https://example.com";
+        let source = "async function main() {}";
+        let original = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let grant = |value| {
+            app.workflows.set_state("sample", "credential", json!(value), true,
+                Some(json!({"httpOrigin":origin})), None, None, value).unwrap().secret_ref.unwrap()
+        };
+        let reference = grant("fake-original");
+        app.workflows.delete("sample", original.revision).unwrap();
+        let replacement = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        assert_eq!(grant("fake-replacement"), reference);
+        let admit = |key, metadata| {
+            app.jobs.admit("workflow", key, None, Some(metadata), |_| false).unwrap().0.id
+        };
+        let old = admit("old", json!({"workflow":"sample","definition_revision":original.revision}));
+        let legacy = admit("legacy", json!({"workflow":"sample"}));
+        let current = admit("current", json!({"workflow":"sample","definition_revision":replacement.revision}));
+        drop(app);
+        let app = WorkflowApplication::open(&database).unwrap();
+        let resolve = |id: &str| {
+            let identity = app.workflow_identity_for_run(id)?;
+            app.resolve_secret_ref(&identity, origin, &reference)
+        };
+        assert!(resolve(&old).is_err());
+        assert!(resolve(&legacy).is_err());
+        assert_eq!(resolve(&current).unwrap(), "fake-replacement");
+    }
+
+    #[test]
+    fn resumed_state_reads_require_the_original_definition_lifetime() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let source = "async function main() {}";
+        let original = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let admit = |key, metadata| {
+            app.jobs.admit("workflow", key, None, Some(metadata), |_| false).unwrap().0.id
+        };
+        let old = admit("old", json!({"workflow":"sample","definition_revision":original.revision}));
+        let legacy = admit("legacy", json!({"workflow":"sample"}));
+        app.workflows.delete("sample", original.revision).unwrap();
+        let replacement = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let current = admit("current", json!({"workflow":"sample","definition_revision":replacement.revision}));
+        app.workflows.save_source("sample", source, Some(replacement.revision)).unwrap();
+        app.workflows.set_state("sample", "cursor", json!(42), false, None, None, None, "fake-write").unwrap();
+        drop(app);
+        let app = WorkflowApplication::open(&database).unwrap();
+        for kind in ["state.get", "state.list"] {
+            let call = PendingCall { key: format!("0:{kind}"), kind: kind.into(), args: json!({"key":"cursor"}) };
+            assert!(app.execute_state(&old, &call).is_err(), "{kind} accepted a deleted lifetime");
+            assert!(app.execute_state(&legacy, &call).is_err(), "{kind} accepted a legacy run");
+            assert!(!app.execute_state(&current, &call).unwrap().is_null());
+        }
     }
 
     #[tokio::test]
@@ -9290,24 +9370,26 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("owner.db");
         let mut app = WorkflowApplication::open(&database).unwrap();
-        let source = compile_workflow("async function main() { const key = await state.get('pointer'); await state.set(String(key), 42); }").unwrap();
+        let raw_source = "async function main() { const key = await state.get('pointer'); await state.set(String(key), 42); }";
+        let definition = app.workflows.save_source("sample", raw_source, Some(0)).unwrap();
+        let source = compile_workflow(raw_source).unwrap();
         let pointer = |app: &WorkflowApplication, key: &str| {
             app.workflows.set_state("sample", "pointer", json!(key), false, None, None, None, key).unwrap();
         };
         pointer(&app, "original");
         app.immediate_test_effect = Some(Arc::new(|| panic!("simulated crash after state write")));
-        let run = app.jobs.admit("workflow", "state-replay", None, Some(json!({"workflow":"sample", "source":source})), |_| false).unwrap().0;
+        let run = app.jobs.admit("workflow", "state-replay", None, Some(json!({"workflow":"sample", "source":source, "definition_revision":definition.revision})), |_| false).unwrap().0;
         app.jobs.update(&run.id, |job| job.state = JobState::Running).unwrap();
         let task_app = app.clone_for_task();
         let id = run.id.clone();
         assert!(tokio::spawn(async move { task_app.advance(id, source, Journal::new()).await }).await.is_err());
-        assert_eq!(app.workflows.state_value("sample", "original").unwrap(), Some(json!(42)));
+        assert_eq!(app.workflows.state_value("sample", "original", definition.revision).unwrap(), Some(json!(42)));
         drop(app);
         let reopened = WorkflowApplication::open(&database).unwrap();
         pointer(&reopened, "replacement");
         reopened.tick();
         assert_eq!(terminal(&reopened, &run.id).await.state, JobState::Completed);
-        assert_eq!(reopened.workflows.state_value("sample", "replacement").unwrap(), None);
+        assert_eq!(reopened.workflows.state_value("sample", "replacement", definition.revision).unwrap(), None);
     }
 
     #[test]
