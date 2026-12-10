@@ -1698,14 +1698,20 @@ fn poll_matches(job: &JobRecord, key: &str, expected: &Value) -> bool {
         })
 }
 fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
+    let strip_ids = |text: &str| {
+        text.split_whitespace()
+            .filter(|word| {
+                let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+                !word.starts_with("job-") && !word.starts_with("run-")
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     let tail = phase
         .filter(|phase| !phase.trim().is_empty())
-        .map(str::to_owned)
+        .map(strip_ids)
         .unwrap_or_else(|| {
-            prompt
-                .lines()
-                .next()
-                .unwrap_or_default()
+            strip_ids(prompt.lines().next().unwrap_or_default())
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|word| !word.is_empty())
                 .collect::<Vec<_>>()
@@ -1719,7 +1725,7 @@ fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     } else {
         tail
     };
-    let workflow = workflow.replace("job-", "");
+    let workflow = strip_ids(workflow);
     let room = 60usize.saturating_sub(tail.chars().count() + 3);
     let head: String = workflow.chars().take(room).collect();
     format!("{} · {}", head.trim_end(), tail.trim()).replace("job-", "")
@@ -8032,6 +8038,11 @@ mod tests {
         );
         assert!(title.chars().count() <= 60 && title.ends_with("development"));
         assert!(!child_title("job-abcd", None, "job-123 fix").contains("job-"));
+        let title = child_title("review", None, "Fix job-abcd1234 and run-9876abcd now");
+        assert!(
+            !title.contains("abcd1234") && !title.contains("9876abcd"),
+            "{title}"
+        );
     }
 
     #[tokio::test]
