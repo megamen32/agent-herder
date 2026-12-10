@@ -16,7 +16,7 @@
 //!   "token_file": "/home/herder/.config/herder/bezbrowser.token",
 //!   "stdio_command": null,
 //!   "routes": {
-//!     "session_01Abc": {
+//!     "telegram": {
 //!       "browser_id": "8aff552f-…",
 //!       "url_prefix": "https://claude.ai/code/project/chan_01…",
 //!       "composer_label": "Write your prompt to Claude"
@@ -30,12 +30,15 @@
 //! `["node", ".../cli.mjs", "stdio", "--config", ".../server.json"]`), which
 //! authenticates itself, so Herder holds no browser credential at all.
 //!
-//! A route key is the claude.ai cloud session that asked for the callback;
-//! `"*"` serves every cloud session that has no route of its own. Sessions
-//! without a route keep the Claude CLI sender.
+//! A route key may be an exact claude.ai cloud session or a stable project
+//! name. For a project route, Herder finds an open project tab whose URL
+//! contains the calling session id, then caches session-to-project beside its
+//! dedicated tab state. It only inspects that tab: delivery still uses the
+//! inactive tab Herder created and remembered. `"*"` is the final fallback.
+//! Without a match or `"*"`, delivery fails instead of reaching another chat.
 use super::claude_web_parent::{ClaudeCliCloudSessionSender, CloudSessionSender};
 use super::completion::ParentSinkError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -161,6 +164,41 @@ pub fn route_for<'a>(
     session: &str,
 ) -> Option<&'a ChatRoute> {
     routes.get(session).or_else(|| routes.get(WILDCARD))
+}
+
+/// Resolve an exact session, a remembered project, or the one project whose
+/// open tab URL contains the session. `*` is deliberately the last fallback.
+pub fn project_route_for<'a>(
+    routes: &'a BTreeMap<String, ChatRoute>,
+    session: &str,
+    remembered: Option<&str>,
+    tabs: &BTreeMap<String, Value>,
+) -> Result<Option<(&'a str, &'a ChatRoute)>, &'static str> {
+    if let Some((key, route)) = routes.get_key_value(session) {
+        return Ok(Some((key, route)));
+    }
+    if let Some((key, route)) = remembered.and_then(|key| routes.get_key_value(key)) {
+        return Ok(Some((key, route)));
+    }
+    let matches = routes
+        .iter()
+        .filter(|(key, _)| key.as_str() != WILDCARD)
+        .filter(|(_, route)| {
+            tabs.get(&route.browser_id)
+                .and_then(|value| value["tabs"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|tab| tab["url"].as_str())
+                .any(|url| url.starts_with(&route.url_prefix) && url.contains(session))
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Ok(routes
+            .get_key_value(WILDCARD)
+            .map(|(key, route)| (key.as_str(), route))),
+        [(key, route)] => Ok(Some((key.as_str(), *route))),
+        _ => Err("browser_chat_ambiguous_route"),
+    }
 }
 
 /// CSS selector of the composer the route names. claude.ai shows one composer
@@ -736,12 +774,24 @@ pub struct BrowserChatSender<M> {
     pub tab_file: Option<PathBuf>,
 }
 
-/// The tab memory file: route key to tab id. Unreadable means empty.
-pub fn parse_tab_memory(raw: &str) -> BTreeMap<String, u64> {
-    serde_json::from_str(raw).unwrap_or_default()
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabMemory {
+    #[serde(default)]
+    pub tabs: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub sessions: BTreeMap<String, String>,
 }
 
-fn read_tab_memory(path: &Path) -> BTreeMap<String, u64> {
+/// The tab memory file. The old flat route-to-tab map remains readable.
+pub fn parse_tab_memory(raw: &str) -> TabMemory {
+    serde_json::from_str(raw).unwrap_or_else(|_| TabMemory {
+        tabs: serde_json::from_str(raw).unwrap_or_default(),
+        sessions: BTreeMap::new(),
+    })
+}
+
+fn read_tab_memory(path: &Path) -> TabMemory {
     std::fs::read_to_string(path)
         .map(|raw| parse_tab_memory(&raw))
         .unwrap_or_default()
@@ -753,10 +803,7 @@ fn tab_memory_lock_path(path: &Path) -> PathBuf {
     lock.into()
 }
 
-fn with_tab_memory_lock<T>(
-    path: &Path,
-    update: impl FnOnce(&mut BTreeMap<String, u64>) -> T,
-) -> Option<T> {
+fn with_tab_memory_lock<T>(path: &Path, update: impl FnOnce(&mut TabMemory) -> T) -> Option<T> {
     let lock_path = tab_memory_lock_path(path);
     let _guard = match crate::process::storage::lock(&lock_path, true) {
         Ok(Some(guard)) => guard,
@@ -775,7 +822,7 @@ fn with_tab_memory_lock<T>(
 
 static TAB_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
+fn write_tab_memory(path: &Path, memory: &TabMemory) {
     let staged = path.with_extension(format!(
         "{}.{}.{}.tmp",
         path.extension()
@@ -797,22 +844,75 @@ fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
 }
 
 fn remembered_tab(path: &Path, key: &str) -> Option<u64> {
-    with_tab_memory_lock(path, |memory| memory.get(key).copied()).flatten()
+    with_tab_memory_lock(path, |memory| memory.tabs.get(key).copied()).flatten()
 }
 
 fn remember_tab(path: &Path, key: String, tab: Option<u64>) {
     let _ = with_tab_memory_lock(path, |memory| {
         match tab {
-            Some(tab) => memory.insert(key, tab),
-            None => memory.remove(&key),
+            Some(tab) => memory.tabs.insert(key, tab),
+            None => memory.tabs.remove(&key),
         };
         write_tab_memory(path, memory);
     });
 }
 
+fn remembered_route(path: &Path, session: &str) -> Option<String> {
+    with_tab_memory_lock(path, |memory| memory.sessions.get(session).cloned()).flatten()
+}
+
+fn remember_route(path: &Path, session: &str, route: &str) {
+    let _ = with_tab_memory_lock(path, |memory| {
+        memory.sessions.insert(session.to_owned(), route.to_owned());
+        write_tab_memory(path, memory);
+    });
+}
+
 impl<M: BrowserMcp> BrowserChatSender<M> {
-    pub fn serves(&self, session: &str) -> bool {
-        route_for(&self.routes, session).is_some()
+    pub fn serves(&self, _session: &str) -> bool {
+        !self.routes.is_empty()
+    }
+
+    fn resolve_route(&self, session: &str) -> Result<(&str, &ChatRoute), ParentSinkError> {
+        if let Some(route) = self.routes.get_key_value(session) {
+            return Ok((route.0.as_str(), route.1));
+        }
+        let remembered = self
+            .tab_file
+            .as_deref()
+            .and_then(|path| remembered_route(path, session));
+        if let Some(route) = remembered
+            .as_deref()
+            .and_then(|key| self.routes.get_key_value(key))
+        {
+            return Ok((route.0.as_str(), route.1));
+        }
+        let mut tabs = BTreeMap::new();
+        for route in self
+            .routes
+            .iter()
+            .filter(|(key, _)| key.as_str() != WILDCARD)
+            .map(|(_, route)| route)
+        {
+            if !tabs.contains_key(&route.browser_id) {
+                tabs.insert(
+                    route.browser_id.clone(),
+                    self.mcp.call(
+                        "browser_tabs",
+                        json!({"action": "list", "browserId": route.browser_id}),
+                    )?,
+                );
+            }
+        }
+        let resolved = project_route_for(&self.routes, session, None, &tabs)
+            .map_err(ParentSinkError::unknown)?
+            .ok_or(ParentSinkError::unknown("browser_chat_no_route"))?;
+        if resolved.0 != WILDCARD
+            && let Some(path) = &self.tab_file
+        {
+            remember_route(path, session, resolved.0);
+        }
+        Ok(resolved)
     }
 }
 
@@ -823,8 +923,7 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
         message: &str,
         _input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        let route = route_for(&self.routes, session)
-            .ok_or(ParentSinkError::unknown("browser_chat_no_route"))?;
+        let (_, route) = self.resolve_route(session)?;
         let key = tab_key(route);
         let remembered = self
             .tab_file
@@ -950,6 +1049,62 @@ mod tests {
     }
 
     #[test]
+    fn project_route_is_discovered_from_the_session_tab_before_wildcard() {
+        let tg = ChatRoute {
+            url_prefix: "https://claude.ai/code/project/tg".into(),
+            ..route()
+        };
+        let routes = BTreeMap::from([
+            ("*".to_owned(), route()),
+            ("telegram".to_owned(), tg.clone()),
+        ]);
+        let tabs = BTreeMap::from([(
+            "browser".to_owned(),
+            json!({"tabs":[{"url":"https://claude.ai/code/project/tg/chat/session_telegram"}]}),
+        )]);
+        assert_eq!(
+            project_route_for(&routes, "session_telegram", None, &tabs).unwrap(),
+            Some(("telegram", &tg))
+        );
+        assert_eq!(
+            project_route_for(&routes, "session_unknown", None, &tabs).unwrap(),
+            Some(("*", &route()))
+        );
+    }
+
+    #[test]
+    fn cached_project_route_works_without_open_discovery_tab() {
+        let routes = BTreeMap::from([("telegram".to_owned(), route())]);
+        assert_eq!(
+            project_route_for(
+                &routes,
+                "session_telegram",
+                Some("telegram"),
+                &BTreeMap::new()
+            )
+            .unwrap(),
+            Some(("telegram", &route()))
+        );
+    }
+
+    #[test]
+    fn ambiguous_project_tabs_fail_instead_of_using_the_wildcard() {
+        let routes = BTreeMap::from([
+            ("*".to_owned(), route()),
+            ("one".to_owned(), route()),
+            ("two".to_owned(), route()),
+        ]);
+        let tabs = BTreeMap::from([(
+            "browser".to_owned(),
+            json!({"tabs":[{"url":"https://claude.ai/code/project/chan_1/chat/session_x"}]}),
+        )]);
+        assert_eq!(
+            project_route_for(&routes, "session_x", None, &tabs),
+            Err("browser_chat_ambiguous_route")
+        );
+    }
+
+    #[test]
     fn selector_quotes_the_label() {
         let tricky = ChatRoute {
             composer_label: r#"a"b\c"#.into(),
@@ -984,13 +1139,29 @@ mod tests {
     #[test]
     fn tab_memory_parses_and_tolerates_garbage() {
         assert_eq!(
-            parse_tab_memory(r#"{"b u":7}"#),
+            parse_tab_memory(r#"{"b u":7}"#).tabs,
             BTreeMap::from([("b u".to_owned(), 7)])
         );
-        assert!(parse_tab_memory("not json").is_empty());
+        assert_eq!(parse_tab_memory("not json"), TabMemory::default());
         assert_eq!(
             tab_key(&route()),
             "browser https://claude.ai/code/project/chan_1"
+        );
+    }
+
+    #[test]
+    fn tab_memory_keeps_project_bindings_and_reads_the_legacy_shape() {
+        let memory = TabMemory {
+            tabs: BTreeMap::from([("project".into(), 7)]),
+            sessions: BTreeMap::from([("session_tg".into(), "telegram".into())]),
+        };
+        assert_eq!(
+            parse_tab_memory(&serde_json::to_string(&memory).unwrap()),
+            memory
+        );
+        assert_eq!(
+            parse_tab_memory(r#"{"project":7}"#).tabs,
+            BTreeMap::from([("project".into(), 7)])
         );
     }
 
@@ -1363,7 +1534,7 @@ mod tests {
         };
         sender.send_message("session_a", "m", "k").unwrap();
         assert_eq!(
-            read_tab_memory(&file),
+            read_tab_memory(&file).tabs,
             BTreeMap::from([(tab_key(&route()), 9)])
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1410,11 +1581,12 @@ mod tests {
         });
 
         let memory = read_tab_memory(&file);
-        assert_eq!(memory.len(), 2);
-        assert!(memory.contains_key(&tab_key(&first)));
-        assert!(memory.contains_key(&tab_key(&second)));
+        assert_eq!(memory.tabs.len(), 2);
+        assert!(memory.tabs.contains_key(&tab_key(&first)));
+        assert!(memory.tabs.contains_key(&tab_key(&second)));
         assert_eq!(
             memory
+                .tabs
                 .values()
                 .copied()
                 .collect::<std::collections::BTreeSet<_>>(),
@@ -1424,14 +1596,14 @@ mod tests {
     }
 
     #[test]
-    fn unrouted_sessions_fall_through_to_the_cli() {
+    fn unrouted_sessions_fail_loudly_instead_of_falling_through() {
         let sender = BrowserChatSender {
             mcp: Fake::new(vec![""]),
             routes: BTreeMap::from([("session_a".to_owned(), route())]),
             tab_file: None,
         };
         assert!(sender.serves("session_a"));
-        assert!(!sender.serves("session_b"));
+        assert!(sender.serves("session_b"));
         assert_eq!(
             sender.send_message("session_b", "m", "k").unwrap_err().code,
             "browser_chat_no_route"
@@ -1554,7 +1726,8 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{")
                 .unwrap();
         });
-        let token = std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
+        let token =
+            std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
         std::fs::write(&token, "secret-token-value").unwrap();
         let client = HttpBrowserMcp {
             endpoint: format!("http://127.0.0.1:{port}/mcp"),
