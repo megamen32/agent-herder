@@ -169,6 +169,19 @@ fn publish(
     stage_dir.sync_all().map_err(io_error)?;
     parent.sync_all().map_err(io_error)?;
 
+    if let Some(previous) = &previous {
+        if !fs::symlink_metadata(&destination)
+            .map_err(io_error)?
+            .is_dir()
+            || verify_generation(&destination)? != *previous
+        {
+            return Err("destination changed while staging".into());
+        }
+        if previous == &inventory {
+            return Ok(files.result.clone());
+        }
+    }
+
     let source = CString::new(generation.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let target = CString::new(destination.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     // Both paths are pinned to the same parent; one rename is the commit point.
@@ -188,7 +201,7 @@ fn publish(
             Ok(())
         }
     };
-    // Keep the old generation at the exchange source until both directories are durable.
+    // The exchanged generation remains in the private recovery directory.
     stage.disable_cleanup(true);
     if let Err(error) = rename(&source, &target, flags) {
         stage.disable_cleanup(false);
@@ -206,7 +219,6 @@ fn publish(
             .map_err(io_error)
     })();
     if let Err(error) = durable {
-        let _ = rename(&target, &source, flags);
         let _ = parent.sync_all();
         let _ = stage_dir.sync_all();
         return Err(format!(
@@ -216,22 +228,9 @@ fn publish(
                 .display()
         ));
     }
-    if let Some(previous) = previous {
-        // A foreign addition after validation must survive even in the private exchange directory.
-        if verify_generation(&generation).is_ok_and(|owned| owned == previous) {
-            for (path, kind) in previous.iter().rev() {
-                let path = generation.join(path);
-                let _ = if kind == "directory" {
-                    fs::remove_dir(path)
-                } else {
-                    fs::remove_file(path)
-                };
-            }
-            let _ = fs::remove_file(generation.join(MARKER));
-            let _ = fs::remove_dir(&generation);
-        }
+    if previous.is_none() {
+        let _ = fs::remove_dir(stage.path());
     }
-    let _ = fs::remove_dir(stage.path());
     Ok(files.result.clone())
 }
 
@@ -329,7 +328,8 @@ struct Generation {
 fn plan(document: &Acquisition) -> Result<Generation, String> {
     fn identity(value: &Value) -> Result<&str, String> {
         value
-            .get("id")
+            .get("uuid")
+            .or_else(|| value.get("id"))
             .and_then(Value::as_str)
             .filter(|id| {
                 !id.is_empty()
@@ -406,8 +406,15 @@ fn plan(document: &Acquisition) -> Result<Generation, String> {
     Ok(Generation {
         documents,
         result: ExportResult {
-            project_id: "claude-web".to_string(),
-            thread_count: files.len(),
+            project_id: coordinator["uuid"]
+                .as_str()
+                .unwrap_or("claude-web")
+                .to_owned(),
+            thread_count: if coordinator["uuid"].is_string() {
+                files.len() - 1
+            } else {
+                files.len()
+            },
             files,
         },
     })
@@ -564,6 +571,25 @@ mod tests {
         let last = export(&document, &output).unwrap();
         assert_eq!(last.files.len(), 1);
         assert!(!output.join("projects").exists());
+        let rollback = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".claude-export-")
+            })
+            .unwrap()
+            .join("generation");
+        assert_eq!(
+            first
+                .files
+                .iter()
+                .map(|file| fs::read(rollback.join(file)).unwrap())
+                .collect::<Vec<_>>(),
+            snapshot
+        );
     }
 
     #[test]

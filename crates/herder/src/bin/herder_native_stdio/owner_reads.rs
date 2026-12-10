@@ -287,10 +287,11 @@ impl ClaudeProjectExport {
             return None;
         };
         let fail = |code| CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
-        let (_, address, _) = match authorize_reference(identity, policy, instance, session_ref) {
-            Ok(binding) => binding,
-            Err(code) => return Some(fail(code)),
-        };
+        let (reference, address, _) =
+            match authorize_reference(identity, policy, instance, session_ref) {
+                Ok(binding) => binding,
+                Err(code) => return Some(fail(code)),
+            };
         if options
             .host_id
             .as_deref()
@@ -305,7 +306,9 @@ impl ClaudeProjectExport {
             return Some(fail("invalid_output_dir"));
         }
         let document =
-            match super::claude_web_sessions::acquire_project(&address.native_session_id).await {
+            match super::claude_web_sessions::acquire_project(&address.native_session_id, policy)
+                .await
+            {
                 Ok(document) => document,
                 Err(code) => return Some(fail(code)),
             };
@@ -316,7 +319,7 @@ impl ClaudeProjectExport {
             return Some(fail("claude_project_document_mismatch"));
         }
         match authorize_reference(identity, policy, instance, session_ref) {
-            Ok((_, current, _)) if current == address => {}
+            Ok((current_ref, current, _)) if current_ref == reference && current == address => {}
             Ok(_) => return Some(fail("claude_project_binding_changed")),
             Err(code) => return Some(fail(code)),
         }
@@ -1848,6 +1851,111 @@ mod tests {
     }
     fn payload(result: CallToolResult) -> Value {
         result.structured_content.unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn claude_export_owner_app_acquires_and_publishes_full_project() {
+        use super::super::{
+            claude_web_sessions::TEST_EXPORT_BROWSER, owner_launch, scoped_profile::OpenedOwner,
+        };
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let fixture = Fixture::new();
+        let project = "00000000-0000-4000-8000-000000000001";
+        let thread = "00000000-0000-4000-8000-000000000002";
+        let detail = json!({"uuid":thread,"project_uuid":project,"current_leaf_message_uuid":"reply",
+            "chat_messages":[{"uuid":"prompt","parent_message_uuid":null,"sender":"human","text":"synthetic","truncated":false},
+            {"uuid":"reply","parent_message_uuid":"prompt","sender":"assistant","content":[{"type":"text","text":"synthetic"}],"truncated":false}],"unknown":{"preserve":true}});
+        fixture.create("alice", "qa", &fixture.policy.instance, project);
+        let output = fixture.root.join("export");
+        let script = fixture.root.join("browser-fixture.sh");
+        let response = |value: Value| json!({"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"result":{"type":"string","value":value.to_string()}}}});
+        let metadata = response(json!({"uuid":project,"name":"QA","is_private":true}));
+        let list = response(
+            json!({"data":[{"uuid":thread,"project_uuid":project,"current_leaf_message_uuid":"reply"}],"pagination":{"total":1,"offset":0,"limit":30,"has_more":false}}),
+        );
+        let tree = response(detail.clone());
+        fs::write(&script, format!(r#"
+while IFS= read -r line; do
+    case "$line" in
+        *'/chat_conversations/{thread}?tree=True&rendering_mode=messages&render_all_tools=true'*) printf '%s\n' '{tree}'; exit ;;
+        *'/projects/{project}/conversations_v2?limit=30&offset=0'*) printf '%s\n' '{list}'; exit ;;
+        *'/projects/{project}'*) printf '%s\n' '{metadata}'; exit ;;
+    esac
+done
+"#)).unwrap();
+        let route = json!({"command":["/bin/sh",script],"client_id":"synthetic","browser_id":"synthetic","tab_id":1,"organization_id":project,"owner_node":"node","owner_instance":"instance","owner_principal":"alice"}).to_string();
+        let policy = &fixture.policy;
+        TEST_EXPORT_BROWSER.set((policy.db.clone(), route)).unwrap();
+        let codex = fixture.root.join("codex-fixture");
+        fs::write(&codex, r#"#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if 'id' in request:
+        print(json.dumps({'id': request['id'], 'result': {'codexHome': os.environ['CODEX_HOME']}}), flush=True)
+"#).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = serde_json::from_value(
+            json!({"principal":"alice","node":"node","instance":"instance",
+            "executable":codex,"code_home":fixture.root,"cwd":fixture.root}),
+        )
+        .unwrap();
+        let bound = owner_launch::build_with_registry(
+            OpenedOwner {
+                authority: ScopedAuthority::new(
+                    policy.db.clone(),
+                    policy.gate.clone(),
+                    policy.generation.clone(),
+                )
+                .unwrap(),
+                owner,
+                database: policy.db.clone(),
+                gate: policy.gate.clone(),
+                generation: policy.generation.clone(),
+                legacy_workflow_owner: false,
+            },
+            Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new()),
+        )
+        .unwrap();
+        let (client, io) = tokio::io::duplex(65536);
+        let serving = tokio::spawn(async move {
+            bound
+                .server
+                .serve(io)
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap()
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+            "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+            "name":"session_export","arguments":{"session_ref":"qa","format":"claude_project","outputDir":output}
+        }});
+        write
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let response: Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["project_id"], project,
+            "{response}"
+        );
+        assert_eq!(response["result"]["structuredContent"]["thread_count"], 1);
+        let exported: Value = serde_json::from_slice(
+            &fs::read(output.join("threads").join(format!("{thread}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(exported, detail);
+        drop(write);
+        drop(lines);
+        serving.await.unwrap();
     }
 
     #[cfg(target_os = "linux")]

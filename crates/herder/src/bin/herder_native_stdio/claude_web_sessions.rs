@@ -106,104 +106,298 @@ pub(super) async fn list() -> Result<Value, &'static str> {
     )
 }
 
-pub(super) async fn acquire_project(coordinator: &str) -> Result<Acquisition, &'static str> {
-    let token = access_token(&config_dir())?;
-    let client = Client::new();
-    let mut rows = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut page = None;
-    loop {
-        let mut body = authenticated_inventory(&client, &token, page.as_deref()).await?;
-        page = next_page(&body)?.map(str::to_owned);
-        let Value::Array(batch) = body["data"].take() else {
-            return Err("cloud_sessions_invalid");
-        };
-        rows.extend(batch);
-        let Some(cursor) = &page else {
-            break;
-        };
-        if !seen.insert(cursor.clone()) {
-            return Err("claude_project_inventory_incomplete");
-        }
-    }
-    complete_project(&rows, coordinator)
+const INCOMPLETE: &str = "claude_project_inventory_incomplete";
+const INVALID_DETAIL: &str = "claude_project_invalid_thread_detail";
+
+enum ProjectRead<'a> {
+    Metadata,
+    Page(u64),
+    Thread(&'a str),
 }
 
-fn next_page(body: &Value) -> Result<Option<&str>, &'static str> {
-    // Claude's session listing uses an explicit null next_page at the end.
-    match body.get("next_page") {
-        Some(Value::Null) if body["has_more"] != true => Ok(None),
-        Some(Value::String(cursor)) if !cursor.is_empty() && body["has_more"] != false => {
-            Ok(Some(cursor))
-        }
-        _ => Err("claude_project_inventory_incomplete"),
-    }
+#[derive(serde::Deserialize)]
+struct ExportBrowser {
+    command: Vec<String>,
+    client_id: String,
+    browser_id: String,
+    tab_id: u64,
+    organization_id: String,
+    owner_node: String,
+    owner_instance: String,
+    owner_principal: String,
 }
 
-fn complete_project(rows: &[Value], coordinator_id: &str) -> Result<Acquisition, &'static str> {
-    let mut coordinators = rows.iter().filter(|row| row["id"] == coordinator_id);
-    let coordinator = coordinators
-        .next()
-        .filter(|row| project_root(row))
-        .ok_or("claude_project_coordinator_not_found")?;
-    if coordinators.any(|row| row != coordinator) {
-        return Err("claude_project_conflicting_coordinator");
+#[cfg(test)]
+pub(super) static TEST_EXPORT_BROWSER: std::sync::OnceLock<(std::path::PathBuf, String)> =
+    std::sync::OnceLock::new();
+
+pub(super) async fn acquire_project(
+    project: &str,
+    policy: &super::owner_policy::OwnerPolicy,
+) -> Result<Acquisition, &'static str> {
+    let route = || std::env::var("HERDER_CLAUDE_PROJECT_BROWSER");
+    #[cfg(test)]
+    let route = || {
+        TEST_EXPORT_BROWSER
+            .get()
+            .filter(|(db, _)| db == &policy.db)
+            .map(|(_, config)| Ok(config.clone()))
+            .unwrap_or_else(route)
+    };
+    let route = route().map_err(|_| "claude_project_browser_not_configured")?;
+    let route = serde_json::from_str::<ExportBrowser>(&route)
+        .map_err(|_| "claude_project_browser_invalid")?;
+    if route.owner_node != policy.instance.node.0
+        || route.owner_instance != policy.instance.instance_id
+        || route.owner_principal != policy.principal.0
+    {
+        return Err("claude_project_browser_owner_mismatch");
     }
-    let project_id = coordinator["project_id"]
-        .as_str()
-        .ok_or("claude_project_identity_missing")?;
-    let mut projects = BTreeMap::from([(project_id, Vec::new())]);
-    let mut unique = BTreeSet::from([coordinator_id]);
-    let mut children = BTreeMap::<_, Vec<_>>::new();
-    for row in rows {
-        if let Some(parent) = row["parent_session_id"].as_str() {
-            children.entry(parent).or_default().push(row);
-        }
+    let project = project.to_owned();
+    tokio::task::spawn_blocking(move || {
+        use herder::application::browser_chat_parent::StdioBrowserMcp;
+        let mcp = StdioBrowserMcp {
+            command: route.command.clone(),
+            client_id: route.client_id.clone(),
+        };
+        acquire_from_browser(&route, &project, &mcp)
+    })
+    .await
+    .map_err(|_| "claude_project_browser_unavailable")?
+}
+
+fn acquire_from_browser(
+    route: &ExportBrowser,
+    project: &str,
+    browser: &impl herder::application::browser_chat_parent::BrowserMcp,
+) -> Result<Acquisition, &'static str> {
+    if !is_uuid(&route.organization_id) || route.browser_id.is_empty() || route.client_id.is_empty()
+    {
+        return Err("claude_project_browser_invalid");
     }
-    let mut pending = vec![coordinator_id];
-    while let Some(parent) = pending.pop() {
-        for row in children.remove(parent).into_iter().flatten() {
-            let project_id = row["project_id"]
-                .as_str()
-                .ok_or("claude_project_identity_missing")?;
-            let id = row["id"].as_str().ok_or("claude_thread_identity_missing")?;
-            if unique.insert(id) {
-                pending.push(id);
+    let org = format!("/api/organizations/{}", route.organization_id);
+    let limit = 30;
+    collect_project(project, limit, |request| {
+        let path = match request {
+            ProjectRead::Metadata => format!("{org}/projects/{project}"),
+            ProjectRead::Page(offset) => {
+                format!("{org}/projects/{project}/conversations_v2?limit={limit}&offset={offset}")
             }
-            projects.entry(project_id).or_default().push(row);
+            ProjectRead::Thread(id) => format!(
+                "{org}/chat_conversations/{id}?tree=True&rendering_mode=messages&render_all_tools=true"
+            ),
+        };
+        let expression = format!(
+            r#"(async()=>{{if(location.origin!=='https://claude.ai')return null;
+            const r=await fetch({},{{redirect:'error',cache:'no-store'}});
+            return r.ok ? JSON.stringify(await r.json()) : null;}})()"#,
+            json!(path)
+        );
+        let reply = browser
+            .call(
+                "browser_evaluate",
+                json!({
+                    "browserId":route.browser_id,"tabId":route.tab_id,
+                    "expression":expression,"awaitPromise":true
+                }),
+            )
+            .map_err(|_| "claude_project_browser_unavailable")?;
+        reply["result"]["value"]
+            .as_str()
+            .and_then(|result| serde_json::from_str(result).ok())
+            .ok_or("claude_project_read_failed")
+    })
+}
+
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn collect_project(
+    project: &str,
+    limit: u64,
+    mut read: impl FnMut(ProjectRead<'_>) -> Result<Value, &'static str>,
+) -> Result<Acquisition, &'static str> {
+    if !is_uuid(project) {
+        return Err("claude_project_identity_missing");
+    }
+    let coordinator = read(ProjectRead::Metadata)?;
+    if coordinator["uuid"] != project || !coordinator["name"].is_string() {
+        return Err("claude_project_identity_mismatch");
+    }
+    let mut ids = BTreeMap::new();
+    let mut offset = 0_u64;
+    let mut total = None;
+    loop {
+        let body = read(ProjectRead::Page(offset))?;
+        let page = &body["pagination"];
+        let expected = page["total"].as_u64().ok_or(INCOMPLETE)?;
+        let has_more = page["has_more"].as_bool().ok_or(INCOMPLETE)?;
+        let rows = body["data"].as_array().ok_or(INCOMPLETE)?;
+        let end = offset.checked_add(rows.len() as u64).ok_or(INCOMPLETE)?;
+        if page["offset"].as_u64() != Some(offset)
+            || page["limit"].as_u64() != Some(limit)
+            || total.is_some_and(|total| total != expected)
+            || rows.len() as u64 != limit.min(expected.checked_sub(offset).ok_or(INCOMPLETE)?)
+            || has_more != (end < expected)
+        {
+            return Err(INCOMPLETE);
         }
+        for row in rows {
+            let id = row["uuid"]
+                .as_str()
+                .filter(|id| is_uuid(id))
+                .ok_or(INCOMPLETE)?;
+            if row["project_uuid"] != project
+                || id == project
+                || ids
+                    .insert(id.to_owned(), row.get("current_leaf_message_uuid").cloned())
+                    .is_some()
+            {
+                return Err(INCOMPLETE);
+            }
+        }
+        if !has_more {
+            if ids.len() as u64 != expected {
+                return Err(INCOMPLETE);
+            }
+            break;
+        }
+        total = Some(expected);
+        offset = offset
+            .checked_add(limit)
+            .filter(|next| *next > offset)
+            .ok_or(INCOMPLETE)?;
+    }
+    let mut threads = Vec::with_capacity(ids.len());
+    for (id, leaf) in &ids {
+        let detail = read(ProjectRead::Thread(id))?;
+        if detail["uuid"] != id.as_str()
+            || detail["project_uuid"] != project
+            || leaf
+                .as_ref()
+                .is_some_and(|leaf| Some(leaf) != detail.get("current_leaf_message_uuid"))
+        {
+            return Err(INVALID_DETAIL);
+        }
+        validate_tree(&detail)?;
+        threads.push(detail);
     }
     Ok(Acquisition {
-        coordinator: coordinator.clone(),
-        projects: projects
-            .into_iter()
-            .map(|(id, threads)| json!({"id":id,"threads":threads}))
-            .collect(),
-        expected_unique_thread_count: unique.len(),
+        coordinator,
+        projects: vec![json!({"id":project,"threads":threads})],
+        expected_unique_thread_count: ids.len() + 1,
     })
+}
+
+fn validate_tree(detail: &Value) -> Result<(), &'static str> {
+    let messages = detail["chat_messages"].as_array().ok_or(INVALID_DETAIL)?;
+    let mut parents = BTreeMap::new();
+    for message in messages {
+        let id = message["uuid"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(INVALID_DETAIL)?;
+        let parent = match message.get("parent_message_uuid") {
+            Some(Value::Null) => None,
+            Some(Value::String(id)) if id == "00000000-0000-0000-0000-000000000000" => None,
+            Some(Value::String(id)) => Some(id.as_str()),
+            _ => return Err(INVALID_DETAIL),
+        };
+        if message["truncated"] != false
+            || !message["sender"].is_string()
+            || !(message["text"].is_string() || message["content"].is_array())
+            || parents.insert(id, parent).is_some()
+        {
+            return Err(INVALID_DETAIL);
+        }
+    }
+    match detail.get("current_leaf_message_uuid") {
+        Some(Value::Null) if parents.is_empty() => (),
+        Some(Value::String(leaf)) if parents.contains_key(leaf.as_str()) => (),
+        _ => return Err(INVALID_DETAIL),
+    }
+    let mut visited = BTreeSet::new();
+    for mut id in parents.keys().copied() {
+        let mut path = BTreeSet::new();
+        while !visited.contains(id) {
+            if !path.insert(id) {
+                return Err(INVALID_DETAIL);
+            }
+            match parents.get(id).ok_or(INVALID_DETAIL)? {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        visited.extend(path);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn claude_export_acquisition_requires_explicit_terminal_inventory() {
-        let mut body = json!({"data":[{"id":"root","project_id":"a"},
-            {"id":"thread","parent_session_id":"root","project_id":"a","raw":{"x":1}},
-            {"id":"other","parent_session_id":"elsewhere","project_id":"b"},
-            {"id":"nested","parent_session_id":"thread","project_id":"b"}]});
-        assert_eq!(next_page(&body), Err("claude_project_inventory_incomplete"));
-        body["next_page"] = json!("more");
-        assert_eq!(next_page(&body), Ok(Some("more")));
-        body["next_page"] = Value::Null;
-        body["has_more"] = json!(true);
-        assert_eq!(next_page(&body), Err("claude_project_inventory_incomplete"));
-        body["has_more"] = json!(false);
-        assert_eq!(next_page(&body), Ok(None));
-        let export = complete_project(body["data"].as_array().unwrap(), "root").unwrap();
-        assert_eq!(export.expected_unique_thread_count, 3);
-        assert_eq!(export.projects[0]["threads"], json!([body["data"][1]]));
-        assert_eq!(export.projects[1]["threads"], json!([body["data"][3]]));
+    fn claude_export_project_pages_and_raw_detail() {
+        let project = "00000000-0000-4000-8000-000000000001";
+        let thread = "00000000-0000-4000-8000-000000000002";
+        let detail = json!({"uuid":thread,"project_uuid":project,"current_leaf_message_uuid":"reply",
+            "chat_messages":[{"uuid":"prompt","parent_message_uuid":"00000000-0000-0000-0000-000000000000","sender":"human","text":"synthetic","truncated":false},
+            {"uuid":"reply","parent_message_uuid":"prompt","sender":"assistant","content":[{"type":"text","text":"synthetic"}],"truncated":false}],"unknown":{"preserve":true}});
+        let acquire = |terminal, detail: Value| {
+            collect_project(project, 1, |request| {
+                Ok(match request {
+                    ProjectRead::Metadata => json!({"uuid":project,"name":"QA","is_private":true}),
+                    ProjectRead::Page(0) => {
+                        json!({"data":[{"uuid":thread,"project_uuid":project}],"pagination":{"limit":1,"offset":0,"total":1,"has_more":terminal}})
+                    }
+                    ProjectRead::Thread(id) if id == thread => detail.clone(),
+                    _ => panic!("unexpected request"),
+                })
+            })
+        };
+        let result = acquire(false, detail.clone()).unwrap();
+        assert_eq!(result.projects[0]["threads"], json!([detail]));
+        assert!(acquire(true, detail.clone()).is_err());
+        assert!(acquire(false, json!({"uuid":thread,"project_uuid":project})).is_err());
+        let mut foreign = detail;
+        foreign["project_uuid"] = json!("other");
+        assert!(acquire(false, foreign).is_err());
+    }
+    #[test]
+    fn claude_export_rejects_repeated_offsets_totals_and_ids_before_detail() {
+        let project = "00000000-0000-4000-8000-000000000001";
+        let first = "00000000-0000-4000-8000-000000000002";
+        let second = "00000000-0000-4000-8000-000000000003";
+        let row = |uuid| json!({"uuid":uuid,"project_uuid":project});
+        let page = |data, offset, total, has_more| {
+            json!({"data":[data],"pagination":{
+                "limit":1,"offset":offset,"total":total,"has_more":has_more
+            }})
+        };
+        for last in [
+            page(row(second), 0, 2, Some(false)),
+            page(row(second), 1, 3, Some(true)),
+            page(row(second), 1, 2, None),
+            page(row(first), 1, 2, Some(false)),
+        ] {
+            let result = collect_project(project, 1, |request| {
+                Ok(match request {
+                    ProjectRead::Metadata => json!({"uuid":project,"name":"QA"}),
+                    ProjectRead::Page(0) => page(row(first), 0, 2, Some(true)),
+                    ProjectRead::Page(1) => last.clone(),
+                    _ => panic!("invalid inventory must be rejected before detail acquisition"),
+                })
+            });
+            assert_eq!(result.err(), Some(INCOMPLETE));
+        }
     }
     #[test]
     fn projects_become_coordinators_and_threads_keep_parent() {
