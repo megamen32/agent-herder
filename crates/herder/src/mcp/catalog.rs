@@ -1842,6 +1842,13 @@ pub enum Workflow {
         instance_ref: Option<String>,
         run_id: String,
     },
+    Resume {
+        instance_ref: Option<String>,
+        run_id: String,
+        source: Option<WorkflowResumeSource>,
+        #[serde(default)]
+        rerun: Vec<String>,
+    },
     Cancel {
         instance_ref: Option<String>,
         run_id: String,
@@ -1858,6 +1865,13 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowResumeSource {
+    Same,
+    Latest,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

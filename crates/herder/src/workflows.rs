@@ -93,8 +93,40 @@ fn hex_bytes(value: &str) -> Result<Vec<u8>, ()> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JournalValue {
-    Ok { ok: bool, value: Value },
-    Err { ok: bool, error: String },
+    Ok {
+        ok: bool,
+        value: Value,
+        #[serde(default)]
+        rev: u64,
+        #[serde(default)]
+        issued_rev: u64,
+    },
+    Err {
+        ok: bool,
+        error: String,
+        #[serde(default)]
+        rev: u64,
+        #[serde(default)]
+        issued_rev: u64,
+    },
+}
+
+impl JournalValue {
+    fn revision(&self) -> u64 {
+        match self {
+            Self::Ok { rev, .. } | Self::Err { rev, .. } => *rev,
+        }
+    }
+
+    fn issued_revision(&self) -> u64 {
+        match self {
+            Self::Ok { issued_rev, .. } | Self::Err { issued_rev, .. } => *issued_rev,
+        }
+    }
+
+    fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +134,8 @@ pub struct PendingCall {
     pub key: String,
     pub kind: String,
     pub args: Value,
+    #[serde(default)]
+    pub issued_rev: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +146,96 @@ pub enum StepResult {
 }
 
 pub type Journal = BTreeMap<String, JournalValue>;
+
+fn journal_revision(journal: &Journal) -> u64 {
+    journal
+        .values()
+        .map(JournalValue::revision)
+        .max()
+        .unwrap_or(0)
+}
+
+fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalValue) {
+    let rev = journal_revision(journal).saturating_add(1);
+    let value = match value {
+        JournalValue::Ok { ok, value, .. } => JournalValue::Ok {
+            ok,
+            value,
+            rev,
+            issued_rev: call.issued_rev,
+        },
+        JournalValue::Err { ok, error, .. } => JournalValue::Err {
+            ok,
+            error,
+            rev,
+            issued_rev: call.issued_rev,
+        },
+    };
+    journal.insert(call.key.clone(), value);
+}
+
+pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String]) -> Journal {
+    let rerun_step = |key: &str| {
+        rerun.iter().any(|name| {
+            key.strip_prefix("step:")
+                .is_some_and(|path| path.starts_with(&format!("{name}#")))
+        })
+    };
+    let completed_steps: Vec<&str> = journal
+        .iter()
+        .filter(|(key, value)| key.starts_with("step:") && !key.contains('/') && value.is_ok())
+        .filter(|(key, _)| !rerun_step(key))
+        .map(|(key, _)| key.as_str())
+        .collect();
+    if source_changed {
+        return journal
+            .iter()
+            .filter(|(key, value)| {
+                value.is_ok()
+                    && (completed_steps.contains(&key.as_str())
+                        || completed_steps.iter().any(|step| {
+                            key.strip_prefix(*step)
+                                .is_some_and(|tail| tail.starts_with('/'))
+                        }))
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+    }
+    let error_revisions: Vec<u64> = journal
+        .values()
+        .filter_map(|value| match value {
+            JournalValue::Err { rev, .. } if *rev > 0 => Some(*rev),
+            _ => None,
+        })
+        .collect();
+    let legacy_error_position = error_revisions
+        .is_empty()
+        .then(|| {
+            journal.iter().find_map(|(key, value)| {
+                matches!(value, JournalValue::Err { .. })
+                    .then(|| key.split(':').next()?.parse::<u64>().ok())
+                    .flatten()
+            })
+        })
+        .flatten();
+    journal
+        .iter()
+        .filter(|(key, value)| {
+            value.is_ok()
+                && !rerun_step(key)
+                && !error_revisions
+                    .iter()
+                    .any(|rev| value.issued_revision() >= *rev)
+                && !legacy_error_position.is_some_and(|failed| {
+                    key.split(':')
+                        .next()
+                        .and_then(|position| position.parse::<u64>().ok())
+                        .is_some_and(|position| position >= failed)
+                })
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
 fn last_report(events: &[Value]) -> Value {
     events
         .iter()
@@ -164,6 +288,9 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 // - Every call below is journaled by its position in the call order. After a restart the run replays
 //   the journal and only missing calls execute, so keep the call order stable and branch on journaled
 //   values rather than on anything external.
+// - step(name, {deps}, fn) journals a named unit and gives fn a scoped facade `s`; use only s.* calls
+//   inside the body. A changed dependency hash reruns that step. workflow_resume keeps completed work;
+//   replay still requires the same call order, including Promise.all sibling positions.
 // - For concurrent fan-out use Promise.all over task factories; there is no parallel() helper:
 //     const tasks = [() => ask("inspect A"), () => ask("inspect B")];
 //     const results = await Promise.all(tasks.map(task => task()));
@@ -2070,6 +2197,129 @@ impl WorkflowApplication {
             })
     }
 
+    async fn resume_run(
+        &self,
+        id: &str,
+        source_mode: catalog::WorkflowResumeSource,
+        rerun: &[String],
+    ) -> Result<JobRecord, &'static str> {
+        let job = self
+            .jobs
+            .get(id)
+            .map_err(|_| "workflow_store_unavailable")?
+            .ok_or("workflow_run_not_found")?;
+        if !(matches!(job.state, JobState::Failed | JobState::Cancelled)
+            || job.state == JobState::Completed && !rerun.is_empty())
+        {
+            return Err("workflow_run_not_resumable");
+        }
+        let snapshot = job
+            .result
+            .as_ref()
+            .filter(|result| result["journal"].is_object())
+            .or(job.metadata.as_ref())
+            .ok_or("workflow_snapshot_missing")?;
+        let old: Journal = serde_json::from_value(snapshot["journal"].clone())
+            .map_err(|_| "workflow_snapshot_invalid")?;
+        let (source, source_changed) = match source_mode {
+            catalog::WorkflowResumeSource::Same => (
+                snapshot["source"]
+                    .as_str()
+                    .ok_or("workflow_snapshot_invalid")?
+                    .to_owned(),
+                false,
+            ),
+            catalog::WorkflowResumeSource::Latest => {
+                let name = job
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["workflow_name"].as_str())
+                    .ok_or("workflow_snapshot_invalid")?;
+                let definition = self
+                    .workflows
+                    .get(name)
+                    .map_err(|_| "workflow_store_unavailable")?
+                    .ok_or("workflow_not_found")?;
+                let blocks = self
+                    .blocks
+                    .list()
+                    .map_err(|_| "workflow_store_unavailable")?;
+                let source = compile_workflow(&compose_source(&blocks, &definition.source))
+                    .map_err(|_| "workflow_compile_failed")?;
+                (source, true)
+            }
+        };
+        let kept = resume_journal(&old, source_changed, rerun);
+        let dropped: Vec<String> = old
+            .keys()
+            .filter(|key| !kept.contains_key(*key))
+            .cloned()
+            .collect();
+        if let Some(host) = &self.host {
+            for key in &dropped {
+                let dispatch = &snapshot["dispatch"][key];
+                let Some(session_ref) = dispatch["session_ref"].as_str() else {
+                    continue;
+                };
+                let port = if dispatch["remote"] == true {
+                    FLEET.get().cloned()
+                } else {
+                    Some(host.reads.get().unwrap_or(&host.deliver).clone())
+                };
+                if let Some(port) = port {
+                    let _ = port
+                        .call(
+                            &host.identity,
+                            catalog::Request::Stop(catalog::Stop::Stop {
+                                session_ref: session_ref.to_owned(),
+                                request_key: format!("wf-resume:{id}:{key}"),
+                            }),
+                        )
+                        .await;
+                }
+            }
+        }
+        let from_state = job.state;
+        let kept_count = kept.len();
+        let dropped_count = dropped.len();
+        self.jobs
+            .reopen(id, |job| {
+                if job.state != from_state {
+                    return;
+                }
+                let mut next = job
+                    .result
+                    .clone()
+                    .filter(|result| result["journal"].is_object())
+                    .or_else(|| job.metadata.clone())
+                    .unwrap_or_else(|| json!({}));
+                next["source"] = json!(source);
+                next["journal"] = json!(kept);
+                next["pending"] = json!([]);
+                if let Some(dispatch) = next["dispatch"].as_object_mut() {
+                    dispatch.retain(|key, _| !dropped.contains(key));
+                }
+                job.result = Some(next);
+                job.state = JobState::Waiting;
+                job.error = None;
+                job.status_message = Some("workflow resumed".into());
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                if !metadata["events"].is_array() {
+                    metadata["events"] = json!([]);
+                }
+                metadata["events"]
+                    .as_array_mut()
+                    .expect("events is an array")
+                    .push(json!({"kind":"resume", "from_state":from_state, "kept":kept_count, "dropped":dropped_count}));
+            })
+            .map_err(|_| "workflow_store_unavailable")?;
+        self.spawn_advance(id.to_owned(), source, kept);
+        self.jobs
+            .get(id)
+            .map_err(|_| "workflow_store_unavailable")?
+            .ok_or("workflow_run_not_found")
+    }
+
     fn tick_finding(&self, job: &JobRecord, jobs: &[JobRecord]) {
         let metadata = job.metadata.as_ref().unwrap_or(&Value::Null);
         if job.state == JobState::Cancelling {
@@ -2281,11 +2531,14 @@ impl WorkflowApplication {
                             serde_json::from_value::<Journal>(result["journal"].clone())
                         {
                             if !current.contains_key(&call.key) {
-                                current.insert(
-                                    call.key.clone(),
+                                stamp_journal(
+                                    &mut current,
+                                    call,
                                     JournalValue::Err {
                                         ok: false,
                                         error: error.into(),
+                                        rev: 0,
+                                        issued_rev: 0,
                                     },
                                 );
                                 result["journal"] = json!(current);
@@ -2519,11 +2772,14 @@ impl WorkflowApplication {
                 for call in pending.iter().filter(|call| {
                     call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
                 }) {
-                    next.insert(
-                        call.key.clone(),
+                    stamp_journal(
+                        &mut next,
+                        call,
                         JournalValue::Ok {
                             ok: true,
                             value: Value::Null,
+                            rev: 0,
+                            issued_rev: 0,
                         },
                     );
                 }
@@ -2609,11 +2865,20 @@ impl WorkflowApplication {
                                 if journal.contains_key(&call_key) {
                                     return;
                                 }
-                                journal.insert(
-                                    call_key.clone(),
+                                let issued_rev = journal_revision(&journal);
+                                stamp_journal(
+                                    &mut journal,
+                                    &PendingCall {
+                                        key: call_key.clone(),
+                                        kind: "wait".into(),
+                                        args: Value::Null,
+                                        issued_rev,
+                                    },
                                     JournalValue::Ok {
                                         ok: true,
                                         value: value.clone(),
+                                        rev: 0,
+                                        issued_rev: 0,
                                     },
                                 );
                                 result["journal"] = json!(journal);
@@ -3207,11 +3472,14 @@ impl WorkflowApplication {
                     for call in &pending {
                         match call.kind.as_str() {
                             "now" => {
-                                journal.insert(
-                                    call.key.clone(),
+                                stamp_journal(
+                                    &mut journal,
+                                    call,
                                     JournalValue::Ok {
                                         ok: true,
                                         value: json!(unix_ms()),
+                                        rev: 0,
+                                        issued_rev: 0,
                                     },
                                 );
                                 changed = true;
@@ -3222,11 +3490,14 @@ impl WorkflowApplication {
                                     "kind": call.kind,
                                     "value": call.args.get("value").cloned().unwrap_or(Value::Null),
                                 }));
-                                journal.insert(
-                                    call.key.clone(),
+                                stamp_journal(
+                                    &mut journal,
+                                    call,
                                     JournalValue::Ok {
                                         ok: true,
                                         value: Value::Null,
+                                        rev: 0,
+                                        issued_rev: 0,
                                     },
                                 );
                                 changed = true;
@@ -3238,10 +3509,20 @@ impl WorkflowApplication {
                                 }
                                 let outcome = self.execute_immediate(call).await;
                                 let value = match outcome {
-                                    Ok(value) => JournalValue::Ok { ok: true, value },
-                                    Err(error) => JournalValue::Err { ok: false, error },
+                                    Ok(value) => JournalValue::Ok {
+                                        ok: true,
+                                        value,
+                                        rev: 0,
+                                        issued_rev: 0,
+                                    },
+                                    Err(error) => JournalValue::Err {
+                                        ok: false,
+                                        error,
+                                        rev: 0,
+                                        issued_rev: 0,
+                                    },
                                 };
-                                journal.insert(call.key.clone(), value);
+                                stamp_journal(&mut journal, call, value);
                                 changed = true;
                             }
                             "sleep" => {
@@ -3605,7 +3886,16 @@ impl WorkflowApplication {
             }
         });
         let mut completed = journal.clone();
-        completed.insert(call.key.clone(), JournalValue::Ok { ok: true, value });
+        stamp_journal(
+            &mut completed,
+            call,
+            JournalValue::Ok {
+                ok: true,
+                value,
+                rev: 0,
+                issued_rev: 0,
+            },
+        );
         self.spawn_advance_from_poll(
             id.to_owned(),
             source.to_owned(),
@@ -4423,11 +4713,14 @@ impl WorkflowApplication {
             return;
         }
         let mut failed = journal.clone();
-        failed.insert(
-            call.key.clone(),
+        stamp_journal(
+            &mut failed,
+            call,
             JournalValue::Err {
                 ok: false,
                 error: format!("workflow_ask:{}", json!({"action":action,"error":error})),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         if let Some(expected) = expected {
@@ -5741,6 +6034,24 @@ impl ApplicationPort for WorkflowApplication {
                     Ok(None) => Self::error("workflow_run_not_found"),
                     Err(_) => Self::error("workflow_store_unavailable"),
                 }),
+                catalog::Request::Workflow(catalog::Workflow::Resume {
+                    run_id,
+                    source,
+                    rerun,
+                    ..
+                }) => match self
+                    .resume_run(
+                        &run_id,
+                        source.unwrap_or(catalog::WorkflowResumeSource::Same),
+                        &rerun,
+                    )
+                    .await
+                {
+                    Ok(job) => Some(CallToolResult::structured(
+                        json!({"run_id":job.id,"status":job.state}),
+                    )),
+                    Err(code) => Some(Self::error(code)),
+                },
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     let job = self.jobs.cancel(&run_id).ok().flatten();
                     if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
@@ -6069,10 +6380,12 @@ fn run_step_interruptible(
             .expect("workflow journal result serializes");
         }
         if !state.pending.iter().any(|call| call.key == key) {
+            let issued_rev = journal_revision(&state.journal);
             state.pending.push(PendingCall {
                 key,
                 kind,
                 args: parsed_args,
+                issued_rev,
             });
         }
         r#"{"done":false}"#.to_owned()
@@ -6195,7 +6508,202 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn add(journal: &mut Journal, key: &str, value: Value) {
-        journal.insert(key.into(), JournalValue::Ok { ok: true, value });
+        journal.insert(
+            key.into(),
+            JournalValue::Ok {
+                ok: true,
+                value,
+                rev: 0,
+                issued_rev: 0,
+            },
+        );
+    }
+
+    fn revised_ok(value: Value, rev: u64, issued_rev: u64) -> JournalValue {
+        JournalValue::Ok {
+            ok: true,
+            value,
+            rev,
+            issued_rev,
+        }
+    }
+
+    fn revised_err(error: &str, rev: u64, issued_rev: u64) -> JournalValue {
+        JournalValue::Err {
+            ok: false,
+            error: error.into(),
+            rev,
+            issued_rev,
+        }
+    }
+
+    #[test]
+    fn resume_journal_keeps_paid_promise_all_siblings() {
+        let journal = Journal::from([
+            ("0:agent.ask".into(), revised_ok(json!("a"), 1, 0)),
+            ("1:agent.ask".into(), revised_err("failed", 2, 0)),
+            ("2:agent.ask".into(), revised_ok(json!("c"), 3, 0)),
+        ]);
+        let resumed = resume_journal(&journal, false, &[]);
+        assert_eq!(
+            resumed.keys().cloned().collect::<Vec<_>>(),
+            ["0:agent.ask", "2:agent.ask"]
+        );
+    }
+
+    #[test]
+    fn resume_journal_drops_calls_issued_after_failure_and_retry_fallback() {
+        let journal = Journal::from([
+            ("0:agent.ask".into(), revised_ok(json!("a"), 1, 0)),
+            ("1:mcp".into(), revised_err("failed", 2, 1)),
+            ("2:mcp".into(), revised_ok(json!("branched"), 3, 2)),
+            ("3:agent.ask:0:2".into(), revised_ok(json!("retry"), 4, 2)),
+        ]);
+        assert_eq!(
+            resume_journal(&journal, false, &[])
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["0:agent.ask"]
+        );
+    }
+
+    #[test]
+    fn resume_journal_handles_failed_steps_source_changes_reruns_and_loops() {
+        let journal = Journal::from([
+            ("0:mcp".into(), revised_ok(json!("top"), 1, 0)),
+            (
+                "step:build#1@hash/0:mcp".into(),
+                revised_ok(json!("inner"), 2, 1),
+            ),
+            ("step:build#1@hash".into(), revised_ok(json!("built"), 3, 2)),
+            ("step:review#1@a/0:mcp".into(), revised_ok(json!(1), 4, 3)),
+            ("step:review#1@a".into(), revised_ok(json!(1), 5, 4)),
+            ("step:review#2@b/0:mcp".into(), revised_err("failed", 6, 5)),
+            (
+                "step:review#2@b/1:mcp".into(),
+                revised_ok(json!("late"), 7, 6),
+            ),
+        ]);
+        let normal = resume_journal(&journal, false, &[]);
+        assert!(normal.contains_key("step:review#1@a"));
+        assert!(!normal.contains_key("step:review#2@b/0:mcp"));
+        assert!(!normal.contains_key("step:review#2@b/1:mcp"));
+        let latest = resume_journal(&journal, true, &[]);
+        assert!(!latest.contains_key("0:mcp"));
+        assert!(latest.contains_key("step:build#1@hash/0:mcp"));
+        let rerun = resume_journal(&journal, false, &["review".into()]);
+        assert!(rerun.keys().all(|key| !key.starts_with("step:review#")));
+        assert!(rerun.contains_key("step:build#1@hash"));
+    }
+
+    #[test]
+    fn legacy_resume_drops_first_error_and_higher_positions() {
+        let journal = Journal::from([
+            ("0:mcp".into(), revised_ok(json!(0), 0, 0)),
+            ("1:mcp".into(), revised_err("old", 0, 0)),
+            ("2:mcp".into(), revised_ok(json!(2), 0, 0)),
+        ]);
+        assert_eq!(
+            resume_journal(&journal, false, &[])
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["0:mcp"]
+        );
+    }
+
+    #[test]
+    fn resumed_step_engine_reuses_a_and_b_then_dispatches_c_or_changed_b() {
+        let source = r#"async function main(args) {
+            const a = await step("a", async s => s.ask("a"));
+            const b = await step("b", { deps: { a, version: args.version } }, async s => s.ask("b"));
+            return step("c", { deps: { b } }, async s => s.ask("c"));
+        }"#;
+        let mut journal = Journal::new();
+        for answer in [json!("A"), json!("A"), json!("B"), json!("B")] {
+            let StepResult::Suspended(calls) = run_step(source, &journal, &json!({"version":1}))
+            else {
+                panic!()
+            };
+            add(&mut journal, &calls[0].key, answer);
+        }
+        let StepResult::Suspended(c) = run_step(source, &journal, &json!({"version":1})) else {
+            panic!()
+        };
+        assert!(c[0].key.starts_with("step:c#1@"));
+        let resumed = resume_journal(&journal, false, &[]);
+        let StepResult::Suspended(c_again) = run_step(source, &resumed, &json!({"version":1}))
+        else {
+            panic!()
+        };
+        assert_eq!(c_again[0].key, c[0].key);
+        let StepResult::Suspended(changed_b) = run_step(source, &resumed, &json!({"version":2}))
+        else {
+            panic!()
+        };
+        assert!(changed_b[0].key.starts_with("step:b#1@"));
+    }
+
+    #[tokio::test]
+    async fn workflow_resume_action_keeps_completed_steps_and_reissues_failed_c() {
+        let source = r#"async function main() {
+            const a = await step("a", async s => s.ask("a"));
+            const b = await step("b", { deps: { a } }, async s => s.ask("b"));
+            return step("c", { deps: { b } }, async s => s.ask("c"));
+        }"#;
+        let mut journal = Journal::new();
+        for answer in [json!("A"), json!("A"), json!("B"), json!("B")] {
+            let StepResult::Suspended(calls) = run_step(source, &journal, &Value::Null) else {
+                panic!()
+            };
+            add(&mut journal, &calls[0].key, answer);
+        }
+        let StepResult::Suspended(c) = run_step(source, &journal, &Value::Null) else {
+            panic!()
+        };
+        journal.insert(c[0].key.clone(), revised_err("c failed", 5, 4));
+
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "resume-action", None)
+            .unwrap();
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Failed;
+            job.result = Some(json!({"source":source,"journal":journal,"pending":[],"dispatch":{}}));
+            job.metadata = Some(json!({"workflow_name":"resume-action","args":null,"source":source,"journal":journal,"dispatch":{},"events":[]}));
+        }).unwrap();
+        application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Resume {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                    source: Some(catalog::WorkflowResumeSource::Same),
+                    rerun: vec![],
+                }),
+            )
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let resumed = application.jobs.get(&job.id).unwrap().unwrap();
+            if resumed.state == JobState::Waiting {
+                let pending = resumed.result.unwrap()["pending"]
+                    .as_array()
+                    .unwrap()
+                    .clone();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0]["key"], c[0].key);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!(
+            "resumed workflow did not suspend at c: {:?}",
+            application.jobs.get(&job.id).unwrap()
+        );
     }
 
     #[test]
@@ -6279,7 +6787,8 @@ mod tests {
             StepResult::Suspended(vec![PendingCall {
                 key: "0:now".into(),
                 kind: "now".into(),
-                args: json!({})
+                args: json!({}),
+                issued_rev: 0,
             },])
         );
         add(&mut journal, "0:now", json!(1));
@@ -6288,7 +6797,8 @@ mod tests {
             StepResult::Suspended(vec![PendingCall {
                 key: "1:mcp".into(),
                 kind: "mcp".into(),
-                args: json!({"target":"target","tool":"one","args":{}})
+                args: json!({"target":"target","tool":"one","args":{}}),
+                issued_rev: 0,
             },])
         );
         add(&mut journal, "1:mcp", json!(2));
@@ -6297,7 +6807,8 @@ mod tests {
             StepResult::Suspended(vec![PendingCall {
                 key: "2:sleep".into(),
                 kind: "sleep".into(),
-                args: json!({"value":10})
+                args: json!({"value":10}),
+                issued_rev: 0,
             },])
         );
         add(&mut journal, "2:sleep", Value::Null);
@@ -6307,12 +6818,14 @@ mod tests {
                 PendingCall {
                     key: "3:mcp".into(),
                     kind: "mcp".into(),
-                    args: json!({"target":"target","tool":"two","args":{}})
+                    args: json!({"target":"target","tool":"two","args":{}}),
+                    issued_rev: 0,
                 },
                 PendingCall {
                     key: "4:mcp".into(),
                     kind: "mcp".into(),
-                    args: json!({"target":"target","tool":"three","args":{}})
+                    args: json!({"target":"target","tool":"three","args":{}}),
+                    issued_rev: 0,
                 },
             ])
         );
@@ -6407,7 +6920,8 @@ mod tests {
             StepResult::Suspended(vec![PendingCall {
                 key: "0:wait".into(),
                 kind: "wait".into(),
-                args: json!({"kind":"timer","delayMs":10})
+                args: json!({"kind":"timer","delayMs":10}),
+                issued_rev: 0,
             }])
         );
     }
@@ -7080,6 +7594,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({}),
+            issued_rev: 0,
         };
         let slot = json!(["instance", "model"]);
         assert!(!application.record_dispatch_attempt(&job.id, &call, slot.clone()));
@@ -7902,6 +8417,7 @@ mod tests {
                 key: "0:agent.ask".into(),
                 kind: "agent.ask".into(),
                 args: json!({"prompt":"fixture","mutating":true}),
+                issued_rev: 0,
             };
             app.jobs
                 .update(&job.id, |job| {
@@ -8091,6 +8607,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({}),
+            issued_rev: 0,
         };
         let dispatch = json!({
             "session_ref": "recorded-session",
@@ -8128,6 +8645,7 @@ mod tests {
                     key: "0:agent.ask".into(),
                     kind: "agent.ask".into(),
                     args: json!({}),
+                    issued_rev: 0,
                 },
                 &dispatch,
                 &WorkflowCompletion {
@@ -8354,6 +8872,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: json!("late"),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         for resolved in [false, true] {
@@ -8419,6 +8939,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({}),
+            issued_rev: 0,
         };
         let dispatch = json!({"native_session_id":"old", "session_ref":"child", "dispatched":true});
         application
@@ -9018,6 +9539,7 @@ mod tests {
                         key: "0:git".into(),
                         kind: "git".into(),
                         args,
+                        issued_rev: 0,
                     })
                     .await
             }
@@ -9472,6 +9994,7 @@ mod tests {
                         key: "0:git".into(),
                         kind: "git".into(),
                         args,
+                        issued_rev: 0,
                     })
                     .await
             }
@@ -9674,6 +10197,7 @@ mod tests {
                         key: "0:herder".into(),
                         kind: "herder".into(),
                         args,
+                        issued_rev: 0,
                     })
                     .await
             }
@@ -10054,6 +10578,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: report.clone(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         journal.insert(
@@ -10061,6 +10587,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: report,
+                rev: 0,
+                issued_rev: 0,
             },
         );
         let result = run_step(
@@ -10088,6 +10616,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: report,
+                rev: 0,
+                issued_rev: 0,
             },
         );
         let result = run_step(
@@ -10122,6 +10652,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: report.clone(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         journal.insert(
@@ -10129,6 +10661,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: report,
+                rev: 0,
+                issued_rev: 0,
             },
         );
         let result = run_step(
@@ -10156,6 +10690,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: report,
+                rev: 0,
+                issued_rev: 0,
             },
         );
         let source = "async function main() { return await review({ path: 'repo', base: 'main', head: 'head', focus: 'bugs', acceptance: 'safe' }); }";
@@ -10167,6 +10703,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: json!({"verdict":"request_changes","findings":[]}),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         assert_eq!(
@@ -10189,6 +10727,8 @@ mod tests {
             JournalValue::Err {
                 ok: false,
                 error: r#"workflow_ask:{"action":"retry","error":"unknown"}"#.into(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         assert!(matches!(
@@ -10203,6 +10743,8 @@ mod tests {
         let failure = JournalValue::Err {
             ok: false,
             error: r#"workflow_ask:{"action":"retry","error":"503"}"#.into(),
+            rev: 0,
+            issued_rev: 0,
         };
         let mut journal = Journal::new();
         journal.insert("1:agent.ask".into(), failure.clone());
@@ -10218,6 +10760,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: json!("B done"),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         journal.insert("0:agent.ask".into(), failure);
@@ -10231,6 +10775,8 @@ mod tests {
             JournalValue::Ok {
                 ok: true,
                 value: json!("A done"),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         assert_eq!(
@@ -10290,6 +10836,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({"timeout_ms": 1000}),
+            issued_rev: 0,
         };
         let dispatch = json!({
             "dispatched_at": unix_ms().saturating_sub(2000),
@@ -10972,6 +11519,8 @@ mod tests {
             JournalValue::Err {
                 ok: false,
                 error: "503".into(),
+                rev: 0,
+                issued_rev: 0,
             },
         )]);
         for (key, value) in [
@@ -10985,7 +11534,15 @@ mod tests {
                 panic!("expected {key}");
             };
             assert_eq!(pending[0].key, key);
-            journal.insert(key.into(), JournalValue::Ok { ok: true, value });
+            journal.insert(
+                key.into(),
+                JournalValue::Ok {
+                    ok: true,
+                    value,
+                    rev: 0,
+                    issued_rev: 0,
+                },
+            );
         }
         assert_eq!(
             run_step_with_ask_keys(source, &journal, &Value::Null, false),
@@ -10999,6 +11556,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({}),
+            issued_rev: 0,
         };
         let dispatch = json!({"awaiting_receipt":true,"dispatched_at":5000,"started_at":1000});
         assert_eq!(delivery_receipt_deadline(&call, &dispatch), Some(35_000));
@@ -11015,6 +11573,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({"timeout_ms":1}),
+            issued_rev: 0,
         };
         let journal = Journal::new();
         let dispatch =
@@ -11479,6 +12038,7 @@ mod tests {
             key: "0:agent.ask".into(),
             kind: "agent.ask".into(),
             args: json!({"attempt":1}),
+            issued_rev: 0,
         };
         let retry = |call: &PendingCall, error| retry_at(call, classify(error), error, 100, "job");
         assert!((100..=10100).contains(&retry(&call, "429").unwrap()));

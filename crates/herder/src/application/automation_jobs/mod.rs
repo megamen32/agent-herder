@@ -354,6 +354,22 @@ impl JobRegistry {
         })
     }
 
+    /// Reopen a terminal job only after its owning subsystem has validated a durable resume plan.
+    pub(crate) fn reopen<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
+    where
+        F: FnOnce(&mut JobRecord),
+    {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        change(job);
+        job.updated_at_ms = now_ms();
+        let result = job.clone();
+        self.persist(&store)?;
+        Ok(Some(result))
+    }
+
     fn update_allow_interrupted<F>(&self, id: &str, change: F) -> io::Result<Option<JobRecord>>
     where
         F: FnOnce(&mut JobRecord),

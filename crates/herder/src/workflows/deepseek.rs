@@ -355,11 +355,14 @@ impl WorkflowApplication {
             ModelEnvelope::Final { output } => {
                 self.release_deepseek_slot(&id, &call.key);
                 let mut completed = journal;
-                completed.insert(
-                    call.key.clone(),
+                stamp_journal(
+                    &mut completed,
+                    &call,
                     JournalValue::Ok {
                         ok: true,
                         value: output,
+                        rev: 0,
+                        issued_rev: 0,
                     },
                 );
                 self.spawn_advance(id, source, completed);
@@ -668,6 +671,7 @@ impl WorkflowApplication {
             key: request_key.unwrap_or(&call.id).to_owned(),
             kind: call.tool.clone(),
             args,
+            issued_rev: 0,
         })
         .await
     }
@@ -888,11 +892,14 @@ impl WorkflowApplication {
     ) {
         self.release_deepseek_slot(id, &call.key);
         let mut failed = journal.clone();
-        failed.insert(
-            call.key.clone(),
+        stamp_journal(
+            &mut failed,
+            call,
             JournalValue::Err {
                 ok: false,
                 error: error.clone(),
+                rev: 0,
+                issued_rev: 0,
             },
         );
         self.spawn_advance(id.to_owned(), source.to_owned(), failed);
