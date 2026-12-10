@@ -304,6 +304,9 @@ impl ExecutionStore {
                 if r.stop_grace_ms > 300_000 {
                     return Err(invalid("stop grace exceeds five minutes"));
                 }
+                if let Some(io) = &r.io {
+                    super::native_io::validate(io)?;
+                }
             }
             ExecutionRequest::Attach(r) => {
                 if r.process.node_ref != self.node_ref
@@ -326,6 +329,95 @@ impl ExecutionStore {
     pub fn prepare_start(&self, request: StartRequest) -> io::Result<ExecutionRecord> {
         self.prepare(ExecutionRequest::Start(request))
     }
+    /// Reserve capacity durably before launch. A repeated request consumes no
+    /// additional slot. Uncertain executions count until their tree is proven
+    /// empty; a control-plane restart therefore cannot over-admit work.
+    pub fn prepare_start_limited(
+        &self,
+        request: StartRequest,
+        limits: ExecutionLimits,
+    ) -> io::Result<ExecutionRecord> {
+        if limits.per_scope == 0 || limits.per_principal == 0 || limits.total == 0 {
+            return Err(invalid("execution limits must be positive"));
+        }
+        let _admission = lock(&self.root.join("store.lock"), true)?.expect("blocking lock");
+        let request = self.validate_request(ExecutionRequest::Start(request))?;
+        let reference = execution_ref_for(
+            request.principal_ref(),
+            request.session_ref(),
+            request.request_key(),
+        );
+        match self.load_record(&reference) {
+            Ok(_) => return self.prepare_locked(request),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let mut total = 0;
+        let mut principal = 0;
+        let mut scope = 0;
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !name.starts_with("exec-") {
+                continue;
+            }
+            let record = match self.load_record(&name) {
+                Ok(record) => record,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && self.unadmitted_directory(&name)? =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if record
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running)
+            {
+                continue;
+            }
+            total += 1;
+            if record.principal_ref == request.principal_ref() {
+                principal += 1;
+                if record.session_ref == request.session_ref() {
+                    scope += 1;
+                }
+            }
+        }
+        if total >= limits.total || principal >= limits.per_principal || scope >= limits.per_scope {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "exec_resource_exhausted",
+            ));
+        }
+        self.prepare_locked(request)
+    }
+    /// Preparation can crash after making its directory/input but before the
+    /// first record commit. These artifacts cannot admit a worker. Anything
+    /// suggesting launch or completion remains an explicit reconciliation error.
+    fn unadmitted_directory(&self, execution_ref: &str) -> io::Result<bool> {
+        let directory = self.execution_directory(execution_ref)?;
+        verify_directory(&directory)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Ok(false);
+            };
+            let preparation_file = name == "record.lock"
+                || name == "input.json"
+                || ((name.starts_with(".record.json.") || name.starts_with(".input.json."))
+                    && name.ends_with(".tmp"));
+            if !preparation_file || !entry.file_type()?.is_file() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     pub fn prepare_attach(&self, request: AttachRequest) -> io::Result<ExecutionRecord> {
         self.prepare(ExecutionRequest::Attach(request))
     }
@@ -336,7 +428,20 @@ impl ExecutionStore {
         self.prepare(ExecutionRequest::RemoteStart(request))
     }
     fn prepare(&self, request: ExecutionRequest) -> io::Result<ExecutionRecord> {
+        let _admission = lock(&self.root.join("store.lock"), true)?.expect("blocking lock");
         let request = self.validate_request(request)?;
+        self.prepare_locked(request)
+    }
+    fn prepare_locked(&self, mut request: ExecutionRequest) -> io::Result<ExecutionRecord> {
+        let input = match &mut request {
+            ExecutionRequest::Start(start) => start
+                .io
+                .as_mut()
+                .map(super::native_io::separate_input)
+                .transpose()?
+                .flatten(),
+            _ => None,
+        };
         let execution_ref = execution_ref_for(
             request.principal_ref(),
             request.session_ref(),
@@ -363,6 +468,13 @@ impl ExecutionStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
+        let io_progress = match &request {
+            ExecutionRequest::Start(start) if start.io.is_some() => Some(ProcessIoStats::default()),
+            _ => None,
+        };
+        if let Some(input) = input {
+            atomic_json(&dir.join("input.json"), &input)?;
+        }
         let record = ExecutionRecord {
             schema_version: 1,
             execution_ref,
@@ -385,6 +497,7 @@ impl ExecutionStore {
             finalization_pending: false,
             finalization_error: None,
             observation_detail: None,
+            io_progress,
         };
         atomic_json(&path, &record)?;
         Ok(record)
@@ -687,6 +800,7 @@ impl ExecutionStore {
                 }
             }
             let receipt = CompletionReceipt {
+                io_result: record.io_progress.clone(),
                 execution_ref: execution_ref.into(),
                 node_ref: self.node_ref.clone(),
                 reason: CompletionReason::Cancelled,
@@ -776,6 +890,92 @@ impl ExecutionStore {
             worker_lock_held,
         })
     }
+    /// Read only the bounded retained output, never the private command inputs.
+    pub fn read_output(&self, execution_ref: &str) -> io::Result<ProcessOutput> {
+        let record = self.load_record(execution_ref)?;
+        let ExecutionRequest::Start(request) = &record.request else {
+            return Err(invalid("bounded output requires a native start request"));
+        };
+        let options = request
+            .io
+            .as_ref()
+            .ok_or_else(|| invalid("bounded output was not configured"))?;
+        let directory = self.execution_directory(execution_ref)?;
+        let completed_lengths = record
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.io_result.as_ref())
+            .map(|stats| (stats.stored_stdout_bytes, stats.stored_stderr_bytes));
+        let mut stats = record
+            .receipt
+            .as_ref()
+            .and_then(|v| v.io_result.clone())
+            .or(record.io_progress)
+            .unwrap_or_default();
+        let mut remaining = options.max_output_bytes as usize;
+        let mut read_stream = |name: &str, expected_length: Option<u64>| -> io::Result<String> {
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(directory.join(name))
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return if expected_length.is_some_and(|length| length != 0) {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "completed execution output is missing; reconciliation required",
+                        ))
+                    } else {
+                        Ok(String::new())
+                    };
+                }
+                Err(error) => return Err(error),
+            };
+            verify_private_file(&file, true)?;
+            let actual_length = file.metadata()?.len();
+            if expected_length.is_some_and(|length| actual_length != length) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "completed execution output length changed; reconciliation required",
+                ));
+            }
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(options.max_output_bytes + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > options.max_output_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bounded execution log exceeds policy",
+                ));
+            }
+            if expected_length.is_some_and(|length| length != bytes.len() as u64) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "completed execution output length changed; reconciliation required",
+                ));
+            }
+            let mut value = String::from_utf8_lossy(&bytes).into_owned();
+            if value.len() > remaining {
+                let mut end = remaining;
+                while !value.is_char_boundary(end) {
+                    end -= 1;
+                }
+                value.truncate(end);
+                stats.truncated = true;
+            }
+            remaining -= value.len();
+            Ok(value)
+        };
+        let stdout = read_stream("stdout.log", completed_lengths.map(|lengths| lengths.0))?;
+        let stderr = read_stream("stderr.log", completed_lengths.map(|lengths| lengths.1))?;
+        Ok(ProcessOutput {
+            stdout,
+            stderr,
+            stats,
+        })
+    }
     /// Reconciliation never launches work. A lost supervisor preserves uncertainty.
     pub fn reconcile(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
         let mut snapshot = self.status(execution_ref)?;
@@ -812,6 +1012,7 @@ impl ExecutionStore {
                 if supervised && (rebooted || empty_scope) {
                     let dir = self.execution_directory(execution_ref)?;
                     let receipt = CompletionReceipt {
+                        io_result: snapshot.record.io_progress.clone(),
                         execution_ref: execution_ref.into(), node_ref: self.node_ref.clone(),
                         reason: CompletionReason::ObservationLost,
                         started_at_unix_ms: snapshot.record.started_at_unix_ms,
@@ -948,7 +1149,11 @@ impl ExecutionStore {
         };
         record.receipt = Some(durable);
         record.finalization_pending = true;
-        atomic_json(&dir.join("record.json"), record)
+        atomic_json(&dir.join("record.json"), record)?;
+        if matches!(&record.request, ExecutionRequest::Start(request) if request.io.is_some()) {
+            let _ = fs::remove_file(dir.join("input.json"));
+        }
+        Ok(())
     }
 }
 

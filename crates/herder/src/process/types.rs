@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,9 +13,53 @@ pub struct StartRequest {
     pub deadline_unix_ms: Option<u64>,
     #[serde(default = "default_stop_grace")]
     pub stop_grace_ms: u64,
+    /// Explicit native-workflow inputs. Omission preserves old request hashes.
+    /// These private execution inputs must never be copied into public diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io: Option<ProcessIoOptions>,
 }
 pub fn default_stop_grace() -> u64 {
     2_000
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIoOptions {
+    pub stdin: String,
+    pub env: BTreeMap<String, String>,
+    pub max_output_bytes: u64,
+    pub expected_uid: u32,
+    pub expected_gid: u32,
+    pub isolation: Option<super::isolation::ProcessIsolation>,
+    pub spec_hash: String,
+    /// Filled by ExecutionStore; stdin and env move to a private input artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hash: Option<String>,
+}
+
+/// Admission counts use the same persistent execution store as process automations.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionLimits {
+    pub per_scope: usize,
+    pub per_principal: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessIoStats {
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stored_stdout_bytes: u64,
+    pub stored_stderr_bytes: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub stats: ProcessIoStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +182,8 @@ pub struct CompletionReceipt {
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_result: Option<ProcessIoStats>,
 }
 impl CompletionReceipt {
     pub fn succeeded(&self) -> bool {
@@ -174,6 +220,8 @@ pub struct ExecutionRecord {
     pub finalization_pending: bool,
     pub finalization_error: Option<String>,
     pub observation_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_progress: Option<ProcessIoStats>,
 }
 impl ExecutionRecord {
     /// Controller identity and execution identity are distinct for remote work.

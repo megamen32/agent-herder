@@ -1,5 +1,22 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
+    let mut internal = std::env::args_os().skip(1);
+    if internal.next().as_deref() == Some(std::ffi::OsStr::new("--isolated-child")) {
+        let descriptor = internal
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse::<std::os::fd::RawFd>().ok());
+        let separator = internal.next();
+        let result = match (descriptor, separator.as_deref()) {
+            (Some(descriptor), Some(value)) if value == "--" => {
+                herder::process::run_isolated_child(descriptor, internal.collect())
+            }
+            _ => Err(std::io::Error::other("invalid isolated helper invocation")),
+        };
+        // Guest stdin/stdout/stderr belong exclusively to the requested program.
+        // A missing private receipt is reconciled by the outer existing worker.
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let mut store = None;
     let mut execution = None;
     let mut remote_config = None;

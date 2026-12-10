@@ -578,23 +578,122 @@ pub(super) fn open_workflow_host(
     reader: Arc<dyn WorkflowCompletionReader>,
     instance_ref: &str,
     workspace: &std::path::Path,
+    native_exec: Option<Arc<herder::workflows::native_exec::NativeExec>>,
 ) -> std::io::Result<Arc<WorkflowApplication>> {
-    Ok(Arc::new(
-        WorkflowApplication::open_with_jobs(database, jobs)?
-            .with_legacy_jobs(legacy_owner)
-            .with_host(WorkflowHost {
-                identity,
-                create,
-                create_resolver: Some(create_resolver),
-                deliver,
-                mcp: Relay::configured().map(Arc::new),
-                callback: Some(Arc::new(CloudWorkflowCallback)),
-                reader,
-                instance_ref: instance_ref.to_owned(),
-                cwd: workspace.to_string_lossy().into_owned(),
-                reads: std::sync::OnceLock::new(),
-            }),
-    ))
+    let application = WorkflowApplication::open_with_jobs(database, jobs)?
+        .with_legacy_jobs(legacy_owner)
+        .with_host(WorkflowHost {
+            identity,
+            create,
+            create_resolver: Some(create_resolver),
+            deliver,
+            mcp: Relay::configured().map(Arc::new),
+            callback: Some(Arc::new(CloudWorkflowCallback)),
+            reader,
+            instance_ref: instance_ref.to_owned(),
+            cwd: workspace.to_string_lossy().into_owned(),
+            reads: std::sync::OnceLock::new(),
+        });
+    Ok(Arc::new(match native_exec {
+        Some(native) => application.with_native_exec(native),
+        None => application,
+    }))
+}
+
+/// Native authorization comes from the same protected owner and runtime config
+/// used by process automations. A workflow cannot choose a separate process pool.
+pub(super) fn open_native_exec(
+    config: Option<herder::workflows::native_policy::NativeExecConfig>,
+    runtime: Option<&herder::application::process_bindings::ProcessRuntimeConfig>,
+    owner: &Arc<OwnerPolicy>,
+    authority: &Arc<ScopedAuthority>,
+    identity: &ConnectionIdentity,
+) -> io::Result<Option<Arc<herder::workflows::native_exec::NativeExec>>> {
+    let Some(config) = config.filter(|c| c.enabled) else {
+        return Ok(None);
+    };
+    let runtime = runtime.ok_or_else(|| {
+        io::Error::other("exec_not_authorized: shared process runtime is not configured")
+    })?;
+    herder::process::isolation::trusted_executable(&runtime.worker).map_err(|_| {
+        io::Error::other(
+            "exec_not_authorized: process worker is not a trusted unprivileged executable",
+        )
+    })?;
+    let path = std::env::var_os("HERDER_PROCESS_CONFIG")
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::other("exec_not_authorized: missing trusted process configuration")
+        })?;
+    // The existing loader supplies the shared config. Native execution additionally
+    // requires its file and ancestors to satisfy the protected-profile boundary.
+    if path.canonicalize()? != path {
+        return Err(io::Error::other(
+            "exec_not_authorized: process config is not canonical",
+        ));
+    }
+    let uid = unsafe { libc::geteuid() };
+    for (index, ancestor) in path.ancestors().enumerate() {
+        let m = fs::symlink_metadata(ancestor)?;
+        if (m.uid() != uid && m.uid() != 0) || m.mode() & 0o022 != 0 || (index > 0 && !m.is_dir()) {
+            return Err(io::Error::other(
+                "exec_not_authorized: untrusted process configuration path",
+            ));
+        }
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > 65_536
+    {
+        return Err(io::Error::other(
+            "exec_not_authorized: process configuration must be a private regular file",
+        ));
+    }
+    let parsed: herder::application::process_bindings::ProcessRuntimeConfig =
+        serde_json::from_reader(file).map_err(io::Error::other)?;
+    if serde_json::to_value(&parsed).map_err(io::Error::other)?
+        != serde_json::to_value(runtime).map_err(io::Error::other)?
+    {
+        return Err(io::Error::other(
+            "exec_not_authorized: process configuration changed during admission",
+        ));
+    }
+    let private = vec![
+        owner
+            .db
+            .parent()
+            .ok_or_else(|| io::Error::other("missing authority directory"))?
+            .to_path_buf(),
+        path,
+    ];
+    let authority = Arc::clone(authority);
+    let policy = herder::workflows::native_policy::NativeExecPolicy::new(
+        config,
+        &owner.principal.0,
+        &owner.instance.node.0,
+        &owner.instance.instance_id,
+        &owner.generation,
+        runtime,
+        private,
+    )
+    .map_err(io::Error::other)?
+    .with_authority_check(Arc::new(move || authority.read_snapshot().is_ok()));
+    let store = herder::process::ExecutionStore::open(&runtime.execution_root, &runtime.node_ref)?;
+    Ok(Some(Arc::new(
+        herder::workflows::native_exec::NativeExec::new(
+            store,
+            runtime.worker.clone(),
+            policy,
+            identity.clone(),
+            owner.instance.instance_id.clone(),
+        ),
+    )))
 }
 
 struct CodexWorkflowReader {
@@ -1457,6 +1556,13 @@ fn build_owner(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
+    let native_exec = open_native_exec(
+        opened.owner.native_exec.clone(),
+        config.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
         instance.clone(),
@@ -1594,6 +1700,7 @@ fn build_owner(
         }),
         &instance.instance_id,
         &workspace,
+        native_exec,
     )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {

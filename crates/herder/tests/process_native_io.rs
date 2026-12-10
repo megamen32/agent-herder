@@ -1,0 +1,706 @@
+#![cfg(target_os = "linux")]
+
+use herder::process::{
+    CompletionReason, ExecutionLimits, ExecutionSnapshot, ExecutionStore, StartRequest,
+    WorkerBackend, unix_millis,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Fixture {
+    directory: tempfile::TempDir,
+    store: ExecutionStore,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            ExecutionStore::open(directory.path().join("executions"), "native-io-test").unwrap();
+        Self { directory, store }
+    }
+
+    fn request(&self, key: &str, argv: Vec<&str>, stdin: &str, cap: u64) -> StartRequest {
+        // Deserializing here makes the initial RED an observable missing API,
+        // rather than a test coupled to a new implementation's internals.
+        serde_json::from_value(json!({
+            "principal_ref": "native-io-owner", "session_ref": "workflow:isolated-run",
+            "request_key": key, "argv": argv, "cwd": self.directory.path(),
+            "deadline_unix_ms": unix_millis().unwrap() + 10_000, "stop_grace_ms": 100,
+            "io": {
+                "stdin": stdin, "env": {"VISIBLE": "значение"}, "max_output_bytes": cap,
+                "expected_uid": unsafe { libc::geteuid() },
+                "expected_gid": unsafe { libc::getegid() },
+                "isolation": null, "spec_hash": "a".repeat(64)
+            }
+        }))
+        .expect("native process request accepts explicit bounded IO")
+    }
+
+    fn start(&self, request: StartRequest) -> String {
+        let record = self.store.prepare_start(request).unwrap();
+        self.store
+            .launch_prepared_with_backend(
+                &record.execution_ref,
+                Path::new(env!("CARGO_BIN_EXE_herder_process_worker")),
+                WorkerBackend::Direct,
+            )
+            .unwrap();
+        record.execution_ref
+    }
+
+    fn isolated_request(&self, key: &str, argv: Vec<&str>) -> StartRequest {
+        let workspace = self.directory.path().join(key);
+        fs::create_dir(&workspace).unwrap();
+        let bubblewrap = self.directory.path().join(format!("{key}-bwrap"));
+        fs::copy("/usr/bin/bwrap", &bubblewrap).unwrap();
+        let mut request = self.request(key, argv, "", 65536);
+        request.cwd = workspace.clone();
+        request.io.as_mut().unwrap().isolation =
+            Some(herder::process::isolation::ProcessIsolation {
+                bubblewrap,
+                read_only: vec![],
+                read_write: vec![workspace],
+                deny_network: false,
+            });
+        request
+    }
+
+    fn complete(&self, execution: &str) -> ExecutionSnapshot {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let snapshot = self.store.reconcile(execution).unwrap();
+            if snapshot.record.receipt.is_some() && !snapshot.worker_lock_held {
+                return snapshot;
+            }
+            if Instant::now() >= deadline {
+                let logs = fs::read_to_string(
+                    self.store
+                        .execution_directory(execution)
+                        .unwrap()
+                        .join("supervisor.log"),
+                )
+                .unwrap_or_default();
+                panic!("native process did not finish: {snapshot:?}\nworker log: {logs}");
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn logs(&self, execution: &str) -> (Vec<u8>, Vec<u8>) {
+        let directory = self.store.execution_directory(execution).unwrap();
+        (
+            fs::read(directory.join("stdout.log")).unwrap(),
+            fs::read(directory.join("stderr.log")).unwrap(),
+        )
+    }
+}
+
+#[test]
+fn native_io_delivers_unicode_stdin_and_captures_exact_stdout() {
+    let f = Fixture::new();
+    let input = "Привет, мир 🌍\nspaces; $(not-a-shell)\n";
+    let execution = f.start(f.request("stdin", vec!["/bin/cat"], input, 65536));
+    let result = f.complete(&execution);
+    assert_eq!(result.record.receipt.unwrap().exit_code, Some(0));
+    assert_eq!(f.logs(&execution), (input.as_bytes().to_vec(), Vec::new()));
+}
+
+#[test]
+fn native_io_argv_does_not_invoke_an_implicit_shell() {
+    let f = Fixture::new();
+    let literal = "two words; $(touch unexpected) * $VISIBLE";
+    let execution = f.start(f.request("argv", vec!["/usr/bin/printf", "%s", literal], "", 65536));
+    let result = f.complete(&execution);
+    assert_eq!(result.record.receipt.unwrap().exit_code, Some(0));
+    assert_eq!(f.logs(&execution).0, literal.as_bytes());
+    assert!(!f.directory.path().join("unexpected").exists());
+}
+
+#[test]
+fn native_io_clears_the_supervisor_environment() {
+    let f = Fixture::new();
+    let execution = f.start(f.request("environment", vec!["/usr/bin/env"], "", 65536));
+    f.complete(&execution);
+    assert_eq!(f.logs(&execution).0, "VISIBLE=значение\n".as_bytes());
+}
+
+#[test]
+fn native_io_preserves_nonzero_exit_and_separate_stderr() {
+    let f = Fixture::new();
+    let execution = f.start(f.request(
+        "nonzero",
+        vec!["/bin/sh", "-c", "printf out; printf err >&2; exit 23"],
+        "",
+        65536,
+    ));
+    let result = f.complete(&execution);
+    let receipt = result.record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::Exited);
+    assert_eq!(receipt.exit_code, Some(23));
+    assert_eq!(f.logs(&execution), (b"out".to_vec(), b"err".to_vec()));
+}
+
+#[test]
+fn native_io_simultaneous_binary_streams_are_drained_and_bounded() {
+    let f = Fixture::new();
+    let execution = f.start(f.request(
+        "flood",
+        vec![
+            "/bin/sh",
+            "-c",
+            "/usr/bin/head -c 200000 /dev/zero & /usr/bin/head -c 200000 /dev/zero >&2 & wait",
+        ],
+        "",
+        4096,
+    ));
+    let result = f.complete(&execution);
+    let receipt = result.record.receipt.unwrap();
+    assert_eq!(receipt.exit_code, Some(0));
+    let (stdout, stderr) = f.logs(&execution);
+    assert_eq!(stdout.len() + stderr.len(), 4096);
+    let value: Value = serde_json::to_value(receipt).unwrap();
+    assert_eq!(value["io_result"]["stdout_bytes"], 200000);
+    assert_eq!(value["io_result"]["stderr_bytes"], 200000);
+    assert_eq!(value["io_result"]["truncated"], true);
+}
+
+#[test]
+fn native_io_reopen_and_repeated_launch_preserve_one_effect() {
+    let f = Fixture::new();
+    let request = f.request(
+        "effect",
+        vec!["/bin/sh", "-c", "printf x >> marker; printf done"],
+        "",
+        65536,
+    );
+    let execution = f.start(request.clone());
+    f.complete(&execution);
+    let reopened = ExecutionStore::from_existing_root(f.store.root()).unwrap();
+    assert_eq!(
+        reopened.prepare_start(request).unwrap().execution_ref,
+        execution
+    );
+    reopened
+        .launch_prepared_with_backend(
+            &execution,
+            Path::new(env!("CARGO_BIN_EXE_herder_process_worker")),
+            WorkerBackend::Direct,
+        )
+        .unwrap();
+    assert_eq!(fs::read(f.directory.path().join("marker")).unwrap(), b"x");
+    assert_eq!(f.logs(&execution).0, b"done");
+}
+
+#[test]
+fn native_io_missing_program_is_a_launch_failure_without_exit_code() {
+    let f = Fixture::new();
+    let execution = f.start(f.request("missing", vec!["/does/not/exist/native-exec"], "", 65536));
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::LaunchFailed);
+    assert_eq!(receipt.exit_code, None);
+    assert!(receipt.tree_complete);
+}
+
+#[test]
+fn native_io_sandbox_missing_program_is_launch_failure() {
+    let f = Fixture::new();
+    let request = f.isolated_request("sandbox-missing", vec!["/does/not/exist/native-exec"]);
+    let execution = f.start(request);
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::LaunchFailed);
+    assert_eq!(receipt.exit_code, None);
+    assert!(receipt.tree_complete);
+}
+
+#[test]
+fn native_io_sandbox_legitimate_exit_127_remains_a_program_result() {
+    let f = Fixture::new();
+    let request = f.isolated_request(
+        "sandbox-exit127",
+        vec!["/bin/sh", "-c", "printf payload; exit 127"],
+    );
+    let execution = f.start(request);
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::Exited);
+    assert_eq!(receipt.exit_code, Some(127));
+    assert_eq!(f.logs(&execution).0, b"payload");
+    assert!(receipt.tree_complete);
+}
+
+#[test]
+fn native_io_sandbox_missing_interpreter_is_launch_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let mut request = f.isolated_request("sandbox-interpreter", vec!["./script"]);
+    let script = request.cwd.join("script");
+    fs::write(&script, "#!/does/not/exist/interpreter\nignored\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    request.io.as_mut().unwrap().stdin = "sensitive input".into();
+    let execution = f.start(request);
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::LaunchFailed);
+    assert_eq!(receipt.exit_code, None);
+    assert!(receipt.tree_complete);
+}
+
+#[test]
+fn native_io_sandbox_signal_is_distinct_from_legitimate_exit_137() {
+    let f = Fixture::new();
+    for (key, script, expected_exit, expected_signal) in [
+        ("sandbox-exit137", "exit 137", Some(137), None),
+        (
+            "sandbox-sigkill",
+            "kill -KILL $$",
+            None,
+            Some(libc::SIGKILL),
+        ),
+    ] {
+        let request = f.isolated_request(key, vec!["/bin/sh", "-c", script]);
+        let execution = f.start(request);
+        let receipt = f.complete(&execution).record.receipt.unwrap();
+        assert_eq!(receipt.reason, CompletionReason::Exited);
+        assert_eq!(receipt.exit_code, expected_exit, "{key}");
+        assert_eq!(receipt.signal, expected_signal, "{key}");
+        assert!(receipt.tree_complete);
+    }
+}
+
+#[test]
+fn native_io_sandbox_probe_requires_positive_exec_acknowledgement() {
+    let f = Fixture::new();
+    let request = f.isolated_request("sandbox-probe", vec!["/usr/bin/true"]);
+    let isolation = request.io.unwrap().isolation.unwrap();
+    // A configured launcher that simply exits zero cannot prove that the
+    // required namespaces and inner exec succeeded, regardless of its version.
+    fs::copy("/usr/bin/true", &isolation.bubblewrap).unwrap();
+    assert!(herder::process::isolation::available(&isolation).is_err());
+}
+
+#[test]
+fn native_io_sandbox_lost_helper_after_effect_requires_reconciliation_without_replay() {
+    let f = Fixture::new();
+    let request = f.isolated_request(
+        "sandbox-lost-helper",
+        vec!["/bin/sh", "-c", "printf x >> marker; sleep 20"],
+    );
+    let workspace = request.cwd.clone();
+    let execution = f.start(request.clone());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "owned sandbox helper never became observable"
+        );
+        if workspace.join("marker").exists() {
+            let record = f.store.status(&execution).unwrap().record;
+            let helper = record.observed_members.into_iter().find(|identity| {
+                fs::read(format!("/proc/{}/cmdline", identity.pid)).is_ok_and(|bytes| {
+                    bytes.split(|byte| *byte == 0).next() == Some(b"/herder-process-launch")
+                })
+            });
+            if let Some(helper) = helper {
+                // Inject loss through this execution's recorded birth identity
+                // and pidfd. PID1 correctly rejects a guest's kill($PPID).
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, helper.pid, 0) as i32 };
+                assert!(fd >= 0, "could not pin owned helper for fault injection");
+                assert_eq!(
+                    herder::process::capture_process(helper.pid, f.store.node_ref()).unwrap(),
+                    helper
+                );
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd,
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                unsafe { libc::close(fd) };
+                assert_eq!(result, 0);
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::ObservationLost);
+    assert_eq!(receipt.exit_code, None);
+    assert_eq!(receipt.signal, None);
+    assert!(receipt.tree_complete);
+    assert_eq!(fs::read(workspace.join("marker")).unwrap(), b"x");
+    let reopened = ExecutionStore::from_existing_root(f.store.root()).unwrap();
+    assert_eq!(
+        reopened.prepare_start(request).unwrap().execution_ref,
+        execution
+    );
+    reopened
+        .launch_prepared_with_backend(
+            &execution,
+            Path::new(env!("CARGO_BIN_EXE_herder_process_worker")),
+            WorkerBackend::Direct,
+        )
+        .unwrap();
+    assert_eq!(fs::read(workspace.join("marker")).unwrap(), b"x");
+}
+
+#[test]
+fn native_io_sandbox_helper_is_private_namespace_init_without_a_stealable_status_fd() {
+    let f = Fixture::new();
+    let request = f.isolated_request(
+        "sandbox-helper-isolation",
+        vec![
+            "/bin/sh", "-c",
+            "test \"$PPID\" = 1 || exit 78; for fd in /proc/1/fd/*; do readlink \"$fd\" 2>/dev/null && exit 79; done; for fd in /proc/self/fd/[3-9]*; do target=$(readlink \"$fd\") || continue; case \"$target\" in socket:*) exit 80;; esac; done; printf isolated",
+        ],
+    );
+    let execution = f.start(request);
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::Exited);
+    assert_eq!(receipt.exit_code, Some(0));
+    assert_eq!(f.logs(&execution).0, b"isolated");
+}
+
+#[test]
+fn native_io_sandbox_cancellation_and_timeout_keep_the_stop_reason_without_a_helper_receipt() {
+    let f = Fixture::new();
+    for (key, cancel, expected) in [
+        ("sandbox-timeout", false, CompletionReason::TimedOut),
+        ("sandbox-cancel", true, CompletionReason::Cancelled),
+    ] {
+        let mut request = f.isolated_request(
+            key,
+            vec![
+                "/bin/sh",
+                "-c",
+                "printf started > marker; setsid /bin/sleep 20 & /bin/sleep 20",
+            ],
+        );
+        let marker = request.cwd.join("marker");
+        if !cancel {
+            request.deadline_unix_ms = Some(unix_millis().unwrap() + 1000);
+        }
+        let execution = f.start(request);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "isolated target never started");
+            thread::sleep(Duration::from_millis(10));
+        }
+        if cancel {
+            f.store.cancel(&execution).unwrap();
+        }
+        let receipt = f.complete(&execution).record.receipt.unwrap();
+        assert_eq!(receipt.reason, expected);
+        assert!(receipt.tree_complete);
+        assert!(!receipt.process_may_be_running);
+        // The helper was part of the stopped tree. Its missing receipt must
+        // not turn a verified cancellation into uncertainty or wrapper exit.
+        assert_eq!(receipt.exit_code, None);
+    }
+}
+
+#[test]
+fn native_io_rejects_mismatched_execution_identity_before_command_effect() {
+    let f = Fixture::new();
+    let mut value = serde_json::to_value(f.request(
+        "identity",
+        vec!["/bin/sh", "-c", "touch marker"],
+        "",
+        65536,
+    ))
+    .unwrap();
+    value["io"]["expected_uid"] = json!(unsafe { libc::geteuid() } + 1);
+    let request: StartRequest = serde_json::from_value(value).unwrap();
+    match f.store.prepare_start(request) {
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied),
+        Ok(record) => {
+            f.store
+                .launch_prepared_with_backend(
+                    &record.execution_ref,
+                    Path::new(env!("CARGO_BIN_EXE_herder_process_worker")),
+                    WorkerBackend::Direct,
+                )
+                .unwrap();
+            assert_eq!(
+                f.complete(&record.execution_ref)
+                    .record
+                    .receipt
+                    .unwrap()
+                    .reason,
+                CompletionReason::LaunchFailed
+            );
+        }
+    }
+    assert!(!f.directory.path().join("marker").exists());
+}
+
+#[test]
+fn native_io_input_artifact_is_private_bounded_and_not_rewritten_into_records() {
+    let f = Fixture::new();
+    let input = "private-input-sentinel".repeat(10_000);
+    let request = f.request("input-artifact", vec!["/bin/cat"], &input, 32);
+    let record = f.store.prepare_start(request.clone()).unwrap();
+    let directory = f.store.execution_directory(&record.execution_ref).unwrap();
+    let persisted = fs::read_to_string(directory.join("record.json")).unwrap();
+    assert!(!persisted.contains("private-input-sentinel"));
+    assert!(!persisted.contains("значение"));
+    assert!(persisted.len() < 5000);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        fs::metadata(directory.join("input.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let mut changed = request.clone();
+    changed.io.as_mut().unwrap().stdin.push('x');
+    assert_eq!(
+        f.store.prepare_start(changed).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        f.store.prepare_start(request).unwrap().payload_hash,
+        record.payload_hash
+    );
+    f.store
+        .try_cancel_unlaunched(&record.execution_ref)
+        .unwrap();
+    assert!(!directory.join("input.json").exists());
+}
+
+#[test]
+fn native_io_invalid_utf8_obeys_the_returned_byte_budget() {
+    let f = Fixture::new();
+    let execution = f.start(f.request(
+        "binary",
+        vec![
+            "/bin/sh",
+            "-c",
+            "printf '\\377\\377\\377\\377'; printf '\\376\\376' >&2",
+        ],
+        "",
+        6,
+    ));
+    f.complete(&execution);
+    let output = f.store.read_output(&execution).unwrap();
+    assert!(output.stdout.len() + output.stderr.len() <= 6);
+    assert_eq!(output.stats.stdout_bytes, 4);
+    assert_eq!(output.stats.stderr_bytes, 2);
+    assert!(output.stats.truncated);
+    assert!(output.stdout.contains('\u{fffd}'));
+}
+
+#[test]
+fn native_io_capacity_is_durable_and_includes_legacy_executions() {
+    let f = Fixture::new();
+    let limits = ExecutionLimits {
+        per_scope: 1,
+        per_principal: 2,
+        total: 3,
+    };
+    let first = f.request("first", vec!["/bin/true"], "", 64);
+    let record = f
+        .store
+        .prepare_start_limited(first.clone(), limits)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .prepare_start_limited(first, limits)
+            .unwrap()
+            .execution_ref,
+        record.execution_ref
+    );
+    let reopened = ExecutionStore::from_existing_root(f.store.root()).unwrap();
+    assert_eq!(
+        reopened
+            .prepare_start_limited(f.request("second", vec!["/bin/true"], "", 64), limits)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    reopened
+        .try_cancel_unlaunched(&record.execution_ref)
+        .unwrap();
+    let mut legacy = f.request("legacy", vec!["/bin/true"], "", 64);
+    legacy.io = None;
+    let record = reopened.prepare_start(legacy).unwrap();
+    assert_eq!(
+        reopened
+            .prepare_start_limited(f.request("second", vec!["/bin/true"], "", 64), limits)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    reopened
+        .try_cancel_unlaunched(&record.execution_ref)
+        .unwrap();
+    assert!(
+        reopened
+            .prepare_start_limited(f.request("second", vec!["/bin/true"], "", 64), limits)
+            .is_ok()
+    );
+}
+
+#[test]
+fn native_io_timeout_and_cancel_finish_owned_descendants() {
+    let f = Fixture::new();
+    for (key, cancel, expected) in [
+        ("timeout", false, CompletionReason::TimedOut),
+        ("cancel", true, CompletionReason::Cancelled),
+    ] {
+        let mut request = f.request(
+            key,
+            vec!["/bin/sh", "-c", "setsid /bin/sleep 20 & /bin/sleep 20"],
+            "",
+            64,
+        );
+        if !cancel {
+            request.deadline_unix_ms = Some(unix_millis().unwrap() + 200);
+        }
+        let execution = f.start(request);
+        if cancel {
+            f.store.cancel(&execution).unwrap();
+        }
+        let receipt = f.complete(&execution).record.receipt.unwrap();
+        assert_eq!(receipt.reason, expected);
+        assert!(receipt.tree_complete);
+        assert!(!receipt.process_may_be_running);
+    }
+}
+
+#[test]
+fn native_io_has_no_new_privileges_and_large_stdin_cannot_block_output() {
+    let f = Fixture::new();
+    let input = "x".repeat(1024 * 1024);
+    let execution = f.start(f.request(
+        "pipes",
+        vec![
+            "/bin/sh",
+            "-c",
+            "grep '^NoNewPrivs:' /proc/self/status; head -c 100000 /dev/zero; cat >/dev/null",
+        ],
+        &input,
+        128,
+    ));
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.exit_code, Some(0));
+    assert!(String::from_utf8_lossy(&f.logs(&execution).0).starts_with("NoNewPrivs:\t1\n"));
+    assert!(receipt.io_result.unwrap().stdout_bytes > 100000);
+}
+
+#[test]
+fn native_io_control_character_stdin_below_limit_survives_private_storage() {
+    let f = Fixture::new();
+    let input = "\0".repeat(400_000);
+    let execution = f.start(f.request("control-input", vec!["/usr/bin/wc", "-c"], &input, 64));
+    let receipt = f.complete(&execution).record.receipt.unwrap();
+    assert_eq!(receipt.reason, CompletionReason::Exited);
+    assert_eq!(receipt.exit_code, Some(0));
+    assert_eq!(f.logs(&execution).0, b"400000\n");
+}
+
+#[test]
+fn native_io_uncertain_start_never_replays_and_keeps_capacity_reserved() {
+    let f = Fixture::new();
+    let limits = ExecutionLimits {
+        per_scope: 1,
+        per_principal: 1,
+        total: 1,
+    };
+    let request = f.request(
+        "uncertain",
+        vec!["/bin/sh", "-c", "printf x >> marker"],
+        "",
+        64,
+    );
+    let record = f.store.prepare_start_limited(request, limits).unwrap();
+    let directory = f.store.execution_directory(&record.execution_ref).unwrap();
+    // Simulate the durable pre-spawn boundary with a lost supervisor. Neither a
+    // missing PID nor a missing completion receipt can prove no effect occurred.
+    let mut value = serde_json::to_value(record.clone()).unwrap();
+    value["state"] = json!("starting");
+    fs::write(
+        directory.join("record.json"),
+        serde_json::to_vec(&value).unwrap(),
+    )
+    .unwrap();
+    fs::write(f.directory.path().join("marker"), b"x").unwrap();
+    let reopened = ExecutionStore::from_existing_root(f.store.root()).unwrap();
+    let snapshot = reopened
+        .launch_prepared_with_backend(
+            &record.execution_ref,
+            Path::new(env!("CARGO_BIN_EXE_herder_process_worker")),
+            WorkerBackend::Direct,
+        )
+        .unwrap();
+    assert_eq!(
+        snapshot.observation,
+        herder::process::ExecutionObservation::Unknown
+    );
+    assert_eq!(fs::read(f.directory.path().join("marker")).unwrap(), b"x");
+    assert_eq!(
+        reopened
+            .prepare_start_limited(f.request("another", vec!["/bin/true"], "", 64), limits)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn native_io_interrupted_prepare_without_launch_evidence_does_not_consume_capacity() {
+    let f = Fixture::new();
+    let abandoned = f
+        .store
+        .prepare_start(f.request("abandoned", vec!["/bin/true"], "input", 64))
+        .unwrap();
+    let directory = f
+        .store
+        .execution_directory(&abandoned.execution_ref)
+        .unwrap();
+    // The durable directory/input artifact can precede the record commit. A
+    // worker cannot admit any command without that committed execution record.
+    fs::remove_file(directory.join("record.json")).unwrap();
+    let limits = ExecutionLimits {
+        per_scope: 1,
+        per_principal: 1,
+        total: 1,
+    };
+    assert!(
+        f.store
+            .prepare_start_limited(f.request("unrelated", vec!["/bin/true"], "", 64), limits)
+            .is_ok()
+    );
+}
+
+#[test]
+fn native_io_completed_output_missing_or_short_requires_reconciliation() {
+    let f = Fixture::new();
+    for (key, remove) in [("missing-output", true), ("short-output", false)] {
+        let execution = f.start(f.request(key, vec!["/usr/bin/printf", "four"], "", 64));
+        f.complete(&execution);
+        assert_eq!(f.store.read_output(&execution).unwrap().stdout, "four");
+        let path = f
+            .store
+            .execution_directory(&execution)
+            .unwrap()
+            .join("stdout.log");
+        if remove {
+            fs::remove_file(path).unwrap();
+        } else {
+            fs::write(path, b"f").unwrap();
+        }
+        assert_eq!(
+            f.store.read_output(&execution).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+}

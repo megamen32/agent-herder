@@ -1,0 +1,111 @@
+#![cfg(target_os = "linux")]
+use herder::process::isolation::{self, ProcessIsolation};
+use std::{collections::BTreeMap, fs};
+
+fn policy(workspace: &std::path::Path) -> ProcessIsolation {
+    let bubblewrap = workspace.join("trusted-bwrap");
+    fs::copy("/usr/bin/bwrap", &bubblewrap).unwrap();
+    ProcessIsolation {
+        bubblewrap,
+        read_only: vec![],
+        read_write: vec![workspace.into()],
+        deny_network: false,
+    }
+}
+
+#[test]
+fn native_isolation_hides_unmounted_owner_state_and_keeps_literal_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let secret = temp.path().join("other-owner-state");
+    fs::write(&secret, "private-canary").unwrap();
+    let isolation = policy(&work);
+    isolation::available(&isolation).expect("test environment supplies filesystem namespaces");
+    let env = BTreeMap::from([("VISIBLE".into(), "значение".into())]);
+    let mut command = isolation::command(
+        &["/bin/cat".into(), secret.to_string_lossy().into()],
+        &work,
+        &isolation,
+        &env,
+    )
+    .unwrap();
+    let output = command.output().unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-canary"));
+    let literal = "spaces; $(touch forbidden) * русский";
+    let output = isolation::command(
+        &["/usr/bin/printf".into(), "%s".into(), literal.into()],
+        &work,
+        &isolation,
+        &env,
+    )
+    .unwrap()
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, literal.as_bytes());
+    assert!(!work.join("forbidden").exists());
+}
+
+#[test]
+fn native_isolation_never_passes_guest_loader_env_to_bubblewrap() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = BTreeMap::from([("LD_PRELOAD".into(), "/untrusted.so".into())]);
+    let command = isolation::command(
+        &["/usr/bin/true".into()],
+        temp.path(),
+        &policy(temp.path()),
+        &env,
+    )
+    .unwrap();
+    assert!(
+        !command
+            .get_envs()
+            .any(|(name, value)| name == "LD_PRELOAD" && value.is_some())
+    );
+    let args: Vec<_> = command
+        .get_args()
+        .map(|x| x.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.windows(3)
+            .any(|x| x == ["--setenv", "LD_PRELOAD", "/untrusted.so"])
+    );
+}
+
+#[test]
+fn native_isolation_missing_sandbox_is_an_error_without_a_host_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut isolation = policy(temp.path());
+    isolation.bubblewrap = temp.path().join("does-not-exist");
+    assert!(isolation::available(&isolation).is_err());
+    assert!(
+        isolation::command(
+            &[
+                "/usr/bin/touch".into(),
+                temp.path().join("effect").to_string_lossy().into()
+            ],
+            temp.path(),
+            &isolation,
+            &BTreeMap::new()
+        )
+        .is_err()
+    );
+    assert!(!temp.path().join("effect").exists());
+}
+
+#[test]
+fn native_isolation_rejects_a_replaceable_launcher_in_a_writable_parent() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let shared = temp.path().join("shared");
+    fs::create_dir(&shared).unwrap();
+    let isolation = policy(&shared);
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(isolation::available(&isolation).is_err());
+}

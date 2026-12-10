@@ -1,0 +1,188 @@
+# Native workflow processes
+
+`exec()` runs a local program through Herder's existing Rust process runtime.
+It does not create an AI session, call a model, contact GPTAdmin, or fall back to
+an agent. Use `mcp()` for external tools and `ask()` / `agent()` for model work.
+The first version supports local execution on Linux; the workflow stays on its
+own owner node.
+
+```typescript
+export default async function main(args: { worktree: string }) {
+  const [git, tests] = await Promise.all([
+    exec({ argv: ["git", "diff", "--check"], cwd: args.worktree }),
+    exec({
+      argv: ["cargo", "test", "--locked", "--manifest-path", "crates/herder/Cargo.toml"],
+      cwd: args.worktree,
+      timeoutMs: 1800000,
+      maxOutputBytes: 65536,
+    }),
+  ]);
+  if (tests.exitCode !== 0) throw new Error(tests.stderr);
+  return { git, tests };
+}
+```
+
+The TypeScript declarations are available through `workflow_get("example.api")`.
+The existing `workflow_save`, `workflow_run`, `workflow_status` and
+`workflow_cancel` tools are the public interface; there is no separate public
+exec MCP tool. Native workflows can run without a `WorkflowHost` or an AI
+session binding when the trusted owner launcher supplies a native executor.
+
+## Arguments and results
+
+`argv` is a nonempty array. Arguments pass directly to the operating system;
+spaces, wildcard characters, `$()` and semicolons are ordinary argument bytes.
+A shell runs only when it is explicitly named in `argv`. `cwd` defaults to the
+configured workspace. `stdin` supplies UTF-8 bytes and then closes the pipe.
+`env` can override only names allowed by the trusted profile. Herder's ambient
+environment and provider tokens are not passed to the command.
+
+The result contains `executionId`, `exitCode`, `signal`, `stdout`, `stderr`,
+`durationMs`, `timedOut`, `cancelled`, `truncated`, `stdoutBytes` and
+`stderrBytes`. Nonzero exit codes resolve normally. Both output streams are
+drained concurrently, including after the retained output cap is reached.
+Counters measure original bytes; retained strings use UTF-8 replacement for
+invalid sequences and stay within the combined byte cap. A workflow decides
+whether to return output, inspect the exit code, or throw an error.
+
+Authorization, invalid configuration, spawn and reconciliation failures reject
+with an `Error` carrying a stable `code` and, when available, `executionId`.
+These are different from a program that starts and exits unsuccessfully.
+
+| Code | Meaning |
+| --- | --- |
+| `exec_not_authorized` | Missing capability, wrong owner, revoked authority or changed policy generation |
+| `exec_invalid_arguments` | Invalid `argv`, environment, stdin or requested limit |
+| `exec_invalid_cwd` | Workspace is outside the configured canonical roots |
+| `exec_isolation_unavailable` | Required process isolation cannot be established |
+| `exec_spawn_failed` | Supervisor or program could not be started |
+| `exec_resource_exhausted` | Existing runtime capacity is unavailable; workflow calls wait for a slot |
+| `exec_reconcile_required` | Original outcome cannot be proven; automatic repetition is forbidden |
+| `exec_idempotency_conflict` | Parameters changed under an existing execution identity |
+
+## Trusted configuration and isolation
+
+The capability is disabled by default. It is enabled in the protected owner
+profile's `native_exec` configuration, together with the existing
+`ProcessRuntimeConfig`. A workflow author cannot enable it with TypeScript,
+workflow arguments or a request metadata claim. The runtime's principal grant,
+owner node, owner instance and authority generation must agree.
+
+```json
+{
+  "enabled": true,
+  "uid": 1000,
+  "gid": 1000,
+  "allowed_cwds": ["/home/example/dev-workspace"],
+  "default_cwd": "/home/example/dev-workspace",
+  "env": {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+  "allowed_env": [],
+  "isolation": {
+    "kind": "bubblewrap",
+    "executable": "/usr/bin/bwrap",
+    "read_only": [],
+    "network": false
+  }
+}
+```
+
+Use paths that exist on the selected node. The exact launcher field and existing
+runtime path are shown in the owner profile schema. Native commands use the
+service's assigned, nonroot UID/GID; mismatched identities are rejected, and no
+automatic privilege change takes place. Workspace roots must be canonical
+absolute paths. Parent traversal, symlink escape and overlaps with private
+owner/runtime state are rejected.
+Custom mount roots beneath `/proc`, `/sys` or `/dev` are rejected. Those virtual
+filesystems belong to the isolation boundary and cannot be supplied as ordinary
+workspace or read-only mounts.
+
+`bubblewrap` reuses Herder's isolation helper and fails closed if the sandbox is
+unavailable. The trusted configuration also supports
+`{"kind":"trusted_user"}` for explicitly trusted code under the assigned OS
+account. That mode is **not a filesystem sandbox**: `argv` and `cwd` checks do
+not prevent a program from reading other files accessible to that OS account.
+Use a distinct service account or the required sandbox for untrusted authors.
+
+The capability does not introduce secret storage. Do not put credentials in
+workflow source or arguments, which are already part of the workflow definition
+and replay inputs. Use only an existing explicitly authorized credential
+mechanism when one is required. Native input values are kept in the existing
+private process store, not copied into pending-call snapshots or diagnostics.
+Commands control their own output, so a command that prints a credential will
+include that value in its bounded result.
+
+For sandboxed execution, the same Rust process-worker binary has an internal
+spawn-and-wait mode inside the sandbox. Its private receipt distinguishes a
+failed program start from a legitimate nonzero exit and preserves the actual
+termination signal. The outer existing worker retains the process store,
+absolute deadline and cancellation authority; the inner helper cannot access
+those control files. This is an internal execution detail, not a public MCP
+operation or an additional process manager.
+
+## Limits
+
+| Setting | Default |
+| --- | ---: |
+| Command timeout | 120 seconds |
+| Maximum requested timeout | 60 minutes |
+| Combined retained stdout and stderr | 64 KiB |
+| stdin | 1 MiB |
+| Concurrent executions per workflow | 4 |
+| Concurrent executions per owner | 8 |
+| Concurrent executions in the shared process store | 32 |
+
+Trusted configuration controls the limits. A workflow may request a smaller
+timeout or output cap; it cannot exceed the configured maximum. Reservations
+are checked against the existing execution store, including other active
+process-runtime users. A full slot limit leaves the workflow suspended. There
+is no AI session allocated while it waits.
+
+## Durable execution and cancellation
+
+An execution is bound to the authenticated principal, owner instance, workflow
+run, journal position, canonical parameter hash and trusted policy generation.
+The workflow persists a sanitized pending snapshot before process preparation.
+The process runtime persists preparation before its detached supervisor starts
+the program. The supervisor owns the process tree and saves an immutable
+completion receipt. It can survive a restart of the workflow-server process.
+A service-manager restart that kills the entire parent service control group
+requires the existing private worker-unit launch mode; creating a separate
+session with `setsid` alone does not protect a worker from that operation. If
+the supervisor itself is lost, Herder reconciles the durable evidence and never
+blindly repeats the command.
+
+New native-enabled runs also persist the completion order of all built-in
+workflow operations before allowing their JavaScript continuations to run.
+Replay releases saved promises in that order. This keeps step identities stable
+for nested `Promise.all` branches, including branches that combine `exec()` with
+timers, MCP calls or AI operations. Legacy journals keep their original format
+and behavior. Native execution does not invoke any of those other mechanisms
+unless the workflow calls them explicitly.
+
+On recovery, a completed receipt supplies the original result. A live worker is
+observed. Only a provably unlaunched prepared execution can start. Once launch
+has become uncertain, disappearance of a PID is insufficient evidence to repeat
+the command. Herder returns `exec_reconcile_required` when it cannot establish
+the result. This is not a universal exactly-once guarantee for external effects.
+
+The absolute deadline is saved once. Restarting the server or reconnecting a
+client does not extend it. `workflow_cancel` stops new process steps and asks
+the existing worker to terminate its owned tree, escalating within its bounded
+grace period. The workflow remains `cancelling` until termination is confirmed;
+it does not report successful cancellation merely because a signal was sent.
+An unconfirmed or unauthorized stop remains visible for reconciliation.
+
+The same cleanup runs when a workflow returns or throws while another native
+operation is still active, including `Promise.race` and a rejected
+`Promise.all`. Herder saves the intended result, keeps the workflow in
+`cancelling` while it confirms process-tree termination, then publishes the
+original completion or failure. That finalization intent survives restart. An
+explicit `workflow_cancel` during this cleanup takes precedence and yields
+`cancelled`.
+
+`workflow_status` includes `run.executions`, with the execution ID, state,
+start time, elapsed time, timeout and byte counters. Reading that compact
+process status does not read process log files. The journal stores receipt
+references, and loads bounded output only when the workflow replays a completed
+`exec()` result. Process time and resource-slot waiting are separate from the
+TypeScript guest's CPU budget.

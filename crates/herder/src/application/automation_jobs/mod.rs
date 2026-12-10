@@ -92,7 +92,7 @@ impl JobRegistry {
         let (_guard, mut store) = registry.load()?;
         let mut changed = false;
         for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
-            if job.state == JobState::Queued && durable_queue(job) {
+            if matches!(job.state, JobState::Queued | JobState::Cancelling) && durable_queue(job) {
                 continue;
             }
             let owner = registry.owner_file(&job.id)?;
@@ -301,10 +301,19 @@ impl JobRegistry {
     }
 
     pub fn cancel(&self, id: &str) -> io::Result<Option<JobRecord>> {
-        self.update(id, |job| {
-            if !job.state.terminal() {
+        self.update_allow_interrupted(id, |job| {
+            if !job.state.terminal() || job.state == JobState::Interrupted {
                 job.state = JobState::Cancelling;
                 job.status_message = Some("cancellation requested".into());
+                // An explicit STOP takes precedence over a workflow that is
+                // draining native children before publishing its own outcome.
+                if let Some(metadata) = job
+                    .metadata
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    metadata.remove("native_finalization");
+                }
             }
         })
     }
@@ -385,7 +394,15 @@ impl JobRegistry {
             .open(&temporary)?;
         std::io::Write::write_all(&mut file, &bytes)?;
         file.sync_all()?;
-        fs::rename(temporary, &self.path)
+        fs::rename(temporary, &self.path)?;
+        // Persist the replacement directory entry as well as the file contents.
+        // A saved workflow settlement must precede its guest continuation even
+        // when the node, rather than only the owner process, loses power.
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
     }
 }
 
@@ -543,5 +560,62 @@ mod tests {
             JobState::Completed
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn native_exec_durable_cancellation_requires_process_receipt_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "native-stop", None).unwrap();
+        registry.cancel(&job.id).unwrap();
+        drop(registry);
+        let reopened = JobRegistry::open_with_queued(&path, |job| job.kind == "workflow").unwrap();
+        assert_eq!(
+            reopened.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling,
+            "a durable process supervisor must confirm tree completion before cancellation is terminal"
+        );
+    }
+
+    #[test]
+    fn native_exec_terminal_intent_survives_restart_but_explicit_cancel_wins() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry
+            .start("workflow", "native-finishing", None)
+            .unwrap();
+        registry
+            .update(&job.id, |job| {
+                job.state = JobState::Cancelling;
+                job.metadata = Some(serde_json::json!({"native_exec_protocol":1,
+                "native_finalization":{"state":"completed","result":"winner"}}));
+            })
+            .unwrap();
+        drop(registry);
+        let registry = JobRegistry::open_with_queued(&path, |job| {
+            job.metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata["native_exec_protocol"] == 1)
+        })
+        .unwrap();
+        let saved = registry.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Cancelling);
+        assert_eq!(
+            saved.metadata.as_ref().unwrap()["native_finalization"]["result"],
+            "winner"
+        );
+        let stopped = registry.cancel(&job.id).unwrap().unwrap();
+        assert_eq!(stopped.state, JobState::Cancelling);
+        assert!(
+            stopped
+                .metadata
+                .as_ref()
+                .unwrap()
+                .get("native_finalization")
+                .is_none(),
+            "an explicit STOP must override automatic finalization's result"
+        );
     }
 }

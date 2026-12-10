@@ -119,6 +119,7 @@ impl Fixture {
     fn prepare(&self, key: &str, argv: Vec<String>) -> ExecutionRecord {
         self.store
             .prepare_start(StartRequest {
+                io: None,
                 principal_ref: "alice".into(),
                 session_ref: "session-a".into(),
                 request_key: key.into(),
@@ -173,6 +174,7 @@ impl Fixture {
             .execution_directory(&record.execution_ref)
             .unwrap();
         CompletionReceipt {
+            io_result: None,
             execution_ref: record.execution_ref.clone(),
             node_ref: record.node_ref.clone(),
             reason: if complete {
