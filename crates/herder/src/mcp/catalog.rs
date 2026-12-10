@@ -1849,6 +1849,11 @@ pub enum Workflow {
         #[serde(default)]
         rerun: Vec<String>,
     },
+    Artifact {
+        instance_ref: Option<String>,
+        run_id: String,
+        id: String,
+    },
     Cancel {
         instance_ref: Option<String>,
         run_id: String,

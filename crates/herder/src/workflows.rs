@@ -296,6 +296,8 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //     const results = await Promise.all(tasks.map(task => task()));
 //   Keep the factory order stable because replay identifies calls by their order.
 // - log(), phase(), and report() entries are read from run.metadata.events; status exposes last_report.
+// - artifact(id, content, options) attaches markdown or JSON to run.result.artifacts; large content
+//   is kept in the run directory. workflow artifact returns the complete content.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
 //   times. CPU execution has no default limit; optionally set limits.cpuMs on workflow_run
@@ -791,7 +793,7 @@ interface StepFacade {
   ask: typeof ask; agent: typeof agent; mcp: typeof mcp; deliver: typeof deliver;
   callback: typeof callback; sleep: typeof sleep; wait: typeof wait; git: typeof git;
   herder: typeof herder; log: typeof log; phase: typeof phase; now: typeof now;
-  step: typeof step;
+  report: typeof report; artifact: typeof artifact; step: typeof step;
 }
 interface StepOptions { deps: unknown; }
 /** Journal a named, dependency-addressed unit of work. Calls in its body must use the scoped facade. */
@@ -1138,6 +1140,7 @@ pub struct WorkflowApplication {
     aborts: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     slots: Arc<Mutex<ModelSlots>>,
     resource_transport: Option<Arc<dyn WorkflowResourceTransport>>,
+    run_directory: PathBuf,
     #[cfg(target_os = "linux")]
     isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
@@ -1915,6 +1918,110 @@ pub struct WorkflowHost {
 }
 
 impl WorkflowApplication {
+    const INLINE_ARTIFACT_BYTES: usize = 64 * 1024;
+
+    fn store_artifact(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
+        let id = call.args["id"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || "._-".contains(character)
+                    })
+            })
+            .ok_or_else(|| {
+                "artifact id must use only letters, numbers, '.', '_' or '-'".to_owned()
+            })?;
+        let options = &call.args["options"];
+        let title = options["title"]
+            .as_str()
+            .filter(|title| !title.trim().is_empty())
+            .ok_or_else(|| "artifact title is required".to_owned())?;
+        let kind = options["kind"]
+            .as_str()
+            .filter(|kind| matches!(*kind, "markdown" | "json"))
+            .ok_or_else(|| "artifact kind must be markdown or json".to_owned())?;
+        let content = call.args["content"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                serde_json::to_string_pretty(&call.args["content"])
+                    .unwrap_or_else(|_| call.args["content"].to_string())
+            });
+        let bytes = content.len();
+        let mut artifact = json!({
+            "id":id,
+            "title":title,
+            "description":options.get("description").cloned().unwrap_or(Value::Null),
+            "kind":kind,
+            "bytes":bytes,
+            "primary":options["primary"].as_bool().unwrap_or(false),
+        });
+        if bytes > Self::INLINE_ARTIFACT_BYTES {
+            let directory = self.run_directory.join(run_id);
+            fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            let path = directory.join(format!(
+                "{id}.{}",
+                if kind == "json" { "json" } else { "md" }
+            ));
+            let temporary = path.with_extension("tmp");
+            fs::write(&temporary, content.as_bytes()).map_err(|error| error.to_string())?;
+            fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
+            artifact["path"] = json!(path);
+        } else {
+            artifact["content"] = json!(content);
+        }
+        self.jobs
+            .update(run_id, |job| {
+                let result = job.result.get_or_insert_with(|| json!({}));
+                if !result.is_object() {
+                    *result = json!({});
+                }
+                result["artifacts"][id] = artifact.clone();
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                metadata["artifacts"][id] = artifact.clone();
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(artifact)
+    }
+
+    fn artifact_content(&self, run_id: &str, id: &str) -> Result<Value, &'static str> {
+        let job = self
+            .jobs
+            .get(run_id)
+            .map_err(|_| "workflow_store_unavailable")?
+            .ok_or("workflow_run_not_found")?;
+        let artifact = job
+            .result
+            .as_ref()
+            .and_then(|result| result["artifacts"].get(id))
+            .or_else(|| {
+                job.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata["artifacts"].get(id))
+            })
+            .ok_or("workflow_artifact_not_found")?;
+        let content = artifact["content"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                artifact["path"]
+                    .as_str()
+                    .and_then(|path| fs::read_to_string(path).ok())
+            })
+            .ok_or("workflow_artifact_unavailable")?;
+        Ok(json!({"artifact": {
+            "id":id,
+            "title":artifact["title"],
+            "description":artifact["description"],
+            "kind":artifact["kind"],
+            "bytes":artifact["bytes"],
+            "primary":artifact["primary"],
+            "content":content,
+        }}))
+    }
+
     pub async fn call_jobs(
         &self,
         identity: &ConnectionIdentity,
@@ -1988,6 +2095,7 @@ impl WorkflowApplication {
             aborts: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
             resource_transport: None,
+            run_directory: database.with_extension("workflow-runs"),
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
@@ -2041,6 +2149,7 @@ impl WorkflowApplication {
             aborts: Arc::clone(&self.aborts),
             slots: Arc::clone(&self.slots),
             resource_transport: self.resource_transport.clone(),
+            run_directory: self.run_directory.clone(),
             #[cfg(target_os = "linux")]
             isolated_repair: self.isolated_repair.clone(),
         })
@@ -3205,6 +3314,23 @@ impl WorkflowApplication {
             .and_then(|job| job.result)
             .and_then(|result| result.get("dispatch").cloned())
             .unwrap_or_else(|| json!({}));
+        let artifacts = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| {
+                job.result
+                    .as_ref()
+                    .and_then(|result| result.get("artifacts"))
+                    .or_else(|| {
+                        job.metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.get("artifacts"))
+                    })
+                    .cloned()
+            })
+            .unwrap_or_else(|| json!({}));
         if let Some((call_key, message_id)) = completion_cursor {
             dispatch[call_key]["last_message_id"] = json!(message_id);
         }
@@ -3222,6 +3348,7 @@ impl WorkflowApplication {
             "dispatch": dispatch,
             "events": events,
             "args": args,
+            "artifacts": artifacts,
         });
         let result = match suspended {
             Some((pending, due_at)) => {
@@ -3237,6 +3364,7 @@ impl WorkflowApplication {
                     "due_at": due_at,
                     "dispatch": dispatch,
                     "cpu_ms": cpu_ms,
+                    "artifacts": artifacts,
                 })
             }
             None => Value::Null,
@@ -3424,7 +3552,15 @@ impl WorkflowApplication {
                         None,
                         completion_cursor,
                     );
-                    self.record(&id, JobState::Completed, None, Some(value), metadata);
+                    let result = if metadata["artifacts"]
+                        .as_object()
+                        .is_some_and(|artifacts| !artifacts.is_empty())
+                    {
+                        json!({"value":value,"artifacts":metadata["artifacts"]})
+                    } else {
+                        value
+                    };
+                    self.record(&id, JobState::Completed, None, Some(result), metadata);
                     return;
                 }
                 StepResult::Failed(error) => {
@@ -3500,6 +3636,25 @@ impl WorkflowApplication {
                                         issued_rev: 0,
                                     },
                                 );
+                                changed = true;
+                            }
+                            "artifact" => {
+                                let outcome = self.store_artifact(&id, call);
+                                let value = match outcome {
+                                    Ok(_) => JournalValue::Ok {
+                                        ok: true,
+                                        value: Value::Null,
+                                        rev: 0,
+                                        issued_rev: 0,
+                                    },
+                                    Err(error) => JournalValue::Err {
+                                        ok: false,
+                                        error,
+                                        rev: 0,
+                                        issued_rev: 0,
+                                    },
+                                };
+                                stamp_journal(&mut journal, call, value);
                                 changed = true;
                             }
                             "mcp" | "deliver" | "callback" | "git" | "herder" => {
@@ -6026,13 +6181,25 @@ impl ApplicationPort for WorkflowApplication {
                     Ok(Some(job)) => {
                         let waits = job.metadata.as_ref().and_then(|m| m.get("armed_waits")).cloned().unwrap_or_else(|| json!([]));
                         let report = job.metadata.as_ref().and_then(|m| m["events"].as_array()).map(|events| last_report(events)).unwrap_or(Value::Null);
+                        let artifacts = job.result.as_ref().and_then(|result| result["artifacts"].as_object())
+                            .or_else(|| job.metadata.as_ref().and_then(|metadata| metadata["artifacts"].as_object()))
+                            .map(|artifacts| artifacts.values().map(|artifact| json!({
+                                "id":artifact["id"], "title":artifact["title"], "bytes":artifact["bytes"], "primary":artifact["primary"]
+                            })).collect::<Vec<_>>()).unwrap_or_default();
                         let mut run = json!(job);
                         run["armed_waits"] = waits;
                         run["last_report"] = report;
+                        run["artifacts"] = json!(artifacts);
                         CallToolResult::structured(json!({"run": run}))
                     }
                     Ok(None) => Self::error("workflow_run_not_found"),
                     Err(_) => Self::error("workflow_store_unavailable"),
+                }),
+                catalog::Request::Workflow(catalog::Workflow::Artifact {
+                    run_id, id, ..
+                }) => Some(match self.artifact_content(&run_id, &id) {
+                    Ok(artifact) => CallToolResult::structured(artifact),
+                    Err(code) => Self::error(code),
                 }),
                 catalog::Request::Workflow(catalog::Workflow::Resume {
                     run_id,
@@ -6770,6 +6937,88 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("use s.ask()"), "{error}");
+    }
+
+    #[test]
+    fn artifact_helper_suspends_through_run_step() {
+        let StepResult::Suspended(calls) = run_step(
+            r##"async function main() { await artifact("report", "# Ready", {title:"Report", kind:"markdown", primary:true}); }"##,
+            &Journal::new(),
+            &Value::Null,
+        ) else {
+            panic!("artifact must be a durable call");
+        };
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].kind, "artifact");
+        assert_eq!(calls[0].args["id"], "report");
+    }
+
+    #[tokio::test]
+    async fn workflow_artifacts_are_listed_read_and_spilled_when_large() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "artifact-test", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Running;
+                job.result = Some(json!({}));
+            })
+            .unwrap();
+        let small = PendingCall {
+            key: "0:artifact".into(),
+            kind: "artifact".into(),
+            args: json!({"id":"summary","content":"# Ready","options":{"title":"Summary","kind":"markdown","primary":true}}),
+            issued_rev: 0,
+        };
+        application.store_artifact(&job.id, &small).unwrap();
+        let large_content = "x".repeat(WorkflowApplication::INLINE_ARTIFACT_BYTES + 1);
+        let large = PendingCall {
+            key: "1:artifact".into(),
+            kind: "artifact".into(),
+            args: json!({"id":"details","content":large_content,"options":{"title":"Details","description":"full","kind":"markdown"}}),
+            issued_rev: 0,
+        };
+        let descriptor = application.store_artifact(&job.id, &large).unwrap();
+        assert!(
+            descriptor["path"]
+                .as_str()
+                .is_some_and(|path| Path::new(path).is_file())
+        );
+
+        let status = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Status {
+                    instance_ref: None,
+                    run_id: job.id.clone(),
+                }),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(status["run"]["artifacts"].as_array().unwrap().len(), 2);
+        let fetched = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Artifact {
+                    instance_ref: None,
+                    run_id: job.id,
+                    id: "details".into(),
+                }),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(
+            fetched["artifact"]["content"].as_str().unwrap().len(),
+            WorkflowApplication::INLINE_ARTIFACT_BYTES + 1
+        );
     }
 
     #[test]
