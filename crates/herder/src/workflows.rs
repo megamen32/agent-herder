@@ -320,7 +320,20 @@ struct WorkflowFile {
     #[serde(default)]
     state_deletions: std::collections::BTreeSet<String>,
     #[serde(default)]
+    state_receipts: BTreeMap<String, WorkflowStateView>,
+    #[serde(default)]
+    deleted_workflow_revisions: BTreeMap<String, u64>,
+    #[serde(default)]
     automation_revisions: BTreeMap<String, u64>,
+}
+
+fn check_state_lifetime(file: &WorkflowFile, workflow: &str, revision: Option<u64>) -> io::Result<()> {
+    if let Some(revision) = revision
+        && file.deleted_workflow_revisions.get(workflow).is_some_and(|deleted| revision <= *deleted)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow lifetime changed"));
+    }
+    Ok(())
 }
 
 /// Durable workflow source storage. The file is replaced atomically so a
@@ -469,14 +482,12 @@ impl WorkflowRepository {
             ));
         }
         let removed = file.workflows.remove(index);
+        file.deleted_workflow_revisions.insert(name.to_owned(), removed.revision);
         for automation in file.automations.iter().filter(|item| item.workflow == name) {
             file.automation_revisions.insert(automation.automation_ref.clone(), automation.revision);
         }
         file.automations.retain(|item| item.workflow != name);
-        file.state.retain(|item| {
-            item.workflow != name || (!item.key.starts_with("__http_cookie/")
-                && !item.metadata.as_ref().is_some_and(|metadata| metadata.get("httpOrigin").is_some()))
-        });
+        file.state.retain(|item| item.workflow != name);
         self.write(&file)?;
         Ok(removed)
     }
@@ -563,6 +574,14 @@ impl WorkflowRepository {
         last_writer_run: Option<&str>,
         writer_key: &str,
     ) -> io::Result<WorkflowStateView> {
+        self.set_state_for_revision(workflow, key, value, secret, metadata, expected_revision, last_writer_run, writer_key, None, true)
+    }
+
+    fn set_state_for_revision(
+        &self, workflow: &str, key: &str, value: Value, secret: bool,
+        metadata: Option<Value>, expected_revision: Option<u64>, last_writer_run: Option<&str>,
+        writer_key: &str, definition_revision: Option<u64>, record_receipt: bool,
+    ) -> io::Result<WorkflowStateView> {
         validate_state_key(workflow, key)?;
         if let Some(origin) = metadata.as_ref().and_then(|metadata| metadata.get("httpOrigin")) {
             let valid = origin.as_str().and_then(|text| reqwest::Url::parse(text).ok().map(|url| (text, url)))
@@ -574,6 +593,9 @@ impl WorkflowRepository {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
+        let receipt = serde_json::to_string(&(workflow, key, writer_key)).map_err(invalid_data)?;
+        if record_receipt && let Some(result) = file.state_receipts.get(&receipt) { return Ok(result.clone()); }
+        check_state_lifetime(&file, workflow, definition_revision)?;
         if key.starts_with("__http_cookie/") {
             let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
             if !Self::is_builtin_name(workflow)
@@ -629,6 +651,7 @@ impl WorkflowRepository {
             file.state.push(next.clone());
         }
         file.state_revisions.insert(state_identity, next.revision);
+        if record_receipt { file.state_receipts.insert(receipt, next.view()); }
         self.write(&file)?;
         Ok(next.view())
     }
@@ -643,12 +666,17 @@ impl WorkflowRepository {
     }
 
     fn delete_state_with_receipt(&self, workflow: &str, key: &str, revision: u64, receipt: Option<&str>) -> io::Result<Option<WorkflowStateView>> {
+        self.delete_state_for_revision(workflow, key, revision, receipt, None)
+    }
+
+    fn delete_state_for_revision(&self, workflow: &str, key: &str, revision: u64, receipt: Option<&str>, definition_revision: Option<u64>) -> io::Result<Option<WorkflowStateView>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         if receipt.is_some_and(|receipt| file.state_deletions.contains(receipt)) {
             return Ok(None);
         }
+        check_state_lifetime(&file, workflow, definition_revision)?;
         let index = file
             .state
             .iter()
@@ -4698,6 +4726,9 @@ impl WorkflowApplication {
 
     fn execute_state(&self, run_id: &str, call: &PendingCall) -> Result<Value, String> {
         let workflow = self.workflow_for_run(run_id)?;
+        let definition_revision = self.jobs.get(run_id).map_err(|_| "workflow store unavailable".to_owned())?
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| metadata["definition_revision"].as_u64()).unwrap_or(0);
         let key = || {
             call.args["key"]
                 .as_str()
@@ -4730,7 +4761,7 @@ impl WorkflowApplication {
                     Some(value) => Some(value.as_u64().ok_or_else(|| "expectedRevision must be a non-negative integer".to_owned())?),
                 };
                 self.workflows
-                    .set_state(
+                    .set_state_for_revision(
                         &workflow,
                         key()?,
                         value,
@@ -4739,6 +4770,8 @@ impl WorkflowApplication {
                         revision,
                         Some(run_id),
                         &format!("{run_id}:{}", call.key),
+                        Some(definition_revision),
+                        true,
                     )
                     .and_then(|state| serde_json::to_value(state).map_err(invalid_data))
                     .map_err(|error| error.to_string())
@@ -4748,7 +4781,7 @@ impl WorkflowApplication {
                     .as_u64()
                     .ok_or_else(|| "workflow state revision is required".to_owned())?;
                 self.workflows
-                    .delete_state_with_receipt(&workflow, key()?, revision, Some(&format!("{run_id}:{}", call.key)))
+                    .delete_state_for_revision(&workflow, key()?, revision, Some(&format!("{run_id}:{}", call.key)), Some(definition_revision))
                     .map(|_| Value::Null)
                     .map_err(|error| error.to_string())
             }
@@ -7568,6 +7601,7 @@ impl ApplicationPort for WorkflowApplication {
                     request_key,
                     ..
                 }) => {
+                    let record_receipt = request_key.is_some();
                     let writer_key = request_key.unwrap_or_else(|| {
                         format!(
                             "api:{}",
@@ -7578,7 +7612,7 @@ impl ApplicationPort for WorkflowApplication {
                             )
                         )
                     });
-                    match self.workflows.set_state(
+                    match self.workflows.set_state_for_revision(
                         &name,
                         &key,
                         value,
@@ -7587,6 +7621,8 @@ impl ApplicationPort for WorkflowApplication {
                         revision,
                         None,
                         &writer_key,
+                        None,
+                        record_receipt,
                     ) {
                         Ok(state) => Some(CallToolResult::structured(json!({"state":state}))),
                         Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
@@ -8605,6 +8641,33 @@ mod tests {
         let next = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
         assert!(next.revision > first.revision);
         assert!(repo.delete("sample", first.revision).is_err());
+    }
+    #[test]
+    fn state_receipt_survives_later_write_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        let repo = WorkflowRepository::open(&path).unwrap();
+        let first = repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
+        repo.set_state("sample", "cursor", json!(2), false, None, None, None, "request-2").unwrap();
+        let repo = WorkflowRepository::open(&path).unwrap();
+        let replay = repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
+        assert_eq!(replay, first);
+        assert_eq!(repo.state_value("sample", "cursor").unwrap(), Some(json!(2)));
+    }
+    #[test]
+    fn recreated_workflow_does_not_inherit_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let first = repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
+        repo.set_state("sample", "cursor", json!(1), false, None, None, None, "request-1").unwrap();
+        repo.delete("sample", first.revision).unwrap();
+        repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
+        assert!(repo.list_state("sample").unwrap().is_empty());
+        repo.set_state("sample", "cursor", json!(2), false, None, None, None, "replacement").unwrap();
+        assert!(repo.set_state_for_revision("sample", "cursor", json!(3), false, None, None, Some("old"), "old-write", Some(first.revision), true).is_err());
+        let current = repo.list_state("sample").unwrap()[0].revision;
+        assert!(repo.delete_state_for_revision("sample", "cursor", current, Some("old-delete"), Some(first.revision)).is_err());
+        assert_eq!(repo.state_value("sample", "cursor").unwrap(), Some(json!(2)));
     }
 
     #[tokio::test]
