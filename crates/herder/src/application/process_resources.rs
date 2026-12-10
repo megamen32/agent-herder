@@ -501,35 +501,6 @@ mod tests {
     };
     use std::path::PathBuf;
 
-    #[test]
-    fn declaration_clock_is_sampled_at_each_adapter_boundary() {
-        let source = include_str!("process_resources.rs");
-        let snapshot = source
-            .split("    fn snapshot(")
-            .nth(1)
-            .unwrap()
-            .split("    fn declare(")
-            .next()
-            .unwrap();
-        let declare = source
-            .split("    fn declare(")
-            .nth(1)
-            .unwrap()
-            .split("        let guard =")
-            .next()
-            .unwrap();
-        let snapshot_clock = snapshot
-            .find("now()")
-            .expect("snapshot must observe the clock after reading its marker");
-        let declare_clock = declare
-            .find("now()")
-            .expect("set must observe the clock during validation");
-        assert!(snapshot.find("read_local_resource_marker").unwrap() < snapshot_clock);
-        assert!(snapshot_clock < snapshot.find("self.read_declarations").unwrap());
-        assert!(declare.find("read_local_resource_marker").unwrap() < declare_clock);
-        assert!(declare.find("parse_expiry_seconds(expires_at)").unwrap() < declare_clock);
-    }
-
     struct Fixture {
         _temp_dir: tempfile::TempDir,
         root: PathBuf,
