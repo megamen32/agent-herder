@@ -276,6 +276,7 @@ pub(super) fn build_with_reason(
         legacy_workflow_owner: false,
         callback_mode: None,
         callback_control: None,
+        callback_events: None,
         adapter_available,
         autopilot: None,
         harness,

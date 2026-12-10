@@ -17,6 +17,27 @@ pub(super) struct ObservedTurn {
     pub failure: Option<String>,
 }
 
+fn observed_native_turn(
+    turn: herder::application::scoped_stop::NativeTurn,
+) -> Option<ObservedTurn> {
+    use herder::application::scoped_stop::wait_automation::NativeTurnStatus;
+    let status = match turn.status {
+        NativeTurnStatus::Completed => "completed",
+        NativeTurnStatus::Failed => "failed",
+        NativeTurnStatus::Interrupted | NativeTurnStatus::Cancelled => "stopped",
+        NativeTurnStatus::Running => return None,
+    };
+    Some(ObservedTurn {
+        enrolled_turn: turn.turn_id.clone(),
+        turn_id: turn.turn_id,
+        status: status.into(),
+        title: None,
+        last_assistant: turn.last_assistant.map(|text| excerpt(&text, 600)),
+        cause: None,
+        failure: turn.failure,
+    })
+}
+
 impl BoundOwner {
     /// Whether the process that owns the child's turn still runs it. Another
     /// app-server process reads a running turn from its rollout as interrupted,
@@ -43,27 +64,16 @@ impl BoundOwner {
         &self,
         target: &SessionAddress,
         session: &SessionRef,
+        enrolled_turn: Option<&str>,
     ) -> Result<Vec<ObservedTurn>, &'static str> {
         let Some(control) = &self.callback_control else {
-            use herder::application::scoped_stop::wait_automation::NativeTurnStatus;
-            let Some(turn) = self.source.callback_turn(&self.identity, session)? else {
+            let Some(turn) = self
+                .source
+                .callback_turn(&self.identity, session, enrolled_turn)?
+            else {
                 return Ok(Vec::new());
             };
-            let status = match turn.status {
-                NativeTurnStatus::Completed => "completed",
-                NativeTurnStatus::Failed => "failed",
-                NativeTurnStatus::Interrupted | NativeTurnStatus::Cancelled => "stopped",
-                NativeTurnStatus::Running => return Ok(Vec::new()),
-            };
-            return Ok(vec![ObservedTurn {
-                enrolled_turn: turn.turn_id.clone(),
-                turn_id: turn.turn_id,
-                status: status.into(),
-                title: None,
-                last_assistant: None,
-                cause: None,
-                failure: None,
-            }]);
+            return Ok(observed_native_turn(turn).into_iter().collect());
         };
         if target.instance != self.instance {
             return Err("child_instance_mismatch");
@@ -198,6 +208,21 @@ pub(super) fn terminal_turns(thread: &Value, retries: &HashSet<String>) -> Vec<O
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_opencode_answer_reaches_the_observed_turn() {
+        use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
+        let answer = "x".repeat(700);
+        let observed = observed_native_turn(NativeTurn {
+            turn_id: "user-message".into(),
+            status: NativeTurnStatus::Completed,
+            last_assistant: Some(answer),
+            failure: None,
+        })
+        .unwrap();
+        assert!(observed.last_assistant.as_ref().unwrap().chars().count() <= 600);
+        assert!(observed.last_assistant.as_ref().unwrap().ends_with('…'));
+    }
 
     #[test]
     fn cloud_retry_chain_keeps_one_notice_and_the_enrolled_success() {

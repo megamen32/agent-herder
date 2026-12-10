@@ -411,22 +411,137 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
     ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
         let reader = self.reader.clone();
         let target = target.clone();
-        let session =
-            thread_block_on(async move { reader.get_session(&target, "herder-owner-turn").await })
-                .map_err(|error| ReadError(error.0))?;
-        Ok(session
-            .time
-            .busy
-            .map(|_| herder::application::scoped_stop::NativeTurn {
-                turn_id: "opencode-active".into(),
-                status: herder::application::scoped_stop::NativeTurnStatus::Running,
-            }))
+        let (session, messages) = thread_block_on(async move {
+            let session = reader.get_session(&target, "herder-owner-turn").await?;
+            let messages = reader.workflow_turn_messages(&target).await?;
+            Ok::<_, ReadError>((session, messages))
+        })?;
+        Ok(opencode_native_turn(
+            &messages.messages,
+            session.time.busy.is_some(),
+            None,
+        ))
     }
+
+    fn observed_turn(
+        &self,
+        target: &SessionAddress,
+        turn_id: &str,
+    ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let reader = self.reader.clone();
+        let target = target.clone();
+        let enrolled_turn = turn_id.to_owned();
+        let (session, messages) = thread_block_on(async move {
+            let session = reader
+                .get_session(&target, "herder-owner-observed-turn")
+                .await?;
+            let messages = reader
+                .workflow_messages_through(&target, Some(&enrolled_turn))
+                .await?;
+            Ok::<_, ReadError>((session, messages))
+        })?;
+        Ok(opencode_native_turn(
+            &messages.messages,
+            session.time.busy.is_some(),
+            Some(turn_id),
+        ))
+    }
+}
+
+fn opencode_native_turn(
+    messages: &[herder::adapters::opencode::read::OpenCodeMessage],
+    busy: bool,
+    enrolled_turn: Option<&str>,
+) -> Option<herder::application::scoped_stop::NativeTurn> {
+    use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
+
+    let user = messages
+        .iter()
+        .filter(|message| {
+            message.role == "user" && enrolled_turn.is_none_or(|turn_id| message.id == turn_id)
+        })
+        .max_by(|a, b| {
+            a.created
+                .total_cmp(&b.created)
+                .then_with(|| a.id.cmp(&b.id))
+        })?;
+    let next_user = messages
+        .iter()
+        .filter(|message| message.role == "user" && message.created > user.created)
+        .map(|message| message.created)
+        .min_by(f64::total_cmp);
+    let belongs_to_turn = |message: &&herder::adapters::opencode::read::OpenCodeMessage| {
+        message.created >= user.created
+            && match message.parent_id.as_deref() {
+                Some(parent) => parent == user.id,
+                None => next_user.is_none_or(|created| message.created < created),
+            }
+    };
+    let turn = messages.iter().filter(belongs_to_turn);
+    let assistant = turn
+        .clone()
+        .filter(|message| message.role == "assistant")
+        .max_by(|a, b| {
+            a.created
+                .total_cmp(&b.created)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    let terminal = assistant.filter(|message| {
+        (message.phase == Some("stop") || (message.completed.is_some() && message.error.is_some()))
+            && !turn.clone().any(|message| message.running_tool)
+    });
+    let status = match terminal {
+        Some(message) if message.error.is_some() => NativeTurnStatus::Failed,
+        Some(_) => NativeTurnStatus::Completed,
+        None if busy => NativeTurnStatus::Running,
+        None => return None,
+    };
+    let failure = terminal
+        .and_then(|message| message.error.as_ref())
+        .map(opencode_failure);
+    Some(NativeTurn {
+        turn_id: user.id.clone(),
+        status,
+        last_assistant: terminal
+            .map(|message| message.text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
+        failure,
+    })
+}
+
+fn opencode_failure(error: &serde_json::Value) -> String {
+    let details = herder::application::provider_failure::describe(error);
+    let code = details["class"].as_str().unwrap_or("failed");
+    let message = details["message"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .unwrap_or("failed");
+    format!("FAILED ({code}): {message}")
 }
 
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
+    fn read_message_snapshot(
+        &mut self,
+        target: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let messages = thread_block_on(async move {
+            let first = reader.reader.snapshot_messages(&target).await?;
+            if first != reader.reader.snapshot_messages(&target).await? {
+                return Err(ReadError("session changed during message snapshot".into()));
+            }
+            Ok(first)
+        })
+        .map_err(|_| ())?;
+        messages
+            .into_iter()
+            .map(|message| serde_json::to_value(message).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
+    }
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
@@ -574,6 +689,7 @@ mod workflow_reader_tests {
     ) -> OpenCodeMessage {
         OpenCodeMessage {
             id: id.into(),
+            parent_id: None,
             role: role.into(),
             text: text.into(),
             created,
@@ -632,6 +748,36 @@ mod workflow_reader_tests {
     }
 
     #[test]
+    fn callback_turn_uses_the_enrolled_user_message_id() {
+        let mut messages = vec![
+            message("assistant", "assistant", "failed", 2.0, None),
+            message("enrolled-user", "user", "work", 1.0, None),
+            message("queued-user", "user", "next", 3.0, None),
+            message("queued-tool", "assistant", "working", 4.0, None),
+        ];
+        messages[0].completed = Some(2.0);
+        messages[0].error = Some(json!({
+            "type": "unrecognized_provider",
+            "message":"provider rejected the request"
+        }));
+        messages[0].parent_id = Some("enrolled-user".into());
+        messages[3].parent_id = Some("queued-user".into());
+        messages[3].running_tool = true;
+
+        let turn = opencode_native_turn(&messages, false, Some("enrolled-user")).unwrap();
+        assert_eq!(turn.turn_id, "enrolled-user");
+        assert_eq!(
+            turn.status,
+            herder::application::scoped_stop::NativeTurnStatus::Failed
+        );
+        assert_eq!(turn.last_assistant.as_deref(), Some("failed"));
+        assert_eq!(
+            turn.failure.as_deref(),
+            Some("FAILED (unrecognized_provider): provider rejected the request")
+        );
+    }
+
+    #[test]
     fn maps_read_failures_to_workflow_observations() {
         for (error, expected) in [
             (
@@ -644,6 +790,25 @@ mod workflow_reader_tests {
             assert_eq!(observation.read_error, Some(expected));
             assert!(!observation.terminal_turn);
         }
+    }
+
+    #[test]
+    fn workflow_error_keeps_http_status_for_retry_classification() {
+        let mut failed = message("failed", "assistant", "", 2.0, None);
+        failed.completed = Some(2.0);
+        failed.error = Some(json!({"type":"provider.internal","status":503}));
+        let observation = opencode_observation(
+            Ok(OpenCodeSessionMessages {
+                session_id: "ses_fixture".into(),
+                previous: None,
+                next: None,
+                messages: vec![message("user", "user", "work", 1.0, None), failed],
+            }),
+            Some("user"),
+            None,
+        );
+
+        assert!(observation.outcome.unwrap_err().contains("503"));
     }
 }
 
@@ -859,7 +1024,24 @@ impl ApplicationPort for OwnerApp {
             if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
                 return Some(self.status(identity, session_ref).await);
             }
-            let request = request.into_owner_read();
+            let mut request = request.into_owner_read();
+            if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
+                &mut request
+            {
+                match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
+                ) {
+                    Ok((canonical, _, _)) => *session_ref = canonical.0,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                }
+            }
             if matches!(
                 &request,
                 catalog::Request::Workflow(_) | catalog::Request::Block(_)
@@ -963,6 +1145,18 @@ impl ApplicationPort for OwnerApp {
                                 herder::domain::adapter::ReadError("transcript unavailable".into())
                             })?
                     })
+                },
+                |address| {
+                    let connection = self.interrupt.control.connection().clone();
+                    let address = address.clone();
+                    let session = thread_block_on(async move {
+                        OpenCodeSessionReader::new(connection)
+                            .get_session(&address, "herder-search-metadata")
+                            .await
+                    })?;
+                    Ok(
+                        json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}),
+                    )
                 },
             ) {
                 return Some(result);
@@ -1174,7 +1368,8 @@ pub async fn build(
             "9999-12-31T23:59:59Z".into(),
         )
         .map_err(|_| "invalid OpenCode create policy")?
-        .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone())),
+        .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()))
+        .with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
     );
     let reconciler = Arc::new(ScopedReceiptReconciler::new(
         authority.clone(),
@@ -1261,6 +1456,7 @@ pub async fn build(
     Ok(BoundOwner {
         callback_mode: Some(catalog::DeliveryMode::Queue),
         callback_control: None,
+        callback_events: Some(control.control.connection().clone()),
         adapter_available: true,
         workflow_engine: true,
         legacy_workflow_owner: false,
