@@ -674,6 +674,8 @@ pub struct BoundOwner {
     pub(super) callback_mode: Option<catalog::DeliveryMode>,
     pub(super) callback_control: Option<CallbackCodex>,
     pub adapter_available: bool,
+    pub workflow_engine: bool,
+    pub legacy_workflow_owner: bool,
     pub autopilot:
         Option<Arc<herder::application::scoped_stop::session_autopilot::SessionAutopilot>>,
     pub harness: String,
@@ -1069,6 +1071,8 @@ pub fn build_with_registry(
         }),
         callback_control: None,
         adapter_available: true,
+        workflow_engine: false,
+        legacy_workflow_owner: false,
         autopilot: None,
         session_recovery,
         server,

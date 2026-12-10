@@ -145,6 +145,7 @@ pub struct WorkflowDefinition {
 const BUILTIN_PREFIX: &str = "example.";
 
 const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow_get` with name example.api returns this text.
+// Workflow tools are served by any owner running a workflow engine. Pass instance_ref to select it.
 //
 // A workflow is TypeScript and its default export is the entry point:
 //   export default async function main(args) { /* ... */ return result; }
@@ -255,6 +256,13 @@ impl WorkflowRepository {
                 "workflow name is reserved for built-in definitions",
             ));
         }
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("workflows.lock"))?;
+        guard.lock()?;
         let mut file = self.read()?;
         if let Some(existing) = file
             .workflows
@@ -297,7 +305,7 @@ impl WorkflowRepository {
     }
 
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
-        let temporary = self.path.with_extension("tmp");
+        let temporary = self.path.with_extension("workflows.tmp");
         let mut output = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -556,8 +564,8 @@ fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
         .unwrap_or(!remote)
 }
 
-fn model_for_create(is_codex: bool, remote: bool, model: Option<&str>) -> Option<String> {
-    (is_codex || remote)
+fn model_for_create(is_codex: bool, forward_model: bool, model: Option<&str>) -> Option<String> {
+    (is_codex || forward_model)
         .then(|| model.map(str::to_owned))
         .flatten()
 }
@@ -950,6 +958,7 @@ pub struct WorkflowApplication {
     blocks: BlockRepository,
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
+    owns_legacy_jobs: bool,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
     aborts: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     slots: Arc<Mutex<ModelSlots>>,
@@ -1035,46 +1044,70 @@ fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowReadError> {
     }
 }
 
-pub fn workflow_read_error(
-    error: crate::adapters::codex::read::CodexReadError,
-) -> WorkflowReadError {
-    use crate::adapters::codex::{
-        connection::{OpenError, RpcError},
-        read::CodexReadError,
-    };
+pub fn workflow_read_error(error: impl Into<WorkflowReadError>) -> WorkflowReadError {
+    error.into()
+}
 
-    match error {
-        CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
-            WorkflowReadError::Timeout
+impl From<crate::domain::adapter::ReadError> for WorkflowReadError {
+    fn from(error: crate::domain::adapter::ReadError) -> Self {
+        match error
+            .0
+            .strip_prefix("OpenCode message history returned HTTP ")
+            .and_then(|code| code.parse::<u16>().ok())
+        {
+            Some(401 | 403) => Self::Unauthorized,
+            Some(404 | 410) => Self::SessionMissing,
+            Some(429) => Self::RateLimited,
+            Some(500..=599) => Self::ServiceUnavailable,
+            Some(_) => Self::RequestRejected,
+            None if error.0.contains("rejected the configured identity") => Self::Unauthorized,
+            None if error.0.contains("timed out") => Self::Timeout,
+            None if error.0.contains("decoding response body") => Self::InvalidResponse,
+            None => Self::ConnectionUnavailable,
         }
-        CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
-            Some(401 | 403) => WorkflowReadError::Unauthorized,
-            Some(404 | 410) => WorkflowReadError::SessionMissing,
-            Some(429) => WorkflowReadError::RateLimited,
-            Some(500..=599) => WorkflowReadError::ServiceUnavailable,
-            Some(-32600 | -32602)
-                if message.starts_with("thread not found:")
-                    || message.starts_with("thread is archived:") =>
-            {
-                WorkflowReadError::SessionMissing
+    }
+}
+
+impl From<crate::adapters::codex::read::CodexReadError> for WorkflowReadError {
+    fn from(error: crate::adapters::codex::read::CodexReadError) -> Self {
+        use crate::adapters::codex::{
+            connection::{OpenError, RpcError},
+            read::CodexReadError,
+        };
+
+        match error {
+            CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
+                WorkflowReadError::Timeout
             }
-            _ => WorkflowReadError::RequestRejected,
-        },
-        CodexReadError::Rpc(
-            RpcError::NotRunning
-            | RpcError::Process(_)
-            | RpcError::Disconnected { .. }
-            | RpcError::Read { .. }
-            | RpcError::Write { .. }
-            | RpcError::NotificationWrite { .. },
-        )
-        | CodexReadError::Open(
-            OpenError::Socket { .. }
-            | OpenError::Proxy(_)
-            | OpenError::Spawn(_)
-            | OpenError::PipeUnavailable(_),
-        ) => WorkflowReadError::ConnectionUnavailable,
-        _ => WorkflowReadError::InvalidResponse,
+            CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
+                Some(401 | 403) => WorkflowReadError::Unauthorized,
+                Some(404 | 410) => WorkflowReadError::SessionMissing,
+                Some(429) => WorkflowReadError::RateLimited,
+                Some(500..=599) => WorkflowReadError::ServiceUnavailable,
+                Some(-32600 | -32602)
+                    if message.starts_with("thread not found:")
+                        || message.starts_with("thread is archived:") =>
+                {
+                    WorkflowReadError::SessionMissing
+                }
+                _ => WorkflowReadError::RequestRejected,
+            },
+            CodexReadError::Rpc(
+                RpcError::NotRunning
+                | RpcError::Process(_)
+                | RpcError::Disconnected { .. }
+                | RpcError::Read { .. }
+                | RpcError::Write { .. }
+                | RpcError::NotificationWrite { .. },
+            )
+            | CodexReadError::Open(
+                OpenError::Socket { .. }
+                | OpenError::Proxy(_)
+                | OpenError::Spawn(_)
+                | OpenError::PipeUnavailable(_),
+            ) => WorkflowReadError::ConnectionUnavailable,
+            _ => WorkflowReadError::InvalidResponse,
+        }
     }
 }
 
@@ -1091,6 +1124,10 @@ impl Default for AskObservation {
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
+    fn harness(&self) -> &'static str {
+        "codex"
+    }
+
     fn observe(
         &self,
         native_session_id: &str,
@@ -1703,6 +1740,14 @@ pub struct WorkflowHost {
 }
 
 impl WorkflowApplication {
+    pub async fn call_jobs(
+        &self,
+        identity: &ConnectionIdentity,
+        request: catalog::Request,
+    ) -> Option<CallToolResult> {
+        self.jobs.call(identity, request).await
+    }
+
     fn child_session_title(&self, id: &str, args: &Value) -> String {
         let job = self.jobs.get(id).ok().flatten();
         let workflow = job
@@ -1735,20 +1780,30 @@ impl WorkflowApplication {
 
     /// Both the workflow engine and the owner's wait tools open this store.
     pub fn open_jobs(database: &Path) -> io::Result<JobRegistry> {
-        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), |job| {
-            signed_finding(job)
-        })
+        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), signed_finding)
+    }
+
+    pub fn read_job(database: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        JobRegistry::read_job(&Self::workflow_jobs_path(database), id)
+    }
+
+    pub fn job_owner(job: &JobRecord) -> Option<&str> {
+        job.metadata.as_ref()?.get("owner_instance_id")?.as_str()
     }
 
     pub fn open(database: &Path) -> io::Result<Self> {
+        Self::open_with_jobs(database, Arc::new(Self::open_jobs(database)?))
+    }
+
+    pub fn open_with_jobs(database: &Path, jobs: Arc<JobRegistry>) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
-        let jobs = Arc::new(Self::open_jobs(database)?);
         Ok(Self {
             workflows,
             blocks,
             jobs,
             host: None,
+            owns_legacy_jobs: true,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
             aborts: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
@@ -1780,12 +1835,28 @@ impl WorkflowApplication {
         });
     }
 
+    pub fn with_legacy_jobs(mut self, owns_legacy_jobs: bool) -> Self {
+        self.owns_legacy_jobs = owns_legacy_jobs;
+        self
+    }
+
+    fn owns_job(&self, job: &JobRecord) -> bool {
+        match Self::job_owner(job) {
+            Some(owner) => self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.instance_ref == owner),
+            None => self.owns_legacy_jobs,
+        }
+    }
+
     fn clone_for_task(&self) -> Arc<Self> {
         Arc::new(Self {
             workflows: self.workflows.clone(),
             blocks: self.blocks.clone(),
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
+            owns_legacy_jobs: self.owns_legacy_jobs,
             inflight: Arc::clone(&self.inflight),
             aborts: Arc::clone(&self.aborts),
             slots: Arc::clone(&self.slots),
@@ -1846,6 +1917,9 @@ impl WorkflowApplication {
             }
         }
         let mut metadata = json!({"args": args, "stable_ask_keys": true, "workflow_name": name, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
+        if let Some(host) = &self.host {
+            metadata["owner_instance_id"] = json!(host.instance_ref);
+        }
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
         {
@@ -1902,10 +1976,13 @@ impl WorkflowApplication {
             .map_err(|_| "coderabbit_owner_policy_mismatch")?;
         let identity =
             worktree_identity(&args["worktree"]).ok_or("coderabbit_snapshot_unavailable")?;
-        let metadata = json!({
+        let mut metadata = json!({
             "args":args, "worktree_identity":identity, "isolated_policy":policy,
             "github":{"repository_id":repo,"comment_id":comment,"delivery":delivery},
         });
+        if let Some(host) = &self.host {
+            metadata["owner_instance_id"] = json!(host.instance_ref);
+        }
         self.jobs
             .admit("workflow", request_key, None, Some(metadata), |job| {
                 let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
@@ -2059,6 +2136,7 @@ impl WorkflowApplication {
         let mut occupied = BTreeMap::<SlotKey, usize>::new();
         for dispatch in jobs
             .iter()
+            .filter(|job| self.owns_job(job))
             .filter(|job| {
                 matches!(
                     job.state,
@@ -2075,7 +2153,7 @@ impl WorkflowApplication {
                 *occupied.entry(key).or_default() += 1;
             }
         }
-        for job in &jobs {
+        for job in jobs.iter().filter(|job| self.owns_job(job)) {
             if signed_finding(job) && !job.state.terminal() {
                 self.tick_finding(job, &jobs);
                 continue;
@@ -2910,6 +2988,7 @@ impl WorkflowApplication {
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
+                "owner_instance_id",
                 "workflow_name",
                 "cpu_limit_ms",
                 "cpu_ms",
@@ -3874,7 +3953,13 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let is_codex = is_codex_dispatch(args["harness"].as_str(), remote_instance.is_some());
+        let local_opencode = remote_instance.is_none() && host.reader.harness() == "opencode";
+        let harness = if local_opencode {
+            Some("opencode")
+        } else {
+            args["harness"].as_str()
+        };
+        let is_codex = is_codex_dispatch(harness, remote_instance.is_some());
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
@@ -3887,9 +3972,7 @@ impl WorkflowApplication {
             return;
         };
         let instance = remote_instance.unwrap_or(&host.instance_ref);
-        let harness = args["harness"]
-            .as_str()
-            .unwrap_or(if is_codex { "codex" } else { "" });
+        let harness = harness.unwrap_or(if is_codex { "codex" } else { "" });
         let model = args["model"].as_str();
         let cwd = args["cwd"]
             .as_str()
@@ -3985,7 +4068,11 @@ impl WorkflowApplication {
                 name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
                 title: Some(self.child_session_title(&id, args)),
                 cwd: cwd.to_owned(),
-                model: model_for_create(is_codex, remote_instance.is_some(), model),
+                model: model_for_create(
+                    is_codex,
+                    remote_instance.is_some() || local_opencode,
+                    model,
+                ),
                 reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                 service_tier: None,
             });
@@ -5589,18 +5676,16 @@ impl ApplicationPort for WorkflowApplication {
                 catalog::Request::Workflow(catalog::Workflow::Status {
                     instance_ref: _,
                     run_id,
-                }) => self
-                    .jobs
-                    .get(&run_id)
-                    .ok()
-                    .flatten()
-                    .map(|job| {
+                }) => Some(match self.jobs.get(&run_id) {
+                    Ok(Some(job)) => {
                         let waits = job.metadata.as_ref().and_then(|m| m.get("armed_waits")).cloned().unwrap_or_else(|| json!([]));
                         let mut run = json!(job);
                         run["armed_waits"] = waits;
                         CallToolResult::structured(json!({"run": run}))
-                    })
-                    .or(Some(Self::error("workflow_run_not_found"))),
+                    }
+                    Ok(None) => Self::error("workflow_run_not_found"),
+                    Err(_) => Self::error("workflow_store_unavailable"),
+                }),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     let job = self.jobs.cancel(&run_id).ok().flatten();
                     if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
@@ -6188,6 +6273,96 @@ mod tests {
         assert!(
             repository.list().unwrap().iter().all(|item| item.builtin),
             "only built-in definitions are listed"
+        );
+    }
+
+    #[test]
+    fn workflow_save_serializes_independent_repository_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.workflows.json");
+        let lock = fs::File::create(path.with_extension("workflows.lock")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (saved, finished) = std::sync::mpsc::channel();
+            for name in ["first", "second"] {
+                let repository = WorkflowRepository::open(&path).unwrap();
+                let saved = saved.clone();
+                scope.spawn(move || {
+                    let result = repository.save(WorkflowDefinition {
+                        name: name.into(),
+                        source: "export default async function main() {}".into(),
+                        triggers: None,
+                        builtin: false,
+                    });
+                    saved.send(result).unwrap();
+                });
+            }
+            let while_locked = finished.recv_timeout(std::time::Duration::from_secs(2));
+            lock.unlock().unwrap();
+            assert!(matches!(
+                while_locked,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            for _ in 0..2 {
+                finished.recv().unwrap().unwrap();
+            }
+        });
+        let repository = WorkflowRepository::open(path).unwrap();
+        assert!(repository.get("first").unwrap().is_some());
+        assert!(repository.get("second").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn shared_workflow_tick_only_resumes_its_owner_and_codex_resumes_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let mut codex = hosted(directory.path(), Arc::new(FakeReads));
+        let mut opencode = hosted(directory.path(), Arc::new(FakeReads));
+        let codex_app = Arc::get_mut(&mut codex).unwrap();
+        Arc::get_mut(codex_app.host.as_mut().unwrap())
+            .unwrap()
+            .instance_ref = "codex".into();
+        let opencode_app = Arc::get_mut(&mut opencode).unwrap();
+        Arc::get_mut(opencode_app.host.as_mut().unwrap())
+            .unwrap()
+            .instance_ref = "opencode".into();
+        opencode_app.owns_legacy_jobs = false;
+        let run = codex
+            .start_run(
+                "owned".into(),
+                "export default async function main() { await sleep(0); return 'owned'; }".into(),
+                json!({}),
+            )
+            .unwrap();
+        let legacy = codex.jobs.start("workflow", "legacy", None).unwrap();
+        codex
+            .advance(
+                legacy.id.clone(),
+                "async function main() { await sleep(0); return 'legacy'; }".into(),
+                Journal::new(),
+            )
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while codex.jobs.get(&run.id).unwrap().unwrap().state != JobState::Waiting {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for (id, owner) in [(&run.id, Some("codex")), (&legacy.id, None)] {
+            let stored = WorkflowApplication::read_job(&database, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(WorkflowApplication::job_owner(&stored), owner);
+            opencode.tick();
+            assert_eq!(opencode.jobs.get(id).unwrap().unwrap(), stored);
+        }
+        codex.tick();
+        assert_eq!(terminal(&codex, &run.id).await.result, Some(json!("owned")));
+        assert_eq!(
+            terminal(&codex, &legacy.id).await.result,
+            Some(json!("legacy"))
         );
     }
 
