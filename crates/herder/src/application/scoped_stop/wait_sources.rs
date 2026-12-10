@@ -43,6 +43,8 @@ impl NativeTurnStatus {
 pub struct NativeTurn {
     pub turn_id: String,
     pub status: NativeTurnStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_assistant: Option<String>,
 }
 
 /// A missing turn or idle state is never a completion receipt.
@@ -288,10 +290,15 @@ impl DependencySource {
         &self,
         identity: &ConnectionIdentity,
         session: &SessionRef,
+        enrolled_turn: Option<&str>,
     ) -> Result<Option<NativeTurn>> {
         let proof = self.capture(identity, session, false)?;
-        self.reader
-            .current_turn(&proof.owner.address())
+        let target = proof.owner.address();
+        enrolled_turn
+            .map_or_else(
+                || self.reader.current_turn(&target),
+                |turn| self.reader.observed_turn(&target, turn),
+            )
             .map_err(|_| "terminal_events_unavailable")
     }
     pub(super) fn capture(
@@ -597,5 +604,6 @@ pub fn native_turn(turn_id: &str, status: &str) -> Option<NativeTurn> {
     Some(NativeTurn {
         turn_id: turn_id.into(),
         status,
+        last_assistant: None,
     })
 }

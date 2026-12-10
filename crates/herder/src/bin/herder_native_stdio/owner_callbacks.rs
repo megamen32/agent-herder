@@ -238,6 +238,38 @@ fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
 #[cfg(test)]
 mod callback_tests {
     use super::*;
+
+    #[test]
+    fn recorded_callback_is_skipped_before_native_history_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings(scope TEXT, setting_key TEXT, value_json TEXT);")
+            .unwrap();
+        let child = "session:child";
+        let turn = "enrolled-user";
+        db.execute(
+            "INSERT INTO settings(scope,setting_key,value_json) VALUES (?1,?2,?3)",
+            rusqlite::params![
+                "completion-outbox-v1",
+                completion::outbox_key(child, turn),
+                json!({
+                    "item": {"child":child,"parent":"claude-web:parent","event_id":turn,
+                        "request_key":"callback","payload":{}},
+                    "attempts":0,"ready_at":0,"finished":false,"receipt":null
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        assert!(callback_recorded_in(&db, child, turn));
+        assert!(!callback_recorded_in(&db, child, "another-turn"));
+        assert!(skip_recorded_before_native_read(true, true));
+    }
+
+    #[test]
+    fn codex_recovery_is_not_skipped_for_an_existing_outbox_row() {
+        assert!(!skip_recorded_before_native_read(false, true));
+    }
+
     #[test]
     fn cloud_outcomes() {
         use super::super::owner_callback_turns::terminal_turns;
@@ -316,6 +348,22 @@ fn unchanged<K: std::hash::Hash + Eq>(
     stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
 }
 
+fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
+    let Ok(db) = read_store(&binding.policy) else {
+        return false;
+    };
+    callback_recorded_in(&db, child, turn)
+}
+
+fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
+    let key = completion::outbox_key(child, turn);
+    completion::outbox_status(db, &key).is_some()
+}
+
+fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bool {
+    native_opencode && recorded
+}
+
 fn reconcile_seen<K: Eq + std::hash::Hash>(seen: &mut HashMap<K, i64>, current: &HashSet<K>) {
     seen.retain(|key, _| current.contains(key));
 }
@@ -389,7 +437,7 @@ fn scan_work<A, T>(
         return None;
     }
     let address = authorize()?;
-    if controlled && (skip(&address) || running(&address)) {
+    if skip(&address) || (controlled && running(&address)) {
         return None;
     }
     let result = read(&address);
@@ -514,7 +562,15 @@ fn scan(
                     .ok()
                     .map(|(child, address, _)| (child, address))
                 },
-                |_| false,
+                |_| {
+                    !controlled
+                        && completion.as_ref().is_some_and(|callback| {
+                            skip_recorded_before_native_read(
+                                true,
+                                callback_recorded(child_owner, &reference, &callback.turn_id),
+                            )
+                        })
+                },
                 |(_, address)| child_owner.callback_running(address),
                 |(child, address)| {
                     full_reads += 1;
@@ -526,7 +582,13 @@ fn scan(
                             seen.insert(key, *stamp);
                         }
                     }
-                    child_owner.callback_turns(address, child)
+                    child_owner.callback_turns(
+                        address,
+                        child,
+                        completion
+                            .as_ref()
+                            .map(|callback| callback.turn_id.as_str()),
+                    )
                 },
             ) else {
                 continue;

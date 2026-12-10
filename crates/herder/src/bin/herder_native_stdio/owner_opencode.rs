@@ -906,10 +906,12 @@ pub fn build_with_registry(
     )
     .map_err(|_| "invalid create policy")?
     .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
-    let create = Arc::new(if harness == "codex" {
-        create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
-    } else {
-        create
+    let create = Arc::new(match harness.as_str() {
+        "codex" => create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
+        "opencode" => {
+            create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+        }
+        _ => create,
     });
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let mut deliver = ScopedDeliverApplication::new(
