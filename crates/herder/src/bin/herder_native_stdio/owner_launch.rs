@@ -643,7 +643,6 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             .map_err(herder::workflows::workflow_read_error);
         match result {
             Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
-            Err(WorkflowReadError::Timeout) => AskObservation::default(),
             Err(error) => AskObservation {
                 read_error: Some(error),
                 ..AskObservation::default()
@@ -654,6 +653,39 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
 #[cfg(test)]
 #[path = "owner_recovery_receipt_tests.rs"]
 mod receipt_tests;
+
+#[cfg(test)]
+mod workflow_reader_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn codex_workflow_read_timeout_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let executable = home.path().join("codex");
+        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys, time\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n if r['method'] == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n else: time.sleep(2)\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let messages = CodexReader::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable,
+                code_home: home.path().into(),
+                cwd: home.path().into(),
+                socket_path: None,
+            },
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let reader = CodexWorkflowReader {
+            messages: Arc::new(Mutex::new(messages)),
+            control: None,
+        };
+        assert!(matches!(
+            reader.observe("child", Some("turn"), None).read_error,
+            Some(WorkflowReadError::Timeout)
+        ));
+    }
+}
 
 impl NativeSessionReader for OwnerNativeReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
