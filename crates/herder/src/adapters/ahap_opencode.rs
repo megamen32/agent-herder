@@ -843,6 +843,14 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             });
         }
         let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
+        if self.policy.harness == "opencode"
+            && options.model.is_some()
+            && self.capabilities()["nativeProtocol"].as_str() != Some("v2")
+        {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "OpenCode v22 cannot bind an explicit model".into(),
+            });
+        }
         let extended = options.name.is_none() && *options != Default::default()
             || options.model.is_some()
             || options.reasoning_effort.is_some()
@@ -1449,7 +1457,7 @@ for line in sys.stdin:
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
  if m=='initialize' and os.environ['MODE']=='owner-options':v['capabilities']['methods'].append('createSessionWithOptions')
- if m=='initialize' and automatic:v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
+ if m=='initialize' and (automatic or os.environ['MODE']=='owner-v2'):v['capabilities'].update({'nativeProtocol':'v2','deliveryModes':['queue','start'],'nativeAutomaticContinuation':'synthetic-queue-v1'})
  if m=='initialize' and harness in ('chatgpt','zai'):v['capabilities']['nativeProtocol']='direct-cdp'
  if m=='initialize' and os.environ['MODE']=='upload-marker':v['capabilities'].update({'nativeProtocol':'direct-cdp','browserFeatures':{'attachments':True}})
  if m=='initialize' and cold:v['capabilities']['methods'].append('getQueuedContinuationState');v['capabilities']['nativeAutomaticContinuation']='cold-queue-subscription-v1'
@@ -1718,7 +1726,19 @@ for line in sys.stdin:
             cwd: Some("/target/project".into()),
             ..Default::default()
         };
-        let (fixture, adapter) = setup("success");
+        let (v22_fixture, v22) = setup("success");
+        assert!(matches!(
+            v22.create_root_with_options("key", "", &options),
+            Err(SubmitError::DefinitelyNotSent { .. })
+        ));
+        assert!(
+            !fs::read_to_string(v22_fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|line| line == "createSession")
+        );
+
+        let (fixture, adapter) = setup("owner-v2");
         adapter
             .create_root_with_options("key", "", &options)
             .unwrap();

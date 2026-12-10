@@ -465,23 +465,22 @@ fn opencode_native_turn(
                 .total_cmp(&b.created)
                 .then_with(|| a.id.cmp(&b.id))
         })?;
-    let turn = messages
-        .iter()
-        .filter(|message| message.created >= user.created);
     let next_user = messages
         .iter()
         .filter(|message| message.role == "user" && message.created > user.created)
         .map(|message| message.created)
         .min_by(f64::total_cmp);
+    let belongs_to_turn = |message: &&herder::adapters::opencode::read::OpenCodeMessage| {
+        message.created >= user.created
+            && match message.parent_id.as_deref() {
+                Some(parent) => parent == user.id,
+                None => next_user.is_none_or(|created| message.created < created),
+            }
+    };
+    let turn = messages.iter().filter(belongs_to_turn);
     let assistant = turn
         .clone()
-        .filter(|message| {
-            message.role == "assistant"
-                && match message.parent_id.as_deref() {
-                    Some(parent) => parent == user.id,
-                    None => next_user.is_none_or(|created| message.created < created),
-                }
-        })
+        .filter(|message| message.role == "assistant")
         .max_by(|a, b| {
             a.created
                 .total_cmp(&b.created)
@@ -717,10 +716,13 @@ mod workflow_reader_tests {
             message("assistant", "assistant", "failed", 2.0, None),
             message("enrolled-user", "user", "work", 1.0, None),
             message("queued-user", "user", "next", 3.0, None),
+            message("queued-tool", "assistant", "working", 4.0, None),
         ];
         messages[0].completed = Some(2.0);
         messages[0].error = Some(json!({"message":"provider rejected the request"}));
         messages[0].parent_id = Some("enrolled-user".into());
+        messages[3].parent_id = Some("queued-user".into());
+        messages[3].running_tool = true;
 
         let turn = opencode_native_turn(&messages, false, Some("enrolled-user")).unwrap();
         assert_eq!(turn.turn_id, "enrolled-user");

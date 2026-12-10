@@ -238,6 +238,32 @@ fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
 #[cfg(test)]
 mod callback_tests {
     use super::*;
+
+    #[test]
+    fn recorded_callback_is_skipped_before_native_history_read() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE settings(scope TEXT, setting_key TEXT, value_json TEXT);")
+            .unwrap();
+        let child = "session:child";
+        let turn = "enrolled-user";
+        db.execute(
+            "INSERT INTO settings(scope,setting_key,value_json) VALUES (?1,?2,?3)",
+            rusqlite::params![
+                "completion-outbox-v1",
+                completion::outbox_key(child, turn),
+                json!({
+                    "item": {"child":child,"parent":"claude-web:parent","event_id":turn,
+                        "request_key":"callback","payload":{}},
+                    "attempts":0,"ready_at":0,"finished":false,"receipt":null
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        assert!(callback_recorded_in(&db, child, turn));
+        assert!(!callback_recorded_in(&db, child, "another-turn"));
+    }
+
     #[test]
     fn cloud_outcomes() {
         use super::super::owner_callback_turns::terminal_turns;
@@ -312,6 +338,18 @@ fn unchanged(seen: &HashMap<SessionRef, i64>, child: &SessionRef, stamp: Option<
     stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
 }
 
+fn callback_recorded(binding: &BoundOwner, child: &str, turn: &str) -> bool {
+    let Ok(db) = read_store(&binding.policy) else {
+        return false;
+    };
+    callback_recorded_in(&db, child, turn)
+}
+
+fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> bool {
+    let key = completion::outbox_key(child, turn);
+    completion::outbox_status(db, &key).is_some()
+}
+
 /// Terminal turns become outbox rows here. Only children with a parent are
 /// tracked and nothing in a tick waits for a parent: the delivery worker
 /// sends what this scan accepted.
@@ -363,6 +401,11 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
         } in children
         {
             if cyclic(&target, &edges[&policy.principal.0]) {
+                continue;
+            }
+            if completion.as_ref().is_some_and(|callback| {
+                callback_recorded(child_owner, &reference, &callback.turn_id)
+            }) {
                 continue;
             }
             let Ok((child, address, _)) = authorize_reference(
