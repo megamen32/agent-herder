@@ -222,6 +222,13 @@ mod branch_tests {
     }
 
     #[test]
+    fn refused_chatgpt_send_cleans_only_an_armed_draft_without_leaking_its_tab() {
+        assert!(should_clear_home_draft(Provider::ChatGpt, true));
+        assert!(!should_clear_home_draft(Provider::ChatGpt, false));
+        assert!(!should_clear_home_draft(Provider::Zai, true));
+    }
+
+    #[test]
     fn message_reads_follow_the_bound_writer_route() {
         assert!(writer_owns_route(Some("chat"), "chat"));
         assert!(!writer_owns_route(Some("other"), "chat"));
@@ -976,11 +983,8 @@ impl Sessions {
                     // confirmed send is not held back by a slow cleanup.
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    let _ = timeout_at(cleanup, async {
-                        fresh.close_created().await;
-                        clear_home_draft(config, text).await;
-                    })
-                    .await;
+                    let _ = timeout_at(cleanup, fresh.close_created()).await;
+                    clear_home_draft(config, text, cleanup).await;
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.
                     let reopen =
@@ -1010,12 +1014,13 @@ impl Sessions {
             Err(BeforeSend) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
-                if config.provider == Provider::ChatGpt {
+                if should_clear_home_draft(config.provider, armed.get()) {
                     // A refused first send can leave the filled text as the
                     // shared home draft; it would make every later first send
                     // and chat reopen fail. Nothing was sent, so remove it.
-                    let cleanup = Instant::now() + DRAFT_CLEANUP_BUDGET;
-                    let _ = timeout_at(cleanup, clear_home_draft(config, text)).await;
+                    let cleanup =
+                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
+                    clear_home_draft(config, text, cleanup).await;
                 }
                 Err(BeforeSend)
             }
@@ -1096,11 +1101,15 @@ impl Sessions {
 /// home draft in every tab of the profile. Remove it in a short-lived tab of
 /// Herder's own; a draft with any other text is left alone. The tab that sent
 /// must already be closed, or it writes the stale draft back.
-async fn clear_home_draft(config: &Config, text: &str) {
+async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) {
     if let Ok(mut page) = Page::create(config).await {
-        page.clear_home_draft(text).await;
-        page.close_created().await;
+        let _ = timeout_at(cleanup, page.clear_home_draft(text)).await;
+        let _ = timeout_at(Instant::now() + CLEANUP_BUDGET, page.close_created()).await;
     }
+}
+
+fn should_clear_home_draft(provider: Provider, armed: bool) -> bool {
+    provider == Provider::ChatGpt && armed
 }
 
 fn should_close_unknown_target(provider: Provider) -> bool {
