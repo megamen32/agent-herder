@@ -871,9 +871,22 @@ fn deliver_pending(bindings: &[BoundOwner], runtime: &tokio::runtime::Handle) ->
         ) else {
             continue;
         };
-        sent += completion::deliver_due(
+        sent += completion::deliver_due_if(
             &authority,
             now,
+            |item, connection| {
+                if item.payload["kind"] != "explicit_cloud_delivery" {
+                    return true;
+                }
+                let scope = format!("session:{}", item.parent.0);
+                connection
+                    .query_row(
+                        "SELECT NOT (EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2)))",
+                        rusqlite::params![scope, item.parent.0],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(false)
+            },
             |item| send_callback(bindings, item, runtime),
             |line| eprintln!("{line}"),
         );

@@ -451,7 +451,7 @@ fn cloud_delivery(
     }
     let existing = authority
         .callback_store(|writer| outbox_status(writer.connection(), &key))
-        .map_err(|_| "store_unavailable")?;
+        .map_err(|_| "delivery_state_unknown")?;
     if existing
         .as_ref()
         .is_some_and(|status| status["finished"] == true)
@@ -460,7 +460,7 @@ fn cloud_delivery(
     }
     let lease = authority
         .callback_store(|writer| CompletionCore::new(writer, now_ms).acquire_lease(&event, 600_000))
-        .map_err(|_| "store_unavailable")?;
+        .map_err(|_| "delivery_state_unknown")?;
     let Ok(lease) = lease else {
         if existing
             .as_ref()

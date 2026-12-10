@@ -274,6 +274,18 @@ pub fn deliver_due<S: OutboxStore>(
     mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
     mut note: impl FnMut(String),
 ) -> usize {
+    deliver_due_if(store, now, |_, _| true, &mut send, &mut note)
+}
+
+/// As [`deliver_due`], with an admission check performed under the same store
+/// gate immediately before the lease is acquired.
+pub fn deliver_due_if<S: OutboxStore>(
+    store: &S,
+    now: impl Fn() -> u64,
+    mut allowed: impl FnMut(&OutboxItem, &rusqlite::Connection) -> bool,
+    mut send: impl FnMut(&OutboxItem) -> Result<Option<Value>, ParentSinkError>,
+    mut note: impl FnMut(String),
+) -> usize {
     let Ok(Ok(pending)) = store.read(|writer| pending(writer.connection(), now())) else {
         return 0;
     };
@@ -292,6 +304,9 @@ pub fn deliver_due<S: OutboxStore>(
             parent_stopped: false,
         };
         let lease = store.read(|writer| {
+            if !allowed(&item, writer.connection()) {
+                return None;
+            }
             CompletionCore::new(writer, &now)
                 .acquire_lease(&event, lease_ms)
                 .ok()
