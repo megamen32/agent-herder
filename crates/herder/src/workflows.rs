@@ -668,7 +668,7 @@ impl WorkflowRepository {
         if let Some(origin) = metadata.as_ref().and_then(|metadata| metadata.get("httpOrigin")) {
             let valid = origin.as_str().and_then(|text| reqwest::Url::parse(text).ok().map(|url| (text, url)))
                 .is_some_and(|(text, url)| url.scheme() == "https" && url.origin().ascii_serialization() == text);
-            if !valid || !secret || !value.as_str().is_some_and(|value| !value.is_empty()) {
+            if !valid || !secret || value.as_str().is_none_or(|value| value.is_empty()) {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "HTTP grants require a nonempty secret and a canonical HTTPS origin"));
             }
         }
@@ -2287,7 +2287,10 @@ fn redact_json(value: Value, redact: &impl Fn(String) -> String) -> Value {
         Value::String(text) => Value::String(redact(text)),
         Value::Array(items) => Value::Array(items.into_iter().map(|item| redact_json(item, redact)).collect()),
         Value::Object(items) => Value::Object(items.into_iter().map(|(key, value)| (redact(key), redact_json(value, redact))).collect()),
-        Value::Number(_) | Value::Bool(_) if redact(value.to_string()) != value.to_string() => json!("[REDACTED]"),
+        Value::Number(_) | Value::Bool(_) => {
+            let text = value.to_string();
+            if redact(text.clone()) != text { json!("[REDACTED]") } else { value }
+        }
         other => other,
     }
 }
