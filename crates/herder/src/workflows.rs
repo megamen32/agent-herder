@@ -176,9 +176,11 @@ fn stamp_journal(journal: &mut Journal, call: &PendingCall, value: JournalValue)
 
 pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String]) -> Journal {
     let rerun_step = |key: &str| {
-        rerun.iter().any(|name| {
-            key.strip_prefix("step:")
-                .is_some_and(|path| path.starts_with(&format!("{name}#")))
+        key.split('/').any(|part| {
+            rerun.iter().any(|name| {
+                part.strip_prefix("step:")
+                    .is_some_and(|path| path.starts_with(&format!("{name}#")))
+            })
         })
     };
     let rerun_revision = journal
@@ -923,12 +925,17 @@ if (diagnostics.length) {
   process.stderr.write(ts.formatDiagnostics(diagnostics, host));
   process.exit(2);
 }
-const parsed = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.ES2020, true, ts.ScriptKind.TS);
+const parsed = program.getSourceFile(typecheckPath);
+const checker = program.getTypeChecker();
 const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','step','artifact','report']);
 const bareStepCalls = [];
+const isFacadeSymbol = identifier => {
+  const symbol = checker.getSymbolAtLocation(identifier);
+  return symbol?.declarations?.some(declaration => declaration.getSourceFile().fileName === facadePath) ?? false;
+};
 const inspectStepBody = body => {
   const visit = node => {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && facadeCalls.has(node.expression.text)) {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && facadeCalls.has(node.expression.text) && isFacadeSymbol(node.expression)) {
       const pos = parsed.getLineAndCharacterOfPosition(node.expression.getStart(parsed));
       bareStepCalls.push(`${sourcePath}:${pos.line + 1}:${pos.character + 1} ${node.expression.text}() inside step body; use s.${node.expression.text}()`);
     }
@@ -937,7 +944,7 @@ const inspectStepBody = body => {
   visit(body);
 };
 const findSteps = node => {
-  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'step') {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'step' && isFacadeSymbol(node.expression)) {
     const body = node.arguments[node.arguments.length - 1];
     if ((ts.isArrowFunction(body) || ts.isFunctionExpression(body)) && body.body) inspectStepBody(body.body);
   }
@@ -1967,10 +1974,14 @@ impl WorkflowApplication {
             "primary":options["primary"].as_bool().unwrap_or(false),
         });
         if bytes > Self::INLINE_ARTIFACT_BYTES {
+            static VERSION: AtomicU64 = AtomicU64::new(0);
             let directory = self.run_directory.join(run_id);
             fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
             let path = directory.join(format!(
-                "{id}.{}",
+                "{id}-{}-{}-{}.{}",
+                std::process::id(),
+                unix_ms(),
+                VERSION.fetch_add(1, Ordering::Relaxed),
                 if kind == "json" { "json" } else { "md" }
             ));
             let temporary = path.with_extension("tmp");
@@ -1980,8 +1991,23 @@ impl WorkflowApplication {
         } else {
             artifact["content"] = json!(content);
         }
+        let previous_path = self
+            .jobs
+            .get(run_id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.metadata)
+            .and_then(|metadata| {
+                metadata["artifacts"][id]["path"]
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        let mut accepted = false;
         self.jobs
             .update(run_id, |job| {
+                if job.state.terminal() {
+                    return;
+                }
                 let result = job.result.get_or_insert_with(|| json!({}));
                 if !result.is_object() {
                     *result = json!({});
@@ -1989,8 +2015,20 @@ impl WorkflowApplication {
                 result["artifacts"][id] = artifact.clone();
                 let metadata = job.metadata.get_or_insert_with(|| json!({}));
                 metadata["artifacts"][id] = artifact.clone();
+                accepted = true;
             })
             .map_err(|error| error.to_string())?;
+        if !accepted {
+            if let Some(path) = artifact["path"].as_str() {
+                let _ = fs::remove_file(path);
+            }
+            return Err("workflow run no longer accepts artifacts".into());
+        }
+        if let Some(path) =
+            previous_path.filter(|path| Some(path.as_str()) != artifact["path"].as_str())
+        {
+            let _ = fs::remove_file(path);
+        }
         Ok(artifact)
     }
 
@@ -2330,12 +2368,7 @@ impl WorkflowApplication {
         {
             return Err("workflow_run_not_resumable");
         }
-        let snapshot = job
-            .result
-            .as_ref()
-            .filter(|result| result["journal"].is_object())
-            .or(job.metadata.as_ref())
-            .ok_or("workflow_snapshot_missing")?;
+        let snapshot = job.metadata.as_ref().ok_or("workflow_snapshot_missing")?;
         let old: Journal = serde_json::from_value(snapshot["journal"].clone())
             .map_err(|_| "workflow_snapshot_invalid")?;
         let (source, source_changed) = match source_mode {
@@ -2372,6 +2405,19 @@ impl WorkflowApplication {
             .filter(|key| !kept.contains_key(*key))
             .cloned()
             .collect();
+        if dropped
+            .iter()
+            .any(|key| snapshot["dispatch"][key]["stage"] == "reconcile")
+        {
+            return Err("workflow_resume_requires_reconciliation");
+        }
+        if self.host.is_none()
+            && dropped
+                .iter()
+                .any(|key| snapshot["dispatch"][key]["session_ref"].is_string())
+        {
+            return Err("workflow_resume_child_unreachable");
+        }
         if let Some(host) = &self.host {
             for key in &dropped {
                 let dispatch = &snapshot["dispatch"][key];
@@ -2384,7 +2430,7 @@ impl WorkflowApplication {
                     Some(host.reads.get().unwrap_or(&host.deliver).clone())
                 };
                 if let Some(port) = port {
-                    let _ = port
+                    let stopped = port
                         .call(
                             &host.identity,
                             catalog::Request::Stop(catalog::Stop::Stop {
@@ -2393,26 +2439,42 @@ impl WorkflowApplication {
                             }),
                         )
                         .await;
+                    let confirmed = stopped.as_ref().is_some_and(|result| {
+                        if result.is_error == Some(true) {
+                            return false;
+                        }
+                        result.structured_content.as_ref().is_some_and(|content| {
+                            content["outcome"] == "confirmed"
+                                || content["native_interrupt"] == "acknowledged"
+                                || content["terminal"] == true
+                        })
+                    });
+                    if !confirmed && dispatch["terminal_turn"] != true {
+                        return Err("workflow_resume_stop_unconfirmed");
+                    }
                 }
             }
         }
         let from_state = job.state;
         let kept_count = kept.len();
         let dropped_count = dropped.len();
-        self.jobs
+        let reopened = self
+            .jobs
             .reopen(id, |job| {
                 if job.state != from_state {
                     return;
                 }
-                let mut next = job
-                    .result
-                    .clone()
-                    .filter(|result| result["journal"].is_object())
-                    .or_else(|| job.metadata.clone())
-                    .unwrap_or_else(|| json!({}));
+                let mut next = job.metadata.clone().unwrap_or_else(|| json!({}));
                 next["source"] = json!(source);
                 next["journal"] = json!(kept);
                 next["pending"] = json!([]);
+                next["resume_intent"] = json!(true);
+                for key in &dropped {
+                    if snapshot["dispatch"][key].is_object() {
+                        let generation = next["generations"][key].as_u64().unwrap_or(0) + 1;
+                        next["generations"][key] = json!(generation);
+                    }
+                }
                 if let Some(dispatch) = next["dispatch"].as_object_mut() {
                     dispatch.retain(|key, _| !dropped.contains(key));
                 }
@@ -2429,8 +2491,17 @@ impl WorkflowApplication {
                     .expect("events is an array")
                     .push(json!({"kind":"resume", "from_state":from_state, "kept":kept_count, "dropped":dropped_count}));
             })
-            .map_err(|_| "workflow_store_unavailable")?;
-        self.spawn_advance(id.to_owned(), source, kept);
+            .map_err(|_| "workflow_store_unavailable")?
+            .ok_or("workflow_run_not_found")?;
+        if reopened.state != JobState::Waiting
+            || reopened
+                .result
+                .as_ref()
+                .is_none_or(|result| result["resume_intent"] != true)
+        {
+            return Err("workflow_run_changed");
+        }
+        self.tick();
         self.jobs
             .get(id)
             .map_err(|_| "workflow_store_unavailable")?
@@ -2620,6 +2691,10 @@ impl WorkflowApplication {
                 Ok(journal) => journal,
                 Err(_) => continue,
             };
+            if result["resume_intent"] == true {
+                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
+                continue;
+            }
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
             if let Some(call) = pending.iter().find(|call| {
@@ -2643,25 +2718,22 @@ impl WorkflowApplication {
                 let saved = self.jobs.update(&job.id, |job| {
                     if job.state == JobState::Waiting
                         && let Some(result) = job.result.as_mut()
-                    {
-                        if let Ok(mut current) =
+                        && let Ok(mut current) =
                             serde_json::from_value::<Journal>(result["journal"].clone())
-                        {
-                            if !current.contains_key(&call.key) {
-                                stamp_journal(
-                                    &mut current,
-                                    call,
-                                    JournalValue::Err {
-                                        ok: false,
-                                        error: error.into(),
-                                        rev: 0,
-                                        issued_rev: 0,
-                                    },
-                                );
-                                result["journal"] = json!(current);
-                                next = Some(current);
-                            }
-                        }
+                        && !current.contains_key(&call.key)
+                    {
+                        stamp_journal(
+                            &mut current,
+                            call,
+                            JournalValue::Err {
+                                ok: false,
+                                error: error.into(),
+                                rev: 0,
+                                issued_rev: 0,
+                            },
+                        );
+                        result["journal"] = json!(current);
+                        next = Some(current);
                     }
                 });
                 if saved.is_ok()
@@ -2982,15 +3054,20 @@ impl WorkflowApplication {
                                 if journal.contains_key(&call_key) {
                                     return;
                                 }
-                                let issued_rev = journal_revision(&journal);
+                                let Some(pending_call) = result["pending"]
+                                    .as_array()
+                                    .and_then(|calls| {
+                                        calls.iter().find(|entry| entry["key"] == call_key)
+                                    })
+                                    .and_then(|entry| {
+                                        serde_json::from_value::<PendingCall>(entry.clone()).ok()
+                                    })
+                                else {
+                                    return;
+                                };
                                 stamp_journal(
                                     &mut journal,
-                                    &PendingCall {
-                                        key: call_key.clone(),
-                                        kind: "wait".into(),
-                                        args: Value::Null,
-                                        issued_rev,
-                                    },
+                                    &pending_call,
                                     JournalValue::Ok {
                                         ok: true,
                                         value: value.clone(),
@@ -3038,10 +3115,9 @@ impl WorkflowApplication {
                 .metadata
                 .as_mut()
                 .and_then(|m| m["armed_waits"].as_array_mut())
+                && let Some(wait) = waits.iter_mut().find(|wait| wait["position"] == key)
             {
-                if let Some(wait) = waits.iter_mut().find(|wait| wait["position"] == key) {
-                    wait["status"] = json!(status);
-                }
+                wait["status"] = json!(status);
             }
         });
     }
@@ -3101,7 +3177,14 @@ impl WorkflowApplication {
             if current.contains_key(&key) {
                 return;
             }
-            current.insert(key.clone(), answer);
+            let Some(call) = result["pending"]
+                .as_array()
+                .and_then(|pending| pending.iter().find(|entry| entry["key"] == key))
+                .and_then(|entry| serde_json::from_value::<PendingCall>(entry.clone()).ok())
+            else {
+                return;
+            };
+            stamp_journal(&mut current, &call, answer);
             claimed_journal = Some(current);
             job.state = JobState::Running;
             job.status_message = Some("workflow running".into());
@@ -3132,10 +3215,22 @@ impl WorkflowApplication {
                 JobState::Queued | JobState::Waiting | JobState::Interrupted
             ) {
                 if let Some(result) = &job.result
-                    && let Ok(stored) = serde_json::from_value::<Journal>(result["journal"].clone())
+                    && let Ok(mut stored) =
+                        serde_json::from_value::<Journal>(result["journal"].clone())
                 {
-                    // Stored answers take precedence over the polling task's snapshot.
-                    journal.extend(stored);
+                    let pending: Vec<PendingCall> =
+                        serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+                    for call in pending {
+                        if !stored.contains_key(&call.key)
+                            && let Some(value) = journal.get(&call.key).cloned()
+                        {
+                            stamp_journal(&mut stored, &call, value);
+                        }
+                    }
+                    journal = stored;
+                }
+                if let Some(result) = job.result.as_mut() {
+                    result["resume_intent"] = json!(false);
                 }
                 job.state = JobState::Running;
                 job.status_message = Some("workflow running".into());
@@ -3360,6 +3455,29 @@ impl WorkflowApplication {
         });
         let result = match suspended {
             Some((pending, due_at)) => {
+                let previous_pending: BTreeMap<String, u64> = self
+                    .jobs
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|job| job.result)
+                    .and_then(|result| {
+                        serde_json::from_value::<Vec<PendingCall>>(result["pending"].clone()).ok()
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|call| (call.key, call.issued_rev))
+                    .collect();
+                let pending: Vec<PendingCall> = pending
+                    .iter()
+                    .cloned()
+                    .map(|mut call| {
+                        if let Some(issued_rev) = previous_pending.get(&call.key) {
+                            call.issued_rev = *issued_rev;
+                        }
+                        call
+                    })
+                    .collect();
                 metadata["pending"] = json!(pending);
                 metadata["due_at"] = json!(due_at);
                 metadata["armed_waits"] = json!(pending.iter().filter(|call| call.kind == "wait" && call.args["kind"] == "mcpResource").map(|call| json!({
@@ -3640,6 +3758,23 @@ impl WorkflowApplication {
                                     JournalValue::Ok {
                                         ok: true,
                                         value: Value::Null,
+                                        rev: 0,
+                                        issued_rev: 0,
+                                    },
+                                );
+                                changed = true;
+                            }
+                            "step" => {
+                                stamp_journal(
+                                    &mut journal,
+                                    call,
+                                    JournalValue::Ok {
+                                        ok: true,
+                                        value: call
+                                            .args
+                                            .get("value")
+                                            .cloned()
+                                            .unwrap_or(Value::Null),
                                         rev: 0,
                                         issued_rev: 0,
                                     },
@@ -4443,14 +4578,15 @@ impl WorkflowApplication {
         };
         let schema = args["schema"].is_object().then(|| args["schema"].clone());
         let schema_retries = args["schema_retries"].as_u64().unwrap_or(2).min(2);
-        let dispatch = self
+        let saved_result = self
             .jobs
             .get(&id)
             .ok()
             .flatten()
             .and_then(|job| job.result)
-            .map(|result| result["dispatch"].clone())
             .unwrap_or_default();
+        let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
+        let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
         let previous_key = args["continue_key"].as_str();
         let previous = previous_key
@@ -4571,7 +4707,7 @@ impl WorkflowApplication {
         } else {
             let request = catalog::Request::Create(catalog::Create::Named {
                 instance_ref: instance.to_owned(),
-                name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
+                name: format!("wf_{}_{}_g{generation}", id, call.key.replace(':', "_")),
                 title: Some(self.child_session_title(&id, &call.key, args)),
                 cwd: cwd.to_owned(),
                 model: model_for_create(
@@ -4667,7 +4803,7 @@ impl WorkflowApplication {
                 output_schema: schema.clone(),
             }
         });
-        let request_key = format!("{id}:{}", call.key);
+        let request_key = format!("{id}:{}:g{generation}", call.key);
         let deliver = catalog::Request::Deliver(catalog::Deliver::Session {
             settings,
             session_ref: session_ref.clone(),
@@ -6189,8 +6325,7 @@ impl ApplicationPort for WorkflowApplication {
                     Ok(Some(job)) => {
                         let waits = job.metadata.as_ref().and_then(|m| m.get("armed_waits")).cloned().unwrap_or_else(|| json!([]));
                         let report = job.metadata.as_ref().and_then(|m| m["events"].as_array()).map(|events| last_report(events)).unwrap_or(Value::Null);
-                        let artifacts = job.result.as_ref().and_then(|result| result["artifacts"].as_object())
-                            .or_else(|| job.metadata.as_ref().and_then(|metadata| metadata["artifacts"].as_object()))
+                        let artifacts = job.metadata.as_ref().and_then(|metadata| metadata["artifacts"].as_object())
                             .map(|artifacts| artifacts.values().map(|artifact| json!({
                                 "id":artifact["id"], "title":artifact["title"], "bytes":artifact["bytes"], "primary":artifact["primary"]
                             })).collect::<Vec<_>>()).unwrap_or_default();
@@ -6395,13 +6530,15 @@ const makeFacade = call => {
 };
 const __step = async (parentCall, name, options, fn) => {
   if (typeof options === "function") { fn = options; options = {}; }
-  const occurrence = (__stepOccurrences.get(name) ?? 0) + 1;
-  __stepOccurrences.set(name, occurrence);
+  const occurrenceScope = `${parentCall.__stepKey ?? ""}/${name}`;
+  const occurrence = (__stepOccurrences.get(occurrenceScope) ?? 0) + 1;
+  __stepOccurrences.set(occurrenceScope, occurrence);
   const hash = options && Object.prototype.hasOwnProperty.call(options, "deps") ? __hash(__canonical(options.deps)) : "-";
-  const stepKey = `step:${name}#${occurrence}@${hash}`;
+  const stepKey = `${parentCall.__stepKey ? parentCall.__stepKey + "/" : ""}step:${name}#${occurrence}@${hash}`;
   let sequence = 0;
   const scopedCall = (kind, args, key = `${stepKey}/${sequence++}:${kind}`) => parentCall(kind, args, key);
   scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;
+  scopedCall.__stepKey = stepKey;
   const replay = JSON.parse(__lookup(stepKey));
   if (replay.done) return replay.ok === false ? Promise.reject(replay.error) : replay.value;
   const value = await fn(makeFacade(scopedCall));
@@ -6891,7 +7028,7 @@ mod tests {
             .unwrap();
         application.jobs.update(&job.id, |job| {
             job.state = JobState::Failed;
-            job.result = Some(json!({"source":source,"journal":journal,"pending":[],"dispatch":{}}));
+            job.result = Some(json!({"source":"user-result","journal":{"bogus":revised_ok(json!(1), 99, 0)}}));
             job.metadata = Some(json!({"workflow_name":"resume-action","args":null,"source":source,"journal":journal,"dispatch":{},"events":[]}));
         }).unwrap();
         application
@@ -6923,6 +7060,50 @@ mod tests {
             "resumed workflow did not suspend at c: {:?}",
             application.jobs.get(&job.id).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_resume_blocks_unknown_deepseek_reconciliation() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "deepseek-reconcile", None)
+            .unwrap();
+        let key = "0:agent.ask";
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Failed;
+                job.metadata = Some(json!({
+                    "source":"async function main() {}",
+                    "journal":{(key):revised_err("UNKNOWN", 1, 0)},
+                    "dispatch":{(key):{"stage":"reconcile"}},
+                }));
+            })
+            .unwrap();
+        assert_eq!(
+            application
+                .resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[])
+                .await,
+            Err("workflow_resume_requires_reconciliation")
+        );
+    }
+
+    #[tokio::test]
+    async fn named_step_completes_through_the_application() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .start_run(
+                "named-step".into(),
+                "async function main() { return step('arch', async () => 42); }".into(),
+                Value::Null,
+            )
+            .unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result, Some(json!(42)));
     }
 
     #[test]
@@ -6980,6 +7161,33 @@ mod tests {
     }
 
     #[test]
+    fn nested_step_keys_are_scoped_by_their_parent() {
+        let source = r#"async function main() {
+            await step("left", async s => s.step("check", async n => n.now()));
+            return step("right", async s => s.step("check", async n => n.now()));
+        }"#;
+        let StepResult::Suspended(left) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!()
+        };
+        assert!(left[0].key.starts_with("step:left#1@-/step:check#1@-"));
+        let mut journal = Journal::new();
+        add(&mut journal, &left[0].key, json!(1));
+        let StepResult::Suspended(left_inner_done) = run_step(source, &journal, &Value::Null)
+        else {
+            panic!()
+        };
+        add(&mut journal, &left_inner_done[0].key, json!(1));
+        let StepResult::Suspended(left_done) = run_step(source, &journal, &Value::Null) else {
+            panic!()
+        };
+        add(&mut journal, &left_done[0].key, json!(1));
+        let StepResult::Suspended(right) = run_step(source, &journal, &Value::Null) else {
+            panic!()
+        };
+        assert!(right[0].key.starts_with("step:right#1@-/step:check#1@-"));
+    }
+
+    #[test]
     fn save_rejects_bare_facade_calls_inside_step_body() {
         let error = validate_source(
             r#"export default async function main() {
@@ -6989,6 +7197,17 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("use s.ask()"), "{error}");
+    }
+
+    #[test]
+    fn save_allows_a_local_function_named_step() {
+        validate_source(
+            r#"export default async function main() {
+                const step = (_name: string, fn: () => unknown) => fn();
+                return step("local", async () => log("allowed outside facade step"));
+            }"#,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -7054,6 +7273,14 @@ mod tests {
             .structured_content
             .unwrap();
         assert_eq!(status["run"]["artifacts"].as_array().unwrap().len(), 2);
+        let old_path = descriptor["path"].as_str().unwrap().to_owned();
+        let replacement = PendingCall {
+            args: json!({"id":"details","content":"y".repeat(WorkflowApplication::INLINE_ARTIFACT_BYTES + 2),"options":{"title":"New details","kind":"markdown"}}),
+            ..large.clone()
+        };
+        let replacement = application.store_artifact(&job.id, &replacement).unwrap();
+        assert_ne!(replacement["path"], descriptor["path"]);
+        assert!(!Path::new(&old_path).exists());
         let fetched = application
             .call(
                 &principal(),
@@ -7069,8 +7296,31 @@ mod tests {
             .unwrap();
         assert_eq!(
             fetched["artifact"]["content"].as_str().unwrap().len(),
-            WorkflowApplication::INLINE_ARTIFACT_BYTES + 1
+            WorkflowApplication::INLINE_ARTIFACT_BYTES + 2
         );
+    }
+
+    #[test]
+    fn cancelled_workflow_rejects_and_removes_a_spilled_artifact() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "cancelled-artifact", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| job.state = JobState::Cancelled)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:artifact".into(),
+            kind: "artifact".into(),
+            args: json!({"id":"orphan","content":"x".repeat(WorkflowApplication::INLINE_ARTIFACT_BYTES + 1),"options":{"title":"Orphan","kind":"markdown"}}),
+            issued_rev: 0,
+        };
+        assert!(application.store_artifact(&job.id, &call).is_err());
+        let run_directory = application.run_directory.join(&job.id);
+        assert!(fs::read_dir(run_directory).unwrap().next().is_none());
     }
 
     #[test]

@@ -366,7 +366,29 @@ impl JobRegistry {
         change(job);
         job.updated_at_ms = now_ms();
         let result = job.clone();
-        self.persist(&store)?;
+        let mut acquired = false;
+        if !result.state.terminal() {
+            let mut owned = self.owned.lock().map_err(lock_error)?;
+            if !owned.contains_key(id) {
+                let owner = self.owner_file(id)?;
+                match owner.try_lock() {
+                    Ok(()) => {
+                        owned.insert(id.to_owned(), owner);
+                        acquired = true;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock, "job is owned"));
+                    }
+                    Err(TryLockError::Error(error)) => return Err(error),
+                }
+            }
+        }
+        if let Err(error) = self.persist(&store) {
+            if acquired {
+                self.owned.lock().map_err(lock_error)?.remove(id);
+            }
+            return Err(error);
+        }
         Ok(Some(result))
     }
 
@@ -555,6 +577,49 @@ mod tests {
             registry.resume_interrupted(&job.id).unwrap().unwrap().state,
             JobState::Completed
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopened_job_reacquires_its_owner_lock() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-reopen-lock-{}", now_ms()));
+        let path = root.join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "resume-lock", None).unwrap();
+        registry
+            .update(&job.id, |job| job.state = JobState::Failed)
+            .unwrap();
+        registry
+            .reopen(&job.id, |job| job.state = JobState::Waiting)
+            .unwrap();
+        let observer = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            observer.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopen_releases_a_new_owner_lock_when_persist_fails() {
+        let root = std::env::temp_dir().join(format!("herder-jobs-reopen-error-{}", now_ms()));
+        let path = root.join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry.start("workflow", "resume-error", None).unwrap();
+        registry
+            .update(&job.id, |job| job.state = JobState::Failed)
+            .unwrap();
+        fs::create_dir(path.with_extension("tmp")).unwrap();
+        assert!(
+            registry
+                .reopen(&job.id, |job| job.state = JobState::Waiting)
+                .is_err()
+        );
+        fs::remove_dir(path.with_extension("tmp")).unwrap();
+        let observer = JobRegistry::open(&path).unwrap();
+        observer
+            .reopen(&job.id, |job| job.state = JobState::Waiting)
+            .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }
