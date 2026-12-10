@@ -212,6 +212,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 } else {
                     let initial = if cursor.is_none() { Some(reader.read_messages(&address)?) } else { None };
                     if let Some(page) = initial.as_ref().filter(|page| page["next_cursor"].is_null()) {
+                        if serde_json::to_vec(&page["messages"]).map_err(|_| ())?.len() > 16 * 1024 * 1024 {
+                            return Err(());
+                        }
                         return Ok(json!({"session_ref":session.0,"page":page}));
                     }
                     if let Some(messages) = reader.read_message_snapshot(&address)? {

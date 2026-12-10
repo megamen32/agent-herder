@@ -59,6 +59,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == base + "/inbox":
             return self.reply({"data": inbox})
         if path == base + "/message":
+            if Path("oversized-history").exists():
+                return self.reply({"data": [{"type": "user", "id": "oversized", "text": "x" * (16 * 1024 * 1024 + 1),
+                                             "time": {"created": started}}], "cursor": {"next": None}})
+            if Path("oversized-paged-history").exists():
+                second = query.get("cursor") == ["huge-page-2"]
+                return self.reply({"data": [{"type": "user", "id": "huge-2" if second else "huge-1",
+                                             "text": "x" * (16 * 1024 * 1024 + 1) if second else "first",
+                                             "time": {"created": started}}],
+                                   "cursor": {"next": None if second else "huge-page-2"}})
             if Path("large-history").exists():
                 offset = 100 if query.get("cursor") == ["history-page-2"] else 0
                 suffix = "changed" if Path("history-changed").exists() else "stable"

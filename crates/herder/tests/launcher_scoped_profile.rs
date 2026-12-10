@@ -1517,6 +1517,45 @@ fn stop_opencode_fixture_owner(mut owner: FixtureChild) {
     assert!(owner.0.wait().unwrap().success());
 }
 #[test]
+fn native_opencode_messages_resolve_authorized_session_url() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let (_server, mut owner, session) = start_opencode_fixture(&f);
+    let result = call_opencode_fixture(&mut owner.0, "session_messages", json!({
+        "session_ref":"https://agent.bezrabotnyi.com/#/session/opencode%3Ases_Interrupted"
+    }));
+    assert_eq!(result["session_ref"], session);
+    assert_eq!(result["page"]["messages"][0]["text"], "fixture work");
+    for reference in [
+        "https://wrong.example/#/session/opencode%3Ases_Interrupted",
+        "https://agent.bezrabotnyi.com/#/session/codex%3Ases_Interrupted",
+        "https://agent.bezrabotnyi.com/#/session/opencode%3Ases_Unknown",
+    ] {
+        let denied = call_opencode_fixture(&mut owner.0, "session_messages", json!({"session_ref": reference}));
+        assert_eq!(denied["code"], "unauthorized", "{denied}");
+    }
+}
+#[test]
+fn native_opencode_single_page_over_snapshot_limit_fails_closed() {
+    use serde_json::json;
+    let f = Fixture::new();
+    fs::write(f.root.join("oversized-history"), "").unwrap();
+    let (_server, mut owner, session) = start_opencode_fixture(&f);
+    let result = call_opencode_fixture(&mut owner.0, "session_messages", json!({"session_ref":session}));
+    assert_eq!(result["code"], "source_unavailable", "oversized history must fail closed");
+    assert!(result.get("page").is_none());
+}
+#[test]
+fn native_opencode_paged_history_over_snapshot_limit_fails_closed() {
+    use serde_json::json;
+    let f = Fixture::new();
+    fs::write(f.root.join("oversized-paged-history"), "").unwrap();
+    let (_server, mut owner, session) = start_opencode_fixture(&f);
+    let result = call_opencode_fixture(&mut owner.0, "session_messages", json!({"session_ref":session}));
+    assert_eq!(result["code"], "source_unavailable", "oversized history must fail closed");
+    assert!(result.get("page").is_none());
+}
+#[test]
 fn native_opencode_message_cursor_rejects_changed_snapshot() {
     use serde_json::json;
     let f = Fixture::new();
