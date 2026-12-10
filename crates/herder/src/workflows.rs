@@ -261,6 +261,10 @@ struct CronOccurrence {
 }
 
 impl CronOccurrence {
+    fn request_key(&self, workflow: &str) -> String {
+        format!("{workflow}:{}", digest(self.event().to_string().as_bytes()))
+    }
+
     fn event(&self) -> Value {
         json!({
             "source": "cron",
@@ -271,10 +275,14 @@ impl CronOccurrence {
     }
 
     fn matches_run(&self, run: &JobRecord) -> bool {
+        self.matches_admission(run, |revision| revision == self.definition_revision)
+    }
+
+    fn matches_admission(&self, run: &JobRecord, matches_revision: impl FnOnce(u64) -> bool) -> bool {
         run.metadata.as_ref().is_some_and(|metadata| {
-            metadata["definition_revision"].as_u64() == Some(self.definition_revision)
-                && metadata["cron_automation_revision"].as_u64() == Some(self.automation_revision)
+            metadata["cron_automation_revision"].as_u64() == Some(self.automation_revision)
                 && metadata["args"] == self.event()
+                && metadata["definition_revision"].as_u64().is_some_and(matches_revision)
         })
     }
 }
@@ -335,6 +343,8 @@ pub struct BlockDefinition {
 struct WorkflowFile {
     #[serde(default)]
     workflows: Vec<WorkflowDefinition>,
+    #[serde(default)]
+    explicit_triggers: std::collections::BTreeSet<String>,
     #[serde(default)]
     revisions: Vec<WorkflowRevision>,
     #[serde(default)]
@@ -419,7 +429,8 @@ impl WorkflowRepository {
         expected_revision: Option<u64>,
         triggers: Option<Vec<crate::mcp::catalog::WorkflowTrigger>>,
     ) -> io::Result<WorkflowDefinition> {
-        let definition = WorkflowDefinition {
+        let explicit = triggers.is_some();
+        let mut definition = WorkflowDefinition {
             name: name.to_owned(),
             source: source.to_owned(),
             triggers: triggers.or_else(|| workflow_triggers_from_source(source)),
@@ -444,8 +455,18 @@ impl WorkflowRepository {
         guard.lock()?;
         let mut file = self.read()?;
         let current = file.workflows.iter().find(|item| item.name == name);
+        let marked_explicit = file.explicit_triggers.contains(name);
+        // Older stores only distinguish explicit triggers when they differ from the source.
+        let retain_explicit = marked_explicit || current.is_some_and(|item| {
+            item.triggers != workflow_triggers_from_source(&item.source)
+        });
+        if !explicit && retain_explicit {
+            definition.triggers = current.and_then(|item| item.triggers.clone());
+        }
         let current_revision = current.map_or(0, |item| item.revision.max(1));
-        if let Some(current) = current && current.source == source && current.triggers == definition.triggers {
+        if let Some(current) = current && current.source == source && current.triggers == definition.triggers
+            && (!explicit || marked_explicit)
+        {
             let unchanged = expected_revision.is_none()
                 || expected_revision == Some(current_revision)
                 || expected_revision
@@ -459,6 +480,9 @@ impl WorkflowRepository {
                 io::ErrorKind::InvalidInput,
                 "workflow revision conflict",
             ));
+        }
+        if explicit || retain_explicit {
+            file.explicit_triggers.insert(name.to_owned());
         }
         let now = unix_ms();
         let last_revision = file.revisions.iter().filter(|item| item.name == name).map(|item| item.revision).max().unwrap_or(0);
@@ -508,6 +532,7 @@ impl WorkflowRepository {
             ));
         }
         let removed = file.workflows.remove(index);
+        file.explicit_triggers.remove(name);
         file.deleted_workflow_revisions.insert(name.to_owned(), removed.revision);
         for automation in file.automations.iter().filter(|item| item.workflow == name) {
             file.automation_revisions.insert(automation.automation_ref.clone(), automation.revision);
@@ -781,6 +806,7 @@ impl WorkflowRepository {
     fn admit_cron(
         &self,
         occurrence: &CronOccurrence,
+        jobs: &JobRegistry,
         admit: impl FnOnce(&WorkflowDefinition) -> Option<JobRecord>,
     ) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
@@ -796,8 +822,18 @@ impl WorkflowRepository {
         let Some(definition) = file.workflows.iter().find(|item| {
             item.name == automation.workflow && item.revision == occurrence.definition_revision
         }) else { return Ok(()); };
-        // Keep definition and automation writers out through durable job admission and acknowledgement.
-        let Some(run) = admit(definition).filter(|run| occurrence.matches_run(run)) else {
+        // Recover the durable admission before compiling or starting the current definition.
+        let request_key = occurrence.request_key(&definition.name);
+        let existing = jobs.list()?.into_iter().find(|job| {
+            job.kind == "workflow" && job.request_key == request_key
+        });
+        let run = match existing {
+            Some(run) => Some(run).filter(|run| occurrence.matches_admission(run, |revision| {
+                revision > 0 && revision <= occurrence.definition_revision
+            })),
+            None => admit(definition).filter(|run| occurrence.matches_run(run)),
+        };
+        let Some(run) = run else {
             return Ok(());
         };
         automation.last_fired_at_ms = Some(scheduled_at);
@@ -3142,12 +3178,12 @@ impl WorkflowApplication {
     ) -> Result<JobRecord, &'static str> {
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
         // Keep retries compatible with runs admitted before string arguments were normalized.
-        let derived_key = format!(
+        let derived_key = cron.map_or_else(|| format!(
             "{}:{}{}",
             name,
             digest(args.to_string().as_bytes()),
             cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default()
-        );
+        ), |occurrence| occurrence.request_key(&name));
         let request_key = manual_key.as_ref().map_or(derived_key, |key| format!("{name}:manual:{}", digest(key.as_bytes())));
         let mut args = normalize_workflow_args(args);
         if name == "coderabbit-fix"
@@ -3767,7 +3803,7 @@ impl WorkflowApplication {
             Err(_) => return,
         };
         for occurrence in due {
-            let _ = self.workflows.admit_cron(&occurrence, |workflow| {
+            let _ = self.workflows.admit_cron(&occurrence, &self.jobs, |workflow| {
                 self.admit_workflow_run(
                     workflow.name.clone(), workflow.source.clone(), occurrence.event(), None, None, Some(&occurrence),
                 ).ok()
@@ -8345,7 +8381,8 @@ mod tests {
         let occurrence = &claimed[0];
         assert_eq!(occurrence.automation_ref, automation.automation_ref);
         assert_eq!(occurrence.scheduled_at_ms, due);
-        reopened.admit_cron(occurrence, |_| Some(cron_test_run(occurrence))).unwrap();
+        let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
+        reopened.admit_cron(occurrence, &jobs, |_| Some(cron_test_run(occurrence))).unwrap();
         assert!(reopened.claim_due_cron(due).unwrap().is_empty());
     }
 
@@ -8659,9 +8696,10 @@ mod tests {
         let occurrence = repo.claim_due_cron(due).unwrap().remove(0);
         claimed.send(()).unwrap();
         writer.join().unwrap();
-        repo.admit_cron(&occurrence, |_| panic!("admitted edited source")).unwrap();
+        let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
+        repo.admit_cron(&occurrence, &jobs, |_| panic!("admitted edited source")).unwrap();
         let edited_occurrence = repo.claim_due_cron(due).unwrap().remove(0);
-        repo.admit_cron(&edited_occurrence, |_| Some(cron_test_run(&occurrence))).unwrap();
+        repo.admit_cron(&edited_occurrence, &jobs, |_| Some(cron_test_run(&occurrence))).unwrap();
         assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
 
         let path = repo.path.clone();
@@ -8673,8 +8711,67 @@ mod tests {
         });
         claimed.send((edited_occurrence.automation_ref.clone(), edited_occurrence.automation_revision)).unwrap();
         writer.join().unwrap();
-        repo.admit_cron(&edited_occurrence, |_| panic!("admitted disabled automation")).unwrap();
+        repo.admit_cron(&edited_occurrence, &jobs, |_| panic!("admitted disabled automation")).unwrap();
         assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
+    }
+
+    #[tokio::test]
+    async fn cron_restart_recovers_admission_before_ack_after_definition_edit() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
+        let definition = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let due = unix_ms();
+        let mut file = app.workflows.read().unwrap();
+        file.automations[0].next_fire_at_ms = Some(due);
+        app.workflows.write(&file).unwrap();
+        let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);
+        app.workflows.admit_cron(&occurrence, &app.jobs, |_| None).unwrap();
+        drop(app);
+        let app = WorkflowApplication::open(&database).unwrap();
+        assert_eq!(app.workflows.claim_due_cron(due).unwrap().len(), 1);
+        assert!(app.jobs.list().unwrap().is_empty());
+
+        // Persist only the job, as if the process exited before spawn and cron acknowledgement.
+        let event = occurrence.event();
+        let request_key = format!("sample:{}", digest(event.to_string().as_bytes()));
+        let run = app.jobs.admit("workflow", request_key, None, Some(json!({
+            "workflow": "sample", "args": event, "source": compile_workflow(source).unwrap(),
+            "definition_revision": definition.revision,
+            "cron_automation_revision": occurrence.automation_revision,
+        })), |_| false).unwrap().0;
+        drop(app);
+
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        reopened.workflows.save_source("sample", &source.replace("42", "99"), Some(definition.revision)).unwrap();
+        reopened.tick();
+        reopened.tick();
+        let automation = reopened.workflows.list_automations(Some("sample")).unwrap().remove(0);
+        assert_eq!(automation.last_fired_at_ms, Some(due));
+        assert_eq!(automation.last_run_id.as_deref(), Some(run.id.as_str()));
+        assert_eq!(reopened.jobs.list().unwrap().len(), 1);
+        assert_eq!(terminal(&reopened, &run.id).await.result, Some(json!(42)));
+    }
+
+    #[test]
+    fn cron_explicit_triggers_survive_source_edits_and_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        let repo = WorkflowRepository::open(path.clone()).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
+        let triggers = workflow_triggers_from_source(source);
+        let definition = repo.save_source_with_triggers("sample", source, Some(0), triggers.clone()).unwrap();
+        let before = repo.list_automations(Some("sample")).unwrap();
+        drop(repo);
+
+        let repo = WorkflowRepository::open(path).unwrap();
+        let edited = repo.save_source("sample", "async function main() { return 42; }", Some(definition.revision)).unwrap();
+        assert_eq!(edited.triggers, triggers);
+        assert_eq!(repo.list_automations(Some("sample")).unwrap(), before);
+        let cleared = repo.save_source_with_triggers("sample", source, Some(edited.revision), Some(vec![])).unwrap();
+        repo.save_source("sample", &format!("{source}\n// edit"), Some(cleared.revision)).unwrap();
+        assert!(repo.list_automations(Some("sample")).unwrap().is_empty());
     }
 
     #[tokio::test]
