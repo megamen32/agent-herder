@@ -757,7 +757,7 @@ pub(super) fn open_adapter(
         // (inventory, pinned-page lookup, account verification). The outer
         // deadline must not kill a healthy inner call after only 20 seconds.
         // Expiry still poisons the runner and never retries a mutation.
-        timeout: if matches!(harness.as_str(), "chatgpt" | "zai") {
+        timeout: if matches!(harness.as_str(), "chatgpt" | "deepseek" | "zai") {
             herder::adapters::browser::BROWSER_RPC_TIMEOUT
         } else if harness == "claude" {
             // The SDK waits 30s for the queued user echo. Let it return its
@@ -771,7 +771,7 @@ pub(super) fn open_adapter(
     // three seconds for core/compat startup after bounded owner handshakes.
     let client = AhapClient::open_bounded_startup(
         config,
-        matches!(harness.as_str(), "chatgpt" | "zai"),
+        matches!(harness.as_str(), "chatgpt" | "deepseek" | "zai"),
         Duration::from_secs(7),
     )
     .map_err(|error| -> Box<dyn std::error::Error> {

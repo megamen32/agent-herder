@@ -142,6 +142,7 @@ where
             if let catalog::Request::Create(catalog::Create::Named {
                 instance_ref,
                 name,
+                title,
                 cwd,
                 model,
                 reasoning_effort,
@@ -179,7 +180,7 @@ where
                 // session.
                 let receipt_ref = format!("named-intent:{suffix}");
                 let options = super::CodexCreateOptions {
-                    name: Some(name.clone()),
+                    name: Some(title.clone().unwrap_or_else(|| name.clone())),
                     cwd: Some(cwd.clone()),
                     model: model.clone(),
                     reasoning_effort: reasoning_effort.clone(),
@@ -470,6 +471,7 @@ where
             let policy = self.policy.clone();
             let retain = self.retain_until.clone();
             let identity = identity.clone();
+            let principal_id = principal.id.clone();
             use super::create_prompt::CreatePromptOutcome;
             let pending = if let Some(admission) = admission {
                 let payload = match SendPayload::new(&prompt, &attachments) {
@@ -619,19 +621,36 @@ where
                     }
                     Err(error) => return Err(error),
                 };
-                if on_complete != Some(catalog::OnComplete::None)
-                    && let Some(sender) =
-                        sender.filter(crate::application::claude_web_parent::is_claude_web)
-                    && let super::create_prompt::CreatePromptOutcome::Admitted { session, receipt } =
-                        &outcome
+                if let super::create_prompt::CreatePromptOutcome::Admitted {
+                    session,
+                    receipt,
+                    recovered,
+                } = &outcome
                 {
-                    let callback = crate::application::claude_web_parent::CloudCompletion {
-                        sender,
-                        turn_id: receipt.native_id.clone(),
-                        name: None,
+                    let callback_sender = if *recovered {
+                        authority
+                            .read_attribution(&identity, &principal_id, &session.0)
+                            .ok()
+                            .flatten()
+                            .filter(|record| !record.callback_disabled)
+                            .and_then(|record| record.parent_session)
+                    } else if on_complete != Some(catalog::OnComplete::None) {
+                        sender.clone()
+                    } else {
+                        None
                     };
-                    let _ = authority
-                        .callback_store(|mut writer| callback.enroll(&mut writer, session, &now));
+                    if let Some(sender) = callback_sender
+                        .filter(crate::application::claude_web_parent::is_claude_web)
+                    {
+                        let callback = crate::application::claude_web_parent::CloudCompletion {
+                            sender,
+                            turn_id: receipt.native_id.clone(),
+                            name: None,
+                        };
+                        let _ = authority.callback_store(|mut writer| {
+                            callback.enroll(&mut writer, session, &now)
+                        });
+                    }
                 }
                 record(outcome)
             };

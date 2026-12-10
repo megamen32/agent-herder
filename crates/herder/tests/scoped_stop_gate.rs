@@ -2936,7 +2936,7 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
             assert_eq!(second, CreatePromptOutcome::CreateUnknown);
         } else {
             assert!(
-                matches!(second,CreatePromptOutcome::Admitted{ref session,ref receipt} if session.0=="issued" && receipt.native_id=="turn-created"),
+                matches!(second,CreatePromptOutcome::Admitted{ref session,ref receipt,..} if session.0=="issued" && receipt.native_id=="turn-created"),
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
@@ -4852,13 +4852,18 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     struct Create {
         instance: InstanceRef,
         calls: AtomicUsize,
+        queue: std::sync::atomic::AtomicBool,
     }
     impl BoundedFreshRootCreate for Create {
         fn instance(&self) -> &InstanceRef {
             &self.instance
         }
         fn initial_delivery_mode(&self) -> SendMode {
-            SendMode::Queue
+            if self.queue.load(Ordering::SeqCst) {
+                SendMode::Queue
+            } else {
+                SendMode::Start
+            }
         }
         fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4900,6 +4905,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     let creator = Create {
         instance: a.instance.clone(),
         calls: AtomicUsize::new(0),
+        queue: std::sync::atomic::AtomicBool::new(true),
     };
     let sender = Sender(AtomicUsize::new(0));
     let reader = QueueReader(FixtureReader {
@@ -4916,7 +4922,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
         retain_until: "later",
     };
     let auth = f.authority();
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let result = create_with_prompt(
             &auth,
             &identity(),
@@ -4935,6 +4941,9 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
             matches!(result, CreatePromptOutcome::Admitted { .. }),
             "{result:?}"
         );
+        if attempt == 0 {
+            creator.queue.store(false, Ordering::SeqCst);
+        }
     }
     assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);

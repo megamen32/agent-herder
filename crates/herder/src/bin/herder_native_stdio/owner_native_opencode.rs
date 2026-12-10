@@ -668,39 +668,6 @@ fn bounded_status(
     }
 }
 
-#[cfg(test)]
-mod status_tests {
-    use super::bounded_status;
-
-    #[test]
-    fn terminal_failure_is_not_reported_as_idle() {
-        assert_eq!(
-            bounded_status(false, false, false, Some("failed")),
-            "failed"
-        );
-        assert_eq!(
-            bounded_status(false, false, true, Some("failed")),
-            "running"
-        );
-    }
-
-    #[test]
-    fn permission_archive_and_idle_keep_their_precedence() {
-        assert_eq!(
-            bounded_status(true, false, true, Some("failed")),
-            "needs_input"
-        );
-        assert_eq!(
-            bounded_status(false, true, false, Some("failed")),
-            "stopped"
-        );
-        assert_eq!(
-            bounded_status(false, false, false, Some("completed")),
-            "idle"
-        );
-    }
-}
-
 impl OwnerApp {
     async fn status(
         &self,
@@ -1326,4 +1293,37 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
     registry.configure(vec![binding.source.clone()])?;
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::bounded_status;
+
+    #[test]
+    fn terminal_failure_is_not_reported_as_idle() {
+        assert_eq!(
+            bounded_status(false, false, false, Some("failed")),
+            "failed"
+        );
+        assert_eq!(
+            bounded_status(false, false, true, Some("failed")),
+            "running"
+        );
+    }
+
+    #[test]
+    fn permission_archive_and_idle_keep_their_precedence() {
+        assert_eq!(
+            bounded_status(true, false, true, Some("failed")),
+            "needs_input"
+        );
+        assert_eq!(
+            bounded_status(false, true, false, Some("failed")),
+            "stopped"
+        );
+        assert_eq!(
+            bounded_status(false, false, false, Some("completed")),
+            "idle"
+        );
+    }
 }
