@@ -126,6 +126,11 @@ def check_rollback_workflows(stores: list[Path], binary: Path | None) -> None:
             value = json.loads(store.read_bytes())
         except FileNotFoundError:
             continue
+        if isinstance(value, list) and all(
+            isinstance(row, dict) and row.keys() == {"name", "source", "updatedAt"}
+            and all(isinstance(field, str) for field in row.values()) for row in value
+        ):
+            continue
         if (isinstance(value, dict) and value.keys() == {"workflows"}
                 and isinstance(value["workflows"], list)
                 and all(isinstance(row, dict) and {"name", "source"} <= row.keys()
@@ -139,7 +144,8 @@ def check_rollback_workflows(stores: list[Path], binary: Path | None) -> None:
             raise ValueError("workflow_store_rollback_incompatible")
 
 
-def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
+def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
+                 stores: tuple[Path, ...] = (), proc: Path = Path("/proc")) -> None:
     def status() -> dict[str, str]:
         result = subprocess.run(
             ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
@@ -155,6 +161,8 @@ def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
             or before.get("TriggeredBy") != ""
             or (not group and (before.get("ActiveState"), before.get("MainPID")) != ("inactive", "0"))):
         raise ValueError("workflow_writers_not_quiescent")
+    if stores:
+        verify_external_workflow_writers(stores, proc, managed_group=group)
     subprocess.run(["systemctl", "--user", "stop", unit], check=True)
     after = status()
     if (after.get("LoadState"), after.get("ActiveState"), after.get("MainPID")) != ("loaded", "inactive", "0"):
@@ -172,7 +180,8 @@ def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
                 raise ValueError("workflow_writers_not_quiescent")
 
 
-def verify_external_workflow_writers(stores: list[Path], proc: Path = Path("/proc")) -> None:
+def verify_external_workflow_writers(stores: list[Path] | tuple[Path, ...], proc: Path = Path("/proc"),
+                                     *, managed_group: str = "") -> None:
     targets = {store.resolve() for store in stores}
     identities = set()
     for target in targets:
@@ -187,6 +196,11 @@ def verify_external_workflow_writers(stores: list[Path], proc: Path = Path("/pro
         try:
             if process.stat().st_uid != os.geteuid():
                 continue
+            if managed_group:
+                groups = (process / "cgroup").read_text().splitlines()
+                managed = f"0::{managed_group}"
+                if any(group == managed or group.startswith(managed + "/") for group in groups):
+                    continue
             environment = (process / "environ").read_bytes().split(b"\0")
             prefix = b"AGENT_HERDER_WORKFLOW_STATE="
             override = next((entry[len(prefix):] for entry in environment if entry.startswith(prefix)), b"")
@@ -370,7 +384,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
     affected_stores = stores + previous_stores
     # Refuse known-incompatible targets without taking the running service down.
     check_rollback_workflows(affected_stores, binary)
-    quiesce_unit(args.unit)
+    quiesce_unit(args.unit, stores=tuple(affected_stores))
     candidate_started = False
     try:
         verify_external_workflow_writers(affected_stores)

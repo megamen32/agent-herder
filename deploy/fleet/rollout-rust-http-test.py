@@ -15,6 +15,46 @@ def load(name, path):
 rollout = load("rollout_rust_http", "deploy/fleet/rollout-rust-http.py")
 builder = load("build_rust_http", "deploy/fleet/build-rust-http.py")
 class CatalogSelection(unittest.TestCase):
+    def test_legacy_store_survives_failed_daemon_reload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            original = json.dumps({"sourceSha": old}).encode()
+            state["config"].write_bytes(original)
+            state["current"].symlink_to(root / old)
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"database": str(root / "owner.db")}))
+            store = root / "owner.workflows.json"
+            legacy = b'[{"name":"example","source":"return 1;","updatedAt":"2026-12-10T00:00:00.000Z"}]'
+            store.write_bytes(legacy)
+            args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
+                             rollback=False, public_origin=None, port=18787, auth_config=None,
+                             owner_profiles=[profile], web_root=root)
+            reload = [0]
+            started = []
+
+            def command(argv, **kwargs):
+                if argv[-1] == "daemon-reload":
+                    reload[0] += 1
+                    if reload[0] == 1:
+                        raise rollout.subprocess.CalledProcessError(1, argv)
+                if argv[-2:] == ["start", args.unit]:
+                    started.append(state["config"].read_bytes())
+                return Mock(returncode=0)
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(root / new, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "quiesce_unit"),
+                  patch.object(rollout, "verify_external_workflow_writers"),
+                  patch.object(rollout.subprocess, "run", side_effect=command)):
+                with self.assertRaises(rollout.subprocess.CalledProcessError):
+                    rollout.apply(args, Mock(spec=rollout.ResourceLease))
+            self.assertEqual(started, [original])
+            self.assertEqual(state["current"].readlink(), root / old)
+            self.assertFalse(state["dropin"].exists())
+            self.assertEqual(store.read_bytes(), legacy)
+
     def test_writer_verification_failure_restarts_unchanged_previous_service(self):
         self.assert_writer_failure_recovery(fail_at=1)
 
@@ -58,7 +98,7 @@ class CatalogSelection(unittest.TestCase):
 
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
-                  patch.object(rollout, "quiesce_unit", side_effect=lambda _: events.append("stopped")),
+                  patch.object(rollout, "quiesce_unit", side_effect=lambda _, **kwargs: events.append("stopped")),
                   patch.object(rollout, "verify_external_workflow_writers", side_effect=verify),
                   patch.object(rollout.subprocess, "run", side_effect=command)):
                 with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
@@ -103,7 +143,7 @@ class CatalogSelection(unittest.TestCase):
 
             with (patch.object(rollout, "paths", return_value=state),
                   patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
-                  patch.object(rollout, "quiesce_unit", side_effect=lambda _: events.append("quiesced")),
+                  patch.object(rollout, "quiesce_unit", side_effect=lambda _, **kwargs: events.append("quiesced")),
                   patch.object(rollout, "verify_external_workflow_writers"),
                   patch.object(rollout.subprocess, "run", side_effect=systemctl)):
                 with self.assertRaisesRegex(ValueError, "workflow_store_rollback_incompatible"):
@@ -119,6 +159,29 @@ class CatalogSelection(unittest.TestCase):
             process = root / "1234"
             process.mkdir()
             (process / "environ").write_bytes(os.fsencode(f"AGENT_HERDER_WORKFLOW_STATE={root}\0"))
+            with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                rollout.verify_external_workflow_writers([store], root)
+
+    def test_external_writer_conflict_is_detected_before_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cgroup.controllers").touch()
+            active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\n"
+            store = root / "workflows.json"
+            for pid, group in [(42, "/herder.service"), (43, "/legacy.service")]:
+                process = root / str(pid)
+                process.mkdir()
+                (process / "cgroup").write_text(f"0::{group}\n")
+                (process / "environ").write_bytes(os.fsencode(f"AGENT_HERDER_WORKFLOW_STATE={root}\0"))
+            with patch.object(rollout.subprocess, "run", return_value=Mock(stdout=active)) as systemctl:
+                with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                    rollout.quiesce_unit("herder.service", root, stores=(store,), proc=root)
+                self.assertEqual(systemctl.call_count, 1)
+            (root / "43" / "environ").write_bytes(b"")
+            stopped = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\n"
+            with patch.object(rollout.subprocess, "run", side_effect=[Mock(stdout=active), Mock(), Mock(stdout=stopped)]) as systemctl:
+                rollout.quiesce_unit("herder.service", root, stores=(store,), proc=root)
+                self.assertEqual(systemctl.call_args_list[1].args[0][-2:], ["stop", "herder.service"])
             with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
                 rollout.verify_external_workflow_writers([store], root)
 
