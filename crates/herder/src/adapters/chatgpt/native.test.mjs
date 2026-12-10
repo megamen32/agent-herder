@@ -350,15 +350,14 @@ test('a first-send witness is bound to the same attempt ticket', async t => {
   assert.deepEqual((await call('witness', args)).value, {route: 'fresh'});
 });
 
-test('native async status is scoped to the requested chat and a busy signal survives an idle-looking editor', async t => {
+test('the exact loaded chat surface overrides stale native async status', async t => {
   const {page, call} = await fixture(t, 'old');
-  for (const [status, expected] of [[-1, 'busy'], [3, 'busy'], ['running', 'busy'], [0, 'idle']]) {
+  for (const [status, expected] of [[-1, 'idle'], [3, 'idle'], [4, 'idle'], ['running', 'idle'], [0, 'idle']]) {
     await page.evaluate(status => { inventory[0].async_status = chats.old.async_status = status; }, status);
     assert.equal((await call('activity')).value.activity, expected);
-    if (expected === 'busy') assert.equal((await call('baseline')).error, 'preflight');
   }
   await page.evaluate(() => { history.replaceState({}, '', '/c/other'); });
-  for (const [status, expected] of [[-1, 'busy'], [0, 'idle'], ['unrecognized', 'unknown']]) {
+  for (const [status, expected] of [[-1, 'busy'], [4, 'unknown'], [0, 'idle'], ['unrecognized', 'unknown']]) {
     await page.evaluate(status => { inventory[0].async_status = chats.old.async_status = status; }, status);
     assert.equal((await call('activity')).value.activity, expected);
   }
