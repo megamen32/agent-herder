@@ -2,7 +2,7 @@
 
 ## Contract
 
-Base: e6b9465f79e0b141fba769a16eb9873dd9b8f3e6 in megamen32/agent-herder. Work only in owned task branches. No merge or deploy. Format changed files only. Use newly created owned tabs. Never repeat an ambiguous send; reconcile its original key.
+Base: e6b9465f79e0b141fba769a16eb9873dd9b8f3e6 in megamen32/agent-herder. Work only in owned task branches. No merge or deploy. Format changed files only. Use newly created owned tabs. User initially prohibited repeating ambiguous sends. On 2026-12-10 the user explicitly authorized repeated test sends to accelerate the work. Record separate attempt keys and keep original unknown evidence; this is test authorization, not a change to automatic retry behavior.
 
 ## Ordered work
 
@@ -51,3 +51,16 @@ Run artifacts: /home/roomhacker/.cache/herder-chatgpt-fix-20261210/. Each AHAP o
 - Task3 assigned to helper on user-named fix/chatgpt-attachments. Existing worktree was clean at32367021, an attachment fix atop e6. Preserve its history and validate upload bytes/readiness.
 - Task4 assigned to helper in a new owned branch fromfa596015. Foreign dirty terminal worktree at e39eb02e is read-only reference, never reset or committed in place.
 - User asked about central bezbrowser on44. Read-only source review supports one daemon with /mcp and /bridge. Existing44 daemon is0.4.2 with one local connected profile; pro100/maha absent. Proposed hostname currently has certificate name mismatch and HTTP502. No migration, DNS, TLS, service, extension or bootstrap changes made.
+
+
+## Current checkpoint: verified build, tasks 3/4, and ingress
+
+- Tasks 1/2 candidate built from dfe9074489030f822bcdc0b7fe24b4c62bde075a. Pinned private executable: binaries/herder-browser-dfe90744; SHA256 05cd1a3be53ca3e2191eca1ecbcd7a60d49d4d7ea3edc2c95ecd8c5175e54ce3. Cargo JSON artifact path, mtime and source HEAD verified in logs/build-first-two-receipt.json. Nothing installed.
+- Direct GPTAdmin shell:server-100 returned, verified hostname roomhacker-server-100, uid1000 and exact owned branch/HEAD before further writes. No service changes by this task.
+- Task3 reproduced fill success followed by click refusal: the uploaded batch was not stored in the composer witness. Targeted Node attachment cases passed8/8; final transport/digest Rust checks continue. Review also requires preserving unknown outcomes and checking the pre-input outside-submit boundary.
+- Task4 reproduced dropped ChatGPT completion metadata and missing exact native terminal evidence. Additional functional fixture exposed missing callback route registration in single AHAP owner and encoded-receipt versus raw-input callback-key mismatch. Targeted fixes/tests continue in fix/chatgpt-parent-callback-20261210.
+- Current Mac bezbrowser browser_status is still browsers=[] with pendingCommands=0, read through its registered MCP endpoint. Repeated live test sends are now authorized, but no profile is available for them yet.
+- Read-only ingress evidence: OpenWrt WAN443 DNATs to HAProxy at192.168.2.1:19443. /etc/haproxy-became.cfg routes bezbrowser-node-*.t.gptadmin.bezrabotnyi.com to192.168.2.100:443; the proposed bezbrowser.bezrabotnyi.com is absent and follows HAOS192.168.2.101:8443.
+- nginx100 stream config /etc/nginx/stream.d/server100-direct443.conf forwards normal SNI to127.0.0.1:8444. Its t.gptadmin vhost proxies the existing bezbrowser-node route to FRP127.0.0.1:8079.
+- nginx44 already runs in portable-nginx-runtime with host networking, config /var/lib/portable-nginx/current/nginx.conf. Existing lane192.168.2.5:18444 forwards to127.0.0.1:18445; the latter expects PROXY protocol and terminates TLS. The stream currently allows HAOS192.168.2.101 only. Ports80/443 belong to Xray.
+- A direct new-domain SNI route to nginx44 is feasible using that separate lane, with compatible PROXY forwarding, router allow entry, domain/certificate and bezbrowser Host/publicUrl configuration. Existing daemon44 listens127.0.0.1:17865 and supports /mcp + /bridge. This is a proposal only; no migration/deploy/DNS/TLS/bootstrap changes.
