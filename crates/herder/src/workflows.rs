@@ -262,6 +262,10 @@ struct CronOccurrence {
 
 impl CronOccurrence {
     fn request_key(&self, workflow: &str) -> String {
+        format!("{workflow}:cron:{}", digest(self.event().to_string().as_bytes()))
+    }
+
+    fn legacy_request_key(&self, workflow: &str) -> String {
         format!("{workflow}:{}", digest(self.event().to_string().as_bytes()))
     }
 
@@ -618,7 +622,9 @@ impl WorkflowRepository {
                 "workflow automation revision conflict",
             ));
         }
-        if automation.enabled != enabled {
+        if automation.enabled != enabled
+            || (enabled && automation.trigger.cron.is_some() && automation.next_fire_at_ms.is_none())
+        {
             automation.enabled = enabled;
             automation.revision += 1;
             automation.updated_at_ms = unix_ms();
@@ -920,14 +926,19 @@ impl WorkflowRepository {
         }) else { return Ok(()); };
         // Recover the durable admission before compiling or starting the current definition.
         let request_key = occurrence.request_key(&definition.name);
-        let existing = jobs.list()?.into_iter().find(|job| {
+        let jobs = jobs.list()?;
+        let existing = jobs.iter().find(|job| {
             job.kind == "workflow" && job.request_key == request_key
         });
+        let legacy_key = occurrence.legacy_request_key(&definition.name);
+        let matches_receipt = |run: &JobRecord| occurrence.matches_admission(run, |revision| {
+            revision > 0 && revision <= occurrence.definition_revision
+        });
         let run = match existing {
-            Some(run) => Some(run).filter(|run| occurrence.matches_admission(run, |revision| {
-                revision > 0 && revision <= occurrence.definition_revision
-            })),
-            None => admit(definition).filter(|run| occurrence.matches_run(run)),
+            Some(run) => Some(run).filter(|run| matches_receipt(run)).cloned(),
+            None => jobs.iter().find(|run| {
+                run.kind == "workflow" && run.request_key == legacy_key && matches_receipt(run)
+            }).cloned().or_else(|| admit(definition).filter(|run| occurrence.matches_run(run))),
         };
         let Some(run) = run else {
             return Ok(());
@@ -1102,15 +1113,17 @@ fn sync_automations(
                 automation_ref,
                 trigger,
                 updated_at_ms: now,
-                next_fire_at_ms: existing.enabled.then_some(next_fire_at_ms).flatten(),
+                next_fire_at_ms: if existing.enabled
+                    && (existing.trigger.cron.is_none() || existing.next_fire_at_ms.is_some())
+                { next_fire_at_ms } else { None },
                 ..existing.clone()
             },
             None => WorkflowAutomation {
                 revision: file.automation_revisions.get(&automation_ref).copied().unwrap_or(0) + 1,
                 automation_ref,
                 workflow: definition.name.clone(),
+                enabled: !allow_invalid || trigger.cron.is_none() || trigger.webhook.is_some(),
                 trigger,
-                enabled: !allow_invalid || next_fire_at_ms.is_none(),
                 created_at_ms: now,
                 updated_at_ms: now,
                 next_fire_at_ms: if allow_invalid { None } else { next_fire_at_ms },
@@ -1120,7 +1133,7 @@ fn sync_automations(
             },
         };
         if diagnostic.is_some() {
-            automation.enabled = false;
+            automation.enabled &= automation.trigger.webhook.is_some();
             automation.next_fire_at_ms = None;
         }
         automation.diagnostic = diagnostic;
@@ -3331,12 +3344,15 @@ impl WorkflowApplication {
     ) -> Result<JobRecord, &'static str> {
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
         // Keep retries compatible with runs admitted before string arguments were normalized.
-        let derived_key = cron.map_or_else(|| format!(
-            "{}:{}{}",
-            name,
+        let args_key = format!(
+            "{}{}",
             digest(args.to_string().as_bytes()),
             cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default()
-        ), |occurrence| occurrence.request_key(&name));
+        );
+        let derived_key = cron.map_or_else(
+            || format!("{name}:default:{args_key}"),
+            |occurrence| occurrence.request_key(&name),
+        );
         let request_key = manual_key.as_ref().map_or(derived_key, |key| format!("{name}:manual:{}", digest(key.as_bytes())));
         let mut args = normalize_workflow_args(args);
         if name == "coderabbit-fix"
@@ -3344,7 +3360,7 @@ impl WorkflowApplication {
         {
             args.remove("comment_id");
         }
-        let legacy_request_key = format!("{}:{}", name, digest(args.to_string().as_bytes()));
+        let normalized_digest = digest(args.to_string().as_bytes());
         let blocks = self
             .blocks
             .list()
@@ -3360,7 +3376,7 @@ impl WorkflowApplication {
         };
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        if manual_key.is_none() && cpu_limit.is_none() && legacy_request_key != request_key {
+        if cron.is_none() && manual_key.is_none() {
             let jobs = self.jobs.list().map_err(|_| "workflow_store_unavailable")?;
             if let Some(job) = jobs
                 .iter()
@@ -3368,11 +3384,23 @@ impl WorkflowApplication {
             {
                 return Ok(job.clone());
             }
-            if let Some(job) = jobs
-                .into_iter()
-                .find(|job| job.kind == "workflow" && job.request_key == legacy_request_key)
-            {
-                return Ok(job);
+            let legacy_raw_key = format!("{name}:{args_key}");
+            let legacy_manual = jobs.iter().filter(|job| {
+                job.kind == "workflow" && !job.metadata.as_ref().is_some_and(|metadata| {
+                    metadata["cron_automation_revision"].is_u64()
+                })
+            });
+            if let Some(job) = legacy_manual.clone().find(|job| job.request_key == legacy_raw_key) {
+                return Ok(job.clone());
+            }
+            if cpu_limit.is_none() {
+                let normalized_key = format!("{name}:default:{normalized_digest}");
+                let legacy_normalized_key = format!("{name}:{normalized_digest}");
+                if let Some(job) = jobs.iter().find(|job| job.kind == "workflow" && job.request_key == normalized_key)
+                    .or_else(|| legacy_manual.clone().find(|job| job.request_key == legacy_normalized_key))
+                {
+                    return Ok(job.clone());
+                }
             }
         }
         let mut metadata = json!({
@@ -3387,7 +3415,6 @@ impl WorkflowApplication {
             "cpu_ms": 0
         });
         if let Some(cron) = cron {
-            // Keep the occurrence's existing request key so a revision change cannot replay it.
             metadata["cron_automation_revision"] = json!(cron.automation_revision);
         }
         if let Some(host) = &self.host {
@@ -8731,6 +8758,50 @@ mod tests {
     }
 
     #[test]
+    fn legacy_mixed_trigger_keeps_webhook_without_arming_cron() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        fs::write(&path, json!({"workflows":[{
+            "name":"sample", "source":"export const on = {cron: '* * * * *', webhook: {provider: 'github', event: 'push'}}; async function main() {}", "builtin":false
+        }]}).to_string()).unwrap();
+        let repo = WorkflowRepository::open(path.clone()).unwrap();
+        let row = repo.list_automations(Some("sample")).unwrap().remove(0);
+        assert!(row.trigger.webhook.is_some());
+        assert!(row.enabled);
+        assert_eq!(row.next_fire_at_ms, None);
+        assert_eq!(repo.webhook_workflows(&json!({"source":"github","event":"push"})).unwrap().len(), 1);
+        let repo = WorkflowRepository::open(path).unwrap();
+        assert_eq!(repo.list_automations(Some("sample")).unwrap(), vec![row.clone()]);
+        let definition = repo.get("sample").unwrap().unwrap();
+        repo.save_source("sample", &definition.source.replace("* * * * *", "*/5 * * * *"), Some(definition.revision)).unwrap();
+        let edited = repo.list_automations(Some("sample")).unwrap().remove(0);
+        assert_eq!(edited.next_fire_at_ms, None);
+        assert!(repo.set_automation(&edited.automation_ref, edited.revision, true).unwrap().next_fire_at_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn cron_and_manual_admissions_are_disjoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
+        app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let mut file = app.workflows.read().unwrap();
+        let due = unix_ms();
+        file.automations[0].next_fire_at_ms = Some(due);
+        app.workflows.write(&file).unwrap();
+        let occurrence = app.workflows.claim_due_cron(due).unwrap().remove(0);
+        let event = occurrence.event();
+        let manual = app.admit_workflow_run("sample".into(), source.into(), event.clone(), None, None, None).unwrap();
+        app.tick_cron_automations();
+        let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
+        let cron_id = automation.last_run_id.unwrap();
+        assert_ne!(cron_id, manual.id);
+        assert_eq!(app.admit_workflow_run("sample".into(), source.into(), event, None, None, None).unwrap().id, manual.id);
+        assert_eq!(terminal(&app, &cron_id).await.result, Some(json!(42)));
+        assert_eq!(terminal(&app, &manual.id).await.result, Some(json!(42)));
+    }
+
+    #[test]
     fn legacy_definition_is_migrated_to_revision_and_automation_records() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("workflows.json");
@@ -9139,6 +9210,9 @@ mod tests {
         assert_eq!(automation.last_run_id.as_deref(), Some(run.id.as_str()));
         assert_eq!(reopened.jobs.list().unwrap().len(), 1);
         assert_eq!(terminal(&reopened, &run.id).await.result, Some(json!(42)));
+        let manual = reopened.admit_workflow_run("sample".into(), source.into(), event, None, None, None).unwrap();
+        assert_ne!(manual.id, run.id);
+        assert_eq!(terminal(&reopened, &manual.id).await.result, Some(json!(42)));
     }
 
     #[test]
@@ -13302,7 +13376,7 @@ mod tests {
         assert_eq!(
             job.request_key,
             format!(
-                "workflow-name:{}",
+                "workflow-name:default:{}",
                 digest(Value::String(raw.into()).to_string().as_bytes())
             )
         );
