@@ -226,13 +226,13 @@ export function WorkflowWorkspace({
     {section === "executions" && <div className="workflow-runs-layout">
       <section className="workflow-run-list" aria-label="История запусков"><div className="workflow-section-heading"><div><span className="eyebrow">EXECUTIONS / HISTORY</span><h3>История запусков</h3></div><p>Конкретные выполнения с фактической трассой, квитанциями и ошибками.</p></div>
         {overview.executions.length === 0 ? <div className="workflow-empty"><strong>История пуста</strong><span>Запустите определение вручную или включите триггер.</span></div> : overview.executions.map((execution) => <ExecutionRow execution={execution} selected={inspectedExecution?.id === execution.id} onSelect={() => chooseExecution(execution)} key={execution.id} />)}
-      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} />
+      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} onRetry={onRetryInspection} />
     </div>}
 
     {section === "active" && <div className="workflow-runs-layout">
       <section className="workflow-run-list" aria-label="Активные запуски"><div className="workflow-section-heading"><div><span className="eyebrow">ACTIVE RUNS</span><h3>Активные запуски</h3></div><p>Сейчас выполняются или ждут внешнего события.</p></div>
         {overview.activeRuns.length === 0 ? <div className="workflow-empty"><strong>Активных запусков нет</strong><span>Завершённые запуски остаются в истории.</span></div> : overview.activeRuns.map((execution) => <ExecutionRow execution={execution} selected={inspectedExecution?.id === execution.id} onSelect={() => chooseExecution(execution)} key={execution.id} />)}
-      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} />
+      </section><WorkflowInspection definition={definition?.name === inspectedExecution?.workflowName ? definition : undefined} execution={inspectedExecution} onRetry={onRetryInspection} />
     </div>}
   </div>;
 }

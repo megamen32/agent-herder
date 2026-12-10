@@ -86,6 +86,11 @@ const overview: WorkflowOverview = {
 };
 
 describe("workflow API contract", () => {
+  it.each(["executions", "active"] as const)("offers inspection retry on %s", (section) => {
+    const execution = { ...overview.activeRuns[0], inspectionErrors: { graph: "graph unavailable" } };
+    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection={section} selectedExecution={execution} onRetryInspection={() => {}} />);
+    expect(markup).toContain("Повторить инспекцию");
+  });
   it("keeps the editable definition when its graph is unavailable", async () => {
     const fetchImpl: typeof fetch = async (input) => String(input).endsWith("/graph")
       ? new Response(JSON.stringify({ error: "graph unavailable" }), { status: 503 })
