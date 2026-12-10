@@ -11,6 +11,18 @@ use rmcp::model::{CallToolResult, DetailedTask, GetTaskResult, Task, TaskPayload
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+/// Only closed adapter codes cross the public diagnostic boundary. Persisted
+/// rows may contain private native error text or an already projected result.
+pub(super) fn adapter_refusal_reason(diagnostic: &Value) -> &'static str {
+    diagnostic
+        .get("reason")
+        .or_else(|| diagnostic.pointer("/structuredContent/reason"))
+        .and_then(Value::as_str)
+        .and_then(crate::adapters::browser::BrowserSubmitReason::parse)
+        .map(|reason| reason.as_str())
+        .unwrap_or("native_adapter_refused")
+}
+
 impl ScopedAuthority {
     /// Finalize and read a delivery task using the authoritative store. The
     /// terminal status/result are persisted together and never overwritten.
@@ -126,7 +138,7 @@ impl ScopedAuthority {
                         } else {
                             return Err(GateError::Store);
                         };
-                        serde_json::to_value(Diagnostic {
+                        let mut body = serde_json::to_value(Diagnostic {
                             code,
                             field,
                             received: None,
@@ -137,7 +149,11 @@ impl ScopedAuthority {
                             receipt_ref: None,
                             diagnostic_ref: None,
                         })
-                        .map_err(|_| GateError::Store)?
+                        .map_err(|_| GateError::Store)?;
+                        if code == "adapter_refused" {
+                            body["reason"] = json!(adapter_refusal_reason(&diagnostic));
+                        }
+                        body
                     } else {
                         serde_json::to_value(Diagnostic::outcome_unknown(None))
                             .map_err(|_| GateError::Store)?
@@ -205,5 +221,29 @@ impl ScopedAuthority {
                 .insert("herder/settingsDecision".into(), decision);
         }
         Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_refusal_reason_reads_raw_and_projected_closed_codes_only() {
+        let reason = "chatgpt_baseline_draft_not_empty";
+        for value in [
+            json!({"reason":reason}),
+            json!({"structuredContent":{"reason":reason}}),
+        ] {
+            assert_eq!(adapter_refusal_reason(&value), reason);
+        }
+        for value in [
+            Value::Null,
+            json!({"reason":"private prompt token=secret"}),
+            json!({"structuredContent":{"reason":"account-private"}}),
+            json!({"reason":429}),
+        ] {
+            assert_eq!(adapter_refusal_reason(&value), "native_adapter_refused");
+        }
     }
 }

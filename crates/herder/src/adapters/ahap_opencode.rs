@@ -1122,7 +1122,13 @@ impl AhapOpenCode {
                 || result.get("admission").and_then(Value::as_str) == Some("not_submitted"))
         {
             return Err(SubmitError::DefinitelyNotSent {
-                reason: "native adapter reports no admission".into(),
+                reason: result
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .and_then(crate::adapters::browser::BrowserSubmitReason::parse)
+                    .map(|reason| reason.as_str())
+                    .unwrap_or("native_adapter_refused")
+                    .into(),
             });
         }
         let id = result
@@ -1458,6 +1464,12 @@ for line in sys.stdin:
   else:assert p['options']['queue'] is True and 'start' not in p['options']
   if os.environ['MODE']=='zcode_eof':sys.exit(0)
   if os.environ['MODE']=='cold_unknown':v={'ok':False,'admissionUnknown':True,'inputId':'key'}
+  elif os.environ['MODE'].startswith('refused_'):
+   v={'ok':False,'notSubmitted':True,'admission':'not_submitted','inputId':'key','sessionId':session,'harness':harness}
+   if os.environ['MODE']=='refused_safe':v['reason']='chatgpt_baseline_draft_not_empty'
+   if os.environ['MODE']=='refused_private':v['reason']='private prompt token=secret'
+   if os.environ['MODE']=='refused_unknown':v.update({'reason':'chatgpt_baseline_draft_not_empty','admissionUnknown':True})
+   if os.environ['MODE']=='refused_uncorrelated':v.update({'reason':'chatgpt_baseline_draft_not_empty','sessionId':'other'})
   elif os.environ['MODE']=='runner_receipt':v={'ok':True,'admitted':True,'pending':True,'inputId':'agent-herder:auto:key'}
   elif os.environ['MODE']=='missing':v={'ok':True,'admitted':True}
   else:v={'ok':True,'admitted':True,'nativeInputMessageId':native_id}
@@ -1819,6 +1831,43 @@ for line in sys.stdin:
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert!(!trace.lines().any(|m| m == "createSession"));
     }
+    #[test]
+    fn browser_adapter_refusal_preserves_only_closed_reasons_and_unknown_stays_unknown() {
+        for (mode, expected) in [
+            ("refused_safe", Some("chatgpt_baseline_draft_not_empty")),
+            ("refused_private", Some("native_adapter_refused")),
+            ("refused_missing", Some("native_adapter_refused")),
+            ("refused_unknown", None),
+            ("refused_uncorrelated", None),
+        ] {
+            let (f, b) = setup_with_policy(mode, "chatgpt", SendMode::Queue, "chat").unwrap();
+            let target = SessionAddress {
+                instance: b.instance.clone(),
+                native_session_id: "chat".into(),
+            };
+            let result = b.send_message(
+                target,
+                json!({"activeTurnOnly":false,"inputId":"key","queue":true}),
+                &RequestKey("key".into()),
+                None,
+            );
+            match (expected, result) {
+                (Some(expected), Err(SubmitError::DefinitelyNotSent { reason })) => {
+                    assert_eq!(reason, expected, "{mode}");
+                }
+                (None, Err(SubmitError::OutcomeUnknown { .. })) => {}
+                (expected, result) => panic!("{mode}: expected {expected:?}, got {result:?}"),
+            }
+            drop(b);
+            let trace = fs::read_to_string(f.0.join("trace")).unwrap();
+            assert_eq!(
+                trace.lines().filter(|m| *m == "sendMessage").count(),
+                1,
+                "{mode}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn exact_start_receipt_and_native_readback() {
         let (f, b) = setup("success");
