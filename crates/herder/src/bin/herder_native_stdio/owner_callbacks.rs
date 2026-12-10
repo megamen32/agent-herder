@@ -308,35 +308,92 @@ mod reportable_tests {
 const FULL_READ_BUDGET: usize = 8;
 
 /// A thread is read in full only when its index stamp moved since the last read.
-fn unchanged(seen: &HashMap<SessionRef, i64>, child: &SessionRef, stamp: Option<&i64>) -> bool {
+fn unchanged<K: std::hash::Hash + Eq>(
+    seen: &HashMap<K, i64>,
+    child: &K,
+    stamp: Option<&i64>,
+) -> bool {
     stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
+}
+
+fn select_candidates(eligible: &[bool], cursor: &mut usize) -> HashSet<usize> {
+    let mut selected = HashSet::new();
+    if eligible.is_empty() {
+        return selected;
+    }
+    let start = *cursor % eligible.len();
+    for offset in 0..eligible.len() {
+        let index = (start + offset) % eligible.len();
+        if eligible[index] {
+            selected.insert(index);
+            if selected.len() == FULL_READ_BUDGET {
+                *cursor = (index + 1) % eligible.len();
+                return selected;
+            }
+        }
+    }
+    *cursor = start;
+    selected
 }
 
 /// Terminal turns become outbox rows here. Only children with a parent are
 /// tracked and nothing in a tick waits for a parent: the delivery worker
 /// sends what this scan accepted.
-fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize, usize) {
+fn scan(
+    bindings: &[BoundOwner],
+    seen: &mut HashMap<(std::path::PathBuf, String, String, String, String), i64>,
+    cursor: &mut usize,
+) -> (usize, usize) {
     let groups: Vec<_> = bindings
         .iter()
         .filter(|b| b.adapter_available)
-        .filter_map(|b| tracked_children(b).ok().map(|children| (b, children)))
+        .filter_map(|b| {
+            tracked_children(b).ok().map(|children| {
+                let stamps = b.callback_stamps(
+                    &children
+                        .iter()
+                        .map(|child| child.target.native_session_id.clone())
+                        .collect::<Vec<_>>(),
+                );
+                (b, children, stamps)
+            })
+        })
         .collect();
-    let tracked: usize = groups.iter().map(|(_, children)| children.len()).sum();
+    let tracked: usize = groups.iter().map(|(_, children, _)| children.len()).sum();
     let mut edges = std::collections::HashMap::<_, std::collections::HashMap<_, _>>::new();
-    for (binding, children) in &groups {
+    for (binding, children, _) in &groups {
         let parents = edges.entry(binding.policy.principal.0.clone()).or_default();
         for child in children {
             parents.insert(child.target.clone(), child.parent.clone());
         }
     }
+    let seen_ref = &*seen;
+    let eligible: Vec<_> = groups
+        .iter()
+        .flat_map(|(binding, children, stamps)| {
+            children.iter().map(move |child| {
+                let key = (
+                    binding.policy.db.clone(),
+                    binding.policy.generation.clone(),
+                    binding.policy.principal.0.clone(),
+                    child.reference.clone(),
+                    child.target.native_session_id.clone(),
+                );
+                !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id))
+            })
+        })
+        .collect();
+    let selected = select_candidates(&eligible, cursor);
     let mut full_reads = 0usize;
-    for (child_owner, children) in groups {
+    let mut index = 0usize;
+    for (child_owner, children, stamps) in groups {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
             policy.db.clone(),
             policy.gate.clone(),
             policy.generation.clone(),
         ) else {
+            index += children.len();
             continue;
         };
         let prefix = completion::callback_message_prefix();
@@ -349,12 +406,6 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
                     .map(|callback| (child.reference.clone(), callback.turn_id.clone()))
             })
             .collect();
-        let stamps = child_owner.callback_stamps(
-            &children
-                .iter()
-                .map(|child| child.target.native_session_id.clone())
-                .collect::<Vec<_>>(),
-        );
         for TrackedChild {
             reference,
             parent,
@@ -362,6 +413,11 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
             completion,
         } in children
         {
+            let selected_child = selected.contains(&index);
+            index += 1;
+            if !selected_child {
+                continue;
+            }
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
@@ -373,22 +429,27 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
             ) else {
                 continue;
             };
+            full_reads += 1;
             if child_owner.callback_control.is_some() {
-                let stamp = stamps.get(&address.native_session_id);
-                if unchanged(seen, &child, stamp) {
-                    continue;
-                }
                 // A running turn changed the index too; its owner process knows.
                 if child_owner.callback_running(&address) {
                     continue;
                 }
-                if full_reads >= FULL_READ_BUDGET {
-                    continue;
-                }
-                full_reads += 1;
-                if let Some(stamp) = stamp {
+                if let Some(stamp) = stamps
+                    .get(&target.native_session_id)
+                    .filter(|_| address.native_session_id == target.native_session_id)
+                {
                     // Taken before the full read: a change during it counts again.
-                    seen.insert(child.clone(), *stamp);
+                    seen.insert(
+                        (
+                            policy.db.clone(),
+                            policy.generation.clone(),
+                            policy.principal.0.clone(),
+                            reference.clone(),
+                            target.native_session_id.clone(),
+                        ),
+                        *stamp,
+                    );
                 }
             }
             let Ok(turns) = child_owner.callback_turns(&address, &child) else {
@@ -776,7 +837,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
         }
     });
     let scan_bindings = bindings.clone();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), 0usize)));
     let mut tick = 0u32;
     tokio::spawn(async move {
         loop {
@@ -791,7 +852,8 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                 let Ok(mut seen) = seen.lock() else {
                     return (0usize, 0usize, Duration::ZERO);
                 };
-                let (tracked, full_reads) = scan(&owners, &mut seen);
+                let (seen, cursor) = &mut *seen;
+                let (tracked, full_reads) = scan(&owners, seen, cursor);
                 (tracked, full_reads, started.elapsed())
             })
             .await
@@ -829,6 +891,42 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planner_skips_unchanged_before_authorization_or_control() {
+        let mut cursor = 0;
+        let seen = HashMap::from([(String::from("native"), 7)]);
+        let eligible = [!unchanged(&seen, &String::from("native"), Some(&7))];
+        assert!(select_candidates(&eligible, &mut cursor).is_empty());
+    }
+
+    #[test]
+    fn planner_bounds_changed_and_unknown_work() {
+        let mut cursor = 0;
+        let seen = HashMap::from([(String::from("native"), 7)]);
+        let eligible: Vec<_> = (0..32)
+            .map(|i| {
+                !unchanged(
+                    &seen,
+                    &String::from("native"),
+                    if i % 2 == 0 { Some(&8) } else { None },
+                )
+            })
+            .collect();
+        assert_eq!(
+            select_candidates(&eligible, &mut cursor).len(),
+            FULL_READ_BUDGET
+        );
+    }
+
+    #[test]
+    fn planner_rotates_until_every_candidate_is_selected() {
+        let mut cursor = 0;
+        let mut selected = HashSet::new();
+        for _ in 0..5 {
+            selected.extend(select_candidates(&[true; 32], &mut cursor));
+        }
+        assert_eq!(selected.len(), 32);
+    }
     #[test]
     fn a_thread_without_a_stamp_is_always_read_and_a_known_stamp_is_read_once() {
         let child = SessionRef("session:child".into());
