@@ -1306,8 +1306,13 @@ fn launch_recovery_owner_with_config(
     child.stdout = Some(output.into_inner());
     // Keep the owner from blocking when its diagnostic pipe fills during waits.
     let mut stderr = child.stderr.take().unwrap();
+    let mut log = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(f.root.join("owner-stderr.log"))
+        .unwrap();
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        let _ = std::io::copy(&mut stderr, &mut log);
     });
     child
 }
@@ -2260,7 +2265,8 @@ fn native_opencode_owner_discovers_and_recovers_an_unregistered_session_once() {
             }
             assert!(
                 owner.try_wait().unwrap().is_none() && Instant::now() < deadline,
-                "owner did not recover the listed OpenCode session (restart={restart}, admitted={admitted})"
+                "owner did not recover the listed OpenCode session (restart={restart}, admitted={admitted}): {}",
+                fs::read_to_string(f.root.join("owner-stderr.log")).unwrap_or_default()
             );
             thread::sleep(Duration::from_millis(30));
         }

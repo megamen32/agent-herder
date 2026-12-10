@@ -64,6 +64,56 @@ fn overdue_callback_notifies_parent_once() {
 }
 
 #[test]
+fn configured_warning_deadline_is_used() {
+    const CHILD: &str = "HERDER_TEST_CALLBACK_TIMEOUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "configured_warning_deadline_is_used"])
+            .env(CHILD, "1")
+            .env("HERDER_CALLBACK_FAILURE_MINUTES", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.sqlite");
+    let writer = Writer::create_file(&path).unwrap();
+    let now = Cell::new(1_000);
+    let event = ChildCompletion {
+        event_id: "turn".into(),
+        child: SessionRef("child".into()),
+        parent: Some(SessionRef("callback-parent:opencode:host:session".into())),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    CompletionCore::new(writer, || now.get())
+        .accept_payload(&event, json!({"message":"result"}))
+        .unwrap();
+    let store = Store(path);
+    let notices = Cell::new(0);
+    let mut send = |item: &OutboxItem| {
+        if item.payload["kind"] == "callback_delivery_failure" {
+            notices.set(notices.get() + 1);
+            Ok(Some(json!({"outcome":"confirmed"})))
+        } else {
+            Err(ParentSinkError::unknown("delivery_unconfirmed"))
+        }
+    };
+    deliver_due(&store, || now.get(), &mut send, |_| {});
+    now.set(60_999);
+    deliver_due(&store, || now.get(), &mut send, |_| {});
+    assert_eq!(notices.get(), 0);
+    now.set(61_000);
+    deliver_due(&store, || now.get(), &mut send, |_| {});
+    assert_eq!(notices.get(), 1);
+}
+
+#[test]
 fn failed_callback_reports_the_error() {
     use herder::application::completion::{outbox_key, outbox_status};
     let directory = tempfile::tempdir().unwrap();
