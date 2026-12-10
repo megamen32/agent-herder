@@ -1,12 +1,13 @@
 """Loopback native API for the Rust owner's recovery and restart test."""
 import json
+import os
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 
-session_id = "ses_Interrupted"
+session_id = os.environ.get("HERDER_FAKE_SESSION_ID", "ses_Interrupted")
 base = "/api/session/" + session_id
 started = int(time.time() * 1000) - 1000
 session = {
