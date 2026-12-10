@@ -29,7 +29,7 @@
 - **Файл:** `crates/herder/src/workflows.rs:2137–2482`; цикл одновременно выбирает действия, меняет registry и запускает Tokio-задачи.
 - **Вынести:** `decide_workflow_tick(now_ms, jobs, owns_legacy_jobs, slot_limits, occupied, inflight) -> Vec<TickAction>` для cancel/resume/advance/poll/slot/dispatch/noop.
 - **Юнит-тест:** семь случаев: чужая, отменяемая, signed finding, interrupted, timer, ask с занятым и свободным слотом.
-- **Готово когда:** `tick` читает snapshot и применяет `TickAction`, без ветвей политики; старые тесты зелёные.
+- **Готово когда:** `tick` читает snapshot и применяет `TickAction`, без ветвей политики; решение для следующего ask в том же tick учитывает исход допуска предыдущего (отказ `record_dispatch_attempt` не занимает слот, `inflight` перепроверяется под блокировкой при применении) и покрыто юнит-тестом; старые тесты зелёные.
 
 **R3. Переход `advance`.** Зависимость: после R2.
 - **Файл:** `crates/herder/src/workflows.rs:3130–3335`; JS-выполнение, часы, registry и решение следующего состояния смешаны.
