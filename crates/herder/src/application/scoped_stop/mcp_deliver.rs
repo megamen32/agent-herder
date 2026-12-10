@@ -584,10 +584,15 @@ where
                         let _ = authority.callback_store(|mut writer| callback.enroll(&mut writer, &session, &now));
                     }
                 }
-                // A durable intent is the single reconciliation surface: the
-                // caller reads the task and sees the terminal diagnostic,
-                // including a verified refusal. The idempotency conflict wins
-                // first; without a durable intent nothing was submitted.
+                // Native admission is authoritative even when resolution or mode
+                // negotiation changed the exact dispatch hash during delivery.
+                if matches!(
+                    result,
+                    Ok(crate::application::reconcile::DurableDispatch::Admitted(_))
+                ) {
+                    return Ok("task");
+                }
+                // Otherwise the durable intent is the reconciliation surface.
                 match lookup()? {
                     Some(hash) if hash != expected => Ok("conflict"),
                     Some(_) => Ok(if authority

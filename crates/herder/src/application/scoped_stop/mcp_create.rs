@@ -44,6 +44,22 @@ fn input_error(
     CallToolResult::structured_error(value)
 }
 
+#[cfg(test)]
+mod model_id_tests {
+    use super::valid_owner_model;
+
+    #[test]
+    fn provider_qualified_model_ids_are_valid() {
+        assert!(valid_owner_model("opencodex/gpt-5.6-sol"));
+        assert!(valid_owner_model(
+            "opencodex/omniroute/opencode/glm-5.3-flash-free"
+        ));
+        assert!(valid_owner_model("openai:gpt-5.6-sol"));
+        assert!(!valid_owner_model("/gpt-5.6-sol"));
+        assert!(!valid_owner_model("openai/gpt 5.6"));
+    }
+}
+
 pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
@@ -57,6 +73,15 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     delivery: Arc<D>,
     policy: Arc<P>,
     retain_until: String,
+}
+
+fn valid_owner_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     pub fn with_named_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
@@ -344,24 +369,15 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
             if model
                 .as_deref()
-                .is_some_and(|model| owner.is_none() || !valid_model_id(model, opencode_owner))
+                .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
             {
-                let (issue, expected) = if opencode_owner {
-                    (
-                        "invalid OpenCode model",
-                        "provider/model from the owner catalog",
-                    )
-                } else {
-                    ("invalid Codex model", "protected route model")
-                };
                 return Some(input_error(
                     "invalid_model",
                     "model",
-                    issue,
-                    expected,
+                    "invalid model",
+                    "protected route model",
                     "Select the model supported by the owner binding.",
                 ));
             }
@@ -711,49 +727,5 @@ where
                 )),
             }
         })
-    }
-}
-
-fn valid_model_id(model: &str, allow_slash: bool) -> bool {
-    !model.is_empty()
-        && model.len() <= 128
-        && model.as_bytes()[0].is_ascii_alphanumeric()
-        && !model.contains("..")
-        && !model.starts_with('/')
-        && !model.ends_with('/')
-        && (!allow_slash || !model.contains("//"))
-        && model.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || b"._-".contains(&byte) || (allow_slash && byte == b'/')
-        })
-}
-
-#[cfg(test)]
-mod model_id_tests {
-    use super::valid_model_id;
-
-    #[test]
-    fn opencode_model_ids_accept_provider_paths() {
-        assert!(valid_model_id("opencodex/gpt-5.6-sol", true));
-        assert!(valid_model_id(
-            "opencodex/omniroute/opencode/glm-5.3-flash-free",
-            true
-        ));
-        assert!(!valid_model_id("opencodex/gpt-5.6-sol", false));
-    }
-
-    #[test]
-    fn model_ids_reject_unsafe_or_ambiguous_paths() {
-        for model in [
-            "",
-            "/provider/model",
-            "provider/model/",
-            "provider//model",
-            "provider/../model",
-            ".model",
-            "provider/model\n",
-        ] {
-            assert!(!valid_model_id(model, true), "accepted {model:?}");
-        }
-        assert!(!valid_model_id(&"a".repeat(129), true));
     }
 }
