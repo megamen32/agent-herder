@@ -132,6 +132,29 @@ benchmark output under its own private fixture directory. They retain or
 strengthen assertions for no duplicate effects, no unauthorized admission and
 no leaked attachment/native diagnostic material.
 
+The first supported-host candidate run passed the basic real MCP scenario and
+the isolation, workflow-exec, policy and legacy supervision targets. It exposed
+a shared-owner legacy workflow access regression: the new instance check also
+restricted workflows without native capability. A new focused test failed RED;
+the corrected boundary keeps legacy same-principal access while preserving exact
+instance checks for native-enabled runs. All 142 workflow module tests then
+passed, including a separate native cross-instance denial regression.
+
+A separate RED test demonstrated that the generic `job_get`, `job_cancel` and
+`job_list` path could bypass native-policy revocation. These aliases now apply
+the same principal, native instance and current-policy checks; listings filter
+inaccessible runs before applying their limit. The real revoked-policy output
+test is GREEN and verifies that the registry bytes remain unchanged.
+
+Remaining fixture corrections align Codex receipt metadata with the existing
+`thread/turns/list` reader, bind a strict Current-mode refusal to an explicit turn,
+and exercise lazy ZCode parent registration after a confirmed child completion.
+The sandbox cancellation fault now injects loss of the exact owned helper after
+the durable stop reason, or observes that the supervisor already proved the tree
+complete. It no longer assumes a graceful exit cannot report a legitimate program
+result. All 25 process IO tests and the corrected Codex fixture are GREEN locally;
+supported-host confirmation of the remaining adapter fixtures is in progress.
+
 ## Measurement definitions and limitations
 
 Five native `/usr/bin/true` samples measured admission-to-spawn at 31–995 ms,
@@ -162,9 +185,11 @@ and no speedup is claimed. The three-way performance comparison remains partial.
 - [x] Full clippy, test-target compilation and binary builds.
 - [x] Real MCP restart/replay/cancel acceptance with observed zero AI sessions.
 - [ ] Passing full supported-host Cargo suite and real MCP Git/Cargo workflow.
-- [ ] Published feature branch and PR to main.
+- [x] Published feature branch.
+- [ ] PR to main.
 
-Published implementation commit: pending. PR: pending. Machine-readable evidence
+Published implementation commit: `3111960d5b5de11fc2eb3e477ee5a0be597c09e1`.
+Follow-up compatibility corrections are under validation. PR: pending. Machine-readable evidence
 is in `workflow-native-exec-evidence.json`; user documentation is in
 `docs/workflow-native-exec.md`. Only publication-safe technical evidence belongs
 in these repository documents.

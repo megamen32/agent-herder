@@ -12,7 +12,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const PARENT: &str = "sess_67a420d8-bdd0-4d5a-9adb-7a8f68609a47";
+const PARENT: &str = "sess_parent_fixture";
 
 struct Fixture {
     root: PathBuf,
@@ -83,9 +83,10 @@ impl Fixture {
             &adapter,
             r##"import json,os,sys,time
 harness=os.environ['AHAP_HARNESS']
-parent='sess_67a420d8-bdd0-4d5a-9adb-7a8f68609a47'
+parent='sess_parent_fixture'
 child='sess_child_fixture'
 stamp=int(time.time()*1000)
+messages={}
 for line in sys.stdin:
  r=json.loads(line); m=r['method']; p=r.get('params',{})
  if m=='initialize':
@@ -94,11 +95,16 @@ for line in sys.stdin:
  elif m=='createSession': v={'id':child,'harness':harness}
  elif m=='getQueuedContinuationState':
   sid=p['id']; v={'id':sid,'harness':harness,'status':'idle','meta':{'nativeLoaded':False,'nativeStateObserved':False,'nativeColdContinuation':{'contract':'cold-queue-subscription-v1','state':'cold_preparable','sessionId':sid,'fingerprint':'a'*64,'observedAtMs':stamp}}}
- elif m=='getSession': v={'id':p['id'],'harness':harness,'status':'running' if p['id']==child else 'idle','cwd':os.environ['HOME']}
- elif m=='getSessionMessages': v=[{'id':'msg_fixture','inputId':p.get('inputId'),'sessionId':child,'role':'user','text':'child fixture'}]
+ elif m=='getSession':
+  completed=os.path.exists(os.path.join(os.environ['HOME'],'child-completed'))
+  v={'id':p['id'],'harness':harness,'status':'running' if p['id']==child and not completed else 'idle','cwd':os.environ['HOME']}
+  if p['id']==child: v['meta']={'nativeLastTurn':{'turnId':'turn_fixture','status':'completed' if completed else 'running'}}
+ elif m=='getSessionMessages': v=messages.get(p['id'],[])
  elif m=='sendMessage':
-  if p.get('options',{}).get('inputId','').startswith('callback:'): open(os.path.join(os.environ['HOME'],'callback-sent'),'a').write('1')
-  v={'ok':True,'admitted':True,'nativeInputMessageId':'msg_fixture','inputId':p.get('options',{}).get('inputId')}
+  options=p.get('options',{}); mid='msg_'+str(sum(map(len,messages.values())))
+  if options.get('inputId','').startswith('callback:'): open(os.path.join(os.environ['HOME'],'callback-sent'),'a').write('1')
+  messages.setdefault(p['id'],[]).append({'id':mid,'inputId':options.get('inputId'),'sessionId':p['id'],'role':'user','text':options['message']})
+  v={'ok':True,'admitted':True,'nativeInputMessageId':mid,'inputId':options.get('inputId')}
  else: raise Exception(m)
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':v}),flush=True)
 "##,
@@ -221,8 +227,14 @@ fn zcode_parent_is_registered_for_callback_without_losing_attribution() {
         .unwrap()
         .to_owned();
 
+    // Parent registration is lazy: a running child has no completion to route.
+    assert_eq!(parent_binding_count(&fixture.db), 0);
+    assert!(!fixture.root.join("callback-sent").exists());
+    fs::write(fixture.root.join("child-completed"), "").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while parent_binding_count(&fixture.db) == 0 && std::time::Instant::now() < deadline {
+    while (parent_binding_count(&fixture.db) == 0 || !fixture.root.join("callback-sent").exists())
+        && std::time::Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(
@@ -230,7 +242,10 @@ fn zcode_parent_is_registered_for_callback_without_losing_attribution() {
         1,
         "ZCode parent was not registered"
     );
-    assert!(!fixture.root.join("callback-sent").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.root.join("callback-sent")).unwrap(),
+        "1"
+    );
     let connection = Connection::open(&fixture.db).unwrap();
     let raw: String = connection
         .query_row(

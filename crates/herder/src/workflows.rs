@@ -1856,7 +1856,52 @@ impl WorkflowApplication {
         identity: &ConnectionIdentity,
         request: catalog::Request,
     ) -> Option<CallToolResult> {
-        self.jobs.call(identity, request).await
+        if !matches!(identity.caller(), Caller::Principal(_))
+            || self
+                .owner_principal()
+                .is_some_and(|owner| native_exec::principal(identity) != Some(owner))
+        {
+            return Some(Self::error("unauthorized"));
+        }
+        if let catalog::Request::JobList(input) = &request {
+            return Some(match self.jobs.list() {
+                Ok(mut jobs) => {
+                    jobs.retain(|job| {
+                        self.caller_owns_job(identity, job) && self.authorize_exec_job(job).is_ok()
+                    });
+                    if let Some(limit) = input.limit {
+                        jobs.truncate(limit as usize);
+                    }
+                    CallToolResult::structured(json!({"jobs":jobs}))
+                }
+                Err(_) => Self::error("job_store_unavailable"),
+            });
+        }
+        let (id, cancelling) = match &request {
+            catalog::Request::JobGet(input) => (input.job_id.clone(), false),
+            catalog::Request::JobCancel(input) => (input.job_id.clone(), true),
+            _ => return None,
+        };
+        if let Ok(Some(job)) = self.jobs.get(&id) {
+            if !self.caller_owns_job(identity, &job) {
+                return Some(Self::error("unauthorized"));
+            }
+            if let Err(error) = self.authorize_exec_job(&job) {
+                return Some(CallToolResult::structured_error(json!(error)));
+            }
+        }
+        let response = self.jobs.call(identity, request).await;
+        if cancelling
+            && self
+                .jobs
+                .get(&id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.state == JobState::Cancelling)
+        {
+            self.abort(&id);
+        }
+        response
     }
 
     fn child_session_title(&self, id: &str, args: &Value) -> String {
@@ -1968,7 +2013,14 @@ impl WorkflowApplication {
         let Some(principal) = native_exec::principal(identity) else {
             return false;
         };
-        self.owns_job(job)
+        // Legacy workflows share owner-authorized status/cancellation across
+        // profiles. Only native-enabled runs also require their exact executor.
+        let native_instance_matches = !job
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata["native_exec_policy"].is_string())
+            || self.owns_job(job);
+        native_instance_matches
             && job
                 .metadata
                 .as_ref()
@@ -12847,6 +12899,109 @@ mod tests {
         assert_eq!(
             finished.result.unwrap(),
             json!({"code":"exec_not_authorized"})
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_owner_can_read_and_cancel_legacy_workflow_from_another_instance() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let original = application
+            .jobs
+            .start("workflow", "shared-owner", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&original.id, |job| {
+                job.metadata = Some(json!({
+                    "owner_principal":"owner", "owner_instance_id":"another-instance"
+                }));
+            })
+            .unwrap();
+        for request in [
+            catalog::Request::Workflow(catalog::Workflow::Status {
+                instance_ref: None,
+                run_id: original.id.clone(),
+            }),
+            catalog::Request::Workflow(catalog::Workflow::Cancel {
+                instance_ref: None,
+                run_id: original.id.clone(),
+            }),
+        ] {
+            let response = application.call(&principal(), request).await.unwrap();
+            assert_ne!(response.is_error, Some(true), "{response:?}");
+            assert_eq!(
+                response.structured_content.unwrap()["run"]["id"],
+                original.id
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_exec_policy_keeps_cross_instance_access_denied_for_the_same_principal() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = hosted(
+            directory.path(),
+            Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None)),
+        );
+        let original = application
+            .jobs
+            .start("workflow", "native-instance", None)
+            .unwrap();
+        application
+            .jobs
+            .update(&original.id, |job| {
+                job.metadata = Some(json!({
+                    "owner_principal":"owner", "owner_instance_id":"another-instance",
+                    "native_exec_policy":"trusted-generation"
+                }));
+            })
+            .unwrap();
+        for request in [
+            catalog::Request::Workflow(catalog::Workflow::Status {
+                instance_ref: None,
+                run_id: original.id.clone(),
+            }),
+            catalog::Request::Workflow(catalog::Workflow::Cancel {
+                instance_ref: None,
+                run_id: original.id.clone(),
+            }),
+        ] {
+            let response = application.call(&principal(), request).await.unwrap();
+            assert_eq!(response.is_error, Some(true));
+            assert_eq!(response.structured_content.unwrap()["code"], "unauthorized");
+        }
+        for request in [
+            catalog::Request::JobGet(catalog::JobGet {
+                instance_ref: None,
+                job_id: original.id.clone(),
+            }),
+            catalog::Request::JobCancel(catalog::JobCancel {
+                instance_ref: None,
+                job_id: original.id.clone(),
+            }),
+        ] {
+            let response = application.call_jobs(&principal(), request).await.unwrap();
+            assert_eq!(response.is_error, Some(true));
+            assert_eq!(response.structured_content.unwrap()["code"], "unauthorized");
+        }
+        let response = application
+            .call_jobs(
+                &principal(),
+                catalog::Request::JobList(catalog::JobList {
+                    instance_ref: None,
+                    limit: None,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.structured_content.unwrap()["jobs"], json!([]));
+        assert_eq!(
+            application.jobs.get(&original.id).unwrap().unwrap().state,
+            original.state
         );
     }
 

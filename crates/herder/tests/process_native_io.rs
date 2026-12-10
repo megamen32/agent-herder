@@ -99,6 +99,49 @@ impl Fixture {
             fs::read(directory.join("stderr.log")).unwrap(),
         )
     }
+
+    fn kill_isolated_helper(&self, execution: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "owned sandbox helper never became observable"
+            );
+            let record = self.store.status(execution).unwrap().record;
+            if let Some(receipt) = record.receipt {
+                assert!(receipt.tree_complete && !receipt.process_may_be_running);
+                return false;
+            }
+            let helper = record.observed_members.into_iter().find(|identity| {
+                fs::read(format!("/proc/{}/cmdline", identity.pid)).is_ok_and(|bytes| {
+                    bytes.split(|byte| *byte == 0).next() == Some(b"/herder-process-launch")
+                })
+            });
+            if let Some(helper) = helper {
+                // Pin the recorded birth identity before injecting loss. PID1
+                // rejects a guest's kill($PPID), so signal from the owning test.
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, helper.pid, 0) as i32 };
+                assert!(fd >= 0, "could not pin owned helper for fault injection");
+                assert_eq!(
+                    herder::process::capture_process(helper.pid, self.store.node_ref()).unwrap(),
+                    helper
+                );
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd,
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0,
+                    )
+                };
+                unsafe { libc::close(fd) };
+                assert_eq!(result, 0);
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[test]
@@ -292,43 +335,11 @@ fn native_io_sandbox_lost_helper_after_effect_requires_reconciliation_without_re
     let workspace = request.cwd.clone();
     let execution = f.start(request.clone());
     let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "owned sandbox helper never became observable"
-        );
-        if workspace.join("marker").exists() {
-            let record = f.store.status(&execution).unwrap().record;
-            let helper = record.observed_members.into_iter().find(|identity| {
-                fs::read(format!("/proc/{}/cmdline", identity.pid)).is_ok_and(|bytes| {
-                    bytes.split(|byte| *byte == 0).next() == Some(b"/herder-process-launch")
-                })
-            });
-            if let Some(helper) = helper {
-                // Inject loss through this execution's recorded birth identity
-                // and pidfd. PID1 correctly rejects a guest's kill($PPID).
-                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, helper.pid, 0) as i32 };
-                assert!(fd >= 0, "could not pin owned helper for fault injection");
-                assert_eq!(
-                    herder::process::capture_process(helper.pid, f.store.node_ref()).unwrap(),
-                    helper
-                );
-                let result = unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        fd,
-                        libc::SIGKILL,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0,
-                    )
-                };
-                unsafe { libc::close(fd) };
-                assert_eq!(result, 0);
-                break;
-            }
-        }
+    while !workspace.join("marker").exists() {
+        assert!(Instant::now() < deadline, "isolated target never started");
         thread::sleep(Duration::from_millis(10));
     }
+    assert!(f.kill_isolated_helper(&execution));
     let receipt = f.complete(&execution).record.receipt.unwrap();
     assert_eq!(receipt.reason, CompletionReason::ObservationLost);
     assert_eq!(receipt.exit_code, None);
@@ -379,9 +390,12 @@ fn native_io_sandbox_cancellation_and_timeout_keep_the_stop_reason_without_a_hel
             vec![
                 "/bin/sh",
                 "-c",
-                "printf started > marker; setsid /bin/sleep 20 & /bin/sleep 20",
+                "trap '' TERM; printf started > marker; setsid /bin/sleep 20 & /bin/sleep 20",
             ],
         );
+        // Keep the command alive through graceful stop. Inject helper loss
+        // after the worker records the reason, before its forced-stop grace.
+        request.stop_grace_ms = 5000;
         let marker = request.cwd.join("marker");
         if !cancel {
             request.deadline_unix_ms = Some(unix_millis().unwrap() + 1000);
@@ -395,6 +409,22 @@ fn native_io_sandbox_cancellation_and_timeout_keep_the_stop_reason_without_a_hel
         if cancel {
             f.store.cancel(&execution).unwrap();
         }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !f
+            .store
+            .status(&execution)
+            .unwrap()
+            .record
+            .observation_detail
+            .is_some_and(|detail| detail.starts_with(&format!("{expected:?}:")))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not record the stop reason"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        f.kill_isolated_helper(&execution);
         let receipt = f.complete(&execution).record.receipt.unwrap();
         assert_eq!(receipt.reason, expected);
         assert!(receipt.tree_complete);

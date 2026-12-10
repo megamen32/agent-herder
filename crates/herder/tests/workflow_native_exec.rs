@@ -261,6 +261,33 @@ async fn workflow_native_exec_revocation_denies_saved_output_and_cancel_without_
         assert_eq!(value["code"], "exec_not_authorized");
         assert!(!value.to_string().contains("private-output"));
     }
+    for request in [
+        catalog::Request::JobGet(catalog::JobGet {
+            instance_ref: None,
+            job_id: id.clone(),
+        }),
+        catalog::Request::JobCancel(catalog::JobCancel {
+            instance_ref: None,
+            job_id: id.clone(),
+        }),
+    ] {
+        let response = app.call_jobs(&identity("alice"), request).await.unwrap();
+        assert_eq!(response.is_error, Some(true), "{response:?}");
+        let value = response.structured_content.unwrap();
+        assert_eq!(value["code"], "exec_not_authorized");
+        assert!(!value.to_string().contains("private-output"));
+    }
+    let response = app
+        .call_jobs(
+            &identity("alice"),
+            catalog::Request::JobList(catalog::JobList {
+                instance_ref: None,
+                limit: None,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.structured_content.unwrap()["jobs"], json!([]));
     assert_eq!(
         fs::read(f.database.with_extension("workflow-jobs.json")).unwrap(),
         before
