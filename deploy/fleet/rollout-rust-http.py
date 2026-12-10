@@ -160,7 +160,8 @@ def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup"), *,
     if (not (cgroup_root / "cgroup.controllers").is_file()
             or before.get("LoadState") != "loaded"
             or before.get("TriggeredBy") != ""
-            or (not group and (before.get("ActiveState"), before.get("MainPID")) != ("inactive", "0"))):
+            or (not group and (before.get("ActiveState") not in ("inactive", "failed")
+                               or before.get("MainPID") != "0"))):
         raise ValueError("workflow_writers_not_quiescent")
     if stores:
         verify_external_workflow_writers(stores, proc, managed_group=group)
@@ -382,13 +383,13 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
     previous_stores = workflow_stores(old_dropin, previous_binary) if old_dropin is not None and previous_binary else []
     affected_stores = stores + previous_stores
     # Refuse known-incompatible targets without taking the running service down.
-    check_rollback_workflows(affected_stores, binary)
+    check_rollback_workflows(stores, binary)
     quiesce_unit(args.unit, stores=tuple(affected_stores))
     candidate_started = False
     try:
         verify_external_workflow_writers(affected_stores)
         lease.assert_healthy()
-        check_rollback_workflows(affected_stores, binary)
+        check_rollback_workflows(stores, binary)
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
@@ -434,7 +435,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         if candidate_started:
             quiesce_unit(args.unit)
             verify_external_workflow_writers(affected_stores)
-        check_rollback_workflows(affected_stores, previous_binary)
+        check_rollback_workflows(previous_stores if previous_binary else affected_stores, previous_binary)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:

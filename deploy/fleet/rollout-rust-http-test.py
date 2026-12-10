@@ -201,6 +201,12 @@ class CatalogSelection(unittest.TestCase):
                 rollout.quiesce_unit("herder.service", root)
                 self.assertEqual(systemctl.call_args_list[1].args[0],
                                  ["systemctl", "--user", "stop", "herder.service"])
+            failed = stopped.replace("ActiveState=inactive", "ActiveState=failed") + "TriggeredBy=\n"
+            with patch.object(rollout.subprocess, "run", side_effect=[
+                Mock(stdout=failed), Mock(), Mock(stdout=stopped),
+            ]) as systemctl:
+                rollout.quiesce_unit("herder.service", root)
+                self.assertEqual(systemctl.call_count, 3)
             events.write_text("populated 1\nfrozen 0\n")
             with patch.object(rollout.subprocess, "run", side_effect=[
                 Mock(stdout=active), Mock(), Mock(stdout=stopped),

@@ -629,7 +629,10 @@ impl WorkflowRepository {
             automation.revision += 1;
             automation.updated_at_ms = unix_ms();
             automation.next_fire_at_ms = if enabled {
-                next_workflow_cron(&automation.trigger, automation.updated_at_ms)?
+                match next_workflow_cron(&automation.trigger, automation.updated_at_ms) {
+                    Err(error) if automation.trigger.webhook.is_some() && error.kind() == io::ErrorKind::InvalidInput => None,
+                    result => result?,
+                }
             } else {
                 None
             };
@@ -944,9 +947,11 @@ impl WorkflowRepository {
             return Ok(());
         };
         automation.last_fired_at_ms = Some(scheduled_at);
-        automation.next_fire_at_ms = next_workflow_cron(&automation.trigger, unix_ms().max(scheduled_at))?;
+        let next = next_workflow_cron(&automation.trigger, unix_ms().max(scheduled_at));
+        automation.next_fire_at_ms = next.as_ref().copied().unwrap_or(None);
         automation.last_run_id = Some(run.id);
-        self.write(&file)
+        self.write(&file)?;
+        next.map(|_| ())
     }
 
     /// Saved definitions plus the built-in ones; a saved name is never shadowed.
@@ -3322,13 +3327,19 @@ impl WorkflowApplication {
     }
 
     fn start_selected_workflow(
-        &self, selected: WorkflowDefinition, args: Value, cpu_limit: Option<u64>, manual_key: Option<String>,
+        &self, selected: WorkflowDefinition, args: Value, cpu_limit: Option<u64>, manual_key: Option<String>, webhook: bool,
     ) -> Result<JobRecord, &'static str> {
         let _guard = self.workflows.lock.lock().map_err(|_| "workflow_store_unavailable")?;
         let _file_guard = self.workflows.lock_file().map_err(|_| "workflow_store_unavailable")?;
         let current = self.workflows.get(&selected.name).map_err(|_| "workflow_store_unavailable")?;
         if current.is_none_or(|current| current.revision != selected.revision || current.source != selected.source) {
             return Err("workflow_revision_conflict");
+        }
+        if webhook && !self.workflows.list_automations(Some(&selected.name))
+            .map_err(|_| "workflow_store_unavailable")?.iter().any(|automation| {
+                automation.enabled && automation.trigger.webhook.as_ref().is_some_and(|trigger| webhook_matches(trigger, &args))
+            }) {
+            return Err("workflow_webhook_disabled");
         }
         self.start_run_with_request_key(selected.name, selected.source, args, cpu_limit, manual_key)
     }
@@ -3509,7 +3520,11 @@ impl WorkflowApplication {
             .into_iter()
             .try_fold(Vec::new(), |mut runs, workflow| {
                 if workflow.name != "coderabbit-fix" {
-                    runs.push(self.start_selected_workflow(workflow, event.clone(), None, None)?);
+                    match self.start_selected_workflow(workflow, event.clone(), None, None, true) {
+                        Ok(run) => runs.push(run),
+                        Err("workflow_webhook_disabled") => {},
+                        Err(error) => return Err(error),
+                    }
                 }
                 Ok(runs)
             })
@@ -4760,7 +4775,18 @@ impl WorkflowApplication {
                                         return;
                                     }
                                 }
+                                if guarded && !self.jobs.get(&id).ok().flatten().is_some_and(|job| job.state == JobState::Running) {
+                                    if self.is_cancelling(&id) { self.cancel(&id); }
+                                    return;
+                                }
                                 let outcome = self.execute_immediate(&id, call).await;
+                                if call.kind == "browser" && matches!(outcome.as_ref().err().map(String::as_str), Some("gptadmin_deadline" | "gptadmin_job_identity_missing")) {
+                                    let (_, metadata) = self.snapshot(&id, &source, &journal, &events, &args, Some((&pending, None)), completion_cursor);
+                                    while !self.record(&id, JobState::Failed, Some("browser outcome unknown after relay dispatch".into()), None, metadata.clone()) {
+                                        tokio::time::sleep(Duration::from_millis(250)).await;
+                                    }
+                                    return;
+                                }
                                 #[cfg(test)]
                                 if call.kind == "state.set" && outcome.is_ok()
                                     && let Some(effect) = &self.immediate_test_effect
@@ -7832,7 +7858,7 @@ impl ApplicationPort for WorkflowApplication {
                         Ok(None) => return Some(Self::error("workflow_not_found")),
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
-                    let job = match self.start_selected_workflow(workflow, args, limits.and_then(|limits| limits.cpu_ms), request_key) {
+                    let job = match self.start_selected_workflow(workflow, args, limits.and_then(|limits| limits.cpu_ms), request_key, false) {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),
                     };
@@ -8907,6 +8933,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn webhook_disabled_after_selection_cannot_admit_a_run() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "export const on = { webhook: { source: 'test', event: 'push' } }; async function main() {}";
+        app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let event = json!({"source":"test","event":"push"});
+        let selected = app.workflows.webhook_workflows(&event).unwrap().remove(0);
+        let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
+        app.workflows.set_automation(&automation.automation_ref, automation.revision, false).unwrap();
+        assert_eq!(app.start_selected_workflow(selected, event, None, None, true).unwrap_err(), "workflow_webhook_disabled");
+    }
+
+    #[tokio::test]
     async fn webhook_uses_one_definition_and_trigger_snapshot() {
         let directory = tempfile::tempdir().unwrap();
         let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
@@ -9346,9 +9385,9 @@ mod tests {
         let selected = app.workflows.save_source("sample", source, Some(0)).unwrap();
         app.workflows.delete("sample", selected.revision).unwrap();
         let current = app.workflows.save_source("sample", source, Some(0)).unwrap();
-        assert!(app.start_selected_workflow(selected, Value::Null, None, None).is_err());
+        assert!(app.start_selected_workflow(selected, Value::Null, None, None, false).is_err());
         assert!(app.jobs.list().unwrap().is_empty());
-        let run = app.start_selected_workflow(current, Value::Null, None, None).unwrap();
+        let run = app.start_selected_workflow(current, Value::Null, None, None, false).unwrap();
         assert_eq!(terminal(&app, &run.id).await.state, JobState::Completed);
     }
     #[test]
