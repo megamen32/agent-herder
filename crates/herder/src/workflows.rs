@@ -358,6 +358,8 @@ struct WorkflowFile {
     #[serde(default)]
     state_receipts: BTreeMap<String, WorkflowStateView>,
     #[serde(default)]
+    state_receipt_fingerprints: BTreeMap<String, String>,
+    #[serde(default)]
     deleted_workflow_revisions: BTreeMap<String, u64>,
     #[serde(default)]
     automation_revisions: BTreeMap<String, u64>,
@@ -665,7 +667,18 @@ impl WorkflowRepository {
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         let receipt = serde_json::to_string(&(workflow, key, writer_key)).map_err(invalid_data)?;
-        if record_receipt && let Some(result) = file.state_receipts.get(&receipt) { return Ok(result.clone()); }
+        let fingerprint = if record_receipt {
+            let payload = serde_json::to_vec(&(&value, secret, &metadata, expected_revision)).map_err(invalid_data)?;
+            Some(digest(&payload))
+        } else {
+            None
+        };
+        if record_receipt && let Some(result) = file.state_receipts.get(&receipt) {
+            if file.state_receipt_fingerprints.get(&receipt).is_some_and(|saved| Some(saved) != fingerprint.as_ref()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow state request key was reused with a different payload"));
+            }
+            return Ok(result.clone());
+        }
         check_state_lifetime(&file, workflow, definition_revision)?;
         if key.starts_with("__http_cookie/") {
             let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
@@ -722,7 +735,10 @@ impl WorkflowRepository {
             file.state.push(next.clone());
         }
         file.state_revisions.insert(state_identity, next.revision);
-        if record_receipt { file.state_receipts.insert(receipt, next.view()); }
+        if let Some(fingerprint) = fingerprint {
+            file.state_receipt_fingerprints.insert(receipt.clone(), fingerprint);
+            file.state_receipts.insert(receipt, next.view());
+        }
         self.write(&file)?;
         Ok(next.view())
     }
@@ -984,28 +1000,30 @@ fn sync_automations(
     }
     file.automations
         .retain(|item| item.workflow != definition.name);
-    for (index, trigger) in definition
-        .triggers
-        .clone()
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-    {
+    let triggers = definition.triggers.clone().unwrap_or_default();
+    let mut moved: Vec<_> = previous.values().filter(|existing| {
+        let slot = existing.automation_ref.strip_prefix(&prefix).and_then(|index| index.parse::<usize>().ok());
+        slot.and_then(|index| triggers.get(index)) != Some(&existing.trigger)
+    }).collect();
+    for (index, trigger) in triggers.iter().cloned().enumerate() {
         let automation_ref = format!("{prefix}{index}");
         let (next_fire_at_ms, diagnostic) = match next_workflow_cron(&trigger, now) {
             Ok(next) => (next, None),
             Err(error) if allow_invalid => (None, Some(error.to_string())),
             Err(error) => return Err(error),
         };
-        let mut automation = match previous.get(&automation_ref) {
-            Some(existing) if existing.trigger == trigger => existing.clone(),
+        let same_slot = previous.get(&automation_ref);
+        let exact = same_slot.filter(|existing| existing.trigger == trigger);
+        let matching = exact.or_else(|| moved.iter().position(|existing| existing.trigger == trigger).map(|index| moved.remove(index)));
+        let existing = matching.or_else(|| same_slot.filter(|existing| !triggers.contains(&existing.trigger)));
+        let mut automation = match existing {
+            Some(existing) if exact.is_some() => existing.clone(),
             Some(existing) => WorkflowAutomation {
+                revision: file.automation_revisions.get(&automation_ref).copied().unwrap_or(0) + 1,
+                automation_ref,
                 trigger,
-                revision: existing.revision + 1,
                 updated_at_ms: now,
                 next_fire_at_ms: existing.enabled.then_some(next_fire_at_ms).flatten(),
-                last_fired_at_ms: existing.last_fired_at_ms,
-                last_run_id: existing.last_run_id.clone(),
                 ..existing.clone()
             },
             None => WorkflowAutomation {
@@ -1013,10 +1031,10 @@ fn sync_automations(
                 automation_ref,
                 workflow: definition.name.clone(),
                 trigger,
-                enabled: true,
+                enabled: !allow_invalid || next_fire_at_ms.is_none(),
                 created_at_ms: now,
                 updated_at_ms: now,
-                next_fire_at_ms,
+                next_fire_at_ms: if allow_invalid { None } else { next_fire_at_ms },
                 last_fired_at_ms: None,
                 last_run_id: None,
                 diagnostic: None,
@@ -2207,16 +2225,23 @@ fn sensitive_header(name: &str) -> bool {
         || name.contains("api-key")
 }
 
-fn redact_text(text: String, secrets: &[String]) -> String {
+fn response_redactor(secrets: &[String]) -> impl Fn(String) -> String + use<> {
     let patterns: Vec<String> = secrets.iter().filter(|secret| !secret.is_empty()).flat_map(|secret| {
         let encoded = serde_json::to_string(secret).unwrap_or_default();
         [secret.clone(), encoded.get(1..encoded.len().saturating_sub(1)).unwrap_or("").to_owned()]
     }).filter(|pattern| !pattern.is_empty()).collect();
-    if patterns.is_empty() { return text; }
     let mut patterns = patterns;
     patterns.sort_by_key(|item| std::cmp::Reverse(item.len()));
     let pattern = patterns.iter().map(|pattern| regex::escape(pattern)).collect::<Vec<_>>();
-    let Ok(pattern) = regex::RegexBuilder::new(&pattern.join("|")).size_limit(16 * 1024 * 1024).build() else { return "[REDACTED]".into(); };
+    let pattern = (!pattern.is_empty()).then(|| regex::RegexBuilder::new(&pattern.join("|")).size_limit(16 * 1024 * 1024).build());
+    move |text| match &pattern {
+        None => text,
+        Some(Ok(pattern)) => redact_text(text, pattern),
+        Some(Err(_)) => "[REDACTED]".into(),
+    }
+}
+
+fn redact_text(text: String, pattern: &regex::Regex) -> String {
     let mut redacted = String::new();
     let mut end = 0;
     for found in pattern.find_iter(&text) {
@@ -2229,12 +2254,12 @@ fn redact_text(text: String, secrets: &[String]) -> String {
     if redacted.len() > HTTP_RESPONSE_LIMIT { "[REDACTED]".into() } else { redacted }
 }
 
-fn redact_json(value: Value, secrets: &[String]) -> Value {
+fn redact_json(value: Value, redact: &impl Fn(String) -> String) -> Value {
     match value {
-        Value::String(text) => Value::String(redact_text(text, secrets)),
-        Value::Array(items) => Value::Array(items.into_iter().map(|item| redact_json(item, secrets)).collect()),
-        Value::Object(items) => Value::Object(items.into_iter().map(|(key, value)| (redact_text(key, secrets), redact_json(value, secrets))).collect()),
-        Value::Number(_) | Value::Bool(_) if redact_text(value.to_string(), secrets) != value.to_string() => json!("[REDACTED]"),
+        Value::String(text) => Value::String(redact(text)),
+        Value::Array(items) => Value::Array(items.into_iter().map(|item| redact_json(item, redact)).collect()),
+        Value::Object(items) => Value::Object(items.into_iter().map(|(key, value)| (redact(key), redact_json(value, redact))).collect()),
+        Value::Number(_) | Value::Bool(_) if redact(value.to_string()) != value.to_string() => json!("[REDACTED]"),
         other => other,
     }
 }
@@ -3261,6 +3286,7 @@ impl WorkflowApplication {
             "workflow_name": name,
             "definition_revision": definition_revision,
             "stable_ask_keys": true,
+            "requested_cpu_limit_ms": cpu_limit,
             "cpu_limit_ms": cpu_limit,
             "cpu_ms": 0
         });
@@ -3292,7 +3318,8 @@ impl WorkflowApplication {
         // A retry returns the admitted run as it is: replaying it would repeat its effects.
         if !created {
             if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
-                existing["args"] != metadata["args"] || existing["cpu_limit_ms"] != metadata["cpu_limit_ms"]
+                let requested = existing.get("requested_cpu_limit_ms").unwrap_or(&existing["cpu_limit_ms"]);
+                existing["args"] != metadata["args"] || requested != &metadata["requested_cpu_limit_ms"]
             }) {
                 return Err("workflow_request_key_conflict");
             }
@@ -3509,6 +3536,12 @@ impl WorkflowApplication {
             }
             if job.state == JobState::Cancelling {
                 self.cancel(&job.id);
+                continue;
+            }
+            if job.kind == "workflow" && job.state == JobState::Queued && job.result.is_none()
+                && let Some(source) = job.metadata.as_ref().and_then(|metadata| metadata["source"].as_str())
+            {
+                self.spawn_advance(job.id.clone(), source.to_owned(), Journal::new());
                 continue;
             }
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
@@ -4379,6 +4412,7 @@ impl WorkflowApplication {
                 "definition_revision",
                 "owner_instance_id",
                 "workflow_name",
+                "requested_cpu_limit_ms",
                 "cpu_limit_ms",
                 "cpu_ms",
             ] {
@@ -4931,8 +4965,9 @@ impl WorkflowApplication {
         let workflow = self.workflow_for_run(run_id)?;
         let mut secrets = response.secrets;
         secrets.extend(response.cookies.iter().map(|(_, value)| value.clone()).filter(|value| !value.is_empty()));
-        let parsed = serde_json::from_str::<Value>(&response.text).ok().map(|value| redact_json(value, &secrets));
-        let text = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| redact_text(response.text, &secrets));
+        let redact = response_redactor(&secrets);
+        let parsed = serde_json::from_str::<Value>(&response.text).ok().map(|value| redact_json(value, &redact));
+        let text = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| redact(response.text));
         let mut headers = serde_json::Map::new();
         for (name, values) in response.headers {
             let values = if sensitive_header(&name) {
@@ -4940,7 +4975,7 @@ impl WorkflowApplication {
             } else {
                 values
                     .into_iter()
-                    .map(|value| redact_text(value, &secrets))
+                    .map(&redact)
                     .collect()
             };
             headers.insert(name, json!(values));
@@ -4969,7 +5004,7 @@ impl WorkflowApplication {
                     &format!("{run_id}:{call_key}:cookie:{index}"),
                 )
                 .map_err(|_| "workflow cookie store unavailable".to_owned())?;
-            cookies.push(json!({"name":redact_text(name, &secrets),"value":{"secretRef":state.secret_ref}}));
+            cookies.push(json!({"name":redact(name),"value":{"secretRef":state.secret_ref}}));
         }
         Ok(json!({
             "status":response.status,
@@ -8454,6 +8489,37 @@ mod tests {
     }
 
     #[test]
+    fn reordering_triggers_preserves_the_disabled_schedule() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let source = "export default async function main() { return 1; }";
+        let triggers = |first, second| serde_json::from_value(json!([{"cron":first}, {"cron":second}])).unwrap();
+        let first = repo.save_source_with_triggers("sample", source, None, Some(triggers("1 * * * *", "2 * * * *"))).unwrap();
+        let old = repo.list_automations(Some("sample")).unwrap().into_iter().find(|row| row.trigger.cron.as_deref() == Some("1 * * * *")).unwrap();
+        repo.set_automation(&old.automation_ref, old.revision, false).unwrap();
+        repo.save_source_with_triggers("sample", source, Some(first.revision), Some(triggers("2 * * * *", "1 * * * *"))).unwrap();
+        let rows = repo.list_automations(Some("sample")).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.enabled, row.trigger.cron.as_deref() == Some("2 * * * *"));
+        }
+    }
+
+    #[test]
+    fn legacy_cron_requires_explicit_activation() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        fs::write(&path, json!({"workflows":[{
+            "name":"sample", "source":"export const on = {cron: '* * * * *'}; export default async function main() {}", "builtin":false
+        }]}).to_string()).unwrap();
+        let repo = WorkflowRepository::open(path).unwrap();
+        let row = repo.list_automations(Some("sample")).unwrap().remove(0);
+        assert!(!row.enabled);
+        assert_eq!(row.next_fire_at_ms, None);
+        assert!(repo.set_automation(&row.automation_ref, row.revision, true).unwrap().next_fire_at_ms.is_some());
+    }
+
+    #[test]
     fn legacy_definition_is_migrated_to_revision_and_automation_records() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("workflows.json");
@@ -8589,7 +8655,7 @@ mod tests {
     #[tokio::test]
     async fn redaction_handles_many_occurrences_with_absent_patterns() {
         let text = "a".repeat(262_144);
-        let result = redact_text(text, &["a".into(), "not-present".into()]);
+        let result = response_redactor(&["a".into(), "not-present".into()])(text);
         assert!(result.len() <= HTTP_RESPONSE_LIMIT);
         assert!(!result.contains('a'));
     }
@@ -8780,6 +8846,33 @@ mod tests {
         writer.join().unwrap();
         repo.admit_cron(&edited_occurrence, &jobs, |_| panic!("admitted disabled automation")).unwrap();
         assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
+    }
+
+    #[tokio::test]
+    async fn tick_recovers_durable_queued_run_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = compile_workflow("export default async function main() { return 42; }").unwrap();
+        let run = app.jobs.admit("workflow", "queued-fixture", None, Some(json!({
+            "workflow": "sample", "args": null, "source": source,
+        })), |_| false).unwrap().0;
+        app.tick();
+        app.tick();
+        assert_eq!(terminal(&app, &run.id).await.result, Some(json!(42)));
+        assert_eq!(app.jobs.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn state_receipt_rejects_changed_payload_after_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&path).unwrap();
+        let original = app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap();
+        drop(app);
+        let app = WorkflowApplication::open(&path).unwrap();
+        assert_eq!(app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap().revision, original.revision);
+        let changed = app.workflows.set_state("sample", "cursor", json!(2), false, None, None, None, "key");
+        assert_eq!(changed.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]
@@ -9243,7 +9336,7 @@ mod tests {
     #[tokio::test]
     async fn redaction_never_expands_inserted_markers() {
         let secrets = vec!["E".to_owned(); 3];
-        assert_eq!(redact_text("E".into(), &secrets), "[REDACTED]");
+        assert_eq!(response_redactor(&secrets)("E".into()), "[REDACTED]");
     }
 
     #[tokio::test]
@@ -11298,6 +11391,20 @@ mod tests {
         let done = terminal(&application, &job.id).await;
         assert_eq!(done.state, JobState::Failed);
         assert!(done.error.unwrap().starts_with("cpu_budget_exceeded:"));
+    }
+    #[tokio::test]
+    async fn manual_retry_uses_requested_cpu_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let start = |limit| application.admit_workflow_run(
+            "budget-retry".into(),
+            "export const limits = { cpuMs: 30 }; export default async function main() { while (true) {} }".into(),
+            Value::Null, limit, Some("retry".into()), None,
+        );
+        let job = start(None).unwrap();
+        assert_eq!(terminal(&application, &job.id).await.state, JobState::Failed);
+        assert_eq!(start(None).unwrap().id, job.id);
+        assert_eq!(start(Some(30)).unwrap_err(), "workflow_request_key_conflict");
     }
     #[tokio::test]
     async fn exported_cpu_budget_stops_spinning_workflow() {

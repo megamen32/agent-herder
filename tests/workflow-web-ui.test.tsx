@@ -106,10 +106,11 @@ describe("workflow API contract", () => {
 
   it("recognizes a resource trigger from the backend without inventing subscription status", async () => {
     const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input) === "/api/workflow-automations"
-      ? { automations: [{ automation_ref: "a", workflow: "review", enabled: true, revision: 1, updated_at_ms: 1000, trigger: { resource: { target: "server", uri: "herder://sessions" } } }] }
+      ? { automations: [{ automation_ref: "a", workflow: "review", enabled: true, revision: 1, updated_at_ms: 1000, trigger: { resource: { target: "server", uri: "herder://sessions", internalCursor: "opaque", linkedRun: { id: "run", status: "running", nativeId: "internal" } } } }] }
       : String(input) === "/api/workflows" ? { workflows: [] } : { runs: [] }));
     const result = await createWorkflowClient(fetchImpl).list();
     expect(result.automations[0].trigger).toMatchObject({ kind: "resource", label: "herder://sessions" });
+    expect(JSON.stringify(result.automations[0].trigger)).not.toMatch(/internalCursor|nativeId/);
     expect(renderToStaticMarkup(<WorkflowWorkspace overview={result} />)).not.toContain("undefined");
   });
   it("disables saving an orphaned draft after deletion", () => {

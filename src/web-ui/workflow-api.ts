@@ -14,6 +14,7 @@ export interface WorkflowDefinition extends WorkflowDefinitionSummary {
   source: string;
   graph?: WorkflowStep[];
   graphError?: string;
+  graphRevisionConflict?: boolean;
 }
 
 export type WorkflowResourceTriggerMode = "push" | "polling";
@@ -112,10 +113,14 @@ type RuntimeState = { key: string; value: unknown; secret: boolean; redacted: bo
 const operationKind = (operation: string): WorkflowStepKind => ({ agent: "agent", ask: "agent", phase: "phase", wait: "wait", sleep: "wait", retry: "retry", fallback: "branch", branch: "branch", deliver: "receipt", callback: "receipt", mcp: "receipt" } as Record<string, WorkflowStepKind>)[operation] ?? "code";
 const date = (value: number) => new Date(value).toISOString();
 const definitionView = (value: RuntimeDefinition): WorkflowDefinition => ({ name: value.name, source: value.source, revision: value.revision, updatedAt: date(value.updated_at_ms) });
+const resourceView = ({ mode, status, armedWaits, subscriptionState, target, uri, linkedRun }: WorkflowResourceTriggerState): WorkflowResourceTriggerState => ({
+  mode, status, armedWaits, subscriptionState, target, uri,
+  linkedRun: linkedRun ? { id: linkedRun.id, status: linkedRun.status } : undefined,
+});
 const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
   id: value.automation_ref, workflowName: value.workflow, enabled: value.enabled, revision: value.revision,
   trigger: value.trigger.resource
-    ? { kind: "resource", label: value.trigger.label ?? value.trigger.resource.uri ?? "", resource: value.trigger.resource }
+    ? { kind: "resource", label: value.trigger.label ?? value.trigger.resource.uri ?? "", resource: resourceView(value.trigger.resource) }
     : value.trigger.cron ? { kind: "cron", label: value.trigger.cron }
     : { kind: "webhook", label: typeof value.trigger.webhook === "string" ? value.trigger.webhook : JSON.stringify(value.trigger.webhook ?? {}) },
   updatedAt: date(value.updated_at_ms), nextRunAt: value.next_fire_at_ms == null ? undefined : date(value.next_fire_at_ms),
