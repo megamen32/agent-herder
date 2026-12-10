@@ -2745,6 +2745,16 @@ impl WorkflowApplication {
     /// Finish a requested cancellation; a terminal run is left as it is.
     fn cancel(&self, id: &str) {
         self.abort(id);
+        let inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        if inflight
+            .keys()
+            .any(|key| key.starts_with(&format!("{id}:")))
+        {
+            return;
+        }
         let Some(job) = self.jobs.get(id).ok().flatten() else {
             return;
         };
@@ -2778,6 +2788,7 @@ impl WorkflowApplication {
             });
             return;
         }
+        drop(inflight);
         let claim = format!("cancel:{id}");
         {
             let mut inflight = self
@@ -8131,6 +8142,49 @@ mod tests {
         assert_eq!(done.state, JobState::Cancelled);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert_eq!(done.metadata.unwrap()["events"][0]["kind"], "cancel");
+    }
+
+    #[tokio::test]
+    async fn cancellation_waits_for_admitted_child_create() {
+        let directory = tempfile::tempdir().unwrap();
+        let stops = Arc::new(AtomicUsize::new(0));
+        let port: Arc<dyn ApplicationPort> = Arc::new(CountingDeliver(stops.clone(), None));
+        let application = hosted(directory.path(), port.clone());
+        application.attach_reads(port);
+        let job = application
+            .jobs
+            .start("workflow", "cancel-create", None)
+            .unwrap();
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.result = Some(json!({"pending":[{"key":"0:agent.ask", "kind":"agent.ask", "args":{}}], "dispatch":{"0:agent.ask":{}}, "journal":{}}));
+        }).unwrap();
+        let key = format!("{}:0:agent.ask", job.id);
+        application
+            .inflight
+            .lock()
+            .unwrap()
+            .insert(key.clone(), job.id.clone());
+        application.jobs.cancel(&job.id).unwrap();
+        application.tick();
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["session_ref"] =
+                    json!("session:child");
+            })
+            .unwrap();
+        application.inflight.lock().unwrap().remove(&key);
+        application.tick();
+        assert_eq!(
+            terminal(&application, &job.id).await.state,
+            JobState::Cancelled
+        );
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
