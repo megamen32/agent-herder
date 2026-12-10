@@ -3504,14 +3504,15 @@ impl WorkflowApplication {
                         }
                     });
                     let is_active = |job: &JobRecord| poll_matches(job, &call.key, dispatch);
-                    if !self
-                        .jobs
-                        .get(id)
-                        .ok()
-                        .flatten()
-                        .as_ref()
-                        .is_some_and(is_active)
-                    {
+                    let mut claimed = false;
+                    let saved = self.jobs.update(id, |job| {
+                        if is_active(job) {
+                            job.result.as_mut().expect("active poll has result")["dispatch"]
+                                [&call.key]["correction_claim"] = json!(next_attempt);
+                            claimed = true;
+                        }
+                    });
+                    if saved.is_err() || !claimed {
                         return;
                     }
                     let request = catalog::Request::Deliver(catalog::Deliver::Session {
@@ -7910,6 +7911,49 @@ mod tests {
             .expect("both remote answers should complete the workflow");
         assert_eq!(done.state, JobState::Completed);
         assert_eq!(done.result.unwrap(), json!([0, 1]));
+    }
+
+    #[tokio::test]
+    async fn schema_correction_requires_persisted_claim() {
+        let directory = tempfile::tempdir().unwrap();
+        let sends = Arc::new(AtomicUsize::new(0));
+        let port: Arc<dyn ApplicationPort> = Arc::new(CountingDeliver(sends.clone(), None));
+        let application = hosted(directory.path(), port);
+        let job = application
+            .jobs
+            .start("workflow", "correction-claim", None)
+            .unwrap();
+        let call = PendingCall {
+            key: "0:agent.ask".into(),
+            kind: "agent.ask".into(),
+            args: json!({}),
+        };
+        let dispatch = json!({"session_ref":"session:child", "schema":{"type":"object", "required":["ok"]}, "schema_retries":2});
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.result = Some(json!({"pending":[call], "dispatch":{"0:agent.ask":dispatch}}));
+            })
+            .unwrap();
+        let tmp = WorkflowApplication::workflow_jobs_path(&directory.path().join("owner.db"))
+            .with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        application
+            .settle_agent_answer(
+                &job.id,
+                "source",
+                &Journal::new(),
+                &call,
+                &dispatch,
+                &WorkflowCompletion {
+                    message_id: "answer".into(),
+                    text: "{}".into(),
+                },
+                application.host.as_ref().unwrap().clone(),
+            )
+            .await;
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
