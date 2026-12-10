@@ -10,6 +10,7 @@ use std::{
 const TAB_PREFIX: &str = "extension-tab-";
 const BEZBROWSER_TAB_PREFIX: &str = "bezbrowser-tab-";
 const BEZBROWSER_OWNER: &str = "herder-chatgpt";
+const CHATGPT_INPUT: &str = include_str!("../chatgpt/input.js");
 const LEASE_TTL: Duration = Duration::from_secs(5 * 60);
 const LEASE_RENEWAL_WINDOW: Duration = Duration::from_secs(60);
 
@@ -209,7 +210,12 @@ impl PageConnection {
                 if cdp_input {
                     let text = params["text"].as_str().ok_or(CdpError::Protocol)?;
                     let ticket = params["ticket"].as_str().ok_or(CdpError::Protocol)?;
-                    self.insert_text(ticket, text).await?;
+                    let guard = if params["cdpUploadGuard"] == true {
+                        json!({"id":params["id"],"scope":params["scope"]})
+                    } else {
+                        Value::Null
+                    };
+                    self.insert_text(ticket, text, guard).await?;
                 }
                 let result = self.evaluate(&direct_expression()).await?;
                 Ok(result)
@@ -233,21 +239,27 @@ impl PageConnection {
         .map(|_| ())
     }
 
-    async fn insert_text(&mut self, ticket: &str, text: &str) -> Result<(), CdpError> {
+    async fn insert_text(
+        &mut self,
+        ticket: &str,
+        text: &str,
+        guard: Value,
+    ) -> Result<(), CdpError> {
         let ticket = serde_json::to_string(ticket).map_err(|_| CdpError::Protocol)?;
-        let focused = self.command(
-            "Runtime.evaluate",
-            json!({
-                    "expression": format!(
-                    "(()=>{{const e=document.querySelector('[contenteditable=\\\"true\\\"][aria-label=\\\"Ask ChatGPT\\\"],[contenteditable=\\\"true\\\"][role=\\\"textbox\\\"],[contenteditable=\\\"true\\\"][data-composer-markdown],#prompt-textarea[contenteditable=\\\"true\\\"],textarea#prompt-textarea');if(!e)return false;e.focus();globalThis.__herderCdpInsertTextTicket={ticket};return document.activeElement===e}})()",
-                    ticket = ticket,
-                ),
-                "awaitPromise": true,
-                "returnByValue": true,
-                "userGesture": false,
-            }),
-        )
-        .await?;
+        let focused = self
+            .command(
+                "Runtime.evaluate",
+                json!({
+                        "expression": format!("({CHATGPT_INPUT})({ticket},{guard})"),
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                    "userGesture": false,
+                }),
+            )
+            .await?;
+        if focused == "unknown" {
+            return Err(CdpError::OutcomeUnknown { request_id: 0 });
+        }
         if focused.as_bool() != Some(true) {
             return Err(CdpError::Protocol);
         }
@@ -623,6 +635,7 @@ fn session_id(value: &Value) -> String {
 mod tests {
     use super::*;
     use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use futures_util::{SinkExt, StreamExt};
     use std::sync::{
         Arc, Mutex,
@@ -640,6 +653,8 @@ mod tests {
         drop_cdp: AtomicBool,
         fail_claim: bool,
         false_click: bool,
+        drop_upload: bool,
+        guard_unknown: bool,
     }
 
     impl BrowserMcp for FakeMcp {
@@ -649,6 +664,9 @@ mod tests {
                 return Err(ParentSinkError::unknown("browser_chat_tool_error"));
             }
             if tool == "browser_cdp" && self.drop_cdp.load(Ordering::Relaxed) {
+                return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
+            }
+            if tool == "browser_files_upload" && self.drop_upload {
                 return Err(ParentSinkError::unknown("browser_chat_transport_unknown"));
             }
             match tool {
@@ -674,7 +692,9 @@ mod tests {
                                 expression.contains("__herderCdpInsertTextTicket")
                             }) =>
                 {
-                    Ok(json!({"result": {"value": true}}))
+                    Ok(
+                        json!({"result": {"value": if self.guard_unknown { json!("unknown") } else { json!(true) }}}),
+                    )
                 }
                 "browser_cdp"
                     if args["method"] == "Runtime.evaluate"
@@ -745,6 +765,7 @@ mod tests {
     #[tokio::test]
     async fn bezbrowser_uploads_inline_files_to_the_selected_remote_input() {
         let fake = Arc::new(FakeMcp::default());
+        let bytes: Vec<u8> = (0..10 * 1024).map(|i| (i % 256) as u8).collect();
         let mut page = PageConnection::claim_bezbrowser(
             fake.clone(),
             "browser".into(),
@@ -757,9 +778,9 @@ mod tests {
         page.upload_files(
             "[data-herder-upload=\"ticket\"]",
             &[crate::domain::attachment::InlineAttachment {
-                name: "note.txt".into(),
+                name: "proof-10k.txt".into(),
                 mime_type: "text/plain".into(),
-                data_base64: "aGVsbG8K".into(),
+                data_base64: STANDARD.encode(&bytes),
             }],
         )
         .await
@@ -770,9 +791,95 @@ mod tests {
             .find(|(tool, _)| tool == "browser_files_upload")
             .unwrap();
         assert_eq!(args["selector"], "[data-herder-upload=\"ticket\"]");
-        assert_eq!(args["files"][0]["name"], "note.txt");
+        assert_eq!(args["browserId"], "browser");
+        assert_eq!(args["tabId"], 41);
+        assert_eq!(args["leaseId"], "lease-1");
+        assert_eq!(args["files"][0]["name"], "proof-10k.txt");
         assert_eq!(args["files"][0]["mimeType"], "text/plain");
-        assert_eq!(args["files"][0]["data"], "aGVsbG8K");
+        assert_eq!(
+            STANDARD
+                .decode(args["files"][0]["data"].as_str().unwrap())
+                .unwrap(),
+            bytes
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(tool, _)| tool == "browser_files_upload")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_upload_outcome_unknown_is_not_repeated() {
+        let fake = Arc::new(FakeMcp {
+            drop_upload: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        let result = page
+            .upload_files(
+                "[data-herder-upload=\"ticket\"]",
+                &[crate::domain::attachment::InlineAttachment {
+                    name: "proof.txt".into(),
+                    mime_type: "text/plain".into(),
+                    data_base64: STANDARD.encode(b"proof"),
+                }],
+            )
+            .await;
+        assert!(matches!(result, Err(CdpError::OutcomeUnknown { .. })));
+        assert_eq!(
+            fake.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(tool, _)| tool == "browser_files_upload")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_upload_guard_blocks_text_when_submit_is_unknown() {
+        let fake = Arc::new(FakeMcp {
+            guard_unknown: true,
+            ..Default::default()
+        });
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        let result = page
+            .site(
+                "fill",
+                json!({"cdpInput":true,"cdpUploadGuard":true,
+            "id":null,"scope":"scope","ticket":"ticket","text":"must not be inserted"}),
+                || "fill".into(),
+            )
+            .await;
+        assert!(matches!(result, Err(CdpError::OutcomeUnknown { .. })));
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(tool, args)| tool == "browser_cdp" && args["method"] == "Input.insertText")
+        );
     }
 
     #[tokio::test]

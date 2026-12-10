@@ -4,7 +4,9 @@ use std::{
     time::Duration,
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError, NormalizedMessage};
@@ -42,6 +44,28 @@ fn check_id(id: &str) -> Result<(), ChatGptReadError> {
     native_id(id)
         .then_some(())
         .ok_or(ChatGptReadError::InvalidResponse)
+}
+
+fn upload_descriptors(files: &[BrowserAttachment]) -> Result<Value, BrowserSubmitError> {
+    files
+        .iter()
+        .map(|file| {
+            let bytes = STANDARD
+                .decode(&file.data_base64)
+                .map_err(|_| BrowserSubmitError::BeforeSend)?;
+            let digest: String = Sha256::digest(&bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            Ok(json!({
+                "name": file.name,
+                "mime_type": file.mime_type,
+                "size": bytes.len(),
+                "sha256": digest,
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
 }
 
 impl ChatGptReader {
@@ -425,31 +449,38 @@ impl ChatGptReader {
         let mut fill = args.clone();
         if !attachments.is_empty() && self.cdp.is_bezbrowser() {
             let mut picker = args.clone();
-            picker["attachments"] = json!(
-                attachments
-                    .iter()
-                    .map(|file| json!({
-                        "name": file.name,
-                        "mime_type": file.mime_type,
-                    }))
-                    .collect::<Vec<_>>()
-            );
-            let selector = self
-                .native("picker", picker)
-                .await
-                .ok()
-                .and_then(|value| value.as_str().map(str::to_owned))
-                .ok_or(BeforeSend)?;
-            self.cdp
-                .upload_files(&selector, attachments)
-                .await
-                .map_err(|_| BeforeSend)?;
+            picker["attachments"] = upload_descriptors(attachments)?;
+            let selector = match self.native("picker", picker).await {
+                Ok(Value::String(status)) if status == "unknown" => {
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+                Ok(Value::String(selector)) => selector,
+                Err(ChatGptReadError::Cdp(CdpError::OutcomeUnknown { .. })) => {
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+                _ => return Err(BeforeSend),
+            };
+            match self.cdp.upload_files(&selector, attachments).await {
+                Ok(()) => {}
+                Err(CdpError::OutcomeUnknown { .. }) => {
+                    self.fresh_blank = false;
+                    return Err(Unknown);
+                }
+                Err(_) => return Err(BeforeSend),
+            }
+            fill["cdpUploadGuard"] = json!(true);
         } else {
             fill["attachments"] = json!(attachments);
         }
         match self.native("fill", fill).await {
             Ok(Value::Bool(true)) => {}
             Ok(Value::String(status)) if status == "unknown" => {
+                self.fresh_blank = false;
+                return Err(Unknown);
+            }
+            Err(ChatGptReadError::Cdp(CdpError::OutcomeUnknown { .. })) => {
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
@@ -503,7 +534,28 @@ impl ChatGptReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{COMPOSER, regular_chat_url};
+    use super::{COMPOSER, regular_chat_url, upload_descriptors};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    #[test]
+    fn upload_descriptors_bind_ten_kib_bytes_and_metadata_without_inline_body() {
+        let bytes: Vec<u8> = (0..10 * 1024).map(|i| (i % 256) as u8).collect();
+        let mut file = crate::domain::attachment::InlineAttachment {
+            name: "proof-10k.txt".into(),
+            mime_type: "text/plain".into(),
+            data_base64: STANDARD.encode(&bytes),
+        };
+        assert_eq!(
+            upload_descriptors(std::slice::from_ref(&file)).unwrap(),
+            json!([{
+                "name": "proof-10k.txt", "mime_type": "text/plain", "size": 10240,
+                "sha256": "e96760a87768717bcebcfd25ddc7d46b4dbc95a4b0014def080c08539f7d90d0",
+            }])
+        );
+        file.data_base64 = "invalid-base64".into();
+        assert!(upload_descriptors(&[file]).is_err());
+    }
 
     #[test]
     fn regular_chat_mode_accepts_root_and_chat_routes_only() {
