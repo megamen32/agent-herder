@@ -699,6 +699,9 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_index_observation(&mut self, address: &SessionAddress) -> Result<Option<serde_json::Value>, ()> {
+        ScopedMessageReader::read_index_observation(&mut *self.0.lock().map_err(|_| ())?, address)
+    }
     fn read_message_snapshot(
         &mut self,
         a: &SessionAddress,
@@ -769,6 +772,9 @@ impl ApplicationPort for OwnerApp {
                 );
             }
             let mut request = request.into_owner_read();
+            if let Some(result) = super::owner_reads::indexed_call(identity, &request, &self.policy, &self.instance) {
+                return Some(result);
+            }
             if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
                 &mut request
             {
@@ -960,6 +966,7 @@ impl ApplicationPort for OwnerApp {
                         _ => "unknown",
                     };
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
+                    super::owner_reads::observe_transcript(identity, &self.policy, &canonical, &bytes, true);
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
                         harness: "codex",

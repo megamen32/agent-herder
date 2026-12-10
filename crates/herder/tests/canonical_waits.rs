@@ -214,6 +214,7 @@ impl Native {
         *self.turn.lock().unwrap() = Some(NativeTurn {
             turn_id: id.into(),
             status,
+            failure: None,
             last_assistant: None,
         });
     }
@@ -357,6 +358,7 @@ impl Owner {
             turn: Mutex::new(Some(NativeTurn {
                 turn_id: format!("turn-{label}"),
                 status: NativeTurnStatus::Running,
+                failure: None,
                 last_assistant: None,
             })),
             reads: AtomicUsize::new(0),

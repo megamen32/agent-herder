@@ -18,6 +18,10 @@ use std::sync::{Arc, Mutex};
 /// Trusted composition supplies a reader for exactly the selected instance.
 pub trait ScopedMessageReader: Send {
     fn read_messages(&mut self, address: &SessionAddress) -> Result<Value, ()>;
+    /// Internal bounded completion metadata; never added to public message pages.
+    fn read_index_observation(&mut self, _address: &SessionAddress) -> Result<Option<Value>, ()> {
+        Ok(None)
+    }
     fn read_message_snapshot(&mut self, _address: &SessionAddress) -> Result<Option<Vec<Value>>, ()> {
         Ok(None)
     }
@@ -38,6 +42,10 @@ pub trait ScopedMessageReader: Send {
     }
 }
 impl ScopedMessageReader for CodexReader {
+    fn read_index_observation(&mut self, address: &SessionAddress) -> Result<Option<Value>, ()> {
+        if self.instance_id() != address.instance.instance_id { return Err(()); }
+        self.read_thread_with_turns(&address.native_session_id).map(Some).map_err(|_| ())
+    }
     fn read_message_snapshot(&mut self, address: &SessionAddress) -> Result<Option<Vec<Value>>, ()> {
         if self.instance_id() != address.instance.instance_id { return Err(()); }
         let scan = |reader: &mut Self| -> Result<Vec<Value>, ()> {
@@ -121,6 +129,9 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
+            if let Some(result) = self.authority.indexed_session_call(identity, &self.grants, &self.instance, &request) {
+                return Some(result);
+            }
             let (session_ref, cursor, attachment) = match request {
                 catalog::Request::Session(catalog::Session::Messages {
                     session_ref,
@@ -187,23 +198,40 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                 use crate::workflows::{WorkflowReadError, codex_ask_observation};
                 let reader = Arc::clone(&self.reader);
                 let expected_turn = expected_turn.map(str::to_owned);
+                let index_authority = self.authority.clone();
+                let index_identity = identity.clone();
+                let index_grants = self.grants.clone();
+                let index_instance = self.instance.clone();
                 let result = tokio::task::spawn_blocking(move || {
                     let mut reader = reader.lock().map_err(|_| WorkflowReadError::ConnectionUnavailable)?;
                     Ok(match reader.read_workflow_turn(&address, expected_turn.as_deref())? {
                         Some(turn) => {
+                            let rows = crate::search::observation::codex_turns(&turn);
+                            let _ = index_authority.enrich_session_messages(&index_identity, &index_grants, &session, &index_instance, &rows);
                             let observation = codex_ask_observation(&turn, expected_turn.as_deref(), None);
                             json!({"workflow_turn":turn["turns"][0]["id"],"observation":observation})
                         }
-                        None => json!({"session_ref":session.0,"page":reader.read_messages(&address).map_err(|_| WorkflowReadError::ConnectionUnavailable)?}),
+                        None => {
+                            let page = reader.read_messages(&address).map_err(|_| WorkflowReadError::ConnectionUnavailable)?;
+                            let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
+                            let _ = index_authority.observe_message_observations(&index_identity, &index_grants, &session, &index_instance, &rows, page["complete"] == true);
+                            json!({"session_ref":session.0,"page":page})
+                        },
                     })
                 }).await.unwrap_or(Err(WorkflowReadError::ConnectionUnavailable));
                 return Some(match result {
-                    Ok(data) => CallToolResult::structured(data),
+                    Ok(mut data) => {
+                        if data.get("page").is_some() {
+                            data["page"] = crate::search::observation::public_page(data["page"].take());
+                        }
+                        CallToolResult::structured(data)
+                    },
                     Err(error) => CallToolResult::structured_error(
                         json!({"code":error.code(),"effect":"none"}),
                     ),
                 });
             }
+            let index_changed = std::cell::Cell::new(false);
             let result = self.reader.lock().map_err(|_| ()).and_then(|mut reader| {
                 if let Some((message, file)) = attachment {
                     let data = reader.read_attachment(&address, &message, &file)?;
@@ -215,6 +243,8 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                         if serde_json::to_vec(&page["messages"]).map_err(|_| ())?.len() > 16 * 1024 * 1024 {
                             return Err(());
                         }
+                        let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
+                        index_changed.set(self.authority.observe_message_observations(identity, &self.grants, &session, &self.instance, &rows, page["complete"] != false).is_ok_and(|changed| changed > 0));
                         return Ok(json!({"session_ref":session.0,"page":page}));
                     }
                     if let Some(messages) = reader.read_message_snapshot(&address)? {
@@ -232,17 +262,34 @@ impl<R: ScopedMessageReader + 'static> ApplicationPort for ScopedReadApplication
                     let next = (end < messages.len()).then(|| format!("message-snapshot-v1:{}", URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string())));
                     let current = self.authority.resolve_session_read(identity, &self.grants, &session, &self.instance).map_err(|_| ())?.0;
                     if current != address { return Err(()); }
+                    let rows = crate::search::observation::message_observations(&messages);
+                    index_changed.set(self.authority.observe_message_observations(identity, &self.grants, &session, &self.instance, &rows, true).is_ok_and(|changed| changed > 0));
                     Ok(json!({"session_ref":session.0,"page":{"messages":&messages[offset..end],"next_cursor":next,"backwards_cursor":null,"complete":next.is_none()}}))
                     } else if cursor.is_some() {
                         Ok(json!({"code":"unsupported_cursor","effect":"none"}))
                     } else {
-                        Ok(json!({"session_ref":session.0,"page":initial.ok_or(())?}))
+                        let page = initial.ok_or(())?;
+                        let rows = page["messages"].as_array().map(|rows| crate::search::observation::message_observations(rows)).unwrap_or_default();
+                        index_changed.set(self.authority.observe_message_observations(identity, &self.grants, &session, &self.instance, &rows, false).is_ok_and(|changed| changed > 0));
+                        Ok(json!({"session_ref":session.0,"page":page}))
                     }
                 }
             });
+            if result.as_ref().is_ok_and(|data| data.get("page").is_some())
+                && (index_changed.get() || self.authority.needs_completion_observation(identity, &self.grants, &session, &self.instance))
+                && let Ok(Some(thread)) = self.reader.lock().map_err(|_| ()).and_then(|mut reader| reader.read_index_observation(&address))
+            {
+                let rows = crate::search::observation::codex_turns(&thread);
+                let _ = self.authority.enrich_session_messages(identity, &self.grants, &session, &self.instance, &rows);
+            }
             match result {
                 Ok(data) if data.get("code").is_some() => Some(CallToolResult::structured_error(data)),
-                Ok(data) => Some(CallToolResult::structured(data)),
+                Ok(mut data) => {
+                    if data.get("page").is_some() {
+                        data["page"] = crate::search::observation::public_page(data["page"].take());
+                    }
+                    Some(CallToolResult::structured(data))
+                },
                 Err(_) => Some(CallToolResult::structured_error(
                     json!({"code":"source_unavailable","effect":"none"}),
                 )),

@@ -84,6 +84,7 @@ impl BoundOwner {
             .map_err(|_| "observation_busy")?
             .read_thread_with_turns(&target.native_session_id)
             .map_err(|_| "terminal_events_unavailable")?;
+        super::owner_reads::observe_codex_turns(&self.identity, &self.policy, session, &thread);
         let retries = (|| -> Option<HashSet<String>> {
             let db = super::owner_reads::read_store(&self.policy).ok()?;
             let mut query = db

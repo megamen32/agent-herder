@@ -243,6 +243,65 @@ fn error(code: &str) -> CallToolResult {
         "expected":expected,"correction":correction}))
 }
 
+/// Indexed reads remain available even while the native adapter is offline.
+pub(super) fn indexed_call(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+) -> Option<CallToolResult> {
+    let reference = match request {
+        catalog::Request::Session(catalog::Session::Search {session_ref, ..} | catalog::Session::LastAssistant {session_ref}) => session_ref,
+        _ => return None,
+    };
+    let result = (|| {
+        let (canonical, _, _) = authorize_reference(identity, policy, instance, reference).map_err(|_| "session_unavailable")?;
+        let Caller::Principal(principal) = identity.caller() else { return Err("session_unavailable"); };
+        let grant = policy.session_read_grant(&principal.id, instance, &canonical).map_err(|_| "session_unavailable")?.ok_or("session_unavailable")?;
+        let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).map_err(|_| "session_unavailable")?;
+        let mut request = request.clone();
+        match &mut request {
+            catalog::Request::Session(catalog::Session::Search {session_ref, ..} | catalog::Session::LastAssistant {session_ref}) => *session_ref = canonical.0,
+            _ => unreachable!(),
+        }
+        authority.indexed_session_call_with_membership(identity, &[grant], instance, &request, |db, session| policy.is_member(db, session)).ok_or("session_unavailable")
+    })();
+    Some(result.unwrap_or_else(|code| CallToolResult::structured_error(json!({"code":code,"effect":"none","message":"The session is missing or is not readable in this owner scope."}))))
+}
+
+/// Shared observation boundary: native I/O has already finished, and the same
+/// authority rechecks the exact session under its pinned writer gate.
+pub(super) fn observe_messages(
+    identity: &ConnectionIdentity,
+    policy: &OwnerPolicy,
+    session: &SessionRef,
+    rows: &[herder::search::observation::ObservedMessage],
+    complete: bool,
+) {
+    let _ = (|| {
+        let Caller::Principal(principal) = identity.caller() else { return None; };
+        let grant = policy.session_read_grant(&principal.id, &policy.instance, session).ok()??;
+        let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).ok()?;
+        authority.observe_message_observations(identity, &[grant], session, &policy.instance, rows, complete).ok()
+    })();
+}
+
+/// Reuse bounded native turn summaries already observed by completion paths.
+pub(super) fn observe_codex_turns(identity: &ConnectionIdentity, policy: &OwnerPolicy, session: &SessionRef, thread: &Value) {
+    let rows = herder::search::observation::codex_turns(thread);
+    let _ = (|| {
+        let Caller::Principal(principal) = identity.caller() else { return None; };
+        let grant = policy.session_read_grant(&principal.id, &policy.instance, session).ok()??;
+        let authority = ScopedAuthority::new(policy.db.clone(), policy.gate.clone(), policy.generation.clone()).ok()?;
+        authority.enrich_session_messages(identity, &[grant], session, &policy.instance, &rows).ok()
+    })();
+}
+
+pub(super) fn observe_transcript(identity: &ConnectionIdentity, policy: &OwnerPolicy, session: &SessionRef, bytes: &[u8], complete: bool) {
+    let observed = herder::search::observation::transcript_observation(bytes);
+    if observed.recognized { observe_messages(identity, policy, session, &observed.messages, complete); }
+}
+
 pub(super) fn handle(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
@@ -253,6 +312,7 @@ pub(super) fn handle(
     native: &impl Fn(&str, Value) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
     use catalog::{Discover, Export, ExportFormat, Request, Search, Session, Sessions};
+    if let Some(result) = indexed_call(identity, request, policy, instance) { return Some(result); }
     if !matches!(
         request,
         Request::Sessions(Sessions::List { .. })
@@ -316,6 +376,7 @@ pub(super) fn handle(
                 options,
             )?;
             if options.observation_only {
+                observe_transcript(identity, policy, &canonical, &bytes, raw["complete"] == true);
                 return Ok(exported);
             }
             exported["indexing"] = match ingest(identity, policy, instance, &canonical, &raw) {
@@ -347,6 +408,9 @@ pub(super) fn handle(
             if !messages.is_array() {
                 return Err("invalid_source_response");
             }
+            let rows = herder::search::observation::message_observations(messages.as_array().unwrap());
+            observe_messages(identity, policy, &canonical, &rows, false);
+            let messages = herder::search::observation::public_page(json!({"messages":messages}))["messages"].take();
             Ok(
                 json!({"session_ref":canonical.0,"requested_reference":session_ref,
                     "reference_kind":if native_reference{"native_session_id"}else{"session_ref"},
@@ -438,7 +502,7 @@ pub(super) fn handle(
             let corpus = registered_corpus(identity, policy, instance)?;
             let version: i64 = read_store(policy)?.pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|_| "scope_unavailable")?;
-            if version != 4 { return Err("search_index_unavailable"); }
+            if !matches!(version, 4 | 5) { return Err("search_index_unavailable"); }
             let observed = if project_ref.is_some() || rag.is_none() {
                 observe(&corpus, native)?
             } else {
@@ -469,7 +533,7 @@ pub(super) fn handle(
             let version: i64 = db
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|_| "scope_unavailable")?;
-            if version != 4 {
+            if !matches!(version, 4 | 5) {
                 return Err("search_index_unavailable");
             }
             drop(db); // Never retain a read transaction across the guarded index write.
@@ -574,21 +638,16 @@ pub(super) fn handle(
                 let excerpt = if let Some(input) = dated {
                     let key =
                         serde_json::to_string(&hit.session).map_err(|_| "scope_unavailable")?;
-                    let content: String = db
-                        .query_row(
-                            "SELECT content FROM session_search_fts WHERE session_ref=?1",
-                            [key],
-                            |row| row.get(0),
-                        )
-                        .map_err(|_| "search_index_unavailable")?;
-                    let Some(excerpt) = super::owner_rag::dated_excerpt(
-                        &content,
-                        query,
-                        input.from.as_deref(),
-                        input.to.as_deref(),
-                    ) else {
-                        continue;
+                    let excerpt = if version == 5 {
+                        super::owner_rag::indexed_dated_excerpt(&db, &key, query, input.from.as_deref(), input.to.as_deref())
+                            .map_err(|_| "search_index_unavailable")?
+                    } else {
+                        let content: String = db
+                            .query_row("SELECT content FROM session_search_fts WHERE session_ref=?1", [key], |row| row.get(0))
+                            .map_err(|_| "search_index_unavailable")?;
+                        super::owner_rag::dated_excerpt(&content, query, input.from.as_deref(), input.to.as_deref())
                     };
+                    let Some(excerpt) = excerpt else { continue; };
                     excerpt
                 } else {
                     hit.excerpt.clone()

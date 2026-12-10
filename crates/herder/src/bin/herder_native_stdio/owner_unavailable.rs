@@ -93,6 +93,9 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
+            if let Some(result) = super::owner_reads::indexed_call(identity, &request, &self.policy, &self.policy.instance) {
+                return Some(result);
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
@@ -117,7 +120,11 @@ impl ApplicationPort for App {
                         .lock()
                         .map_err(|_| ())
                         .and_then(|mut r| r.read_messages(&address))
-                        .map(|page| json!({"session_ref":reference.0,"page":page}))
+                        .map(|page| {
+                            let rows = page["messages"].as_array().map(|rows| herder::search::observation::message_observations(rows)).unwrap_or_default();
+                            super::owner_reads::observe_messages(identity, &self.policy, &reference, &rows, page["complete"] == true);
+                            json!({"session_ref":reference.0,"page":herder::search::observation::public_page(page)})
+                        })
                         .map_err(|_| "source_unavailable"),
                 };
                 return Some(match result {

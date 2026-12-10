@@ -373,7 +373,11 @@ impl Page {
                             ChatGptRole::User => "user",
                             ChatGptRole::Assistant => "assistant",
                         };
+                        let evidence = json!({"phase":m.phase,"completionStatus":m.completion_status,"endTurn":m.end_turn});
                         let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
+                        // Internal evidence is consumed by the index and stripped
+                        // at the public session_messages/recent presentation edge.
+                        row["_herder_index"] = evidence;
                         if let Some(t) = m.create_time.and_then(|s| {
                             chrono::DateTime::from_timestamp_millis((s * 1000.0) as i64)
                         }) {

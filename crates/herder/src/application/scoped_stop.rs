@@ -17,6 +17,7 @@ pub mod enroll;
 pub mod mcp_create;
 pub mod mcp_deliver;
 pub mod mcp_read;
+pub mod message_index;
 pub mod mcp_stop;
 pub mod mcp_task;
 pub mod mcp_task_server;
