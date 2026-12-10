@@ -905,6 +905,24 @@ struct RouteBinding {
     url_prefix: String,
 }
 
+fn binding_matches(routes: &BTreeMap<String, ChatRoute>, binding: Option<&RouteBinding>) -> bool {
+    binding.is_some_and(|binding| {
+        routes.get(&binding.route).is_some_and(|route| {
+            route.project
+                && route.browser_id == binding.browser_id
+                && route.url_prefix == binding.url_prefix
+        })
+    })
+}
+
+fn should_fallback(error_code: &str, has_browser_route: bool) -> bool {
+    has_browser_route
+        && matches!(
+            error_code,
+            "cloud_session_not_found" | "cloud_sender_unreachable"
+        )
+}
+
 fn read_route_memory(path: &Path) -> BTreeMap<String, RouteBinding> {
     std::fs::read_to_string(route_memory_path(path))
         .ok()
@@ -968,22 +986,21 @@ fn route_memory_path(path: &Path) -> PathBuf {
 impl<M: BrowserMcp> BrowserChatSender<M> {
     pub fn serves(&self, session: &str) -> bool {
         self.routes.contains_key(session)
-            || self
-                .tab_file
-                .as_deref()
-                .and_then(|path| remembered_route(path, session))
-                .is_some_and(|binding| {
-                    self.routes.get(&binding.route).is_some_and(|route| {
-                        route.project
-                            && route.browser_id == binding.browser_id
-                            && route.url_prefix == binding.url_prefix
-                    })
-                })
+            || binding_matches(
+                &self.routes,
+                self.tab_file
+                    .as_deref()
+                    .and_then(|path| remembered_route(path, session))
+                    .as_ref(),
+            )
     }
 
-    fn resolve_route(&self, session: &str) -> Result<(&str, &ChatRoute), ParentSinkError> {
+    fn try_resolve_route(
+        &self,
+        session: &str,
+    ) -> Result<Option<(&str, &ChatRoute)>, ParentSinkError> {
         if let Some(route) = self.routes.get_key_value(session) {
-            return Ok((route.0.as_str(), route.1));
+            return Ok(Some((route.0.as_str(), route.1)));
         }
         let remembered = self
             .tab_file
@@ -995,7 +1012,7 @@ impl<M: BrowserMcp> BrowserChatSender<M> {
             && route.browser_id == binding.browser_id
             && route.url_prefix == binding.url_prefix
         {
-            return Ok((key.as_str(), route));
+            return Ok(Some((key.as_str(), route)));
         }
         let mut tabs = BTreeMap::new();
         for route in self
@@ -1018,14 +1035,19 @@ impl<M: BrowserMcp> BrowserChatSender<M> {
         }
         let resolved = project_route_for(&self.routes, session, None, &tabs)
             .map_err(ParentSinkError::unknown)
-            .and_then(|route| route.ok_or(ParentSinkError::unknown("browser_chat_no_route")))
             .map_err(before_send)?;
-        if resolved.0 != WILDCARD
+        if let Some(resolved) = resolved
             && let Some(path) = &self.tab_file
         {
             remember_route(path, session, resolved.0, resolved.1);
         }
         Ok(resolved)
+    }
+
+    fn resolve_route(&self, session: &str) -> Result<(&str, &ChatRoute), ParentSinkError> {
+        self.try_resolve_route(session)?
+            .ok_or(ParentSinkError::unknown("browser_chat_no_route"))
+            .map_err(before_send)
     }
 }
 
@@ -1110,19 +1132,18 @@ impl<M: BrowserMcp> CloudCallbackSender<M> {
         input_id: &str,
     ) -> Result<Value, ParentSinkError> {
         match self.cli.send_message(session, message, input_id) {
-            Err(error)
-                if matches!(
-                    error.code,
-                    "cloud_session_not_found" | "cloud_sender_unreachable"
-                ) =>
-            {
-                match &self.browser {
-                    Some(browser) if browser.serves(session) => {
-                        browser.send_message(session, message, input_id)
-                    }
-                    _ => Err(error),
+            Err(error) => match &self.browser {
+                Some(browser) if should_fallback(&error.code, browser.serves(session)) => {
+                    browser.send_message(session, message, input_id)
                 }
-            }
+                Some(browser)
+                    if should_fallback(&error.code, true)
+                        && browser.try_resolve_route(session)?.is_some() =>
+                {
+                    browser.send_message(session, message, input_id)
+                }
+                _ => Err(error),
+            },
             result => result,
         }
     }
@@ -1268,7 +1289,6 @@ mod tests {
             project: true,
             ..route()
         };
-        remember_route(&tabs, "session_target", "telegram", &project);
         let sender = CloudCallbackSender {
             browser: Some(BrowserChatSender {
                 mcp: Fake::fresh(vec![""]),
@@ -1281,6 +1301,14 @@ mod tests {
             .send_message("session_target", "hello", "key")
             .unwrap();
         assert!(!sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        assert_eq!(
+            remembered_route(
+                sender.browser.as_ref().unwrap().tab_file.as_ref().unwrap(),
+                "session_target"
+            )
+            .map(|binding| binding.route),
+            Some("telegram".into())
+        );
         std::fs::remove_file(&sender.cli.executable).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -1314,6 +1342,39 @@ mod tests {
         )
         .unwrap();
         assert!(transport(config).routes.is_empty());
+    }
+
+    #[test]
+    fn fallback_decision_only_allows_retryable_cli_errors_with_a_route() {
+        for (code, has_route, expected) in [
+            ("cloud_session_not_found", true, true),
+            ("cloud_sender_unreachable", true, true),
+            ("cloud_send_unconfirmed", true, false),
+            ("cloud_session_not_found", false, false),
+        ] {
+            assert_eq!(should_fallback(code, has_route), expected);
+        }
+    }
+
+    #[test]
+    fn cached_binding_must_still_match_the_project_destination() {
+        let project = ChatRoute {
+            project: true,
+            ..route()
+        };
+        let routes = BTreeMap::from([("telegram".to_owned(), project.clone())]);
+        let valid = RouteBinding {
+            route: "telegram".into(),
+            browser_id: project.browser_id.clone(),
+            url_prefix: project.url_prefix.clone(),
+        };
+        let changed = RouteBinding {
+            browser_id: "other".into(),
+            ..valid.clone()
+        };
+        assert!(binding_matches(&routes, Some(&valid)));
+        assert!(!binding_matches(&routes, Some(&changed)));
+        assert!(!binding_matches(&routes, None));
     }
 
     #[test]
@@ -1718,9 +1779,9 @@ mod tests {
             Ok(match (tool, args["action"].as_str()) {
                 ("browser_tabs", Some("list")) => {
                     let mut tabs = vec![json!({"tabId":4,"active":true,
-                        "url":"https://claude.ai/code/project/chan_1?thread=t"})];
+                        "url":"https://claude.ai/code/project/chan_1/chat/session_target"})];
                     if self.own_tab {
-                        tabs.push(json!({"tabId":6,"url":"https://claude.ai/code/project/chan_1?thread=t"}));
+                        tabs.push(json!({"tabId":6,"url":"https://claude.ai/code/project/chan_1/chat/session_target"}));
                     }
                     json!({"tabs": tabs})
                 }

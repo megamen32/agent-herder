@@ -36,6 +36,11 @@ Herder versions can still read the unchanged tab-state format. Exact session-id
 route keys remain isolated and supported. Legacy `"*"` entries are deprecated
 and ignored with a one-time warning; they never receive callbacks.
 
+For the first callback, keep a tab for that cloud session open under the
+configured project. If the CLI cannot find the session, Herder matches the
+complete session ID in that tab URL, stores the binding, and only then uses the
+project's browser route. A project tab without the exact session ID is ignored.
+
 Discovery only reads tab metadata. Herder never claims or types into the
 owner's tab; messages are sent through its separately remembered inactive tab.
 No match, or more than one matching project, fails the callback loudly rather
