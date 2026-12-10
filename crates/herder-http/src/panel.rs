@@ -39,10 +39,13 @@ impl Panel {
         if result.is_error == Some(true) {
             let code = value["code"].as_str().unwrap_or("operation_failed");
             let unknown = code == "outcome_unknown" || value["effect"] == "unknown";
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({"error":code,"admissionUnknown":unknown})),
-            ));
+            let mut body = json!({"error": code, "admissionUnknown": unknown});
+            if name == "workflow_save" && code == "workflow_compile_failed"
+                && let Some(message) = value["message"].as_str()
+            {
+                body["message"] = json!(message);
+            }
+            return Err((StatusCode::CONFLICT, Json(body)));
         }
         Ok(value)
     }

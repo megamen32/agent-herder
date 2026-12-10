@@ -104,7 +104,7 @@ export interface WorkflowClient {
   run(name: string, args: unknown, requestKey?: string): Promise<WorkflowExecution>;
 }
 
-type ApiFailure = { error?: string };
+type ApiFailure = { error?: string; message?: string };
 
 type RuntimeDefinition = { name: string; source: string; revision: number; updated_at_ms: number };
 type RuntimeAutomation = { automation_ref: string; workflow: string; enabled: boolean; revision: number; trigger: { cron?: string | null; webhook?: unknown; kind?: string; label?: string; resource?: WorkflowResourceTriggerState }; updated_at_ms: number; next_fire_at_ms?: number | null };
@@ -142,7 +142,10 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       headers: { "content-type": "application/json", ...(init?.headers || {}) },
     });
     const body = await response.json().catch(() => undefined) as T | ApiFailure | undefined;
-    if (!response.ok) throw new Error((body as ApiFailure | undefined)?.error || `${response.status} ${response.statusText}`);
+    if (!response.ok) {
+      const failure = body as ApiFailure | undefined;
+      throw new Error(failure?.message || failure?.error || `${response.status} ${response.statusText}`);
+    }
     if (body === undefined) throw new Error("Workflow API returned an empty response");
     return body as T;
   };

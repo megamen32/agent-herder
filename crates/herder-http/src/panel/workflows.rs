@@ -305,6 +305,47 @@ pub fn routes() -> Router<Panel> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+    use herder::{
+        application::scoped_stop::{ScopedAuthority, mcp_task_server::ScopedTaskServer},
+        auth::identity::{Caller, ConnectionIdentity, PrincipalId, VerifiedPrincipal},
+        workflows::WorkflowApplication,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn workflow_rest_keeps_owner_check_and_returns_compiler_diagnostics() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let authority = ScopedAuthority::new(database.clone(), directory.path().join("gate"), "test".into()).unwrap();
+        let panel = Panel {
+            server: Arc::new(ScopedTaskServer::new(ConnectionIdentity::new(Caller::Principal(VerifiedPrincipal {
+                id: PrincipalId("test-owner".into()),
+            }), None),
+                vec![], Arc::new(authority), Arc::new(WorkflowApplication::open(&database).unwrap()))),
+            harness: "codex".into(), host: "test".into(),
+        };
+        let oauth = Arc::new(crate::oauth::OAuthService::new(directory.path().join("oauth.json"),
+            "http://localhost".into(), "http://localhost/mcp".into()));
+        let router = Router::new()
+            .nest("/guarded", super::super::routes(panel.clone(), Some(oauth)))
+            .merge(super::super::routes(panel, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let guarded = client.get(format!("{base}/guarded/api/workflows")).send().await.unwrap();
+        assert_eq!(guarded.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(guarded.json::<Value>().await.unwrap()["error"], "owner_sso_required");
+        let invalid = client.post(format!("{base}/api/workflows"))
+            .json(&json!({"name":"invalid","source":"async function main() { return missingVariable; }"}))
+            .send().await.unwrap();
+        assert_eq!(invalid.status(), StatusCode::CONFLICT);
+        let body = invalid.json::<Value>().await.unwrap();
+        assert_eq!(body["error"], "workflow_compile_failed");
+        assert!(body["message"].as_str().is_some_and(|message| message.contains("missingVariable")), "{body}");
+        server.abort();
+    }
 
     #[test]
     fn workflow_management_route_contract_builds_and_accepts_camel_case_revisions() {
