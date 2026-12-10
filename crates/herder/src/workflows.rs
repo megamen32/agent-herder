@@ -955,7 +955,7 @@ if (bareStepCalls.length) {
   process.stderr.write(bareStepCalls.join('\n') + '\n');
   process.exit(2);
 }
-const limitsDeclaration = parsed.statements.find(s => ts.isVariableStatement(s)
+const limitsDeclaration = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.ES2020, true).statements.find(s => ts.isVariableStatement(s)
   && s.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
   && s.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'limits'));
 const instrumented = limitsDeclaration
