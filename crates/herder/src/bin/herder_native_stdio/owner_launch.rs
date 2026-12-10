@@ -699,6 +699,9 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_message_snapshot(&mut self, a: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        ScopedMessageReader::read_message_snapshot(&mut *self.0.lock().map_err(|_| ())?, a)
+    }
     fn read_workflow_turn(
         &mut self,
         address: &SessionAddress,
@@ -762,7 +765,24 @@ impl ApplicationPort for OwnerApp {
                     .await,
                 );
             }
-            let request = request.into_owner_read();
+            let mut request = request.into_owner_read();
+            if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
+                &mut request
+            {
+                match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
+                ) {
+                    Ok((canonical, _, _)) => *session_ref = canonical.0,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            serde_json::json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                }
+            }
             if let catalog::Request::Wait(catalog::Wait::Register {
                 session_ref,
                 request_key,
@@ -1013,6 +1033,7 @@ impl ApplicationPort for OwnerApp {
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
                 },
+                |address| self.interrupt.create.native_control().read_snapshot_thread(address),
             ) {
                 return Some(result);
             }

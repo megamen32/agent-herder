@@ -38,6 +38,7 @@ impl OpenCodeSessionTime {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OpenCodeSession {
     pub address: SessionAddress,
+    pub title: Option<String>,
     pub parent_session_id: Option<String>,
     pub project_id: String,
     pub outcome: Option<String>,
@@ -71,6 +72,7 @@ struct SessionCursorWire {
 #[derive(Deserialize)]
 struct SessionWire {
     id: String,
+    title: Option<String>,
     #[serde(rename = "parentID")]
     parent_id: Option<String>,
     #[serde(rename = "projectID")]
@@ -458,6 +460,15 @@ impl OpenCodeSessionReader {
     ) -> Result<OpenCodeSessionMessages, ReadError> {
         self.message_page(address, request_id, "").await
     }
+    pub async fn snapshot_messages(&self, address: &SessionAddress) -> Result<Vec<OpenCodeMessage>, ReadError> {
+        let (bytes, _) = self.raw_transcript(address).await?;
+        let mut messages = Vec::new();
+        for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<MessageListWire>() {
+            let page = page.map_err(|error| ReadError(error.to_string()))?;
+            messages.extend(page.data.into_iter().filter_map(project_message));
+        }
+        Ok(messages)
+    }
 
     /// Fetch enough of the newest history to include the active turn's user message.
     pub async fn workflow_turn_messages(
@@ -657,6 +668,7 @@ impl OpenCodeSessionReader {
             ));
         }
         Ok(OpenCodeSession {
+            title: session.title,
             address: SessionAddress {
                 instance: self.connection.instance().clone(),
                 native_session_id: session.id,

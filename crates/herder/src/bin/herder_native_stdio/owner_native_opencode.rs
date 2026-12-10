@@ -508,6 +508,18 @@ fn opencode_native_turn(
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
+    fn read_message_snapshot(&mut self, target: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let messages = thread_block_on(async move {
+            let first = reader.reader.snapshot_messages(&target).await?;
+            if first != reader.reader.snapshot_messages(&target).await? {
+                return Err(ReadError("session changed during message snapshot".into()));
+            }
+            Ok(first)
+        }).map_err(|_| ())?;
+        messages.into_iter().map(|message| serde_json::to_value(message).map_err(|_| ())).collect::<Result<Vec<_>, _>>().map(Some)
+    }
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
@@ -964,7 +976,21 @@ impl ApplicationPort for OwnerApp {
             if let catalog::Request::Session(catalog::Session::Status { session_ref }) = &request {
                 return Some(self.status(identity, session_ref).await);
             }
-            let request = request.into_owner_read();
+            let mut request = request.into_owner_read();
+            if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
+                &mut request
+            {
+                match super::owner_reads::authorize_reference(
+                    identity, &self.policy, &self.instance, session_ref,
+                ) {
+                    Ok((canonical, _, _)) => *session_ref = canonical.0,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                }
+            }
             if matches!(
                 &request,
                 catalog::Request::Workflow(_) | catalog::Request::Block(_)
@@ -1068,6 +1094,16 @@ impl ApplicationPort for OwnerApp {
                                 herder::domain::adapter::ReadError("transcript unavailable".into())
                             })?
                     })
+                },
+                |address| {
+                    let connection = self.interrupt.control.connection().clone();
+                    let address = address.clone();
+                    let session = thread_block_on(async move {
+                        OpenCodeSessionReader::new(connection)
+                            .get_session(&address, "herder-search-metadata")
+                            .await
+                    })?;
+                    Ok(json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
                 },
             ) {
                 return Some(result);
