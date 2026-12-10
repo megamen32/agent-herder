@@ -340,7 +340,7 @@ def attest_proxies(owner, codex, socket_path):
         except FileNotFoundError:
             continue
     commands = [(Path(f"/proc/{pid}/cmdline").read_bytes().decode().rstrip("\0").split("\0")) for pid in children]
-    # Native reader, message reader, workflow reader, and create/control each own a proxy.
+    # Recovery, session, workflow readers and create/control each own a proxy.
     require(len(children) == 4, f"expected four independent native Codex proxy processes, got {len(children)}: {commands!r}")
     command = [str(codex), "app-server", "proxy", "--sock", str(socket_path.resolve(strict=True))]
     for pid in children:
