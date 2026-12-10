@@ -1304,6 +1304,11 @@ fn launch_recovery_owner_with_config(
     let initialized: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(initialized["result"]["tools"].is_array(), "{initialized}");
     child.stdout = Some(output.into_inner());
+    // Keep the owner from blocking when its diagnostic pipe fills during waits.
+    let mut stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+    });
     child
 }
 
