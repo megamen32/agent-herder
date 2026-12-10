@@ -314,6 +314,10 @@ fn supervise_command(
         unsafe {
             command.pre_exec(move || {
                 if native {
+                    // Service managers may supply a permissive mask. Native
+                    // commands start with private creation permissions on every
+                    // backend; a program can explicitly change its own mask.
+                    libc::umask(0o077);
                     #[cfg(target_os = "linux")]
                     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                         return Err(io::Error::last_os_error());

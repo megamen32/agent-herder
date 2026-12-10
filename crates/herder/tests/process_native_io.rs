@@ -174,6 +174,50 @@ fn native_io_clears_the_supervisor_environment() {
 }
 
 #[test]
+fn native_io_uses_private_creation_mask_without_changing_legacy_commands() {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+
+    let f = Fixture::new();
+    for (native, name, expected_mode) in [
+        (true, "native-created", 0o600),
+        (false, "legacy-created", 0o664),
+    ] {
+        let script = format!(": > {name}");
+        let mut request = f.request(name, vec!["/bin/sh", "-c", &script], "", 65536);
+        if !native {
+            request.io = None;
+        }
+        let record = f.store.prepare_start(request).unwrap();
+        let mut worker = std::process::Command::new(env!("CARGO_BIN_EXE_herder_process_worker"));
+        worker
+            .arg("--store")
+            .arg(f.store.root())
+            .arg("--execution")
+            .arg(&record.execution_ref);
+        // Model a service manager's permissive mask in this child only. The
+        // parallel test runner and legacy execution keep their existing masks.
+        unsafe {
+            worker.pre_exec(|| {
+                libc::umask(0o002);
+                Ok(())
+            });
+        }
+        assert!(worker.status().unwrap().success());
+        let completed = f.complete(&record.execution_ref);
+        assert_eq!(completed.record.receipt.unwrap().exit_code, Some(0));
+        assert_eq!(
+            fs::metadata(f.directory.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            expected_mode,
+            "native={native}"
+        );
+    }
+}
+
+#[test]
 fn native_io_preserves_nonzero_exit_and_separate_stderr() {
     let f = Fixture::new();
     let execution = f.start(f.request(

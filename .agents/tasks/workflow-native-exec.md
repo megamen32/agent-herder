@@ -18,10 +18,11 @@ excluded. Existing `ask`, `mcp`, `git`, `herder` and `wait` contracts must remai
 - Worktree name: `workflow-native-exec`, an isolated development checkout.
 - Original base: `b87cd5547c5b5d31ce6cb26bdd494774a9e4b677`.
 - Integrated current base: `951eca507d0a6eafcba4779e795eb087cdec48ac`.
+- Latest checked main: `f493e06fc411c6792bf919c23cb8681b9e7b0808` (guidance/template changes only; PR is mergeable).
 - Coordinator: ChatGPT; policy, composition, integration, acceptance and publication.
 - Runtime and workflow contributors completed their separate code assignments.
-- Independent security/durability and integration reviews are complete.
-- Current stage: final supported-host full-suite acceptance and publication.
+- Independent security/durability and integration reviews of the main implementation are complete; the last authorization follow-ups still need final review.
+- Current stage: draft PR opened; final supported-host full-suite acceptance remains open.
 
 The native implementation, targeted regressions, warnings-denied clippy and
 binary builds pass. Full acceptance remains open until the real Git/Cargo MCP
@@ -97,7 +98,7 @@ returns measured counts rather than assumed zeroes.
 | Workflow/native and upstream lifecycle regressions | 25 passed |
 | Native IO, legacy process supervision, workflow integration, isolation, MCP and policy targets | 66 passed; 2 explicit full-acceptance/benchmark tests not selected |
 | Three corrected legacy compatibility targets | 76 passed; 1 pre-existing real-model canary ignored |
-| Independent implementation and integration review | Approved |
+| Independent implementation and integration review | Approved before the last authorization follow-ups |
 | Full supported-host feature suite | Pending |
 | Full real MCP Git/Cargo acceptance | Pending |
 
@@ -145,6 +146,9 @@ A separate RED test demonstrated that the generic `job_get`, `job_cancel` and
 the same principal, native instance and current-policy checks; listings filter
 inaccessible runs before applying their limit. The real revoked-policy output
 test is GREEN and verifies that the registry bytes remain unchanged.
+Access decisions are extracted into pure functions with an I/O-free table of
+caller, owner, saved owner and instance combinations. This extraction had a RED
+test before implementation; all 143 workflow module tests pass afterward.
 
 Remaining fixture corrections align Codex receipt metadata with the existing
 `thread/turns/list` reader, bind a strict Current-mode refusal to an explicit turn,
@@ -152,8 +156,48 @@ and exercise lazy ZCode parent registration after a confirmed child completion.
 The sandbox cancellation fault now injects loss of the exact owned helper after
 the durable stop reason, or observes that the supervisor already proved the tree
 complete. It no longer assumes a graceful exit cannot report a legitimate program
-result. All 25 process IO tests and the corrected Codex fixture are GREEN locally;
-supported-host confirmation of the remaining adapter fixtures is in progress.
+result. The supported-host checkpoint `a1afecb1869475efaef2fe537867170d812435a3`
+passes 67 native process, workflow, isolation, policy, MCP and callback tests
+(zero failures; two separate opt-in acceptance/benchmark entry points). The
+latest local pure-decision extraction also passes warnings-denied all-target
+clippy and the HTTP binary build.
+
+GitHub Actions independently built the published checkpoint in release mode and
+passed all 882 library tests (17 existing ignored tests), all 18 HTTP tests and
+the external MCP-door check. The separate Codex crash-recovery stand timed out
+with an admitted intent and interrupted/completed native turns. The exact same
+failure is present on the integrated main commit `951eca507d0a6eafcba4779e795eb087cdec48ac`;
+this evidence does not make the overall CI run green. The feature run is
+https://github.com/megamen32/agent-herder/actions/runs/48607135569 and the baseline
+run is https://github.com/megamen32/agent-herder/actions/runs/48595143319.
+
+Three follow-up edits to `launcher_scoped_profile.rs` remain local and are not
+in the published branch: Codex metadata/summary turn responses, bounded failure
+diagnostics and an explicit expected turn in the strict delivery refusal fixture.
+The corrected Codex scenario passes locally. The strict-delivery scenarios still
+need supported-host validation. The full Cargo/MCP gate remains open until these
+corrections can be published and the final full run succeeds.
+
+Automatic approval review also blocked publication of the pure access-decision
+refactor in `workflows.rs`: the connector sends a complete file containing old
+environment-specific fixture paths and identifiers. Exact public-baseline
+comparison proves that neither follow-up introduces those values. Both complete
+files require the specifically requested publication approval; no alternate
+transport is used to bypass the rejection. The reviewed implementation remains
+available at the published checkpoint above.
+
+The next real MCP Git/Cargo run on the published checkpoint observed Git exit 0,
+Cargo exit 101, no timeout/truncation, zero session bindings and zero adapter-home
+entries. Cargo stopped after 878 passing library tests and four failures: one
+lease-contention deadline and three private recovery-state fixtures. The result
+is retained as a failed acceptance, not promoted to a passing full-suite gate.
+Investigation exposed inherited service-manager file-creation permissions. A
+new RED test created mode 0664 under mask 0002. The native-only launch boundary
+now sets mask 0077; all 26 native IO tests are GREEN, including explicit proof
+that legacy commands retain their existing mask. Supported-host confirmation of
+the full Cargo workflow is still required after publishing this correction.
+The 16 existing process-supervision tests, warnings-denied all-target clippy and
+the HTTP binary build also pass after this native-only change.
 
 ## Measurement definitions and limitations
 
@@ -181,15 +225,17 @@ and no speedup is claimed. The three-way performance comparison remains partial.
 - [x] Explicit authorization, isolation and shared resource limits.
 - [x] Parallel/mixed workflow replay and legacy helper compatibility.
 - [x] API reference and user documentation.
-- [x] Targeted RED/GREEN and independent review.
+- [x] Targeted RED/GREEN and independent review of the main implementation.
+- [ ] Final review of the last authorization and fixture follow-ups.
 - [x] Full clippy, test-target compilation and binary builds.
 - [x] Real MCP restart/replay/cancel acceptance with observed zero AI sessions.
 - [ ] Passing full supported-host Cargo suite and real MCP Git/Cargo workflow.
 - [x] Published feature branch.
-- [ ] PR to main.
+- [x] PR to main opened as draft: https://github.com/megamen32/agent-herder/pull/277
 
 Published implementation commit: `3111960d5b5de11fc2eb3e477ee5a0be597c09e1`.
-Follow-up compatibility corrections are under validation. PR: pending. Machine-readable evidence
+Published authorization/callback checkpoint: `a1afecb1869475efaef2fe537867170d812435a3`.
+Draft PR: https://github.com/megamen32/agent-herder/pull/277. Machine-readable evidence
 is in `workflow-native-exec-evidence.json`; user documentation is in
 `docs/workflow-native-exec.md`. Only publication-safe technical evidence belongs
 in these repository documents.

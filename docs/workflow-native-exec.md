@@ -27,6 +27,10 @@ The existing `workflow_save`, `workflow_run`, `workflow_status` and
 `workflow_cancel` tools are the public interface; there is no separate public
 exec MCP tool. Native workflows can run without a `WorkflowHost` or an AI
 session binding when the trusted owner launcher supplies a native executor.
+The generic `job_get`, `job_cancel` and `job_list` entry points enforce the same
+native owner and current-policy checks. Listings omit inaccessible runs before
+applying their limit. Legacy workflows without native capability keep their
+existing same-principal access across owner profiles.
 
 ## Arguments and results
 
@@ -36,6 +40,10 @@ A shell runs only when it is explicitly named in `argv`. `cwd` defaults to the
 configured workspace. `stdin` supplies UTF-8 bytes and then closes the pipe.
 `env` can override only names allowed by the trusted profile. Herder's ambient
 environment and provider tokens are not passed to the command.
+Native commands start with `umask 077`, so newly created files and directories
+are private by default regardless of the worker service manager's mask. A
+program can explicitly adjust its own mask or file permissions. Legacy process
+requests keep their existing behavior.
 
 The result contains `executionId`, `exitCode`, `signal`, `stdout`, `stderr`,
 `durationMs`, `timedOut`, `cancelled`, `truncated`, `stdoutBytes` and
