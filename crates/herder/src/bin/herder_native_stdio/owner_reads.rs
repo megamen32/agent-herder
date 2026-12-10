@@ -228,6 +228,51 @@ fn error(code: &str) -> CallToolResult {
         "expected":expected,"correction":correction}))
 }
 
+pub(super) fn claude_project_export(
+    identity: &ConnectionIdentity,
+    request: &catalog::Request,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+) -> Option<CallToolResult> {
+    use herder::application::claude_project_export::{export, valid_output_dir};
+    let catalog::Request::Export(catalog::Export::Export {
+        session_ref,
+        format: catalog::ExportFormat::ClaudeProject,
+        options,
+    }) = request
+    else {
+        return None;
+    };
+    if let Err(code) = authorize_reference(identity, policy, instance, session_ref) {
+        return Some(error(code));
+    }
+    let fail = |code| CallToolResult::structured_error(json!({"code":code,"effect":"none"}));
+    if options
+        .host_id
+        .as_deref()
+        .is_some_and(|host| host != instance.node.0)
+    {
+        return Some(fail("owner_profile_mismatch"));
+    }
+    let Some(output_dir) = options.output_dir.as_deref().map(std::path::Path::new) else {
+        return Some(fail("output_dir_required"));
+    };
+    if !valid_output_dir(output_dir) {
+        return Some(fail("invalid_output_dir"));
+    }
+    let Some(document) = options.document.as_ref() else {
+        return Some(fail("document_required"));
+    };
+    Some(match export(document, output_dir) {
+        Ok(result) => CallToolResult::structured(json!({
+            "project_id":result.project_id,"thread_count":result.thread_count,"files":result.files
+        })),
+        Err(message) => CallToolResult::structured_error(json!({
+            "code":"claude_project_export_failed","effect":"none","message":message
+        })),
+    })
+}
+
 pub(super) fn handle(
     identity: &ConnectionIdentity,
     caller_session: Option<&DeliveryPeer>,
@@ -255,6 +300,9 @@ pub(super) fn handle(
     };
     if principal.id != policy.principal || instance != &policy.instance {
         return Some(error("unauthorized"));
+    }
+    if let Some(result) = claude_project_export(identity, request, policy, instance) {
+        return Some(result);
     }
     let result: ReadResult<Value> = (|| match request {
         Request::Export(Export::Export {
@@ -1745,6 +1793,62 @@ mod tests {
     }
     fn payload(result: CallToolResult) -> Value {
         result.structured_content.unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn claude_export_public_dispatch_uses_document_instead_of_native_transcript() {
+        use herder::mcp::transport::{ApplicationFuture, ApplicationPort, NativeServer};
+        use rmcp::ServiceExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        struct ExportFixture(Fixture);
+        impl ApplicationPort for ExportFixture {
+            fn call<'a>(
+                &'a self,
+                identity: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let fixture = &self.0;
+                    handle(identity, None, &request, &fixture.policy, &fixture.policy.instance,
+                        &fixture.root, &|_, _| panic!("Claude document must not read the native transcript"))
+                })
+            }
+        }
+        let fixture = Fixture::new();
+        fixture.own();
+        let output = fixture.root.join("claude-export");
+        let server = NativeServer::with_application(
+            identity("alice").caller().clone(), Arc::new(ExportFixture(fixture)),
+        );
+        let (client, io) = tokio::io::duplex(65536);
+        let task = tokio::spawn(async move { server.serve(io).await.unwrap().waiting().await.unwrap() });
+        let (read, mut write) = tokio::io::split(client);
+        let mut lines = BufReader::new(read).lines();
+        for (id, path) in [(1, &output), (2, &output.join("../escape"))] {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                "_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}},
+                "name":"session_export","arguments":{
+                    "session_ref":"owned", "format":"claude_project", "outputDir":path,
+                    "document":{"coordinator":{"id":"root"},"projects":[{"id":"p","threads":[{"id":"t","extra":[1]}]}]}
+                }
+            }});
+            write.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+            let response: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let result = &response["result"]["structuredContent"];
+            if id == 1 {
+                assert_eq!(result["files"], json!(["coordinator.json", "projects/p/threads/t.json"]));
+                assert_eq!(fs::read_to_string(output.join("projects/p/threads/t.json")).unwrap(),
+                    "{\n  \"extra\": [\n    1\n  ],\n  \"id\": \"t\"\n}\n");
+            } else {
+                assert_eq!(result["code"], "invalid_output_dir");
+                assert_eq!(result["effect"], "none");
+            }
+        }
+        drop(write);
+        drop(lines);
+        task.await.unwrap();
     }
     fn export(session: &str, format: catalog::ExportFormat) -> catalog::Request {
         catalog::Request::Export(catalog::Export::Export {

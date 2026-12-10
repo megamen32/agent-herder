@@ -897,6 +897,11 @@ impl ApplicationPort for OwnerApp {
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }
+            if let Some(result) = super::owner_reads::claude_project_export(
+                identity, &request, &self.policy, &self.instance,
+            ) {
+                return Some(result);
+            }
             if let catalog::Request::Export(catalog::Export::Export {
                 session_ref,
                 format,
