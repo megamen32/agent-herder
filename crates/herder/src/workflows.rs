@@ -253,6 +253,32 @@ pub struct WorkflowAutomation {
     pub diagnostic: Option<String>,
 }
 
+struct CronOccurrence {
+    automation_ref: String,
+    automation_revision: u64,
+    definition_revision: u64,
+    scheduled_at_ms: u64,
+}
+
+impl CronOccurrence {
+    fn event(&self) -> Value {
+        json!({
+            "source": "cron",
+            "event": "schedule",
+            "automation_ref": self.automation_ref,
+            "payload": {"scheduled_at_ms": self.scheduled_at_ms},
+        })
+    }
+
+    fn matches_run(&self, run: &JobRecord) -> bool {
+        run.metadata.as_ref().is_some_and(|metadata| {
+            metadata["definition_revision"].as_u64() == Some(self.definition_revision)
+                && metadata["cron_automation_revision"].as_u64() == Some(self.automation_revision)
+                && metadata["args"] == self.event()
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowStateView {
     pub workflow: String,
@@ -730,7 +756,7 @@ impl WorkflowRepository {
             .transpose()
     }
 
-    fn claim_due_cron(&self, now: u64) -> io::Result<Vec<(WorkflowAutomation, u64)>> {
+    fn claim_due_cron(&self, now: u64) -> io::Result<Vec<CronOccurrence>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let file = self.read()?;
         let mut due = Vec::new();
@@ -738,24 +764,46 @@ impl WorkflowRepository {
             let Some(scheduled_at) = automation.next_fire_at_ms else {
                 continue;
             };
-            if automation.enabled && scheduled_at <= now {
-                due.push((automation.clone(), scheduled_at));
+            if automation.enabled && scheduled_at <= now
+                && let Some(definition) = file.workflows.iter().find(|item| item.name == automation.workflow)
+            {
+                due.push(CronOccurrence {
+                    automation_ref: automation.automation_ref.clone(),
+                    automation_revision: automation.revision,
+                    definition_revision: definition.revision,
+                    scheduled_at_ms: scheduled_at,
+                });
             }
         }
         Ok(due)
     }
 
-    fn complete_cron(&self, automation_ref: &str, scheduled_at: u64, run_id: &str) -> io::Result<()> {
+    fn admit_cron(
+        &self,
+        occurrence: &CronOccurrence,
+        admit: impl FnOnce(&WorkflowDefinition) -> Option<JobRecord>,
+    ) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
-        if let Some(automation) = file.automations.iter_mut().find(|item| item.automation_ref == automation_ref && item.next_fire_at_ms == Some(scheduled_at)) {
-            automation.last_fired_at_ms = Some(scheduled_at);
-            automation.next_fire_at_ms = next_workflow_cron(&automation.trigger, unix_ms().max(scheduled_at))?;
-            automation.last_run_id = Some(run_id.to_owned());
-            self.write(&file)?;
-        }
-        Ok(())
+        let scheduled_at = occurrence.scheduled_at_ms;
+        let Some(automation) = file.automations.iter_mut().find(|item| {
+            item.automation_ref == occurrence.automation_ref
+                && item.revision == occurrence.automation_revision
+                && item.enabled
+                && item.next_fire_at_ms == Some(scheduled_at)
+        }) else { return Ok(()); };
+        let Some(definition) = file.workflows.iter().find(|item| {
+            item.name == automation.workflow && item.revision == occurrence.definition_revision
+        }) else { return Ok(()); };
+        // Keep definition and automation writers out through durable job admission and acknowledgement.
+        let Some(run) = admit(definition).filter(|run| occurrence.matches_run(run)) else {
+            return Ok(());
+        };
+        automation.last_fired_at_ms = Some(scheduled_at);
+        automation.next_fire_at_ms = next_workflow_cron(&automation.trigger, unix_ms().max(scheduled_at))?;
+        automation.last_run_id = Some(run.id);
+        self.write(&file)
     }
 
     /// Saved definitions plus the built-in ones; a saved name is never shadowed.
@@ -3080,6 +3128,18 @@ impl WorkflowApplication {
         cpu_limit: Option<u64>,
         manual_key: Option<String>,
     ) -> Result<JobRecord, &'static str> {
+        self.admit_workflow_run(name, source, args, cpu_limit, manual_key, None)
+    }
+
+    fn admit_workflow_run(
+        &self,
+        name: String,
+        source: String,
+        args: Value,
+        cpu_limit: Option<u64>,
+        manual_key: Option<String>,
+        cron: Option<&CronOccurrence>,
+    ) -> Result<JobRecord, &'static str> {
         if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
         // Keep retries compatible with runs admitted before string arguments were normalized.
         let derived_key = format!(
@@ -3100,13 +3160,15 @@ impl WorkflowApplication {
             .blocks
             .list()
             .map_err(|_| "workflow_store_unavailable")?;
-        let definition_revision = self
-            .workflows
-            .get(&name)
-            .map_err(|_| "workflow_store_unavailable")?
-            .filter(|definition| definition.source == source)
-            .map(|definition| definition.revision)
-            .unwrap_or(0);
+        let definition_revision = if let Some(cron) = cron {
+            cron.definition_revision
+        } else {
+            self.workflows
+                .get(&name)
+                .map_err(|_| "workflow_store_unavailable")?
+                .filter(|definition| definition.source == source)
+                .map_or(0, |definition| definition.revision)
+        };
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
         if manual_key.is_none() && cpu_limit.is_none() && legacy_request_key != request_key {
@@ -3134,6 +3196,10 @@ impl WorkflowApplication {
             "cpu_limit_ms": cpu_limit,
             "cpu_ms": 0
         });
+        if let Some(cron) = cron {
+            // Keep the occurrence's existing request key so a revision change cannot replay it.
+            metadata["cron_automation_revision"] = json!(cron.automation_revision);
+        }
         if let Some(host) = &self.host {
             metadata["owner_instance_id"] = json!(host.instance_ref);
         }
@@ -3700,21 +3766,12 @@ impl WorkflowApplication {
             Ok(due) => due,
             Err(_) => return,
         };
-        for (automation, scheduled_at_ms) in due {
-            let Ok(Some(workflow)) = self.workflows.get(&automation.workflow) else {
-                continue;
-            };
-            let event = json!({
-                "source":"cron",
-                "event":"schedule",
-                "automation_ref":automation.automation_ref,
-                "payload":{"scheduled_at_ms":scheduled_at_ms},
+        for occurrence in due {
+            let _ = self.workflows.admit_cron(&occurrence, |workflow| {
+                self.admit_workflow_run(
+                    workflow.name.clone(), workflow.source.clone(), occurrence.event(), None, None, Some(&occurrence),
+                ).ok()
             });
-            if let Ok(run) = self.start_run(workflow.name, workflow.source, event) {
-                let _ = self
-                    .workflows
-                    .complete_cron(&automation.automation_ref, scheduled_at_ms, &run.id);
-            }
         }
     }
 
@@ -8285,9 +8342,10 @@ mod tests {
         let reopened = WorkflowRepository::open(path).unwrap();
         let claimed = reopened.claim_due_cron(due).unwrap();
         assert_eq!(claimed.len(), 1);
-        assert_eq!(claimed[0].0.automation_ref, automation.automation_ref);
-        assert_eq!(claimed[0].1, due);
-        reopened.complete_cron(&automation.automation_ref, due, "run").unwrap();
+        let occurrence = &claimed[0];
+        assert_eq!(occurrence.automation_ref, automation.automation_ref);
+        assert_eq!(occurrence.scheduled_at_ms, due);
+        reopened.admit_cron(occurrence, |_| Some(cron_test_run(occurrence))).unwrap();
         assert!(reopened.claim_due_cron(due).unwrap().is_empty());
     }
 
@@ -8539,6 +8597,84 @@ mod tests {
         let scheduled = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
         assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
         assert_eq!(repo.claim_due_cron(scheduled).unwrap().len(), 1);
+    }
+
+    fn cron_test_run(occurrence: &CronOccurrence) -> JobRecord {
+        JobRecord {
+            id: "run".into(),
+            kind: "workflow".into(),
+            request_key: "key".into(),
+            state: JobState::Completed,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            owner_session_id: None,
+            progress: 100,
+            status_message: None,
+            result: None,
+            metadata: Some(json!({
+                "args": occurrence.event(),
+                "definition_revision": occurrence.definition_revision,
+                "cron_automation_revision": occurrence.automation_revision,
+            })),
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn cron_tick_admits_and_acknowledges_the_same_occurrence_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() { return 42; }";
+        app.workflows.save_source("sample", source, Some(0)).unwrap();
+        let mut file = app.workflows.read().unwrap();
+        let due = unix_ms();
+        file.automations[0].next_fire_at_ms = Some(due);
+        app.workflows.write(&file).unwrap();
+
+        app.tick_cron_automations();
+        app.tick_cron_automations();
+        let jobs = app.jobs.list().unwrap();
+        assert_eq!(jobs.len(), 1);
+        let automation = app.workflows.list_automations(Some("sample")).unwrap().remove(0);
+        assert_eq!(automation.last_fired_at_ms, Some(due));
+        assert_eq!(automation.last_run_id.as_deref(), Some(jobs[0].id.as_str()));
+        assert_eq!(terminal(&app, &jobs[0].id).await.result, Some(json!(42)));
+    }
+
+    #[test]
+    fn cron_claim_is_fenced_against_concurrent_definition_edit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        let repo = WorkflowRepository::open(path.clone()).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
+        let definition = repo.save_source("sample", source, Some(0)).unwrap();
+        let due = repo.list_automations(Some("sample")).unwrap()[0].next_fire_at_ms.unwrap();
+        let (claimed, edited) = std::sync::mpsc::sync_channel(0);
+        let writer = std::thread::spawn(move || {
+            edited.recv().unwrap();
+            WorkflowRepository::open(path).unwrap()
+                .save_source("sample", &format!("{source}\n// edited"), Some(definition.revision))
+                .unwrap();
+        });
+        let occurrence = repo.claim_due_cron(due).unwrap().remove(0);
+        claimed.send(()).unwrap();
+        writer.join().unwrap();
+        repo.admit_cron(&occurrence, |_| panic!("admitted edited source")).unwrap();
+        let edited_occurrence = repo.claim_due_cron(due).unwrap().remove(0);
+        repo.admit_cron(&edited_occurrence, |_| Some(cron_test_run(&occurrence))).unwrap();
+        assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
+
+        let path = repo.path.clone();
+        let (claimed, disabled) = std::sync::mpsc::sync_channel(0);
+        let writer = std::thread::spawn(move || {
+            let (automation_ref, revision): (String, u64) = disabled.recv().unwrap();
+            WorkflowRepository::open(path).unwrap()
+                .set_automation(&automation_ref, revision, false).unwrap();
+        });
+        claimed.send((edited_occurrence.automation_ref.clone(), edited_occurrence.automation_revision)).unwrap();
+        writer.join().unwrap();
+        repo.admit_cron(&edited_occurrence, |_| panic!("admitted disabled automation")).unwrap();
+        assert_eq!(repo.list_automations(Some("sample")).unwrap()[0].last_run_id, None);
     }
 
     #[tokio::test]
