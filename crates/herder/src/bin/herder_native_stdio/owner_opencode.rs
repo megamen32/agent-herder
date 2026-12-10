@@ -673,6 +673,7 @@ pub(super) struct CallbackCodex {
 pub struct BoundOwner {
     pub(super) callback_mode: Option<catalog::DeliveryMode>,
     pub(super) callback_control: Option<CallbackCodex>,
+    pub(super) callback_events: Option<herder::adapters::opencode::connection::OpenCodeConnection>,
     pub adapter_available: bool,
     pub workflow_engine: bool,
     pub legacy_workflow_owner: bool,
@@ -906,10 +907,12 @@ pub fn build_with_registry(
     )
     .map_err(|_| "invalid create policy")?
     .with_named_cwd(opened.owner.restrict_cwd.then(|| opened.owner.cwd.clone()));
-    let create = Arc::new(if harness == "codex" {
-        create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
-    } else {
-        create
+    let create = Arc::new(match harness.as_str() {
+        "codex" => create.with_codex_owner(policy.principal.0.clone(), opened.owner.restrict_cwd),
+        "opencode" => {
+            create.with_opencode_owner(policy.principal.0.clone(), opened.owner.restrict_cwd)
+        }
+        _ => create,
     });
     let config = herder::application::process_bindings::ProcessRuntimeConfig::from_environment()?;
     let mut deliver = ScopedDeliverApplication::new(
@@ -1070,6 +1073,7 @@ pub fn build_with_registry(
             catalog::DeliveryMode::Queue
         }),
         callback_control: None,
+        callback_events: None,
         adapter_available: true,
         workflow_engine: false,
         legacy_workflow_owner: false,

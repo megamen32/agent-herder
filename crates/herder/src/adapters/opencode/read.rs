@@ -38,6 +38,7 @@ impl OpenCodeSessionTime {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OpenCodeSession {
     pub address: SessionAddress,
+    pub title: Option<String>,
     pub parent_session_id: Option<String>,
     pub project_id: String,
     pub outcome: Option<String>,
@@ -71,6 +72,7 @@ struct SessionCursorWire {
 #[derive(Deserialize)]
 struct SessionWire {
     id: String,
+    title: Option<String>,
     #[serde(rename = "parentID")]
     parent_id: Option<String>,
     #[serde(rename = "projectID")]
@@ -140,6 +142,8 @@ enum MessageWire {
     #[serde(rename = "assistant")]
     Assistant {
         id: String,
+        #[serde(rename = "parentID")]
+        parent_id: Option<String>,
         time: AssistantTimeWire,
         content: Vec<AssistantContentWire>,
         finish: Option<String>,
@@ -196,6 +200,7 @@ impl PartTimeWire {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OpenCodeMessage {
     pub id: String,
+    pub parent_id: Option<String>,
     pub role: String,
     pub text: String,
     pub created: f64,
@@ -455,11 +460,29 @@ impl OpenCodeSessionReader {
     ) -> Result<OpenCodeSessionMessages, ReadError> {
         self.message_page(address, request_id, "").await
     }
+    pub async fn snapshot_messages(&self, address: &SessionAddress) -> Result<Vec<OpenCodeMessage>, ReadError> {
+        let (bytes, _) = self.raw_transcript(address).await?;
+        let mut messages = Vec::new();
+        for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<MessageListWire>() {
+            let page = page.map_err(|error| ReadError(error.to_string()))?;
+            messages.extend(page.data.into_iter().filter_map(project_message));
+        }
+        Ok(messages)
+    }
 
     /// Fetch enough of the newest history to include the active turn's user message.
     pub async fn workflow_turn_messages(
         &self,
         address: &SessionAddress,
+    ) -> Result<OpenCodeSessionMessages, ReadError> {
+        self.workflow_messages_through(address, None).await
+    }
+
+    /// Fetch enough history to include one exact enrolled user message.
+    pub async fn workflow_messages_through(
+        &self,
+        address: &SessionAddress,
+        user_message_id: Option<&str>,
     ) -> Result<OpenCodeSessionMessages, ReadError> {
         let request_id = "herder-workflow-messages";
         let mut history = self
@@ -470,7 +493,10 @@ impl OpenCodeSessionReader {
         while !history
             .messages
             .iter()
-            .any(|message| message.role == "user")
+            .any(|message| {
+                message.role == "user"
+                    && user_message_id.is_none_or(|id| message.id == id)
+            })
         {
             let Some(cursor) = history.next.take() else {
                 break;
@@ -642,6 +668,7 @@ impl OpenCodeSessionReader {
             ));
         }
         Ok(OpenCodeSession {
+            title: session.title,
             address: SessionAddress {
                 instance: self.connection.instance().clone(),
                 native_session_id: session.id,
@@ -667,6 +694,7 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
     match message {
         MessageWire::User { id, time, text } => Some(OpenCodeMessage {
             id,
+            parent_id: None,
             role: "user".into(),
             text,
             created: time.created,
@@ -679,6 +707,7 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
         }),
         MessageWire::Assistant {
             id,
+            parent_id,
             time,
             content,
             finish,
@@ -706,6 +735,7 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             }
             Some(OpenCodeMessage {
                 id,
+                parent_id,
                 role: "assistant".into(),
                 text,
                 created: time.created,
