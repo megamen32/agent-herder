@@ -86,6 +86,49 @@ const overview: WorkflowOverview = {
 };
 
 describe("workflow API contract", () => {
+  it("keeps the editable definition when its graph is unavailable", async () => {
+    const fetchImpl: typeof fetch = async (input) => String(input).endsWith("/graph")
+      ? new Response(JSON.stringify({ error: "graph unavailable" }), { status: 503 })
+      : new Response(JSON.stringify({ workflow: { name: "review", source: "source", revision: 1, updated_at_ms: 1000 } }));
+    expect(await createWorkflowClient(fetchImpl).getDefinition("review")).toMatchObject({ source: "source", graphError: "graph unavailable" });
+  });
+  it("does not combine definition source with a graph from another revision", async () => {
+    const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input).endsWith("/graph")
+      ? { graph: { revision: 2, nodes: [{ id: "new", kind: "phase" }] } }
+      : { workflow: { name: "review", source: "old", revision: 1, updated_at_ms: 1000 } }));
+    expect((await createWorkflowClient(fetchImpl).getDefinition("review")).graph).toBeUndefined();
+  });
+
+  it("recognizes a resource trigger from the backend without inventing subscription status", async () => {
+    const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input) === "/api/workflow-automations"
+      ? { automations: [{ automation_ref: "a", workflow: "review", enabled: true, revision: 1, updated_at_ms: 1000, trigger: { resource: { target: "server", uri: "herder://sessions" } } }] }
+      : String(input) === "/api/workflows" ? { workflows: [] } : { runs: [] }));
+    const result = await createWorkflowClient(fetchImpl).list();
+    expect(result.automations[0].trigger).toMatchObject({ kind: "resource", label: "herder://sessions" });
+    expect(renderToStaticMarkup(<WorkflowWorkspace overview={result} />)).not.toContain("undefined");
+  });
+  it("disables saving an orphaned draft after deletion", () => {
+    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} draftName="deleted" draftSource="old" />);
+    expect(markup).toMatch(/<button[^>]*disabled=""[^>]*>Сохранить/);
+  });
+  it.each(["graph", "state"])("keeps overview and the other inspection data when %s fails", async (failed) => {
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input);
+      if (path.endsWith(`/${failed}`)) return new Response(JSON.stringify({ error: "unavailable" }), { status: 503 });
+      const payload = path === "/api/workflows" ? { workflows: [{ name: "review", revision: 1, updated_at_ms: 1000 }] }
+        : path === "/api/workflow-automations" ? { automations: [] }
+        : path === "/api/workflow-runs" ? { runs: [{ id: "run", state: "running", created_at_ms: 1000, updated_at_ms: 1000, metadata: { workflow: "review" } }] }
+        : path.endsWith("/graph") ? { graph: { nodes: [{ id: "step", kind: "phase" }] } }
+        : { state: [{ key: "count", value: 1, secret: false, redacted: false, revision: 1, last_writer_at_ms: 1000 }] };
+      return new Response(JSON.stringify(payload));
+    };
+    const result = await createWorkflowClient(fetchImpl).list();
+    expect(result.definitions).toHaveLength(1);
+    const run = result.activeRuns[0];
+    expect(run.steps).toHaveLength(failed === "graph" ? 0 : 1);
+    expect(run.state).toHaveLength(failed === "state" ? 0 : 1);
+    expect(renderToStaticMarkup(<WorkflowInspection execution={run} />)).toContain("unavailable");
+  });
   it("adapts runtime overview, graphs and redacted state without inventing session links", async () => {
     const fetchImpl: typeof fetch = async (input) => {
       const path = String(input);
@@ -111,7 +154,7 @@ describe("workflow API contract", () => {
   });
   it("uses the backend definition graph rather than guessing calls in strings", async () => {
     const fetchImpl: typeof fetch = async (input) => new Response(JSON.stringify(String(input).endsWith("/graph")
-      ? { graph: { nodes: [{ id: "code", kind: "code", label: "TypeScript code" }, ...["agent", "ask", "phase", "wait", "sleep", "retry", "fallback", "branch", "deliver", "callback", "mcp", "http", "browser", "git", "herder", "log", "now", "review", "other"].map((operation) => ({ id: operation, kind: "operation", operation }))] } }
+      ? { graph: { revision: 1, nodes: [{ id: "code", kind: "code", label: "TypeScript code" }, ...["agent", "ask", "phase", "wait", "sleep", "retry", "fallback", "branch", "deliver", "callback", "mcp", "http", "browser", "git", "herder", "log", "now", "review", "other"].map((operation) => ({ id: operation, kind: "operation", operation }))] } }
       : { workflow: { name: "review", source: "const x = 'ask()'", revision: 1, updated_at_ms: 1000 } }), { status: 200 });
     const result = await createWorkflowClient(fetchImpl).getDefinition("review");
     expect(result.graph?.map((node) => node.kind)).toEqual(["code", "agent", "agent", "phase", "wait", "wait", "retry", "branch", "branch", "receipt", "receipt", "receipt", "code", "code", "code", "code", "code", "code", "code", "code"]);

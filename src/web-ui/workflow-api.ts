@@ -13,6 +13,7 @@ export interface WorkflowDefinitionSummary {
 export interface WorkflowDefinition extends WorkflowDefinitionSummary {
   source: string;
   graph?: WorkflowStep[];
+  graphError?: string;
 }
 
 export type WorkflowResourceTriggerMode = "push" | "polling";
@@ -21,10 +22,12 @@ export type WorkflowResourceSubscriptionState = "subscribed" | "polling" | "offl
 
 /** Presentation contract only. Subscription transport stays owned by the backend integration. */
 export interface WorkflowResourceTriggerState {
-  mode: WorkflowResourceTriggerMode;
-  status: WorkflowResourceTriggerStatus;
-  armedWaits: number;
-  subscriptionState: WorkflowResourceSubscriptionState;
+  mode?: WorkflowResourceTriggerMode;
+  status?: WorkflowResourceTriggerStatus;
+  armedWaits?: number;
+  subscriptionState?: WorkflowResourceSubscriptionState;
+  target?: string;
+  uri?: string;
   linkedRun?: { id: string; status: WorkflowRunStatus };
 }
 
@@ -79,6 +82,7 @@ export interface WorkflowExecution {
   steps: WorkflowStep[];
   state: WorkflowStateVariable[];
   error?: string;
+  inspectionErrors?: { graph?: string; state?: string };
 }
 
 export interface WorkflowOverview {
@@ -110,8 +114,8 @@ const date = (value: number) => new Date(value).toISOString();
 const definitionView = (value: RuntimeDefinition): WorkflowDefinition => ({ name: value.name, source: value.source, revision: value.revision, updatedAt: date(value.updated_at_ms) });
 const automationView = (value: RuntimeAutomation): WorkflowAutomation => ({
   id: value.automation_ref, workflowName: value.workflow, enabled: value.enabled, revision: value.revision,
-  trigger: value.trigger.kind === "resource" && value.trigger.resource
-    ? { kind: "resource", label: value.trigger.label ?? "", resource: value.trigger.resource }
+  trigger: value.trigger.resource
+    ? { kind: "resource", label: value.trigger.label ?? value.trigger.resource.uri ?? "", resource: value.trigger.resource }
     : value.trigger.cron ? { kind: "cron", label: value.trigger.cron }
     : { kind: "webhook", label: typeof value.trigger.webhook === "string" ? value.trigger.webhook : JSON.stringify(value.trigger.webhook ?? {}) },
   updatedAt: date(value.updated_at_ms), nextRunAt: value.next_fire_at_ms == null ? undefined : date(value.next_fire_at_ms),
@@ -148,11 +152,17 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       const selected = runs.runs.find((run) => run.id === selectedRunId) ?? runs.runs.find((run) => ["queued", "running", "waiting", "cancelling"].includes(run.state)) ?? runs.runs[0];
       const executions = await Promise.all(runs.runs.map(async (run) => {
         if (run.id !== selected?.id) return runView(run);
-        const [graph, state] = await Promise.all([
+        const [graph, state] = await Promise.allSettled([
           request<{ graph: { nodes: RuntimeNode[] } }>(`/api/workflow-runs/${encodeURIComponent(run.id)}/graph`),
           run.metadata?.workflow ? request<{ state: RuntimeState[] }>(`${definitionPath(run.metadata.workflow)}/state`) : Promise.resolve({ state: [] }),
         ]);
-        return runView(run, graph.graph.nodes, state.state);
+        const view = runView(run, graph.status === "fulfilled" ? graph.value.graph.nodes : [], state.status === "fulfilled" ? state.value.state : []);
+        const message = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
+        view.inspectionErrors = {
+          graph: graph.status === "rejected" ? message(graph.reason) : undefined,
+          state: state.status === "rejected" ? message(state.reason) : undefined,
+        };
+        return view;
       }));
       const active = (run: WorkflowExecution) => ["queued", "running", "waiting", "cancelling"].includes(run.status);
       return { definitions: definitions.workflows.map(definitionView), automations: automations.automations.map(automationView), executions: executions.filter((run) => !active(run)), activeRuns: executions.filter(active) };
@@ -160,9 +170,11 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
     getDefinition: async (name) => {
       const [definition, graph] = await Promise.all([
         request<{ workflow: RuntimeDefinition }>(definitionPath(name)),
-        request<{ graph: { nodes: RuntimeNode[] } }>(`${definitionPath(name)}/graph`),
+        request<{ graph: { revision: number; nodes: RuntimeNode[] } }>(`${definitionPath(name)}/graph`).then(value => ({ value }), error => ({ error: error instanceof Error ? error.message : "Graph unavailable" })),
       ]);
-      return { ...definitionView(definition.workflow), graph: graph.graph.nodes.map((node) => ({ id: node.id, kind: operationKind(node.operation ?? node.kind), label: node.operation ?? node.label ?? node.kind, status: "unknown" })) };
+      if ("error" in graph) return { ...definitionView(definition.workflow), graphError: graph.error };
+      if (graph.value.graph.revision !== definition.workflow.revision) return { ...definitionView(definition.workflow), graphError: "Graph revision does not match definition" };
+      return { ...definitionView(definition.workflow), graph: graph.value.graph.nodes.map((node) => ({ id: node.id, kind: operationKind(node.operation ?? node.kind), label: node.operation ?? node.label ?? node.kind, status: "unknown" })) };
     },
     createDefinition: async (input) => definitionView((await request<{ workflow: RuntimeDefinition }>("/api/workflows", {
       method: "POST",
