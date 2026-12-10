@@ -207,6 +207,12 @@ class CatalogSelection(unittest.TestCase):
             ]):
                 with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
                     rollout.quiesce_unit("herder.service", root)
+            with patch.object(rollout.subprocess, "run", side_effect=[
+                Mock(stdout=active), Mock(), rollout.subprocess.CalledProcessError(1, ["systemctl", "show"]),
+            ]) as systemctl:
+                with self.assertRaises(rollout.subprocess.CalledProcessError):
+                    rollout.quiesce_unit("herder.service", root)
+                self.assertEqual(systemctl.call_count, 3)
 
     def test_rollback_checks_target_support_for_upgraded_workflow_store(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -221,6 +227,8 @@ class CatalogSelection(unittest.TestCase):
                 stores = rollout.workflow_stores(command, binary)
                 rollout.check_rollback_workflows(stores, binary)
                 probe.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "workflow_store_rollback_incompatible"):
+                    rollout.check_rollback_workflows(stores, None)
                 store.write_text('{"workflows":null,"herder_workflows_v2":{"workflows":[]}}')
                 probe.return_value.returncode = 1
                 with self.assertRaisesRegex(ValueError, "workflow_store_rollback_incompatible"):

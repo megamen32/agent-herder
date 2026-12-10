@@ -131,7 +131,7 @@ def check_rollback_workflows(stores: list[Path], binary: Path | None) -> None:
             and all(isinstance(field, str) for field in row.values()) for row in value
         ):
             continue
-        if (isinstance(value, dict) and value.keys() == {"workflows"}
+        if (binary is not None and isinstance(value, dict) and value.keys() == {"workflows"}
                 and isinstance(value["workflows"], list)
                 and all(isinstance(row, dict) and {"name", "source"} <= row.keys()
                         and row.keys() <= {"name", "source", "triggers", "builtin"}
