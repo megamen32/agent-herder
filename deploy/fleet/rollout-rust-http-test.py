@@ -124,7 +124,7 @@ class CatalogSelection(unittest.TestCase):
                   patch.object(rollout.subprocess, "run", return_value=Mock(returncode=0)) as commands):
                 with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
                     rollout.apply(args, Mock(spec=rollout.ResourceLease))
-                self.assertEqual(commands.call_count, 1)  # Only the ancestry check.
+                commands.assert_not_called()
             self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
             self.assertFalse(state["current"].exists())
             self.assertFalse(state["dropin"].exists())
@@ -133,7 +133,7 @@ class CatalogSelection(unittest.TestCase):
             store = root / "owner.workflows.json"
 
             def systemctl(command, **_):
-                if command[:1] == ["git"] or command[-1] == "daemon-reload":
+                if command[-1] == "daemon-reload":
                     return Mock(returncode=0)
                 self.assertEqual(command, ["systemctl", "--user", "start", args.unit])
                 self.assertEqual(events, ["quiesced"])
