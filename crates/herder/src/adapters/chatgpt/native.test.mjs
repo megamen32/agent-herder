@@ -657,3 +657,38 @@ test('an unconfirmed Stop or account change cannot replay the click', async t =>
   assert.equal((await cancel('old-user')).error, 'account');
   assert.equal(await page.evaluate(() => stops), 1);
 });
+
+
+test('first-send refusals identify the stage without exposing draft content', async t => {
+  const {page, call} = await fixture(t);
+  await page.locator('textarea').fill('private user draft');
+  const blocked = await call('baseline', {ticket: 'reason-draft'});
+  assert.equal(blocked.error, 'preflight');
+  assert.equal(blocked.reason, 'chatgpt_baseline_draft_not_empty');
+  assert.ok(!JSON.stringify(blocked).includes('private user draft'));
+  assert.equal(await page.evaluate(() => clicks), 0);
+
+  await page.locator('textarea').fill('');
+  const picker = page.locator('input[type=file]');
+  await picker.setInputFiles({name: 'private-file.txt', mimeType: 'text/plain', buffer: Buffer.from('private bytes')});
+  const open = await call('open', {id: 'old'});
+  assert.equal(open.error, 'preflight');
+  assert.equal(open.reason, 'chatgpt_open_attachments_pending');
+  assert.ok(!JSON.stringify(open).includes('private-file.txt'));
+  assert.equal(page.url(), origin + '/');
+});
+
+test('fill and click refusals retain false and a finite stage reason', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'reason-fill-click';
+  const unprepared = await call('fill', {ticket});
+  assert.equal(unprepared.value, false);
+  assert.equal(unprepared.reason, 'chatgpt_fill_not_prepared');
+  assert.deepEqual((await call('baseline', {ticket})).value, []);
+  assert.equal((await call('fill', {ticket})).value, true);
+  await page.locator('[data-testid="mode-selector"]').evaluate(el => { el.textContent = 'Work'; });
+  const click = await call('click', {ticket});
+  assert.equal(click.value, false);
+  assert.equal(click.reason, 'chatgpt_click_mode_changed');
+  assert.equal(await page.evaluate(() => clicks), 0);
+});

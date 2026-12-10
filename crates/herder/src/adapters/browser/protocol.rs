@@ -28,6 +28,7 @@ pub(super) enum RpcError {
     Identity,
     Missing,
     Unavailable,
+    Refused(super::BrowserSubmitReason),
     TooLarge,
     Parse,
 }
@@ -41,10 +42,16 @@ impl RpcError {
             Self::Invalid => (-32602, "invalid browser adapter parameters"),
             Self::Identity => (-32000, "provider, account or target identity mismatch"),
             Self::Missing => (-32000, "browser session not found"),
-            Self::Unavailable => (-32000, "scoped browser operation unavailable"),
+            Self::Unavailable | Self::Refused(_) => {
+                (-32000, "scoped browser operation unavailable")
+            }
             Self::TooLarge => (-32001, "AHAP frame exceeds 4 MiB"),
         };
-        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+        let mut frame = json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}});
+        if let Self::Refused(reason) = self {
+            frame["error"]["reason"] = json!(reason.as_str());
+        }
+        frame
     }
 }
 
@@ -125,7 +132,9 @@ fn send_options(
             s.len() <= 8_000
                 && match provider {
                     Provider::Zai => crate::domain::attachment::has_browser_caption(s),
-                    Provider::ChatGpt | Provider::DeepSeek => !files.is_empty() || !s.trim().is_empty(),
+                    Provider::ChatGpt | Provider::DeepSeek => {
+                        !files.is_empty() || !s.trim().is_empty()
+                    }
                 }
         })
         .ok_or(RpcError::Invalid)?;
@@ -281,9 +290,13 @@ impl Runner {
                         result["admitted"] = Value::Bool(true);
                         "accepted"
                     }
-                    Err(BrowserSubmitError::BeforeSend) => {
+                    Err(
+                        error @ (BrowserSubmitError::BeforeSend
+                        | BrowserSubmitError::BeforeSendReason(_)),
+                    ) => {
                         result["ok"] = Value::Bool(false);
                         result["notSubmitted"] = Value::Bool(true);
+                        result["reason"] = json!(error.reason().unwrap().as_str());
                         "not_submitted"
                     }
                     Err(BrowserSubmitError::Unknown) => {

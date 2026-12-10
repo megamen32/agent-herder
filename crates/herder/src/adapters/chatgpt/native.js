@@ -27,9 +27,11 @@ async function chatGptNative(operation, request) {
   if (location.origin !== origin) return {origin: location.origin, error: 'origin'};
 
   class ReadFailure extends Error {
-    constructor(reason, status) { super(reason); this.status = status; }
+    constructor(reason, status, refusal) { super(reason); this.status = status; this.refusal = refusal; }
   }
-  const fail = reason => { throw new ReadFailure(reason); };
+  let refusal;
+  const refuse = reason => { refusal = reason; return false; };
+  const fail = (reason, detail) => { throw new ReadFailure(reason, undefined, detail); };
   const validId = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
   const exact = id => location.origin === origin && !location.search && !location.hash &&
     location.pathname === (id === null ? '/' : '/c/' + id);
@@ -205,10 +207,10 @@ async function chatGptNative(operation, request) {
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
     const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
-      validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, exact, surface, visible});
-    return {origin, scope, value};
+      validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, refuse, exact, surface, visible});
+    return {origin, scope, value, ...(refusal ? {reason: refusal} : {})};
   } catch (error) {
     if (!(error instanceof ReadFailure)) throw error;
-    return {origin, scope, error: error.message, status: error.status};
+    return {origin, scope, error: error.message, status: error.status, ...(error.refusal ? {reason: error.refusal} : {})};
   }
 }

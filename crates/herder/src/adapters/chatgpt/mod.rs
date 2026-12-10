@@ -51,6 +51,7 @@ pub enum ChatGptReadError {
     AccountMismatch,
     ProviderStatus(u16),
     InvalidResponse,
+    Refused(super::browser::BrowserSubmitReason),
     Normalize(NormalizeError),
 }
 
@@ -276,7 +277,9 @@ impl ChatGptReader {
             self.submit_message(None, text)
                 .await
                 .map_err(|error| match error {
-                    BrowserSubmitError::BeforeSend => ChatGptSendError::Preflight,
+                    BrowserSubmitError::BeforeSend | BrowserSubmitError::BeforeSendReason(_) => {
+                        ChatGptSendError::Preflight
+                    }
                     BrowserSubmitError::Unknown => ChatGptSendError::ResponseNotObserved {
                         conversation_id: None,
                     },

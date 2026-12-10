@@ -9,8 +9,8 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{CdpError, ChatGptReadError, ChatGptReader, NormalizeError, NormalizedMessage};
 use crate::adapters::browser::{
-    BrowserActivity, BrowserAttachment, BrowserSubmitError, MAX_ATTACHMENT_BYTES, RecoveryInput,
-    validate_attachments,
+    BrowserActivity, BrowserAttachment, BrowserSubmitError, BrowserSubmitReason,
+    MAX_ATTACHMENT_BYTES, RecoveryInput, validate_attachments,
 };
 
 const NATIVE: &str = include_str!("native.js");
@@ -78,6 +78,14 @@ impl ChatGptReader {
             Some(scope) if scope == self.account_scope => {}
             Some(_) => return Err(ChatGptReadError::AccountMismatch),
             None => return Err(ChatGptReadError::InvalidResponse),
+        }
+        if (result["error"] == "preflight"
+            || (result["error"].is_null() && result["value"] == false))
+            && let Some(reason) = result["reason"]
+                .as_str()
+                .and_then(BrowserSubmitReason::parse)
+        {
+            return Err(ChatGptReadError::Refused(reason));
         }
         match result["error"].as_str() {
             None => result
@@ -375,10 +383,13 @@ impl ChatGptReader {
             || (conversation_id.is_none() && !(self.fresh_blank && self.cdp.owns_target()))
             || (recovery.is_some() && (conversation_id.is_none() || !attachments.is_empty()))
         {
-            return Err(BeforeSend);
+            return Err(BrowserSubmitError::refused("chatgpt_invalid_input"));
         }
-        validate_attachments(attachments).map_err(|_| BeforeSend)?;
-        self.verify_chat_mode().await.map_err(|_| BeforeSend)?;
+        validate_attachments(attachments)
+            .map_err(|_| BrowserSubmitError::refused("chatgpt_attachments_invalid"))?;
+        self.verify_chat_mode()
+            .await
+            .map_err(|_| BrowserSubmitError::refused("chatgpt_route_unavailable"))?;
         if let Some(recovery) = recovery
             && self.cdp.is_extension()
         {
@@ -392,7 +403,7 @@ impl ChatGptReader {
                 .await
                 .map_err(|_| Unknown)?;
             if response["status"] == "not_sent" {
-                return Err(BeforeSend);
+                return Err(BrowserSubmitError::refused("chatgpt_recovery_refused"));
             }
             if response["status"] != "sent" || response["id"].as_str() != Some(id) {
                 return Err(Unknown);
@@ -411,13 +422,14 @@ impl ChatGptReader {
         let value = self
             .native("baseline", args.clone())
             .await
-            .map_err(|_| BeforeSend)?;
-        let before: Vec<String> = serde_json::from_value(value).map_err(|_| BeforeSend)?;
+            .map_err(|error| refusal(error, "baseline"))?;
+        let before: Vec<String> = serde_json::from_value(value)
+            .map_err(|_| BrowserSubmitError::refused("chatgpt_baseline_invalid"))?;
         if before.len() > 180
             || before.iter().any(|id| !native_id(id))
             || (conversation_id.is_none() && !before.is_empty())
         {
-            return Err(BeforeSend);
+            return Err(BrowserSubmitError::refused("chatgpt_baseline_invalid"));
         }
         if let Some(arm_attempt) = arm_attempt {
             arm_attempt(&before, &ticket)?;
@@ -430,16 +442,25 @@ impl ChatGptReader {
                 self.fresh_blank = false;
                 return Err(Unknown);
             }
-            _ => return Err(BeforeSend),
+            Err(ChatGptReadError::Cdp(CdpError::OutcomeUnknown { .. })) => return Err(Unknown),
+            Err(error) => return Err(refusal(error, "fill")),
+            _ => return Err(BrowserSubmitError::refused("chatgpt_fill_unavailable")),
         }
         let fresh = self.fresh_blank;
         self.fresh_blank = false;
         match self.native("click", args).await {
             Ok(Value::Bool(true)) => {}
-            Ok(Value::Bool(false))
-            | Err(ChatGptReadError::WrongOrigin | ChatGptReadError::AccountMismatch) => {
+            Ok(Value::Bool(false)) => {
                 self.fresh_blank = fresh;
-                return Err(BeforeSend);
+                return Err(BrowserSubmitError::refused("chatgpt_click_refused"));
+            }
+            Err(
+                error @ (ChatGptReadError::Refused(_)
+                | ChatGptReadError::WrongOrigin
+                | ChatGptReadError::AccountMismatch),
+            ) => {
+                self.fresh_blank = fresh;
+                return Err(refusal(error, "click"));
             }
             _ => return Err(Unknown),
         }
@@ -478,9 +499,47 @@ impl ChatGptReader {
     }
 }
 
+fn refusal(error: ChatGptReadError, stage: &str) -> BrowserSubmitError {
+    let cause = match error {
+        ChatGptReadError::Refused(reason) => return BrowserSubmitError::BeforeSendReason(reason),
+        ChatGptReadError::WrongOrigin => "origin_mismatch",
+        ChatGptReadError::AccountMismatch => "account_mismatch",
+        ChatGptReadError::ProviderStatus(status) => {
+            let code = format!("chatgpt_{stage}_provider_{status}");
+            return BrowserSubmitError::BeforeSendReason(
+                BrowserSubmitReason::parse(&code).unwrap_or_else(|| {
+                    BrowserSubmitReason::parse(&format!("chatgpt_{stage}_provider_other"))
+                        .unwrap_or_default()
+                }),
+            );
+        }
+        _ => "unavailable",
+    };
+    BrowserSubmitError::refused(&format!("chatgpt_{stage}_{cause}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{COMPOSER, regular_chat_url};
+
+    #[test]
+    fn refusal_reason_preserves_provider_status_only_before_send() {
+        use super::{ChatGptReadError, refusal};
+        use crate::adapters::browser::BrowserSubmitError;
+        let error = refusal(ChatGptReadError::ProviderStatus(429), "baseline");
+        assert_eq!(
+            error.reason().unwrap().as_str(),
+            "chatgpt_baseline_provider_429"
+        );
+        assert_eq!(
+            refusal(ChatGptReadError::ProviderStatus(599), "baseline")
+                .reason()
+                .unwrap()
+                .as_str(),
+            "chatgpt_baseline_provider_other",
+        );
+        assert_eq!(BrowserSubmitError::Unknown.reason(), None);
+    }
 
     #[test]
     fn regular_chat_mode_accepts_root_and_chat_routes_only() {
