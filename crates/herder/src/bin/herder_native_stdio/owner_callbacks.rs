@@ -499,6 +499,26 @@ fn select_candidates_with_budget<K: Clone + Eq + std::hash::Hash>(
     selected
 }
 
+fn select_for_scan<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+    kind: ScanKind<'_>,
+) -> HashSet<K> {
+    if matches!(kind, ScanKind::Reactive(_)) {
+        return rows
+            .iter()
+            .filter(|(_, changed, controlled)| *changed && *controlled)
+            .map(|(key, _, _)| key.clone())
+            .collect();
+    }
+    let budget = if matches!(kind, ScanKind::Full) {
+        usize::MAX
+    } else {
+        FULL_READ_BUDGET
+    };
+    select_candidates_with_budget(rows, pending, budget)
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct RegistrationKey {
     db: std::path::PathBuf,
@@ -561,17 +581,12 @@ fn scan(
     let groups: Vec<_> = bindings
         .iter()
         .filter(|b| b.adapter_available)
-        .filter(|b| match kind {
-            ScanKind::Full => true,
-            ScanKind::Legacy => b.callback_events.is_none(),
-            ScanKind::Reactive(dirty) => dirty.iter().any(|(instance, _)| instance == &b.instance),
-        })
         .filter_map(|b| {
-            tracked_children(b).ok().map(|mut children| {
-                children.retain(|child| scan_includes(kind, b, &child.target.native_session_id));
+            tracked_children(b).ok().map(|children| {
                 let stamps = b.callback_stamps(
                     &children
                         .iter()
+                        .filter(|child| scan_includes(kind, b, &child.target.native_session_id))
                         .map(|child| child.target.native_session_id.clone())
                         .collect::<Vec<_>>(),
                 );
@@ -614,18 +629,13 @@ fn scan(
                     &binding.policy.principal.0,
                     child,
                 );
-                let changed =
-                    !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id));
+                let changed = scan_includes(kind, binding, &child.target.native_session_id)
+                    && !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id));
                 (key, changed, binding.callback_control.is_some())
             })
         })
         .collect();
-    let budget = if matches!(kind, ScanKind::Full) {
-        usize::MAX
-    } else {
-        FULL_READ_BUDGET
-    };
-    let mut selected = select_candidates_with_budget(&eligible, pending, budget);
+    let mut selected = select_for_scan(&eligible, pending, kind);
     let mut full_reads = 0usize;
     for (child_owner, children, stamps) in groups {
         let policy = &child_owner.policy;
@@ -653,7 +663,11 @@ fn scan(
                 &policy.principal.0,
                 &tracked_child,
             );
-            let selected_child = if child_owner.callback_control.is_some() {
+            let included =
+                scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
+            let selected_child = if !included {
+                false
+            } else if child_owner.callback_control.is_some() {
                 selected.remove(&key)
             } else {
                 true
@@ -1158,6 +1172,8 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let mut tick = 0u32;
     tokio::spawn(async move {
+        // Timer-only owners have no watcher clone, so retain the sender here.
+        let _wake_guard = wake_tx;
         let mut legacy = tokio::time::interval(Duration::from_secs(2));
         let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
         loop {
@@ -1403,6 +1419,17 @@ mod tests {
             select_candidates_with_budget(&rows, &mut VecDeque::new(), usize::MAX).len(),
             rows.len()
         );
+    }
+
+    #[test]
+    fn reactive_scan_does_not_reorder_legacy_pending_children() {
+        let dirty = HashSet::new();
+        let mut pending = VecDeque::from([9, 10]);
+        let selected =
+            select_for_scan(&[(1, true, true)], &mut pending, ScanKind::Reactive(&dirty));
+
+        assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(pending, VecDeque::from([9, 10]));
     }
 
     #[test]
