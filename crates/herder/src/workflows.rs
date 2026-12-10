@@ -664,6 +664,20 @@ impl WorkflowRepository {
         metadata: Option<Value>, expected_revision: Option<u64>, last_writer_run: Option<&str>,
         writer_key: &str, definition_revision: Option<u64>, record_receipt: bool,
     ) -> io::Result<WorkflowStateView> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
+        let mut file = self.read()?;
+        let (state, changed) = Self::apply_state_write(&mut file, workflow, key, value, secret, metadata,
+            expected_revision, last_writer_run, writer_key, definition_revision, record_receipt)?;
+        if changed { self.write(&file)?; }
+        Ok(state)
+    }
+
+    fn apply_state_write(
+        file: &mut WorkflowFile, workflow: &str, key: &str, value: Value, secret: bool,
+        metadata: Option<Value>, expected_revision: Option<u64>, last_writer_run: Option<&str>,
+        writer_key: &str, definition_revision: Option<u64>, record_receipt: bool,
+    ) -> io::Result<(WorkflowStateView, bool)> {
         validate_state_key(workflow, key)?;
         if let Some(origin) = metadata.as_ref().and_then(|metadata| metadata.get("httpOrigin")) {
             let valid = origin.as_str().and_then(|text| reqwest::Url::parse(text).ok().map(|url| (text, url)))
@@ -672,10 +686,7 @@ impl WorkflowRepository {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "HTTP grants require a nonempty secret and a canonical HTTPS origin"));
             }
         }
-        let _guard = self.lock.lock().map_err(lock_error)?;
-        let _file_guard = self.lock_file()?;
-        let mut file = self.read()?;
-        check_state_lifetime(&file, workflow, definition_revision)?;
+        check_state_lifetime(file, workflow, definition_revision)?;
         let receipt = match file.deleted_workflow_revisions.get(workflow) {
             Some(deleted) => serde_json::to_string(&(workflow, key, writer_key, deleted)),
             None => serde_json::to_string(&(workflow, key, writer_key)),
@@ -690,7 +701,7 @@ impl WorkflowRepository {
             if file.state_receipt_fingerprints.get(&receipt) != fingerprint.as_ref() {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow state request key payload conflicts with the saved receipt"));
             }
-            return Ok(result.clone());
+            return Ok((result.clone(), false));
         }
         if key.starts_with("__http_cookie/") {
             let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
@@ -707,7 +718,7 @@ impl WorkflowRepository {
         if let Some(existing) = file.state.iter().find(|item| {
             item.workflow == workflow && item.key == key && item.last_writer_key == writer_key
         }) {
-            return Ok(existing.view());
+            return Ok((existing.view(), false));
         }
         let state_identity = serde_json::to_string(&(workflow, key)).map_err(invalid_data)?;
         let last_revision = file.state_revisions.get(&state_identity).copied().unwrap_or(0);
@@ -751,8 +762,31 @@ impl WorkflowRepository {
             file.state_receipt_fingerprints.insert(receipt.clone(), fingerprint);
             file.state_receipts.insert(receipt, next.view());
         }
-        self.write(&file)?;
-        Ok(next.view())
+        Ok((next.view(), true))
+    }
+
+    fn capture_cookies(
+        &self, workflow: &str, run_id: &str, call_key: &str, origin: &str, revision: Option<u64>,
+        cookies: Vec<(usize, (String, String))>,
+    ) -> io::Result<Vec<(String, Option<String>)>> {
+        if cookies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
+        let mut file = self.read()?;
+        let mut captured = Vec::with_capacity(cookies.len());
+        let mut changed = false;
+        for (index, (name, value)) in cookies {
+            let (state, written) = Self::apply_state_write(&mut file, workflow,
+                &format!("__http_cookie/{run_id}/{call_key}/{index}"), json!(value), true,
+                Some(json!({"kind":"http_cookie","httpOrigin":origin,"definitionRevision":revision})),
+                None, Some(run_id), &format!("{run_id}:{call_key}:cookie:{index}"), revision, true)?;
+            captured.push((name, state.secret_ref));
+            changed |= written;
+        }
+        if changed { self.write(&file)?; }
+        Ok(captured)
     }
 
     pub fn delete_state(
@@ -3230,6 +3264,7 @@ impl WorkflowApplication {
         })
     }
 
+    #[cfg(test)]
     fn start_run(
         &self,
         name: String,
@@ -3238,6 +3273,7 @@ impl WorkflowApplication {
     ) -> Result<JobRecord, &'static str> {
         self.start_run_with_limit(name, source, args, None)
     }
+    #[cfg(test)]
     fn start_run_with_limit(
         &self,
         name: String,
@@ -3256,6 +3292,18 @@ impl WorkflowApplication {
         manual_key: Option<String>,
     ) -> Result<JobRecord, &'static str> {
         self.admit_workflow_run(name, source, args, cpu_limit, manual_key, None)
+    }
+
+    fn start_selected_workflow(
+        &self, selected: WorkflowDefinition, args: Value, cpu_limit: Option<u64>, manual_key: Option<String>,
+    ) -> Result<JobRecord, &'static str> {
+        let _guard = self.workflows.lock.lock().map_err(|_| "workflow_store_unavailable")?;
+        let _file_guard = self.workflows.lock_file().map_err(|_| "workflow_store_unavailable")?;
+        let current = self.workflows.get(&selected.name).map_err(|_| "workflow_store_unavailable")?;
+        if current.is_none_or(|current| current.revision != selected.revision || current.source != selected.source) {
+            return Err("workflow_revision_conflict");
+        }
+        self.start_run_with_request_key(selected.name, selected.source, args, cpu_limit, manual_key)
     }
 
     fn admit_workflow_run(
@@ -3420,7 +3468,7 @@ impl WorkflowApplication {
             .into_iter()
             .try_fold(Vec::new(), |mut runs, workflow| {
                 if workflow.name != "coderabbit-fix" {
-                    runs.push(self.start_run(workflow.name, workflow.source, event.clone())?);
+                    runs.push(self.start_selected_workflow(workflow, event.clone(), None, None)?);
                 }
                 Ok(runs)
             })
@@ -4392,8 +4440,12 @@ impl WorkflowApplication {
         error: Option<String>,
         result: Option<Value>,
         mut metadata: Value,
-    ) {
-        let _ = self.jobs.update(id, |job| {
+    ) -> bool {
+        #[cfg(test)]
+        if state == JobState::Failed && self.immediate_test_write.as_ref().is_some_and(|write| !write()) {
+            return false;
+        }
+        if self.jobs.update(id, |job| {
             if matches!(job.state, JobState::Cancelling | JobState::Cancelled) {
                 return;
             }
@@ -4460,11 +4512,14 @@ impl WorkflowApplication {
                 }
             }
             job.metadata = Some(metadata);
-        });
+        }).is_err() {
+            return false;
+        }
         self.aborts
             .lock()
             .expect("workflow abort state is not poisoned")
             .remove(id);
+        true
     }
 
     #[cfg(test)]
@@ -4652,7 +4707,10 @@ impl WorkflowApplication {
                                     let (mut result, metadata) = self.snapshot(&id, &source, &journal, &events, &args, Some((&pending, None)), completion_cursor);
                                     if guarded {
                                         if result["dispatch"][&call.key]["immediate_intent"] == true {
-                                            self.record(&id, JobState::Failed, Some(format!("{} outcome unknown after interrupted dispatch", call.kind)), None, metadata);
+                                            let error = format!("{} outcome unknown after interrupted dispatch", call.kind);
+                                            while !self.record(&id, JobState::Failed, Some(error.clone()), None, metadata.clone()) {
+                                                tokio::time::sleep(Duration::from_millis(250)).await;
+                                            }
                                             return;
                                         }
                                         result["dispatch"][&call.key]["immediate_intent"] = json!(true);
@@ -5027,32 +5085,20 @@ impl WorkflowApplication {
             };
             headers.insert(name, json!(values));
         }
-        let mut cookies = Vec::new();
-        let revision = if capture_origin.is_some() {
-            self.jobs.get(run_id).map_err(|_| "workflow run store unavailable".to_owned())?
+        let cookies: Vec<_> = if let Some(origin) = capture_origin {
+            let revision = self.jobs.get(run_id).map_err(|_| "workflow run store unavailable".to_owned())?
                 .and_then(|job| job.metadata)
-                .and_then(|metadata| metadata["definition_revision"].as_u64())
+                .and_then(|metadata| metadata["definition_revision"].as_u64());
+            let eligible = response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
+                name.len() <= 256 && !value.is_empty() && value.len() <= 4096
+            }).take(8).collect();
+            self.workflows.capture_cookies(&workflow, run_id, call_key, origin, revision, eligible)
+                .map_err(|_| "workflow cookie store unavailable".to_owned())?
+                .into_iter().map(|(name, secret_ref)| json!({"name":redact(name),"value":{"secretRef":secret_ref}}))
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        for (index, (name, value)) in response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
-            capture_origin.is_some() && name.len() <= 256 && !value.is_empty() && value.len() <= 4096
-        }).take(8) {
-            let state = self
-                .workflows
-                .set_state(
-                    &workflow,
-                    &format!("__http_cookie/{run_id}/{call_key}/{index}"),
-                    json!(value),
-                    true,
-                    Some(json!({"kind":"http_cookie","httpOrigin":capture_origin,"definitionRevision":revision})),
-                    None,
-                    Some(run_id),
-                    &format!("{run_id}:{call_key}:cookie:{index}"),
-                )
-                .map_err(|_| "workflow cookie store unavailable".to_owned())?;
-            cookies.push(json!({"name":redact(name),"value":{"secretRef":state.secret_ref}}));
-        }
         Ok(json!({
             "status":response.status,
             "headers":headers,
@@ -7740,7 +7786,7 @@ impl ApplicationPort for WorkflowApplication {
                         Ok(None) => return Some(Self::error("workflow_not_found")),
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
-                    let job = match self.start_run_with_request_key(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms), request_key) {
+                    let job = match self.start_selected_workflow(workflow, args, limits.and_then(|limits| limits.cpu_ms), request_key) {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),
                     };
@@ -9197,6 +9243,20 @@ mod tests {
         assert!(next.revision > first.revision);
         assert!(repo.delete("sample", first.revision).is_err());
     }
+
+    #[tokio::test]
+    async fn selected_workflow_cannot_admit_after_same_source_recreation() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "async function main() { return 42; }";
+        let selected = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        app.workflows.delete("sample", selected.revision).unwrap();
+        let current = app.workflows.save_source("sample", source, Some(0)).unwrap();
+        assert!(app.start_selected_workflow(selected, Value::Null, None, None).is_err());
+        assert!(app.jobs.list().unwrap().is_empty());
+        let run = app.start_selected_workflow(current, Value::Null, None, None).unwrap();
+        assert_eq!(terminal(&app, &run.id).await.state, JobState::Completed);
+    }
     #[test]
     fn state_receipt_survives_later_write_and_restart() {
         let directory = tempfile::tempdir().unwrap();
@@ -9250,6 +9310,26 @@ mod tests {
         assert_eq!(reopened.workflows.state_value("sample", "replacement").unwrap(), None);
     }
 
+    #[test]
+    fn cookie_capture_overflow_preserves_the_entire_store() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let definition = app.workflows.save_source("sample", "async function main() {}", Some(0)).unwrap();
+        let origin = "https://example.com";
+        let run = app.jobs.admit("workflow", "cookie-overflow", None, Some(json!({
+            "workflow": "sample", "definition_revision": definition.revision,
+        })), |_| false).unwrap().0;
+        for index in 0..63 {
+            app.workflows.set_state("sample", &format!("__http_cookie/fixture/{index}"), json!("existing"), true,
+                Some(json!({"httpOrigin": origin, "definitionRevision": definition.revision})), None, None, "fixture").unwrap();
+        }
+        let before = fs::read(&app.workflows.path).unwrap();
+        let response = RawHttpResponse { status: 200, headers: Default::default(), text: String::new(), secrets: Vec::new(),
+            cookies: vec![("first".into(), "one".into()), ("second".into(), "two".into())] };
+        assert!(app.project_http_response(&run.id, "call", Some(origin), response).is_err());
+        assert_eq!(fs::read(&app.workflows.path).unwrap(), before);
+    }
+
     #[tokio::test]
     async fn immediate_effect_intent_without_receipt_fails_closed_on_restart() {
         for kind in ["http", "browser"] {
@@ -9281,11 +9361,15 @@ mod tests {
             let mut reopened = WorkflowApplication::open(&database).unwrap();
             let counter = Arc::clone(&effects);
             reopened.immediate_test_effect = Some(Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let attempts = Arc::clone(&writes);
+            reopened.immediate_test_write = Some(Arc::new(move || attempts.fetch_add(1, Ordering::SeqCst) != 0));
             reopened.tick();
             let done = terminal(&reopened, &run.id).await;
             assert_eq!(done.state, JobState::Failed);
             assert!(done.error.unwrap_or_default().contains("outcome unknown"), "{kind}");
             assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1, "{kind} was re-dispatched");
+            assert_eq!(writes.load(Ordering::SeqCst), 2);
         }
     }
 
