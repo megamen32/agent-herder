@@ -34,7 +34,7 @@ fn observed_native_turn(
         title: None,
         last_assistant: turn.last_assistant.map(|text| excerpt(&text, 600)),
         cause: None,
-        failure: None,
+        failure: turn.failure,
     })
 }
 
@@ -217,6 +217,7 @@ mod tests {
             turn_id: "user-message".into(),
             status: NativeTurnStatus::Completed,
             last_assistant: Some(answer),
+            failure: None,
         })
         .unwrap();
         assert!(observed.last_assistant.as_ref().unwrap().chars().count() <= 600);
