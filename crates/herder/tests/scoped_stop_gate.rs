@@ -3725,6 +3725,15 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
 
 #[tokio::test]
 async fn scoped_create_application_wire_preserves_session_and_deduplicates_prompt() {
+    exercise_scoped_create_application_wire(false).await;
+}
+
+#[tokio::test]
+async fn scoped_create_refusal_reason_survives_delivery_projection_and_replay() {
+    exercise_scoped_create_application_wire(true).await;
+}
+
+async fn exercise_scoped_create_application_wire(refusal_only: bool) {
     use herder::{
         application::scoped_stop::{
             create_prompt::FreshSessionGrantPolicy,
@@ -3740,6 +3749,16 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
     use rmcp::ServiceExt;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    fn assert_text_matches_structured(body: &Value) {
+        let text = body["content"][0]["text"]
+            .as_str()
+            .expect("structured result text");
+        assert_eq!(
+            serde_json::from_str::<Value>(text).unwrap(),
+            body["structuredContent"]
+        );
+    }
+
     struct Create {
         instance: InstanceRef,
         calls: AtomicUsize,
@@ -3797,6 +3816,9 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 }),
                 "not_sent" => Err(SubmitError::DefinitelyNotSent {
                     reason: "private diagnostic".into(),
+                }),
+                "not_sent_safe" => Err(SubmitError::DefinitelyNotSent {
+                    reason: "chatgpt_baseline_draft_not_empty".into(),
                 }),
                 _ => Ok(Admission {
                     receipt: NativeReceipt {
@@ -3905,8 +3927,18 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             "unknown_create",
             "unknown_delivery",
             "not_sent",
+            "not_sent_safe",
             "confirmed",
         ] {
+            if refusal_only && !matches!(scenario, "not_sent" | "not_sent_safe") {
+                continue;
+            }
+            let refusal_reason = if scenario == "not_sent_safe" {
+                "chatgpt_baseline_draft_not_empty"
+            } else {
+                "native_adapter_refused"
+            };
+            let refused = matches!(scenario, "not_sent" | "not_sent_safe");
             let f = Fixture::new();
             if version == 4 {
                 f.migrate_v4();
@@ -3990,6 +4022,9 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 "{no_tasks}"
             );
             assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+            if refused {
+                assert_text_matches_structured(&no_tasks["result"]);
+            }
             let first = request(&mut w, &mut lines, create(1)).await;
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
@@ -3999,6 +4034,9 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let poll=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":2,"method":"tasks/get","params":{"_meta":meta,"taskId":task}})).await;
             assert_eq!(poll["result"]["status"], "completed", "{poll}");
             let data = &poll["result"]["result"]["structuredContent"];
+            if refused {
+                assert_text_matches_structured(&poll["result"]["result"]);
+            }
             match scenario {
                 "unknown_create" => assert_eq!(data["create"]["effect"], "unknown"),
                 "no_grant" => {
@@ -4008,8 +4046,11 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     assert_ne!(data["effect"], "none");
                 }
                 "unknown_delivery" => assert_eq!(data["prompt"]["effect"], "unknown"),
-                "not_sent" => {
+                "not_sent" | "not_sent_safe" => {
                     assert_eq!(data["prompt"]["code"], "adapter_refused");
+                    assert_eq!(data["prompt"]["reason"], refusal_reason);
+                    assert_eq!(data["prompt"]["effect"], "none");
+                    assert_eq!(data["prompt"]["retry"], "forbidden");
                     assert!(!data.to_string().contains("private diagnostic"));
                 }
                 _ => assert_eq!(data["prompt"]["outcome"], "confirmed"),
@@ -4040,7 +4081,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             }
             let again = request(&mut w, &mut lines, create(3)).await;
             assert_eq!(again["result"]["resultType"], "task", "{again}");
-            if scenario == "not_sent" {
+            if refused {
                 let id = again["result"]["taskId"].as_str().unwrap();
                 let replay=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":81,"method":"tasks/get","params":{"_meta":meta,"taskId":id}})).await;
                 assert_eq!(
@@ -4052,6 +4093,11 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     replay["result"]["result"]["structuredContent"]["create"]["session_ref"],
                     "issued"
                 );
+                assert_eq!(
+                    replay["result"]["result"]["structuredContent"]["prompt"]["reason"],
+                    refusal_reason
+                );
+                assert_text_matches_structured(&replay["result"]["result"]);
                 let db = Connection::open(&f.db).unwrap();
                 let child: String = db
                     .query_row(
@@ -4067,18 +4113,27 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     resource: PrivateResource::Session(SessionRef("issued".into())),
                     action: Action::Read,
                 });
-                assert!(
-                    f.authority()
-                        .get_delivery_task(&identity(), &read_grants, &child)
-                        .unwrap()
-                        .is_some()
+                let delivery = f
+                    .authority()
+                    .get_delivery_task(&identity(), &read_grants, &child)
+                    .unwrap()
+                    .unwrap();
+                let delivery = serde_json::to_value(delivery).unwrap();
+                assert_text_matches_structured(&delivery["result"]);
+                assert_eq!(
+                    delivery["result"]["structuredContent"]["reason"],
+                    refusal_reason
+                );
+                assert_eq!(
+                    delivery["result"]["structuredContent"]["retry"],
+                    "forbidden"
                 );
             }
 
             let third = request(&mut w, &mut lines, create(5)).await;
             assert_eq!(third["result"]["resultType"], "task", "{third}");
             assert_eq!(third["result"]["taskId"], task, "{third}");
-            if scenario == "not_sent" {
+            if refused {
                 let id = third["result"]["taskId"].as_str().unwrap();
                 let projected=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":82,"method":"tasks/get","params":{"_meta":meta,"taskId":id}})).await;
                 assert_eq!(
@@ -4086,6 +4141,11 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "adapter_refused",
                     "{projected}"
                 );
+                assert_eq!(
+                    projected["result"]["result"]["structuredContent"]["prompt"]["reason"],
+                    refusal_reason
+                );
+                assert_text_matches_structured(&projected["result"]["result"]);
             }
 
             if scenario == "confirmed" {
@@ -4097,6 +4157,15 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                     "confirmed"
                 );
             }
+            if refusal_only {
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
+                assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
+                drop(w);
+                drop(lines);
+                job.await.unwrap();
+                continue;
+            }
+
             let conflict=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/second","request_key":"key"}}})).await;
             assert_eq!(conflict["result"]["resultType"], "task", "{conflict}");
             let conflict_id = conflict["result"]["taskId"].as_str().unwrap();

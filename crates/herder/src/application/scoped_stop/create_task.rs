@@ -212,6 +212,31 @@ fn confirmed_child_matches(
         if expected.pointer("/structuredContent/native_receipt_id").and_then(Value::as_str) == Some(receipt.native_id.as_str())),
     )
 }
+/// Read only the original refused delivery belonging to this principal and
+/// session. The delivery may already have been projected by tasks/get.
+fn refused_prompt_reason(
+    connection: &Connection,
+    principal: &PrincipalId,
+    child: &str,
+    session: &str,
+) -> Result<&'static str, GateError> {
+    let raw: Option<Option<String>> = connection
+        .query_row(
+            "SELECT t.result_json FROM tasks t JOIN intents i ON i.task_id=t.task_id
+         WHERE t.task_id=?1 AND i.principal=?2 AND t.principal=?2 AND i.target=?3
+           AND i.state='rejected' AND i.native_receipt IS NULL",
+            params![child, principal.0, session],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| GateError::Store)?;
+    let diagnostic = raw
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or(Value::Null);
+    Ok(super::mcp_task::adapter_refusal_reason(&diagnostic))
+}
+
 fn random_task_id() -> Result<String, GateError> {
     let mut bytes = [0u8; 16];
     std::fs::File::open("/dev/urandom")
@@ -258,7 +283,7 @@ impl ScopedAuthority {
             )
             .map_err(|_| GateError::Invalid)?;
         let queuing = outcome == CreatePromptOutcome::CreateQueued;
-        let (status, session, child, body) = match outcome {
+        let (status, session, child, mut body) = match outcome {
             CreatePromptOutcome::CreatePending | CreatePromptOutcome::CreateQueued => {
                 ("working", None, None, None)
             }
@@ -363,6 +388,20 @@ impl ScopedAuthority {
         let payload_hash = options.payload_hash(instance, specification);
         let (_gate, writer) = self.lock_bounded(Self::ADMISSION_WAIT)?;
         let db = writer.connection();
+        if let (Some(session), Some(body)) = (session.as_deref(), body.as_mut())
+            && body
+                .pointer("/structuredContent/prompt/code")
+                .and_then(Value::as_str)
+                == Some("adapter_refused")
+        {
+            body["structuredContent"]["prompt"]["reason"] = json!(refused_prompt_reason(
+                db,
+                &principal.id,
+                delivery_task,
+                session
+            )?);
+            *body = result(body["structuredContent"].clone(), body["isError"] == true)?;
+        }
         let bound = super::create_recovery::queued_create_payload(
             db,
             &principal.id,
@@ -634,6 +673,10 @@ impl ScopedAuthority {
             }
             if let Some(callback) = callback {
                 visible["structuredContent"]["callback"] = callback;
+                visible = result(
+                    visible["structuredContent"].clone(),
+                    visible["isError"] == true,
+                )?;
             }
             let object = visible.as_object().cloned().ok_or(GateError::Store)?;
             return Ok(Some(GetTaskResult::new(DetailedTask::new(
@@ -802,5 +845,58 @@ impl ScopedAuthority {
             &record,
             &self.generation,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_prompt_reason_requires_exact_child_principal_session_and_rejected_state() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks(task_id TEXT PRIMARY KEY, principal TEXT, result_json TEXT);
+             CREATE TABLE intents(task_id TEXT, principal TEXT, target TEXT, state TEXT, native_receipt TEXT);
+             INSERT INTO tasks VALUES ('child','alice',NULL);
+             INSERT INTO intents VALUES ('child','alice','session','rejected',NULL);",
+        ).unwrap();
+        let reason = "chatgpt_baseline_draft_not_empty";
+        for diagnostic in [
+            json!({"reason":reason}),
+            json!({"structuredContent":{"reason":reason}}),
+        ] {
+            db.execute("UPDATE tasks SET result_json=?1", [diagnostic.to_string()])
+                .unwrap();
+            assert_eq!(
+                refused_prompt_reason(&db, &PrincipalId("alice".into()), "child", "session")
+                    .unwrap(),
+                reason
+            );
+            for (principal, child, session) in [
+                ("bob", "child", "session"),
+                ("alice", "other-child", "session"),
+                ("alice", "child", "other-session"),
+            ] {
+                assert_eq!(
+                    refused_prompt_reason(&db, &PrincipalId(principal.into()), child, session)
+                        .unwrap(),
+                    "native_adapter_refused"
+                );
+            }
+        }
+        for mutation in [
+            "UPDATE tasks SET principal='bob'",
+            "UPDATE tasks SET principal='alice'; UPDATE intents SET principal='bob'",
+            "UPDATE intents SET principal='alice',state='admitted'",
+            "UPDATE intents SET state='rejected',native_receipt='{}'",
+        ] {
+            db.execute_batch(mutation).unwrap();
+            assert_eq!(
+                refused_prompt_reason(&db, &PrincipalId("alice".into()), "child", "session")
+                    .unwrap(),
+                "native_adapter_refused"
+            );
+        }
     }
 }
