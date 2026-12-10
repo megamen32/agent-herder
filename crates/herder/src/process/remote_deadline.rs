@@ -109,15 +109,15 @@ pub(crate) fn admit(store: &ExecutionStore, record: &ExecutionRecord) -> io::Res
     loop {
         if let Ok(ready) = read_json::<Ready>(&dir.join("remote-deadline-ready.json"))
             && ready.state_digest == digest
-                && ready.watchdog.node_ref == store.node_ref()
-                && ready.watchdog.boot_id == desired.handle.boot_id
-                && observe_process(&ready.watchdog) == ProcessObservation::Alive
-                && super::storage::lock_is_held(&dir.join("remote-deadline.lock"))?
-            {
-                // A delayed unit does not renew the authorization or deadline.
-                permit.validate(&boot, boot_millis()?, desired.handle.deadline_boot_ms)?;
-                return Ok(());
-            }
+            && ready.watchdog.node_ref == store.node_ref()
+            && ready.watchdog.boot_id == desired.handle.boot_id
+            && observe_process(&ready.watchdog) == ProcessObservation::Alive
+            && super::storage::lock_is_held(&dir.join("remote-deadline.lock"))?
+        {
+            // A delayed unit does not renew the authorization or deadline.
+            permit.validate(&boot, boot_millis()?, desired.handle.deadline_boot_ms)?;
+            return Ok(());
+        }
         if std::time::Instant::now() >= until {
             return Err(unsupported("remote_deadline_ack_unavailable"));
         }
@@ -321,12 +321,12 @@ pub fn run_deadline_watchdog(store: &ExecutionStore, execution_ref: &str) -> io:
             // insufficient. Empty cgroup/reboot is already kernel terminal proof.
             if let Ok(receipt) = read_json::<CompletionReceipt>(&dir.join("receipt.json"))
                 && receipt.execution_ref == execution_ref
-                    && receipt.node_ref == store.node_ref()
-                    && receipt.tree_complete
-                    && !receipt.process_may_be_running
-                {
-                    return Ok(());
-                }
+                && receipt.node_ref == store.node_ref()
+                && receipt.tree_complete
+                && !receipt.process_may_be_running
+            {
+                return Ok(());
+            }
             if platform::scope_proven_empty(&scope) {
                 return Ok(());
             }

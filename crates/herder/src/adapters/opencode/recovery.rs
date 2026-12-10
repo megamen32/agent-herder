@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, timeout_at};
 
+use crate::application::delivery_keys::CANONICAL_RESUME_PREFIX;
 use crate::domain::{
-    adapter::{Admission, DispatchPlan, NativeReceipt, ReadError, RequestKey, SendMode, SubmitError},
+    adapter::{
+        Admission, DispatchPlan, NativeReceipt, ReadError, RequestKey, SendMode, SubmitError,
+    },
     address::SessionAddress,
     recovery::{RecoveryBoundary, RecoveryFailure, RecoveryPermit, RecoveryRoute},
 };
-use crate::application::delivery_keys::CANONICAL_RESUME_PREFIX;
 
 use super::{
     MAX_MESSAGE_BYTES, MAX_REQUEST_KEY_BYTES, OpenCodeSessionControl, WAIT_WAKE_PREFIX,
@@ -225,7 +227,8 @@ impl OpenCodeSessionControl {
             ));
         }
 
-        self.submit_synthetic(target, message, key, id, deadline).await
+        self.submit_synthetic(target, message, key, id, deadline)
+            .await
     }
 
     /// Admit automatic continuation through the synthetic queue, bypassing user prompt hooks.
@@ -236,7 +239,9 @@ impl OpenCodeSessionControl {
         key: &RequestKey,
     ) -> Result<Admission, SubmitError> {
         if plan.mode != SendMode::Queue {
-            return Err(definitely_not_sent("OpenCode automatic continuation requires synthetic queue"));
+            return Err(definitely_not_sent(
+                "OpenCode automatic continuation requires synthetic queue",
+            ));
         }
         if message.trim().is_empty() || message.len() > MAX_MESSAGE_BYTES {
             return Err(definitely_not_sent("invalid OpenCode continuation input"));
@@ -250,11 +255,16 @@ impl OpenCodeSessionControl {
             .await
             .ok()
             .and_then(Result::ok)
-            .ok_or_else(|| definitely_not_sent("OpenCode synthetic queue capability is unconfirmed"))?;
+            .ok_or_else(|| {
+                definitely_not_sent("OpenCode synthetic queue capability is unconfirmed")
+            })?;
         if !api.has_synthetic_queue {
-            return Err(definitely_not_sent("OpenCode synthetic route is unavailable"));
+            return Err(definitely_not_sent(
+                "OpenCode synthetic route is unavailable",
+            ));
         }
-        self.submit_synthetic(target, message, key, id, deadline).await
+        self.submit_synthetic(target, message, key, id, deadline)
+            .await
     }
 
     async fn submit_synthetic(
@@ -268,7 +278,11 @@ impl OpenCodeSessionControl {
         let sid = target.native_session_id.as_str();
         let request = self
             .connection()
-            .request(READ_ID, Method::POST, &format!("{}/synthetic", session_path(sid)))
+            .request(
+                READ_ID,
+                Method::POST,
+                &format!("{}/synthetic", session_path(sid)),
+            )
             .map_err(|_| definitely_not_sent("could not build OpenCode synthetic input"))?
             .json(&json!({
                 "id": id,
@@ -286,10 +300,13 @@ impl OpenCodeSessionControl {
         let wire = timeout_at(deadline, async {
             let response = request.send().await.map_err(|_| unconfirmed())?;
             match response.status() {
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
-                    Err(definitely_not_sent("OpenCode synthetic route or target is unavailable"))
-                }
-                StatusCode::OK => response.json::<Envelope<Value>>().await.map_err(|_| unconfirmed()),
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Err(definitely_not_sent(
+                    "OpenCode synthetic route or target is unavailable",
+                )),
+                StatusCode::OK => response
+                    .json::<Envelope<Value>>()
+                    .await
+                    .map_err(|_| unconfirmed()),
                 _ => Err(unconfirmed()),
             }
         })
