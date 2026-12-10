@@ -98,6 +98,16 @@ describe("workflow API contract", () => {
     const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection={section} selectedExecution={execution} onRetryInspection={() => {}} />);
     expect(markup).toContain("Повторить инспекцию");
   });
+  it("shows run hydration progress and recoverable list errors instead of empty inspection", () => {
+    const execution = overview.activeRuns[0];
+    const loading = renderToStaticMarkup(<WorkflowInspection execution={{ ...execution, inspectionLoading: true }} />);
+    expect(loading).toContain("Загружаю инспекцию");
+    expect(loading).not.toContain("Сохранённых переменных нет");
+    const failed = renderToStaticMarkup(<WorkflowInspection execution={{ ...execution, inspectionErrors: { list: "list unavailable" } }} onRetry={() => {}} />);
+    expect(failed).toContain("list unavailable");
+    expect(failed).toContain("Повторить инспекцию");
+    expect(failed).not.toContain("Сохранённых переменных нет");
+  });
   it("keeps the editable definition when its graph is unavailable", async () => {
     const fetchImpl: typeof fetch = async (input) => String(input).endsWith("/graph")
       ? new Response(JSON.stringify({ error: "graph unavailable" }), { status: 503 })
@@ -191,6 +201,22 @@ describe("workflow API contract", () => {
     };
     await createWorkflowClient(fetchImpl).list();
     expect(calls.filter((path) => path.endsWith("/graph"))).toEqual(["/api/workflow-runs/active/graph"]);
+  });
+  it("finds an old waiting run behind a full page of completed runs", async () => {
+    const active = { id: "old", state: "waiting", created_at_ms: 1000, updated_at_ms: 1000 };
+    const history = Array.from({ length: 100 }, (_, i) => ({ id: `closed-${i}`, state: "completed", created_at_ms: 2000, updated_at_ms: 2000 + i }));
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input);
+      const payload = path === "/api/workflows" ? { workflows: [] }
+        : path === "/api/workflow-automations" ? { automations: [] }
+        : path === "/api/workflow-runs" ? { runs: history }
+        : path.includes("state=") ? { runs: path.includes("state=waiting") ? [active] : [] }
+        : { graph: { nodes: [{ id: "waiting", kind: "sleep" }] } };
+      return new Response(JSON.stringify(payload));
+    };
+    const result = await createWorkflowClient(fetchImpl).list();
+    expect(result.executions).toHaveLength(100);
+    expect(result.activeRuns).toMatchObject([{ id: "old", steps: [{ id: "waiting" }] }]);
   });
   it("uses exact REST request shapes for definition CRUD, automation toggles, and manual runs", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
@@ -291,7 +317,7 @@ describe("workflow code and inspection", () => {
     expect(source).toContain('selectionVersion.current += 1');
     expect(source).toContain('setDraftName(""); setDraftSource("")');
     expect(readFileSync(new URL('../src/web-ui/workspace.css', import.meta.url), 'utf8')).toContain('.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-workflows,.nav-item-menu');
-    const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('}, [client, selectedExecution?.id])'));
+    const refresh = source.slice(source.indexOf('const timer = window.setInterval'), source.indexOf('const operate ='));
     expect(refresh).not.toContain('setDraftSource');
     expect(refresh).not.toContain('setDefinition');
     expect(source).toContain("Workflow definitions have not been saved yet");

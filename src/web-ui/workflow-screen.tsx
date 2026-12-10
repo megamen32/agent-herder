@@ -89,8 +89,11 @@ export function WorkflowInspection({ definition, execution, onRetry }: { definit
   return <aside className="workflow-inspection" aria-label="Инспекция workflow">
     <header><div><span className="eyebrow">INSPECTION</span><h3>Граф только для чтения</h3></div>{execution && <span className={`workflow-status workflow-status-${execution.status}`}>{statusLabel[execution.status]}</span>}</header>
     <p className="workflow-inspection-note">Граф строится из известных операций TypeScript и фактической трассы. Неизвестный код остаётся обычным шагом кода; менять workflow здесь нельзя.</p>
-    {(definition?.graphError || execution?.inspectionErrors?.graph || execution?.inspectionErrors?.state) && onRetry && <button type="button" onClick={onRetry}>Повторить инспекцию</button>}
+    {(definition?.graphError || execution?.inspectionErrors?.graph || execution?.inspectionErrors?.state || execution?.inspectionErrors?.list) && onRetry && <button type="button" onClick={onRetry}>Повторить инспекцию</button>}
     {definition?.graphError ? <p role="alert">Не удалось загрузить граф: {definition.graphError}</p> : <StepOutline title="Объявленный поток" steps={declared} actual={false} />}
+    {execution?.inspectionLoading ? <p role="status">Загружаю инспекцию…</p>
+      : execution?.inspectionErrors?.list ? <p role="alert">Не удалось загрузить запуск: {execution.inspectionErrors.list}</p>
+      : <>
     {execution?.inspectionErrors?.graph
       ? <p role="alert">Не удалось загрузить трассу: {execution.inspectionErrors.graph}</p>
       : <StepOutline title="Трасса запуска" steps={execution?.steps ?? []} actual />}
@@ -106,6 +109,7 @@ export function WorkflowInspection({ definition, execution, onRetry }: { definit
           <dd>Ревизия {variable.revision} · {variable.lastWriter} · {formatDate(variable.lastWrittenAt)}</dd>
         </div>)}</dl>}
     </section>
+    </>}
   </aside>;
 }
 
@@ -254,6 +258,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   const [selectedExecution, setSelectedExecution] = React.useState<WorkflowExecution>();
   const selectionVersion = React.useRef(0);
   const graphRequest = React.useRef(0);
+  const executionRequest = React.useRef(0);
   const runAttempt = React.useRef<{ name: string; key: string } | undefined>(undefined);
   const retryGraph = async (current: WorkflowDefinition) => {
     const version = selectionVersion.current;
@@ -300,14 +305,16 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   }, [client, definition?.name, openDefinition]);
   React.useEffect(() => { void load(); }, []);
   React.useEffect(() => {
+    if (selectedExecution?.inspectionLoading) return;
     let active = true;
     let pending = false;
     const timer = window.setInterval(async () => {
       if (pending) return;
       pending = true;
+      const request = executionRequest.current;
       try {
         const next = await client.list(selectedExecution?.id);
-        if (active) {
+        if (active && request === executionRequest.current) {
           setOverview(next);
           setSelectedExecution((current) => [...next.activeRuns, ...next.executions].find((run) => run.id === current?.id) ?? next.activeRuns[0] ?? next.executions[0]);
         }
@@ -315,7 +322,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
       finally { pending = false; }
     }, 10000);
     return () => { active = false; clearInterval(timer); };
-  }, [client, selectedExecution?.id]);
+  }, [client, selectedExecution?.id, selectedExecution?.inspectionLoading]);
 
   const operate = async (operation: () => Promise<void>) => {
     setBusy(true); setOperationError("");
@@ -350,12 +357,24 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     await client.setAutomationEnabled(automation.id, { enabled: !automation.enabled, expectedRevision: automation.revision });
     setOverview(await client.list());
   });
+  const inspectExecution = async (execution: WorkflowExecution) => {
+    const request = ++executionRequest.current;
+    setSelectedExecution({ ...execution, inspectionLoading: true, inspectionErrors: undefined });
+    try {
+      const next = await client.list(execution.id);
+      if (request !== executionRequest.current) return;
+      setOverview(next);
+      const inspected = [...next.activeRuns, ...next.executions].find((run) => run.id === execution.id);
+      if (!inspected) throw new Error("Запуск отсутствует в списке");
+      setSelectedExecution(inspected);
+    } catch (cause) {
+      if (request !== executionRequest.current) return;
+      setSelectedExecution({ ...execution, inspectionLoading: false, inspectionErrors: { list: cause instanceof Error ? cause.message : "Не удалось загрузить запуск" } });
+    }
+  };
   const retryInspection = () => {
     if (!busy && definition?.graphError) void retryGraph(definition);
-    if (selectedExecution?.inspectionErrors) void client.list(selectedExecution.id).then((next) => {
-      setOverview(next);
-      setSelectedExecution((current) => current?.id === selectedExecution.id ? [...next.activeRuns, ...next.executions].find((run) => run.id === current.id) ?? current : current);
-    }).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось загрузить запуск"));
+    if (selectedExecution?.inspectionErrors) void inspectExecution(selectedExecution);
   };
 
   if (loading) return <div className="workflow-page-state" role="status"><span className="workflow-loading-dot" />Загружаю workflows…</div>;
@@ -365,5 +384,5 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     onReloadDefinition={() => { if (definition) void operate(() => openDefinition(definition.name, true)); }}
     onDraftNameChange={setDraftName} onDraftSourceChange={setDraftSource}
     onCreate={() => { selectionVersion.current += 1; setCreating(true); setDefinition(undefined); setDraftName(""); setDraftSource(NEW_WORKFLOW_SOURCE); setOperationError(""); }}
-    onSave={() => void save()} onRetryInspection={retryInspection} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={(execution) => { setSelectedExecution(execution); void client.list(execution.id).then((next) => { setOverview(next); setSelectedExecution((current) => current?.id === execution.id ? [...next.activeRuns, ...next.executions].find((run) => run.id === current.id) ?? current : current); }).catch((cause) => setOperationError(cause instanceof Error ? cause.message : "Не удалось загрузить запуск")); }} />;
+    onSave={() => void save()} onRetryInspection={retryInspection} onDelete={remove} onRun={run} onToggleAutomation={toggleAutomation} onSelectExecution={(execution) => void inspectExecution(execution)} />;
 }

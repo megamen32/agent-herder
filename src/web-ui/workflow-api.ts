@@ -83,7 +83,8 @@ export interface WorkflowExecution {
   steps: WorkflowStep[];
   state: WorkflowStateVariable[];
   error?: string;
-  inspectionErrors?: { graph?: string; state?: string };
+  inspectionLoading?: boolean;
+  inspectionErrors?: { graph?: string; state?: string; list?: string };
 }
 
 export interface WorkflowOverview {
@@ -154,8 +155,18 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
         request<{ automations: RuntimeAutomation[] }>("/api/workflow-automations"),
         request<{ runs: RuntimeRun[] }>("/api/workflow-runs"),
       ]);
-      const selected = runs.runs.find((run) => run.id === selectedRunId) ?? runs.runs.find((run) => ["queued", "running", "waiting", "cancelling"].includes(run.state)) ?? runs.runs[0];
-      const executions = await Promise.all(runs.runs.map(async (run) => {
+      const activeStates = ["queued", "running", "waiting", "cancelling"];
+      const summaries = new Map(runs.runs.map((run) => [run.id, run]));
+      if (runs.runs.length >= 100) {
+        const activePages = await Promise.all(activeStates.map((state) =>
+          request<{ runs: RuntimeRun[] }>(`/api/workflow-runs?state=${state}&limit=500`)));
+        for (const { runs } of activePages) {
+          for (const run of runs) summaries.set(run.id, run);
+        }
+      }
+      const ordered = [...summaries.values()].sort((a, b) => (b.updated_at_ms ?? b.created_at_ms) - (a.updated_at_ms ?? a.created_at_ms));
+      const selected = summaries.get(selectedRunId ?? "") ?? ordered.find((run) => activeStates.includes(run.state)) ?? ordered[0];
+      const executions = await Promise.all(ordered.map(async (run) => {
         if (run.id !== selected?.id) return runView(run);
         const [graph, state] = await Promise.allSettled([
           request<{ graph: { nodes: RuntimeNode[] } }>(`/api/workflow-runs/${encodeURIComponent(run.id)}/graph`),
@@ -169,7 +180,7 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
         };
         return view;
       }));
-      const active = (run: WorkflowExecution) => ["queued", "running", "waiting", "cancelling"].includes(run.status);
+      const active = (run: WorkflowExecution) => activeStates.includes(run.status);
       return { definitions: definitions.workflows.map(definitionView), automations: automations.automations.map(automationView), executions: executions.filter((run) => !active(run)), activeRuns: executions.filter(active) };
     },
     getDefinition: async (name) => {
