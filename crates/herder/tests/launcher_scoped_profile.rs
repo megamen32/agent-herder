@@ -1550,6 +1550,111 @@ fn stop_opencode_fixture_owner(mut owner: FixtureChild) {
     assert!(owner.0.wait().unwrap().success());
 }
 #[test]
+fn ten_fake_parent_callbacks_and_paginated_child_histories() {
+    use herder::{
+        application::{
+            claude_web_parent::{ClaudeWebParent, CloudSessionSender},
+            completion::{CompletionCore, OutboxItem, OutboxStore, ParentSink, ParentSinkError},
+            completion_message::render,
+        },
+        domain::{address::SessionRef, completion::ChildCompletion},
+    };
+    use serde_json::{Value, json};
+    use std::cell::Cell;
+
+    struct Store(PathBuf);
+    impl OutboxStore for Store {
+        fn read<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+            Ok(f(Writer::open_file(&self.0).map_err(|_| "unavailable")?))
+        }
+        fn settle<T>(&self, f: impl FnOnce(Writer) -> T) -> Result<T, &'static str> {
+            self.read(f)
+        }
+    }
+    struct Claude<'a>(&'a Cell<usize>);
+    impl CloudSessionSender for Claude<'_> {
+        fn send_message(
+            &self,
+            session: &str,
+            message: &str,
+            _: &str,
+        ) -> Result<Value, ParentSinkError> {
+            assert!(message.starts_with("[herder callback]"));
+            self.0.set(self.0.get() + 1);
+            Ok(json!({"ok":true,"session_id":session}))
+        }
+    }
+
+    let claude_count = Cell::new(0);
+    let opencode_count = Cell::new(0);
+    for index in 0..10 {
+        let f = Fixture::new();
+        fs::write(f.root.join("large-history"), "").unwrap();
+        let (_server, mut owner, session) = start_opencode_fixture(&f);
+        let child = session.as_str().unwrap();
+        let first = call_opencode_fixture(
+            &mut owner.0,
+            "session_messages",
+            json!({"session_ref":session}),
+        );
+        assert_eq!(first["page"]["messages"].as_array().unwrap().len(), 100);
+        let cursor = first["page"]["next_cursor"].as_str().unwrap();
+        let last = call_opencode_fixture(
+            &mut owner.0,
+            "session_messages",
+            json!({"session_ref":session,"cursor":cursor}),
+        );
+        assert_eq!(last["page"]["messages"][0]["text"], "stable-100");
+        assert!(last["page"]["next_cursor"].is_null());
+
+        let event = ChildCompletion {
+            event_id: format!("turn-{index}"),
+            child: SessionRef(child.into()),
+            parent: Some(SessionRef(
+                if index % 2 == 0 {
+                    "claude-web:session_fake"
+                } else {
+                    "callback-parent:opencode:host:session"
+                }
+                .into(),
+            )),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let message = render(child, "native", None, "completed", Some("done"), None);
+        CompletionCore::new(Writer::open_file(&f.db).unwrap(), || 1_000)
+            .accept_payload(&event, json!({"message":message}))
+            .unwrap();
+        let sent = herder::application::completion::deliver_due(
+            &Store(f.db.clone()),
+            || 1_000,
+            |item: &OutboxItem| {
+                if item.parent.0.starts_with("claude-web:") {
+                    ClaudeWebParent {
+                        session_id: "session_fake",
+                        sender: &Claude(&claude_count),
+                    }
+                    .send(item)
+                } else {
+                    assert!(
+                        item.payload["message"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with("[Herder]")
+                    );
+                    opencode_count.set(opencode_count.get() + 1);
+                    Ok(Some(json!({"outcome":"confirmed"})))
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(sent, 1);
+        stop_opencode_fixture_owner(owner);
+    }
+    assert_eq!((claude_count.get(), opencode_count.get()), (5, 5));
+}
+
+#[test]
 fn native_opencode_messages_resolve_authorized_session_url() {
     use serde_json::json;
     let f = Fixture::new();
@@ -1681,6 +1786,42 @@ fn native_opencode_large_history_is_read_page_by_page() {
         );
         cursor = result["page"]["next_cursor"].as_str().map(str::to_owned);
         assert_eq!(cursor.is_some(), index < 19);
+    }
+}
+
+#[test]
+fn native_opencode_ten_sessions_each_read_full_history() {
+    use serde_json::json;
+    for _ in 0..10 {
+        let f = Fixture::new();
+        fs::write(f.root.join("large-history"), "").unwrap();
+        let (_server, mut owner, session) = start_opencode_fixture(&f);
+        let mut cursor: Option<String> = None;
+        let mut texts = Vec::new();
+        loop {
+            let result = call_opencode_fixture(
+                &mut owner.0,
+                "session_messages",
+                json!({"session_ref":session,"cursor":cursor}),
+            );
+            texts.extend(
+                result["page"]["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|message| message["text"].as_str().unwrap().to_owned()),
+            );
+            cursor = result["page"]["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            texts,
+            (0..101)
+                .map(|index| format!("stable-{index}"))
+                .collect::<Vec<_>>()
+        );
     }
 }
 

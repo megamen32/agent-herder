@@ -121,3 +121,81 @@ fn ambiguous_route_is_retried_after_it_recovers() {
     assert_eq!(deliver_due(&store, || 2_001, &mut send, |_| {}), 1);
     assert_eq!(calls.get(), 2);
 }
+
+#[test]
+fn ten_consecutive_callbacks_reopen_the_outbox_for_both_parent_types() {
+    use herder::application::{
+        claude_web_parent::{ClaudeWebParent, CloudSessionSender},
+        completion::{ParentSink, outbox_key, outbox_status},
+        completion_message::render,
+    };
+    use serde_json::Value;
+
+    struct Claude(RefCell<Vec<String>>);
+    impl CloudSessionSender for Claude {
+        fn send_message(
+            &self,
+            session: &str,
+            message: &str,
+            _key: &str,
+        ) -> Result<Value, ParentSinkError> {
+            assert!(message.starts_with("[herder callback]"));
+            self.0.borrow_mut().push(message.to_owned());
+            Ok(json!({"ok":true,"session_id":session}))
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("state.sqlite");
+    drop(Writer::create_file(&path).unwrap());
+    let store = Store(path.clone());
+    let claude = Claude(RefCell::new(Vec::new()));
+    let opencode = RefCell::new(Vec::new());
+    for index in 0..10 {
+        let child = format!("session:child-{index}");
+        let event = ChildCompletion {
+            event_id: "turn".into(),
+            child: SessionRef(child.clone()),
+            parent: Some(SessionRef(
+                if index % 2 == 0 {
+                    "claude-web:session_fake"
+                } else {
+                    "callback-parent:opencode:host:session"
+                }
+                .into(),
+            )),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        let text = render(&child, "native", None, "completed", Some("done"), None);
+        CompletionCore::new(Writer::open_file(&path).unwrap(), || 1_000)
+            .accept_payload(&event, json!({"message":text}))
+            .unwrap();
+        let sent = deliver_due(
+            &store,
+            || 1_000,
+            |item| {
+                if item.parent.0.starts_with("claude-web:") {
+                    ClaudeWebParent {
+                        session_id: "session_fake",
+                        sender: &claude,
+                    }
+                    .send(item)
+                } else {
+                    let message = item.payload["message"].as_str().unwrap();
+                    assert!(message.starts_with("[Herder]"));
+                    opencode.borrow_mut().push(message.to_owned());
+                    Ok(Some(json!({"outcome":"confirmed"})))
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(sent, 1);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            outbox_status(&connection, &outbox_key(&child, "turn")).unwrap()["state"],
+            "acked"
+        );
+    }
+    assert_eq!(claude.0.borrow().len(), 5);
+    assert_eq!(opencode.borrow().len(), 5);
+}
