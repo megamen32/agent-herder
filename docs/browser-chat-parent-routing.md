@@ -29,14 +29,38 @@ Parent callbacks first use `claude -p --cloud <session-id>` with the profiles in
 find or reach that session and the config has either that exact session-id key
 or a previously discovered session-to-project binding.
 
-`project: true` opts a named route into discovery. Herder stores the resulting
-session-to-project binding beside `tab_state_file` as `<tab-state>.routes.json`,
-so later callbacks do not require that discovery tab to remain open and older
-Herder versions can still read the unchanged tab-state format. Exact session-id
-route keys remain isolated and supported. Legacy `"*"` entries are deprecated
-and ignored with a one-time warning; they never receive callbacks.
+<!-- coderabbit-ai-generated:v1 -->
 
-Discovery only reads tab metadata. Herder never claims or types into the
-owner's tab; messages are sent through its separately remembered inactive tab.
-No match, or more than one matching project, fails the callback loudly rather
-than choosing a project arbitrarily.
+<!-- coderabbit-ai-generated-section:v1:e6f0910a4b2eb1dcd1889e63864632c900b7e78957e863f8e838e5cab78a2a4e -->
+
+## Set up a project binding
+
+For a named route with `project: true`, open the target cloud session in the
+configured browser profile. Its tab URL must be under the project's
+`url_prefix` and contain the exact `session_…` ID. From the repository root,
+run the following as the service user with the same browser config and state
+paths used by callbacks:
+
+```sh
+HERDER_BROWSER_CHAT_CONFIG=/path/to/browser-chat.json \
+  cargo run --locked --manifest-path crates/herder/Cargo.toml \
+  --example browser_chat_send -- --discover session_01Example
+```
+
+Run discovery before retrying a callback that reports
+`cloud_session_not_found` for a project without a binding. Discovery only
+lists tabs. It saves a binding when exactly one configured project matches,
+and exits with an error if no project matches, several match, or the binding
+cannot be saved. It does not call the Claude CLI, claim a tab, or send a message.
+
+The binding is stored at `<tab_state_file>.routes.json`. When `tab_state_file`
+is omitted, this is `<browser-config>.tabs.json.routes.json`. After discovery
+succeeds, the original browser tab can be closed. Callbacks use a separate
+inactive tab for delivery. If the route's browser ID or URL prefix changes,
+run discovery again.
+
+Exact session-id route keys do not need discovery. Legacy `"*"` entries are
+ignored with a one-time warning; they never receive callbacks.
+
+
+<!-- /coderabbit-ai-generated:v1 -->
