@@ -315,6 +315,10 @@ pub fn tab_owner(route: &ChatRoute) -> String {
     format!("herder:browser-chat:{}", tab_key(route))
 }
 
+fn pick_ambiguous(candidates: &[u64]) -> Option<u64> {
+    candidates.iter().copied().min()
+}
+
 fn existing_lease_id<'a>(tabs: &'a Value, tab_id: u64, owner: &str) -> Option<&'a str> {
     tabs["leases"].as_array()?.iter().find(|lease| {
         lease["tabId"].as_u64() == Some(tab_id) && lease["owner"].as_str() == Some(owner)
@@ -558,7 +562,7 @@ fn open_own_tab(
         TabDecision::UseTab(id) | TabDecision::ReclaimTab(id) => Some(id),
         TabDecision::Ambiguous(ids) => {
             eprintln!("herder: multiple owned browser chat tabs {ids:?}; using lowest id");
-            ids.first().copied()
+            pick_ambiguous(&ids)
         }
         TabDecision::CreateTab => None,
     };
@@ -994,13 +998,15 @@ fn remembered_tab(path: &Path, key: &str, route: &ChatRoute) -> Option<u64> {
     with_tab_memory_lock(path, |memory| {
         memory
             .get(key)
-            .filter(|tab| {
-                (tab.browser_id.is_empty() || tab.browser_id == route.browser_id)
-                    && (tab.owner.is_empty() || tab.owner == tab_owner(route))
-            })
+            .filter(|tab| memory_matches_route(tab, route))
             .map(|tab| tab.tab_id)
     })
     .flatten()
+}
+
+fn memory_matches_route(entry: &TabMemory, route: &ChatRoute) -> bool {
+    (entry.browser_id.is_empty() || entry.browser_id == route.browser_id)
+        && (entry.owner.is_empty() || entry.owner == tab_owner(route))
 }
 
 fn remember_tab(path: &Path, key: String, route: &ChatRoute, tab: Option<u64>) {
@@ -1551,6 +1557,38 @@ mod tests {
             tab_key(&route()),
             "browser https://claude.ai/code/project/chan_1"
         );
+    }
+
+    #[test]
+    fn ambiguous_tab_choice_is_deterministic() {
+        for (candidates, expected) in [(vec![], None), (vec![7], Some(7)), (vec![7, 3, 5], Some(3))]
+        {
+            assert_eq!(pick_ambiguous(&candidates), expected);
+        }
+    }
+
+    #[test]
+    fn tab_memory_route_compatibility() {
+        let route = route();
+        let owner = tab_owner(&route);
+        for (browser_id, entry_owner, expected) in [
+            ("", "", true),
+            ("browser", "", true),
+            (
+                "",
+                "herder:browser-chat:browser https://claude.ai/code/project/chan_1",
+                true,
+            ),
+            ("other", &owner, false),
+            ("browser", "other", false),
+        ] {
+            let entry = TabMemory {
+                tab_id: 1,
+                browser_id: browser_id.to_owned(),
+                owner: entry_owner.to_owned(),
+            };
+            assert_eq!(memory_matches_route(&entry, &route), expected);
+        }
     }
 
     #[test]

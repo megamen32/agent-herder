@@ -31,3 +31,5 @@
 
 - ChatGPT's bezbrowser transport uses the shared `crates/herder/src/adapters/browser/page.rs` connection, not the browser-chat parent sender. Apply the same remembered-tab/owner-label resolver there, including restart recovery, deterministic handling of duplicate owned tabs, and lease renewal without closing the owned tab. Preserve its existing session and target identity guarantees and add focused pure decision tests before changing the shared transport.
 - Browser-chat parent currently renews its six-hour lease only when sending. Add a lifecycle-managed heartbeat every two hours so an idle sender retains ownership.
+- After a confirmed pre-input failure, retry another eligible tab / create a new one instead of re-picking the broken one.
+- Rolling back the herder binary with the same tabs.json: old version reads the new memory format as empty (back-compat: keep numeric id alongside).
