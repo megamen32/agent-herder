@@ -3656,6 +3656,13 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
         let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
         let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
+        if outcome == "confirmed" {
+            let negotiated=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"queue","request_key":"negotiated-key"}}})).await;
+            assert_eq!(
+                negotiated["result"]["resultType"], "task",
+                "a successful delivery must not become an idempotency conflict: {negotiated}"
+            );
+        }
         let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
         assert!(unsupported.get("error").is_none(), "{unsupported}");
         assert_eq!(
@@ -3669,7 +3676,8 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
             "unknown" => assert_eq!(ordinary["effect"], "unknown"),
             _ => assert_eq!(ordinary["outcome"], "confirmed"),
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let expected_calls = if outcome == "confirmed" { 2 } else { 1 };
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         let first = request(&mut w, &mut lines, call(1, "message")).await;
         assert_eq!(first["result"]["resultType"], "task", "{first}");
         let task_id = first["result"]["taskId"].as_str().unwrap().to_owned();
@@ -3708,7 +3716,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         drop(w);
         drop(lines);
         job.await.unwrap();

@@ -14,6 +14,7 @@ const CLEANUP_BUDGET: Duration = Duration::from_secs(10);
 // Closing the sending tab, loading a fresh home page and letting the site
 // persist the cleared draft.
 const DRAFT_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
+const DRAFT_CLOSE_RESERVE: Duration = Duration::from_secs(1);
 const REPLY_MARGIN: Duration = Duration::from_secs(2);
 
 fn poll_deadline() -> Instant {
@@ -219,6 +220,28 @@ mod branch_tests {
         assert!(source.contains(
             "timeout_at(deadline + CLEANUP_BUDGET, self.release_writer()).await;\n                    self.writer = Some((remote, fresh));"
         ));
+    }
+
+    #[test]
+    fn refused_chatgpt_send_cleans_only_an_armed_draft_without_leaking_its_tab() {
+        assert!(should_clear_home_draft(Provider::ChatGpt, true));
+        assert!(!should_clear_home_draft(Provider::ChatGpt, false));
+        assert!(!should_clear_home_draft(Provider::Zai, true));
+    }
+
+    #[test]
+    fn draft_cleanup_reserves_close_time_within_one_deadline() {
+        let now = Instant::now();
+        let cleanup = now + Duration::from_secs(5);
+        assert_eq!(
+            draft_cleanup_deadlines(now, cleanup),
+            Some((cleanup - DRAFT_CLOSE_RESERVE, cleanup))
+        );
+        assert_eq!(
+            draft_cleanup_deadlines(cleanup - DRAFT_CLOSE_RESERVE, cleanup),
+            None
+        );
+        assert_eq!(draft_cleanup_deadlines(cleanup, cleanup), None);
     }
 
     #[test]
@@ -976,11 +999,8 @@ impl Sessions {
                     // confirmed send is not held back by a slow cleanup.
                     let cleanup =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    let _ = timeout_at(cleanup, async {
-                        fresh.close_created().await;
-                        clear_home_draft(config, text).await;
-                    })
-                    .await;
+                    let _ = timeout_at(cleanup, fresh.close_created()).await;
+                    clear_home_draft(config, text, cleanup).await;
                     // Reopen the chat in a fresh tab that loads the cleaned
                     // state, so Stop and the next send find it at once.
                     let reopen =
@@ -1010,6 +1030,14 @@ impl Sessions {
             Err(BeforeSend) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
+                if should_clear_home_draft(config.provider, armed.get()) {
+                    // A refused first send can leave the filled text as the
+                    // shared home draft; it would make every later first send
+                    // and chat reopen fail. Nothing was sent, so remove it.
+                    let cleanup =
+                        (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
+                    clear_home_draft(config, text, cleanup).await;
+                }
                 Err(BeforeSend)
             }
             _ => {
@@ -1089,11 +1117,23 @@ impl Sessions {
 /// home draft in every tab of the profile. Remove it in a short-lived tab of
 /// Herder's own; a draft with any other text is left alone. The tab that sent
 /// must already be closed, or it writes the stale draft back.
-async fn clear_home_draft(config: &Config, text: &str) {
-    if let Ok(mut page) = Page::create(config).await {
-        page.clear_home_draft(text).await;
-        page.close_created().await;
+async fn clear_home_draft(config: &Config, text: &str, cleanup: Instant) {
+    let Some((clear, close)) = draft_cleanup_deadlines(Instant::now(), cleanup) else {
+        return;
+    };
+    if let Ok(Ok(mut page)) = timeout_at(clear, Page::create(config)).await {
+        let _ = timeout_at(clear, page.clear_home_draft(text)).await;
+        let _ = timeout_at(close, page.close_created()).await;
     }
+}
+
+fn draft_cleanup_deadlines(now: Instant, cleanup: Instant) -> Option<(Instant, Instant)> {
+    let clear = cleanup.checked_sub(DRAFT_CLOSE_RESERVE)?;
+    (now < clear).then_some((clear, cleanup))
+}
+
+fn should_clear_home_draft(provider: Provider, armed: bool) -> bool {
+    provider == Provider::ChatGpt && armed
 }
 
 fn should_close_unknown_target(provider: Provider) -> bool {
