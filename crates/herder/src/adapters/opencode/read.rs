@@ -457,6 +457,15 @@ impl OpenCodeSessionReader {
     ) -> Result<OpenCodeSessionMessages, ReadError> {
         self.message_page(address, request_id, "").await
     }
+    pub async fn snapshot_messages(&self, address: &SessionAddress) -> Result<Vec<OpenCodeMessage>, ReadError> {
+        let (bytes, _) = self.raw_transcript(address).await?;
+        let mut messages = Vec::new();
+        for page in serde_json::Deserializer::from_slice(&bytes).into_iter::<MessageListWire>() {
+            let page = page.map_err(|error| ReadError(error.to_string()))?;
+            messages.extend(page.data.into_iter().filter_map(project_message));
+        }
+        Ok(messages)
+    }
 
     /// Fetch enough of the newest history to include the active turn's user message.
     pub async fn workflow_turn_messages(

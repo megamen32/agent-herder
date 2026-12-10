@@ -699,6 +699,9 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_message_snapshot(&mut self, a: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        ScopedMessageReader::read_message_snapshot(&mut *self.0.lock().map_err(|_| ())?, a)
+    }
     fn read_workflow_turn(
         &mut self,
         address: &SessionAddress,

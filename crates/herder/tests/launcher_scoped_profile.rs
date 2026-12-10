@@ -562,7 +562,12 @@ for line in sys.stdin:
   v={'turn':{'id':'fake-turn'}}
  elif m=='thread/items/list' and not experimental:
   print(json.dumps({'id':r['id'],'error':{'code':-32601,'message':'experimentalApi required'}}),flush=True); continue
- elif m=='thread/items/list': v={'data':[{'turnId':'fake-turn','item':{'id':'fake-item','type':'userMessage','content':[{'type':'text','text':'unique test prompt'}]}}], 'nextCursor':None, 'backwardsCursor':None}
+ elif m=='thread/items/list':
+  if os.path.exists(os.path.join(home,'large-history')):
+   offset=100 if p.get('cursor')=='native-page-2' else 0
+   suffix='changed' if os.path.exists(os.path.join(home,'history-changed')) else 'stable'
+   v={'data':[{'turnId':'fake-turn','item':{'id':f'item-{i}','type':'userMessage','content':[{'type':'text','text':f'{suffix}-{i}'}]}} for i in range(offset,min(offset+100,101))], 'nextCursor':'native-page-2' if offset==0 else None, 'backwardsCursor':None}
+  else:v={'data':[{'turnId':'fake-turn','item':{'id':'fake-item','type':'userMessage','content':[{'type':'text','text':'unique test prompt'}]}}], 'nextCursor':None, 'backwardsCursor':None}
  else: raise Exception('unexpected '+m)
  print(json.dumps({'id':r['id'],'result':v}),flush=True)
 "##.replace("fake-thread", thread_id)).unwrap();
@@ -688,6 +693,19 @@ fn codex_session_links_read_and_export_over_stdio() {
         linked["result"]["structuredContent"]["page"]["messages"][0]["text"], "unique test prompt",
         "{linked}"
     );
+    fs::write(f.root.join("large-history"), "").unwrap();
+    let first = call(&mut input, &mut out, serde_json::json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"codex:fake-thread"}}}));
+    let first_page = &first["result"]["structuredContent"]["page"];
+    assert_eq!(first_page["messages"].as_array().unwrap().len(), 100, "{first}");
+    let cursor = first_page["next_cursor"].as_str().expect("snapshot cursor");
+    assert_ne!(cursor, "native-page-2", "native cursor must not escape unbound");
+    let next_request = |id, cursor: &str| serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"codex:fake-thread","cursor":cursor}}});
+    let second = call(&mut input, &mut out, next_request(22, cursor));
+    assert_eq!(second["result"]["structuredContent"]["page"]["messages"][0]["text"], "stable-100", "{second}");
+    fs::write(f.root.join("history-changed"), "").unwrap();
+    let changed = call(&mut input, &mut out, next_request(23, cursor));
+    assert_eq!(changed["result"]["structuredContent"]["code"], "unsupported_cursor", "{changed}");
+    fs::remove_file(f.root.join("large-history")).unwrap();
     let exported = call(
         &mut input,
         &mut out,
@@ -1250,6 +1268,11 @@ fn launch_recovery_owner_with_config(
     input.flush().unwrap();
     let mut line = String::new();
     output.read_line(&mut line).unwrap();
+    if line.is_empty() {
+        let mut errors = String::new();
+        std::io::Read::read_to_string(child.stderr.as_mut().unwrap(), &mut errors).unwrap();
+        panic!("owner exited before listing tools: {errors}");
+    }
     let initialized: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert!(initialized["result"]["tools"].is_array(), "{initialized}");
     child.stdout = Some(output.into_inner());
@@ -1492,6 +1515,22 @@ fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_jso
 fn stop_opencode_fixture_owner(mut owner: FixtureChild) {
     drop(owner.0.stdin.take());
     assert!(owner.0.wait().unwrap().success());
+}
+#[test]
+fn native_opencode_message_cursor_rejects_changed_snapshot() {
+    use serde_json::json;
+    let f = Fixture::new();
+    fs::write(f.root.join("large-history"), "").unwrap();
+    let (_server, mut owner, session) = start_opencode_fixture(&f);
+    let first = call_opencode_fixture(&mut owner.0, "session_messages", json!({"session_ref":session}));
+    assert_eq!(first["page"]["messages"].as_array().unwrap().len(), 100, "{first}");
+    let cursor = first["page"]["next_cursor"].as_str().unwrap();
+    assert_ne!(cursor, "history-page-2");
+    let next = call_opencode_fixture(&mut owner.0, "session_messages", json!({"session_ref":session,"cursor":cursor}));
+    assert_eq!(next["page"]["messages"][0]["text"], "stable-100", "{next}");
+    fs::write(f.root.join("history-changed"), "").unwrap();
+    let changed = call_opencode_fixture(&mut owner.0, "session_messages", json!({"session_ref":session,"cursor":cursor}));
+    assert_eq!(changed["code"], "unsupported_cursor", "{changed}");
 }
 
 #[test]

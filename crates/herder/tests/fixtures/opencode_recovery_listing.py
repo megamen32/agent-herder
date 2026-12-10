@@ -59,6 +59,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == base + "/inbox":
             return self.reply({"data": inbox})
         if path == base + "/message":
+            if Path("large-history").exists():
+                offset = 100 if query.get("cursor") == ["history-page-2"] else 0
+                suffix = "changed" if Path("history-changed").exists() else "stable"
+                rows = [{"type": "user", "id": f"msg_{i}", "text": f"{suffix}-{i}",
+                         "time": {"created": started + i}} for i in range(offset, min(offset + 100, 101))]
+                return self.reply({"data": rows, "cursor": {"next": "history-page-2" if offset == 0 else None, "previous": None}})
             return self.reply({"data": [{"type": "user", "id": "msg_Input",
                                          "text": "fixture work", "time": {"created": started + 10}}]})
         if path.startswith(base + "/message/"):

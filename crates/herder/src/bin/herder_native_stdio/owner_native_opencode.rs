@@ -427,6 +427,18 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
+    fn read_message_snapshot(&mut self, target: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+        let reader = self.0.lock().map_err(|_| ())?.clone();
+        let target = target.clone();
+        let messages = thread_block_on(async move {
+            let first = reader.reader.snapshot_messages(&target).await?;
+            if first != reader.reader.snapshot_messages(&target).await? {
+                return Err(ReadError("session changed during message snapshot".into()));
+            }
+            Ok(first)
+        }).map_err(|_| ())?;
+        messages.into_iter().map(|message| serde_json::to_value(message).map_err(|_| ())).collect::<Result<Vec<_>, _>>().map(Some)
+    }
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
