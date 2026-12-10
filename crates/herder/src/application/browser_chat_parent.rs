@@ -1,5 +1,6 @@
-//! Parent callbacks typed into a claude.ai chat that is open in the owner's
-//! own browser, driven through a bezbrowser MCP server.
+//! Parent callbacks sent to their exact claude.ai cloud session through the
+//! noninteractive Claude CLI. A configured browser route is only a fallback
+//! for that exact session.
 //!
 //! The module is split the functional way: everything that decides *what* to
 //! do (route lookup, tab choice, composer state, the key sequence, response
@@ -32,26 +33,23 @@
 //! authenticates itself, so Herder holds no browser credential at all.
 //!
 //! A route key may be an exact claude.ai cloud session or a stable project
-//! name. For a project route, Herder finds an open project tab whose URL
-//! contains the calling session id, then caches session-to-project beside its
-//! dedicated tab state. It only inspects that tab: delivery still uses the
-//! inactive tab Herder created and remembered. `"*"` is the final fallback.
-//! Without a match or `"*"`, delivery fails instead of reaching another chat.
-use super::claude_web_parent::{
-    ClaudeCliCloudSessionSender, ClaudeWebParent, CloudSessionSender,
-};
+//! name. For a project route, Herder caches a discovered session-to-project
+//! binding beside its dedicated tab state. Browser fallback only accepts an
+//! exact route or that cached binding. A legacy `"*"` route is ignored.
+use super::claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, CloudSessionSender};
 use super::completion::ParentSinkError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
 pub const CONFIG_ENV: &str = "HERDER_BROWSER_CHAT_CONFIG";
 const WILDCARD: &str = "*";
+static WILDCARD_WARNING_EMITTED: AtomicBool = AtomicBool::new(false);
 const CLAIM_TTL_MS: u64 = 120_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SENT_POLLS: usize = 10;
@@ -180,11 +178,11 @@ pub fn route_for<'a>(
     routes: &'a BTreeMap<String, ChatRoute>,
     session: &str,
 ) -> Option<&'a ChatRoute> {
-    routes.get(session).or_else(|| routes.get(WILDCARD))
+    routes.get(session)
 }
 
 /// Resolve an exact session, a remembered project, or the one project whose
-/// open tab URL contains the session. `*` is deliberately the last fallback.
+/// open tab URL contains the session. Wildcard routes are never candidates.
 pub fn project_route_for<'a>(
     routes: &'a BTreeMap<String, ChatRoute>,
     session: &str,
@@ -210,9 +208,7 @@ pub fn project_route_for<'a>(
         })
         .collect::<Vec<_>>();
     match matches.as_slice() {
-        [] => Ok(routes
-            .get_key_value(WILDCARD)
-            .map(|(key, route)| (key.as_str(), route))),
+        [] => Ok(None),
         [(key, route)] => Ok(Some((key.as_str(), *route))),
         _ => Err("browser_chat_ambiguous_route"),
     }
@@ -795,6 +791,13 @@ impl BrowserMcp for AnyBrowserMcp {
 }
 
 pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> {
+    let mut routes = config.routes;
+    if routes.remove(WILDCARD).is_some() && !WILDCARD_WARNING_EMITTED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!(
+            "herder: browser chat wildcard route is deprecated and ignored; configure an exact session or project route"
+        );
+    }
     let tab_file = config.tab_state_file.clone();
     let mcp = match (config.stdio_command, config.endpoint, config.token_file) {
         (Some(command), _, _) => AnyBrowserMcp::Stdio(StdioBrowserMcp {
@@ -809,7 +812,7 @@ pub fn transport(config: BrowserChatConfig) -> BrowserChatSender<AnyBrowserMcp> 
     };
     BrowserChatSender {
         mcp,
-        routes: config.routes,
+        routes,
         tab_file,
     }
 }
@@ -963,8 +966,19 @@ fn route_memory_path(path: &Path) -> PathBuf {
 }
 
 impl<M: BrowserMcp> BrowserChatSender<M> {
-    pub fn serves(&self, _session: &str) -> bool {
-        !self.routes.is_empty()
+    pub fn serves(&self, session: &str) -> bool {
+        self.routes.contains_key(session)
+            || self
+                .tab_file
+                .as_deref()
+                .and_then(|path| remembered_route(path, session))
+                .is_some_and(|binding| {
+                    self.routes.get(&binding.route).is_some_and(|route| {
+                        route.project
+                            && route.browser_id == binding.browser_id
+                            && route.url_prefix == binding.url_prefix
+                    })
+                })
     }
 
     fn resolve_route(&self, session: &str) -> Result<(&str, &ChatRoute), ParentSinkError> {
@@ -1043,14 +1057,14 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
     }
 }
 
-/// The cloud callback sender every call site uses: the browser chat for routed
-/// sessions, the Claude CLI for the rest.
-pub struct CloudCallbackSender {
-    pub browser: Option<BrowserChatSender<AnyBrowserMcp>>,
+/// The cloud callback sender every call site uses: the Claude CLI first, with
+/// browser chat only as a fallback for the same exact session.
+pub struct CloudCallbackSender<M: BrowserMcp = AnyBrowserMcp> {
+    pub browser: Option<BrowserChatSender<M>>,
     pub cli: ClaudeCliCloudSessionSender,
 }
 
-impl Default for CloudCallbackSender {
+impl Default for CloudCallbackSender<AnyBrowserMcp> {
     fn default() -> Self {
         let browser = std::env::var_os(CONFIG_ENV)
             .map(PathBuf::from)
@@ -1077,23 +1091,42 @@ impl Default for CloudCallbackSender {
     }
 }
 
-impl CloudSessionSender for CloudCallbackSender {
+impl<M: BrowserMcp> CloudSessionSender for CloudCallbackSender<M> {
     fn send_message(
         &self,
         session: &str,
         message: &str,
         input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        match &self.browser {
-            Some(browser) if browser.serves(session) => {
-                browser.send_message(session, message, input_id)
-            }
-            _ => self.cli.send_message(session, message, input_id),
-        }
+        self.send_cli_first(session, message, input_id)
     }
 }
 
-impl CloudCallbackSender {
+impl<M: BrowserMcp> CloudCallbackSender<M> {
+    fn send_cli_first(
+        &self,
+        session: &str,
+        message: &str,
+        input_id: &str,
+    ) -> Result<Value, ParentSinkError> {
+        match self.cli.send_message(session, message, input_id) {
+            Err(error)
+                if matches!(
+                    error.code,
+                    "cloud_session_not_found" | "cloud_sender_unreachable"
+                ) =>
+            {
+                match &self.browser {
+                    Some(browser) if browser.serves(session) => {
+                        browser.send_message(session, message, input_id)
+                    }
+                    _ => Err(error),
+                }
+            }
+            result => result,
+        }
+    }
+
     /// Explicit user delivery prefers the noninteractive CLI. The browser is
     /// only a fallback for an exact configured session, never a wildcard.
     pub fn send_explicit(
@@ -1102,20 +1135,11 @@ impl CloudCallbackSender {
         message: &str,
         input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        match (ClaudeWebParent {
+        (ClaudeWebParent {
             session_id: session,
-            sender: &self.cli,
+            sender: self,
         })
         .send_message(message, input_id)
-        {
-            Err(error) if error.code == "cloud_session_not_found" => match &self.browser {
-                Some(browser) if browser.routes.contains_key(session) => {
-                    browser.send_message(session, message, input_id)
-                }
-                _ => Err(error),
-            },
-            result => result,
-        }
     }
 }
 
@@ -1147,7 +1171,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let sender = CloudCallbackSender {
+        let sender = CloudCallbackSender::<AnyBrowserMcp> {
             browser: None,
             cli: ClaudeCliCloudSessionSender {
                 executable: script.to_string_lossy().into_owned(),
@@ -1168,6 +1192,128 @@ mod tests {
             "cloud_session_not_found"
         );
         std::fs::remove_file(script).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn callback_cli(found: bool, name: &str) -> ClaudeCliCloudSessionSender {
+        use std::os::unix::fs::PermissionsExt;
+        let script = std::env::temp_dir().join(format!(
+            "herder-callback-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let response = if found {
+            r#"printf '%s' '{"ok":true,"session_id":"session_target"}'"#
+        } else {
+            r#"printf '%s' '{"ok":false,"session_id":"session_target","error":"Request not allowed"}'; exit 1"#
+        };
+        std::fs::write(&script, format!("#!/bin/sh\n{response}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ClaudeCliCloudSessionSender {
+            executable: script.to_string_lossy().into_owned(),
+            config_dir: std::env::temp_dir(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_cli_success_never_touches_the_browser() {
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([("session_target".to_owned(), route())]),
+                tab_file: None,
+            }),
+            cli: callback_cli(true, "success"),
+        };
+        assert_eq!(
+            sender
+                .send_message("session_target", "hello", "key")
+                .unwrap()["ok"],
+            true
+        );
+        assert!(sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_not_found_uses_an_exact_browser_route() {
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([("session_target".to_owned(), route())]),
+                tab_file: None,
+            }),
+            cli: callback_cli(false, "exact-fallback"),
+        };
+        sender
+            .send_message("session_target", "hello", "key")
+            .unwrap();
+        assert!(!sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_not_found_uses_a_discovered_project_binding() {
+        let dir = std::env::temp_dir().join(format!(
+            "herder-callback-binding-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tabs = dir.join("tabs.json");
+        let project = ChatRoute {
+            project: true,
+            ..route()
+        };
+        remember_route(&tabs, "session_target", "telegram", &project);
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([("telegram".to_owned(), project)]),
+                tab_file: Some(tabs),
+            }),
+            cli: callback_cli(false, "project-fallback"),
+        };
+        sender
+            .send_message("session_target", "hello", "key")
+            .unwrap();
+        assert!(!sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn callback_not_found_with_only_wildcard_fails_without_browser_delivery() {
+        let sender = CloudCallbackSender {
+            browser: Some(BrowserChatSender {
+                mcp: Fake::fresh(vec![""]),
+                routes: BTreeMap::from([(WILDCARD.to_owned(), route())]),
+                tab_file: None,
+            }),
+            cli: callback_cli(false, "wildcard"),
+        };
+        assert_eq!(
+            sender
+                .send_message("session_target", "hello", "key")
+                .unwrap_err()
+                .code,
+            "cloud_session_not_found"
+        );
+        assert!(sender.browser.as_ref().unwrap().mcp.tools().is_empty());
+        std::fs::remove_file(&sender.cli.executable).unwrap();
+    }
+
+    #[test]
+    fn wildcard_is_ignored_when_the_browser_transport_is_built() {
+        let config = parse_config(
+            r#"{"endpoint":"https://b/mcp","token_file":"/t","routes":{"*":{"browser_id":"b","url_prefix":"https://claude.ai/x"}}}"#,
+        )
+        .unwrap();
+        assert!(transport(config).routes.is_empty());
     }
 
     #[test]
@@ -1197,7 +1343,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_route_wins_over_the_wildcard() {
+    fn wildcard_is_not_a_session_route() {
         let other = ChatRoute {
             composer_label: Some("other".into()),
             ..route()
@@ -1207,12 +1353,12 @@ mod tests {
             ("session_a".to_owned(), other.clone()),
         ]);
         assert_eq!(route_for(&routes, "session_a"), Some(&other));
-        assert_eq!(route_for(&routes, "session_b"), Some(&route()));
+        assert_eq!(route_for(&routes, "session_b"), None);
         assert_eq!(route_for(&BTreeMap::new(), "session_b"), None);
     }
 
     #[test]
-    fn project_route_is_discovered_from_the_session_tab_before_wildcard() {
+    fn project_route_is_discovered_from_the_session_tab_without_wildcard_fallback() {
         let tg = ChatRoute {
             project: true,
             url_prefix: "https://claude.ai/code/project/tg".into(),
@@ -1232,7 +1378,7 @@ mod tests {
         );
         assert_eq!(
             project_route_for(&routes, "session_unknown", None, &tabs).unwrap(),
-            Some(("*", &route()))
+            None
         );
     }
 
@@ -1318,7 +1464,7 @@ mod tests {
         )]);
         assert_eq!(
             project_route_for(&routes, "session_x", None, &tabs).unwrap(),
-            Some(("*", &wildcard))
+            None
         );
     }
 
@@ -1810,7 +1956,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let sender = BrowserChatSender {
             mcp: Fake::fresh(vec![""]),
-            routes: BTreeMap::from([("*".to_owned(), route())]),
+            routes: BTreeMap::from([("session_a".to_owned(), route())]),
             tab_file: Some(file.clone()),
         };
         sender.send_message("session_a", "m", "k").unwrap();
@@ -1883,7 +2029,7 @@ mod tests {
             tab_file: None,
         };
         assert!(sender.serves("session_a"));
-        assert!(sender.serves("session_b"));
+        assert!(!sender.serves("session_b"));
         let error = sender.send_message("session_b", "m", "k").unwrap_err();
         assert_eq!(error.code, "cloud_sender_unreachable");
         assert!(error.message.contains("browser_chat_no_route"));

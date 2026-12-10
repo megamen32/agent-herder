@@ -24,14 +24,17 @@ claude.ai project pages:
 }
 ```
 
-`project: true` opts a named route into discovery. On the first callback from a
-session, Herder lists those browser profiles and matches the session id in an
-open tab URL under that project's `url_prefix`. It stores the resulting
+Parent callbacks first use `claude -p --cloud <session-id>` with the profiles in
+`HERDER_CLAUDE_WEB_CONFIG_DIRS`. The browser is tried only when the CLI cannot
+find or reach that session and the config has either that exact session-id key
+or a previously discovered session-to-project binding.
+
+`project: true` opts a named route into discovery. Herder stores the resulting
 session-to-project binding beside `tab_state_file` as `<tab-state>.routes.json`,
 so later callbacks do not require that discovery tab to remain open and older
 Herder versions can still read the unchanged tab-state format. Exact session-id
-route keys remain isolated and supported. `"*"` remains the last fallback when
-explicitly configured.
+route keys remain isolated and supported. Legacy `"*"` entries are deprecated
+and ignored with a one-time warning; they never receive callbacks.
 
 Discovery only reads tab metadata. Herder never claims or types into the
 owner's tab; messages are sent through its separately remembered inactive tab.
