@@ -42,6 +42,7 @@ pub enum Admission {
     Duplicate,
     Conflict,
     Invalid,
+    TooLarge,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -356,6 +357,9 @@ pub fn outbox_status(connection: &rusqlite::Connection, key: &str) -> Option<Val
     if let Some(receipt) = record.receipt {
         value["receipt"] = receipt;
     }
+    if !record.finished {
+        value["retry_at"] = json!(record.ready_at);
+    }
     if let Some(last) = record.attempt_log.last() {
         value["last_attempt"] = json!({"started_at": last.started_at, "finished_at": last.finished_at, "outcome": last.outcome, "error": last.error});
     }
@@ -390,6 +394,25 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         event: &ChildCompletion,
         payload: Value,
     ) -> Result<Admission, OutboxError> {
+        self.accept(event, payload, false)
+    }
+
+    /// Admit a caller-authored delivery, where replaying a key with different
+    /// content is a conflict rather than a renamed callback.
+    pub fn accept_delivery(
+        &mut self,
+        event: &ChildCompletion,
+        payload: Value,
+    ) -> Result<Admission, OutboxError> {
+        self.accept(event, payload, true)
+    }
+
+    fn accept(
+        &mut self,
+        event: &ChildCompletion,
+        payload: Value,
+        strict_payload: bool,
+    ) -> Result<Admission, OutboxError> {
         let Some(parent) = event.parent.as_ref() else {
             return Ok(Admission::Invalid);
         };
@@ -404,11 +427,13 @@ impl<F: Fn() -> u64> CompletionCore<F> {
         // A rediscovered turn can have a renamed title. Replay the original
         // message stored at admission. Parent identity must still match.
         if let Some((_, old)) = self.load(&key)? {
-            return Ok(if old.item.parent == *parent {
-                Admission::Duplicate
-            } else {
-                Admission::Conflict
-            });
+            return Ok(
+                if old.item.parent == *parent && (!strict_payload || old.item.payload == payload) {
+                    Admission::Duplicate
+                } else {
+                    Admission::Conflict
+                },
+            );
         }
         let item = OutboxItem {
             child: event.child.clone(),
@@ -427,6 +452,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             attempt_log: Vec::new(),
         };
         let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
+        // Leave room for first-lease metadata and a bounded transport receipt.
+        if strict_payload && raw.len() > 60 * 1024 {
+            return Ok(Admission::TooLarge);
+        }
         Ok(
             match self
                 .writer
@@ -567,6 +596,43 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::Cell;
+
+    #[test]
+    fn explicit_delivery_reuses_its_key_and_rejects_changed_content() {
+        let mut core = CompletionCore::new(Writer::temporary().unwrap(), || 0);
+        let event = ChildCompletion {
+            event_id: "request-key".into(),
+            child: SessionRef("cloud-delivery:caller".into()),
+            parent: Some(SessionRef("claude-web:session_target".into())),
+            confirmed: true,
+            parent_stopped: false,
+        };
+        assert_eq!(
+            core.accept_delivery(&event, json!({"message":"first"}))
+                .unwrap(),
+            Admission::Accepted
+        );
+        assert_eq!(
+            core.accept_delivery(&event, json!({"message":"first"}))
+                .unwrap(),
+            Admission::Duplicate
+        );
+        assert_eq!(
+            core.accept_delivery(&event, json!({"message":"changed"}))
+                .unwrap(),
+            Admission::Conflict
+        );
+
+        let large = ChildCompletion {
+            event_id: "large-key".into(),
+            ..event
+        };
+        assert_eq!(
+            core.accept_delivery(&large, json!({"message":"x".repeat(61 * 1024)}))
+                .unwrap(),
+            Admission::TooLarge
+        );
+    }
 
     #[test]
     fn cloud_dispatch_is_not_replayed_after_a_restart_without_an_ack() {

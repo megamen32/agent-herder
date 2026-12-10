@@ -126,20 +126,45 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             return Err("invalid_request");
         }
         let session = SessionRef(session_ref);
+        if session.0.starts_with("claude-web:") {
+            let cloud_session =
+                crate::application::claude_web_parent::cloud_wait_session(&session.0)
+                    .ok_or("invalid_cloud_session")?;
+            let resource = PrivateResource::Resource(format!(
+                "instance:{}",
+                serde_json::to_string(&self.instance).map_err(|_| "store_unavailable")?
+            ));
+            identity
+                .authorize(&self.grants, &resource, Action::Write)
+                .map_err(|_| "session_grant_required")?;
+            let child = cloud_delivery_child(&principal.id.0, cloud_session);
+            let key = crate::application::completion::outbox_key(&child.0, &request_key);
+            let status = self
+                .authority
+                .callback_store(|writer| {
+                    crate::application::completion::outbox_status(writer.connection(), &key)
+                })
+                .map_err(|_| "store_unavailable")?;
+            return Ok(json!({
+                "version":1,"complete":true,"found":status.is_some(),
+                "kind":"claude_web_delivery","session_ref":session.0,
+                "request_key":request_key,"delivery":status
+            }));
+        }
         let mut grants = self.grants.clone();
         if let Some(policy) = &self.policy
             && let Some(grant) = policy
                 .session_read_grant(&principal.id, &self.instance, &session)
                 .map_err(|_| "policy_unavailable")?
+        {
+            if grant.principal != principal.id
+                || grant.action != Action::Read
+                || grant.resource != PrivateResource::Session(session.clone())
             {
-                if grant.principal != principal.id
-                    || grant.action != Action::Read
-                    || grant.resource != PrivateResource::Session(session.clone())
-                {
-                    return Err("session_grant_required");
-                }
-                grants.push(grant);
+                return Err("session_grant_required");
             }
+            grants.push(grant);
+        }
         identity
             .authorize(
                 &grants,
@@ -365,6 +390,119 @@ fn delivery_suffix(principal: &str, session_ref: &str, request_key: &str) -> Str
         .collect()
 }
 
+fn cloud_delivery_child(principal: &str, session: &str) -> SessionRef {
+    let identity = serde_json::to_vec(&(principal, session)).expect("string tuple serializes");
+    SessionRef(format!(
+        "cloud-delivery:{}",
+        Sha256::digest(identity)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    ))
+}
+
+fn cloud_delivery(
+    authority: &ScopedAuthority,
+    principal: &str,
+    session: &str,
+    message: &str,
+    request_key: &str,
+    send: impl FnOnce() -> Result<serde_json::Value, crate::application::completion::ParentSinkError>,
+) -> Result<serde_json::Value, &'static str> {
+    use crate::{
+        application::completion::{Admission, CompletionCore, outbox_key, outbox_status},
+        domain::completion::ChildCompletion,
+    };
+    let child = cloud_delivery_child(principal, session);
+    let parent = SessionRef(format!("claude-web:{session}"));
+    let event = ChildCompletion {
+        event_id: request_key.into(),
+        child: child.clone(),
+        parent: Some(parent),
+        confirmed: true,
+        parent_stopped: false,
+    };
+    let key = outbox_key(&child.0, request_key);
+    let payload = json!({"kind":"explicit_cloud_delivery","message":message});
+    let admission = authority
+        .callback_store(|writer| {
+            let held: bool = writer
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2))",
+                    rusqlite::params![format!("session:{}", event.parent.as_ref().unwrap().0), event.parent.as_ref().unwrap().0],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "store_unavailable")?;
+            if held {
+                return Err("delivery_blocked");
+            }
+            CompletionCore::new(writer, now_ms)
+                .accept_delivery(&event, payload)
+                .map_err(|_| "store_unavailable")
+        })
+        .map_err(|_| "store_unavailable")?
+        ?;
+    match admission {
+        Admission::Conflict => return Err("idempotency_conflict"),
+        Admission::Invalid => return Err("invalid_request"),
+        Admission::TooLarge => return Err("payload_too_large"),
+        Admission::Accepted | Admission::Duplicate => {}
+    }
+    let existing = authority
+        .callback_store(|writer| outbox_status(writer.connection(), &key))
+        .map_err(|_| "store_unavailable")?;
+    if existing
+        .as_ref()
+        .is_some_and(|status| status["finished"] == true)
+    {
+        return Ok(existing.unwrap());
+    }
+    let lease = authority
+        .callback_store(|writer| CompletionCore::new(writer, now_ms).acquire_lease(&event, 600_000))
+        .map_err(|_| "store_unavailable")?;
+    let Ok(lease) = lease else {
+        if existing
+            .as_ref()
+            .is_some_and(|status| status["last_attempt"]["outcome"] == "sending")
+        {
+            return Err("delivery_state_unknown");
+        }
+        return existing.ok_or("delivery_unavailable");
+    };
+    let attempted = send();
+    let settled = authority
+        .settle_callback(|writer| {
+            let mut core = CompletionCore::new(writer, now_ms);
+            match &attempted {
+                Ok(receipt) => core.complete(&event, lease, Some(receipt.clone())),
+                Err(error) if error.code == "cloud_session_not_found" => core.complete(
+                    &event,
+                    lease,
+                    Some(json!({"outcome":"cloud_session_not_found"})),
+                ),
+                Err(error) => core.release(&event, lease, error),
+            }
+        })
+        .map_err(|_| "delivery_state_unknown")?
+        .map_err(|_| "delivery_state_unknown")?;
+    if !settled {
+        return Err("delivery_state_unknown");
+    }
+    let status = authority
+        .callback_store(|writer| outbox_status(writer.connection(), &key))
+        .map_err(|_| "delivery_state_unknown")?
+        .ok_or("delivery_state_unknown")?;
+    Ok(status)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 impl<R, C> ApplicationPort for ScopedDeliverApplication<R, C>
 where
     R: NativeSessionReader + Send + Sync + 'static,
@@ -382,7 +520,10 @@ where
                 reconcile,
             }) = &request
             {
-                if *reconcile && let Caller::Principal(principal) = identity.caller() {
+                if *reconcile
+                    && !session_ref.starts_with("claude-web:")
+                    && let Caller::Principal(principal) = identity.caller()
+                {
                     let suffix = delivery_suffix(&principal.id.0, session_ref, request_key);
                     let reconciler =
                         ScopedReceiptReconciler::new(self.authority.clone(), self.reader.clone());
@@ -426,6 +567,86 @@ where
                 ));
             };
             let session = SessionRef(session_ref);
+            if session.0.starts_with("claude-web:") {
+                let Some(cloud_session) =
+                    crate::application::claude_web_parent::cloud_wait_session(&session.0)
+                else {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"invalid_cloud_session","effect":"none"}),
+                    ));
+                };
+                let resource = PrivateResource::Resource(format!(
+                    "instance:{}",
+                    serde_json::to_string(&self.instance).expect("instance serializes")
+                ));
+                if identity
+                    .authorize(&self.grants, &resource, Action::Write)
+                    .is_err()
+                {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"session_grant_required","effect":"none"}),
+                    ));
+                }
+                if request_key.is_empty()
+                    || request_key.len() > 4096
+                    || request_key.chars().any(char::is_control)
+                    || message.is_empty()
+                    || attachments.as_ref().is_some_and(|items| !items.is_empty())
+                    || settings.is_some()
+                    || expected_turn.is_some()
+                    || mode != catalog::DeliveryMode::Start
+                {
+                    return Some(CallToolResult::structured_error(
+                        json!({"code":"invalid_request","effect":"none"}),
+                    ));
+                }
+                let authority = self.authority.clone();
+                let principal = principal.id.0.clone();
+                let cloud_session = cloud_session.to_owned();
+                let run = tokio::task::spawn_blocking(move || {
+                    let sender =
+                        crate::application::browser_chat_parent::CloudCallbackSender::default();
+                    cloud_delivery(
+                        &authority,
+                        &principal,
+                        &cloud_session,
+                        &message,
+                        &request_key,
+                        || sender.send_explicit(&cloud_session, &message, &request_key),
+                    )
+                })
+                .await;
+                return Some(match run {
+                    Ok(Ok(status)) => {
+                        let receipt = status.get("receipt");
+                        if receipt
+                            .is_some_and(|value| value["outcome"] == "cloud_session_not_found")
+                        {
+                            CallToolResult::structured_error(json!({
+                                "code":"cloud_session_not_found","effect":"none","receipt":status
+                            }))
+                        } else if status["finished"] == true {
+                            CallToolResult::structured(
+                                json!({"outcome":"delivered","receipt":status}),
+                            )
+                        } else {
+                            CallToolResult::structured_error(json!({
+                                "code":"delivery_retry_scheduled","effect":"unknown",
+                                "retry_at":status["retry_at"],"receipt":status
+                            }))
+                        }
+                    }
+                    Ok(Err("delivery_state_unknown")) => CallToolResult::structured_error(
+                        json!({"code":"delivery_state_unknown","effect":"unknown"}),
+                    ),
+                    Ok(Err(code)) => {
+                        CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
+                    }
+                    Err(_) => CallToolResult::structured_error(
+                        json!({"code":"delivery_unavailable","effect":"unknown"}),
+                    ),
+                });
+            }
             let mut effective_grants = self.grants.clone();
             if let Some(policy) = &self.policy {
                 for (action, grant) in [
@@ -440,11 +661,11 @@ where
                 ] {
                     if let Ok(Some(grant)) = grant
                         && grant.principal == principal.id
-                            && grant.action == action
-                            && grant.resource == PrivateResource::Session(session.clone())
-                        {
-                            effective_grants.push(grant);
-                        }
+                        && grant.action == action
+                        && grant.resource == PrivateResource::Session(session.clone())
+                    {
+                        effective_grants.push(grant);
+                    }
                 }
             }
             if [Action::Write, Action::Read].into_iter().any(|action| {
