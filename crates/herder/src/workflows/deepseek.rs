@@ -58,6 +58,16 @@ impl AskOptions {
 fn protocol_error(error: ProtocolError) -> String {
     format!("DeepSeek tool protocol: {error:?}")
 }
+fn turn_prompt(prompt: &str, round: u16) -> String {
+    if let Ok(mut value) = serde_json::from_str::<Value>(prompt)
+        && value["type"] == "tool_results"
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert("round".into(), json!(round));
+        return value.to_string();
+    }
+    format!("{prompt}\n\nHerder turn: {round}")
+}
 fn deepseek_remote_answer(
     messages: &Value,
     last_message_id: Option<&str>,
@@ -446,6 +456,7 @@ impl WorkflowApplication {
         round: u16,
     ) -> Result<(), String> {
         let host = self.host.as_ref().ok_or("workflow host is unavailable")?;
+        let prompt = turn_prompt(prompt, round);
         let port = FLEET
             .get()
             .cloned()
@@ -458,7 +469,7 @@ impl WorkflowApplication {
                 catalog::Request::Deliver(catalog::Deliver::Session {
                     settings: None,
                     session_ref: session_ref.to_owned(),
-                    message: prompt.to_owned(),
+                    message: prompt,
                     attachments: None,
                     mode: catalog::DeliveryMode::Start,
                     request_key,
@@ -950,6 +961,20 @@ fn tool_results_prompt(results: &[Value]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identical_turns_do_not_hide_a_new_answer_or_reconsume_the_old_one() {
+        let results = r#"{"type":"tool_results","results":[]}"#;
+        let first_prompt = turn_prompt(results, 2);
+        let second_prompt = turn_prompt(results, 3);
+        assert_ne!(first_prompt, second_prompt);
+        let before = json!({"page":{"messages":[{"role":"user","text":first_prompt},{"role":"assistant","id":"assistant-4","text":"same answer"}]}});
+        let old = deepseek_remote_answer(&before, None).unwrap().unwrap();
+        assert!(deepseek_remote_answer(&before, Some(&old.message_id)).unwrap().is_none());
+        let after = json!({"page":{"messages":[{"role":"user","text":second_prompt},{"role":"assistant","id":"assistant-4","text":"same answer"}]}});
+        let new = deepseek_remote_answer(&after, Some(&old.message_id)).unwrap().unwrap();
+        assert!(deepseek_remote_answer(&after, Some(&new.message_id)).unwrap().is_none());
+        assert!(serde_json::from_str::<Value>(&second_prompt).is_ok());
+    }
     #[test]
     fn later_deepseek_answer_survives_reused_dom_position() {
         let before = json!({"page":{"messages":[{"role":"user","text":"read"},{"role":"assistant","id":"assistant-4","text":"first answer"}]}});
