@@ -458,6 +458,30 @@ test('attachment-only submit waits for the composer upload and proves the new na
   assert.equal((await call('receipt', {...args, before})).error, 'preflight');
 });
 
+test('attachment fill waits for the hydrated file picker to become enabled', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.locator('input').evaluate(input => {
+    input.disabled = true;
+    setTimeout(() => { input.disabled = false; }, 100);
+  });
+  await call('baseline');
+  assert.equal((await call('fill', {
+    attachments: [{name: 'note.txt', mime_type: 'text/plain', data_base64: 'aGVsbG8K'}]
+  })).value, true);
+});
+
+test('bezbrowser can select a hydrated picker before its inline upload', async t => {
+  const {page, call} = await fixture(t, 'old');
+  const args = {ticket: 'remote-upload'};
+  await call('baseline', args);
+  const attachments = [{name: 'note.txt', mime_type: 'text/plain'}];
+  const selector = (await call('picker', {...args, attachments})).value;
+  await page.locator(selector).setInputFiles({
+    name: 'note.txt', mimeType: 'text/plain', buffer: Buffer.from('hello')
+  });
+  assert.equal((await call('fill', args)).value, true);
+});
+
 test('a second file selection with the same name invalidates an otherwise ready send', async t => {
   const {page, call} = await fixture(t, 'old');
   await call('baseline');
@@ -479,7 +503,7 @@ test('a cleared picker still uploading reserves the composer, and a manual submi
   await page.waitForFunction(() => window.uploading);
   assert.equal((await call('baseline', {ticket: 'second'})).error, 'preflight');
   await page.locator('form').evaluate(form => {
-    form.insertAdjacentHTML('beforeend', '<span data-file-id="file-x">x.txt</span>');
+    form.insertAdjacentHTML('beforeend', '<span class="group/composer-attachment"><span>x.txt</span></span>');
     form.querySelector('button').disabled = false;
   });
   assert.equal((await filling).value, true);
