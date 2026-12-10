@@ -33,10 +33,6 @@ fn main() {
         }
         return;
     };
-    if !sender.browser.as_ref().is_some_and(|b| b.serves(&session)) {
-        eprintln!("no browser chat route for {session}; refusing to fall back to the CLI");
-        std::process::exit(2);
-    }
     match sender.send_message(&session, &message, "browser-chat-send") {
         Ok(receipt) => println!("{receipt}"),
         Err(error) => {
