@@ -419,6 +419,31 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
         Ok(opencode_native_turn(
             &messages.messages,
             session.time.busy.is_some(),
+            None,
+        ))
+    }
+
+    fn observed_turn(
+        &self,
+        target: &SessionAddress,
+        turn_id: &str,
+    ) -> Result<Option<herder::application::scoped_stop::NativeTurn>, ReadError> {
+        let reader = self.reader.clone();
+        let target = target.clone();
+        let enrolled_turn = turn_id.to_owned();
+        let (session, messages) = thread_block_on(async move {
+            let session = reader
+                .get_session(&target, "herder-owner-observed-turn")
+                .await?;
+            let messages = reader
+                .workflow_messages_through(&target, Some(&enrolled_turn))
+                .await?;
+            Ok::<_, ReadError>((session, messages))
+        })?;
+        Ok(opencode_native_turn(
+            &messages.messages,
+            session.time.busy.is_some(),
+            Some(turn_id),
         ))
     }
 }
@@ -426,12 +451,15 @@ impl herder::application::scoped_stop::wait_automation::NativeTurnReader for Nat
 fn opencode_native_turn(
     messages: &[herder::adapters::opencode::read::OpenCodeMessage],
     busy: bool,
+    enrolled_turn: Option<&str>,
 ) -> Option<herder::application::scoped_stop::NativeTurn> {
     use herder::application::scoped_stop::{NativeTurn, NativeTurnStatus};
 
     let user = messages
         .iter()
-        .filter(|message| message.role == "user")
+        .filter(|message| {
+            message.role == "user" && enrolled_turn.is_none_or(|turn_id| message.id == turn_id)
+        })
         .max_by(|a, b| {
             a.created
                 .total_cmp(&b.created)
@@ -440,9 +468,20 @@ fn opencode_native_turn(
     let turn = messages
         .iter()
         .filter(|message| message.created >= user.created);
+    let next_user = messages
+        .iter()
+        .filter(|message| message.role == "user" && message.created > user.created)
+        .map(|message| message.created)
+        .min_by(f64::total_cmp);
     let assistant = turn
         .clone()
-        .filter(|message| message.role == "assistant")
+        .filter(|message| {
+            message.role == "assistant"
+                && match message.parent_id.as_deref() {
+                    Some(parent) => parent == user.id,
+                    None => next_user.is_none_or(|created| message.created < created),
+                }
+        })
         .max_by(|a, b| {
             a.created
                 .total_cmp(&b.created)
@@ -614,6 +653,7 @@ mod workflow_reader_tests {
     ) -> OpenCodeMessage {
         OpenCodeMessage {
             id: id.into(),
+            parent_id: None,
             role: role.into(),
             text: text.into(),
             created,
@@ -676,11 +716,13 @@ mod workflow_reader_tests {
         let mut messages = vec![
             message("assistant", "assistant", "failed", 2.0, None),
             message("enrolled-user", "user", "work", 1.0, None),
+            message("queued-user", "user", "next", 3.0, None),
         ];
         messages[0].completed = Some(2.0);
         messages[0].error = Some(json!({"message":"provider rejected the request"}));
+        messages[0].parent_id = Some("enrolled-user".into());
 
-        let turn = opencode_native_turn(&messages, false).unwrap();
+        let turn = opencode_native_turn(&messages, false, Some("enrolled-user")).unwrap();
         assert_eq!(turn.turn_id, "enrolled-user");
         assert_eq!(
             turn.status,

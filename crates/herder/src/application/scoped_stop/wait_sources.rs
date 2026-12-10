@@ -288,10 +288,15 @@ impl DependencySource {
         &self,
         identity: &ConnectionIdentity,
         session: &SessionRef,
+        enrolled_turn: Option<&str>,
     ) -> Result<Option<NativeTurn>> {
         let proof = self.capture(identity, session, false)?;
-        self.reader
-            .current_turn(&proof.owner.address())
+        let target = proof.owner.address();
+        enrolled_turn
+            .map_or_else(
+                || self.reader.current_turn(&target),
+                |turn| self.reader.observed_turn(&target, turn),
+            )
             .map_err(|_| "terminal_events_unavailable")
     }
     pub(super) fn capture(

@@ -843,11 +843,11 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             });
         }
         let mut native = json!({"name":options.name.as_ref().unwrap_or(&self.name), "cwd":options.cwd.as_deref().map(std::path::Path::new).unwrap_or(self.cwd.as_path())});
-        let method = if options.name.is_none() && *options != Default::default()
+        let extended = options.name.is_none() && *options != Default::default()
             || options.model.is_some()
             || options.reasoning_effort.is_some()
-            || options.service_tier.is_some()
-        {
+            || options.service_tier.is_some();
+        let method = if self.policy.harness == "codex" && extended {
             if self.policy.harness != "codex" || !self.client.supports("createSessionWithOptions") {
                 return Err(SubmitError::DefinitelyNotSent {
                     reason: "Codex executor lacks create options support".into(),
@@ -867,6 +867,14 @@ impl BoundedFreshRootCreate for AhapOpenCode {
             }
             "createSessionWithOptions"
         } else {
+            if options.reasoning_effort.is_some() || options.service_tier.is_some() {
+                return Err(SubmitError::DefinitelyNotSent {
+                    reason: "OpenCode executor lacks turn settings support".into(),
+                });
+            }
+            if let Some(v) = &options.model {
+                native["model"] = json!(v);
+            }
             "createSession"
         };
         let result = self
@@ -1409,7 +1417,9 @@ for line in sys.stdin:
  elif m=='createSessionWithOptions':
   with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
   v={'id':session,'harness':harness}
- elif m=='createSession':v={'id':session,'harness':harness}
+ elif m=='createSession':
+  with open(os.environ['TRACE']+'.create','w') as f:json.dump(p['options'],f)
+  v={'id':session,'harness':harness}
  elif m=='getSession':v={'id':session,'harness':harness,'status':'idle'}
  elif m=='getRecoveryBoundary':v=({'id':session,'status':'failed','turnId':'failed-turn','inputItemId':'latest-user','startedAtMs':int(time.time()*1000)} if harness=='chatgpt' and os.environ['MODE']=='recovery' else None)
  elif m=='getQueuedContinuationState':
@@ -1698,6 +1708,31 @@ for line in sys.stdin:
         assert_eq!(
             wire,
             json!({"name":"fixture","cwd":"/target/project","model":"gpt-6.2-sol","reasoningEffort":"low","serviceTier":"normal"})
+        );
+    }
+
+    #[test]
+    fn opencode_model_and_cwd_use_create_session() {
+        let options = crate::application::scoped_stop::CodexCreateOptions {
+            model: Some("opencodex/gpt-5.6-sol".into()),
+            cwd: Some("/target/project".into()),
+            ..Default::default()
+        };
+        let (fixture, adapter) = setup("success");
+        adapter
+            .create_root_with_options("key", "", &options)
+            .unwrap();
+        let wire: Value =
+            serde_json::from_slice(&fs::read(fixture.0.join("trace.create")).unwrap()).unwrap();
+        assert_eq!(
+            wire,
+            json!({"name":"fixture","cwd":"/target/project","model":"opencodex/gpt-5.6-sol"})
+        );
+        assert!(
+            fs::read_to_string(fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|line| line == "createSession")
         );
     }
     #[tokio::test]

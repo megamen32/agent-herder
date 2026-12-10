@@ -391,7 +391,13 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
                     seen.insert(child.clone(), *stamp);
                 }
             }
-            let Ok(turns) = child_owner.callback_turns(&address, &child) else {
+            let Ok(turns) = child_owner.callback_turns(
+                &address,
+                &child,
+                completion
+                    .as_ref()
+                    .map(|callback| callback.turn_id.as_str()),
+            ) else {
                 continue;
             };
             // A claude.ai parent is addressed by its own sender. Every other

@@ -43,10 +43,14 @@ impl BoundOwner {
         &self,
         target: &SessionAddress,
         session: &SessionRef,
+        enrolled_turn: Option<&str>,
     ) -> Result<Vec<ObservedTurn>, &'static str> {
         let Some(control) = &self.callback_control else {
             use herder::application::scoped_stop::wait_automation::NativeTurnStatus;
-            let Some(turn) = self.source.callback_turn(&self.identity, session)? else {
+            let Some(turn) = self
+                .source
+                .callback_turn(&self.identity, session, enrolled_turn)?
+            else {
                 return Ok(Vec::new());
             };
             let status = match turn.status {
