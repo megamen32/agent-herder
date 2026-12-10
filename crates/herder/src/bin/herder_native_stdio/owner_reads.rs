@@ -704,6 +704,81 @@ pub(super) fn export_lineage(
     )
 }
 
+fn decode_reference(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            result.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(result).ok()
+}
+
+fn native_reference(
+    supplied: &str,
+    policy: &OwnerPolicy,
+    instance: &InstanceRef,
+) -> Option<String> {
+    let mut required_harness = None;
+    let value = if supplied.starts_with("codex://") {
+        let url = reqwest::Url::parse(supplied).ok()?;
+        if url.host_str()? != "threads" {
+            return None;
+        }
+        for (key, host) in url.query_pairs() {
+            if key == "hostId"
+                && !super::owner_multi::canonical_host_id(&host)
+                    .eq_ignore_ascii_case(super::owner_multi::canonical_host_id(&instance.node.0))
+            {
+                return None;
+            }
+        }
+        required_harness = Some("codex");
+        decode_reference(url.path().strip_prefix('/')?)?
+    } else if supplied.starts_with("https://") || supplied.starts_with("http://") {
+        let url = reqwest::Url::parse(supplied).ok()?;
+        if url.host_str()? != "agent.bezrabotnyi.com" {
+            return None;
+        }
+        decode_reference(
+            url.fragment()?
+                .strip_prefix("/session/")?
+                .split('?')
+                .next()?,
+        )?
+    } else if !supplied.contains(':') && !supplied.to_ascii_lowercase().contains("%3a") {
+        supplied.to_owned()
+    } else {
+        decode_reference(supplied)?
+    };
+    let (harness, id) = match value.split_once(':') {
+        Some((
+            harness @ ("opencode" | "claude" | "codex" | "qoder" | "hermes" | "zcode"
+            | "fast-agent" | "chatgpt" | "zai" | "minimax-code" | "browser-chat"),
+            id,
+        )) => (Some(harness), id.strip_prefix(':').unwrap_or(id)),
+        _ => (None, value.as_str()),
+    };
+    if harness
+        .or(required_harness)
+        .is_some_and(|h| h != policy.harness)
+        || required_harness.zip(harness).is_some_and(|(a, b)| a != b)
+        || id.is_empty()
+        || id.len() > 4096
+        || id.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
 /// Resolve either the durable Herder reference or the exact native session ID
 /// that is already bound to it. Native IDs are never adopted from adapter
 /// discovery: the lookup is restricted to this owner principal, instance and
@@ -720,6 +795,7 @@ pub(super) fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
+    let supplied = native_reference(supplied, policy, instance).ok_or(direct_error)?;
     // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
     if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);
@@ -867,8 +943,10 @@ fn registered_corpus_with_limit(
     let truncated = candidates.len() > limit;
     let mut mine = mine
         .map(|caller| {
-            db.prepare("SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'")
-                .map(|stmt| (caller, stmt))
+            db.prepare(
+                "SELECT value_json FROM settings WHERE scope=?1 AND setting_key='created_by'",
+            )
+            .map(|stmt| (caller, stmt))
         })
         .transpose()
         .map_err(|_| "scope_unavailable")?;
@@ -876,18 +954,20 @@ fn registered_corpus_with_limit(
     for (session, native) in candidates.into_iter().take(limit) {
         if let Some((caller, stmt)) = mine.as_mut() {
             let raw: Option<String> = stmt
-                .query_row(params![json!(["attribution", session.0]).to_string()], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    params![json!(["attribution", session.0]).to_string()],
+                    |row| row.get(0),
+                )
                 .optional()
                 .map_err(|_| "scope_unavailable")?;
             // Ambiguous or corrupt attribution still reaches the authorized reader.
             let possible = raw.is_some_and(|raw| {
                 serde_json::from_str::<AttributionRecord>(&raw)
                     .map(|record| {
-                        record.created_by_session.as_ref().is_some_and(|creator| {
-                            scope_address(creator) == scope_address(caller)
-                        })
+                        record
+                            .created_by_session
+                            .as_ref()
+                            .is_some_and(|creator| scope_address(creator) == scope_address(caller))
                     })
                     .unwrap_or(true)
             });
@@ -2633,7 +2713,12 @@ for line in sys.stdin:
         let f = Fixture::new();
         f.create("alice", "mine", &f.policy.instance, "native-mine");
         f.create("alice", "other", &f.policy.instance, "native-other");
-        f.create("alice", "unattributed", &f.policy.instance, "native-unattributed");
+        f.create(
+            "alice",
+            "unattributed",
+            &f.policy.instance,
+            "native-unattributed",
+        );
         f.create("bob", "foreign", &f.policy.instance, "native-foreign");
         let caller = DeliveryPeer {
             host_id: "node".into(),
@@ -2641,8 +2726,13 @@ for line in sys.stdin:
             native_session_id: "caller".into(),
         };
         let db = Connection::open(&f.policy.db).unwrap();
-        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3))
-            .unwrap();
+        db.create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            |_| Ok(3),
+        )
+        .unwrap();
         for (reference, creator) in [
             ("mine", "caller"),
             ("other", "alternate"),
@@ -2750,8 +2840,13 @@ for line in sys.stdin:
         }
         f.create("bob", "foreign-child", &f.policy.instance, "foreign-native");
         let db = Connection::open(&f.policy.db).unwrap();
-        db.create_scalar_function("herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(3))
-            .unwrap();
+        db.create_scalar_function(
+            "herder_writer_version",
+            0,
+            FunctionFlags::SQLITE_UTF8,
+            |_| Ok(3),
+        )
+        .unwrap();
         let peer = |id: &str| DeliveryPeer {
             host_id: "node".into(),
             harness: "opencode".into(),
@@ -2798,9 +2893,16 @@ for line in sys.stdin:
                     assert_eq!(corpus.sessions.len(), 1);
                     let (reference, _) = &corpus.sessions[0];
                     assert_eq!(reference.0, expected);
-                    Ok(corpus.sessions.iter().map(|(_, address)| {
-                        (address.native_session_id.clone(), json!({"id":address.native_session_id,"cwd":"/repo"}))
-                    }).collect())
+                    Ok(corpus
+                        .sessions
+                        .iter()
+                        .map(|(_, address)| {
+                            (
+                                address.native_session_id.clone(),
+                                json!({"id":address.native_session_id,"cwd":"/repo"}),
+                            )
+                        })
+                        .collect())
                 },
             )
             .unwrap();
@@ -2811,7 +2913,10 @@ for line in sys.stdin:
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0]["session_ref"], expected);
         }
-        assert!(elapsed.iter().all(|d| d.as_secs() < 20), "exceeds owner read deadline: {elapsed:?}");
+        assert!(
+            elapsed.iter().all(|d| d.as_secs() < 20),
+            "exceeds owner read deadline: {elapsed:?}"
+        );
     }
     #[test]
     fn context_requires_verified_self_and_only_claims_proven_root_lineage() {
@@ -2843,6 +2948,59 @@ for line in sys.stdin:
         );
         assert_eq!(result["session_ref"], "owned");
         assert_eq!(result["lineage"]["parent_ref"], Value::Null);
+    }
+    #[test]
+    fn messages_resolve_authorized_session_link() {
+        let f = Fixture::new();
+        f.own();
+        let request = catalog::Request::Session(catalog::Session::Messages {
+            session_ref: "https://agent.bezrabotnyi.com/#/session/opencode%3Anative-owned".into(),
+            cursor: None,
+        });
+        let result = payload(f.invoke(request, |method, params| {
+            assert_eq!(method, "getSessionMessages");
+            assert_eq!(params["id"], "native-owned");
+            Ok(json!([]))
+        }));
+        assert_eq!(result["session_ref"], "owned");
+    }
+    #[test]
+    fn session_links_preserve_harness_and_host_constraints() {
+        let mut f = Fixture::new();
+        f.policy.harness = "codex".into();
+        f.own();
+        let resolve = |value: &str| {
+            authorize_reference(&identity("alice"), &f.policy, &f.policy.instance, value)
+        };
+        assert!(resolve("codex://threads/native-owned?hostId=node").is_ok());
+        assert!(resolve("codex://threads/native-owned?hostId=other").is_err());
+        assert!(
+            resolve("https://agent.bezrabotnyi.com/#/session/opencode%3Anative-owned").is_err()
+        );
+        assert!(resolve("https://not-herder.example/#/session/codex%3Anative-owned").is_err());
+        assert!(
+            authorize_reference(
+                &identity("bob"),
+                &f.policy,
+                &f.policy.instance,
+                "codex:native-owned"
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn opaque_native_ids_are_not_percent_decoded() {
+        let f = Fixture::new();
+        f.create("alice", "percent-owned", &f.policy.instance, "native%id");
+        assert!(
+            authorize_reference(
+                &identity("alice"),
+                &f.policy,
+                &f.policy.instance,
+                "native%id"
+            )
+            .is_ok()
+        );
     }
     #[test]
     fn messages_resolve_an_exact_registered_native_session_id_without_adoption() {

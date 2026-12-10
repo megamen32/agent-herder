@@ -527,12 +527,11 @@ impl MultiOwner {
             if route_name == "session" && route_action.as_deref() == Some("status") {
                 return self.route_native_reference(request, ctx).await;
             }
-            if session.starts_with("ses_")
-                && (route_name == "session"
-                    && matches!(
-                        route_action.as_deref(),
-                        Some("recent") | Some("context") | Some("messages")
-                    ))
+            if route_name == "session"
+                && matches!(
+                    route_action.as_deref(),
+                    Some("recent") | Some("context") | Some("messages")
+                )
             {
                 return self.route_native_reference(request, ctx).await;
             }

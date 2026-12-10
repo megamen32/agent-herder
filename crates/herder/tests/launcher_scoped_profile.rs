@@ -571,6 +571,163 @@ for line in sys.stdin:
 }
 
 #[test]
+fn duplicate_codex_links_are_ambiguous_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = Fixture::new();
+    let first = codex_fixture_profile(&f, "fake-thread");
+    let mut second = first.clone();
+    second["owner"]["instance"] = serde_json::json!("codex-test-two");
+    let profile_two = f.root.join("profile-two.json");
+    fs::write(&f.profile, first.to_string()).unwrap();
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&profile_two)
+        .unwrap()
+        .write_all(second.to_string().as_bytes())
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .arg("--trusted-owner-profile")
+        .arg(&profile_two)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let call = |input: &mut std::process::ChildStdin,
+                out: &mut BufReader<std::process::ChildStdout>,
+                value: serde_json::Value| {
+        writeln!(input, "{value}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"owner-test","version":"1"}});
+    for (id, instance) in [(1, "codex-test"), (2, "codex-test-two")] {
+        let created = call(
+            &mut input,
+            &mut out,
+            serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":instance,"prompt":"fixture","request_key":instance}}}),
+        );
+        assert_eq!(created["result"]["resultType"], "task", "{created}");
+    }
+    let result = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"codex:fake-thread"}}}),
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["code"], "ambiguous_native_identity",
+        "{result}"
+    );
+    drop(input);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn codex_session_links_read_and_export_over_stdio() {
+    use std::io::{BufRead, BufReader, Write};
+    let f = Fixture::new();
+    fs::write(
+        &f.profile,
+        codex_fixture_profile(&f, "fake-thread").to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(f.root.join("sessions")).unwrap();
+    let rollout = "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fake-thread\"}}\n";
+    fs::write(f.root.join("sessions/fixture.jsonl"), rollout).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+        .arg("--trusted-owner-profile")
+        .arg(&f.profile)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let call = |input: &mut std::process::ChildStdin,
+                out: &mut BufReader<std::process::ChildStdout>,
+                value: serde_json::Value| {
+        writeln!(input, "{value}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        serde_json::from_str::<serde_json::Value>(&line).unwrap()
+    };
+    let meta = serde_json::json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"owner-test","version":"1"}});
+    let created = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"codex-test","prompt":"unique test prompt","request_key":"link-fixture"}}}),
+    );
+    assert_eq!(created["result"]["resultType"], "task", "{created}");
+    assert!(f.root.join("sent").exists(), "{created}");
+    let linked = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"https://agent.bezrabotnyi.com/#/session/codex%3Afake-thread"}}}),
+    );
+    assert_eq!(
+        linked["result"]["structuredContent"]["page"]["messages"][0]["text"], "unique test prompt",
+        "{linked}"
+    );
+    let exported = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"sessionId":"codex://threads/fake-thread?hostId=local","inline":true}}}),
+    );
+    let path = exported["result"]["structuredContent"]["handle"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{exported}"));
+    assert_eq!(fs::read_to_string(path).unwrap(), rollout);
+    let foreign = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"sessionId":"codex://threads/fake-thread?hostId=wrong"}}}),
+    );
+    assert_eq!(
+        foreign["result"]["structuredContent"]["code"], "unauthorized",
+        "{foreign}"
+    );
+    let cursor = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"_meta":meta,"name":"session_messages","arguments":{"session_ref":"codex:fake-thread","cursor":"another-page"}}}),
+    );
+    assert_eq!(
+        cursor["result"]["structuredContent"]["code"], "unsupported_cursor",
+        "{cursor}"
+    );
+    fs::remove_file(f.root.join("sessions/fixture.jsonl")).unwrap();
+    fs::write(f.root.join("outside.jsonl"), rollout).unwrap();
+    std::os::unix::fs::symlink(
+        f.root.join("outside.jsonl"),
+        f.root.join("sessions/fixture.jsonl"),
+    )
+    .unwrap();
+    let escaped = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"sessionId":"codex:fake-thread"}}}),
+    );
+    assert_eq!(
+        escaped["result"]["structuredContent"]["code"], "rollout_unavailable",
+        "{escaped}"
+    );
+    drop(input);
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
 fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
     use std::io::{BufRead, BufReader, Write};
     let f = Fixture::new();

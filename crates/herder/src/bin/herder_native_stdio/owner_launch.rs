@@ -762,7 +762,24 @@ impl ApplicationPort for OwnerApp {
                     .await,
                 );
             }
-            let request = request.into_owner_read();
+            let mut request = request.into_owner_read();
+            if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
+                &mut request
+            {
+                match super::owner_reads::authorize_reference(
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
+                ) {
+                    Ok((canonical, _, _)) => *session_ref = canonical.0,
+                    Err(code) => {
+                        return Some(rmcp::model::CallToolResult::structured_error(
+                            serde_json::json!({"code":code,"effect":"none"}),
+                        ));
+                    }
+                }
+            }
             if let catalog::Request::Wait(catalog::Wait::Register {
                 session_ref,
                 request_key,
