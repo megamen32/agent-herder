@@ -647,10 +647,9 @@ fn opencode_observation(
         .map(|message| message.text.trim().to_owned());
     let outcome = match final_message.filter(|_| terminal_turn) {
         Some(message) if message.error.is_some() => {
-            Err(format!(
-                "OpenCode turn reported an error: {}",
-                opencode_failure(message.error.as_ref().unwrap())
-            ))
+            let error =
+                herder::application::provider_failure::describe(message.error.as_ref().unwrap());
+            Err(format!("OpenCode turn reported an error: {error}"))
         }
         Some(message) => Ok(take_unseen_completion(
             last_message_id,
@@ -783,6 +782,25 @@ mod workflow_reader_tests {
             assert_eq!(observation.read_error, Some(expected));
             assert!(!observation.terminal_turn);
         }
+    }
+
+    #[test]
+    fn workflow_error_keeps_http_status_for_retry_classification() {
+        let mut failed = message("failed", "assistant", "", 2.0, None);
+        failed.completed = Some(2.0);
+        failed.error = Some(json!({"type":"provider.internal","status":503}));
+        let observation = opencode_observation(
+            Ok(OpenCodeSessionMessages {
+                session_id: "ses_fixture".into(),
+                previous: None,
+                next: None,
+                messages: vec![message("user", "user", "work", 1.0, None), failed],
+            }),
+            Some("user"),
+            None,
+        );
+
+        assert!(observation.outcome.unwrap_err().contains("503"));
     }
 }
 
