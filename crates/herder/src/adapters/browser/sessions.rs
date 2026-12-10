@@ -398,6 +398,16 @@ impl Sessions {
         id: &str,
         target: Option<&str>,
     ) -> Result<BrowserActivity, RpcError> {
+        if config.provider == Provider::ChatGpt
+            && let Some((route, page)) = &mut self.writer
+            && route == id
+        {
+            match page.on_route(config.provider, id).await {
+                Ok(true) => {}
+                Ok(false) | Err(RpcError::Unavailable) => self.release_writer().await,
+                Err(error) => return Err(error),
+            }
+        }
         if let Some((route, page)) = &mut self.writer
             && route == id
         {
@@ -406,32 +416,61 @@ impl Sessions {
                 result => return result,
             }
         }
+        // A new owner process starts with an off-screen anchor. Its inventory
+        // can be rate-limited even while this session's saved tab is healthy.
+        if config.provider == Provider::ChatGpt
+            && let Some(observed) = self.saved_activity(config, id, target).await?
+        {
+            return Ok(observed);
+        }
         let status = self.anchor.activity(id).await?;
         if status == BrowserActivity::Unknown
-            && let Some(target) = target.filter(|t| *t != self.anchor.target())
-            && let Ok(mut page) = Page::attach(config, target).await
+            && config.provider != Provider::ChatGpt
+            && let Some(observed) = self.saved_activity(config, id, target).await?
         {
-            match page.on_route(config.provider, id).await {
-                Ok(true) => {
-                    let observed = match page.activity(id).await {
-                        Ok(observed) => observed,
-                        Err(error) => {
-                            page.release().await;
-                            return Err(error);
-                        }
-                    };
-                    self.release_writer().await;
-                    self.writer = Some((id.to_owned(), page));
-                    return Ok(observed);
-                }
-                Ok(false) => page.release().await,
-                Err(error) => {
-                    page.release().await;
-                    return Err(error);
-                }
-            }
+            return Ok(observed);
         }
         Ok(status)
+    }
+
+    async fn saved_activity(
+        &mut self,
+        config: &Config,
+        id: &str,
+        target: Option<&str>,
+    ) -> Result<Option<BrowserActivity>, RpcError> {
+        let Some(target) = target.filter(|t| *t != self.anchor.target()) else {
+            return Ok(None);
+        };
+        let mut page = match Page::attach(config, target).await {
+            Ok(page) => page,
+            Err(RpcError::Identity) if config.provider == Provider::ChatGpt => {
+                return Err(RpcError::Identity);
+            }
+            Err(_) => return Ok(None),
+        };
+        match page.on_route(config.provider, id).await {
+            Ok(true) => {
+                let observed = match page.activity(id).await {
+                    Ok(observed) => observed,
+                    Err(error) => {
+                        page.release().await;
+                        return Err(error);
+                    }
+                };
+                self.release_writer().await;
+                self.writer = Some((id.to_owned(), page));
+                Ok(Some(observed))
+            }
+            Ok(false) => {
+                page.release().await;
+                Ok(None)
+            }
+            Err(error) => {
+                page.release().await;
+                Err(error)
+            }
+        }
     }
 
     pub(super) async fn get(&mut self, config: &Config, id: &str) -> Result<Value, RpcError> {
@@ -1200,6 +1239,206 @@ mod tests {
                 _ => panic!("unexpected fake browser operation: {tool}"),
             };
             Ok(result)
+        }
+    }
+
+    struct ActivityBrowser {
+        calls: Mutex<Vec<(String, Value)>>,
+        activity: &'static str,
+        wrong_route: bool,
+        wrong_scope: bool,
+    }
+
+    impl BrowserMcp for ActivityBrowser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            let result = match tool {
+                "browser_tabs" if args["action"] == "create" => json!({
+                    "tab": {"tabId": 1}, "lease": {"leaseId": "activity-anchor"}
+                }),
+                "browser_tab_claim" if args["tabId"] == 2 => {
+                    json!({"lease": {"leaseId": "activity-writer"}})
+                }
+                "browser_tab_release" => Value::Null,
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expression = args["params"]["expression"].as_str().unwrap();
+                    let tab = args["tabId"].as_u64().unwrap();
+                    let scope = if tab == 2 && self.wrong_scope {
+                        "b".repeat(64)
+                    } else {
+                        "a".repeat(64)
+                    };
+                    let value = if expression.contains("herder.chatgpt.activity") {
+                        if tab == 1 {
+                            json!({"origin":"https://chatgpt.com","scope":scope,
+                                "error":"provider","status":429})
+                        } else {
+                            json!({"origin":"https://chatgpt.com","scope":scope,
+                                "value":{"id":TEST_REMOTE,"activity":self.activity}})
+                        }
+                    } else if expression.contains("location.pathname") {
+                        let path = if tab == 2 && !self.wrong_route {
+                            format!("/c/{TEST_REMOTE}")
+                        } else {
+                            "/".to_owned()
+                        };
+                        json!({"origin":"https://chatgpt.com","path":path,
+                            "href":format!("https://chatgpt.com{path}")})
+                    } else {
+                        json!({"origin":"https://chatgpt.com","scope":scope})
+                    };
+                    json!({"result":{"value":value}})
+                }
+                "browser_cdp" => json!({}),
+                _ => panic!("unexpected activity fixture operation: {tool}"),
+            };
+            Ok(result)
+        }
+    }
+
+    fn activity_config(home: &std::path::Path, browser: Arc<ActivityBrowser>) -> Config {
+        Config {
+            provider: Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {
+                node_id: "node".into(),
+                instance_id: "instance".into(),
+                browser_context_id: "fixture".into(),
+                target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(),
+            scope: "a".repeat(64),
+            origin_port: None,
+            extension: None,
+            browser_id: Some("fixture".into()),
+            bezbrowser_namespace: None,
+            bezbrowser_legacy_namespace: None,
+            bezbrowser: Some(browser),
+            home: home.into(),
+            cwd: home.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_activity_uses_saved_owned_writer_before_failing_anchor_inventory() {
+        for (activity, expected) in [("idle", "idle"), ("busy", "running")] {
+            let home = tempfile::tempdir().unwrap();
+            let browser = Arc::new(ActivityBrowser {
+                calls: Mutex::new(Vec::new()),
+                activity,
+                wrong_route: false,
+                wrong_scope: false,
+            });
+            let config = activity_config(home.path(), browser.clone());
+            let mut sessions = Sessions::open(&config).await.unwrap();
+            let id = sessions.drafts.create("activity").unwrap().id;
+            sessions.drafts.begin(&id).unwrap();
+            sessions
+                .drafts
+                .bind(&id, TEST_REMOTE, "input", "bezbrowser-tab-2")
+                .unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    sessions.get(&config, &id).await.unwrap()["status"],
+                    expected
+                );
+            }
+            let calls = browser.calls.lock().unwrap();
+            let activity_tabs: Vec<_> = calls
+                .iter()
+                .filter_map(|(tool, args)| {
+                    (tool == "browser_cdp"
+                        && args["params"]["expression"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("herder.chatgpt.activity")))
+                    .then(|| args["tabId"].as_u64().unwrap())
+                })
+                .collect();
+            assert_eq!(activity_tabs, [2, 2]);
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(tool, _)| tool == "browser_tab_claim")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(tool, _)| tool == "browser_tabs")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chatgpt_activity_rechecks_cached_writer_route_before_reading_activity() {
+        let home = tempfile::tempdir().unwrap();
+        let browser = Arc::new(ActivityBrowser {
+            calls: Mutex::new(Vec::new()),
+            activity: "idle",
+            wrong_route: true,
+            wrong_scope: false,
+        });
+        let config = activity_config(home.path(), browser.clone());
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        let stale = Page::attach(&config, "bezbrowser-tab-2").await.unwrap();
+        sessions.writer = Some((TEST_REMOTE.into(), stale));
+        assert!(matches!(
+            sessions.activity(&config, TEST_REMOTE, None).await,
+            Err(RpcError::Unavailable)
+        ));
+        assert!(sessions.writer.is_none());
+        let calls = browser.calls.lock().unwrap();
+        assert!(!calls.iter().any(|(tool, args)| {
+            tool == "browser_cdp"
+                && args["tabId"] == 2
+                && args["params"]["expression"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("herder.chatgpt.activity"))
+        }));
+        assert!(
+            calls
+                .iter()
+                .any(|(tool, args)| { tool == "browser_tab_release" && args["tabId"] == 2 })
+        );
+    }
+
+    #[tokio::test]
+    async fn chatgpt_activity_rejects_saved_writer_scope_and_route_changes() {
+        for wrong_scope in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let browser = Arc::new(ActivityBrowser {
+                calls: Mutex::new(Vec::new()),
+                activity: "idle",
+                wrong_route: !wrong_scope,
+                wrong_scope,
+            });
+            let config = activity_config(home.path(), browser.clone());
+            let mut sessions = Sessions::open(&config).await.unwrap();
+            let result = sessions
+                .activity(&config, TEST_REMOTE, Some("bezbrowser-tab-2"))
+                .await;
+            if wrong_scope {
+                assert!(matches!(result, Err(RpcError::Identity)));
+            } else {
+                assert!(matches!(result, Err(RpcError::Unavailable)));
+            }
+            let calls = browser.calls.lock().unwrap();
+            assert!(!calls.iter().any(|(tool, args)| {
+                tool == "browser_cdp"
+                    && args["tabId"] == 2
+                    && args["params"]["expression"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("herder.chatgpt.activity"))
+            }));
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(tool, _)| tool == "browser_tabs")
+                    .count(),
+                1
+            );
         }
     }
 
