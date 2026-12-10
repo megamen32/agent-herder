@@ -112,6 +112,15 @@ pub enum StepResult {
 }
 
 pub type Journal = BTreeMap<String, JournalValue>;
+fn last_report(events: &[Value]) -> Value {
+    events
+        .iter()
+        .rev()
+        .find(|event| event["kind"] == "report")
+        .and_then(|event| event.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
 
 pub type ResourceFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
@@ -159,7 +168,7 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //     const tasks = [() => ask("inspect A"), () => ask("inspect B")];
 //     const results = await Promise.all(tasks.map(task => task()));
 //   Keep the factory order stable because replay identifies calls by their order.
-// - log() and phase() entries are read from run.metadata.events.
+// - log(), phase(), and report() entries are read from run.metadata.events; status exposes last_report.
 // - The same name and args return the existing run instead of starting another.
 // Limits: one mcp() call is 30 s and 64 KiB of output; an agent answer is dispatched at most five
 //   times. CPU execution has no default limit; optionally set limits.cpuMs on workflow_run
@@ -666,6 +675,8 @@ declare function callback(sessionId: string, text: string): Promise<null>;
 declare function now(): Promise<number>;
 /** Append `value` to the run's event list. */
 declare function log(value: unknown): Promise<null>;
+/** Record an intermediate structured result; status exposes the latest report. */
+declare function report(value: unknown): Promise<null>;
 /** Append a named step to the run's event list. */
 declare function phase(value: string): Promise<null>;
 /** Call `fn(attempt)` until it resolves or `count` attempts are used; rethrows the last error. */
@@ -3163,7 +3174,7 @@ impl WorkflowApplication {
                                 );
                                 changed = true;
                             }
-                            "log" | "phase" => {
+                            "log" | "phase" | "report" => {
                                 events.push(json!({
                                     "key": call.key,
                                     "kind": call.kind,
@@ -5679,8 +5690,10 @@ impl ApplicationPort for WorkflowApplication {
                 }) => Some(match self.jobs.get(&run_id) {
                     Ok(Some(job)) => {
                         let waits = job.metadata.as_ref().and_then(|m| m.get("armed_waits")).cloned().unwrap_or_else(|| json!([]));
+                        let report = job.metadata.as_ref().and_then(|m| m["events"].as_array()).map(|events| last_report(events)).unwrap_or(Value::Null);
                         let mut run = json!(job);
                         run["armed_waits"] = waits;
+                        run["last_report"] = report;
                         CallToolResult::structured(json!({"run": run}))
                     }
                     Ok(None) => Self::error("workflow_run_not_found"),
@@ -5768,6 +5781,7 @@ const deliver = value => __c("deliver", value);
 const callback = (sessionId, text) => __c("callback", { sessionId, text });
 const now = () => __c("now", {});
 const log = value => __c("log", { value });
+const report = value => __c("report", { value });
 const phase = value => __c("phase", { value });
 const retry = async (count, fn) => {
   let last;
@@ -7969,6 +7983,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn report_is_journaled_and_visible_in_status() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application.start_run(
+            "report-test".into(),
+            "export default async function main() { await report({count: 1}); await report({count: 2}); return 'done'; }".into(),
+            Value::Null,
+        ).unwrap();
+        let done = terminal(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        let events = done.metadata.unwrap()["events"].as_array().unwrap().clone();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["kind"] == "report")
+                .count(),
+            2
+        );
+        assert_eq!(last_report(&events), json!({"count": 2}));
+        let status = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Status {
+                    instance_ref: None,
+                    run_id: job.id,
+                }),
+            )
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(status["run"]["last_report"], json!({"count": 2}));
+    }
+    #[test]
+    fn report_helper_suspends_through_run_step() {
+        let StepResult::Suspended(pending) = run_step(
+            "async function main() { await report({count: 1}); }",
+            &Journal::new(),
+            &Value::Null,
+        ) else {
+            panic!("report must suspend")
+        };
+        assert_eq!(pending[0].kind, "report");
+        assert_eq!(pending[0].args, json!({"value": {"count": 1}}));
+    }
     #[tokio::test]
     async fn main_without_return_completes_with_null() {
         let directory = tempfile::tempdir().unwrap();
