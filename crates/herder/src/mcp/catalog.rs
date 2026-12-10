@@ -1554,6 +1554,8 @@ pub enum Create {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recover_only: bool,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]
