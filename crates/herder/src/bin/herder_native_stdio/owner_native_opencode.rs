@@ -499,6 +499,9 @@ fn opencode_native_turn(
     Some(NativeTurn {
         turn_id: user.id.clone(),
         status,
+        last_assistant: terminal
+            .map(|message| message.text.trim().to_owned())
+            .filter(|text| !text.is_empty()),
     })
 }
 
@@ -730,6 +733,7 @@ mod workflow_reader_tests {
             turn.status,
             herder::application::scoped_stop::NativeTurnStatus::Failed
         );
+        assert_eq!(turn.last_assistant.as_deref(), Some("failed"));
     }
 
     #[test]

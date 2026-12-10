@@ -262,6 +262,12 @@ mod callback_tests {
         .unwrap();
         assert!(callback_recorded_in(&db, child, turn));
         assert!(!callback_recorded_in(&db, child, "another-turn"));
+        assert!(skip_recorded_before_native_read(true, true));
+    }
+
+    #[test]
+    fn codex_recovery_is_not_skipped_for_an_existing_outbox_row() {
+        assert!(!skip_recorded_before_native_read(false, true));
     }
 
     #[test]
@@ -350,6 +356,10 @@ fn callback_recorded_in(db: &rusqlite::Connection, child: &str, turn: &str) -> b
     completion::outbox_status(db, &key).is_some()
 }
 
+fn skip_recorded_before_native_read(native_opencode: bool, recorded: bool) -> bool {
+    native_opencode && recorded
+}
+
 /// Terminal turns become outbox rows here. Only children with a parent are
 /// tracked and nothing in a tick waits for a parent: the delivery worker
 /// sends what this scan accepted.
@@ -404,7 +414,10 @@ fn scan(bindings: &[BoundOwner], seen: &mut HashMap<SessionRef, i64>) -> (usize,
                 continue;
             }
             if completion.as_ref().is_some_and(|callback| {
-                callback_recorded(child_owner, &reference, &callback.turn_id)
+                skip_recorded_before_native_read(
+                    child_owner.callback_control.is_none(),
+                    callback_recorded(child_owner, &reference, &callback.turn_id),
+                )
             }) {
                 continue;
             }

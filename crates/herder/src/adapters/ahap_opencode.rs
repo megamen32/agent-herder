@@ -851,6 +851,17 @@ impl BoundedFreshRootCreate for AhapOpenCode {
                 reason: "OpenCode v22 cannot bind an explicit model".into(),
             });
         }
+        if self.policy.harness == "opencode"
+            && options.model.as_deref().is_some_and(|model| {
+                !model
+                    .split_once('/')
+                    .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty())
+            })
+        {
+            return Err(SubmitError::DefinitelyNotSent {
+                reason: "OpenCode model must use provider/model".into(),
+            });
+        }
         let extended = options.name.is_none() && *options != Default::default()
             || options.model.is_some()
             || options.reasoning_effort.is_some()
@@ -1754,6 +1765,32 @@ for line in sys.stdin:
                 .lines()
                 .any(|line| line == "createSession")
         );
+        let creates_before_invalid = fs::read_to_string(fixture.0.join("trace"))
+            .unwrap()
+            .lines()
+            .filter(|line| *line == "createSession")
+            .count();
+        for model in ["gpt-5", "/gpt-5", "opencodex/"] {
+            let mut invalid = options.clone();
+            invalid.model = Some(model.into());
+            assert!(matches!(
+                adapter.create_root_with_options("invalid", "", &invalid),
+                Err(SubmitError::DefinitelyNotSent { .. })
+            ));
+        }
+        assert_eq!(
+            fs::read_to_string(fixture.0.join("trace"))
+                .unwrap()
+                .lines()
+                .filter(|line| *line == "createSession")
+                .count(),
+            creates_before_invalid
+        );
+        let mut nested = options;
+        nested.model = Some("opencodex/gpt-5/preview".into());
+        adapter
+            .create_root_with_options("nested", "", &nested)
+            .unwrap();
     }
     #[tokio::test]
     async fn existing_session_send_does_not_require_create_capability() {
