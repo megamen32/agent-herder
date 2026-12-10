@@ -881,7 +881,6 @@ impl MultiOwner {
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
             // The rows already sit in the merged `field` array; repeating them
             // per source doubled every fan-out answer.
-            let mut data = data;
             if let Some(object) = data.as_object_mut() {
                 object.remove(field);
                 object.insert(format!("{field}_count"), json!(item_count));

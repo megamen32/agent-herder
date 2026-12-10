@@ -2223,22 +2223,19 @@ impl WorkflowApplication {
                 let saved = self.jobs.update(&job.id, |job| {
                     if job.state == JobState::Waiting
                         && let Some(result) = job.result.as_mut()
-                    {
-                        if let Ok(mut current) =
+                        && let Ok(mut current) =
                             serde_json::from_value::<Journal>(result["journal"].clone())
-                        {
-                            if !current.contains_key(&call.key) {
-                                current.insert(
-                                    call.key.clone(),
-                                    JournalValue::Err {
-                                        ok: false,
-                                        error: error.into(),
-                                    },
-                                );
-                                result["journal"] = json!(current);
-                                next = Some(current);
-                            }
-                        }
+                        && !current.contains_key(&call.key)
+                    {
+                        current.insert(
+                            call.key.clone(),
+                            JournalValue::Err {
+                                ok: false,
+                                error: error.into(),
+                            },
+                        );
+                        result["journal"] = json!(current);
+                        next = Some(current);
                     }
                 });
                 if saved.is_ok()
@@ -2603,10 +2600,9 @@ impl WorkflowApplication {
                 .metadata
                 .as_mut()
                 .and_then(|m| m["armed_waits"].as_array_mut())
+                && let Some(wait) = waits.iter_mut().find(|wait| wait["position"] == key)
             {
-                if let Some(wait) = waits.iter_mut().find(|wait| wait["position"] == key) {
-                    wait["status"] = json!(status);
-                }
+                wait["status"] = json!(status);
             }
         });
     }
