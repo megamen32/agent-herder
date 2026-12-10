@@ -810,6 +810,21 @@ impl ReceiptReference {
         Ok(reference)
     }
 }
+/// Decode a stored AHAP message receipt for exact native input observation.
+/// A turn receipt is distinct and must not be used as a message identifier.
+pub fn native_message_id_from_receipt(value: &str) -> Result<String, ReadError> {
+    match ReceiptReference::decode(value)? {
+        ReceiptReference::Message(id) => Ok(id),
+        ReceiptReference::Turn(_) => Err(ReadError("AHAP receipt is not a native message".into())),
+    }
+}
+
+pub(crate) fn completion_event_id_from_receipt(value: &str) -> Result<String, ReadError> {
+    let (ReceiptReference::Message(id) | ReceiptReference::Turn(id)) =
+        ReceiptReference::decode(value)?;
+    Ok(id)
+}
+
 fn transport_failure(e: AhapError) -> SubmitError {
     match e {
         AhapError::BrowserSendUnconfirmed(diagnostic) => {
@@ -1845,6 +1860,33 @@ for line in sys.stdin:
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert!(!trace.lines().any(|m| m == "createSession"));
     }
+    #[test]
+    fn chatgpt_completion_message_receipt_decoder_preserves_kind_and_native_id() {
+        assert_eq!(
+            native_message_id_from_receipt("legacy-input").unwrap(),
+            "legacy-input"
+        );
+        for id in ["current-input", "ahap-receipt:v1:literal-native-id"] {
+            let receipt = ReceiptReference::Message(id.into()).encode();
+            assert_eq!(native_message_id_from_receipt(&receipt).unwrap(), id);
+            assert_eq!(completion_event_id_from_receipt(&receipt).unwrap(), id);
+        }
+        let turn = ReceiptReference::Turn("native-turn".into()).encode();
+        assert!(native_message_id_from_receipt(&turn).is_err());
+        assert_eq!(
+            completion_event_id_from_receipt(&turn).unwrap(),
+            "native-turn"
+        );
+        for invalid in [
+            "",
+            "ahap-receipt:v1:not-json",
+            "ahap-receipt:v1:{\"kind\":\"other\",\"native_id\":\"input\"}",
+        ] {
+            assert!(native_message_id_from_receipt(invalid).is_err());
+            assert!(completion_event_id_from_receipt(invalid).is_err());
+        }
+    }
+
     #[test]
     fn chatgpt_completion_reads_exact_final_answer_for_latest_native_input() {
         use crate::application::scoped_stop::wait_automation::{

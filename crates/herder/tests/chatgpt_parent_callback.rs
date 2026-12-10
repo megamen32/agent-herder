@@ -170,6 +170,30 @@ for line in sys.stdin:
     }
 }
 
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            return;
+        }
+        for name in ["owner.stderr", "trace.jsonl"] {
+            let text = fs::read_to_string(self.root.path().join(name)).unwrap_or_default();
+            let tail: Vec<_> = text.lines().rev().take(24).collect();
+            eprintln!(
+                "fixture {name}: {}",
+                tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            );
+        }
+        if let Ok(db) = Connection::open(&self.db)
+            && let Ok(mut query) = db.prepare("SELECT scope,setting_key,value_json FROM settings WHERE scope LIKE '%completion%' OR setting_key='created_by'")
+            && let Ok(rows) = query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
+        {
+            for row in rows.flatten() {
+                eprintln!("fixture callback state: {row:?}");
+            }
+        }
+    }
+}
+
 struct Owner {
     child: Child,
     input: ChildStdin,
@@ -362,6 +386,7 @@ fn chatgpt_notify_parent_waits_for_exact_final_text_and_keeps_sender_route() {
         outbox["finished"] == true
     });
     assert_eq!(outbox["item"]["event_id"], "current-input");
+    assert_eq!(outbox["item"]["request_key"], result["callback"]["key"]);
     assert_eq!(outbox["item"]["payload"]["parent_peer"], sender);
     assert_eq!(outbox["attempts"], 1);
 

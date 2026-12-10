@@ -203,7 +203,9 @@ pub fn callback_descriptor(
             .ok()
             .flatten()
             .flatten()
-            .filter(|turn| !turn.is_empty())
+            .and_then(|receipt| {
+                crate::adapters::ahap_opencode::completion_event_id_from_receipt(&receipt).ok()
+            })
     });
     // The key names the stored notification in either state, so the caller
     // can read what happened to it.
@@ -917,5 +919,54 @@ mod tests {
         );
         assert!(open().acquire_lease(&event, 2000).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::{callback_descriptor, outbox_key};
+    use rusqlite::{Connection, params};
+    use serde_json::json;
+
+    #[test]
+    fn chatgpt_completion_callback_key_uses_decoded_native_receipt() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE settings(scope TEXT,setting_key TEXT,value_json TEXT);
+             CREATE TABLE intents(task_id TEXT,state TEXT,native_receipt TEXT);
+             INSERT INTO intents VALUES ('delivery','confirmed',NULL);",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO settings VALUES (?1,'created_by',?2)",
+            params![json!(["attribution","child"]).to_string(), json!({
+                "created_by_session":{"hostId":"fixture-host","harness":"chatgpt","nativeSessionId":"parent"},
+                "callback_disabled":false
+            }).to_string()],
+        ).unwrap();
+        for (receipt, native) in [
+            ("legacy-input", Some("legacy-input")),
+            (
+                r#"ahap-receipt:v1:{"kind":"message","native_id":"current-input"}"#,
+                Some("current-input"),
+            ),
+            (
+                r#"ahap-receipt:v1:{"kind":"turn","native_id":"native-turn"}"#,
+                Some("native-turn"),
+            ),
+            ("ahap-receipt:v1:invalid", None),
+        ] {
+            db.execute(
+                "UPDATE intents SET native_receipt=?1",
+                [json!({"native_id":receipt}).to_string()],
+            )
+            .unwrap();
+            let descriptor = callback_descriptor(&db, "child", Some("delivery")).unwrap();
+            if let Some(native) = native {
+                assert_eq!(descriptor["key"], outbox_key("child", native));
+            } else {
+                assert!(descriptor.get("key").is_none());
+            }
+        }
     }
 }

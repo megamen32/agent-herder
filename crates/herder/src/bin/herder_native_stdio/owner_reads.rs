@@ -864,8 +864,7 @@ pub(super) fn authorize_reference(
         Ok(address) => return Ok((direct, address, false)),
         Err(error) => error,
     };
-    let supplied = native_reference(supplied, policy, instance).ok_or(direct_error)?;
-    // Only consult the exact principal-scoped binding, including for opaque Codex thread IDs.
+    // Only consult the exact principal-scoped binding, including for opaque native IDs.
     if supplied.is_empty() || supplied.len() > 4096 || supplied.chars().any(char::is_control) {
         return Err(direct_error);
     }
@@ -878,20 +877,34 @@ pub(super) fn authorize_reference(
             "SELECT b.session_ref FROM session_bindings b JOIN lineage l ON l.session_ref=b.session_ref JOIN humanstop_sessions h ON h.session_ref=b.session_ref WHERE b.native_session_id=?1 AND b.node_ref=?2 AND b.instance_id=?3 AND l.creator_ref=?4 AND h.authority_generation=?5 ORDER BY b.session_ref LIMIT 2",
         )
         .map_err(|_| direct_error)?;
-    let matches = statement
-        .query_map(
-            params![
-                supplied,
-                instance.node.0,
-                instance.instance_id,
-                policy.principal.0,
-                policy.generation,
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|_| direct_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|_| direct_error)?;
+    let mut lookup = |native: &str| {
+        statement
+            .query_map(
+                params![
+                    native,
+                    instance.node.0,
+                    instance.instance_id,
+                    policy.principal.0,
+                    policy.generation,
+                ],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|_| direct_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|_| direct_error)
+    };
+    // Browser adapters own qualified IDs such as `chatgpt::conversation`.
+    // Preserve a bound native ID verbatim before considering display aliases.
+    let mut matches = lookup(supplied)?;
+    let supplied = if matches.is_empty() {
+        let normalized = native_reference(supplied, policy, instance).ok_or(direct_error)?;
+        if normalized != supplied {
+            matches = lookup(&normalized)?;
+        }
+        normalized
+    } else {
+        supplied.to_owned()
+    };
     if matches.len() != 1 {
         return Err(if matches.len() > 1 {
             "ambiguous_native_identity"
@@ -3197,6 +3210,60 @@ for line in sys.stdin:
             .is_ok()
         );
     }
+    #[test]
+    fn chatgpt_completion_callback_keeps_exact_qualified_native_parent() {
+        let mut f = Fixture::new();
+        f.policy.harness = "chatgpt".into();
+        f.create(
+            "alice",
+            "exact-parent",
+            &f.policy.instance,
+            "chatgpt::parent",
+        );
+        f.create("alice", "display-alias", &f.policy.instance, "parent");
+        let (reference, address, native) = authorize_reference(
+            &identity("alice"),
+            &f.policy,
+            &f.policy.instance,
+            "chatgpt::parent",
+        )
+        .unwrap();
+        assert_eq!(reference.0, "exact-parent");
+        assert_eq!(address.native_session_id, "chatgpt::parent");
+        assert!(native);
+        assert!(
+            authorize_reference(
+                &identity("bob"),
+                &f.policy,
+                &f.policy.instance,
+                "chatgpt::parent",
+            )
+            .is_err()
+        );
+        let foreign = InstanceRef {
+            node: NodeRef("other".into()),
+            ..f.policy.instance.clone()
+        };
+        assert!(
+            authorize_reference(&identity("alice"), &f.policy, &foreign, "chatgpt::parent",)
+                .is_err()
+        );
+        f.create(
+            "alice",
+            "encoded-draft",
+            &f.policy.instance,
+            "chatgpt::draft%3Aparent",
+        );
+        let (_, address, _) = authorize_reference(
+            &identity("alice"),
+            &f.policy,
+            &f.policy.instance,
+            "chatgpt::draft%3Aparent",
+        )
+        .unwrap();
+        assert_eq!(address.native_session_id, "chatgpt::draft%3Aparent");
+    }
+
     #[test]
     fn messages_resolve_an_exact_registered_native_session_id_without_adoption() {
         let f = Fixture::new();
