@@ -1,0 +1,78 @@
+{
+  "head": "1e4a49d2a88ecf8ae1b34550b33771e2fbb4a39e",
+  "status": "1 M. N... 100644 100644 100644 108990150f64fbd4ab6b3578dbb2a36a95412dd9 3c30bb17ecffd38614c91a3d75f6d3acf8bf1905 docs/project-release-lease.md\n1 M. N... 100644 100644 100644 e52eb5deea95e2b08b5bea633e9ac031dd97a51a d5ed3186d65aa3d11fe8602bef148fa0b4969c99 src/adapters/browser-chat.ts\n1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 f5ff1bb290b7d5535acc6aa5aad8a29b81418775 src/adapters/chatgpt-full-conversation.ts\n1 M. N... 100644 100644 100644 b25fbd31272966dbc28740f85a831cbd7dd14e26 4fa385a019ac46190a76458f656d5fccda4c1a3e src/adapters/chatgpt-mac-cdp-driver.ts\n1 M. N... 100644 100644 100644 61d8a0219014a39b4fbe7248fdb6c04415c6e8ea 93560a7d556bddeaab95206f04228877e105e975 src/mcp/session-tools.ts\n1 M. N... 100644 100644 100644 8170d2b9a9d440ac41993e875f18d77446187ac6 1688561406901afc4a02871d02b7bf2ab122bc18 src/transcript-archive.ts\n1 M. N... 100644 100644 100644 cd58411759ca9a8b505591ab2435cc64a9a9f695 13d339cbf3d2eeac3ce1dbec2df0d728b341fd90 src/web/server.ts\n1 A. N... 000000 100644 100644 0000000000000000000000000000000000000000 1d909777609b3550377a5b011e8ba007b0fde3ed tests/chatgpt-session-export.test.ts\n1 M. N... 100644 100644 100644 dc9631dc9afd2cefc6fa0b5df653e44c9f94c8a9 bcd4cee107ff5c5d075444a9f492c37dcfcb2f99 tests/deliver-scheduled.test.ts\nu UU N... 100755 100755 100755 100755 a0de2cd7b49ea4833e2851891bb23c210df8fb96 1eb52be134cde66f5225edc69741a645d2569393 0c71e574ebe615be92a7a0e90fef264864fd8a58 src/mcp-tools/handlers.ts\n? .agents/tasks/20261105-session-lookup-transcript/\n",
+  "index": [
+    {
+      "path": "docs/project-release-lease.md",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "3c30bb17ecffd38614c91a3d75f6d3acf8bf1905"
+    },
+    {
+      "path": "src/adapters/browser-chat.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "d5ed3186d65aa3d11fe8602bef148fa0b4969c99"
+    },
+    {
+      "path": "src/adapters/chatgpt-full-conversation.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "f5ff1bb290b7d5535acc6aa5aad8a29b81418775"
+    },
+    {
+      "path": "src/adapters/chatgpt-mac-cdp-driver.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "4fa385a019ac46190a76458f656d5fccda4c1a3e"
+    },
+    {
+      "path": "src/mcp-tools/handlers.ts",
+      "stage": 1,
+      "mode": "100755",
+      "oid": "a0de2cd7b49ea4833e2851891bb23c210df8fb96"
+    },
+    {
+      "path": "src/mcp-tools/handlers.ts",
+      "stage": 2,
+      "mode": "100755",
+      "oid": "1eb52be134cde66f5225edc69741a645d2569393"
+    },
+    {
+      "path": "src/mcp-tools/handlers.ts",
+      "stage": 3,
+      "mode": "100755",
+      "oid": "0c71e574ebe615be92a7a0e90fef264864fd8a58"
+    },
+    {
+      "path": "src/mcp/session-tools.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "93560a7d556bddeaab95206f04228877e105e975"
+    },
+    {
+      "path": "src/transcript-archive.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "1688561406901afc4a02871d02b7bf2ab122bc18"
+    },
+    {
+      "path": "src/web/server.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "13d339cbf3d2eeac3ce1dbec2df0d728b341fd90"
+    },
+    {
+      "path": "tests/chatgpt-session-export.test.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "1d909777609b3550377a5b011e8ba007b0fde3ed"
+    },
+    {
+      "path": "tests/deliver-scheduled.test.ts",
+      "stage": 0,
+      "mode": "100644",
+      "oid": "bcd4cee107ff5c5d075444a9f492c37dcfcb2f99"
+    }
+  ]
+}
