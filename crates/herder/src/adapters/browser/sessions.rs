@@ -1086,7 +1086,10 @@ impl Sessions {
         self.anchor
             .verify_scope(config)
             .await
-            .map_err(|_| BrowserSubmitError::refused("browser_scope_mismatch"))?;
+            .map_err(|error| match error {
+                RpcError::Identity => BrowserSubmitError::refused("browser_scope_mismatch"),
+                _ => BrowserSubmitError::refused("browser_scope_unavailable"),
+            })?;
         let draft;
         let (remote, target) = match session {
             SessionId::Remote(remote) => (remote, None),

@@ -13,6 +13,7 @@ impl BrowserSubmitReason {
             "browser_recovery_unsupported",
             "browser_session_invalid",
             "browser_scope_mismatch",
+            "browser_scope_unavailable",
             "browser_draft_unavailable",
             "browser_recovery_draft",
             "browser_writer_unavailable",
