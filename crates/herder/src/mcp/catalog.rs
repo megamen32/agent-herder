@@ -259,7 +259,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_messages",
         tool: "session",
         action: Some("messages"),
-        description: "Read paginated messages for a session.",
+        description: "Read paginated messages for a session; for OpenCode use cursor last_assistant for its latest assistant reply.",
         read_only: true,
     },
     Flat {
