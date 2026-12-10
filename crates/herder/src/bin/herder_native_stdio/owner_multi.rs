@@ -21,6 +21,8 @@ use rmcp::{
     service::RequestContext,
 };
 use serde_json::{Value, json};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashSet, sync::Arc};
 
 #[path = "owner_fleet.rs"]
@@ -750,6 +752,16 @@ impl MultiOwner {
             && (action == "indexed"
                 || args.contains_key("mode")
                 || args.get("scope") == Some(&json!("indexed")));
+        if (route_name == "search" && action == "search" && !indexed)
+            || (route_name == "sessions" && action == "list") {
+            let node = args.get("node_ref").and_then(Value::as_str);
+            let mut owners = self.bindings.iter().filter(|binding| {
+                node.is_none_or(|node| node == binding.instance.node.0)
+            });
+            if let Some(owner) = owners.next() && owners.next().is_none() {
+                return owner.server.call_tool(request, ctx).await;
+            }
+        }
         // Instance-scoped listings without instance_ref go to the bindings that
         // serve the tool. One candidate answers; several stay an explicit error.
         if is_instance_scoped_listing(route_name) {
@@ -785,6 +797,11 @@ impl MultiOwner {
             _ => return Ok(denied("instance_or_session_required")),
         };
         let node = args.get("node_ref").and_then(Value::as_str);
+        let paged_search = (field == "hits" && !indexed) || field == "sessions";
+        let mut source_request = request.clone();
+        if paged_search && let Some(arguments) = source_request.arguments.as_mut() {
+            arguments.remove("cursor");
+        }
         let mut rows = Vec::new();
         let mut sources = Vec::new();
         let mut complete = true;
@@ -799,7 +816,7 @@ impl MultiOwner {
                         || matches!(binding.harness.as_str(), "codex" | "zcode" | "opencode"))
             })
             .map(|binding| {
-                let call = binding.server.call_tool(request.clone(), ctx.clone());
+                let call = binding.server.call_tool(source_request.clone(), ctx.clone());
                 async move { (binding, call.await) }
             });
         let mut failed_sources = Vec::new();
@@ -826,9 +843,28 @@ impl MultiOwner {
                 }
                 return Ok(result.into());
             }
-            let Some(data) = result.structured_content else {
+            let Some(mut data) = result.structured_content else {
                 return Err(unavailable());
             };
+            if paged_search {
+                let mut count = 0;
+                while let Some(cursor) = data["next_cursor"].as_str().map(str::to_owned) {
+                    count += 1;
+                    if count > 41 { return Ok(denied("invalid_cursor")); }
+                    let mut next = source_request.clone();
+                    next.arguments.get_or_insert_default().insert("cursor".into(), json!(cursor));
+                    let CallToolResponse::Complete(result) = binding.server.call_tool(next, ctx.clone()).await? else {
+                        return Err(unavailable());
+                    };
+                    if result.is_error == Some(true) { return Ok(result.into()); }
+                    let Some(next) = result.structured_content else { return Err(unavailable()); };
+                    let Some(items) = next[field].as_array() else { return Err(unavailable()); };
+                    let Some(all) = data[field].as_array_mut() else { return Err(unavailable()); };
+                    all.extend(items.iter().cloned());
+                    data["next_cursor"] = next["next_cursor"].clone();
+                    data["complete"] = next["complete"].clone();
+                }
+            }
             let Some(items) = data.get(field).and_then(Value::as_array) else {
                 return Err(unavailable());
             };
@@ -838,8 +874,9 @@ impl MultiOwner {
                     rows.push(item.clone());
                 }
             }
-            complete &=
-                binding.adapter_available && data.get("complete") == Some(&Value::Bool(true));
+            complete &= binding.adapter_available && if paged_search && field == "hits" {
+                data.get("coverage") == Some(&json!("complete"))
+            } else { data.get("complete") == Some(&Value::Bool(true)) };
             total_hits += data.get("total_hits").and_then(Value::as_u64).unwrap_or(0);
             has_more |= data.get("has_more") == Some(&Value::Bool(true));
             // The rows already sit in the merged `field` array; repeating them
@@ -861,6 +898,30 @@ impl MultiOwner {
             .into());
         }
         sources.extend(failed_sources);
+        if paged_search {
+            let mut scope = args.clone();
+            let cursor = scope.remove("cursor");
+            let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([
+                &self.primary().policy.principal.0, scope, &rows, &sources
+            ]).to_string().as_bytes()));
+            let offset = if let Some(cursor) = cursor.filter(|v| !v.is_null()) {
+                let Some(cursor) = cursor.as_str().filter(|s| s.len() <= 4096) else { return Ok(denied("invalid_cursor")); };
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(cursor) else { return Ok(denied("invalid_cursor")); };
+                let Ok((saved, offset)) = serde_json::from_slice::<(String, usize)>(&bytes) else { return Ok(denied("invalid_cursor")); };
+                if saved != snapshot || offset == 0 || offset >= rows.len() || offset % 50 != 0 {
+                    return Ok(denied("invalid_cursor"));
+                }
+                offset
+            } else { 0 };
+            let total = rows.len();
+            let end = offset.saturating_add(50).min(total);
+            let next = (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+            let mut result = json!({"total_hits":total,
+                "coverage":if complete {"complete"} else {"partial"},"complete":complete && next.is_none(),
+                "has_more":next.is_some(),"next_cursor":next,"scope":"configured_owner_instances","sources":sources});
+            result[field] = json!(&rows[offset..end]);
+            return Ok(CallToolResult::structured(result).into());
+        }
         let mut value = json!({"complete":complete,"next_cursor":null,"scope":"configured_owner_instances", "sources":sources});
         if field == "rules" {
             let process_rows: Vec<_> = rows

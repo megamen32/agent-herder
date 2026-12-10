@@ -38,6 +38,7 @@ impl OpenCodeSessionTime {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OpenCodeSession {
     pub address: SessionAddress,
+    pub title: Option<String>,
     pub parent_session_id: Option<String>,
     pub project_id: String,
     pub outcome: Option<String>,
@@ -71,6 +72,7 @@ struct SessionCursorWire {
 #[derive(Deserialize)]
 struct SessionWire {
     id: String,
+    title: Option<String>,
     #[serde(rename = "parentID")]
     parent_id: Option<String>,
     #[serde(rename = "projectID")]
@@ -642,6 +644,7 @@ impl OpenCodeSessionReader {
             ));
         }
         Ok(OpenCodeSession {
+            title: session.title,
             address: SessionAddress {
                 instance: self.connection.instance().clone(),
                 native_session_id: session.id,

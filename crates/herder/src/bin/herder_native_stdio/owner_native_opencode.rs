@@ -964,6 +964,16 @@ impl ApplicationPort for OwnerApp {
                             })?
                     })
                 },
+                |address| {
+                    let connection = self.interrupt.control.connection().clone();
+                    let address = address.clone();
+                    let session = thread_block_on(async move {
+                        OpenCodeSessionReader::new(connection)
+                            .get_session(&address, "herder-search-metadata")
+                            .await
+                    })?;
+                    Ok(json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
+                },
             ) {
                 return Some(result);
             }

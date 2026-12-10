@@ -1030,6 +1030,7 @@ impl ApplicationPort for OwnerApp {
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
                 },
+                |address| self.interrupt.create.native_control().read_snapshot_thread(address),
             ) {
                 return Some(result);
             }

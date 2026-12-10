@@ -574,6 +574,7 @@ for line in sys.stdin:
 fn duplicate_codex_links_are_ambiguous_over_stdio() {
     use std::io::{BufRead, BufReader, Write};
     let f = Fixture::new();
+    f.migrate_v4();
     let first = codex_fixture_profile(&f, "fake-thread");
     let mut second = first.clone();
     second["owner"]["instance"] = serde_json::json!("codex-test-two");
@@ -617,6 +618,13 @@ fn duplicate_codex_links_are_ambiguous_over_stdio() {
         );
         assert_eq!(created["result"]["resultType"], "task", "{created}");
     }
+    fs::create_dir_all(f.root.join("sessions")).unwrap();
+    fs::write(f.root.join("sessions/fixture.jsonl"), "{\"type\":\"session_meta\",\"payload\":{\"id\":\"fake-thread\"}}\n").unwrap();
+    let searched = call(
+        &mut input, &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"search_sessions","arguments":{"query":"ake-th"}}}),
+    );
+    assert_eq!(searched["result"]["structuredContent"]["total_hits"], 2, "{searched}");
     let result = call(
         &mut input,
         &mut out,
@@ -635,6 +643,7 @@ fn duplicate_codex_links_are_ambiguous_over_stdio() {
 fn codex_session_links_read_and_export_over_stdio() {
     use std::io::{BufRead, BufReader, Write};
     let f = Fixture::new();
+    f.migrate_v4();
     fs::write(
         &f.profile,
         codex_fixture_profile(&f, "fake-thread").to_string(),
@@ -688,6 +697,12 @@ fn codex_session_links_read_and_export_over_stdio() {
         .as_str()
         .unwrap_or_else(|| panic!("{exported}"));
     assert_eq!(fs::read_to_string(path).unwrap(), rollout);
+    let searched = call(
+        &mut input,
+        &mut out,
+        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"search_sessions","arguments":{"query":"ake-th"}}}),
+    );
+    assert_eq!(searched["result"]["structuredContent"]["total_hits"], 1, "{searched}");
     let foreign = call(
         &mut input,
         &mut out,

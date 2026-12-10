@@ -16,11 +16,12 @@
 //!   identifies the raw bytes. Native binary bytes remain exportable, not searchable.
 //! - `discover/projects`: native inventory restricted to projects observed in
 //!   authorized sessions; observed session cwd is the fallback, never config lists.
-//! Registry scan is bounded at 256, search results at 50; unsupported cursors are
-//! rejected and incomplete coverage is explicit. Provisioner owns v4 migration.
+//! Registry scan is bounded at 256; search and registered-list pages are bound
+//! to the visible snapshot. Message cursors remain unsupported here.
+//! Provisioner owns v4 migration and incomplete coverage is explicit.
 //! Errors carry code, message, expected, correction, effect. Parent owns wiring.
 use super::owner_policy::OwnerPolicy;
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
 use herder::{
     adapters::{ahap_opencode::AhapOpenCode, opencode::read::OpenCodeSessionReader},
     application::scoped_stop::{
@@ -136,6 +137,7 @@ pub(super) fn native_search(
     policy: &OwnerPolicy,
     workspace: &std::path::Path,
     read: impl Fn(&SessionAddress) -> Result<(Vec<u8>, &'static str), ReadError>,
+    metadata: impl Fn(&SessionAddress) -> Result<Value, ReadError>,
 ) -> Option<CallToolResult> {
     if !matches!(request, catalog::Request::Search(_)) {
         return None;
@@ -149,8 +151,21 @@ pub(super) fn native_search(
         workspace,
         &|method, params| {
             if method == "listSessions" {
-                return Ok(json!([]));
-            } // Registered workspace is authoritative.
+                let corpus = registered_corpus(identity, policy, &policy.instance)
+                    .map_err(|code| ReadError(code.into()))?;
+                let mut rows = Vec::new();
+                for (session, address) in corpus.sessions {
+                    if authorize(identity, policy, &policy.instance, &session).ok().as_ref() != Some(&address) {
+                        continue;
+                    }
+                    let row = metadata(&address)?;
+                    if row["id"] != address.native_session_id {
+                        return Err(ReadError("native metadata identity mismatch".into()));
+                    }
+                    rows.push(row);
+                }
+                return Ok(json!(rows));
+            }
             let id = params["id"]
                 .as_str()
                 .ok_or_else(|| ReadError("missing native id".into()))?;
@@ -401,12 +416,12 @@ pub(super) fn handle(
             project_ref.as_deref(),
             node_ref.as_deref(),
             instance_ref.as_deref(),
-            cursor.as_deref(),
+            None,
             scope.as_deref(),
             parent.as_deref(),
             CORPUS_LIMIT,
             |corpus| observe(corpus, native),
-        ),
+        ).and_then(|value| paginate_listing(value, identity, caller_session, instance, request, cursor.as_deref())),
         Request::Search(search) => {
             let (query, project_ref, cursor, rag) = match search {
                 Search::Search {
@@ -420,12 +435,11 @@ pub(super) fn handle(
             if query.trim().is_empty() || query.len() > 4096 {
                 return Err("invalid_query");
             }
-            // Offset-only cursors are not bound to an ACL/snapshot; do not accept them.
-            if cursor.is_some() {
-                return Err("unsupported_cursor");
-            }
             let corpus = registered_corpus(identity, policy, instance)?;
-            let observed = if project_ref.is_some() {
+            let version: i64 = read_store(policy)?.pragma_query_value(None, "user_version", |r| r.get(0))
+                .map_err(|_| "scope_unavailable")?;
+            if version != 4 { return Err("search_index_unavailable"); }
+            let observed = if project_ref.is_some() || rag.is_none() {
                 observe(&corpus, native)?
             } else {
                 BTreeMap::new()
@@ -521,6 +535,7 @@ pub(super) fn handle(
             let fresh_complete = !corpus.truncated
                 && failures.is_empty()
                 && refreshed == allowed.len()
+                && (rag.is_some() || allowed.iter().all(|address| observed.contains_key(&address.native_session_id)))
                 && !partial_snapshot;
             let literal;
             let fts = if rag.is_some() {
@@ -538,10 +553,16 @@ pub(super) fn handle(
                 NonZeroUsize::new(rag.and_then(|r| r.limit).unwrap_or(if rag.is_some() {
                     12
                 } else {
-                    PAGE_SIZE
+                    CORPUS_LIMIT
                 }))
                 .unwrap(),
             )
+            .or_else(|error| {
+                if rag.is_some() { return Err(error); }
+                let literal = format!("\"{}\"", query.replace('"', "\"\""));
+                index::search_page(&db, &literal, &allowed, fresh_complete, 0,
+                    NonZeroUsize::new(CORPUS_LIMIT).unwrap())
+            })
             .map_err(|_| "search_unavailable_or_invalid_query")?;
             let dated = rag.filter(|r| r.from.is_some() || r.to.is_some());
             let mut hits = Vec::new();
@@ -573,6 +594,54 @@ pub(super) fn handle(
                     hit.excerpt.clone()
                 };
                 hits.push(json!({"session_ref":reference.0,"excerpt":excerpt}));
+            }
+            if rag.is_none() {
+                let needle = query.to_lowercase();
+                for (reference, address) in &allowed_rows {
+                    if !allowed.contains(address) || hits.iter().any(|hit| hit["session_ref"] == reference.0) {
+                        continue;
+                    }
+                    let metadata = observed.get(&address.native_session_id);
+                    let matches = address.native_session_id.to_lowercase().contains(&needle)
+                        || metadata.is_some_and(|row| ["title", "name", "cwd"].iter().any(|field|
+                            row[*field].as_str().is_some_and(|value| value.to_lowercase().contains(&needle))));
+                    if matches {
+                        hits.push(json!({"session_ref":reference.0,"excerpt":"", "match":"metadata"}));
+                    }
+                }
+                let mut revisions = Vec::new();
+                for address in &allowed {
+                    let key = serde_json::to_string(address).map_err(|_| "scope_unavailable")?;
+                    let revision: Option<(String, bool)> = db.query_row(
+                        "SELECT snapshot_id, content_truncated FROM session_search_state WHERE session_ref=?1",
+                        [key], |row| Ok((row.get(0)?, row.get(1)?))
+                    ).optional().map_err(|_| "scope_unavailable")?;
+                    revisions.push(revision);
+                }
+                let allowed_metadata: Vec<_> = allowed.iter()
+                    .map(|address| observed.get(&address.native_session_id)).collect();
+                let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([
+                    &principal.id.0, instance, query, project_ref, &allowed, &hits,
+                    &revisions, &allowed_metadata, page.coverage, corpus.truncated
+                ]).to_string().as_bytes()));
+                let offset = if let Some(cursor) = cursor {
+                    if cursor.len() > 4096 { return Err("unsupported_cursor"); }
+                    let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| "unsupported_cursor")?;
+                    let (saved, offset): (String, usize) = serde_json::from_slice(&bytes).map_err(|_| "unsupported_cursor")?;
+                    if saved != snapshot || offset == 0 || offset >= hits.len() || offset % PAGE_SIZE != 0 {
+                        return Err("unsupported_cursor");
+                    }
+                    offset
+                } else { 0 };
+                let total = hits.len();
+                let end = offset.saturating_add(PAGE_SIZE).min(total);
+                let next = (end < total).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+                return Ok(json!({"hits":&hits[offset..end],"total_hits":total,"coverage":page.coverage,
+                    "complete":page.coverage==index::SearchCoverage::Complete && next.is_none(),
+                    "has_more":next.is_some(),"next_cursor":next,"source":"existing_session_search_index",
+                    "authorized_sessions":allowed.len(),"registry_truncated":corpus.truncated,
+                    "refresh":{"indexed":refreshed,"limit":REFRESH_LIMIT,"failures":failures},
+                    "limitations":["At most four authorized raw snapshots are refreshed; failed, truncated or remaining snapshots make coverage partial."]}));
             }
             let mut result = json!({"hits":hits,"total_hits":page.total_hits,"coverage":page.coverage,
                 "complete":page.coverage==index::SearchCoverage::Complete && page.next_offset.is_none(),
@@ -906,6 +975,39 @@ pub(super) struct Corpus {
     pub(super) sessions: Vec<(SessionRef, SessionAddress)>,
     truncated: bool,
 }
+fn paginate_listing(
+    mut value: Value,
+    identity: &ConnectionIdentity,
+    caller_session: Option<&DeliveryPeer>,
+    instance: &InstanceRef,
+    request: &catalog::Request,
+    cursor: Option<&str>,
+) -> ReadResult<Value> {
+    let Caller::Principal(principal) = identity.caller() else { return Err("unauthorized"); };
+    let catalog::Request::Sessions(mut scope) = request.clone() else { return Err("unsupported_cursor"); };
+    let catalog::Sessions::List { cursor: bound, .. } = &mut scope else { return Err("unsupported_cursor"); };
+    *bound = None;
+    let snapshot = URL_SAFE_NO_PAD.encode(Sha256::digest(json!([
+        principal.id.0, caller_session, instance, scope, &value
+    ]).to_string().as_bytes()));
+    let rows = value["sessions"].as_array().ok_or("invalid_source_response")?;
+    let offset = if let Some(cursor) = cursor {
+        if cursor.len() > 4096 { return Err("unsupported_cursor"); }
+        let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| "unsupported_cursor")?;
+        let (saved, offset): (String, usize) = serde_json::from_slice(&bytes).map_err(|_| "unsupported_cursor")?;
+        if saved != snapshot || offset == 0 || offset >= rows.len() || offset % PAGE_SIZE != 0 {
+            return Err("unsupported_cursor");
+        }
+        offset
+    } else { 0 };
+    let end = offset.saturating_add(PAGE_SIZE).min(rows.len());
+    let next = (end < rows.len()).then(|| URL_SAFE_NO_PAD.encode(json!([snapshot, end]).to_string()));
+    let page = rows[offset..end].to_vec();
+    value["sessions"] = json!(page);
+    if next.is_some() { value["complete"] = json!(false); }
+    value["next_cursor"] = json!(next);
+    Ok(value)
+}
 /// The native Codex list answers every registered row: a thread read costs a
 /// few milliseconds, so its bound is the registry, not a fixed page.
 const CODEX_CORPUS_LIMIT: usize = 2048;
@@ -1230,9 +1332,6 @@ pub(super) async fn native_opencode_registered_list(
         if !matches!(identity.caller(), Caller::Principal(p) if p.id == policy.principal) {
             return Err("unauthorized");
         }
-        if cursor.is_some() {
-            return Err("unsupported_cursor");
-        }
         if node_ref.as_ref().is_some_and(|value| value != &instance.node.0)
             || instance_ref.as_ref().is_some_and(|value| value != &instance.instance_id)
         {
@@ -1270,7 +1369,8 @@ pub(super) async fn native_opencode_registered_list(
             }
         }
         let corpus = Corpus {sessions: scope_select(caller_session, scope.as_deref(), policy, &corpus, &observed)?, truncated: corpus.truncated};
-        project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)
+        let value = project_registered_listing(identity, caller_session, policy, instance, project_ref.as_deref(), scope.is_some() || caller_session.is_some(), corpus, observed)?;
+        paginate_listing(value, identity, caller_session, instance, request, cursor.as_deref())
     }.await;
     Some(match result {
         Ok(value) => CallToolResult::structured(value),
@@ -1315,7 +1415,7 @@ pub(super) fn codex_registered_list(
         project_ref.as_deref(),
         node_ref.as_deref(),
         instance_ref.as_deref(),
-        cursor.as_deref(),
+        None,
         scope.as_deref(),
         parent.as_deref(),
         CODEX_CORPUS_LIMIT,
@@ -1415,7 +1515,10 @@ pub(super) fn codex_registered_list(
             if partial {
                 value["complete"] = json!(false);
             }
-            CallToolResult::structured(value)
+            match paginate_listing(value, identity, caller_session, &policy.instance, request, cursor.as_deref()) {
+                Ok(value) => CallToolResult::structured(value),
+                Err(code) => error(code),
+            }
         }
         Err(code) => error(code),
     })
@@ -2154,6 +2257,7 @@ mod tests {
                 cursor: None,
             }),
             |method, params| {
+                if method == "listSessions" { return Ok(json!([])); }
                 assert_eq!(method, "getRawTranscript");
                 assert_eq!(params["id"], "native-owned");
                 Ok(raw_text("needle public", false))
@@ -2165,11 +2269,101 @@ mod tests {
         assert!(!result.to_string().contains("forbiddensecret"));
     }
     #[test]
+    fn search_matches_authorized_metadata_substrings() {
+        let f = Fixture::new();
+        f.own();
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        f.index(&[]);
+        let result = payload(f.invoke(search("needletitle"), |method, _| match method {
+            "listSessions" => Ok(json!([
+                {"id":"native-owned", "name":"A NeedleTitle Example", "cwd":"/work"},
+                {"id":"native-foreign", "name":"NeedleTitle private"}
+            ])),
+            "getRawTranscript" => Ok(raw_text("unrelated", true)),
+            _ => panic!("unexpected native method {method}"),
+        }));
+        assert_eq!(result["total_hits"], 1, "{result}");
+        assert_eq!(result["hits"][0]["session_ref"], "owned");
+        assert!(!result.to_string().contains("foreign"));
+        for query in ["tive-own", "/wor"] {
+            let result = payload(f.invoke(search(query), |method, _| match method {
+                "listSessions" => Ok(json!([{"id":"native-owned", "cwd":"/work"}])),
+                "getRawTranscript" => Ok(raw_text("unrelated", true)),
+                _ => panic!("unexpected native method {method}"),
+            }));
+            assert_eq!(result["hits"][0]["session_ref"], "owned", "{query}: {result}");
+        }
+    }
+    #[test]
+    fn native_search_reads_only_registered_metadata() {
+        let f = Fixture::new();
+        f.own();
+        f.create("bob", "foreign", &f.policy.instance, "native-foreign");
+        f.index(&[]);
+        let result = payload(native_search(
+            &identity("alice"), &search("NeedleTitle"), &f.policy, &f.root,
+            |_| Ok((b"unrelated".to_vec(), "text")),
+            |address| {
+                assert_eq!(address.native_session_id, "native-owned");
+                Ok(json!({"id":"native-owned", "title":"NeedleTitle"}))
+            },
+        ).unwrap());
+        assert_eq!(result["hits"][0]["session_ref"], "owned", "{result}");
+    }
+    #[test]
+    fn search_cursor_rejects_changed_snapshot() {
+        let f = Fixture::new();
+        let addresses: Vec<_> = (0..51).map(|n|
+            f.create("alice", &format!("session-{n}"), &f.policy.instance, &format!("native-{n}"))
+        ).collect();
+        f.index(&addresses.iter().cloned().map(|a| (a, "needle")).collect::<Vec<_>>());
+        let native = |method: &str, _: Value| match method {
+            "listSessions" => Ok(json!([])),
+            "getRawTranscript" => Ok(raw_text("needle", true)),
+            _ => panic!("unexpected native method {method}"),
+        };
+        let first = payload(f.invoke(search("needle"), native));
+        let cursor = first["next_cursor"].as_str().expect("first page must carry a cursor");
+        let second = catalog::Request::Search(catalog::Search::Search {
+            query: "needle".into(), project_ref: None, cursor: Some(cursor.into()),
+        });
+        let second = payload(f.invoke(second, native));
+        assert_eq!(second["hits"].as_array().unwrap().len(), 1, "{second}");
+        assert_eq!(second["next_cursor"], Value::Null);
+        f.create("alice", "new-session", &f.policy.instance, "new-native");
+        let next = catalog::Request::Search(catalog::Search::Search {
+            query: "needle".into(), project_ref: None, cursor: Some(cursor.into()),
+        });
+        let changed = payload(f.invoke(next, native));
+        assert!(changed.get("code").is_some(), "changed snapshot must reject cursor: {changed}");
+    }
+    #[test]
+    fn listing_cursor_rejects_changed_snapshot() {
+        let f = Fixture::new();
+        for n in 0..51 {
+            f.create("alice", &format!("session-{n}"), &f.policy.instance, &format!("native-{n}"));
+        }
+        let native = |_: &str, _: Value| Ok(json!([]));
+        let first = payload(f.invoke(sessions(), native));
+        assert_eq!(first["sessions"].as_array().unwrap().len(), 50, "{first}");
+        let cursor = first["next_cursor"].as_str().expect("listing cursor");
+        let mut request = sessions();
+        if let catalog::Request::Sessions(catalog::Sessions::List { cursor: value, .. }) = &mut request {
+            *value = Some(cursor.into());
+        }
+        let second = payload(f.invoke(request.clone(), native));
+        assert_eq!(second["sessions"].as_array().unwrap().len(), 1, "{second}");
+        f.create("alice", "new-session", &f.policy.instance, "new-native");
+        let changed = payload(f.invoke(request, native));
+        assert!(changed.get("code").is_some(), "{changed}");
+    }
+    #[test]
     fn revoked_during_refresh_cannot_leak_cached_excerpt_or_count() {
         let f = Fixture::new();
         let own = f.own();
         f.index(&[(own, "revokedsecret cached private transcript")]);
         let result = payload(f.invoke(search("revokedsecret"), |method, params| {
+            if method == "listSessions" { return Ok(json!([])); }
             assert_eq!(method, "getRawTranscript");
             assert_eq!(params["id"], "native-owned");
             // Revocation occurs while the native read is in flight. Acquiring
@@ -2212,6 +2406,7 @@ mod tests {
         f.index(&[]);
         let calls = Cell::new(0);
         let result = payload(f.invoke(search("freshneedle"), |method, params| {
+            if method == "listSessions" { return Ok(json!([{"id":"native-owned"}])); }
             calls.set(calls.get() + 1);
             assert_eq!(method, "getRawTranscript");
             assert_eq!(params["id"], "native-owned");
@@ -2244,8 +2439,8 @@ mod tests {
         assert!(truncated);
         assert!(snapshot.starts_with("ahap-raw-sha256:"));
         drop(db);
-        let result = payload(f.invoke(search("exportneedle"), |_, _| {
-            Err(ReadError("offline".into()))
+        let result = payload(f.invoke(search("exportneedle"), |method, _| {
+            if method == "listSessions" { Ok(json!([])) } else { Err(ReadError("offline".into())) }
         }));
         assert_eq!(result["total_hits"], 1);
         assert_eq!(result["coverage"], "partial");

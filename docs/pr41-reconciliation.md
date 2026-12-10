@@ -15,8 +15,8 @@ candidate: it overlaps active browser work and is not the Rust owner path.
 | Codex target outside the Herder working directory | Existing Rust export reads the authorized owner's native rollout under its own storage and archives under the owner workspace; the native session's project directory need not be the archive directory. |
 | Codex storage escape protection | Existing rollout reader confines reads to `sessions` or `archived_sessions`, rejects symlinks with `O_NOFOLLOW`, checks the session metadata identity and refuses a changed snapshot. |
 | Full native transcript export and bounded response | Existing Rust export preserves native bytes and a manifest, returns a bounded digest, and only inlines within its size cap. This is not equivalent to the old raw/messages offset API. |
-| Message and inventory pagination | Not superseded: ordinary message cursors and search/list cursors are explicitly rejected; the native Codex message page can expose a cursor that the owner does not yet accept. Snapshot-bound search/inventory pagination remains separate work. |
-| Search by session title, ID or CWD with offset | Not superseded by transcript FTS: Rust `search` searches authorized indexed transcript content, not the old metadata substring query. |
+| Message and inventory pagination | Authorized search and registered listings use snapshot-bound cursors; changing the visible snapshot rejects continuation. Ordinary message cursors remain unsupported and native message cursors must not be passed through as snapshot-safe. |
+| Search by session title, ID or CWD with offset | Authorized metadata substring matches are combined with transcript FTS results; a cursor binds continuation to the caller, scope, visible metadata and indexed revisions. |
 | Remote export | Rust multi-owner export selects exactly one authorized registered owner or reports ambiguity. A file handle belongs to that owner; it is not a local file on another host. |
 | Server 100 alias and portable fleet test | Present on main in `coordination/notes.rs` and `tests/harness-mesh-fleet-direct.test.ts`. |
 | Conflict stage 3 scheduled delivery | Main retains the shared registration deadline and the corresponding tests. |
@@ -37,7 +37,7 @@ rollout. A two-owner stdio test verifies ambiguous native IDs are not selected.
 The storage regression tests a valid rollout, an outside path, a symlink and
 wrong embedded identity. `cargo check --bins` passes with the isolated target.
 
-This branch addresses link lookup, not the remaining snapshot-safe pagination
-and metadata-search gaps. It must go through the project's Workflow and an
+This branch addresses link lookup, metadata search and search/list pagination;
+native message pagination remains a separate limitation. It must go through the project's Workflow and an
 isolated dev-instance check before merge/deploy. No production service was
 changed as part of this recovery.
