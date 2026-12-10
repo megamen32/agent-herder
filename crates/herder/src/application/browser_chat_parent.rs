@@ -16,10 +16,11 @@
 //!   "token_file": "/home/herder/.config/herder/bezbrowser.token",
 //!   "stdio_command": null,
 //!   "routes": {
-//!     "session_01Abc": {
+//!     "telegram": {
+//!       "project": true,
 //!       "browser_id": "8aff552f-…",
 //!       "url_prefix": "https://claude.ai/code/project/chan_01…",
-//!       "composer_label": "Write your prompt to Claude"
+//!       "composer": "project"
 //!     }
 //!   }
 //! }
@@ -30,12 +31,15 @@
 //! `["node", ".../cli.mjs", "stdio", "--config", ".../server.json"]`), which
 //! authenticates itself, so Herder holds no browser credential at all.
 //!
-//! A route key is the claude.ai cloud session that asked for the callback;
-//! `"*"` serves every cloud session that has no route of its own. Sessions
-//! without a route keep the Claude CLI sender.
+//! A route key may be an exact claude.ai cloud session or a stable project
+//! name. For a project route, Herder finds an open project tab whose URL
+//! contains the calling session id, then caches session-to-project beside its
+//! dedicated tab state. It only inspects that tab: delivery still uses the
+//! inactive tab Herder created and remembered. `"*"` is the final fallback.
+//! Without a match or `"*"`, delivery fails instead of reaching another chat.
 use super::claude_web_parent::{ClaudeCliCloudSessionSender, CloudSessionSender};
 use super::completion::ParentSinkError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -59,9 +63,23 @@ const SHIFT: u8 = 8;
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatRoute {
+    /// Enable automatic session discovery for this named project route.
+    #[serde(default)]
+    pub project: bool,
     pub browser_id: String,
     pub url_prefix: String,
-    pub composer_label: String,
+    #[serde(default)]
+    pub composer: ComposerTarget,
+    #[serde(default)]
+    pub composer_label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposerTarget {
+    #[default]
+    Project,
+    Thread,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -148,7 +166,7 @@ pub fn parse_config(raw: &str) -> Result<BrowserChatConfig, String> {
     if let Some((key, _)) = config.routes.iter().find(|(key, route)| {
         key.is_empty()
             || route.browser_id.is_empty()
-            || route.composer_label.is_empty()
+            || route.composer_label.as_ref().is_some_and(String::is_empty)
             || !route.url_prefix.starts_with("https://")
     }) {
         return Err(format!("browser chat route {key:?} is incomplete"));
@@ -163,13 +181,78 @@ pub fn route_for<'a>(
     routes.get(session).or_else(|| routes.get(WILDCARD))
 }
 
-/// CSS selector of the composer the route names. claude.ai shows one composer
-/// per open pane, told apart by their aria-label.
+/// Resolve an exact session, a remembered project, or the one project whose
+/// open tab URL contains the session. `*` is deliberately the last fallback.
+pub fn project_route_for<'a>(
+    routes: &'a BTreeMap<String, ChatRoute>,
+    session: &str,
+    remembered: Option<&str>,
+    tabs: &BTreeMap<String, Value>,
+) -> Result<Option<(&'a str, &'a ChatRoute)>, &'static str> {
+    if let Some((key, route)) = routes.get_key_value(session) {
+        return Ok(Some((key, route)));
+    }
+    if let Some((key, route)) = remembered.and_then(|key| routes.get_key_value(key)) {
+        return Ok(Some((key, route)));
+    }
+    let matches = routes
+        .iter()
+        .filter(|(key, route)| key.as_str() != WILDCARD && route.project)
+        .filter(|(_, route)| {
+            tabs.get(&route.browser_id)
+                .and_then(|value| value["tabs"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|tab| tab["url"].as_str())
+                .any(|url| url.starts_with(&route.url_prefix) && url_has_session(url, session))
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Ok(routes
+            .get_key_value(WILDCARD)
+            .map(|(key, route)| (key.as_str(), route))),
+        [(key, route)] => Ok(Some((key.as_str(), *route))),
+        _ => Err("browser_chat_ambiguous_route"),
+    }
+}
+
+fn url_has_session(url: &str, session: &str) -> bool {
+    if !session
+        .strip_prefix("session_")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    {
+        return false;
+    }
+    let (path, query) = url
+        .split_once('?')
+        .map_or((url, ""), |(path, query)| (path, query));
+    path.split('/').any(|component| component == session)
+        || query.split('&').any(|pair| {
+            pair.split_once('=').is_some_and(|(key, value)| {
+                matches!(key, "session" | "sessionId" | "thread" | "threadId") && value == session
+            })
+        })
+}
+
+/// CSS selector of the composer the route names. An explicit label keeps old
+/// configs working; otherwise known claude.ai labels cover supported locales.
 pub fn composer_selector(route: &ChatRoute) -> String {
-    let label = route
-        .composer_label
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let labels: &[&str] = match route.composer_label.as_deref() {
+        Some(label) => return composer_label_selector(label),
+        None if route.composer == ComposerTarget::Thread => {
+            &["Reply to Claude", "Напишите ответ Claude"]
+        }
+        None => &["Write your prompt to Claude", "Напишите запрос для Claude"],
+    };
+    labels
+        .iter()
+        .map(|label| composer_label_selector(label))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn composer_label_selector(label: &str) -> String {
+    let label = label.replace('\\', "\\\\").replace('"', "\\\"");
     format!(r#"[data-testid="code-prompt-input"][aria-label="{label}"]"#)
 }
 
@@ -810,9 +893,123 @@ fn remember_tab(path: &Path, key: String, tab: Option<u64>) {
     });
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RouteBinding {
+    route: String,
+    browser_id: String,
+    url_prefix: String,
+}
+
+fn read_route_memory(path: &Path) -> BTreeMap<String, RouteBinding> {
+    std::fs::read_to_string(route_memory_path(path))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn remembered_route(path: &Path, session: &str) -> Option<RouteBinding> {
+    read_route_memory(path).get(session).cloned()
+}
+
+fn remember_route(path: &Path, session: &str, key: &str, route: &ChatRoute) {
+    let path = route_memory_path(path);
+    let Ok(Some(_guard)) = crate::process::storage::lock(&tab_memory_lock_path(&path), true) else {
+        eprintln!(
+            "herder: browser chat route memory {} not locked",
+            path.display()
+        );
+        return;
+    };
+    let mut memory = read_route_memory_from(&path);
+    memory.insert(
+        session.to_owned(),
+        RouteBinding {
+            route: key.to_owned(),
+            browser_id: route.browser_id.clone(),
+            url_prefix: route.url_prefix.clone(),
+        },
+    );
+    let staged = path.with_extension(format!(
+        "routes.{}.{}.tmp",
+        std::process::id(),
+        TAB_WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    if serde_json::to_vec(&memory)
+        .ok()
+        .and_then(|bytes| std::fs::write(&staged, bytes).ok())
+        .and_then(|()| std::fs::rename(&staged, &path).ok())
+        .is_none()
+    {
+        eprintln!(
+            "herder: browser chat route memory {} not saved",
+            path.display()
+        );
+    }
+}
+
+fn read_route_memory_from(path: &Path) -> BTreeMap<String, RouteBinding> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn route_memory_path(path: &Path) -> PathBuf {
+    let mut routes = path.as_os_str().to_owned();
+    routes.push(".routes.json");
+    routes.into()
+}
+
 impl<M: BrowserMcp> BrowserChatSender<M> {
-    pub fn serves(&self, session: &str) -> bool {
-        route_for(&self.routes, session).is_some()
+    pub fn serves(&self, _session: &str) -> bool {
+        !self.routes.is_empty()
+    }
+
+    fn resolve_route(&self, session: &str) -> Result<(&str, &ChatRoute), ParentSinkError> {
+        if let Some(route) = self.routes.get_key_value(session) {
+            return Ok((route.0.as_str(), route.1));
+        }
+        let remembered = self
+            .tab_file
+            .as_deref()
+            .and_then(|path| remembered_route(path, session));
+        if let Some(binding) = &remembered
+            && let Some((key, route)) = self.routes.get_key_value(&binding.route)
+            && route.project
+            && route.browser_id == binding.browser_id
+            && route.url_prefix == binding.url_prefix
+        {
+            return Ok((key.as_str(), route));
+        }
+        let mut tabs = BTreeMap::new();
+        for route in self
+            .routes
+            .iter()
+            .filter(|(key, route)| key.as_str() != WILDCARD && route.project)
+            .map(|(_, route)| route)
+        {
+            if !tabs.contains_key(&route.browser_id) {
+                tabs.insert(
+                    route.browser_id.clone(),
+                    self.mcp
+                        .call(
+                            "browser_tabs",
+                            json!({"action": "list", "browserId": route.browser_id}),
+                        )
+                        .map_err(before_send)?,
+                );
+            }
+        }
+        let resolved = project_route_for(&self.routes, session, None, &tabs)
+            .map_err(ParentSinkError::unknown)
+            .and_then(|route| route.ok_or(ParentSinkError::unknown("browser_chat_no_route")))
+            .map_err(before_send)?;
+        if resolved.0 != WILDCARD
+            && let Some(path) = &self.tab_file
+        {
+            remember_route(path, session, resolved.0, resolved.1);
+        }
+        Ok(resolved)
     }
 }
 
@@ -823,8 +1020,7 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
         message: &str,
         _input_id: &str,
     ) -> Result<Value, ParentSinkError> {
-        let route = route_for(&self.routes, session)
-            .ok_or(ParentSinkError::unknown("browser_chat_no_route"))?;
+        let (_, route) = self.resolve_route(session)?;
         let key = tab_key(route);
         let remembered = self
             .tab_file
@@ -903,9 +1099,11 @@ mod tests {
 
     fn route() -> ChatRoute {
         ChatRoute {
+            project: false,
             browser_id: "browser".into(),
             url_prefix: "https://claude.ai/code/project/chan_1".into(),
-            composer_label: "Write your prompt to Claude".into(),
+            composer: ComposerTarget::Project,
+            composer_label: Some("Write your prompt to Claude".into()),
         }
     }
 
@@ -915,6 +1113,7 @@ mod tests {
             {"browser_id":"b","url_prefix":"https://claude.ai/x","composer_label":"L"}}}"#;
         let config = parse_config(ok).unwrap();
         assert_eq!(config.client_id, "herder-callback");
+        assert_eq!(config.routes["*"].composer, ComposerTarget::Project);
         assert!(parse_config(&ok.replace("https://claude", "http://claude")).is_err());
         assert!(parse_config(r#"{"endpoint":"e","token_file":"/t","routes":{}}"#).is_err());
         assert!(parse_config(&ok.replace("\"L\"", "\"L\",\"extra\":1")).is_err());
@@ -937,7 +1136,7 @@ mod tests {
     #[test]
     fn a_session_route_wins_over_the_wildcard() {
         let other = ChatRoute {
-            composer_label: "other".into(),
+            composer_label: Some("other".into()),
             ..route()
         };
         let routes = BTreeMap::from([
@@ -950,15 +1149,157 @@ mod tests {
     }
 
     #[test]
+    fn project_route_is_discovered_from_the_session_tab_before_wildcard() {
+        let tg = ChatRoute {
+            project: true,
+            url_prefix: "https://claude.ai/code/project/tg".into(),
+            ..route()
+        };
+        let routes = BTreeMap::from([
+            ("*".to_owned(), route()),
+            ("telegram".to_owned(), tg.clone()),
+        ]);
+        let tabs = BTreeMap::from([(
+            "browser".to_owned(),
+            json!({"tabs":[{"url":"https://claude.ai/code/project/tg/chat/session_telegram"}]}),
+        )]);
+        assert_eq!(
+            project_route_for(&routes, "session_telegram", None, &tabs).unwrap(),
+            Some(("telegram", &tg))
+        );
+        assert_eq!(
+            project_route_for(&routes, "session_unknown", None, &tabs).unwrap(),
+            Some(("*", &route()))
+        );
+    }
+
+    #[test]
+    fn cached_project_route_works_without_open_discovery_tab() {
+        let routes = BTreeMap::from([("telegram".to_owned(), route())]);
+        assert_eq!(
+            project_route_for(
+                &routes,
+                "session_telegram",
+                Some("telegram"),
+                &BTreeMap::new()
+            )
+            .unwrap(),
+            Some(("telegram", &route()))
+        );
+    }
+
+    #[test]
+    fn ambiguous_project_tabs_fail_instead_of_using_the_wildcard() {
+        let project = ChatRoute {
+            project: true,
+            ..route()
+        };
+        let routes = BTreeMap::from([
+            ("*".to_owned(), route()),
+            ("one".to_owned(), project.clone()),
+            ("two".to_owned(), project),
+        ]);
+        let tabs = BTreeMap::from([(
+            "browser".to_owned(),
+            json!({"tabs":[{"url":"https://claude.ai/code/project/chan_1/chat/session_x"}]}),
+        )]);
+        assert_eq!(
+            project_route_for(&routes, "session_x", None, &tabs),
+            Err("browser_chat_ambiguous_route")
+        );
+    }
+
+    #[test]
+    fn exact_session_routes_are_not_discovery_candidates() {
+        let routes = BTreeMap::from([("session_exact".to_owned(), route())]);
+        let tabs = BTreeMap::from([(
+            "browser".to_owned(),
+            json!({"tabs":[{"url":"https://claude.ai/code/project/chan_1/chat/session_other"}]}),
+        )]);
+        assert_eq!(
+            project_route_for(&routes, "session_other", None, &tabs).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn discovery_matches_a_complete_valid_session_url_component() {
+        assert!(url_has_session(
+            "https://claude.ai/code/project/p/chat/session_01AbC",
+            "session_01AbC"
+        ));
+        assert!(!url_has_session(
+            "https://claude.ai/code/project/p/chat/session_01AbC-more",
+            "session_01AbC"
+        ));
+        assert!(!url_has_session(
+            "https://claude.ai/code/project/p?note=session_01AbC-more",
+            "session_01AbC"
+        ));
+        assert!(!url_has_session(
+            "https://claude.ai/code/project/p/chat/not-a-session",
+            "not-a-session"
+        ));
+    }
+
+    #[test]
+    fn wildcard_is_never_a_discovery_candidate_even_if_misconfigured() {
+        let wildcard = ChatRoute {
+            project: true,
+            ..route()
+        };
+        let routes = BTreeMap::from([("*".to_owned(), wildcard.clone())]);
+        let tabs = BTreeMap::from([(
+            "browser".to_owned(),
+            json!({"tabs":[{"url":"https://claude.ai/code/project/chan_1/chat/session_x"}]}),
+        )]);
+        assert_eq!(
+            project_route_for(&routes, "session_x", None, &tabs).unwrap(),
+            Some(("*", &wildcard))
+        );
+    }
+
+    #[test]
     fn selector_quotes_the_label() {
         let tricky = ChatRoute {
-            composer_label: r#"a"b\c"#.into(),
+            composer_label: Some(r#"a"b\c"#.into()),
             ..route()
         };
         assert_eq!(
             composer_selector(&tricky),
             r#"[data-testid="code-prompt-input"][aria-label="a\"b\\c"]"#
         );
+    }
+
+    #[test]
+    fn selector_uses_localized_labels_for_the_composer_target() {
+        let project = ChatRoute {
+            composer_label: None,
+            ..route()
+        };
+        assert_eq!(
+            composer_selector(&project),
+            r#"[data-testid="code-prompt-input"][aria-label="Write your prompt to Claude"],[data-testid="code-prompt-input"][aria-label="Напишите запрос для Claude"]"#
+        );
+
+        let thread = ChatRoute {
+            composer: ComposerTarget::Thread,
+            ..project
+        };
+        assert_eq!(
+            composer_selector(&thread),
+            r#"[data-testid="code-prompt-input"][aria-label="Reply to Claude"],[data-testid="code-prompt-input"][aria-label="Напишите ответ Claude"]"#
+        );
+    }
+
+    #[test]
+    fn config_parses_thread_composer_without_a_label() {
+        let raw = r#"{"endpoint":"https://b/mcp","token_file":"/t","routes":{"*":
+            {"browser_id":"b","url_prefix":"https://claude.ai/x","composer":"thread"}}}"#;
+        let config = parse_config(raw).unwrap();
+        assert_eq!(config.routes["*"].composer, ComposerTarget::Thread);
+        assert_eq!(config.routes["*"].composer_label, None);
+        assert!(parse_config(&raw.replace("thread", "sidebar")).is_err());
     }
 
     #[test]
@@ -992,6 +1333,54 @@ mod tests {
             tab_key(&route()),
             "browser https://claude.ai/code/project/chan_1"
         );
+    }
+
+    #[test]
+    fn project_bindings_use_a_rollback_safe_sidecar() {
+        let dir = std::env::temp_dir().join(format!("herder-route-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tabs = dir.join("tabs.json");
+        std::fs::write(&tabs, r#"{"project":7}"#).unwrap();
+        remember_route(&tabs, "session_tg", "telegram", &route());
+        assert_eq!(
+            remembered_route(&tabs, "session_tg").map(|binding| binding.route),
+            Some("telegram".into())
+        );
+        assert_eq!(
+            read_tab_memory(&tabs),
+            BTreeMap::from([("project".into(), 7)])
+        );
+        assert_eq!(route_memory_path(&tabs), dir.join("tabs.json.routes.json"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_binding_does_not_survive_a_route_destination_change() {
+        let dir = std::env::temp_dir().join(format!("herder-route-change-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tabs = dir.join("tabs.json");
+        let old = ChatRoute {
+            project: true,
+            browser_id: "old-browser".into(),
+            ..route()
+        };
+        remember_route(&tabs, "session_tg", "telegram", &old);
+        let sender = BrowserChatSender {
+            mcp: Fake::new(vec![""]),
+            routes: BTreeMap::from([(
+                "telegram".to_owned(),
+                ChatRoute {
+                    project: true,
+                    ..route()
+                },
+            )]),
+            tab_file: Some(tabs),
+        };
+        assert_eq!(
+            sender.resolve_route("session_tg").unwrap_err().code,
+            "cloud_sender_unreachable"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1424,18 +1813,37 @@ mod tests {
     }
 
     #[test]
-    fn unrouted_sessions_fall_through_to_the_cli() {
+    fn unrouted_sessions_fail_loudly_instead_of_falling_through() {
         let sender = BrowserChatSender {
             mcp: Fake::new(vec![""]),
             routes: BTreeMap::from([("session_a".to_owned(), route())]),
             tab_file: None,
         };
         assert!(sender.serves("session_a"));
-        assert!(!sender.serves("session_b"));
-        assert_eq!(
-            sender.send_message("session_b", "m", "k").unwrap_err().code,
-            "browser_chat_no_route"
-        );
+        assert!(sender.serves("session_b"));
+        let error = sender.send_message("session_b", "m", "k").unwrap_err();
+        assert_eq!(error.code, "cloud_sender_unreachable");
+        assert!(error.message.contains("browser_chat_no_route"));
+    }
+
+    #[test]
+    fn discovery_failure_is_retryable_before_send() {
+        let mut fake = Fake::new(vec![""]);
+        fake.fail = Some("browser_tabs");
+        let sender = BrowserChatSender {
+            mcp: fake,
+            routes: BTreeMap::from([(
+                "telegram".to_owned(),
+                ChatRoute {
+                    project: true,
+                    ..route()
+                },
+            )]),
+            tab_file: None,
+        };
+        let error = sender.send_message("session_tg", "m", "k").unwrap_err();
+        assert_eq!(error.code, "cloud_sender_unreachable");
+        assert!(error.message.contains("before send"));
     }
 
     #[test]
@@ -1554,7 +1962,8 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{")
                 .unwrap();
         });
-        let token = std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
+        let token =
+            std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
         std::fs::write(&token, "secret-token-value").unwrap();
         let client = HttpBrowserMcp {
             endpoint: format!("http://127.0.0.1:{port}/mcp"),

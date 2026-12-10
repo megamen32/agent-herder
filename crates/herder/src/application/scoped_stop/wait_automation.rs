@@ -1232,7 +1232,7 @@ impl WaitAutomationApplication {
                     state.completed_at = Some(utc_millis(now_ms()?)?);
                 }
                 Ok(Err(error)) => {
-                    state.phase = "delivery_unknown".into();
+                    state.phase = cloud_failure_phase(&error).into();
                     state.detail = Some(error.code.into());
                 }
                 Err(_) => {
@@ -1628,6 +1628,36 @@ impl WaitAutomationApplication {
         Ok(blocked)
     }
 }
+
+fn cloud_failure_phase(error: &crate::application::completion::ParentSinkError) -> &'static str {
+    if error.code == "cloud_sender_unreachable" {
+        "armed"
+    } else {
+        "delivery_unknown"
+    }
+}
+
+#[cfg(test)]
+mod cloud_failure_tests {
+    use super::*;
+
+    #[test]
+    fn confirmed_pre_send_failure_rearms_but_unknown_send_does_not() {
+        assert_eq!(
+            cloud_failure_phase(&crate::application::completion::ParentSinkError::unknown(
+                "cloud_sender_unreachable"
+            )),
+            "armed"
+        );
+        assert_eq!(
+            cloud_failure_phase(&crate::application::completion::ParentSinkError::unknown(
+                "browser_chat_send_unconfirmed"
+            )),
+            "delivery_unknown"
+        );
+    }
+}
+
 impl AutomationTick for WaitAutomationApplication {
     fn tick<'a>(
         &'a self,
