@@ -1,4 +1,4 @@
-async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail, refuse}) {
+async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail, refuse, observeSend}) {
   const {id, text} = request;
   const reject = cause => refuse('chatgpt_' + request.op + '_' + cause);
   const preflight = cause => fail('preflight', 'chatgpt_' + request.op + '_' + cause);
@@ -241,13 +241,23 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (!await ensureChatMode(target === null)) preflight('mode_unavailable');
     if (recovery && !await recoveryMatches()) preflight('recovery_mismatch');
     const users = id === null ? [] : await userTail(id);
-    const before = id === null ? await inventory() : null;
+    const networkProof = id === null && request.firstSendProof === 'network' && !recovery;
+    const before = id === null && !networkProof ? await inventory() : null;
     if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor)) preflight('state_changed');
     if (id === null && !globalThis.navigation) preflight('navigation_unavailable');
     globalThis[witnessKey]?.navigation?.abort();
     globalThis[witnessKey]?.listeners?.abort();
-    globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
+    globalThis[witnessKey]?.network?.stop();
+    const preparedWitness = globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
       known: before && new Set(before.rows.keys()), complete: before?.complete, route: null};
+    if (networkProof) {
+      preparedWitness.network = observeSend?.(request, preparedWitness, validId, () =>
+        globalThis[witnessKey] === preparedWitness && !preparedWitness.interrupted);
+      if (!preparedWitness.network) {
+        if (globalThis[witnessKey] === preparedWitness) delete globalThis[witnessKey];
+        preflight('state_changed');
+      }
+    }
     return users.map(user => user.id);
   }
   const witness = globalThis[witnessKey];
@@ -261,6 +271,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (!cdpInserted && !empty(editor)) return reject('draft_not_empty');
     if (!clean(form)) return reject('attachments_pending');
     const attachments = request.attachments ?? [];
+    if (witness.network && attachments.length) return reject('attachments_changed');
     const batch = attachments.length ? prepareFiles(form, attachments) : null;
     if (attachments.length && !batch) return reject('picker_unavailable');
     witness.started = true;
@@ -352,6 +363,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
         }
       }, {signal: navigation.signal});
     }
+    if (witness.network && !witness.network.start()) return reject('state_changed');
     witness.clicked = Date.now();
     witness.editor = null;
     witness.listeners.abort();
@@ -360,6 +372,14 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return true;
   }
   if (request.op === 'witness') {
+    if (witness?.network) {
+      const observed = witness.network.snapshot();
+      if (!witness.clicked || witness.ticket !== request.ticket || witness.target !== id ||
+          witness.scope !== request.scope || witness.interrupted || id !== null ||
+          observed.state !== 'accepted' || !exact(observed.id) ||
+          (witness.route !== null && witness.route !== observed.id)) return null;
+      return {route: observed.id};
+    }
     const route = witness?.route ?? visibleRoute();
     if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
         witness.interrupted || id !== null || !route || !witness.complete ||
@@ -374,6 +394,19 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     fail('preflight');
   }
   try {
+    if (witness.network) {
+      const observed = witness.network.snapshot();
+      if (observed.state === 'unknown') fail('preflight');
+      if (observed.state !== 'accepted') return {id: null, messageId: null};
+      if (exact(null) || localRoute(location.pathname)) return {id: null, messageId: null};
+      const bound = () => exact(observed.id) && globalThis[witnessKey] === witness &&
+        !witness.interrupted && (!request.observedId || request.observedId === observed.id) &&
+        (witness.route === null || witness.route === observed.id) &&
+        witness.network.snapshot().state === 'accepted';
+      if (!bound() || !await sameAccount() || !bound() || !witness.network.seal()) fail('preflight');
+      witness.confirmed = true;
+      return {id: observed.id, messageId: observed.messageId};
+    }
     if (id === null && !request.observedId && (exact(null) || localRoute(location.pathname))) return {id: null, messageId: null};
     const target = id ?? location.pathname.slice(3);
     const bound = () => validId(target) && exact(target) &&
@@ -417,6 +450,9 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     }
     return {id: target, messageId: after[0]?.id ?? null};
   } finally {
-    if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
+    if (witness.confirmed || witness.interrupted) {
+      witness.navigation?.abort();
+      witness.network?.stop();
+    }
   }
 }

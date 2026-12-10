@@ -16,6 +16,7 @@ use crate::adapters::browser::{
 const NATIVE: &str = include_str!("native.js");
 const READ: &str = include_str!("read.js");
 const COMPOSER: &str = include_str!("composer.js");
+const NETWORK: &str = include_str!("network.js");
 const CANCEL: &str = include_str!("cancel.js");
 const DOWNLOAD: &str = include_str!("download.js");
 const ORIGIN: &str = "https://chatgpt.com";
@@ -60,7 +61,13 @@ impl ChatGptReader {
         if op == "click" && self.cdp.is_bezbrowser() {
             args["cdpClick"] = json!(true);
         }
-        let expression = || format!("/* herder.chatgpt.{op} */\n({NATIVE})({operation},\n{args})");
+        let observer = if op == "baseline" && args["firstSendProof"] == "network" {
+            NETWORK
+        } else {
+            "null"
+        };
+        let expression =
+            || format!("/* herder.chatgpt.{op} */\n({NATIVE})({operation},\n{args},({observer}))");
         let mut result = self
             .cdp
             .site(op, args.clone(), expression)
@@ -417,8 +424,13 @@ impl ChatGptReader {
         // Independent readers can share a Chrome target. Bind all stages to
         // this invocation, including two submissions with identical content.
         let ticket = RandomState::new().hash_one(()).to_string();
-        let args =
+        let mut args =
             json!({"id": conversation_id, "text": text, "ticket": ticket, "recovery": recovery});
+        // The bezbrowser first-send strategy observes the site's own POST.
+        // Other transports and attachments retain the inventory proof.
+        if conversation_id.is_none() && attachments.is_empty() && self.cdp.is_bezbrowser() {
+            args["firstSendProof"] = json!("network");
+        }
         let value = self
             .native("baseline", args.clone())
             .await
