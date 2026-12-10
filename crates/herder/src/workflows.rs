@@ -181,6 +181,12 @@ pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String])
                 .is_some_and(|path| path.starts_with(&format!("{name}#")))
         })
     };
+    let rerun_revision = journal
+        .iter()
+        .filter(|(key, _)| rerun_step(key))
+        .map(|(_, value)| value.revision())
+        .filter(|revision| *revision > 0)
+        .min();
     let completed_steps: Vec<&str> = journal
         .iter()
         .filter(|(key, value)| key.starts_with("step:") && !key.contains('/') && value.is_ok())
@@ -192,6 +198,7 @@ pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String])
             .iter()
             .filter(|(key, value)| {
                 value.is_ok()
+                    && rerun_revision.is_none_or(|revision| value.revision() < revision)
                     && (completed_steps.contains(&key.as_str())
                         || completed_steps.iter().any(|step| {
                             key.strip_prefix(*step)
@@ -211,11 +218,11 @@ pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String])
     let legacy_error_position = error_revisions
         .is_empty()
         .then(|| {
-            journal.iter().find_map(|(key, value)| {
-                matches!(value, JournalValue::Err { .. })
-                    .then(|| key.split(':').next()?.parse::<u64>().ok())
-                    .flatten()
-            })
+            journal
+                .iter()
+                .filter(|(_, value)| matches!(value, JournalValue::Err { .. }))
+                .filter_map(|(key, _)| key.split(':').next()?.parse::<u64>().ok())
+                .min()
         })
         .flatten();
     journal
@@ -223,6 +230,7 @@ pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String])
         .filter(|(key, value)| {
             value.is_ok()
                 && !rerun_step(key)
+                && rerun_revision.is_none_or(|revision| value.revision() < revision)
                 && !error_revisions
                     .iter()
                     .any(|rev| value.issued_revision() >= *rev)
@@ -1993,14 +2001,9 @@ impl WorkflowApplication {
             .map_err(|_| "workflow_store_unavailable")?
             .ok_or("workflow_run_not_found")?;
         let artifact = job
-            .result
+            .metadata
             .as_ref()
-            .and_then(|result| result["artifacts"].get(id))
-            .or_else(|| {
-                job.metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata["artifacts"].get(id))
-            })
+            .and_then(|metadata| metadata["artifacts"].get(id))
             .ok_or("workflow_artifact_not_found")?;
         let content = artifact["content"]
             .as_str()
@@ -2008,6 +2011,11 @@ impl WorkflowApplication {
             .or_else(|| {
                 artifact["path"]
                     .as_str()
+                    .and_then(|path| {
+                        let run_directory = self.run_directory.join(run_id).canonicalize().ok()?;
+                        let path = Path::new(path).canonicalize().ok()?;
+                        path.starts_with(run_directory).then_some(path)
+                    })
                     .and_then(|path| fs::read_to_string(path).ok())
             })
             .ok_or("workflow_artifact_unavailable")?;
@@ -6768,8 +6776,10 @@ mod tests {
     fn legacy_resume_drops_first_error_and_higher_positions() {
         let journal = Journal::from([
             ("0:mcp".into(), revised_ok(json!(0), 0, 0)),
-            ("1:mcp".into(), revised_err("old", 0, 0)),
-            ("2:mcp".into(), revised_ok(json!(2), 0, 0)),
+            ("2:mcp".into(), revised_err("old", 0, 0)),
+            ("3:mcp".into(), revised_ok(json!(3), 0, 0)),
+            ("9:mcp".into(), revised_ok(json!(9), 0, 0)),
+            ("10:mcp".into(), revised_err("later", 0, 0)),
         ]);
         assert_eq!(
             resume_journal(&journal, false, &[])
@@ -6778,6 +6788,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["0:mcp"]
         );
+    }
+
+    #[test]
+    fn rerun_completed_step_dispatches_it_and_completed_downstream_steps_again() {
+        let source = r#"async function main() {
+            const a = await step("a", async s => s.ask("a"));
+            const b = await step("b", { deps: { a } }, async s => s.ask("b"));
+            return step("c", { deps: { b } }, async s => s.ask("c"));
+        }"#;
+        let mut journal = Journal::new();
+        for answer in [
+            json!("A"),
+            json!("A"),
+            json!("B"),
+            json!("B"),
+            json!("C"),
+            json!("C"),
+        ] {
+            let StepResult::Suspended(calls) = run_step(source, &journal, &Value::Null) else {
+                panic!("step must dispatch before completion")
+            };
+            add(&mut journal, &calls[0].key, answer);
+        }
+        assert!(matches!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(_)
+        ));
+
+        let mut resumed = resume_journal(&journal, false, &["b".into()]);
+        let StepResult::Suspended(b) = run_step(source, &resumed, &Value::Null) else {
+            panic!("b must dispatch again")
+        };
+        assert!(b[0].key.starts_with("step:b#1@"));
+        add(&mut resumed, &b[0].key, json!("B2"));
+        let StepResult::Suspended(b_done) = run_step(source, &resumed, &Value::Null) else {
+            panic!("b completion must be journaled again")
+        };
+        add(&mut resumed, &b_done[0].key, json!("B2"));
+        let StepResult::Suspended(c) = run_step(source, &resumed, &Value::Null) else {
+            panic!("c must dispatch again")
+        };
+        assert!(c[0].key.starts_with("step:c#1@"));
     }
 
     #[test]
@@ -7018,6 +7070,38 @@ mod tests {
         assert_eq!(
             fetched["artifact"]["content"].as_str().unwrap().len(),
             WorkflowApplication::INLINE_ARTIFACT_BYTES + 1
+        );
+    }
+
+    #[test]
+    fn workflow_artifact_rejects_forged_result_and_outside_spill_paths() {
+        let directory = tempfile::tempdir().unwrap();
+        let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "forged-artifact", None)
+            .unwrap();
+        let outside = directory.path().join("outside.md");
+        fs::write(&outside, "secret").unwrap();
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.result = Some(json!({"artifacts":{"forged":{"path":outside}}}));
+            })
+            .unwrap();
+        assert_eq!(
+            application.artifact_content(&job.id, "forged"),
+            Err("workflow_artifact_not_found")
+        );
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.metadata = Some(json!({"artifacts":{"forged":{"path":outside}}}));
+            })
+            .unwrap();
+        assert_eq!(
+            application.artifact_content(&job.id, "forged"),
+            Err("workflow_artifact_unavailable")
         );
     }
 
