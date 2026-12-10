@@ -11,7 +11,8 @@ test('emits once for an observed completed turn, never for a loaded old answer',
   let timers = [];
   const flush = () => { const pending = timers; timers = []; pending.forEach(fn => fn()); };
   const events = [];
-  const message = {getAttribute: () => 'assistant-1'};
+  let messageId = 'old-answer';
+  const message = {getAttribute: () => messageId};
   const document = {documentElement: {}, querySelectorAll: selector =>
     selector === 'button' ? (busy ? [{getAttribute: name => name === 'data-testid' ? 'stop-button' : null}] : []) : [message]};
   runInNewContext(source, {document, location: {pathname: '/c/conversation-1'},
@@ -23,6 +24,7 @@ test('emits once for an observed completed turn, never for a loaded old answer',
   assert.equal(events.length, 0);
   busy = true;
   callback();
+  messageId = 'assistant-1';
   busy = false;
   callback();
   busy = true;
