@@ -1654,6 +1654,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &[],
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -1672,6 +1673,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -1694,11 +1696,27 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &wrong,
             &control,
+            None,
             request()
         )
         .await,
         Err(TargetError::SnapshotMismatch)
     );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        deliver_scoped(
+            &f.authority(),
+            &target.instance,
+            &identity(),
+            &grants(),
+            &reader,
+            &control,
+            Some("different-turn"),
+            request()
+        )
+        .await,
+        Err(TargetError::Decision(_))
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     let first_delivery = deliver_scoped(
         &f.authority(),
@@ -1707,6 +1725,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
         &grants(),
         &reader,
         &control,
+        None,
         request(),
     )
     .await;
@@ -1722,6 +1741,7 @@ async fn delivery_requires_authority_exact_instance_and_snapshot_before_fake_sub
             &grants(),
             &reader,
             &control,
+            None,
             request()
         )
         .await,
@@ -2916,7 +2936,7 @@ async fn create_prompt_success_and_unknown_create_are_never_replayed() {
             assert_eq!(second, CreatePromptOutcome::CreateUnknown);
         } else {
             assert!(
-                matches!(second,CreatePromptOutcome::Admitted{ref session,ref receipt} if session.0=="issued" && receipt.native_id=="turn-created"),
+                matches!(second,CreatePromptOutcome::Admitted{ref session,ref receipt,..} if session.0=="issued" && receipt.native_id=="turn-created"),
                 "exact prior receipt must be recovered: {second:?}"
             );
         }
@@ -3636,6 +3656,13 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
         let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"spoofed"});
         let call = |id, msg: &str| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":msg,"mode":"start","request_key":"key"}}});
         let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
+        if outcome == "confirmed" {
+            let negotiated=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"queue","request_key":"negotiated-key"}}})).await;
+            assert_eq!(
+                negotiated["result"]["resultType"], "task",
+                "a successful delivery must not become an idempotency conflict: {negotiated}"
+            );
+        }
         let unsupported=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"deliver_message","arguments":{"session_ref":"issued","message":"message","mode":"start","request_key":"key"}}})).await;
         assert!(unsupported.get("error").is_none(), "{unsupported}");
         assert_eq!(
@@ -3649,7 +3676,8 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
             "unknown" => assert_eq!(ordinary["effect"], "unknown"),
             _ => assert_eq!(ordinary["outcome"], "confirmed"),
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let expected_calls = if outcome == "confirmed" { 2 } else { 1 };
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         let first = request(&mut w, &mut lines, call(1, "message")).await;
         assert_eq!(first["result"]["resultType"], "task", "{first}");
         let task_id = first["result"]["taskId"].as_str().unwrap().to_owned();
@@ -3688,7 +3716,7 @@ async fn scoped_delivery_application_wire_dedup_tasks_and_readback() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
         drop(w);
         drop(lines);
         job.await.unwrap();
@@ -3728,8 +3756,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             options: &herder::application::scoped_stop::CodexCreateOptions,
         ) -> Result<SessionAddress, SubmitError> {
             assert_eq!(options.cwd.as_deref(), Some("/work/approved-by-owner"));
-            assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
-            assert_eq!(options.service_tier.as_deref(), Some("normal"));
+            assert_eq!(options.reasoning_effort, None);
+            assert_eq!(options.service_tier, None);
             self.create_root_bounded(key, prompt)
         }
         fn create_root_bounded(
@@ -3949,9 +3977,11 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
             let (r, mut w) = tokio::io::split(client);
             let mut lines = BufReader::new(r).lines();
             let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}},"io.modelcontextprotocol/clientInfo":{"name":"fixture","version":"1"},"principal":"alice"});
-            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"}}});
+            let args = json!({"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"key"});
+            let create = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"_meta":meta,"name":"session_create","arguments":args}});
             let no_tasks_meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"unsupported","version":"1"}});
-            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":{"instance_ref":"profile-ref","prompt":"prompt","project_ref":"/work/approved-by-owner","request_key":"no-task-key"}}})).await;
+            // Task support changes the reply envelope, not admission or the request key.
+            let no_tasks=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"_meta":no_tasks_meta,"name":"session_create","arguments":args}})).await;
             assert!(no_tasks.get("error").is_none(), "{no_tasks}");
             assert_eq!(no_tasks["result"]["resultType"], "complete", "{no_tasks}");
             assert!(no_tasks["result"]["taskId"].is_null(), "{no_tasks}");
@@ -3959,16 +3989,8 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                 no_tasks["result"]["structuredContent"].is_object(),
                 "{no_tasks}"
             );
-            assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
             let first = request(&mut w, &mut lines, create(1)).await;
-            if first["result"]["resultType"] == "complete" {
-                assert_eq!(
-                    first["result"]["structuredContent"]["code"], "outcome_unknown",
-                    "{first}"
-                );
-                job.abort();
-                continue;
-            }
             assert_eq!(first["result"]["resultType"], "task", "{first}");
             let task = first["result"]["taskId"].as_str().unwrap().to_owned();
             if scenario == "confirmed" {
@@ -4009,7 +4031,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
                         )
                         .is_err()
                 );
-                assert_eq!(creator.calls.load(Ordering::SeqCst), 0);
+                assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
                 assert_eq!(sender.calls.load(Ordering::SeqCst), 1);
                 policy.0.store(true, Ordering::SeqCst);
             }
@@ -4055,6 +4077,7 @@ async fn scoped_create_application_wire_preserves_session_and_deduplicates_promp
 
             let third = request(&mut w, &mut lines, create(5)).await;
             assert_eq!(third["result"]["resultType"], "task", "{third}");
+            assert_eq!(third["result"]["taskId"], task, "{third}");
             if scenario == "not_sent" {
                 let id = third["result"]["taskId"].as_str().unwrap();
                 let projected=request(&mut w,&mut lines,json!({"jsonrpc":"2.0","id":82,"method":"tasks/get","params":{"_meta":meta,"taskId":id}})).await;
@@ -4837,13 +4860,18 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     struct Create {
         instance: InstanceRef,
         calls: AtomicUsize,
+        queue: std::sync::atomic::AtomicBool,
     }
     impl BoundedFreshRootCreate for Create {
         fn instance(&self) -> &InstanceRef {
             &self.instance
         }
         fn initial_delivery_mode(&self) -> SendMode {
-            SendMode::Queue
+            if self.queue.load(Ordering::SeqCst) {
+                SendMode::Queue
+            } else {
+                SendMode::Start
+            }
         }
         fn create_root_bounded(&self, _: &str, _: &str) -> Result<SessionAddress, SubmitError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
@@ -4885,6 +4913,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
     let creator = Create {
         instance: a.instance.clone(),
         calls: AtomicUsize::new(0),
+        queue: std::sync::atomic::AtomicBool::new(true),
     };
     let sender = Sender(AtomicUsize::new(0));
     let reader = QueueReader(FixtureReader {
@@ -4901,7 +4930,7 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
         retain_until: "later",
     };
     let auth = f.authority();
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let result = create_with_prompt(
             &auth,
             &identity(),
@@ -4920,6 +4949,9 @@ async fn fresh_create_uses_explicit_trusted_queue_mode_and_never_replays() {
             matches!(result, CreatePromptOutcome::Admitted { .. }),
             "{result:?}"
         );
+        if attempt == 0 {
+            creator.queue.store(false, Ordering::SeqCst);
+        }
     }
     assert_eq!(creator.calls.load(Ordering::SeqCst), 1);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
@@ -5008,6 +5040,7 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
             mode: catalog::DeliveryMode::Queue,
             request_key: "queue-key".into(),
             sender: None,
+            expected_turn: None,
         })
     };
     let denied = app.call(&identity(), req()).await.unwrap();
@@ -5022,6 +5055,100 @@ async fn direct_queue_delivery_requires_trusted_composition_and_deduplicates() {
     let second = queue.call(&identity(), req()).await.unwrap();
     assert_eq!(first.structured_content, second.structured_content);
     assert_eq!(sender.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn current_delivery_keeps_the_exact_native_busy_turn() {
+    use herder::{
+        application::target::{DeliverRequest, TargetError, deliver_scoped},
+        domain::adapter::{
+            NativeReceipt, NativeSessionReader, Observation, ReadError, SendCommand, SendMode,
+            SessionActivity, SessionSnapshot,
+        },
+    };
+    struct BusyReader(FixtureReader);
+    impl NativeSessionReader for BusyReader {
+        async fn snapshot(&self, address: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
+            let mut snapshot = self.0.snapshot(address).await?;
+            snapshot.activity = SessionActivity::Busy {
+                turn_id: "native-turn".into(),
+            };
+            snapshot.capabilities[0].name = "deliver.current".into();
+            Ok(snapshot)
+        }
+        async fn reconcile(&self, receipt: &NativeReceipt) -> Result<Observation, ReadError> {
+            self.0.reconcile(receipt).await
+        }
+    }
+    struct CurrentSender;
+    impl BoundedNativeHandoff for CurrentSender {
+        fn submit_bounded(
+            &self,
+            plan: DispatchPlan,
+            _: &str,
+            _: &RequestKey,
+        ) -> Result<Admission, SubmitError> {
+            assert_eq!(plan.mode, SendMode::Current);
+            assert_eq!(plan.expected_turn.as_deref(), Some("native-turn"));
+            Ok(Admission {
+                receipt: NativeReceipt {
+                    target: plan.target,
+                    native_id: "receipt".into(),
+                },
+            })
+        }
+    }
+    let fixture = Fixture::new();
+    create(&fixture);
+    let target = address();
+    let reader = BusyReader(FixtureReader {
+        target: target.clone(),
+        reads: AtomicUsize::new(0),
+        db: fixture.db.clone(),
+    });
+    let session = SessionRef("issued".into());
+    let request = || DeliverRequest {
+        session: &session,
+        intent_id: "current-intent",
+        task_id: "current-task",
+        request_key: "current-key",
+        message: "continue",
+        sender: None,
+        command: SendCommand {
+            mode: SendMode::Current,
+        },
+        now: "now",
+        retain_until: "later",
+    };
+    assert_eq!(
+        deliver_scoped(
+            &fixture.authority(),
+            &target.instance,
+            &identity(),
+            &grants(),
+            &reader,
+            &CurrentSender,
+            Some("older-turn"),
+            request(),
+        )
+        .await,
+        Err(TargetError::SnapshotMismatch),
+    );
+    let result = deliver_scoped(
+        &fixture.authority(),
+        &target.instance,
+        &identity(),
+        &grants(),
+        &reader,
+        &CurrentSender,
+        None,
+        request(),
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(DurableDispatch::Admitted(_))),
+        "{result:?}"
+    );
 }
 
 #[test]

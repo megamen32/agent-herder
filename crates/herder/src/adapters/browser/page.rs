@@ -212,9 +212,6 @@ impl PageConnection {
                     self.insert_text(ticket, text).await?;
                 }
                 let result = self.evaluate(&direct_expression()).await?;
-                if cdp_click && result.as_bool() == Some(true) {
-                    self.dispatch_enter().await?;
-                }
                 Ok(result)
             }
         }
@@ -262,35 +259,7 @@ impl PageConnection {
             .map(|_| ())
     }
 
-    async fn dispatch_enter(&mut self) -> Result<(), CdpError> {
-        self.command(
-            "Input.dispatchKeyEvent",
-            json!({
-                "type": "keyDown",
-                "key": "Enter",
-                "code": "Enter",
-                "text": "\r",
-                "unmodifiedText": "\r",
-                "windowsVirtualKeyCode": 13,
-                "nativeVirtualKeyCode": 13,
-            }),
-        )
-        .await?;
-        self.command(
-            "Input.dispatchKeyEvent",
-            json!({
-                "type": "keyUp",
-                "key": "Enter",
-                "code": "Enter",
-                "windowsVirtualKeyCode": 13,
-                "nativeVirtualKeyCode": 13,
-            }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub(super) async fn location(&mut self) -> Result<Value, CdpError> {
+    pub(crate) async fn location(&mut self) -> Result<Value, CdpError> {
         match self {
             Self::Direct(connection) => {
                 connection
@@ -767,7 +736,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bezbrowser_click_uses_cdp_enter_without_js_click() {
+    async fn bezbrowser_click_uses_the_provider_submit_control() {
         let fake = Arc::new(FakeMcp::default());
         let mut page = PageConnection::claim_bezbrowser(
             fake.clone(),
@@ -784,15 +753,14 @@ mod tests {
             .unwrap();
 
         let calls = fake.calls.lock().unwrap();
-        let enter = calls
-            .iter()
-            .filter(|(tool, args)| {
-                tool == "browser_cdp" && args["method"] == "Input.dispatchKeyEvent"
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(enter.len(), 2);
-        assert_eq!(enter[0].1["params"]["type"], "keyDown");
-        assert_eq!(enter[1].1["params"]["type"], "keyUp");
+        assert!(calls.iter().any(|(tool, args)| {
+            tool == "browser_cdp"
+                && args["method"] == "Runtime.evaluate"
+                && args["params"]["expression"] == "click"
+        }));
+        assert!(!calls.iter().any(|(tool, args)| {
+            tool == "browser_cdp" && args["method"] == "Input.dispatchKeyEvent"
+        }));
     }
 
     #[tokio::test]

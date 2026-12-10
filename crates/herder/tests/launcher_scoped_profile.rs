@@ -548,6 +548,13 @@ for line in sys.stdin:
    print(json.dumps({'id':r['id'],'error':{'code':-32000,'message':'includeTurns unavailable before first message'}}),flush=True);continue
   turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
   v={'thread':{'id':'fake-thread','status':{'type':'idle'},'path':os.path.join(home,'sessions','fixture.jsonl'),'turns':turns,**current()}}
+  if os.path.exists(os.path.join(home,'active-fixture')):
+   v['thread']['status']={'type':'active'}
+   v['thread']['turns']=[{'id':'active-turn','status':'inProgress'}] if p.get('includeTurns') else []
+ elif m=='turn/steer':
+  assert p['threadId']=='fake-thread' and p['expectedTurnId']=='active-turn',p
+  open(os.path.join(home,'steered'),'w').close()
+  v={'turnId':'active-turn'}
  elif m=='turn/start':
   update({k:p[n] for k,n in [('reasoningEffort','effort'),('model','model'),('serviceTier','serviceTier')] if n in p})
   with open(os.path.join(home,'turn-efforts'),'a') as trace:trace.write(str(p.get('effort'))+'\n')
@@ -1130,7 +1137,9 @@ fn opencode_fixture_rpc(
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     use std::io::{BufRead, BufReader, Write};
-    params["_meta"] = recovery_client_meta();
+    if params["_meta"].is_null() {
+        params["_meta"] = recovery_client_meta();
+    }
     if method == "tasks/get" {
         params["_meta"]["io.modelcontextprotocol/clientCapabilities"] =
             json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
@@ -1187,6 +1196,61 @@ fn call_opencode_fixture(
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn trusted_codex_owner_steers_only_the_exact_active_turn() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let profile = codex_fixture_profile(&f, "fake-thread");
+    fs::write(&f.profile, profile.to_string()).unwrap();
+    let mut owner = FixtureChild(launch_recovery_owner(&f));
+    let mut meta = recovery_client_meta();
+    meta["io.modelcontextprotocol/clientCapabilities"] =
+        json!({"extensions":{"io.modelcontextprotocol/tasks":{}}});
+    let created = opencode_fixture_rpc(
+        &mut owner.0,
+        "tools/call",
+        json!({
+            "_meta":meta, "name":"session_create", "arguments":{
+                "instance_ref":"codex-test", "prompt":"First turn", "request_key":"create-for-steering"
+            }
+        }),
+    );
+    assert_eq!(created["resultType"], "task", "{created}");
+    assert!(f.root.join("sent").exists(), "{created}");
+    let session: String = Connection::open(&f.db)
+        .unwrap()
+        .query_row("SELECT session_ref FROM session_bindings", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    fs::write(f.root.join("active-fixture"), "").unwrap();
+    let mut steer = |key, turn| {
+        call_opencode_fixture(
+            &mut owner.0,
+            "deliver_message",
+            json!({
+                "session_ref":session,"message":"Fixture idle probe","request_key":key,
+                "mode":"current","expected_turn":turn
+            }),
+        )
+    };
+    assert_eq!(steer("stale-steer-fixture", "stale-turn")["effect"], "none");
+    assert!(!f.root.join("steered").exists());
+    let steered = steer("exact-steer-fixture", "active-turn");
+    assert!(f.root.join("steered").exists(), "{steered}");
+    let receipt = call_opencode_fixture(
+        &mut owner.0,
+        "deliver_receipt",
+        json!({
+            "session_ref":session,"request_key":"exact-steer-fixture"
+        }),
+    );
+    assert_eq!(
+        receipt["native_receipt"]["native_id"], "active-turn",
+        "{receipt}"
+    );
 }
 
 fn start_opencode_fixture(f: &Fixture) -> (FixtureChild, FixtureChild, serde_json::Value) {
@@ -4240,6 +4304,138 @@ assert (resource_dir/'owner.json').read_bytes()==preserved_owner
     let trace = fs::read_to_string(native.root.join("resource-native-trace")).unwrap();
     assert!(trace.lines().count() >= 3);
     assert!(trace.lines().all(|line| line == "initialize"), "{trace}");
+}
+
+#[test]
+fn shared_database_workflow_status_wait_and_cancel_across_owners() {
+    use serde_json::json;
+
+    let fixture = Fixture::new();
+    let (_server, mut open_code, session_ref) = start_opencode_fixture(&fixture);
+    let saved = call_opencode_fixture(
+        &mut open_code.0,
+        "workflow_save",
+        json!({
+            "instance_ref":"native-opencode", "name":"fixture", "source":"export default async function main() { return 'done'; }"
+        }),
+    );
+    assert_eq!(saved["workflow"]["name"], "fixture", "{saved}");
+    let standalone_run = call_opencode_fixture(
+        &mut open_code.0,
+        "workflow_run",
+        json!({"instance_ref":"native-opencode", "name":"fixture", "args":{"instance":"native-opencode"}}),
+    );
+    let standalone_id = standalone_run["run_id"].as_str().unwrap();
+    let ended = call_opencode_fixture(
+        &mut open_code.0,
+        "wait_await",
+        json!({"target":{"kind":"workflow_run","run_id":standalone_id}, "timeout_ms":5000}),
+    );
+    assert_eq!(ended["run_state"], "completed", "{ended}");
+    stop_opencode_fixture_owner(open_code);
+    let codex_path = fixture.root.join("codex.json");
+    let mut codex = codex_fixture_profile(&fixture, "workflow-fixture");
+    codex["owner"]["principal"] = json!("owner");
+    fs::write(&codex_path, codex.to_string()).unwrap();
+    fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut owner = FixtureChild(
+        Command::new(env!("CARGO_BIN_EXE_herder_native_stdio"))
+            .arg("--trusted-owner-profile")
+            .arg(&fixture.profile)
+            .arg("--trusted-owner-profile")
+            .arg(&codex_path)
+            .env("HERDER_PROCESS_CONFIG", &fixture.config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    for (instance, other) in [
+        ("codex-test", "native-opencode"),
+        ("native-opencode", "codex-test"),
+    ] {
+        let run = if instance == "native-opencode" {
+            standalone_run.clone()
+        } else {
+            call_opencode_fixture(
+                &mut owner.0,
+                "workflow_run",
+                json!({"instance_ref":instance, "name":"fixture", "args":{"instance":instance}}),
+            )
+        };
+        let id = run["run_id"].as_str().unwrap_or_else(|| panic!("{run}"));
+        let foreign = call_opencode_fixture(
+            &mut owner.0,
+            "workflow_status",
+            json!({
+                "instance_ref":other, "run_id":id
+            }),
+        );
+        assert_eq!(foreign["run"]["id"], id, "{foreign}");
+        let reply = call_opencode_fixture(
+            &mut owner.0,
+            "wait_await",
+            json!({
+                "target":{"kind":"workflow_run","run_id":id}, "timeout_ms":"5000"
+            }),
+        );
+        assert_eq!(reply["status"], "ended", "{reply}");
+        assert_eq!(reply["run_id"], id);
+        assert_eq!(reply["run_state"], "completed", "{reply}");
+        if instance == "codex-test" {
+            let armed = call_opencode_fixture(
+                &mut owner.0,
+                "wait_register",
+                json!({"session_ref":session_ref, "request_key":"shared-workflow-wait",
+                    "kind":{"kind":"workflow_run","run_id":id}, "wake_message":"workflow done"}),
+            );
+            assert_eq!(armed["status"], "armed", "{armed}");
+        }
+    }
+    let saved = call_opencode_fixture(
+        &mut owner.0,
+        "workflow_save",
+        json!({"instance_ref":"codex-test", "name":"pending", "source":
+            "export default async function main() { await sleep(30000); }"}),
+    );
+    assert_eq!(saved["workflow"]["name"], "pending", "{saved}");
+    let run = call_opencode_fixture(
+        &mut owner.0,
+        "workflow_run",
+        json!({"instance_ref":"codex-test", "name":"pending", "args":{}}),
+    );
+    let id = run["run_id"].as_str().unwrap_or_else(|| panic!("{run}"));
+    let cancel = call_opencode_fixture(
+        &mut owner.0,
+        "job_cancel",
+        json!({"instance_ref":"native-opencode", "jobId":id}),
+    );
+    assert_eq!(cancel["job"]["id"], id, "{cancel}");
+    assert!(
+        matches!(
+            cancel["job"]["state"].as_str(),
+            Some("cancelling" | "cancelled")
+        ),
+        "{cancel}"
+    );
+    let unknown = call_opencode_fixture(
+        &mut owner.0,
+        "wait_await",
+        json!({
+            "target":{"kind":"workflow_run","run_id":"missing"}, "timeout_ms":500
+        }),
+    );
+    assert_eq!(unknown["code"], "instance_or_session_required", "{unknown}");
+    let wake = fixture.root.join("wake-submissions");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !wake.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    assert_eq!(
+        fs::read_to_string(wake).unwrap(),
+        "ses_Interrupted synthetic-queue\n"
+    );
+    stop_opencode_fixture_owner(owner);
 }
 
 #[test]

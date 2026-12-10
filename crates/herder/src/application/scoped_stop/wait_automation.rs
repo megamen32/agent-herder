@@ -729,7 +729,12 @@ impl WaitAutomationApplication {
                     .get(run_id)
                     .map_err(|_| "workflow_store_unavailable")?
                     .ok_or("workflow_run_not_found")?;
-                if job.state.terminal() {
+                if matches!(
+                    job.state,
+                    crate::application::automation_jobs::JobState::Completed
+                        | crate::application::automation_jobs::JobState::Failed
+                        | crate::application::automation_jobs::JobState::Cancelled
+                ) {
                     return Ok(Some(serde_json::json!({"kind":"workflow_run","run":job})));
                 }
                 Ok(None)
@@ -1124,6 +1129,7 @@ impl WaitAutomationApplication {
                         mode: self.delivery_mode.clone(),
                         request_key: Self::task_key(rule),
                         sender: None,
+                        expected_turn: None,
                     }),
                 )
                 .await;
@@ -1249,6 +1255,7 @@ impl WaitAutomationApplication {
                     mode: self.delivery_mode.clone(),
                     request_key: Self::task_key(rule),
                     sender: None,
+                    expected_turn: None,
                 }),
             )
             .await;

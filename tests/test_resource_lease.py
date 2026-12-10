@@ -7,6 +7,22 @@ from deploy.fleet.resource_lease import ResourceLease
 
 
 class ResourceLeaseTests(unittest.TestCase):
+    def test_execution_uses_verified_bytes_after_path_replacement(self):
+        import hashlib
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "herder-http"
+            binary.write_bytes(b"approved")
+            def execute(command, **kwargs):
+                binary.write_bytes(b"replacement")
+                fd = kwargs["pass_fds"][0]
+                self.assertEqual(os.pread(fd, 100, 0), b"approved")
+                self.assertEqual(command[0], f"/proc/self/fd/{fd}")
+                return type("Result", (), {"returncode": 0, "stdout": '{"status":"granted"}'})()
+            with patch("deploy.fleet.resource_lease.subprocess.run", side_effect=execute):
+                ResourceLease("service", str(binary), digest=hashlib.sha256(b"approved").hexdigest())._call("acquire")
     def test_digest_change_refuses_subprocess(self):
         import tempfile
         from pathlib import Path

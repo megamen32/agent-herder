@@ -414,3 +414,42 @@ OpenCode он отказывается и называет нужный порт
 Проверка: `tests/fleet-bootstrap-stale-pid.test.py` (устаревший pid,
 переиспользованный pid, отсутствие OpenCode, отсутствие бинаря, режим
 `--check`) и два теста в `tests/harness-mesh-mac-watchdog.test.py`.
+## Public MCP smoke after rollout
+
+Run this manually on server-100 after the installed Rust service is stable.
+Use the installed source SHA and a current **public DNS** answer for
+`agent.bezrabotnyi.com`, not the address returned by the host's local override.
+Use a unique run ID for each deliberately initiated run:
+
+```bash
+dig @1.1.1.1 +short agent.bezrabotnyi.com A
+XDG_RUNTIME_DIR=/run/user/$(id -u) python3 -B deploy/fleet/dev-release.py public-mcp-smoke \
+  --sha <installed-source-sha> --run-id <unique-run-id> --public-ip <public-dns-address>
+```
+
+The command verifies the installed release binary digest and checks the active
+systemd generation before and after the probes. The HTTPS requests use the real
+hostname for TLS verification and pin the public address; they do not follow
+redirects. Keep the JSON receipt: it has one request ID per check and records
+only validated identity, statuses and booleans. Exit `1` means identity or a
+public check failed. Exit `2` means the public checks passed and the fresh
+grant and consumer acceptance are **blocked**. There is no automatic trigger.
+
+The public checks cover the MCP bearer challenge, unauthenticated and invalid
+bearer denials, resource and authorization-server discovery, and the token
+endpoint's missing-client error. The last check supplies no client, code or
+verifier; it is a separate negative check, with no attempt to create a grant.
+
+**Fresh grant acceptance:** [TEST_ACCESS.md](../../.agents/TEST_ACCESS.md) approves the shared SSO
+test login for browser QA. The installed OAuth route requires a different,
+owner-only SSO subject; the approved QA login reached Herder's UI but was
+redirected back to SSO (`303`) at `/oauth/authorize`. No consent or token
+exchange succeeded. Existing registrations do not establish which external
+client is approved for QA. The missing proof is an explicitly approved,
+already-registered external QA client with its exact callback and a documented,
+non-personal SSO QA principal that the installed OAuth route accepts. Use the
+existing scripted SSO flow and approved store for that principal once documented;
+coordinate one attempt with the OAuth incident owner. The receipt must link a
+fresh S256 grant to `initialize`, `tools/list` (including the `discover_nodes`
+input schema), and one successful read-only `discover_nodes` result. The earlier
+bearer-only readback of those methods does not fill that requirement.

@@ -268,8 +268,12 @@ pub(super) fn build_with_reason(
     });
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
         .with_create_policy(policy.clone());
     Ok(BoundOwner {
+        workflow_engine: false,
+        legacy_workflow_owner: false,
         callback_mode: None,
         callback_control: None,
         adapter_available,

@@ -97,9 +97,7 @@ fn object_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
 
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
-        "coordination_note_get"
-        | "coordination_note_list"
-        | "human_messages" => true,
+        "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "project_memory" => args["action"] == "read",
         "worker" => args["action"] == "list",
@@ -415,7 +413,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_export",
         tool: "export",
         action: Some("export"),
-        description: "Export the archived transcript or ranked excerpts for a session.",
+        description: "Export an archived session or a Claude Web project supplied by the browser boundary.",
         read_only: true,
     },
     Flat {
@@ -492,42 +490,42 @@ pub const FLAT: &[Flat] = &[
         name: "workflow_list",
         tool: "workflow",
         action: Some("list"),
-        description: "List saved durable workflows.",
+        description: "List saved durable workflows. Select any owner running a workflow engine with instance_ref.",
         read_only: true,
     },
     Flat {
         name: "workflow_get",
         tool: "workflow",
         action: Some("get"),
-        description: "Read one workflow; use name=example.api for the built-in API reference.",
+        description: "Read one workflow on the engine selected by instance_ref; use name=example.api for the built-in API reference.",
         read_only: true,
     },
     Flat {
         name: "workflow_status",
         tool: "workflow",
         action: Some("status"),
-        description: "Read the status and outcome of a workflow run.",
+        description: "Read the status and outcome of a workflow run on the engine selected by instance_ref.",
         read_only: true,
     },
     Flat {
         name: "workflow_save",
         tool: "workflow",
         action: Some("save"),
-        description: "Type-check and save a durable workflow.",
+        description: "Type-check and save a durable workflow on the engine selected by instance_ref.",
         read_only: false,
     },
     Flat {
         name: "workflow_run",
         tool: "workflow",
         action: Some("run"),
-        description: "Run a saved workflow with stable name and arguments.",
+        description: "Run a saved workflow with stable name and arguments on the engine selected by instance_ref.",
         read_only: false,
     },
     Flat {
         name: "workflow_cancel",
         tool: "workflow",
         action: Some("cancel"),
-        description: "Cancel a durable workflow run.",
+        description: "Cancel a durable workflow run on the engine selected by instance_ref.",
         read_only: false,
     },
     Flat {
@@ -1554,6 +1552,8 @@ pub enum Create {
     Named {
         instance_ref: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]
@@ -1607,8 +1607,8 @@ pub enum DeliveryMode {
     Start,
 }
 actions!(Deliver {
-    Receipt { session_ref: String, request_key: String },
-    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer> },
+    Receipt { session_ref: String, request_key: String, #[serde(skip)] reconcile: bool },
+    Session { settings: Option<crate::domain::turn_settings::TurnSettings>, session_ref: String, message: String, attachments: Option<Vec<InlineAttachment>>, mode: DeliveryMode, request_key: String, sender: Option<DeliveryPeer>, #[serde(default, skip_serializing_if = "Option::is_none")] expected_turn: Option<String> },
     ReplyTo { reply_to: String, message: String, mode: DeliveryMode, request_key: String },
     Envelope { settings: Option<crate::domain::turn_settings::TurnSettings>, target: DeliveryPeer, sender: DeliveryPeer, input_id: String, message: String, attachments: Option<Vec<InlineAttachment>> },
 });
@@ -1683,6 +1683,7 @@ pub enum Search {
 pub enum ExportFormat {
     Common,
     Native,
+    ClaudeProject,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1694,6 +1695,8 @@ pub struct ExportOptions {
     pub inline: bool,
     #[serde(skip)]
     pub observation_only: bool,
+    pub output_dir: Option<String>,
+    pub document: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -1803,6 +1806,14 @@ pub enum TimerTrigger {
 pub struct WorkflowTrigger {
     pub webhook: Option<serde_json::Value>,
     pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<WorkflowResourceTrigger>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowResourceTrigger {
+    pub target: String,
+    pub uri: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1825,6 +1836,7 @@ pub enum Workflow {
         instance_ref: Option<String>,
         name: String,
         args: serde_json::Value,
+        limits: Option<WorkflowLimits>,
     },
     Status {
         instance_ref: Option<String>,
@@ -1838,6 +1850,20 @@ pub enum Workflow {
         instance_ref: Option<String>,
         event: serde_json::Value,
     },
+    #[serde(skip)]
+    #[schemars(skip)]
+    VerifiedCodeRabbit {
+        repository_id: u64,
+        comment_id: u64,
+        delivery: String,
+        args: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowLimits {
+    pub cpu_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2431,6 +2457,30 @@ mod tests {
     }
 
     #[test]
+    fn claude_project_export_is_in_the_native_tool_contract() {
+        let tool = discovery()
+            .into_iter()
+            .find(|tool| tool.name == "session_export")
+            .expect("session_export tool");
+        let arguments = json!({
+            "session_ref": "claude-web",
+            "format": "claude_project",
+            "outputDir": "/tmp/claude-export",
+            "document": {
+                "coordinator": {"id": "coordinator"},
+                "projects": []
+            }
+        });
+        assert!(
+            jsonschema::validator_for(&tool.input_schema)
+                .expect("valid tool schema")
+                .is_valid(&arguments),
+            "{:#}",
+            tool.input_schema
+        );
+    }
+
+    #[test]
     fn public_catalog_uses_flat_workflow_accounts_and_session_operations() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().copied().collect();
         assert!(names.contains("workflow_block_list"));
@@ -2829,7 +2879,10 @@ mod tests {
         assert!(dispatch("session_create", input.clone()).is_err());
         assert!(matches!(
             dispatch("session_create_cloud", input),
-            Ok(Dispatched { request: Request::Create(Create::Cloud { .. }), .. })
+            Ok(Dispatched {
+                request: Request::Create(Create::Cloud { .. }),
+                ..
+            })
         ));
     }
 

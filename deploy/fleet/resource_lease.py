@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import fcntl
 import os
 import subprocess
 import threading
@@ -23,13 +24,21 @@ class ResourceLease:
 
     def _call(self, action: str) -> dict:
         with open(self.bridge, "rb") as binary:
-            if hashlib.sha256(binary.read()).hexdigest() != self.digest:
+            content = binary.read()
+            if hashlib.sha256(content).hexdigest() != self.digest:
                 raise RuntimeError("lease_client_digest_mismatch")
         request = {"resource": self.resource, "action": action, "session": self.session,
                    "ttl": self.ttl, "now": int(time.time()), "id": self.queue_id}
-        result = subprocess.run([self.bridge, "--named-lease"], input=json.dumps(request),
-                                text=True, capture_output=True, check=False,
-                                timeout=max(1, self.ttl // 2))
+        fd = os.memfd_create("herder-lease-client", os.MFD_ALLOW_SEALING)
+        try:
+            with os.fdopen(os.dup(fd), "wb") as snapshot:
+                snapshot.write(content)
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+            result = subprocess.run([f"/proc/self/fd/{fd}", "--named-lease"], input=json.dumps(request),
+                                    text=True, capture_output=True, check=False, pass_fds=(fd,),
+                                    timeout=max(1, self.ttl // 2))
+        finally:
+            os.close(fd)
         if result.returncode or not result.stdout.strip():
             raise RuntimeError("resource_lease_unavailable")
         value = json.loads(result.stdout)

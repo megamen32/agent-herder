@@ -77,6 +77,13 @@ impl JobRegistry {
     }
 
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
+        Self::open_with_queued(path, |_| false)
+    }
+
+    pub(crate) fn open_with_queued(
+        path: impl Into<PathBuf>,
+        durable_queue: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<Self> {
         let registry = Self {
             path: path.into(),
             owned: Mutex::default(),
@@ -85,12 +92,21 @@ impl JobRegistry {
         let (_guard, mut store) = registry.load()?;
         let mut changed = false;
         for job in store.jobs.iter_mut().filter(|job| !job.state.terminal()) {
+            if job.state == JobState::Queued && durable_queue(job) {
+                continue;
+            }
             let owner = registry.owner_file(&job.id)?;
             match owner.try_lock() {
                 Ok(()) => {
-                    job.state = JobState::Interrupted;
                     job.updated_at_ms = now_ms();
-                    job.error = Some("owner exited before job completion".into());
+                    if job.state == JobState::Cancelling {
+                        job.state = JobState::Cancelled;
+                        job.status_message =
+                            Some("cancellation retained after owner restart".into());
+                    } else {
+                        job.state = JobState::Interrupted;
+                        job.error = Some("owner exited before job completion".into());
+                    }
                     changed = true;
                 }
                 Err(TryLockError::WouldBlock) => (),
@@ -121,12 +137,23 @@ impl JobRegistry {
             .truncate(false)
             .open(self.path.with_extension("lock"))?;
         guard.lock()?;
-        let store = match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Store::default(),
-            Err(e) => return Err(e),
-        };
-        Ok((guard, store))
+        Ok((guard, Self::read_store(&self.path)?))
+    }
+
+    fn read_store(path: &Path) -> io::Result<Store> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn read_job(path: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        // Writers replace the whole file atomically, so routing needs no write lock.
+        Ok(Self::read_store(path)?
+            .jobs
+            .into_iter()
+            .find(|job| job.id == id))
     }
 
     pub fn start(
@@ -146,6 +173,17 @@ impl JobRegistry {
         request_key: impl Into<String>,
         owner_session_id: Option<String>,
     ) -> io::Result<(JobRecord, bool)> {
+        self.admit(kind, request_key, owner_session_id, None, |_| false)
+    }
+
+    pub(crate) fn admit(
+        &self,
+        kind: impl Into<String>,
+        request_key: impl Into<String>,
+        owner_session_id: Option<String>,
+        metadata: Option<serde_json::Value>,
+        conflicts: impl Fn(&JobRecord) -> bool,
+    ) -> io::Result<(JobRecord, bool)> {
         let kind = kind.into();
         let request_key = request_key.into();
         if kind.is_empty() || kind.len() > 128 || request_key.is_empty() || request_key.len() > 256
@@ -163,6 +201,9 @@ impl JobRegistry {
         {
             return Ok((existing.clone(), false));
         }
+        if store.jobs.iter().any(conflicts) {
+            return Err(io::Error::from(io::ErrorKind::WouldBlock));
+        }
         let now = now_ms();
         let job = JobRecord {
             id: format!(
@@ -178,7 +219,7 @@ impl JobRegistry {
             progress: 0,
             status_message: None,
             result: None,
-            metadata: None,
+            metadata,
             error: None,
         };
         let owner = self.owner_file(&job.id)?;
@@ -197,9 +238,63 @@ impl JobRegistry {
         Ok(store.jobs.iter().find(|job| job.id == id).cloned())
     }
 
+    /// Check peer jobs and claim an effect-free queued job in one transaction.
+    pub(crate) fn claim_queued(
+        &self,
+        id: &str,
+        conflicts: impl Fn(&JobRecord) -> bool,
+        activate: impl FnOnce(&mut JobRecord),
+    ) -> io::Result<bool> {
+        let (_guard, mut store) = self.load()?;
+        let Some(index) = store.jobs.iter().position(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if store.jobs[index].state != JobState::Queued
+            || store.jobs.iter().any(|job| job.id != id && conflicts(job))
+        {
+            return Ok(false);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        if !owned.contains_key(id) {
+            let owner = self.owner_file(id)?;
+            match owner.try_lock() {
+                Ok(()) => {
+                    owned.insert(id.to_owned(), owner);
+                }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        let job = &mut store.jobs[index];
+        job.state = JobState::Running;
+        job.updated_at_ms = now_ms();
+        activate(job);
+        self.persist(&store)?;
+        Ok(true)
+    }
+
     pub fn list(&self) -> io::Result<Vec<JobRecord>> {
         let (_guard, store) = self.load()?;
         Ok(store.jobs.clone())
+    }
+
+    /// Record external completion evidence without reopening the job or changing its terminal time.
+    pub(crate) fn reconcile_metadata(
+        &self,
+        id: &str,
+        reconcile: impl FnOnce(&mut serde_json::Value) -> bool,
+    ) -> io::Result<()> {
+        let (_guard, mut store) = self.load()?;
+        if let Some(metadata) = store
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == id)
+            .and_then(|job| job.metadata.as_mut())
+            && reconcile(metadata)
+        {
+            self.persist(&store)?;
+        }
+        Ok(())
     }
 
     pub fn cancel(&self, id: &str) -> io::Result<Option<JobRecord>> {
@@ -230,6 +325,22 @@ impl JobRegistry {
             self.owned.lock().map_err(lock_error)?.remove(id);
         }
         Ok(Some(result))
+    }
+
+    /// Serialize an effect's dispatch with STOP. The caller must durably record
+    /// its intent first and release this lock before waiting for the effect.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn while_running<T>(
+        &self,
+        id: &str,
+        dispatch: impl FnOnce() -> T,
+    ) -> io::Result<Option<T>> {
+        let (_guard, store) = self.load()?;
+        Ok(store
+            .jobs
+            .iter()
+            .any(|job| job.id == id && job.state == JobState::Running)
+            .then(dispatch))
     }
 
     /// Reopen a job whose owner process exited before it completed. Callers
@@ -382,6 +493,31 @@ mod tests {
             JobState::Interrupted
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_does_not_make_a_cancel_requested_job_resumable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        let job = registry
+            .start("workflow", "stop-before-restart", None)
+            .unwrap();
+        assert_eq!(
+            registry.cancel(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        drop(registry);
+
+        let registry = JobRegistry::open(&path).unwrap();
+        assert_eq!(
+            registry.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            registry.resume_interrupted(&job.id).unwrap().unwrap().state,
+            JobState::Cancelled
+        );
     }
 
     #[test]

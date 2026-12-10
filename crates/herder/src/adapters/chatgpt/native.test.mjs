@@ -79,6 +79,15 @@ test('pending attachments preserve an empty draft and block navigation, input an
   assert.deepEqual(await page.evaluate(() => [clicks, document.querySelector('textarea').value]), [0, text]);
 });
 
+test('a leftover home text draft does not block opening a chat in a Herder tab', async t => {
+  const {page, call} = await fixture(t);
+  await page.locator('textarea').fill('text a failed send left behind');
+  // The fixture blocks the navigation itself; the call must get past preflight.
+  const opened = await call('open', {id: 'old'}).catch(() => ({navigated: true}));
+  assert.notEqual(opened.error, 'preflight');
+  assert.ok(opened.value === true || opened.navigated);
+});
+
 test('ambiguous send controls and a changed account preserve the draft', async t => {
   const {page, call} = await fixture(t, 'old');
   const duplicate = () => page.locator('form').evaluate(form => form.append(form.querySelector('button').cloneNode(true)));
@@ -139,6 +148,15 @@ test('new chats wait for a delayed mode control before the first send', async t 
   assert.deepEqual((await call('baseline')).value, []);
 });
 
+test('bezbrowser submit clicks the provider control after CDP input', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'attempt-cdp-click';
+  assert.deepEqual((await call('baseline', {ticket})).value, []);
+  assert.equal((await call('fill', {ticket, text})).value, true);
+  assert.equal((await call('click', {ticket, cdpClick: true})).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
 test('a mode change after baseline refuses the send before click', async t => {
   const {page, call} = await fixture(t, 'old');
   assert.deepEqual((await call('baseline')).value, ['old-user']);
@@ -163,6 +181,153 @@ test('a newly published conversation confirms its own native user ID', async t =
   });
   assert.equal((await call('click')).value, true);
   assert.deepEqual((await call('receipt', {before})).value, {id: 'fresh', messageId: 'new-user'});
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('a visible new route confirms the first receipt after the navigation witness is lost', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'attempt-route-readback';
+  const before = (await call('baseline', {ticket})).value;
+  assert.deepEqual(before, []);
+  assert.equal((await call('fill', {ticket, text})).value, true);
+  assert.equal((await call('click', {ticket, cdpClick: true})).value, true);
+  assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
+  await page.evaluate(() => {
+    chats.fresh = {conversation_id: 'fresh', messages: [
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}},
+    ]};
+    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    history.replaceState({}, '', '/c/fresh');
+    globalThis[Symbol.for('agent-herder.chatgpt.submission')].route = null;
+  });
+  assert.deepEqual((await call('receipt', {before, ticket})).value,
+    {id: 'fresh', messageId: 'new-user'});
+});
+
+test('the optimistic local route after Send neither interrupts nor fails the first receipt', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'attempt-local-route';
+  const before = (await call('baseline', {ticket})).value;
+  assert.equal((await call('fill', {ticket, text})).value, true);
+  await page.evaluate(() => {
+    document.querySelector('form').addEventListener('submit', () =>
+      history.replaceState({}, '', '/c/local-chatgpt%3Aee3dcb56-e8f5-425a-9c1a-4a048e2e2996'));
+  });
+  assert.equal((await call('click', {ticket})).value, true);
+  assert.equal((await call('witness', {ticket})).value, null);
+  assert.deepEqual((await call('receipt', {before, ticket})).value, {id: null, messageId: null});
+  await page.evaluate(() => {
+    chats.fresh = {conversation_id: 'fresh', messages: [
+      {id: 'new-user', author: {role: 'user'}, content: {parts: ['same prompt']}, create_time: 2},
+    ]};
+    inventory.push({id: 'fresh', create_time: 2, update_time: 2});
+    history.replaceState({}, '', '/c/fresh');
+  });
+  assert.deepEqual((await call('witness', {ticket})).value, {route: 'fresh'});
+  assert.deepEqual((await call('receipt', {before, ticket})).value, {id: 'fresh', messageId: 'new-user'});
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('clearing the shared home draft removes only the text Herder sent', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => { document.querySelector('textarea').value = 'a person typed this'; });
+  assert.equal((await call('clearDraft')).value, false);
+  assert.equal(await page.evaluate(() => document.querySelector('textarea').value), 'a person typed this');
+  await page.evaluate(() => { document.querySelector('textarea').value = '  same prompt\n'; });
+  assert.equal((await call('clearDraft')).value, false);
+  assert.equal(await page.evaluate(() => document.querySelector('textarea').value), '  same prompt\n');
+  await page.evaluate(() => { document.querySelector('textarea').value = 'same prompt'; });
+  assert.equal((await call('clearDraft')).value, true);
+  assert.equal(await page.evaluate(() => document.querySelector('textarea').value), '');
+  assert.equal(await page.evaluate(() => clicks), 0);
+});
+
+test('a user opening a new chat between two receipts cannot claim the send', async t => {
+  const {page, call} = await fixture(t);
+  const before = (await call('baseline')).value;
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
+  assert.deepEqual((await call('receipt', {before})).value, {id: null, messageId: null});
+  await page.evaluate(() => {
+    chats.unrelated = {conversation_id: 'unrelated', messages: [
+      {id: 'duplicate', author: {role: 'user'}, content: {parts: ['same prompt']}},
+    ]};
+    inventory.push({id: 'unrelated'});
+    const link = document.createElement('a');
+    link.href = '/c/unrelated';
+    link.textContent = 'Other conversation';
+    link.onclick = event => {
+      event.preventDefault();
+      history.pushState({}, '', link.href);
+    };
+    document.body.append(link);
+  });
+  await page.getByText('Other conversation').click();
+  assert.equal((await call('witness')).value, null);
+  assert.equal((await call('receipt', {before})).error, 'preflight');
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('the labeled Chat composer is ready only after the pending home textarea hydrates', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => {
+    const form = document.querySelector('form');
+    const pending = document.createElement('textarea');
+    pending.id = 'pending-home-input';
+    pending.setAttribute('aria-label', 'Ask ChatGPT');
+    form.replaceWith(pending);
+    form.querySelector('textarea').outerHTML =
+      '<div contenteditable="true" role="textbox" aria-label="Ask ChatGPT"><p><br></p></div>';
+    form.querySelector('button').outerHTML = '<button aria-label="Send"></button>';
+    setTimeout(() => pending.replaceWith(form), 50);
+  });
+  assert.deepEqual((await call('baseline')).value, []);
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('hydrated Carevio mode switch identifies regular Chat before the provider click', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => {
+    document.querySelector('textarea').outerHTML =
+      '<div class="ProseMirror" role="textbox" contenteditable="true" aria-label="Ask ChatGPT" data-composer-markdown><p><br></p></div>';
+    document.querySelector('form button').outerHTML = '<button type="submit" aria-label="Send"></button>';
+  });
+  assert.deepEqual((await call('baseline')).value, []);
+  assert.equal((await call('fill')).value, true);
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-label="Switch mode, current mode: ChatGPT"></button><button aria-pressed="true">Chat</button><button aria-pressed="false">Work</button>' +
+      '<button aria-label="Select ChatGPT model"></button>';
+  });
+  assert.equal((await call('click')).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+test('a conversation keeps the explicit ChatGPT mode label without the home toggles', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-haspopup="menu" aria-label="Switch mode, current mode: ChatGPT"></button>';
+  });
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  await page.locator('[aria-haspopup="menu"]').evaluate(el => el.setAttribute('aria-label', 'Switch mode, current mode: Work'));
+  assert.equal((await call('click')).value, false);
+  assert.equal(await page.evaluate(() => clicks), 0);
+});
+
+test('a Russian UI mode switch names regular Chat inside a conversation', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-haspopup="menu" aria-label="Переключить режим, текущий режим: ChatGPT">ChatGPT</button>' +
+      '<button aria-label="Выбрать модель ChatGPT">6 Pro</button>';
+  });
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
   assert.equal(await page.evaluate(() => clicks), 1);
 });
 

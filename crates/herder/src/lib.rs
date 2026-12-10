@@ -1,4 +1,5 @@
 //! Shared building blocks for the Herder daemon.
+pub mod pr_patch;
 pub mod adapters {
     pub mod ahap;
     pub mod ahap_opencode;
@@ -7,6 +8,8 @@ pub mod adapters {
     pub mod cdp;
     pub mod codex {
         pub mod connection;
+        #[cfg(target_os = "linux")]
+        pub mod isolated_worker;
         pub mod inventory;
         pub mod control;
         pub mod create;
@@ -20,6 +23,7 @@ pub mod adapters {
         mod recovery_quota;
     }
     pub mod chatgpt;
+    pub mod deepseek;
     pub mod zai;
     pub mod zcode {
         pub mod app_server;
@@ -35,6 +39,7 @@ pub mod application {
     pub(crate) mod browser_mcp;
     pub mod browser_chat_parent;
     pub mod claude_web_parent;
+    pub mod claude_project_export;
     pub mod codex_cloud;
     pub mod completion_message;
     pub mod cadence;
@@ -93,6 +98,8 @@ pub mod error;
 pub mod search;
 pub mod store;
 pub mod workflows;
+pub mod workflow_resource;
+pub mod deepseek_workflow;
 
 pub mod ownership {
     pub mod migration_hold;

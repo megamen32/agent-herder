@@ -57,7 +57,7 @@ fn capabilities(config: &Config) -> Value {
     } else {
         "direct-cdp"
     };
-    json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::Zai => "Z.ai" },
+    json!({"harness":provider.name(),"name":match provider { Provider::ChatGpt => "ChatGPT", Provider::DeepSeek => "DeepSeek", Provider::Zai => "Z.ai" },
         "capabilities":{"nativeProtocol":transport,"methods":METHODS,"deliveryModes":["queue"],
         "controlCapabilities":{"cancelTurn":true,"permissionReply":false,"steer":false},
         "browserFeatures":{"projects":false,"modelSwitch":false,"attachments":true,
@@ -125,7 +125,7 @@ fn send_options(
             s.len() <= 8_000
                 && match provider {
                     Provider::Zai => crate::domain::attachment::has_browser_caption(s),
-                    Provider::ChatGpt => !files.is_empty() || !s.trim().is_empty(),
+                    Provider::ChatGpt | Provider::DeepSeek => !files.is_empty() || !s.trim().is_empty(),
                 }
         })
         .ok_or(RpcError::Invalid)?;
@@ -212,6 +212,7 @@ impl Runner {
                     let id = session_id(params)?;
                     return match config.provider {
                         Provider::Zai => sessions.zai_receipt_messages(config, id, key, size).await,
+                        Provider::DeepSeek => Ok(json!([])),
                         Provider::ChatGpt => {
                             sessions.chatgpt_receipt_messages(config, id, key).await
                         }

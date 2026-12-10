@@ -342,10 +342,10 @@ impl ScopedAuthority {
     /// is already claimed, so the operation continues instead of failing.
     const CONTENTION_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
     fn lock(&self) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
-        self.lock_inner(false)
+        self.lock_inner(false, |_| GateError::Unavailable)
     }
     fn lock_wait(&self) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
-        self.lock_inner(true)
+        self.lock_inner(true, |_| GateError::Unavailable)
     }
     /// Wait a bounded time for the exclusive gate instead of failing at once.
     /// Concurrent operations on the same instance queue behind each other
@@ -356,7 +356,7 @@ impl ScopedAuthority {
     ) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
         let deadline = std::time::Instant::now() + wait;
         loop {
-            match self.lock_inner(false) {
+            match self.lock() {
                 Err(GateError::Busy) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
@@ -396,7 +396,11 @@ impl ScopedAuthority {
         }
         Ok(writer)
     }
-    fn lock_inner(&self, wait: bool) -> Result<(PinnedTargetGateGuard, Writer), GateError> {
+    fn lock_inner<E: From<GateError>>(
+        &self,
+        wait: bool,
+        store_error: fn(rusqlite::Error) -> E,
+    ) -> Result<(PinnedTargetGateGuard, Writer), E> {
         let gm = std::fs::symlink_metadata(&self.gate).map_err(|_| GateError::Unavailable)?;
         let acquire = if wait {
             acquire_pinned_wait
@@ -420,10 +424,10 @@ impl ScopedAuthority {
             || db_parent.is_none()
             || db_parent != gate_parent
         {
-            return Err(GateError::Unavailable);
+            return Err(GateError::Unavailable.into());
         }
-        let writer = Writer::open_file(&self.db).map_err(|_| GateError::Unavailable)?;
-        let row: Option<(String,i64,i64,i64,i64)> = writer.connection().query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(|_| GateError::Unavailable)?;
+        let writer = Writer::open_file(&self.db).map_err(store_error)?;
+        let row: Option<(String,i64,i64,i64,i64)> = writer.connection().query_row("SELECT generation,gate_device,gate_inode,database_device,database_inode FROM humanstop_authority WHERE singleton=1", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional().map_err(store_error)?;
         let expected = (
             self.generation.clone(),
             i64::try_from(gm.dev()).map_err(|_| GateError::Unavailable)?,
@@ -432,7 +436,7 @@ impl ScopedAuthority {
             i64::try_from(dm.ino()).map_err(|_| GateError::Unavailable)?,
         );
         if row != Some(expected) {
-            return Err(GateError::Unavailable);
+            return Err(GateError::Unavailable.into());
         }
         Ok((guard, writer))
     }
@@ -504,6 +508,16 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         }
         let payload = options.payload_hash(instance, specification);
+        if create_recovery::queued_create_payload(
+            writer.connection(),
+            &principal.id,
+            instance,
+            request.request_key,
+        )?
+        .is_some_and(|bound| bound != payload)
+        {
+            return Err(GateError::IdempotencyConflict);
+        }
         // Recovery of an existing exact request is observational. Quarantine
         // must prevent a fresh intent and native creation, never replay one.
         let existing: Option<String> = writer.connection().query_row(

@@ -146,7 +146,10 @@ class PublicEvidenceTest(unittest.TestCase):
                 {'role':'user','id':'session:record:3','turnId':'turn-2','text':'second'},
                 {'role':'assistant','id':'session:record:4','turnId':'turn-2','text':'HERDER_TEST_MODEL_OK'}]
         self.assertTrue(stand.correlated_pairs(rows, ['first','second'], [r1,r2]))
-        rows[3]['turnId'] = 'foreign'
+        for row in rows:
+            row['turn_id'] = row.pop('turnId')
+        self.assertTrue(stand.correlated_pairs(rows, ['first','second'], [r1,r2]))
+        rows[3]['turn_id'] = 'foreign'
         self.assertFalse(stand.correlated_pairs(rows, ['first','second'], [r1,r2]))
 
     def test_complete_export_and_search_require_real_content(self):

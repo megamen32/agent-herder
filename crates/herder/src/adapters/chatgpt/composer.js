@@ -101,13 +101,17 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const [button] = candidates;
     return {editor, form, button: button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null};
   };
+  // The mode switch label is localized: English and Russian UIs are known.
+  const SWITCH_LABEL = /^(?:Switch mode, current mode|Переключить режим, текущий режим):\s*(.*)$/i;
   const modeControl = () => {
     const buttons = [...document.querySelectorAll('button')].filter(visible);
-    return buttons.find(button => {
+    const switcher = buttons.find(button => SWITCH_LABEL.test((button.getAttribute('aria-label') || '').trim()));
+    return switcher ?? buttons.find(button => {
       const label = (button.getAttribute('aria-label') || '').trim();
       const testid = button.getAttribute('data-testid') || '';
       const text = (button.innerText || '').trim();
-      return /mode/i.test(label) || /mode/i.test(testid) || /^(Chat|Work|Чат|Работа)$/i.test(text);
+      return /\bmode\b/i.test(label) || /\bmode\b/i.test(testid) ||
+        (button.getAttribute('aria-pressed') !== 'false' && /^(Chat|Work|Чат|Работа)$/i.test(text));
     });
   };
   const modeName = () => {
@@ -117,8 +121,24 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const text = (button.innerText || '').trim();
     const value = `${label} ${text}`;
     if (/\bWork\b|Работа/i.test(value)) return 'work';
+    const current = SWITCH_LABEL.exec(label)?.[1]?.trim();
+    if (current !== undefined && /^ChatGPT$/i.test(current)) {
+      // The hydrated switch calls Chat “ChatGPT”. Confirm the selected regular Chat toggle.
+      const selected = [...document.querySelectorAll('button[aria-pressed="true"]')].filter(visible)
+        .map(b => (b.innerText || '').trim()).filter(t => /^(Chat|Work|Чат|Работа)$/i.test(t));
+      // Inside a conversation the home toggles are absent: the switch label alone names Chat.
+      if (selected.length === 0) return 'chat';
+      return selected.length === 1 && /^(Chat|Чат)$/i.test(selected[0]) ? 'chat' : null;
+    }
     if (/\bChat\b|Чат/i.test(value)) return 'chat';
     return null;
+  };
+  // After Send the site first shows an optimistic /c/local-chatgpt:<uuid> route,
+  // then replaces it with the real chat ID. The local route is not a chat yet.
+  const localRoute = path => /^\/c\/local-chatgpt(?::|%3A)[0-9a-f-]{36}$/i.test(path);
+  const visibleRoute = () => {
+    const route = location.pathname.startsWith('/c/') ? location.pathname.slice(3) : null;
+    return validId(route) ? route : null;
   };
   const ensureChatMode = async pin => {
     let current = null;
@@ -182,22 +202,42 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     return current?.turnId === recovery.turnId && current?.inputItemId === recovery.inputItemId;
   };
   if (request.op === 'opened') return exact(id);
+  // The site keeps the home composer draft across tabs, and a Send from a
+  // background tab can leave it behind. Clear it only when it is exactly the
+  // text Herder just sent, so a person's own draft is never touched.
+  if (request.op === 'clearDraft') {
+    for (let i = 0; i < 120 && exact(null) && !surface().editor; ++i) await pause(100);
+    const {editor} = controls(null);
+    if (!editor || typeof text !== 'string' || !text.trim() || draft(editor) !== text) return false;
+    editor.focus();
+    document.execCommand('selectAll');
+    document.execCommand('delete');
+    if (!empty(editor)) return false;
+    // The site persists the draft asynchronously; keep the page alive for it.
+    await pause(2000);
+    return true;
+  }
   if (request.op === 'open' || request.op === 'baseline') {
     const target = request.op === 'open' ? null : id;
     // A background-created target may still be hydrating its composer.
     for (let i = 0; i < 120 && exact(target) && !surface().editor; ++i) await pause(100);
     const {editor, form} = controls(target);
-    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
+    // Opening navigates a Herder tab and sends nothing. The site keeps a home
+    // text draft across navigation, so leftover text must not block it;
+    // pending attachments would be lost and still do.
     if (request.op === 'open') {
+      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
+    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
     if (!await ensureChatMode(target === null)) fail('preflight');
     if (recovery && !await recoveryMatches()) fail('preflight');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await inventory() : null;
     if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor) ||
         (id === null && !globalThis.navigation)) fail('preflight');
+    globalThis[witnessKey]?.navigation?.abort();
     globalThis[witnessKey]?.listeners?.abort();
     globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
       known: before && new Set(before.rows.keys()), complete: before?.complete, route: null};
@@ -279,9 +319,16 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (id === null) {
       const navigation = new AbortController();
       witness.navigation = navigation;
+      // A client-side link can call pushState without a userInitiated navigate event.
+      document.addEventListener('click', event => {
+        if (event.composedPath().some(node => node.matches?.('a[href]'))) witness.interrupted = true;
+      }, {capture: true, signal: navigation.signal});
       globalThis.navigation.addEventListener('navigate', event => {
         const url = new URL(event.destination.url);
         const next = url.pathname.slice(3);
+        if (witness.route === null && localRoute(url.pathname) && url.origin === location.origin &&
+            !url.search && !url.hash && !event.userInitiated && event.navigationType !== 'traverse' &&
+            !event.sourceElement?.closest('a')) return;
         if (event.userInitiated || event.navigationType === 'traverse' || event.sourceElement?.closest('a') ||
             url.origin !== location.origin || url.search || url.hash) witness.interrupted = true;
         if (url.pathname !== '/' || witness.route !== null) {
@@ -297,28 +344,31 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     witness.editor = null;
     witness.listeners.abort();
     delete witness.batch;
-    if (!request.cdpClick) button.click();
+    button.click();
     return true;
   }
   if (request.op === 'witness') {
+    const route = witness?.route ?? visibleRoute();
     if (!witness?.clicked || witness.ticket !== request.ticket || witness.target !== id || witness.scope !== request.scope ||
-        witness.interrupted || id !== null || !witness.route || !witness.complete ||
-        witness.known.has(witness.route) || location.pathname !== '/c/' + witness.route) return null;
-    return {route: witness.route};
+        witness.interrupted || id !== null || !route || !witness.complete ||
+        witness.known.has(route) || location.pathname !== '/c/' + route) return null;
+    witness.route = route;
+    return {route};
   }
   if (request.op !== 'receipt') fail('invalid');
   if (!witness?.clicked || witness.target !== id || witness.scope !== request.scope ||
       witness.ticket !== request.ticket || witness.interrupted) {
-    witness?.navigation?.abort();
+    if (witness?.interrupted) witness.navigation?.abort();
     fail('preflight');
   }
   try {
-    if (id === null && !request.observedId && exact(null)) return {id: null, messageId: null};
+    if (id === null && !request.observedId && (exact(null) || localRoute(location.pathname))) return {id: null, messageId: null};
     const target = id ?? location.pathname.slice(3);
     const bound = () => validId(target) && exact(target) &&
       (!request.observedId || request.observedId === target) &&
       globalThis[witnessKey] === witness &&
-      (id !== null || (!witness.interrupted && witness.route === target && !witness.known.has(target)));
+      (id !== null || (!witness.interrupted && (witness.route ?? visibleRoute()) === target &&
+        !witness.known.has(target)));
     if (!bound()) fail('preflight');
     let users;
     try { users = await userTail(target, witness.expected); }
@@ -355,7 +405,6 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     }
     return {id: target, messageId: after[0]?.id ?? null};
   } finally {
-    witness.navigation?.abort();
-    delete witness.navigation;
+    if (witness.confirmed || witness.interrupted) witness.navigation?.abort();
   }
 }

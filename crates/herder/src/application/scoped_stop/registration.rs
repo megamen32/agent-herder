@@ -12,7 +12,9 @@ use crate::{
         address::{InstanceRef, SessionAddress, SessionRef},
     },
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -49,6 +51,11 @@ pub enum RegistrationError {
     UnverifiedExistingSession,
     Gate(GateError),
     Store,
+    Sqlite {
+        code: Option<ErrorCode>,
+        extended_code: Option<i32>,
+        commit_unverified: bool,
+    },
 }
 
 pub fn utc_now() -> Result<String, RegistrationError> {
@@ -61,8 +68,18 @@ impl From<GateError> for RegistrationError {
     }
 }
 impl From<rusqlite::Error> for RegistrationError {
-    fn from(_: rusqlite::Error) -> Self {
-        Self::Store
+    fn from(error: rusqlite::Error) -> Self {
+        Self::sqlite(error, false)
+    }
+}
+
+impl RegistrationError {
+    fn sqlite(error: rusqlite::Error, commit_unverified: bool) -> Self {
+        Self::Sqlite {
+            code: error.sqlite_error_code(),
+            extended_code: error.sqlite_error().map(|error| error.extended_code),
+            commit_unverified,
+        }
     }
 }
 
@@ -172,7 +189,7 @@ fn registration_harness(kind: &str) -> bool {
     extra_harness_kind(kind)
         || matches!(
             kind,
-            "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "zai"
+            "codex" | "opencode" | "zcode" | "claude" | "chatgpt" | "deepseek" | "zai"
         )
 }
 
@@ -666,7 +683,7 @@ impl ScopedAuthority {
             instance: instance.clone(),
             native_session_id: request.native_session_id.into(),
         };
-        let (_gate, mut writer) = self.lock()?;
+        let (_gate, mut writer) = self.lock_inner(false, RegistrationError::from)?;
         if let Some((payload, raw)) = previous_result(
             writer.connection(),
             &principal.id.0,
@@ -781,18 +798,42 @@ impl ScopedAuthority {
         } else {
             "register-replay-v1"
         };
+        let payload = format!("{prefix}:{hash}");
         record_completed(
             &tx,
             &principal.id.0,
             &target,
             request.request_key,
-            &format!("{prefix}:{hash}"),
+            &payload,
             proof.as_deref(),
             &result,
             request.now,
         )?;
-        tx.commit()?;
-        Ok(result)
+        let Err(error) = tx.execute_batch("COMMIT") else {
+            return Ok(result);
+        };
+        // Check the rollback explicitly; normal Transaction drop discards its result.
+        let nonblocking = tx.busy_timeout(std::time::Duration::ZERO).is_ok();
+        let was_open = !tx.is_autocommit();
+        let rolled_back = tx.finish().is_ok() && was_open;
+        if rolled_back || error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) {
+            return Err(error.into());
+        }
+        let db = writer.connection();
+        if nonblocking && db.is_autocommit() {
+            match previous_result(db, &principal.id.0, &target, request.request_key) {
+                Ok(None) => return Err(error.into()),
+                Ok(Some((stored_payload, raw)))
+                    if stored_payload == payload
+                        && serde_json::from_str::<RegistrationResult>(&raw)
+                            .is_ok_and(|stored| stored == result) =>
+                {
+                    return Ok(result);
+                }
+                _ => {}
+            }
+        }
+        Err(RegistrationError::sqlite(error, true))
     }
 
     /// Updating metadata requires an exact session-write grant. No stop or
@@ -1157,6 +1198,39 @@ mod tests {
                 identity("owner").require_self(None),
                 Err(crate::auth::identity::IdentityError::SelfBindingRequired)
             );
+        }
+    }
+
+    #[test]
+    fn busy_commit_leaves_no_registration_and_the_same_key_can_commit_once() {
+        let f = Fixture::new();
+        let probe = Probe::new("profile-a");
+        let mut reader = f.db();
+        let snapshot = reader.connection_mut().transaction().unwrap();
+        snapshot
+            .query_row("SELECT count(*) FROM session_bindings", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert!(matches!(
+            f.register(&probe, "blocked", None),
+            Err(RegistrationError::Sqlite {
+                code: Some(ErrorCode::DatabaseBusy),
+                commit_unverified: false,
+                ..
+            })
+        ));
+        snapshot.rollback().unwrap();
+        for table in ["session_bindings", "tasks", "intents"] {
+            assert_eq!(f.count(table), 0);
+        }
+        let result = f.register(&probe, "blocked", None).unwrap();
+        assert!(result.registered);
+        let replay = f.register(&probe, "blocked", None).unwrap();
+        assert!(replay.replayed);
+        assert_eq!(result.session_ref, replay.session_ref);
+        for table in ["session_bindings", "tasks", "intents"] {
+            assert_eq!(f.count(table), 1);
         }
     }
 

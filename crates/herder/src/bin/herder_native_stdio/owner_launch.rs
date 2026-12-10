@@ -6,7 +6,7 @@ use herder::{
         connection::CodexInstance,
         control::RequestReceiptLookup,
         create::CodexCreateControl,
-        read::{CodexReader, NativeMessageRole, QuotaConfigReader},
+        read::{CodexReader, QuotaConfigReader},
     },
     application::automation_jobs::JobRegistry,
     application::{
@@ -45,7 +45,10 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost},
+    workflows::{
+        CloudWorkflowCallback, WorkflowCompletionReader, WorkflowCreateResolver, WorkflowHost,
+        WorkflowReadError,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -567,51 +570,85 @@ struct OwnerNativeReader {
     reopened: Arc<NativeReader>,
 }
 
+pub(super) fn open_workflow_host(
+    (database, jobs, legacy_owner): (&std::path::Path, Arc<JobRegistry>, bool),
+    identity: ConnectionIdentity,
+    (create, deliver): (Arc<dyn ApplicationPort>, Arc<dyn ApplicationPort>),
+    create_resolver: Arc<dyn WorkflowCreateResolver>,
+    reader: Arc<dyn WorkflowCompletionReader>,
+    instance_ref: &str,
+    workspace: &std::path::Path,
+) -> std::io::Result<Arc<WorkflowApplication>> {
+    Ok(Arc::new(
+        WorkflowApplication::open_with_jobs(database, jobs)?
+            .with_legacy_jobs(legacy_owner)
+            .with_host(WorkflowHost {
+                identity,
+                create,
+                create_resolver: Some(create_resolver),
+                deliver,
+                mcp: Relay::configured().map(Arc::new),
+                callback: Some(Arc::new(CloudWorkflowCallback)),
+                reader,
+                instance_ref: instance_ref.to_owned(),
+                cwd: workspace.to_string_lossy().into_owned(),
+                reads: std::sync::OnceLock::new(),
+            }),
+    ))
+}
+
 struct CodexWorkflowReader {
-    control: Arc<Control>,
     messages: Arc<Mutex<CodexReader>>,
+    control: Option<Arc<Control>>,
 }
 
 impl WorkflowCompletionReader for CodexWorkflowReader {
+    fn mutation_finished(&self, native_session_id: &str, request_key: &str) -> bool {
+        let Some(control) = &self.control else {
+            return false;
+        };
+        let native = control.create.native_control();
+        let target = SessionAddress {
+            instance: native.instance().clone(),
+            native_session_id: native_session_id.to_owned(),
+        };
+        native.request_finished(&target, &RequestKey(request_key.to_owned()))
+    }
+
     fn completion(
         &self,
         native_session_id: &str,
         last_message_id: Option<&str>,
     ) -> Result<Option<herder::workflows::WorkflowCompletion>, String> {
-        let target = SessionAddress {
-            instance: self.control.create.native_control().instance().clone(),
-            native_session_id: native_session_id.to_owned(),
-        };
-        let thread = self
-            .control
-            .create
-            .native_control()
-            .read_snapshot_thread(&target)
-            .map_err(|error| error.0)?;
-        let status = thread["status"]["type"].as_str().unwrap_or_default();
-        if matches!(status, "failed" | "error" | "systemError") {
-            return Err("Codex turn reported an error".into());
+        let observed = self.observe(native_session_id, None, last_message_id);
+        match observed.read_error {
+            Some(error) => Err(error.summary().into()),
+            None => observed.outcome,
         }
-        if !matches!(status, "idle" | "completed" | "finished") {
-            return Ok(None);
-        }
-        let mut messages = self
-            .messages
-            .lock()
-            .map_err(|_| "Codex reader unavailable".to_owned())?;
-        let page = messages
-            .list_messages(native_session_id, None, 200)
-            .map_err(|error| error.to_string())?;
-        let Some(message) = page.data.into_iter().rev().find(|message| {
-            matches!(message.role, NativeMessageRole::Assistant) && message.text.is_some()
-        }) else {
-            return Ok(None);
+    }
+
+    fn observe(
+        &self,
+        native_session_id: &str,
+        turn_id: Option<&str>,
+        last_message_id: Option<&str>,
+    ) -> herder::workflows::AskObservation {
+        use herder::workflows::{AskObservation, codex_ask_observation};
+
+        let Ok(mut reader) = self.messages.try_lock() else {
+            return AskObservation::default();
         };
-        Ok(herder::workflows::take_unseen_completion(
-            last_message_id,
-            &message.id,
-            message.text,
-        ))
+        let result = reader
+            .read_workflow_turn(native_session_id, turn_id)
+            .map_err(herder::workflows::workflow_read_error);
+        match result {
+            Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(WorkflowReadError::Timeout) => AskObservation::default(),
+            Err(error) => AskObservation {
+                read_error: Some(error),
+                ..AskObservation::default()
+            },
+        }
     }
 }
 #[cfg(test)]
@@ -624,7 +661,7 @@ impl NativeSessionReader for OwnerNativeReader {
             .control
             .create
             .native_control()
-            .read_snapshot_thread(target)?;
+            .read_delivery_snapshot(target)?;
         Ok(super::native_reader::snapshot_from_metadata(
             target, &thread,
         ))
@@ -662,6 +699,21 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
+    fn read_workflow_turn(
+        &mut self,
+        address: &SessionAddress,
+        expected_turn: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, WorkflowReadError> {
+        ScopedMessageReader::read_workflow_turn(
+            &mut *self
+                .0
+                .lock()
+                .map_err(|_| WorkflowReadError::ConnectionUnavailable)?,
+            address,
+            expected_turn,
+        )
+    }
+
     fn read_messages(&mut self, a: &SessionAddress) -> Result<serde_json::Value, ()> {
         let mut r = self.0.lock().map_err(|_| ())?;
         ScopedMessageReader::read_messages(&mut *r, a)
@@ -1298,6 +1350,10 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
+    let workflow_messages = Arc::new(Mutex::new(CodexReader::open(
+        process.clone(),
+        Duration::from_secs(2),
+    )?));
     let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
@@ -1393,9 +1449,7 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(JobRegistry::open(WorkflowApplication::workflow_jobs_path(
-        &policy.db,
-    ))?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1405,7 +1459,7 @@ fn build_owner(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs))
+        .with_workflow_jobs(Some(workflow_jobs.clone()))
         .with_recovery_handoff(handoff, control.clone()),
     );
     let autopilot = opened
@@ -1461,29 +1515,25 @@ fn build_owner(
             .map(|process| Arc::new(process.with_automatic_continuation(true)))
         })
         .transpose()?;
-    let workflows = Arc::new(
-        WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
-            identity: identity.clone(),
-            create: create.clone(),
-            create_resolver: Some(Arc::new(ScopedCreateResolver::new(
-                identity.clone(),
-                grants.clone(),
-                authority.clone(),
-                Some(policy.clone()),
-                Some(reconciler.clone()),
-            ))),
-            deliver: deliver.clone(),
-            mcp: Relay::configured().map(Arc::new),
-            callback: Some(Arc::new(CloudWorkflowCallback)),
-            reader: Arc::new(CodexWorkflowReader {
-                control: control.clone(),
-                messages: messages.clone(),
-            }),
-            instance_ref: instance.instance_id.clone(),
-            cwd: workspace.to_string_lossy().into_owned(),
-            reads: std::sync::OnceLock::new(),
+    // Keep real resource waits disconnected until GPTAdmin #210 is verified.
+    let workflows = open_workflow_host(
+        (&policy.db, workflow_jobs, opened.legacy_workflow_owner),
+        identity.clone(),
+        (create.clone(), deliver.clone()),
+        Arc::new(ScopedCreateResolver::new(
+            identity.clone(),
+            grants.clone(),
+            authority.clone(),
+            Some(policy.clone()),
+            Some(reconciler.clone()),
+        )),
+        Arc::new(CodexWorkflowReader {
+            messages: workflow_messages,
+            control: Some(control.clone()),
         }),
-    );
+        &instance.instance_id,
+        &workspace,
+    )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
@@ -1499,7 +1549,7 @@ fn build_owner(
         policy: policy.clone(),
         messages,
         reader,
-        create,
+        create: create.clone(),
         deliver,
         resources,
         interrupt: control.clone(),
@@ -1512,6 +1562,10 @@ fn build_owner(
     let _ = workflows.attach_reads(app.clone());
     let app = super::owner_coordination::mount(app, &instance.node.0, authority.caller_session());
     let server = ScopedTaskServer::new(identity.clone(), grants, authority, app)
+        .with_request_limit(opened.owner.request_limit)
+        .with_owner_label(instance.instance_id.clone())
+        .with_create_queue(create)
+        .with_saturated_stop_hold()
         .with_create_policy(policy.clone())
         .with_reconciler(reconciler);
     Ok(super::owner_opencode::BoundOwner {
@@ -1521,6 +1575,8 @@ fn build_owner(
             reader: control.reader.clone(),
         }),
         adapter_available: true,
+        workflow_engine: true,
+        legacy_workflow_owner: opened.legacy_workflow_owner,
         autopilot,
         process,
         harness: "codex".into(),

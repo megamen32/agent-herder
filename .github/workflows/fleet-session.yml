@@ -86,7 +86,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target-rust-core
-          key: rust-core-${{ runner.os }}-${{ hashFiles('crates/*/Cargo.lock', 'rust-toolchain.toml') }}
+          key: rust-core-${{ runner.os }}-${{ hashFiles('crates/*/Cargo.lock', 'deploy/fleet/owner-bootstrap/Cargo.lock', 'rust-toolchain.toml') }}
       - name: TypeScript for the workflow compiler tests
         run: npm install --prefix "$RUNNER_TEMP/ts" --no-save --no-audit --no-fund typescript@5.9.3
       - name: Release build of the deployed binary
@@ -97,6 +97,15 @@ jobs:
         env:
           AGENT_HERDER_TYPESCRIPT_MODULE: ${{ runner.temp }}/ts/node_modules/typescript/lib/typescript.js
         run: cargo test --locked --manifest-path crates/herder/Cargo.toml --target-dir target-rust-core --lib
+      - name: Build the isolated owner bootstrap
+        run: cargo build --locked --release --manifest-path deploy/fleet/owner-bootstrap/Cargo.toml --target-dir target-rust-core
+      - name: Verify the external MCP door on the built binary
+        shell: bash
+        run: |
+          /usr/bin/python3 -uB tests/native/mcp_external_blackbox.py \
+            --binary target-rust-core/release/herder-http \
+            --bootstrap target-rust-core/release/ahap-owner-bootstrap \
+            --report "$RUNNER_TEMP/mcp-external-blackbox.json"
 
   native-recovery:
     name: Native Codex and OpenCode recovery with a fake model

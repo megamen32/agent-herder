@@ -167,7 +167,11 @@ impl ScopedAuthority {
             return Err(GateError::Invalid);
         };
         let (snapshot, persisted) = {
-            let (_guard, writer) = self.lock()?;
+            let writer = self.read_snapshot()?;
+            writer
+                .connection()
+                .execute_batch("BEGIN DEFERRED")
+                .map_err(|_| GateError::Store)?;
             let Some(snapshot) = delivery_snapshot(
                 writer.connection(),
                 task_id,
@@ -204,9 +208,11 @@ impl ScopedAuthority {
                 None => None,
             };
             if let Some(receipt) = &persisted
-                && snapshot.already_confirmed(receipt) && !snapshot.dispatch_needs_finalization() {
-                    return Ok(Reconciliation::Confirmed(receipt.clone()));
-                }
+                && snapshot.already_confirmed(receipt)
+                && !snapshot.dispatch_needs_finalization()
+            {
+                return Ok(Reconciliation::Confirmed(receipt.clone()));
+            }
             if snapshot.task_status == "completed"
                 && !snapshot.completed_unknown()
                 && !persisted
