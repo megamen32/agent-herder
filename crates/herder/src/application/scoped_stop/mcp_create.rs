@@ -48,7 +48,7 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
     named_cwd: Option<std::path::PathBuf>,
-    owner: Option<(String, bool)>,
+    owner: Option<(String, bool, &'static str)>,
     grants: Vec<Grant>,
     creator: Arc<C>,
     issuer: Arc<I>,
@@ -64,7 +64,11 @@ impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
         self
     }
     pub fn with_codex_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
-        self.owner = Some((principal, restrict_cwd));
+        self.owner = Some((principal, restrict_cwd, "codex"));
+        self
+    }
+    pub fn with_opencode_owner(mut self, principal: String, restrict_cwd: bool) -> Self {
+        self.owner = Some((principal, restrict_cwd, "opencode"));
         self
     }
     pub fn new(
@@ -299,8 +303,11 @@ where
                     "Select the authorized instance reference from discovery and retry.",
                 ));
             }
-            let owner = self.owner.as_ref().filter(|(id, _)| id == &principal.id.0);
-            if project_ref.is_some() && !matches!(owner, Some((_, false))) {
+            let owner = self
+                .owner
+                .as_ref()
+                .filter(|(id, _, _)| id == &principal.id.0);
+            if project_ref.is_some() && !matches!(owner, Some((_, false, _))) {
                 return Some(input_error(
                     "project_unsupported",
                     "project_ref",
@@ -337,20 +344,24 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            if model.as_deref().is_some_and(|s| {
-                owner.is_none()
-                    || s.is_empty()
-                    || s.len() > 128
-                    || !s.as_bytes()[0].is_ascii_alphanumeric()
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }) {
+            let opencode_owner = matches!(owner, Some((_, _, "opencode")));
+            if model
+                .as_deref()
+                .is_some_and(|model| owner.is_none() || !valid_model_id(model, opencode_owner))
+            {
+                let (issue, expected) = if opencode_owner {
+                    (
+                        "invalid OpenCode model",
+                        "provider/model from the owner catalog",
+                    )
+                } else {
+                    ("invalid Codex model", "protected route model")
+                };
                 return Some(input_error(
                     "invalid_model",
                     "model",
-                    "invalid Codex model",
-                    "protected route model",
+                    issue,
+                    expected,
                     "Select the model supported by the owner binding.",
                 ));
             }
@@ -639,8 +650,8 @@ where
                     } else {
                         None
                     };
-                    if let Some(sender) = callback_sender
-                        .filter(crate::application::claude_web_parent::is_claude_web)
+                    if let Some(sender) =
+                        callback_sender.filter(crate::application::claude_web_parent::is_claude_web)
                     {
                         let callback = crate::application::claude_web_parent::CloudCompletion {
                             sender,
@@ -700,5 +711,49 @@ where
                 )),
             }
         })
+    }
+}
+
+fn valid_model_id(model: &str, allow_slash: bool) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && !model.contains("..")
+        && !model.starts_with('/')
+        && !model.ends_with('/')
+        && (!allow_slash || !model.contains("//"))
+        && model.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || b"._-".contains(&byte) || (allow_slash && byte == b'/')
+        })
+}
+
+#[cfg(test)]
+mod model_id_tests {
+    use super::valid_model_id;
+
+    #[test]
+    fn opencode_model_ids_accept_provider_paths() {
+        assert!(valid_model_id("opencodex/gpt-5.6-sol", true));
+        assert!(valid_model_id(
+            "opencodex/omniroute/opencode/glm-5.3-flash-free",
+            true
+        ));
+        assert!(!valid_model_id("opencodex/gpt-5.6-sol", false));
+    }
+
+    #[test]
+    fn model_ids_reject_unsafe_or_ambiguous_paths() {
+        for model in [
+            "",
+            "/provider/model",
+            "provider/model/",
+            "provider//model",
+            "provider/../model",
+            ".model",
+            "provider/model\n",
+        ] {
+            assert!(!valid_model_id(model, true), "accepted {model:?}");
+        }
+        assert!(!valid_model_id(&"a".repeat(129), true));
     }
 }
