@@ -15,6 +15,57 @@ def load(name, path):
 rollout = load("rollout_rust_http", "deploy/fleet/rollout-rust-http.py")
 builder = load("build_rust_http", "deploy/fleet/build-rust-http.py")
 class CatalogSelection(unittest.TestCase):
+    def test_writer_verification_failure_restarts_unchanged_previous_service(self):
+        self.assert_writer_failure_recovery(fail_at=1)
+
+    def test_writer_verification_failure_after_switch_restores_previous_service(self):
+        self.assert_writer_failure_recovery(fail_at=2)
+
+    def assert_writer_failure_recovery(self, fail_at):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            release = root / new
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"database": str(root / "owner.db")}))
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            old_config = json.dumps({"sourceSha": old}).encode()
+            state["config"].write_bytes(old_config)
+            state["dropin"].write_bytes(b"previous service configuration")
+            state["current"].symlink_to(root / old)
+            args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
+                             rollback=False, public_origin=None, port=18787, auth_config=None,
+                             owner_profiles=[profile], web_root=root)
+            events = []
+            checks = []
+
+            def verify(_):
+                checks.append(True)
+                if len(checks) >= fail_at:
+                    raise ValueError("workflow_writers_not_quiescent")
+
+            def command(argv, **kwargs):
+                if argv[0] == "git":
+                    return Mock(returncode=0)
+                if argv[-1] == "daemon-reload":
+                    return Mock(returncode=0)
+                self.assertEqual(argv, ["systemctl", "--user", "start", args.unit])
+                self.assertEqual(state["config"].read_bytes(), old_config)
+                self.assertEqual(state["dropin"].read_bytes(), b"previous service configuration")
+                self.assertEqual(os.readlink(state["current"]), str(root / old))
+                events.append("previous started")
+                return Mock(returncode=0)
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "quiesce_unit", side_effect=lambda _: events.append("stopped")),
+                  patch.object(rollout, "verify_external_workflow_writers", side_effect=verify),
+                  patch.object(rollout.subprocess, "run", side_effect=command)):
+                with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                    rollout.apply(args, Mock(spec=rollout.ResourceLease))
+            self.assertEqual(events, ["stopped", "previous started"])
+            self.assertEqual(len(checks), fail_at)
+
     def test_apply_refuses_to_switch_or_start_when_quiescence_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

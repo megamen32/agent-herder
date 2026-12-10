@@ -371,8 +371,9 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
     # Refuse known-incompatible targets without taking the running service down.
     check_rollback_workflows(affected_stores, binary)
     quiesce_unit(args.unit)
-    verify_external_workflow_writers(affected_stores)
+    candidate_started = False
     try:
+        verify_external_workflow_writers(affected_stores)
         lease.assert_healthy()
         check_rollback_workflows(affected_stores, binary)
         write_atomic(state["dropin"], command, 0o600)
@@ -382,6 +383,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         os.replace(temporary_link, state["current"])
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         verify_external_workflow_writers(affected_stores)
+        candidate_started = True  # A failed start may still have launched the candidate.
         subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -415,8 +417,9 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
                 or observed_link not in (old_link, str(release))
                 or (observed_link is None and state["current"].exists())):
             raise RuntimeError("rust_rollback_state_changed")
-        quiesce_unit(args.unit)
-        verify_external_workflow_writers(affected_stores)
+        if candidate_started:
+            quiesce_unit(args.unit)
+            verify_external_workflow_writers(affected_stores)
         check_rollback_workflows(affected_stores, previous_binary)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
@@ -429,8 +432,8 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             os.replace(temporary_link, state["current"])
         else:
             state["current"].unlink(missing_ok=True)
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(["systemctl", "--user", "start", args.unit], check=False)
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         raise
 
 
