@@ -3,6 +3,10 @@
 Перед работой прочитай [текущее состояние Agent Herder](docs/AGENT-HERDER-CURRENT-STATE.md). Сверяй установленную версию и сохранённые результаты перед повторной проверкой.
 Порядок первого изолированного запуска из исходников описан в [docs/dev-instance.md](docs/dev-instance.md).
 
+## Многошаговая поставка
+
+Используй OpenChamber Workflow: исправления, детерминированные тесты, независимое ревью, интеграция, обязательные защищённые merge в main, push, deploy с rollback и приёмка на реальном пользовательском пути. Неудачный гейт возвращай на исправление в том же запуске; пропустить merge или deploy можно только по явному исключению владельца.
+
 ## Проверка Rust-крейта перед слиянием
 
 На server-100: `cargo test --locked --manifest-path crates/herder/Cargo.toml --lib` с `PATH=$HOME/.cargo/bin:$PATH`, `CARGO_BUILD_JOBS=4`, `umask 077`, своим `TMPDIR` (каталог 0700) и `AGENT_HERDER_TYPESCRIPT_MODULE=<checkout>/node_modules/typescript/lib/typescript.js` (нужен `npm ci`). Без модуля TypeScript три теста движка не компилируют скрипты, без приватного `TMPDIR` тесты с приватным каталогом падают на режиме папки. Три теста флапят под нагрузкой в полном прогоне и зелёные отдельно: `adapters::codex::create::tests::timeout_is_unknown_and_thread_start_is_not_repeated`, `application::lease_queue::tests::concurrent_writers_observe_a_single_holder`, `application::process_resources::tests::declarations_are_advisory_and_removal_checks_exact_principal`. Сравнивай множество падающих тестов с базой, а не жди абсолютной зелёности.

@@ -287,6 +287,12 @@ struct WorkflowFile {
     automations: Vec<WorkflowAutomation>,
     #[serde(default)]
     state: Vec<WorkflowStateEntry>,
+    #[serde(default)]
+    state_revisions: BTreeMap<String, u64>,
+    #[serde(default)]
+    state_deletions: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    automation_revisions: BTreeMap<String, u64>,
 }
 
 /// Durable workflow source storage. The file is replaced atomically so a
@@ -420,6 +426,9 @@ impl WorkflowRepository {
             ));
         }
         let removed = file.workflows.remove(index);
+        for automation in file.automations.iter().filter(|item| item.workflow == name) {
+            file.automation_revisions.insert(automation.automation_ref.clone(), automation.revision);
+        }
         file.automations.retain(|item| item.workflow != name);
         self.write(&file)?;
         Ok(removed)
@@ -514,6 +523,8 @@ impl WorkflowRepository {
         }) {
             return Ok(existing.view());
         }
+        let state_identity = serde_json::to_string(&(workflow, key)).map_err(invalid_data)?;
+        let last_revision = file.state_revisions.get(&state_identity).copied().unwrap_or(0);
         let current = file
             .state
             .iter_mut()
@@ -539,7 +550,7 @@ impl WorkflowRepository {
             metadata,
             secret,
             secret_ref,
-            revision: current_revision + 1,
+            revision: current_revision.max(last_revision) + 1,
             last_writer_run: last_writer_run.map(str::to_owned),
             last_writer_at_ms: now,
             last_writer_key: writer_key.to_owned(),
@@ -549,6 +560,7 @@ impl WorkflowRepository {
         } else {
             file.state.push(next.clone());
         }
+        file.state_revisions.insert(state_identity, next.revision);
         self.write(&file)?;
         Ok(next.view())
     }
@@ -559,8 +571,15 @@ impl WorkflowRepository {
         key: &str,
         revision: u64,
     ) -> io::Result<WorkflowStateView> {
+        self.delete_state_with_receipt(workflow, key, revision, None)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "workflow state not found"))
+    }
+
+    fn delete_state_with_receipt(&self, workflow: &str, key: &str, revision: u64, receipt: Option<&str>) -> io::Result<Option<WorkflowStateView>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let mut file = self.read()?;
+        if receipt.is_some_and(|receipt| file.state_deletions.contains(receipt)) {
+            return Ok(None);
+        }
         let index = file
             .state
             .iter()
@@ -573,8 +592,11 @@ impl WorkflowRepository {
             ));
         }
         let removed = file.state.remove(index).view();
+        let identity = serde_json::to_string(&(workflow, key)).map_err(invalid_data)?;
+        file.state_revisions.insert(identity, removed.revision);
+        if let Some(receipt) = receipt { file.state_deletions.insert(receipt.to_owned()); }
         self.write(&file)?;
-        Ok(removed)
+        Ok(Some(removed))
     }
 
     fn state_value(&self, workflow: &str, key: &str) -> io::Result<Option<Value>> {
@@ -645,6 +667,12 @@ impl WorkflowRepository {
         }
         workflows.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(workflows)
+    }
+
+    fn webhook_workflows(&self, event: &Value) -> io::Result<Vec<WorkflowDefinition>> {
+        let _guard = self.lock.lock().map_err(lock_error)?;
+        let file = self.read()?;
+        Ok(file.workflows.into_iter().filter(|workflow| file.automations.iter().any(|automation| automation.enabled && automation.workflow == workflow.name && automation.trigger.webhook.as_ref().is_some_and(|webhook| webhook_matches(webhook, event)))).collect())
     }
 
     pub fn get(&self, name: &str) -> io::Result<Option<WorkflowDefinition>> {
@@ -732,6 +760,9 @@ fn sync_automations(
         .cloned()
         .map(|item| (item.automation_ref.clone(), item))
         .collect();
+    for automation in previous.values() {
+        file.automation_revisions.insert(automation.automation_ref.clone(), automation.revision);
+    }
     file.automations
         .retain(|item| item.workflow != definition.name);
     for (index, trigger) in definition
@@ -759,11 +790,11 @@ fn sync_automations(
                 ..existing.clone()
             },
             None => WorkflowAutomation {
+                revision: file.automation_revisions.get(&automation_ref).copied().unwrap_or(0) + 1,
                 automation_ref,
                 workflow: definition.name.clone(),
                 trigger,
                 enabled: true,
-                revision: 1,
                 created_at_ms: now,
                 updated_at_ms: now,
                 next_fire_at_ms,
@@ -1714,6 +1745,9 @@ fn materialize_http_request(
                 serde_json::to_vec(&value).expect("JSON body serializes")
             }
         });
+    if !allow_private && url.scheme() != "https" && !secrets.is_empty() {
+        return Err("HTTP requests containing credentials require HTTPS".into());
+    }
     let request_bytes = url.as_str().len()
         + headers
             .iter()
@@ -1765,7 +1799,7 @@ async fn execute_http_request(
             execute_http_attempt(&request, allow_private),
         )
         .await
-        .map_err(|_| "HTTP request timed out".to_owned())?;
+        .unwrap_or_else(|_| Err("HTTP request timed out".to_owned()));
         match result {
             Ok(response)
                 if attempt < retries
@@ -1896,17 +1930,30 @@ fn redact_text(text: String, secrets: &[String]) -> String {
         let encoded = serde_json::to_string(secret).unwrap_or_default();
         [secret.clone(), encoded.get(1..encoded.len().saturating_sub(1)).unwrap_or("").to_owned()]
     }).filter(|pattern| !pattern.is_empty()).collect();
-    let mut remaining = text.as_str();
+    if patterns.is_empty() { return text; }
+    let mut patterns = patterns;
+    patterns.sort_by_key(|item| std::cmp::Reverse(item.len()));
+    let pattern = patterns.iter().map(|pattern| regex::escape(pattern)).collect::<Vec<_>>();
+    let Ok(pattern) = regex::RegexBuilder::new(&pattern.join("|")).size_limit(16 * 1024 * 1024).build() else { return "[REDACTED]".into(); };
     let mut redacted = String::new();
-    loop {
-        let next = patterns.iter().filter_map(|pattern| remaining.find(pattern).map(|pos| (pos, pattern.len()))).min_by_key(|(pos, len)| (*pos, std::cmp::Reverse(*len)));
-        let Some((pos, len)) = next else { redacted.push_str(remaining); break; };
-        redacted.push_str(&remaining[..pos]);
+    let mut end = 0;
+    for found in pattern.find_iter(&text) {
+        redacted.push_str(&text[end..found.start()]);
         redacted.push_str("[REDACTED]");
         if redacted.len() > HTTP_RESPONSE_LIMIT { return "[REDACTED]".into(); }
-        remaining = &remaining[pos + len..];
+        end = found.end();
     }
+    redacted.push_str(&text[end..]);
     if redacted.len() > HTTP_RESPONSE_LIMIT { "[REDACTED]".into() } else { redacted }
+}
+
+fn redact_json(value: Value, secrets: &[String]) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_text(text, secrets)),
+        Value::Array(items) => Value::Array(items.into_iter().map(|item| redact_json(item, secrets)).collect()),
+        Value::Object(items) => Value::Object(items.into_iter().map(|(key, value)| (redact_text(key, secrets), redact_json(value, secrets))).collect()),
+        other => other,
+    }
 }
 
 pub fn browser_mcp_request(tool: &str, args: Value) -> (&'static str, Value) {
@@ -2783,13 +2830,25 @@ impl WorkflowApplication {
         args: Value,
         cpu_limit: Option<u64>,
     ) -> Result<JobRecord, &'static str> {
+        self.start_run_with_request_key(name, source, args, cpu_limit, None)
+    }
+    fn start_run_with_request_key(
+        &self,
+        name: String,
+        source: String,
+        args: Value,
+        cpu_limit: Option<u64>,
+        manual_key: Option<String>,
+    ) -> Result<JobRecord, &'static str> {
+        if manual_key.as_ref().is_some_and(|key| key.is_empty() || key.len() > 200) { return Err("workflow_request_key_invalid"); }
         // Keep retries compatible with runs admitted before string arguments were normalized.
-        let request_key = format!(
+        let derived_key = format!(
             "{}:{}{}",
             name,
             digest(args.to_string().as_bytes()),
             cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default()
         );
+        let request_key = manual_key.as_ref().map_or(derived_key, |key| format!("{name}:manual:{}", digest(key.as_bytes())));
         let mut args = normalize_workflow_args(args);
         if name == "coderabbit-fix"
             && let Some(args) = args.as_object_mut()
@@ -2810,7 +2869,7 @@ impl WorkflowApplication {
             .unwrap_or(0);
         let source = compile_workflow(&compose_source(&blocks, &source))
             .map_err(|_| "workflow_compile_failed")?;
-        if cpu_limit.is_none() && legacy_request_key != request_key {
+        if manual_key.is_none() && cpu_limit.is_none() && legacy_request_key != request_key {
             let jobs = self.jobs.list().map_err(|_| "workflow_store_unavailable")?;
             if let Some(job) = jobs
                 .iter()
@@ -2827,6 +2886,7 @@ impl WorkflowApplication {
         }
         let mut metadata = json!({
             "args": args,
+            "source": source,
             "workflow": name,
             "workflow_name": name,
             "definition_revision": definition_revision,
@@ -2908,29 +2968,12 @@ impl WorkflowApplication {
     }
 
     fn trigger_event(&self, event: &Value) -> Result<Vec<JobRecord>, &'static str> {
-        let automations = self
-            .workflows
-            .list_automations(None)
-            .map_err(|_| "workflow_store_unavailable")?;
-        let mut enabled = Vec::new();
-        for automation in automations {
-            if automation.enabled
-                && automation
-                    .trigger
-                    .webhook
-                    .as_ref()
-                    .is_some_and(|webhook| webhook_matches(webhook, event))
-                && !enabled.contains(&automation.workflow)
-            {
-                enabled.push(automation.workflow);
-            }
-        }
         self.workflows
-            .list()
+            .webhook_workflows(event)
             .map_err(|_| "workflow_store_unavailable")?
             .into_iter()
             .try_fold(Vec::new(), |mut runs, workflow| {
-                if enabled.contains(&workflow.name) && workflow.name != "coderabbit-fix" {
+                if workflow.name != "coderabbit-fix" {
                     runs.push(self.start_run(workflow.name, workflow.source, event.clone())?);
                 }
                 Ok(runs)
@@ -3104,6 +3147,10 @@ impl WorkflowApplication {
                 continue;
             }
             let Some(result) = job.result.as_ref() else {
+                if let Some(source) = job.metadata.as_ref().and_then(|metadata| metadata["source"].as_str()) {
+                    self.spawn_advance(job.id.clone(), source.to_owned(), Journal::new());
+                    continue;
+                }
                 let _ = self.jobs.update(&job.id, |job| {
                     if job.state == JobState::Waiting && job.result.is_none() {
                         job.state = JobState::Failed;
@@ -4255,7 +4302,7 @@ impl WorkflowApplication {
                     .as_u64()
                     .ok_or_else(|| "workflow state revision is required".to_owned())?;
                 self.workflows
-                    .delete_state(&workflow, key()?, revision)
+                    .delete_state_with_receipt(&workflow, key()?, revision, Some(&format!("{run_id}:{}", call.key)))
                     .map(|_| Value::Null)
                     .map_err(|error| error.to_string())
             }
@@ -4289,8 +4336,8 @@ impl WorkflowApplication {
         let workflow = self.workflow_for_run(run_id)?;
         let mut secrets = response.secrets;
         secrets.extend(response.cookies.iter().map(|(_, value)| value.clone()).filter(|value| !value.is_empty()));
-        let text = redact_text(response.text, &secrets);
-        let parsed = serde_json::from_str::<Value>(&text).ok();
+        let parsed = serde_json::from_str::<Value>(&response.text).ok().map(|value| redact_json(value, &secrets));
+        let text = parsed.as_ref().map(Value::to_string).unwrap_or_else(|| redact_text(response.text, &secrets));
         let mut headers = serde_json::Map::new();
         for (name, values) in response.headers {
             let values = if sensitive_header(&name) {
@@ -6459,8 +6506,8 @@ pub fn definition_graph(name: &str, revision: u64, source: &str) -> Value {
 /// Runtime trace without call arguments or values. This keeps secrets and HTTP
 /// material out of inspection responses while retaining exact admitted sessions.
 pub fn execution_graph(run: &JobRecord) -> Value {
-    let result = run.result.as_ref().unwrap_or(&Value::Null);
     let metadata = run.metadata.as_ref().unwrap_or(&Value::Null);
+    let result = if run.state == JobState::Completed { metadata } else { run.result.as_ref().unwrap_or(&Value::Null) };
     let journal = result["journal"]
         .as_object()
         .or_else(|| metadata["journal"].as_object());
@@ -6882,7 +6929,7 @@ impl ApplicationPort for WorkflowApplication {
                             Some(CallToolResult::structured(json!({"workflow": definition})))
                         }
                         Err(error) if error.kind() == io::ErrorKind::InvalidInput => Some(
-                            Self::detailed_error("workflow_revision_conflict", &error.to_string()),
+                            Self::detailed_error(if error.to_string() == "workflow revision conflict" { "workflow_revision_conflict" } else { "workflow_invalid_definition" }, &error.to_string()),
                         ),
                         Err(_) => Some(Self::error("workflow_store_unavailable")),
                     }
@@ -6943,13 +6990,14 @@ impl ApplicationPort for WorkflowApplication {
                     name,
                     args,
                     limits,
+                    request_key,
                 }) => {
                     let workflow = match self.workflows.get(&name) {
                         Ok(Some(workflow)) => workflow,
                         Ok(None) => return Some(Self::error("workflow_not_found")),
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
-                    let job = match self.start_run_with_limit(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms)) {
+                    let job = match self.start_run_with_request_key(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms), request_key) {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),
                     };
@@ -7454,7 +7502,7 @@ fn run_step_interruptible(
             )
         };
         ctx.eval::<(), _>(format!(
-            "{}\n{}\nglobalThis.__args = {args_literal};\n{}",
+            "{}\n{{\n{}\nglobalThis.__args = {args_literal};\n{}\n}}",
             PRELUDE,
             source,
             r#"
@@ -7777,6 +7825,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_cron_is_not_reported_as_revision_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref:None, name:"invalid".into(), source:"export const on = {cron:'invalid'}; async function main() {}".into(), triggers:None, expected_revision:Some(0) })).await.unwrap();
+        assert_eq!(response.structured_content.unwrap()["code"], "workflow_invalid_definition");
+    }
+
+    #[tokio::test]
+    async fn manual_run_attempts_are_distinct_but_retries_are_idempotent() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "async function main() { return 1; }";
+        let first = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-1".into())).unwrap();
+        let retry = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-1".into())).unwrap();
+        let next = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-2".into())).unwrap();
+        assert_eq!(first.id, retry.id);
+        assert_ne!(first.id, next.id);
+    }
+
+    #[tokio::test]
+    async fn webhook_uses_one_definition_and_trigger_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let source = "export const on = {webhook:{source:'test',event:'push'}}; async function main() { return 'old'; }";
+        let first = repo.save_source("sample", source, Some(0)).unwrap();
+        let snapshot = repo.webhook_workflows(&json!({"source":"test","event":"push"})).unwrap();
+        repo.save_source("sample", "export const on = {webhook:{source:'test',event:'release'}}; async function main() { return 'new'; }", Some(first.revision)).unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].source, source);
+        assert!(repo.webhook_workflows(&json!({"source":"test","event":"push"})).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn admitted_workflow_without_snapshot_recovers_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let source = compile_workflow("async function main() { return 42; }").unwrap();
+        let run = app.jobs.admit("workflow", "admitted", None, Some(json!({"workflow":"sample","source":source,"args":null,"stable_ask_keys":true})), |_| false).unwrap().0;
+        drop(app);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        reopened.tick();
+        let result = terminal(&reopened, &run.id).await;
+        assert_eq!(result.state, JobState::Completed);
+        assert_eq!(result.result, Some(json!(42)));
+    }
+
+    #[tokio::test]
+    async fn redaction_handles_many_occurrences_with_absent_patterns() {
+        let text = "a".repeat(262_144);
+        let result = redact_text(text, &["a".into(), "not-present".into()]);
+        assert!(result.len() <= HTTP_RESPONSE_LIMIT);
+        assert!(!result.contains('a'));
+    }
+
+    #[tokio::test]
+    async fn decoded_json_never_exposes_escaped_secret() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let run = app.jobs.admit("workflow", "escaped", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+        let response = RawHttpResponse { status:200, headers:BTreeMap::new(), cookies:vec![], text:r#"{"echo":"\u0073ecret"}"#.into(), secrets:vec!["secret".into()] };
+        assert!(!app.project_http_response(&run.id, "0:http", response).unwrap().to_string().contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn recreated_automation_rejects_stale_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let source = "export const on = {cron: '* * * * *'}; async function main() {}";
+        let first = repo.save_source("sample", source, Some(0)).unwrap();
+        let automation = repo.list_automations(Some("sample")).unwrap().remove(0);
+        repo.delete("sample", first.revision).unwrap();
+        repo.save_source("sample", source, Some(0)).unwrap();
+        assert!(repo.set_automation(&automation.automation_ref, automation.revision, false).is_err());
+    }
+
+    #[tokio::test]
+    async fn deleted_state_revision_and_receipt_survive_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let run = app.jobs.admit("workflow", "deletion", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+        let first = app.workflows.set_state("sample", "cursor", json!(1), false, None, Some(0), None, "set-1").unwrap();
+        let call = PendingCall { key:"0:state.delete".into(), kind:"state.delete".into(), args:json!({"key":"cursor","revision":first.revision}) };
+        assert_eq!(app.execute_state(&run.id, &call).unwrap(), Value::Null);
+        drop(app);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        assert_eq!(reopened.execute_state(&run.id, &call).unwrap(), Value::Null);
+        let next = reopened.workflows.set_state("sample", "cursor", json!(2), false, None, Some(0), None, "set-2").unwrap();
+        assert!(next.revision > first.revision);
+        assert!(reopened.workflows.delete_state("sample", "cursor", first.revision).is_err());
+        assert!(reopened.workflows.delete_state("sample", "absent", 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn credentials_require_https_before_dispatch() {
+        for field in ["headers", "cookies", "body", "query"] {
+            let mut input = json!({"url":"http://example.com/"});
+            input[field] = match field {
+                "headers" => json!({"authorization":"bearer"}),
+                "cookies" => json!({"sid":"cookie"}),
+                "body" => json!({"secretRef":"test"}),
+                _ => json!({"key":{"secretRef":"test"}}),
+            };
+            let request = serde_json::from_value(input).unwrap();
+            assert!(materialize_http_request(request, |_| Ok("secret".into()), false).is_err(), "{field}");
+        }
+    }
+
+    #[tokio::test]
+    async fn safe_http_retries_timeout_but_mutation_does_not() {
+        for (method, expected) in [("GET", 2), ("POST", 1)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let mut sockets = Vec::new();
+                while let Ok(Ok((socket, _))) = tokio::time::timeout(Duration::from_millis(250), listener.accept()).await { sockets.push(socket); }
+                sockets.len()
+            });
+            let request = serde_json::from_value(json!({"url":format!("http://{address}/"),"method":method,"retries":1,"timeoutMs":50})).unwrap();
+            let _ = execute_http_request(request, |_| Err("unused".into()), true).await;
+            assert_eq!(server.await.unwrap(), expected, "{method}");
+        }
+    }
+
+    #[test]
+    fn workflow_local_state_name_does_not_collide_with_facade() {
+        let compiled = compile_workflow("const state = 17; export default async function main() { return state; }").unwrap();
+        assert_eq!(run_step(&compiled, &Journal::new(), &Value::Null), StepResult::Completed(json!(17)));
+        let compiled = compile_workflow("export default async function main() { return await state.get('key'); }").unwrap();
+        assert!(matches!(run_step(&compiled, &Journal::new(), &Value::Null), StepResult::Suspended(_)));
+    }
+
+    #[test]
+    fn completed_execution_graph_uses_engine_journal() {
+        let run = JobRecord { id:"run".into(), kind:"workflow".into(), request_key:"key".into(), state:JobState::Completed, created_at_ms:1, updated_at_ms:2, owner_session_id:None, progress:100, status_message:None, result:Some(json!({"journal":{}})), metadata:Some(json!({"journal":{"0:http":{"ok":true,"value":null}},"workflow":"sample"})), error:None };
+        assert_eq!(execution_graph(&run)["nodes"][0]["kind"], "http");
+    }
+
+    #[tokio::test]
     async fn legacy_invalid_cron_does_not_prevent_owner_startup() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("workflows.json");
@@ -7911,6 +8099,34 @@ mod tests {
             assert_eq!(done.state, JobState::Failed);
             assert!(done.error.unwrap_or_default().contains("outcome unknown"), "{kind}");
             assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 1, "{kind} was re-dispatched");
+        }
+    }
+
+    #[tokio::test]
+    async fn tick_recovers_saved_immediate_receipt_without_repeating_effect() {
+        for kind in ["http", "browser"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("owner.db");
+            let app = WorkflowApplication::open(&database).unwrap();
+            let source = if kind == "http" { "async function main() { await http({url:'https://example.com'}); return 42; }" } else { "async function main() { await browser('test','effect',{}); return 42; }" };
+            let compiled = compile_workflow(source).unwrap();
+            let StepResult::Suspended(pending) = run_step(&compiled, &Journal::new(), &Value::Null) else { panic!("expected call") };
+            let key = pending[0].key.clone();
+            let run = app.jobs.admit("workflow", kind, None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+            app.jobs.update(&run.id, |job| {
+                job.state = JobState::Running;
+                job.result = Some(json!({"source":compiled,"journal":{key.clone():{"ok":true,"value":null}},"pending":pending,"dispatch":{key.clone():{"immediate_intent":true}}}));
+            }).unwrap();
+            drop(app);
+            let mut reopened = WorkflowApplication::open(&database).unwrap();
+            let effects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&effects);
+            reopened.immediate_test_effect = Some(Arc::new(move || { counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }));
+            reopened.tick();
+            let done = terminal(&reopened, &run.id).await;
+            assert_eq!(done.state, JobState::Completed, "{kind}: {done:?}");
+            assert_eq!(done.result, Some(json!(42)));
+            assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0, "{kind} was re-dispatched");
         }
     }
 
@@ -10383,6 +10599,7 @@ mod tests {
                     name: "example.api".into(),
                     args: Value::Null,
                     limits: None,
+                    request_key: None,
                 }),
             )
             .await
@@ -10794,6 +11011,7 @@ mod tests {
                     name: "example.lead-branch-debt".into(),
                     args: json!({"repos": [{"path": repo.to_string_lossy(), "main": "main"}]}),
                     limits: None,
+                    request_key: None,
                 }),
             )
             .await
@@ -11110,6 +11328,7 @@ mod tests {
                     name: "example.lead-sessions-stalled".into(),
                     args: json!({"stalled_minutes": 30}),
                     limits: None,
+                    request_key: None,
                 }),
             )
             .await

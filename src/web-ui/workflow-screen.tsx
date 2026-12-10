@@ -243,6 +243,7 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   const [operationError, setOperationError] = React.useState("");
   const [selectedExecution, setSelectedExecution] = React.useState<WorkflowExecution>();
   const selectionVersion = React.useRef(0);
+  const runAttempt = React.useRef<{ name: string; key: string } | undefined>(undefined);
 
   const openDefinition = React.useCallback(async (name: string) => {
     const version = ++selectionVersion.current;
@@ -291,7 +292,8 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
     const saved = creating
       ? await client.createDefinition({ name: draftName.trim(), source: draftSource })
       : await client.updateDefinition(definition!.name, { source: draftSource, expectedRevision: definition!.revision });
-    if (version === selectionVersion.current) { setDefinition(saved); setDraftName(saved.name); setDraftSource(saved.source); setCreating(false); }
+    const refreshed = await client.getDefinition(saved.name);
+    if (version === selectionVersion.current) { setDefinition(refreshed); setDraftName(refreshed.name); setDraftSource(refreshed.source); setCreating(false); }
     setOverview(await client.list());
   });
   const remove = () => {
@@ -301,7 +303,9 @@ export function WorkflowScreen({ client = defaultClient }: { client?: WorkflowCl
   };
   const run = () => {
     if (!definition) return;
-    void operate(async () => { const execution = await client.run(definition.name, {}); const next = await client.list(); setSelectedExecution([...next.activeRuns, ...next.executions].find((run) => run.id === execution.id) ?? execution); setOverview(next); });
+    const attempt = runAttempt.current?.name === definition.name ? runAttempt.current : { name: definition.name, key: crypto.randomUUID() };
+    runAttempt.current = attempt;
+    void operate(async () => { const execution = await client.run(definition.name, {}, attempt.key); const next = await client.list(execution.id); runAttempt.current = undefined; setSelectedExecution([...next.activeRuns, ...next.executions].find((run) => run.id === execution.id) ?? execution); setOverview(next); });
   };
   const toggleAutomation = (automation: WorkflowAutomation) => void operate(async () => {
     await client.setAutomationEnabled(automation.id, { enabled: !automation.enabled, expectedRevision: automation.revision });

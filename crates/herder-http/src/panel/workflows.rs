@@ -40,10 +40,11 @@ struct RunFilter {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RunWorkflow {
     #[serde(default)]
     args: Value,
+    request_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -184,7 +185,7 @@ async fn run(
     Json(input): Json<RunWorkflow>,
 ) -> Result<Json<Value>, Error> {
     panel
-        .call("workflow_run", json!({"name":name,"args":input.args}))
+        .call("workflow_run", json!({"name":name,"args":input.args,"request_key":input.request_key}))
         .await
         .map(Json)
 }

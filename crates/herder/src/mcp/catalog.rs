@@ -1902,6 +1902,7 @@ pub enum Workflow {
         name: String,
         args: serde_json::Value,
         limits: Option<WorkflowLimits>,
+        request_key: Option<String>,
     },
     Status {
         instance_ref: Option<String>,

@@ -95,7 +95,7 @@ export interface WorkflowClient {
   updateDefinition(name: string, input: { source: string; expectedRevision: number }): Promise<WorkflowDefinition>;
   deleteDefinition(name: string, expectedRevision: number): Promise<void>;
   setAutomationEnabled(id: string, input: { enabled: boolean; expectedRevision: number }): Promise<WorkflowAutomation>;
-  run(name: string, args: unknown): Promise<WorkflowExecution>;
+  run(name: string, args: unknown, requestKey?: string): Promise<WorkflowExecution>;
 }
 
 type ApiFailure = { error?: string };
@@ -145,7 +145,7 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
         request<{ automations: RuntimeAutomation[] }>("/api/workflow-automations"),
         request<{ runs: RuntimeRun[] }>("/api/workflow-runs"),
       ]);
-      const selected = runs.runs.find((run) => run.id === selectedRunId) ?? runs.runs[0];
+      const selected = runs.runs.find((run) => run.id === selectedRunId) ?? runs.runs.find((run) => ["queued", "running", "waiting", "cancelling"].includes(run.state)) ?? runs.runs[0];
       const executions = await Promise.all(runs.runs.map(async (run) => {
         if (run.id !== selected?.id) return runView(run);
         const [graph, state] = await Promise.all([
@@ -181,10 +181,10 @@ export function createWorkflowClient(fetchImpl: typeof fetch = fetch): WorkflowC
       `/api/workflow-automations/${encodeURIComponent(id)}`,
       { method: "PATCH", body: JSON.stringify({ enabled: input.enabled, revision: input.expectedRevision }) },
     )).automation),
-    run: async (name, args) => {
+    run: async (name, args, requestKey) => {
       const started = await request<{ run_id: string; status: WorkflowRunStatus }>(`${definitionPath(name)}/runs`, {
       method: "POST",
-      body: JSON.stringify({ args }),
+      body: JSON.stringify({ args, requestKey }),
       });
       const current = await request<{ run: RuntimeRun }>(`/api/workflow-runs/${encodeURIComponent(started.run_id)}`);
       return runView(current.run);

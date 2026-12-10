@@ -126,6 +126,16 @@ describe("workflow API contract", () => {
     await createWorkflowClient(fetchImpl).list("two");
     expect(calls.filter((path) => path.endsWith("/graph"))).toEqual(["/api/workflow-runs/two/graph"]);
   });
+  it("hydrates an active run before history on initial load", async () => {
+    const calls: string[] = [];
+    const fetchImpl: typeof fetch = async (input) => {
+      const path = String(input); calls.push(path);
+      const payload = path === "/api/workflows" ? { workflows: [] } : path === "/api/workflow-automations" ? { automations: [] } : path === "/api/workflow-runs" ? { runs: [{ id: "history", state: "completed", created_at_ms: 1000, updated_at_ms: 2000 }, { id: "active", state: "waiting", created_at_ms: 1000, updated_at_ms: 1000 }] } : { graph: { nodes: [] } };
+      return new Response(JSON.stringify(payload));
+    };
+    await createWorkflowClient(fetchImpl).list();
+    expect(calls.filter((path) => path.endsWith("/graph"))).toEqual(["/api/workflow-runs/active/graph"]);
+  });
   it("uses exact REST request shapes for definition CRUD, automation toggles, and manual runs", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -142,7 +152,7 @@ describe("workflow API contract", () => {
     await client.updateDefinition("review-release", { source: "phase('Ship')", expectedRevision: 4 });
     await client.deleteDefinition("review-release", 4);
     await client.setAutomationEnabled("automation-review", { enabled: true, expectedRevision: 2 });
-    await client.run("review-release", { branch: "main" });
+    await client.run("review-release", { branch: "main" }, "attempt-1");
 
     expect(calls.map(({ url, init }) => ({ url, method: init?.method ?? "GET", body: init?.body }))).toEqual([
       { url: "/api/workflows", method: "GET", body: undefined },
@@ -154,7 +164,7 @@ describe("workflow API contract", () => {
       { url: "/api/workflows/review-release", method: "PUT", body: JSON.stringify({ source: "phase('Ship')", expectedRevision: 4 }) },
       { url: "/api/workflows/review-release?revision=4", method: "DELETE", body: undefined },
       { url: "/api/workflow-automations/automation-review", method: "PATCH", body: JSON.stringify({ enabled: true, revision: 2 }) },
-      { url: "/api/workflows/review-release/runs", method: "POST", body: JSON.stringify({ args: { branch: "main" } }) },
+      { url: "/api/workflows/review-release/runs", method: "POST", body: JSON.stringify({ args: { branch: "main" }, requestKey: "attempt-1" }) },
       { url: "/api/workflow-runs/run", method: "GET", body: undefined },
     ]);
   });
@@ -221,6 +231,7 @@ describe("workflow code and inspection", () => {
     expect(source).toContain('role="alert"');
     expect(source).toContain('client.list(selectedExecution?.id)');
     expect(source).toContain('clearInterval(timer)');
+    expect(source).toContain('await client.getDefinition(saved.name)');
     expect(source).toContain('selectionVersion.current += 1');
     expect(source).toContain('setDraftName(""); setDraftSource("")');
     expect(readFileSync(new URL('../src/web-ui/workspace.css', import.meta.url), 'utf8')).toContain('.nav-item-chat,.nav-item-new,.nav-item-search,.nav-item-jobs,.nav-item-workflows,.nav-item-menu');
