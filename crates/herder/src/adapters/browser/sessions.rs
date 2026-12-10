@@ -944,7 +944,7 @@ impl Sessions {
             Ok(page) => page,
             Err(_) => {
                 self.drafts.reset(key).map_err(|_| Unknown)?;
-                return Err(BeforeSend);
+                return Err(BrowserSubmitError::refused("browser_page_create"));
             }
         };
         let target = fresh.target().to_owned();
@@ -971,7 +971,7 @@ impl Sessions {
                         .inspect(|_| {
                             armed.set(true);
                         })
-                        .map_err(|_| BeforeSend)
+                        .map_err(|_| BrowserSubmitError::refused("browser_attempt_persistence"))
                 }),
             )
             .await
@@ -981,7 +981,7 @@ impl Sessions {
                 if armed.get() {
                     Err(Unknown)
                 } else {
-                    Err(BeforeSend)
+                    Err(BrowserSubmitError::refused("browser_deadline_before_arm"))
                 }
             }),
         };
@@ -1027,7 +1027,7 @@ impl Sessions {
                 }
                 Ok(message)
             }
-            Err(BeforeSend) => {
+            Err(error @ (BeforeSend | BrowserSubmitError::BeforeSendReason(_))) => {
                 fresh.close_created().await;
                 self.drafts.reset(key).map_err(|_| Unknown)?;
                 if should_clear_home_draft(config.provider, armed.get()) {
@@ -1038,7 +1038,7 @@ impl Sessions {
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
                     clear_home_draft(config, text, cleanup).await;
                 }
-                Err(BeforeSend)
+                Err(error)
             }
             _ => {
                 if config.provider == Provider::ChatGpt
@@ -1074,35 +1074,46 @@ impl Sessions {
         files: &[BrowserAttachment],
         recovery: Option<&RecoveryInput>,
     ) -> Result<String, BrowserSubmitError> {
-        use BrowserSubmitError::{BeforeSend, Unknown};
+        use BrowserSubmitError::Unknown;
         let deadline = poll_deadline();
         if recovery.is_some() && !config.provider.supports_guarded_recovery() {
-            return Err(BeforeSend);
+            return Err(BrowserSubmitError::refused("browser_recovery_unsupported"));
         }
-        let session = config.provider.parse_id(id).map_err(|_| BeforeSend)?;
+        let session = config
+            .provider
+            .parse_id(id)
+            .map_err(|_| BrowserSubmitError::refused("browser_session_invalid"))?;
         self.anchor
             .verify_scope(config)
             .await
-            .map_err(|_| BeforeSend)?;
+            .map_err(|_| BrowserSubmitError::refused("browser_scope_mismatch"))?;
         let draft;
         let (remote, target) = match session {
             SessionId::Remote(remote) => (remote, None),
             SessionId::Draft(key) => {
-                draft = self.drafts.get(&key).map_err(|_| BeforeSend)?;
+                draft = self
+                    .drafts
+                    .get(&key)
+                    .map_err(|_| BrowserSubmitError::refused("browser_draft_unavailable"))?;
                 match (&draft.state, draft.remote_id.as_deref()) {
                     (DraftState::Pending, None) if recovery.is_none() => {
                         return self.first(config, deadline, &key, input, text, files).await;
                     }
                     (DraftState::Admitted, Some(remote)) => (remote, draft.target_id.as_deref()),
-                    _ if recovery.is_some() => return Err(BeforeSend),
+                    _ if recovery.is_some() => {
+                        return Err(BrowserSubmitError::refused("browser_recovery_draft"));
+                    }
                     _ => return Err(Unknown),
                 }
             }
         };
-        let writer = self
-            .writer_for(config, remote, target)
-            .await
-            .map_err(|_| BeforeSend)?;
+        let writer =
+            self.writer_for(config, remote, target)
+                .await
+                .map_err(|error| match error {
+                    RpcError::Refused(reason) => BrowserSubmitError::BeforeSendReason(reason),
+                    _ => BrowserSubmitError::refused("browser_writer_unavailable"),
+                })?;
         let (confirmed, message) = writer
             .submit(Some(remote), text, files, recovery, input)
             .await?;

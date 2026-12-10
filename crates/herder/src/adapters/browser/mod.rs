@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod drafts;
 mod extension;
+mod submit_reason;
+pub use submit_reason::BrowserSubmitReason;
 pub(crate) mod page;
 #[cfg(unix)]
 mod port;
@@ -24,7 +26,22 @@ pub const BROWSER_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BrowserSubmitError {
     BeforeSend,
+    BeforeSendReason(BrowserSubmitReason),
     Unknown,
+}
+
+impl BrowserSubmitError {
+    pub(crate) fn refused(code: &str) -> Self {
+        Self::BeforeSendReason(BrowserSubmitReason::parse(code).unwrap_or_default())
+    }
+
+    pub fn reason(self) -> Option<BrowserSubmitReason> {
+        match self {
+            Self::BeforeSend => Some(BrowserSubmitReason::default()),
+            Self::BeforeSendReason(reason) => Some(reason),
+            Self::Unknown => None,
+        }
+    }
 }
 
 /// The failed response and its user input on the current conversation branch.

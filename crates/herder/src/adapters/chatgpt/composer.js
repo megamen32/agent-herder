@@ -1,5 +1,7 @@
-async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail}) {
+async function useChatGptComposer(request, {list, activity, conversation, newestFirst, messageText, readFailedBoundary, filesOf, validId, exact, surface, visible, sameAccount, fail, refuse}) {
   const {id, text} = request;
+  const reject = cause => refuse('chatgpt_' + request.op + '_' + cause);
+  const preflight = cause => fail('preflight', 'chatgpt_' + request.op + '_' + cause);
   const witnessKey = Symbol.for('agent-herder.chatgpt.submission');
   const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
   const renderedMessage = () => document.querySelector('[data-message-author-role],[data-user-message-bubble]');
@@ -226,17 +228,22 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     // text draft across navigation, so leftover text must not block it;
     // pending attachments would be lost and still do.
     if (request.op === 'open') {
-      if (!editor || !clean(form) || unsettled(target, editor)) fail('preflight');
+      if (!editor) preflight('editor_unavailable');
+      if (!clean(form)) preflight('attachments_pending');
+      if (unsettled(target, editor)) preflight('unsettled');
       location.assign('/c/' + encodeURIComponent(id));
       return true;
     }
-    if (!editor || !empty(editor) || !clean(form) || unsettled(target, editor)) fail('preflight');
-    if (!await ensureChatMode(target === null)) fail('preflight');
-    if (recovery && !await recoveryMatches()) fail('preflight');
+    if (!editor) preflight('editor_unavailable');
+    if (!empty(editor)) preflight('draft_not_empty');
+    if (!clean(form)) preflight('attachments_pending');
+    if (unsettled(target, editor)) preflight('unsettled');
+    if (!await ensureChatMode(target === null)) preflight('mode_unavailable');
+    if (recovery && !await recoveryMatches()) preflight('recovery_mismatch');
     const users = id === null ? [] : await userTail(id);
     const before = id === null ? await inventory() : null;
-    if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor) ||
-        (id === null && !globalThis.navigation)) fail('preflight');
+    if (controls(id).editor !== editor || !empty(editor) || !clean(form) || unsettled(id, editor)) preflight('state_changed');
+    if (id === null && !globalThis.navigation) preflight('navigation_unavailable');
     globalThis[witnessKey]?.navigation?.abort();
     globalThis[witnessKey]?.listeners?.abort();
     globalThis[witnessKey] = {ticket: request.ticket, editor, target: id, scope: request.scope,
@@ -250,13 +257,15 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     witness.scope === request.scope && witness.ticket === request.ticket && !witness.clicked;
   if (request.op === 'fill') {
     const {editor, form} = controls(id);
-    if (!prepared(editor) || witness.started || (!cdpInserted && !empty(editor)) || !clean(form)) return false;
+    if (!prepared(editor) || witness.started) return reject('not_prepared');
+    if (!cdpInserted && !empty(editor)) return reject('draft_not_empty');
+    if (!clean(form)) return reject('attachments_pending');
     const attachments = request.attachments ?? [];
     const batch = attachments.length ? prepareFiles(form, attachments) : null;
-    if (attachments.length && !batch) return false;
+    if (attachments.length && !batch) return reject('picker_unavailable');
     witness.started = true;
     editor.focus();
-    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) || !clean(form)) return false;
+    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) || !clean(form)) return reject('focus_changed');
     const listeners = witness.listeners = new AbortController();
     const options = {capture: true, signal: listeners.signal};
     form.addEventListener('submit', () => { witness.outsideSend = true; }, options);
@@ -273,20 +282,20 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       try { document.execCommand('insertText', false, text); }
       finally { editor.removeEventListener('input', input); }
       if (witness.outsideSend) return 'unknown';
-      if (!accepted) return false;
+      if (!accepted) return reject('input_not_accepted');
     }
-    if (text && draft(editor) !== text) return false;
+    if (text && draft(editor) !== text) return reject('draft_mismatch');
     delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
     if (batch) {
-      if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return false;
+      if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return reject('state_changed');
       witness.batch = batch;
       stageFiles(form, batch, listeners);
     }
     for (let i = 0; i < (batch ? 100 : 20); ++i) {
       const ready = controls(id);
       if (witness.outsideSend) return 'unknown';
-      if (ready.editor !== editor || !prepared(editor) || draft(editor) !== text || batch?.changed) return false;
+      if (ready.editor !== editor || !prepared(editor) || draft(editor) !== text || batch?.changed) return reject('state_changed');
       const expected = staged(form, batch);
       if (ready.button && expected) {
         witness.expected = expected;
@@ -294,7 +303,7 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       }
       await pause(batch ? 100 : 50);
     }
-    return false;
+    return reject('not_ready');
   }
   // When a blank target gains a native route, it must be the site's own
   // transition in this document. A link, Back, redirect to a second chat
@@ -308,13 +317,16 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       if (!matches || witness?.draftChanged) {
         if (prepared(editor) && !witness.draftChanged && draft(editor) === text &&
             document.activeElement === editor) document.execCommand('undo');
-        return false;
+        return reject('recovery_mismatch');
       }
     }
     const {editor, button, form} = controls(id);
-    if (!prepared(editor) || !witness.expected || !button || draft(editor) !== text || !await ensureChatMode(false)) return false;
+    if (!prepared(editor)) return reject('not_prepared');
+    if (!witness.expected || !button) return reject('not_ready');
+    if (draft(editor) !== text) return reject('draft_mismatch');
+    if (!await ensureChatMode(false)) return reject('mode_changed');
     const expected = staged(form, witness.batch);
-    if (!expected || expected.some((f, i) => witness.expected[i].id && witness.expected[i].id !== f.id)) return false;
+    if (!expected || expected.some((f, i) => witness.expected[i].id && witness.expected[i].id !== f.id)) return reject('attachments_changed');
     witness.expected = expected;
     if (id === null) {
       const navigation = new AbortController();
