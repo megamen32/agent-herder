@@ -45,6 +45,8 @@ pub struct NativeTurn {
     pub status: NativeTurnStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_assistant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// A missing turn or idle state is never a completion receipt.
@@ -605,5 +607,6 @@ pub fn native_turn(turn_id: &str, status: &str) -> Option<NativeTurn> {
         turn_id: turn_id.into(),
         status,
         last_assistant: None,
+        failure: None,
     })
 }

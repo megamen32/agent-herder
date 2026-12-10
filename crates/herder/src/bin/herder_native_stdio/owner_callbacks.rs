@@ -13,7 +13,7 @@ use herder::{
         scoped_stop::ScopedAuthority,
     },
     domain::{
-        address::{SessionAddress, SessionRef},
+        address::{InstanceRef, SessionAddress, SessionRef},
         completion::ChildCompletion,
     },
     mcp::catalog::DeliveryPeer,
@@ -25,6 +25,79 @@ use std::{
     sync::Weak,
     time::Duration,
 };
+
+type DirtySession = (InstanceRef, String);
+
+#[derive(Default)]
+struct DirtySessions(HashSet<DirtySession>);
+
+impl DirtySessions {
+    fn mark(&mut self, instance: &InstanceRef, session: &str) {
+        self.0.insert((instance.clone(), session.to_owned()));
+    }
+
+    fn take(&mut self) -> HashSet<DirtySession> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+fn opencode_terminal_session(event: &Value) -> Option<&str> {
+    if matches!(
+        event.get("type")?.as_str()?,
+        "session.execution.succeeded"
+            | "session.execution.failed"
+            | "session.execution.interrupted"
+    ) {
+        event.pointer("/data/sessionID")?.as_str()
+    } else {
+        None
+    }
+}
+
+fn sse_events(buffer: &mut Vec<u8>, chunk: &[u8]) -> Vec<Value> {
+    buffer.extend_from_slice(chunk);
+    let mut events = Vec::new();
+    while let Some((end, separator)) = buffer
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .map(|end| (end, 4))
+        .or_else(|| {
+            buffer
+                .windows(2)
+                .position(|bytes| bytes == b"\n\n")
+                .map(|end| (end, 2))
+        })
+    {
+        let frame: Vec<_> = buffer.drain(..end + separator).collect();
+        let data = String::from_utf8_lossy(&frame)
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(str::trim_start)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(event) = serde_json::from_str(&data) {
+            events.push(event);
+        }
+    }
+    events
+}
+
+#[derive(Clone, Copy)]
+enum ScanKind<'a> {
+    Full,
+    Reactive(&'a HashSet<DirtySession>),
+    Legacy,
+}
+
+fn scan_includes(kind: ScanKind<'_>, owner: &BoundOwner, native_session_id: &str) -> bool {
+    match kind {
+        ScanKind::Full => true,
+        ScanKind::Legacy => owner.callback_events.is_none(),
+        ScanKind::Reactive(dirty) => dirty
+            .iter()
+            .any(|(instance, session)| instance == &owner.instance && session == native_session_id),
+    }
+}
 
 fn now() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
@@ -197,7 +270,7 @@ fn callback_parent_route(
 
 use super::owner_callback_turns::ObservedTurn;
 
-fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
+fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> String {
     let (outcome, detail) = match turn.status.as_str() {
         "failed" => (
             "failed",
@@ -232,7 +305,12 @@ fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
         ),
         _ => ("unknown", turn.status.clone()),
     };
-    format!("[herder callback] Codex {name} ({id}) outcome={outcome}: {detail}")
+    let harness = match harness {
+        "opencode" => "OpenCode",
+        "codex" => "Codex",
+        other => other,
+    };
+    format!("[herder callback] {harness} {name} ({id}) outcome={outcome}: {detail}")
 }
 
 #[cfg(test)]
@@ -286,7 +364,7 @@ mod callback_tests {
         let retries = ["b", "c", "e"].map(str::to_owned).into();
         let outcomes: Vec<_> = terminal_turns(&thread, &retries)
             .iter()
-            .map(|turn| cloud_message("probe", "child", turn))
+            .map(|turn| cloud_message("codex", "probe", "child", turn))
             .collect();
         assert_eq!(
             outcomes,
@@ -299,6 +377,24 @@ mod callback_tests {
                 "[herder callback] Codex probe (child) outcome=interrupted: FAILED (aborted): aborted",
                 "[herder callback] Codex probe (child) outcome=completed: completed without an assistant response",
             ]
+        );
+    }
+
+    #[test]
+    fn cloud_outcome_uses_the_child_harness_label() {
+        let turn = ObservedTurn {
+            turn_id: "turn".into(),
+            enrolled_turn: "turn".into(),
+            status: "failed".into(),
+            title: None,
+            last_assistant: None,
+            cause: None,
+            failure: Some("FAILED (unrecognized_provider): Unknown provider".into()),
+        };
+
+        assert_eq!(
+            cloud_message("opencode", "session", "child", &turn),
+            "[herder callback] OpenCode session (child) outcome=failed: FAILED (unrecognized_provider): Unknown provider"
         );
     }
 }
@@ -368,9 +464,18 @@ fn reconcile_seen<K: Eq + std::hash::Hash>(seen: &mut HashMap<K, i64>, current: 
     seen.retain(|key, _| current.contains(key));
 }
 
+#[cfg(test)]
 fn select_candidates<K: Clone + Eq + std::hash::Hash>(
     rows: &[(K, bool, bool)],
     pending: &mut VecDeque<K>,
+) -> HashSet<K> {
+    select_candidates_with_budget(rows, pending, FULL_READ_BUDGET)
+}
+
+fn select_candidates_with_budget<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+    budget: usize,
 ) -> HashSet<K> {
     let eligible: HashSet<_> = rows
         .iter()
@@ -385,13 +490,33 @@ fn select_candidates<K: Clone + Eq + std::hash::Hash>(
         }
     }
     let mut selected = HashSet::new();
-    for _ in 0..FULL_READ_BUDGET {
+    for _ in 0..budget {
         let Some(key) = pending.pop_front() else {
             break;
         };
         selected.insert(key);
     }
     selected
+}
+
+fn select_for_scan<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+    kind: ScanKind<'_>,
+) -> HashSet<K> {
+    if matches!(kind, ScanKind::Reactive(_)) {
+        return rows
+            .iter()
+            .filter(|(_, changed, controlled)| *changed && *controlled)
+            .map(|(key, _, _)| key.clone())
+            .collect();
+    }
+    let budget = if matches!(kind, ScanKind::Full) {
+        usize::MAX
+    } else {
+        FULL_READ_BUDGET
+    };
+    select_candidates_with_budget(rows, pending, budget)
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -451,6 +576,7 @@ fn scan(
     bindings: &[BoundOwner],
     seen: &mut HashMap<RegistrationKey, i64>,
     pending: &mut VecDeque<RegistrationKey>,
+    kind: ScanKind<'_>,
 ) -> (usize, usize) {
     let groups: Vec<_> = bindings
         .iter()
@@ -460,6 +586,7 @@ fn scan(
                 let stamps = b.callback_stamps(
                     &children
                         .iter()
+                        .filter(|child| scan_includes(kind, b, &child.target.native_session_id))
                         .map(|child| child.target.native_session_id.clone())
                         .collect::<Vec<_>>(),
                 );
@@ -488,7 +615,9 @@ fn scan(
             })
         })
         .collect();
-    reconcile_seen(seen, &current);
+    if !matches!(kind, ScanKind::Reactive(_)) {
+        reconcile_seen(seen, &current);
+    }
     let seen_ref = &*seen;
     let eligible: Vec<_> = groups
         .iter()
@@ -500,13 +629,13 @@ fn scan(
                     &binding.policy.principal.0,
                     child,
                 );
-                let changed =
-                    !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id));
+                let changed = scan_includes(kind, binding, &child.target.native_session_id)
+                    && !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id));
                 (key, changed, binding.callback_control.is_some())
             })
         })
         .collect();
-    let mut selected = select_candidates(&eligible, pending);
+    let mut selected = select_for_scan(&eligible, pending, kind);
     let mut full_reads = 0usize;
     for (child_owner, children, stamps) in groups {
         let policy = &child_owner.policy;
@@ -534,7 +663,11 @@ fn scan(
                 &policy.principal.0,
                 &tracked_child,
             );
-            let selected_child = if child_owner.callback_control.is_some() {
+            let included =
+                scan_includes(kind, child_owner, &tracked_child.target.native_session_id);
+            let selected_child = if !included {
+                false
+            } else if child_owner.callback_control.is_some() {
                 selected.remove(&key)
             } else {
                 true
@@ -574,13 +707,12 @@ fn scan(
                 |(_, address)| child_owner.callback_running(address),
                 |(child, address)| {
                     full_reads += 1;
-                    if controlled {
-                        if let Some(stamp) = stamps
+                    if controlled
+                        && let Some(stamp) = stamps
                             .get(&target.native_session_id)
                             .filter(|_| address.native_session_id == target.native_session_id)
-                        {
-                            seen.insert(key, *stamp);
-                        }
+                    {
+                        seen.insert(key, *stamp);
                     }
                     child_owner.callback_turns(
                         address,
@@ -616,12 +748,17 @@ fn scan(
                         .and_then(|item| item.name.as_deref())
                         .or(turn.title.as_deref())
                         .unwrap_or("session");
-                    cloud_message(name, &address.native_session_id, &turn)
+                    cloud_message(&target.harness, name, &address.native_session_id, &turn)
                 } else if turn.failure.is_some() || turn.status == "retrying" {
                     format!(
                         "[Herder] Child {} {}",
                         child.0,
-                        cloud_message("session", &address.native_session_id, &turn)
+                        cloud_message(
+                            &target.harness,
+                            "session",
+                            &address.native_session_id,
+                            &turn,
+                        )
                     )
                 } else {
                     render(
@@ -933,6 +1070,47 @@ async fn ingest_spool(owners: &[BoundOwner]) {
     }
 }
 
+enum CallbackWake {
+    Full,
+    Dirty(DirtySession),
+}
+
+async fn watch_opencode_events(
+    instance: InstanceRef,
+    connection: herder::adapters::opencode::connection::OpenCodeConnection,
+    wake: tokio::sync::mpsc::UnboundedSender<CallbackWake>,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match connection.subscribe_events().await {
+            Ok(mut response) => {
+                if wake.send(CallbackWake::Full).is_err() {
+                    return;
+                }
+                let mut buffer = Vec::new();
+                while let Ok(Some(chunk)) = response.chunk().await {
+                    backoff = Duration::from_secs(1);
+                    for event in sse_events(&mut buffer, &chunk) {
+                        if let Some(session) = opencode_terminal_session(&event)
+                            && wake
+                                .send(CallbackWake::Dirty((instance.clone(), session.to_owned())))
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            Err(error) => eprintln!(
+                "OpenCode callback event stream unavailable instance={} cause={error}",
+                instance.instance_id
+            ),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
 pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
     let cloud_bindings = bindings.clone();
     tokio::spawn(async move {
@@ -974,12 +1152,79 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
             ingest_spool(&owners).await;
         }
     });
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
+    if let Some(owners) = bindings.upgrade() {
+        let mut instances = HashSet::new();
+        for owner in owners.iter().filter(|owner| owner.adapter_available) {
+            let Some(connection) = owner.callback_events.clone() else {
+                continue;
+            };
+            if instances.insert(owner.instance.clone()) {
+                tokio::spawn(watch_opencode_events(
+                    owner.instance.clone(),
+                    connection,
+                    wake_tx.clone(),
+                ));
+            }
+        }
+    }
     let scan_bindings = bindings.clone();
     let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let mut tick = 0u32;
     tokio::spawn(async move {
+        // Timer-only owners have no watcher clone, so retain the sender here.
+        let _wake_guard = wake_tx;
+        let mut legacy = tokio::time::interval(Duration::from_secs(2));
+        let mut fallback = tokio::time::interval(Duration::from_secs(5 * 60));
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            let kind = tokio::select! {
+                _ = legacy.tick() => ScanKind::Legacy,
+                _ = fallback.tick() => ScanKind::Full,
+                wake = wake_rx.recv() => match wake {
+                    Some(CallbackWake::Full) => ScanKind::Full,
+                    Some(CallbackWake::Dirty(first)) => {
+                        let mut dirty = DirtySessions::default();
+                        dirty.mark(&first.0, &first.1);
+                        let mut force_full = false;
+                        while let Ok(wake) = wake_rx.try_recv() {
+                            match wake {
+                                CallbackWake::Full => force_full = true,
+                                CallbackWake::Dirty((instance, session)) => {
+                                    dirty.mark(&instance, &session)
+                                }
+                            }
+                        }
+                        let dirty = dirty.take();
+                        // The set must live through the synchronous scan below.
+                        let Some(owners) = scan_bindings.upgrade() else { break };
+                        let seen = seen.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let started = std::time::Instant::now();
+                            let Ok(mut seen) = seen.lock() else {
+                                return (0usize, 0usize, Duration::ZERO);
+                            };
+                            let (seen, cursor) = &mut *seen;
+                            let kind = if force_full {
+                                ScanKind::Full
+                            } else {
+                                ScanKind::Reactive(&dirty)
+                            };
+                            let (tracked, full_reads) = scan(&owners, seen, cursor, kind);
+                            (tracked, full_reads, started.elapsed())
+                        }).await;
+                        if let Ok((tracked, full_reads, elapsed)) = result
+                            && tracked > 0
+                        {
+                            eprintln!(
+                                "parent callback event: children={tracked} thread_reads={full_reads} elapsed_ms={}",
+                                elapsed.as_millis()
+                            );
+                        }
+                        continue;
+                    }
+                    None => break,
+                },
+            };
             let Some(owners) = scan_bindings.upgrade() else {
                 break;
             };
@@ -991,7 +1236,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
                     return (0usize, 0usize, Duration::ZERO);
                 };
                 let (seen, cursor) = &mut *seen;
-                let (tracked, full_reads) = scan(&owners, seen, cursor);
+                let (tracked, full_reads) = scan(&owners, seen, cursor, kind);
                 (tracked, full_reads, started.elapsed())
             })
             .await
@@ -1030,6 +1275,64 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn terminal_opencode_event_selects_its_session() {
+        for kind in [
+            "session.execution.succeeded",
+            "session.execution.failed",
+            "session.execution.interrupted",
+        ] {
+            assert_eq!(
+                opencode_terminal_session(&json!({
+                    "type": kind,
+                    "data": {"sessionID": "ses_child"}
+                })),
+                Some("ses_child")
+            );
+        }
+        assert_eq!(
+            opencode_terminal_session(&json!({
+                "type": "session.step.ended",
+                "data": {"sessionID": "ses_child"}
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn dirty_sessions_are_coalesced_until_taken() {
+        let mut dirty = DirtySessions::default();
+        let instance = InstanceRef {
+            node: herder::domain::address::NodeRef("node".into()),
+            instance_id: "instance".into(),
+        };
+        dirty.mark(&instance, "ses_child");
+        dirty.mark(&instance, "ses_child");
+        dirty.mark(&instance, "ses_other");
+
+        assert_eq!(dirty.take().len(), 2);
+        assert!(dirty.take().is_empty());
+    }
+
+    #[test]
+    fn fragmented_sse_frames_are_parsed_once() {
+        let mut buffer = Vec::new();
+        assert!(
+            sse_events(
+                &mut buffer,
+                b"event: message\r\ndata: {\"type\":\"session.execution."
+            )
+            .is_empty()
+        );
+        let events = sse_events(
+            &mut buffer,
+            b"succeeded\",\"data\":{\"sessionID\":\"ses_child\"}}\r\n\r\n",
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(opencode_terminal_session(&events[0]), Some("ses_child"));
+        assert!(buffer.is_empty());
+    }
     // BEGIN shared causal fixture: also run unchanged on the extracted parent scan.
     fn causal_scan(changed: &[bool]) -> (usize, usize, usize) {
         let auth = Cell::new(0);
@@ -1107,6 +1410,26 @@ mod tests {
             visited.extend(selected);
         }
         assert_eq!(visited.len(), rows.len());
+    }
+
+    #[test]
+    fn fallback_scan_visits_every_changed_row_in_one_pass() {
+        let rows: Vec<_> = (0..21).map(|id| (id, true, true)).collect();
+        assert_eq!(
+            select_candidates_with_budget(&rows, &mut VecDeque::new(), usize::MAX).len(),
+            rows.len()
+        );
+    }
+
+    #[test]
+    fn reactive_scan_does_not_reorder_legacy_pending_children() {
+        let dirty = HashSet::new();
+        let mut pending = VecDeque::from([9, 10]);
+        let selected =
+            select_for_scan(&[(1, true, true)], &mut pending, ScanKind::Reactive(&dirty));
+
+        assert_eq!(selected, HashSet::from([1]));
+        assert_eq!(pending, VecDeque::from([9, 10]));
     }
 
     #[test]

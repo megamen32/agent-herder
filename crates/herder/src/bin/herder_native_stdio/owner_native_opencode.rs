@@ -496,19 +496,36 @@ fn opencode_native_turn(
         None if busy => NativeTurnStatus::Running,
         None => return None,
     };
+    let failure = terminal
+        .and_then(|message| message.error.as_ref())
+        .map(opencode_failure);
     Some(NativeTurn {
         turn_id: user.id.clone(),
         status,
         last_assistant: terminal
             .map(|message| message.text.trim().to_owned())
             .filter(|text| !text.is_empty()),
+        failure,
     })
+}
+
+fn opencode_failure(error: &serde_json::Value) -> String {
+    let details = herder::application::provider_failure::describe(error);
+    let code = details["class"].as_str().unwrap_or("failed");
+    let message = details["message"]
+        .as_str()
+        .filter(|message| !message.is_empty())
+        .unwrap_or("failed");
+    format!("FAILED ({code}): {message}")
 }
 
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
-    fn read_message_snapshot(&mut self, target: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+    fn read_message_snapshot(
+        &mut self,
+        target: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
         let messages = thread_block_on(async move {
@@ -517,8 +534,13 @@ impl ScopedMessageReader for MessageReader {
                 return Err(ReadError("session changed during message snapshot".into()));
             }
             Ok(first)
-        }).map_err(|_| ())?;
-        messages.into_iter().map(|message| serde_json::to_value(message).map_err(|_| ())).collect::<Result<Vec<_>, _>>().map(Some)
+        })
+        .map_err(|_| ())?;
+        messages
+            .into_iter()
+            .map(|message| serde_json::to_value(message).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
@@ -734,7 +756,10 @@ mod workflow_reader_tests {
             message("queued-tool", "assistant", "working", 4.0, None),
         ];
         messages[0].completed = Some(2.0);
-        messages[0].error = Some(json!({"message":"provider rejected the request"}));
+        messages[0].error = Some(json!({
+            "type": "unrecognized_provider",
+            "message":"provider rejected the request"
+        }));
         messages[0].parent_id = Some("enrolled-user".into());
         messages[3].parent_id = Some("queued-user".into());
         messages[3].running_tool = true;
@@ -746,6 +771,10 @@ mod workflow_reader_tests {
             herder::application::scoped_stop::NativeTurnStatus::Failed
         );
         assert_eq!(turn.last_assistant.as_deref(), Some("failed"));
+        assert_eq!(
+            turn.failure.as_deref(),
+            Some("FAILED (unrecognized_provider): provider rejected the request")
+        );
     }
 
     #[test]
@@ -761,6 +790,25 @@ mod workflow_reader_tests {
             assert_eq!(observation.read_error, Some(expected));
             assert!(!observation.terminal_turn);
         }
+    }
+
+    #[test]
+    fn workflow_error_keeps_http_status_for_retry_classification() {
+        let mut failed = message("failed", "assistant", "", 2.0, None);
+        failed.completed = Some(2.0);
+        failed.error = Some(json!({"type":"provider.internal","status":503}));
+        let observation = opencode_observation(
+            Ok(OpenCodeSessionMessages {
+                session_id: "ses_fixture".into(),
+                previous: None,
+                next: None,
+                messages: vec![message("user", "user", "work", 1.0, None), failed],
+            }),
+            Some("user"),
+            None,
+        );
+
+        assert!(observation.outcome.unwrap_err().contains("503"));
     }
 }
 
@@ -981,7 +1029,10 @@ impl ApplicationPort for OwnerApp {
                 &mut request
             {
                 match super::owner_reads::authorize_reference(
-                    identity, &self.policy, &self.instance, session_ref,
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
                 ) {
                     Ok((canonical, _, _)) => *session_ref = canonical.0,
                     Err(code) => {
@@ -1103,7 +1154,9 @@ impl ApplicationPort for OwnerApp {
                             .get_session(&address, "herder-search-metadata")
                             .await
                     })?;
-                    Ok(json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
+                    Ok(
+                        json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}),
+                    )
                 },
             ) {
                 return Some(result);
@@ -1403,6 +1456,7 @@ pub async fn build(
     Ok(BoundOwner {
         callback_mode: Some(catalog::DeliveryMode::Queue),
         callback_control: None,
+        callback_events: Some(control.control.connection().clone()),
         adapter_available: true,
         workflow_engine: true,
         legacy_workflow_owner: false,
