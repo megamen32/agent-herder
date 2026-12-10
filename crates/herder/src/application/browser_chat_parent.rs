@@ -19,7 +19,7 @@
 //!     "session_01Abc": {
 //!       "browser_id": "8aff552f-…",
 //!       "url_prefix": "https://claude.ai/code/project/chan_01…",
-//!       "composer_label": "Write your prompt to Claude"
+//!       "composer": "project"
 //!     }
 //!   }
 //! }
@@ -61,7 +61,18 @@ const SHIFT: u8 = 8;
 pub struct ChatRoute {
     pub browser_id: String,
     pub url_prefix: String,
-    pub composer_label: String,
+    #[serde(default)]
+    pub composer: ComposerTarget,
+    #[serde(default)]
+    pub composer_label: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposerTarget {
+    #[default]
+    Project,
+    Thread,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -148,7 +159,7 @@ pub fn parse_config(raw: &str) -> Result<BrowserChatConfig, String> {
     if let Some((key, _)) = config.routes.iter().find(|(key, route)| {
         key.is_empty()
             || route.browser_id.is_empty()
-            || route.composer_label.is_empty()
+            || route.composer_label.as_ref().is_some_and(String::is_empty)
             || !route.url_prefix.starts_with("https://")
     }) {
         return Err(format!("browser chat route {key:?} is incomplete"));
@@ -163,13 +174,25 @@ pub fn route_for<'a>(
     routes.get(session).or_else(|| routes.get(WILDCARD))
 }
 
-/// CSS selector of the composer the route names. claude.ai shows one composer
-/// per open pane, told apart by their aria-label.
+/// CSS selector of the composer the route names. An explicit label keeps old
+/// configs working; otherwise known claude.ai labels cover supported locales.
 pub fn composer_selector(route: &ChatRoute) -> String {
-    let label = route
-        .composer_label
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    let labels: &[&str] = match route.composer_label.as_deref() {
+        Some(label) => return composer_label_selector(label),
+        None if route.composer == ComposerTarget::Thread => {
+            &["Reply to Claude", "Напишите ответ Claude"]
+        }
+        None => &["Write your prompt to Claude", "Напишите запрос для Claude"],
+    };
+    labels
+        .iter()
+        .map(|label| composer_label_selector(label))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn composer_label_selector(label: &str) -> String {
+    let label = label.replace('\\', "\\\\").replace('"', "\\\"");
     format!(r#"[data-testid="code-prompt-input"][aria-label="{label}"]"#)
 }
 
@@ -905,7 +928,8 @@ mod tests {
         ChatRoute {
             browser_id: "browser".into(),
             url_prefix: "https://claude.ai/code/project/chan_1".into(),
-            composer_label: "Write your prompt to Claude".into(),
+            composer: ComposerTarget::Project,
+            composer_label: Some("Write your prompt to Claude".into()),
         }
     }
 
@@ -915,6 +939,7 @@ mod tests {
             {"browser_id":"b","url_prefix":"https://claude.ai/x","composer_label":"L"}}}"#;
         let config = parse_config(ok).unwrap();
         assert_eq!(config.client_id, "herder-callback");
+        assert_eq!(config.routes["*"].composer, ComposerTarget::Project);
         assert!(parse_config(&ok.replace("https://claude", "http://claude")).is_err());
         assert!(parse_config(r#"{"endpoint":"e","token_file":"/t","routes":{}}"#).is_err());
         assert!(parse_config(&ok.replace("\"L\"", "\"L\",\"extra\":1")).is_err());
@@ -937,7 +962,7 @@ mod tests {
     #[test]
     fn a_session_route_wins_over_the_wildcard() {
         let other = ChatRoute {
-            composer_label: "other".into(),
+            composer_label: Some("other".into()),
             ..route()
         };
         let routes = BTreeMap::from([
@@ -952,13 +977,44 @@ mod tests {
     #[test]
     fn selector_quotes_the_label() {
         let tricky = ChatRoute {
-            composer_label: r#"a"b\c"#.into(),
+            composer_label: Some(r#"a"b\c"#.into()),
             ..route()
         };
         assert_eq!(
             composer_selector(&tricky),
             r#"[data-testid="code-prompt-input"][aria-label="a\"b\\c"]"#
         );
+    }
+
+    #[test]
+    fn selector_uses_localized_labels_for_the_composer_target() {
+        let project = ChatRoute {
+            composer_label: None,
+            ..route()
+        };
+        assert_eq!(
+            composer_selector(&project),
+            r#"[data-testid="code-prompt-input"][aria-label="Write your prompt to Claude"],[data-testid="code-prompt-input"][aria-label="Напишите запрос для Claude"]"#
+        );
+
+        let thread = ChatRoute {
+            composer: ComposerTarget::Thread,
+            ..project
+        };
+        assert_eq!(
+            composer_selector(&thread),
+            r#"[data-testid="code-prompt-input"][aria-label="Reply to Claude"],[data-testid="code-prompt-input"][aria-label="Напишите ответ Claude"]"#
+        );
+    }
+
+    #[test]
+    fn config_parses_thread_composer_without_a_label() {
+        let raw = r#"{"endpoint":"https://b/mcp","token_file":"/t","routes":{"*":
+            {"browser_id":"b","url_prefix":"https://claude.ai/x","composer":"thread"}}}"#;
+        let config = parse_config(raw).unwrap();
+        assert_eq!(config.routes["*"].composer, ComposerTarget::Thread);
+        assert_eq!(config.routes["*"].composer_label, None);
+        assert!(parse_config(&raw.replace("thread", "sidebar")).is_err());
     }
 
     #[test]
@@ -1554,7 +1610,8 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{")
                 .unwrap();
         });
-        let token = std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
+        let token =
+            std::env::temp_dir().join(format!("herder-bb-token-loss-{}", std::process::id()));
         std::fs::write(&token, "secret-token-value").unwrap();
         let client = HttpBrowserMcp {
             endpoint: format!("http://127.0.0.1:{port}/mcp"),
