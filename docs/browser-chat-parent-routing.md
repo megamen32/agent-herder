@@ -24,14 +24,17 @@ claude.ai project pages:
 }
 ```
 
-Parent callbacks first use `claude -p --cloud <session-id>` with the profiles in
-`HERDER_CLAUDE_WEB_CONFIG_DIRS`. The browser is tried only when the CLI cannot
-find or reach that session and the config has either that exact session-id key
-or a previously discovered session-to-project binding.
-
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:e6f0910a4b2eb1dcd1889e63864632c900b7e78957e863f8e838e5cab78a2a4e -->
+<!-- coderabbit-ai-generated-section:v1:8a867b1c6406b2bc907bed5bdd3a3e57086f2c64b6534ec5ea933502177b9ede -->
+
+Parent callbacks first use `claude -p --cloud <session-id>` with the profiles in
+`HERDER_CLAUDE_WEB_CONFIG_DIRS`. If the CLI cannot find or reach that session,
+Herder can use an exact session route or a verified session-to-project binding.
+If neither exists, Herder looks for the complete session ID in a tab under a
+configured project. It sends via the project only after exactly one match is
+found and the binding is saved. A project tab without the exact session ID
+does not qualify.
 
 ## Set up a project binding
 
@@ -47,9 +50,9 @@ HERDER_BROWSER_CHAT_CONFIG=/path/to/browser-chat.json \
   --example browser_chat_send -- --discover session_01Example
 ```
 
-Run discovery before retrying a callback that reports
-`cloud_session_not_found` for a project without a binding. Discovery only
-lists tabs. It saves a binding when exactly one configured project matches,
+Use this command to save a binding ahead of delivery or to check why a
+callback reports `cloud_session_not_found` for a project. Discovery only lists
+tabs. It saves a binding when exactly one configured project matches,
 and exits with an error if no project matches, several match, or the binding
 cannot be saved. It does not call the Claude CLI, claim a tab, or send a message.
 
@@ -57,7 +60,8 @@ The binding is stored at `<tab_state_file>.routes.json`. When `tab_state_file`
 is omitted, this is `<browser-config>.tabs.json.routes.json`. After discovery
 succeeds, the original browser tab can be closed. Callbacks use a separate
 inactive tab for delivery. If the route's browser ID or URL prefix changes,
-run discovery again.
+run discovery again. The separate binding file keeps the tab-state format
+readable by older Herder versions.
 
 Exact session-id route keys do not need discovery. Legacy `"*"` entries are
 ignored with a one-time warning; they never receive callbacks.
