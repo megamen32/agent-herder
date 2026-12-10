@@ -312,6 +312,17 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
         raise ValueError("same_revision_cas_changed")
 
     owned_generation = generation
+    def ownership_guard():
+        lease.assert_healthy()
+        lease._call("renew")
+        lease.assert_healthy()
+        observed = read_state()
+        if (any(value not in (old, new) for value, old, new in zip(observed, before, target))
+                or not owned_generation
+                or active_generation(args.unit, binary) != owned_generation
+                or digest(binary) != args.expected_binary_sha256
+                or process_digest(owned_generation[0]) != args.expected_binary_sha256):
+            raise RuntimeError("cleanup_ownership_or_state_changed")
     def install(values, guard=lambda: None):
         nonlocal owned_generation
         guard()
@@ -331,7 +342,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
 
     try:
         lease.assert_healthy()
-        install(target)
+        install(target, ownership_guard)
         new_generation = ready(target_port, target_origin, generation)
         lease.assert_healthy()
         if (read_state() != target or digest(binary) != args.expected_binary_sha256
@@ -349,16 +360,7 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
     except Exception as error:
         def cleanup_guard():
             try:
-                lease.assert_healthy()
-                lease._call("renew")
-                lease.assert_healthy()
-                observed = read_state()
-                if (any(value not in (old, new) for value, old, new in zip(observed, before, target))
-                        or not owned_generation
-                        or active_generation(args.unit, binary) != owned_generation
-                        or digest(binary) != args.expected_binary_sha256
-                        or process_digest(owned_generation[0]) != args.expected_binary_sha256):
-                    raise RuntimeError("cleanup_ownership_or_state_changed")
+                ownership_guard()
             except Exception as guard_error:
                 try:
                     observed = read_state()

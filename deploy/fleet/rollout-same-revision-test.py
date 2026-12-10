@@ -44,7 +44,7 @@ class SameRevisionValidation(unittest.TestCase):
 
 
 class SameRevisionTransaction(unittest.TestCase):
-    def check_cleanup_refuses_new_owner(self, lost_lease):
+    def check_cleanup_refuses_new_owner(self, lost_lease, before_restart=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             sha = 'a' * 40
@@ -80,6 +80,8 @@ class SameRevisionTransaction(unittest.TestCase):
             calls = []
             def run(command, **kwargs):
                 calls.append(command)
+                if before_restart and command == ['systemctl', '--user', 'daemon-reload']:
+                    generation[:] = [2, '2' * 32]
                 if command == ['restart']:
                     failed[0] = True
                     if not lost_lease:
@@ -92,7 +94,7 @@ class SameRevisionTransaction(unittest.TestCase):
                  mock.patch.object(rollout.subprocess, 'run', side_effect=run):
                 with self.assertRaisesRegex(RuntimeError, 'same_revision_cleanup_incomplete'):
                     rollout.same_revision(args, lease)
-            self.assertEqual(calls.count(['restart']), 1)
+            self.assertEqual(calls.count(['restart']), 0 if before_restart else 1)
             self.assertIn(b'/new', dropin.read_bytes())
             receipt = json.loads((root / 'rollback/config-failure/cleanup-receipt.json').read_text())
             self.assertEqual(receipt['state'], 'cleanup_incomplete')
@@ -104,6 +106,9 @@ class SameRevisionTransaction(unittest.TestCase):
 
     def test_cleanup_fails_closed_when_generation_changed(self):
         self.check_cleanup_refuses_new_owner(False)
+
+    def test_restart_fails_closed_when_generation_changed(self):
+        self.check_cleanup_refuses_new_owner(False, before_restart=True)
 
     def test_apply_restore_and_restart_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
