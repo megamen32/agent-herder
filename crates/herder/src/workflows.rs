@@ -7472,12 +7472,52 @@ fn repair_conflicts(job: &JobRecord, candidate: &Value, automatic: bool) -> bool
 }
 
 fn run_view(job: &JobRecord) -> Value {
-    let mut value = serde_json::to_value(job).expect("workflow run serializes");
-    for location in ["result", "metadata"] {
-        if let Some(fields) = value[location].as_object_mut() {
+    let project = |value: &Value, keys: &[&str]| -> Value {
+        value.as_object().map_or(Value::Null, |object| {
+            Value::Object(
+                keys.iter()
+                    .filter_map(|&key| object.get(key).map(|value| (key.to_owned(), value.clone())))
+                    .collect(),
+            )
+        })
+    };
+    let result = if job.state == JobState::Completed {
+        // Completed results are workflow output rather than a replay snapshot.
+        let mut output = job.result.clone().unwrap_or(Value::Null);
+        if let Some(fields) = output.as_object_mut() {
             fields.remove("source");
         }
-    }
+        output
+    } else {
+        job.result.as_ref().map_or(Value::Null, |result| {
+            project(result, &["pending", "due_at", "cpu_ms"])
+        })
+    };
+    let metadata = job.metadata.as_ref().map_or(Value::Null, |metadata| {
+        project(
+            metadata,
+            &[
+                "workflow",
+                "workflow_name",
+                "definition_revision",
+                "events",
+                "args",
+                "pending",
+                "due_at",
+                "armed_waits",
+                "cpu_ms",
+                "cpu_limit_ms",
+                "requested_cpu_limit_ms",
+            ],
+        )
+    });
+    let mut value = json!({
+        "id": job.id, "kind": job.kind, "request_key": job.request_key, "state": job.state,
+        "created_at_ms": job.created_at_ms, "updated_at_ms": job.updated_at_ms,
+        "owner_session_id": job.owner_session_id, "progress": job.progress,
+        "status_message": job.status_message, "result": result, "metadata": metadata,
+        "error": job.error,
+    });
     redact_sensitive_json(&mut value, None);
     value
 }
@@ -8262,6 +8302,46 @@ mod tests {
     use super::*;
     use crate::auth::identity::{PrincipalId, VerifiedPrincipal};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn run_view_excludes_internal_replay_and_unknown_fields() {
+        let job = JobRecord {
+            id: "run".into(),
+            kind: "workflow".into(),
+            request_key: "key".into(),
+            state: JobState::Waiting,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+            owner_session_id: None,
+            progress: 10,
+            status_message: None,
+            error: None,
+            result: Some(
+                json!({"source":"code", "journal":{"0:mcp":{"value":"secret-result"}}, "pending":[], "future_private":"secret-future"}),
+            ),
+            metadata: Some(
+                json!({"workflow":"example", "source":"code", "journal":{"0:mcp":{"value":"secret-metadata"}}, "events":[], "future_private":"secret-future"}),
+            ),
+        };
+        let original = job.clone();
+        let view = run_view(&job);
+        let text = view.to_string();
+        assert!(!text.contains("secret-"), "{text}");
+        assert!(view["result"].get("journal").is_none());
+        assert!(view["metadata"].get("journal").is_none());
+        assert_eq!(view["metadata"]["workflow"], "example");
+        assert_eq!(view["result"]["pending"], json!([]));
+        assert_eq!(job, original);
+
+        let completed = JobRecord {
+            state: JobState::Completed,
+            result: Some(json!({"answer": 42, "source": "secret-source"})),
+            ..job
+        };
+        let view = run_view(&completed);
+        assert_eq!(view["result"], json!({"answer": 42}));
+        assert!(view["metadata"].get("journal").is_none());
+    }
 
     fn add(journal: &mut Journal, key: &str, value: Value) {
         journal.insert(key.into(), JournalValue::Ok { ok: true, value });
