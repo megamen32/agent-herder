@@ -37,9 +37,7 @@
 //! dedicated tab state. It only inspects that tab: delivery still uses the
 //! inactive tab Herder created and remembered. `"*"` is the final fallback.
 //! Without a match or `"*"`, delivery fails instead of reaching another chat.
-use super::claude_web_parent::{
-    ClaudeCliCloudSessionSender, ClaudeWebParent, CloudSessionSender,
-};
+use super::claude_web_parent::{ClaudeCliCloudSessionSender, ClaudeWebParent, CloudSessionSender};
 use super::completion::ParentSinkError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,7 +50,7 @@ use std::{
 
 pub const CONFIG_ENV: &str = "HERDER_BROWSER_CHAT_CONFIG";
 const WILDCARD: &str = "*";
-const CLAIM_TTL_MS: u64 = 120_000;
+const CLAIM_TTL_MS: u64 = 6 * 60 * 60 * 1_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SENT_POLLS: usize = 10;
 const SENT_POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -262,24 +260,67 @@ fn composer_label_selector(label: &str) -> String {
 /// the route's chat. The owner's tabs are never chosen, even when they show
 /// the same chat, and a tab cannot be told apart by its URL: claude.ai
 /// rewrites every project URL to the last opened thread.
-pub fn dedicated_tab(tabs: &Value, route: &ChatRoute, remembered: Option<u64>) -> Option<u64> {
-    let remembered = remembered?;
-    tabs["tabs"]
+#[derive(Debug, PartialEq, Eq)]
+pub enum TabDecision {
+    UseTab(u64),
+    ReclaimTab(u64),
+    CreateTab,
+    Ambiguous(Vec<u64>),
+}
+
+pub fn dedicated_tab(tabs: &Value, route: &ChatRoute, remembered: Option<u64>) -> TabDecision {
+    let owner = tab_owner(route);
+    let matching = tabs["tabs"]
         .as_array()
         .into_iter()
         .flatten()
-        .any(|tab| {
-            tab["tabId"].as_u64().or_else(|| tab["id"].as_u64()) == Some(remembered)
-                && tab["url"]
-                    .as_str()
-                    .is_some_and(|url| url.starts_with(&route.url_prefix))
+        .filter(|tab| {
+            tab["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with(&route.url_prefix))
         })
-        .then_some(remembered)
+        .collect::<Vec<_>>();
+    let id = |tab: &Value| tab["tabId"].as_u64().or_else(|| tab["id"].as_u64());
+    if let Some(tab) = matching
+        .iter()
+        .find(|tab| id(tab) == remembered && remembered.is_some())
+    {
+        let label = tab["owner"].as_str().filter(|owner| !owner.is_empty());
+        if label == Some(owner.as_str())
+            || (label.is_none() && !tab["leased"].as_bool().unwrap_or(false))
+        {
+            return TabDecision::UseTab(remembered.unwrap());
+        }
+    }
+    let mut candidates = matching
+        .iter()
+        .filter(|tab| tab["owner"].as_str() == Some(owner.as_str()))
+        .filter_map(|tab| id(tab))
+        .collect::<Vec<_>>();
+    candidates.sort_unstable();
+    candidates.dedup();
+    match candidates.as_slice() {
+        [] => TabDecision::CreateTab,
+        [id] => TabDecision::ReclaimTab(*id),
+        _ => TabDecision::Ambiguous(candidates),
+    }
 }
 
 /// Key of a route's dedicated tab in the tab memory.
 pub fn tab_key(route: &ChatRoute) -> String {
     format!("{} {}", route.browser_id, route.url_prefix)
+}
+
+pub fn tab_owner(route: &ChatRoute) -> String {
+    format!("herder:browser-chat:{}", tab_key(route))
+}
+
+fn existing_lease_id<'a>(tabs: &'a Value, tab_id: u64, owner: &str) -> Option<&'a str> {
+    tabs["leases"].as_array()?.iter().find(|lease| {
+        lease["tabId"].as_u64() == Some(tab_id) && lease["owner"].as_str() == Some(owner)
+    })?["leaseId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
 }
 
 pub fn lease_from_claim(
@@ -479,7 +520,7 @@ pub fn deliver(
         Err((tab, error)) => return (tab, Err(before_send(error))),
     };
     let outcome = attempt(mcp, &lease, &selector, message, pause);
-    let _ = mcp.call("browser_tab_release", lease_args(&lease));
+    // shortcut: renew on sends only, add a periodic renewal when the sender has a lifecycle loop.
     (
         Some(lease.tab_id),
         outcome.map(|()| receipt(session, &lease)),
@@ -512,30 +553,38 @@ fn open_own_tab(
             json!({"action": "list", "browserId": route.browser_id}),
         )
         .map_err(|error| (remembered, error))?;
-    if let Some(tab_id) = dedicated_tab(&tabs, route, remembered) {
+    let decision = dedicated_tab(&tabs, route, remembered);
+    let chosen = match decision {
+        TabDecision::UseTab(id) | TabDecision::ReclaimTab(id) => Some(id),
+        TabDecision::Ambiguous(ids) => {
+            eprintln!("herder: multiple owned browser chat tabs {ids:?}; using lowest id");
+            ids.first().copied()
+        }
+        TabDecision::CreateTab => None,
+    };
+    if let Some(tab_id) = chosen {
+        let owner = tab_owner(route);
+        let mut args = json!({"browserId": route.browser_id, "tabId": tab_id,
+                       "owner": owner, "ttlMs": CLAIM_TTL_MS});
+        if let Some(lease_id) = existing_lease_id(&tabs, tab_id, &owner) {
+            args["leaseId"] = json!(lease_id);
+        }
         let claim = mcp
-            .call(
-                "browser_tab_claim",
-                json!({"browserId": route.browser_id, "tabId": tab_id,
-                       "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
-            )
+            .call("browser_tab_claim", args)
             .map_err(|error| (Some(tab_id), error))?;
         let lease = lease_from_claim(&claim, &route.browser_id, tab_id)
             .map_err(|error| (Some(tab_id), error))?;
         // Chrome may have discarded or be reloading a background tab.
         return match wait_for_composer(mcp, &lease, selector, pause) {
             Ok(()) => Ok(lease),
-            Err(error) => {
-                let _ = mcp.call("browser_tab_release", lease_args(&lease));
-                Err((Some(tab_id), error))
-            }
+            Err(error) => Err((Some(tab_id), error)),
         };
     }
     let created = mcp
         .call(
             "browser_tabs",
             json!({"action": "create", "browserId": route.browser_id, "url": route.url_prefix,
-                   "active": false, "owner": "herder-callback", "ttlMs": CLAIM_TTL_MS}),
+                   "active": false, "owner": tab_owner(route), "ttlMs": CLAIM_TTL_MS}),
         )
         .map_err(|error| (None, error))?;
     let lease = created_lease(&created, &route.browser_id).ok_or((
@@ -544,10 +593,7 @@ fn open_own_tab(
     ))?;
     match wait_for_composer(mcp, &lease, selector, pause) {
         Ok(()) => Ok(lease),
-        Err(error) => {
-            let _ = mcp.call("browser_tab_release", lease_args(&lease));
-            Err((Some(lease.tab_id), error))
-        }
+        Err(error) => Err((Some(lease.tab_id), error)),
     }
 }
 
@@ -821,15 +867,62 @@ pub struct BrowserChatSender<M> {
     pub tab_file: Option<PathBuf>,
 }
 
-/// The tab memory file: route key to tab id. Unreadable means empty.
-pub fn parse_tab_memory(raw: &str) -> BTreeMap<String, u64> {
-    serde_json::from_str(raw).unwrap_or_default()
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabMemory {
+    tab_id: u64,
+    owner: String,
+    browser_id: String,
 }
 
-fn read_tab_memory(path: &Path) -> BTreeMap<String, u64> {
-    std::fs::read_to_string(path)
-        .map(|raw| parse_tab_memory(&raw))
-        .unwrap_or_default()
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredTab {
+    Legacy(u64),
+    Record(TabMemory),
+}
+
+pub fn parse_tab_memory(raw: &str) -> Result<BTreeMap<String, TabMemory>, serde_json::Error> {
+    let entries: BTreeMap<String, StoredTab> = serde_json::from_str(raw)?;
+    Ok(entries
+        .into_iter()
+        .map(|(key, tab)| {
+            let tab = match tab {
+                StoredTab::Legacy(tab_id) => TabMemory {
+                    tab_id,
+                    owner: String::new(),
+                    browser_id: String::new(),
+                },
+                StoredTab::Record(tab) => tab,
+            };
+            (key, tab)
+        })
+        .collect())
+}
+
+fn read_tab_memory(path: &Path) -> BTreeMap<String, TabMemory> {
+    let result = std::fs::read_to_string(path)
+        .map_err(|error| error.to_string())
+        .and_then(|raw| parse_tab_memory(&raw).map_err(|error| error.to_string()));
+    match result {
+        Ok(memory) => memory,
+        Err(_) if !path.exists() => BTreeMap::new(),
+        Err(error) => {
+            eprintln!(
+                "herder: browser chat tab memory {} unreadable: {error}",
+                path.display()
+            );
+            let mut bad = path.as_os_str().to_owned();
+            bad.push(".bad");
+            if let Err(error) = std::fs::copy(path, PathBuf::from(bad)) {
+                eprintln!(
+                    "herder: browser chat tab memory {} backup failed: {error}",
+                    path.display()
+                );
+            }
+            BTreeMap::new()
+        }
+    }
 }
 
 fn tab_memory_lock_path(path: &Path) -> PathBuf {
@@ -840,7 +933,7 @@ fn tab_memory_lock_path(path: &Path) -> PathBuf {
 
 fn with_tab_memory_lock<T>(
     path: &Path,
-    update: impl FnOnce(&mut BTreeMap<String, u64>) -> T,
+    update: impl FnOnce(&mut BTreeMap<String, TabMemory>) -> T,
 ) -> Option<T> {
     let lock_path = tab_memory_lock_path(path);
     let _guard = match crate::process::storage::lock(&lock_path, true) {
@@ -860,7 +953,23 @@ fn with_tab_memory_lock<T>(
 
 static TAB_WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
+fn write_tab_memory(path: &Path, memory: &BTreeMap<String, TabMemory>) {
+    if path.exists()
+        && std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| parse_tab_memory(&raw).ok())
+            .is_none()
+    {
+        let mut bad = path.as_os_str().to_owned();
+        bad.push(".bad");
+        if let Err(error) = std::fs::copy(path, PathBuf::from(bad)) {
+            eprintln!(
+                "herder: browser chat tab memory {} not saved: backup failed: {error}",
+                path.display()
+            );
+            return;
+        }
+    }
     let staged = path.with_extension(format!(
         "{}.{}.{}.tmp",
         path.extension()
@@ -881,14 +990,30 @@ fn write_tab_memory(path: &Path, memory: &BTreeMap<String, u64>) {
     }
 }
 
-fn remembered_tab(path: &Path, key: &str) -> Option<u64> {
-    with_tab_memory_lock(path, |memory| memory.get(key).copied()).flatten()
+fn remembered_tab(path: &Path, key: &str, route: &ChatRoute) -> Option<u64> {
+    with_tab_memory_lock(path, |memory| {
+        memory
+            .get(key)
+            .filter(|tab| {
+                (tab.browser_id.is_empty() || tab.browser_id == route.browser_id)
+                    && (tab.owner.is_empty() || tab.owner == tab_owner(route))
+            })
+            .map(|tab| tab.tab_id)
+    })
+    .flatten()
 }
 
-fn remember_tab(path: &Path, key: String, tab: Option<u64>) {
+fn remember_tab(path: &Path, key: String, route: &ChatRoute, tab: Option<u64>) {
     let _ = with_tab_memory_lock(path, |memory| {
         match tab {
-            Some(tab) => memory.insert(key, tab),
+            Some(tab_id) => memory.insert(
+                key,
+                TabMemory {
+                    tab_id,
+                    owner: tab_owner(route),
+                    browser_id: route.browser_id.clone(),
+                },
+            ),
             None => memory.remove(&key),
         };
         write_tab_memory(path, memory);
@@ -1027,7 +1152,7 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
         let remembered = self
             .tab_file
             .as_deref()
-            .and_then(|path| remembered_tab(path, &key));
+            .and_then(|path| remembered_tab(path, &key, route));
         let (tab, outcome) = deliver(
             &self.mcp,
             route,
@@ -1036,8 +1161,8 @@ impl<M: BrowserMcp> CloudSessionSender for BrowserChatSender<M> {
             remembered,
             &std::thread::sleep,
         );
-        if let (Some(path), true) = (&self.tab_file, tab != remembered) {
-            remember_tab(path, key, tab);
+        if let (Some(path), Some(tab)) = (&self.tab_file, tab) {
+            remember_tab(path, key, route, Some(tab));
         }
         outcome
     }
@@ -1371,31 +1496,69 @@ mod tests {
             {"tabId":9,"url":"https://github.com/"},
             {"tabId":8,"url":"https://claude.ai/code/project/chan_1","active":true},
             {"id":5,"url":"https://claude.ai/code/project/chan_1?thread=x"}]});
-        assert_eq!(dedicated_tab(&tabs, &route(), Some(5)), Some(5));
+        assert_eq!(
+            dedicated_tab(&tabs, &route(), Some(5)),
+            TabDecision::UseTab(5)
+        );
         assert_eq!(
             dedicated_tab(&tabs, &route(), None),
-            None,
+            TabDecision::CreateTab,
             "the owner's tab 8 is never picked"
         );
         assert_eq!(
             dedicated_tab(&tabs, &route(), Some(9)),
-            None,
+            TabDecision::CreateTab,
             "navigated away"
         );
-        assert_eq!(dedicated_tab(&tabs, &route(), Some(3)), None, "closed");
+        assert_eq!(
+            dedicated_tab(&tabs, &route(), Some(3)),
+            TabDecision::CreateTab,
+            "closed"
+        );
+        let owner = tab_owner(&route());
+        let owned = json!({"tabs":[
+            {"tabId":8,"url":route().url_prefix,"leased":true,"owner":"other"},
+            {"tabId":5,"url":route().url_prefix,"leased":true,"owner":owner},
+            {"tabId":3,"url":route().url_prefix,"leased":true,"owner":owner}
+        ]});
+        assert_eq!(
+            dedicated_tab(&owned, &route(), Some(8)),
+            TabDecision::Ambiguous(vec![3, 5])
+        );
+        assert_eq!(
+            dedicated_tab(
+                &json!({"tabs":[owned["tabs"][1].clone()]}),
+                &route(),
+                Some(99)
+            ),
+            TabDecision::ReclaimTab(5)
+        );
+        assert_eq!(
+            dedicated_tab(
+                &json!({"tabs":[owned["tabs"][0].clone()]}),
+                &route(),
+                Some(8)
+            ),
+            TabDecision::CreateTab
+        );
     }
 
     #[test]
     fn tab_memory_parses_and_tolerates_garbage() {
-        assert_eq!(
-            parse_tab_memory(r#"{"b u":7}"#),
-            BTreeMap::from([("b u".to_owned(), 7)])
-        );
-        assert!(parse_tab_memory("not json").is_empty());
+        assert_eq!(parse_tab_memory(r#"{"b u":7}"#).unwrap()["b u"].tab_id, 7);
+        assert!(parse_tab_memory("not json").is_err());
         assert_eq!(
             tab_key(&route()),
             "browser https://claude.ai/code/project/chan_1"
         );
+    }
+
+    #[test]
+    fn renewal_uses_only_our_matching_lease() {
+        let tabs = json!({"leases":[{"tabId": 3, "owner": "other", "leaseId": "wrong"},
+            {"tabId": 3, "owner": "ours", "leaseId": "right"}]});
+        assert_eq!(existing_lease_id(&tabs, 3, "ours"), Some("right"));
+        assert_eq!(existing_lease_id(&tabs, 4, "ours"), None);
     }
 
     #[test]
@@ -1411,7 +1574,7 @@ mod tests {
         );
         assert_eq!(
             read_tab_memory(&tabs),
-            BTreeMap::from([("project".into(), 7)])
+            parse_tab_memory(r#"{"project":7}"#).unwrap()
         );
         assert_eq!(route_memory_path(&tabs), dir.join("tabs.json.routes.json"));
         let _ = std::fs::remove_dir_all(dir);
@@ -1701,14 +1864,13 @@ mod tests {
                 "browser_evaluate",
                 "browser_key",
                 "browser_evaluate",
-                "browser_evaluate",
-                "browser_tab_release"
+                "browser_evaluate"
             ]
         );
         let calls = fake.calls.borrow();
         assert!(calls[4].1.get("selector").is_some());
         assert!(calls[6].1.get("selector").is_none());
-        assert_eq!(calls[11].1["leaseId"], "lease");
+        assert_eq!(calls[1].1["owner"], tab_owner(&route()));
         drop(calls);
         assert!(
             !fake.touched(4),
@@ -1731,7 +1893,7 @@ mod tests {
                 (Some("create"), Some(false))
             );
             assert_eq!(typed(&fake.calls_on(9, "browser_type")), vec!["done"]);
-            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 1);
+            assert_eq!(fake.calls_on(9, "browser_tab_release").len(), 0);
             assert!(
                 fake.calls_on(9, "browser_tabs").is_empty(),
                 "the tab stays open"
@@ -1767,7 +1929,7 @@ mod tests {
         let (tab, outcome) = deliver(&fake, &route(), "session_x", "done", Some(6), &|_| {});
         assert!(outcome.is_err());
         assert_eq!(tab, Some(6));
-        assert_eq!(fake.tools().last().unwrap(), "browser_tab_release");
+        assert!(!fake.tools().contains(&"browser_tab_release".to_owned()));
     }
 
     #[test]
@@ -1816,7 +1978,14 @@ mod tests {
         sender.send_message("session_a", "m", "k").unwrap();
         assert_eq!(
             read_tab_memory(&file),
-            BTreeMap::from([(tab_key(&route()), 9)])
+            BTreeMap::from([(
+                tab_key(&route()),
+                TabMemory {
+                    tab_id: 9,
+                    owner: tab_owner(&route()),
+                    browser_id: route().browser_id
+                }
+            )])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1868,7 +2037,7 @@ mod tests {
         assert_eq!(
             memory
                 .values()
-                .copied()
+                .map(|tab| tab.tab_id)
                 .collect::<std::collections::BTreeSet<_>>(),
             std::collections::BTreeSet::from([9, 10])
         );
