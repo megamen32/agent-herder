@@ -199,6 +199,30 @@ the full Cargo workflow is still required after publishing this correction.
 The 16 existing process-supervision tests, warnings-denied all-target clippy and
 the HTTP binary build also pass after this native-only change.
 
+Published correction: `5ace4b86a09584f81e48299b67eeed8eff2e8171`. On the isolated
+supported host, 26 native IO tests, 16 process-supervision tests and both normal
+MCP acceptance tests pass. The subsequent complete Cargo command, invoked by the
+real MCP workflow with two test threads, passes all 882 library tests and reaches
+`launcher_scoped_profile`: 73 passed, three failed, 11 existing ignored. The three
+failures are exactly the Codex response and two strict-delivery fixtures whose
+prepared corrections are awaiting publication approval. Cargo correctly returns
+101; Git returns 0. No timeout or output truncation occurs. Observed workflow
+session bindings and adapter-home entries remain zero; model/GPTAdmin integration
+counts are zero by the absent-adapter fixture configuration. Later Cargo targets
+are not claimed as executed by this fail-fast command.
+
+An intervening single-thread run was aborted because an existing subprocess
+fixture's exact READY-line handshake is incompatible with the serial libtest
+output prefix. MCP cancellation of that attempt was not confirmed. Cleanup used
+the known outer task cancellation and only the birth-identity-verified private
+systemd execution unit; the unit was inactive with zero MainPID and no cgroup
+members afterward. This aborted run is not counted as passing full acceptance.
+
+The correction's GitHub Actions run also passes the release build, all 882 library
+tests, 18 HTTP tests, external MCP-door check and Linux/macOS routing. Its separate
+Codex recovery stand exhibits the same known main-baseline timeout:
+https://github.com/megamen32/agent-herder/actions/runs/48614193371.
+
 ## Measurement definitions and limitations
 
 Five native `/usr/bin/true` samples measured admission-to-spawn at 31–995 ms,
@@ -235,6 +259,7 @@ and no speedup is claimed. The three-way performance comparison remains partial.
 
 Published implementation commit: `3111960d5b5de11fc2eb3e477ee5a0be597c09e1`.
 Published authorization/callback checkpoint: `a1afecb1869475efaef2fe537867170d812435a3`.
+Published native creation-mask correction: `5ace4b86a09584f81e48299b67eeed8eff2e8171`.
 Draft PR: https://github.com/megamen32/agent-herder/pull/277. Machine-readable evidence
 is in `workflow-native-exec-evidence.json`; user documentation is in
 `docs/workflow-native-exec.md`. Only publication-safe technical evidence belongs

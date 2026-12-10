@@ -43,7 +43,7 @@
       "log": "native-merged-final.log"
     },
     "supportedHostFullFeatureSuite": "pending",
-    "supportedHostFullMcpCargo": "pending",
+    "supportedHostFullMcpCargo": "failed: launcher_scoped_profile has three stale fixtures whose corrections await publication approval",
     "independentImplementationAndIntegrationReview": "approved before final authorization follow-ups",
     "workflowModule": {
       "passed": 143,
@@ -60,15 +60,17 @@
     "finalAuthorizationFollowupReview": "pending, including private creation-mask follow-up",
     "launcherFixtureFollowups": "Three edits remain local; corrected Codex scenario passed, strict-delivery scenarios await supported-host validation",
     "githubPublishedCore": {
-      "sourceCommit": "a1afecb1869475efaef2fe537867170d812435a3",
-      "runUrl": "https://github.com/megamen32/agent-herder/actions/runs/48607135569",
+      "sourceCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+      "runUrl": "https://github.com/megamen32/agent-herder/actions/runs/48614193371",
       "releaseBuild": true,
       "libraryPassed": 882,
       "libraryFailed": 0,
       "libraryIgnored": 17,
       "httpPassed": 18,
       "externalMcpDoor": true,
-      "overallRun": "failure in separate Codex crash-recovery stand"
+      "overallRun": "failure in separate Codex crash-recovery stand",
+      "linuxRouting": true,
+      "macosRouting": true
     },
     "nativePrivateCreationMask": {
       "passed": 26,
@@ -79,6 +81,15 @@
       "passed": 16,
       "failed": 0,
       "log": "process-supervision-umask.log"
+    },
+    "supportedHostPrivateMaskTargets": {
+      "sourceCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+      "nativeIoPassed": 26,
+      "legacySupervisionPassed": 16,
+      "mcpPassed": 2,
+      "failed": 0,
+      "explicitAcceptanceOrBenchmarkIgnored": 2,
+      "log": "candidate-private-mask-mcp.log"
     }
   },
   "mcpAcceptance": {
@@ -89,7 +100,35 @@
     "observedSessionBindings": 0,
     "observedAdapterHomeEntries": 0,
     "unrelatedProcessSurvivedCancellation": true,
-    "fullCargoAcceptance": "pending"
+    "fullCargoAcceptance": "failed on three launcher fixtures after all 882 library tests passed",
+    "latestFullProjectAttempt": {
+      "sourceCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+      "gitExitCode": 0,
+      "cargoExitCode": 101,
+      "testThreads": 2,
+      "elapsedMs": 251631,
+      "timedOut": false,
+      "cancelled": false,
+      "truncated": false,
+      "libraryPassed": 882,
+      "libraryFailed": 0,
+      "libraryIgnored": 17,
+      "launcherPassed": 73,
+      "launcherFailed": 3,
+      "launcherIgnored": 11,
+      "observedSessionBindings": 0,
+      "observedAdapterHomeEntries": 0,
+      "fixtureDerivedModelCalls": 0,
+      "fixtureDerivedGptadminCalls": 0,
+      "log": "candidate-private-mask-full-mcp-t2.log"
+    },
+    "serialHarnessAttempt": {
+      "status": "aborted",
+      "cause": "An existing subprocess fixture waits for an exact READY line; single-thread libtest prefixes that line and prevents the handshake.",
+      "workflowCancelConfirmed": false,
+      "cleanup": "The known outer task was cancelled, then only its birth-identity-verified private systemd execution unit was stopped. The unit was inactive, MainPID was zero and its cgroup had no remaining processes.",
+      "countedAsPassingFullAcceptance": false
+    }
   },
   "baselineComparison": {
     "initialBaseLocal": {
@@ -126,7 +165,8 @@
       "baselineRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48595143319",
       "featureRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48607135569",
       "sameFailure": "Codex crash-recovery timeout: admitted intent, interrupted/completed native turns",
-      "interpretation": "Both exact runs exhibit this failure; the complete feature CI is not green."
+      "interpretation": "Both exact runs exhibit this failure; the complete feature CI is not green.",
+      "latestFeatureRunUrl": "https://github.com/megamen32/agent-herder/actions/runs/48614193371"
     },
     "publishedSupportedHostMcpCargo": {
       "sourceCommit": "a1afecb1869475efaef2fe537867170d812435a3",
@@ -239,7 +279,18 @@
       "crates/herder/src/workflows.rs",
       "crates/herder/tests/launcher_scoped_profile.rs"
     ],
-    "blockReason": "Automatic review rejected complete-file uploads containing old environment-specific fixture paths and identifiers. Exact comparison with the public baseline found no new such values. Specific publication approval requested; no bypass used."
+    "blockReason": "Automatic review rejected complete-file uploads containing old environment-specific fixture paths and identifiers. Exact comparison with the public baseline found no new such values. Specific publication approval requested; no bypass used.",
+    "privateCreationMaskCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
+    "blockedFollowupBlobs": [
+      {
+        "path": "crates/herder/src/workflows.rs",
+        "proposedBlob": "812c4a808572ac6693c0e6a3ab03c99666689302"
+      },
+      {
+        "path": "crates/herder/tests/launcher_scoped_profile.rs",
+        "proposedBlob": "da3c86526c00bdac9fb29d147bfe1b4c21b8f62f"
+      }
+    ]
   },
   "logSha256": {
     "clippy-merged-final.log": "61e5881400090e6e52ba70c0a4e25af22f79a38fc8ef1d51c8d1a08892ff808b",
@@ -267,10 +318,11 @@
     "native-umask-green.log": "246cbb48faea2f2b7018021a07686ab813d0d892e82c046d2359ee5b5c08a85e",
     "process-supervision-umask.log": "6071dd0ad15cc68b6b9abbfb9c0cd2c338512f362ec586fc34d8a52c3a6dee97",
     "clippy-umask-final.log": "1742b0e9732ab59a05e1247e95baecc6152fe4383756b098a02d25a437037ce5",
-    "http-build-umask-final.log": "e3f5ab38b3e4d9897c18bcb61a4c7015ea72be4a99d510beea101f93865d8592"
+    "http-build-umask-final.log": "e3f5ab38b3e4d9897c18bcb61a4c7015ea72be4a99d510beea101f93865d8592",
+    "candidate-private-mask-full-mcp-t2.log": "f7d20c671954d43bf7a33302ea4a6c8348000241442fc7c9a1e0749a1675e536"
   },
   "initialValidationCodeTree": "24956a7be924d1ef085b67efa8c2eb54857d0bcb",
-  "latestSupportedHostCommit": "a1afecb1869475efaef2fe537867170d812435a3",
+  "latestSupportedHostCommit": "5ace4b86a09584f81e48299b67eeed8eff2e8171",
   "latestLocallyValidatedWorkflowBlob": "812c4a808572ac6693c0e6a3ab03c99666689302",
   "latestCheckedMain": "f493e06fc411c6792bf919c23cb8681b9e7b0808",
   "latestLocallyValidatedWorkerBlob": "cd15aab12a2cb9372b6aacae194ff357e817eb1b"
