@@ -294,7 +294,10 @@ impl CodexConnection {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn spawn_isolated_stdio(instance: CodexInstance, mut command: Command) -> Result<Self, OpenError> {
+    pub(super) fn spawn_isolated_stdio(
+        instance: CodexInstance,
+        mut command: Command,
+    ) -> Result<Self, OpenError> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         Self::spawn(instance, command, None, None)
     }
@@ -467,11 +470,7 @@ impl CodexConnection {
         timeout: Duration,
         matches: impl Fn(&Value) -> bool,
     ) -> Option<Value> {
-        if let Some(index) = self
-            .notifications
-            .iter()
-            .rposition(&matches)
-        {
+        if let Some(index) = self.notifications.iter().rposition(&matches) {
             return Some(self.notifications.remove(index));
         }
         let deadline = Instant::now() + timeout;

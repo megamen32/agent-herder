@@ -131,15 +131,15 @@ impl<R, C> ScopedDeliverApplication<R, C> {
             && let Some(grant) = policy
                 .session_read_grant(&principal.id, &self.instance, &session)
                 .map_err(|_| "policy_unavailable")?
+        {
+            if grant.principal != principal.id
+                || grant.action != Action::Read
+                || grant.resource != PrivateResource::Session(session.clone())
             {
-                if grant.principal != principal.id
-                    || grant.action != Action::Read
-                    || grant.resource != PrivateResource::Session(session.clone())
-                {
-                    return Err("session_grant_required");
-                }
-                grants.push(grant);
+                return Err("session_grant_required");
             }
+            grants.push(grant);
+        }
         identity
             .authorize(
                 &grants,
@@ -440,11 +440,11 @@ where
                 ] {
                     if let Ok(Some(grant)) = grant
                         && grant.principal == principal.id
-                            && grant.action == action
-                            && grant.resource == PrivateResource::Session(session.clone())
-                        {
-                            effective_grants.push(grant);
-                        }
+                        && grant.action == action
+                        && grant.resource == PrivateResource::Session(session.clone())
+                    {
+                        effective_grants.push(grant);
+                    }
                 }
             }
             if [Action::Write, Action::Read].into_iter().any(|action| {

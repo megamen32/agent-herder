@@ -125,12 +125,12 @@ impl ProcessResourceApplication {
                     .iter()
                     .any(|v| v.is_empty() || v.len() > 4096)
                 || claim::parse_expiry_seconds(expires_at)? <= claim::now_seconds()?)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "declaration needs an absolute worktree, scope, purpose and future expiry",
-                ));
-            }
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "declaration needs an absolute worktree, scope, purpose and future expiry",
+            ));
+        }
         let guard = match OpenOptions::new()
             .read(true)
             .write(true)

@@ -295,14 +295,18 @@ mod tests {
              UPDATE lineage SET session_ref='canary-legacy';
              UPDATE humanstop_scopes SET session_ref='canary-legacy', scope_ref=CASE
                 WHEN scope_ref='global' THEN scope_ref ELSE 'session:canary-legacy' END;",
-        ).unwrap();
+        )
+        .unwrap();
         let receipt = serde_json::json!({"version":1,"request_key":"k","instance":instance,
             "native_session_id":"native","session_ref":reference.0,"parent_ref":null})
-            .to_string().replace("canary-legacy", r"canary-\u006cegacy");
+        .to_string()
+        .replace("canary-legacy", r"canary-\u006cegacy");
         assert!(!receipt.contains(&reference.0));
-        c.execute("UPDATE intents SET native_receipt=?1", [&receipt]).unwrap();
+        c.execute("UPDATE intents SET native_receipt=?1", [&receipt])
+            .unwrap();
         assert!(is_member(&c, "owner", &instance, "g", &reference).unwrap());
-        c.execute("INSERT INTO intents SELECT * FROM intents", []).unwrap();
+        c.execute("INSERT INTO intents SELECT * FROM intents", [])
+            .unwrap();
         assert!(!is_member(&c, "owner", &instance, "g", &reference).unwrap());
     }
     #[test]
