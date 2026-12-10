@@ -2,9 +2,13 @@
 //!
 //! Authentication is deliberately loaded inside this owner boundary. The
 //! token is never included in an error or returned value.
+use herder::application::claude_project_export::Acquisition;
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 const API: &str = "https://api.anthropic.com/v1/sessions";
 
@@ -66,24 +70,32 @@ fn normalize(row: Value) -> Value {
     result
 }
 
-pub(super) async fn list() -> Result<Value, &'static str> {
-    let token = access_token(&config_dir())?;
-    let response = Client::new()
+async fn authenticated_inventory(
+    client: &Client,
+    token: &str,
+    page: Option<&str>,
+) -> Result<Value, &'static str> {
+    let mut request = client
         .get(API)
         .query(&[("limit", "200")])
         .bearer_auth(token)
         .header("anthropic-version", "2023-06-01")
-        .header("anthropic-beta", "ccr-byoc-2025-07-29")
+        .header("anthropic-beta", "ccr-byoc-2025-07-29");
+    if let Some(page) = page {
+        request = request.query(&[("page", page)]);
+    }
+    let response = request
         .send()
         .await
         .map_err(|_| "cloud_sessions_unavailable")?;
     if !response.status().is_success() {
         return Err("cloud_sessions_unavailable");
     }
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| "cloud_sessions_invalid")?;
+    response.json().await.map_err(|_| "cloud_sessions_invalid")
+}
+
+pub(super) async fn list() -> Result<Value, &'static str> {
+    let body = authenticated_inventory(&Client::new(), &access_token(&config_dir())?, None).await?;
     let rows = body["data"]
         .as_array()
         .or_else(|| body.as_array())
@@ -94,9 +106,105 @@ pub(super) async fn list() -> Result<Value, &'static str> {
     )
 }
 
+pub(super) async fn acquire_project(coordinator: &str) -> Result<Acquisition, &'static str> {
+    let token = access_token(&config_dir())?;
+    let client = Client::new();
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut page = None;
+    loop {
+        let mut body = authenticated_inventory(&client, &token, page.as_deref()).await?;
+        page = next_page(&body)?.map(str::to_owned);
+        let Value::Array(batch) = body["data"].take() else {
+            return Err("cloud_sessions_invalid");
+        };
+        rows.extend(batch);
+        let Some(cursor) = &page else {
+            break;
+        };
+        if !seen.insert(cursor.clone()) {
+            return Err("claude_project_inventory_incomplete");
+        }
+    }
+    complete_project(&rows, coordinator)
+}
+
+fn next_page(body: &Value) -> Result<Option<&str>, &'static str> {
+    // Claude's session listing uses an explicit null next_page at the end.
+    match body.get("next_page") {
+        Some(Value::Null) if body["has_more"] != true => Ok(None),
+        Some(Value::String(cursor)) if !cursor.is_empty() && body["has_more"] != false => {
+            Ok(Some(cursor))
+        }
+        _ => Err("claude_project_inventory_incomplete"),
+    }
+}
+
+fn complete_project(rows: &[Value], coordinator_id: &str) -> Result<Acquisition, &'static str> {
+    let mut coordinators = rows.iter().filter(|row| row["id"] == coordinator_id);
+    let coordinator = coordinators
+        .next()
+        .filter(|row| project_root(row))
+        .ok_or("claude_project_coordinator_not_found")?;
+    if coordinators.any(|row| row != coordinator) {
+        return Err("claude_project_conflicting_coordinator");
+    }
+    let project_id = coordinator["project_id"]
+        .as_str()
+        .ok_or("claude_project_identity_missing")?;
+    let mut projects = BTreeMap::from([(project_id, Vec::new())]);
+    let mut unique = BTreeSet::from([coordinator_id]);
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for row in rows {
+        if let Some(parent) = row["parent_session_id"].as_str() {
+            children.entry(parent).or_default().push(row);
+        }
+    }
+    let mut pending = vec![coordinator_id];
+    while let Some(parent) = pending.pop() {
+        for row in children.remove(parent).into_iter().flatten() {
+            let project_id = row["project_id"]
+                .as_str()
+                .ok_or("claude_project_identity_missing")?;
+            let id = row["id"].as_str().ok_or("claude_thread_identity_missing")?;
+            if unique.insert(id) {
+                pending.push(id);
+            }
+            projects.entry(project_id).or_default().push(row);
+        }
+    }
+    Ok(Acquisition {
+        coordinator: coordinator.clone(),
+        projects: projects
+            .into_iter()
+            .map(|(id, threads)| json!({"id":id,"threads":threads}))
+            .collect(),
+        expected_unique_thread_count: unique.len(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_export_acquisition_requires_explicit_terminal_inventory() {
+        let mut body = json!({"data":[{"id":"root","project_id":"a"},
+            {"id":"thread","parent_session_id":"root","project_id":"a","raw":{"x":1}},
+            {"id":"other","parent_session_id":"elsewhere","project_id":"b"},
+            {"id":"nested","parent_session_id":"thread","project_id":"b"}]});
+        assert_eq!(next_page(&body), Err("claude_project_inventory_incomplete"));
+        body["next_page"] = json!("more");
+        assert_eq!(next_page(&body), Ok(Some("more")));
+        body["next_page"] = Value::Null;
+        body["has_more"] = json!(true);
+        assert_eq!(next_page(&body), Err("claude_project_inventory_incomplete"));
+        body["has_more"] = json!(false);
+        assert_eq!(next_page(&body), Ok(None));
+        let export = complete_project(body["data"].as_array().unwrap(), "root").unwrap();
+        assert_eq!(export.expected_unique_thread_count, 3);
+        assert_eq!(export.projects[0]["threads"], json!([body["data"][1]]));
+        assert_eq!(export.projects[1]["threads"], json!([body["data"][3]]));
+    }
     #[test]
     fn projects_become_coordinators_and_threads_keep_parent() {
         let coordinator =

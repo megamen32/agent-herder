@@ -898,8 +898,13 @@ impl ApplicationPort for OwnerApp {
                 return Some(result);
             }
             if let Some(result) = super::owner_reads::claude_project_export(
-                identity, &request, &self.policy, &self.instance,
-            ) {
+                identity,
+                &request,
+                &self.policy,
+                &self.instance,
+            )
+            .await
+            {
                 return Some(result);
             }
             if let catalog::Request::Export(catalog::Export::Export {

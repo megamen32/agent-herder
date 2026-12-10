@@ -1696,6 +1696,9 @@ pub struct ExportOptions {
     #[serde(skip)]
     pub observation_only: bool,
     pub output_dir: Option<String>,
+    /// Optional Claude project snapshot assertion. The owner acquires and validates the export
+    /// independently. Thread JSON is preserved semantically and serialized with sorted object
+    /// keys; original whitespace, object-key order and duplicate keys are unavailable.
     pub document: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
