@@ -20,10 +20,15 @@ struct ManagedDescriptor {
 
 #[allow(dead_code)]
 struct ManagedStream {
-    response: reqwest::Response,
-    buffer: Vec<u8>,
+    body: SseBody,
     id: u64,
     uri: String,
+}
+
+struct SseBody {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+    limit: usize,
 }
 
 #[allow(dead_code)]
@@ -96,7 +101,15 @@ fn validate_managed_descriptor(
 }
 
 #[allow(dead_code)]
-impl ManagedStream {
+impl SseBody {
+    fn new(response: reqwest::Response, limit: usize) -> Self {
+        Self {
+            response,
+            buffer: Vec::new(),
+            limit,
+        }
+    }
+
     async fn next_frame(&mut self) -> Result<Value, &'static str> {
         loop {
             if let Some((at, len)) = (0..self.buffer.len()).find_map(|i| {
@@ -129,15 +142,17 @@ impl ManagedStream {
                 .await
                 .map_err(|_| "gptadmin_unavailable")?
                 .ok_or("gptadmin_stream_closed")?;
-            if self.buffer.len() + chunk.len() > 65536 {
+            if self.buffer.len() + chunk.len() > self.limit {
                 return Err("gptadmin_stream_limit");
             }
             self.buffer.extend_from_slice(&chunk);
         }
     }
+}
 
+impl ManagedStream {
     async fn next_update(&mut self) -> Result<String, &'static str> {
-        let frame = self.next_frame().await?;
+        let frame = self.body.next_frame().await?;
         if frame["jsonrpc"] != "2.0"
             || frame["method"] != "notifications/resources/updated"
             || frame.pointer("/params/_meta/io.modelcontextprotocol~1subscriptionId")
@@ -195,24 +210,25 @@ impl Relay {
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with("text/event-stream"));
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| "gptadmin_unavailable")? {
-                if bytes.len() + chunk.len() > 1024 * 1024 {
-                    return Err("gptadmin_response_limit");
-                }
-                bytes.extend_from_slice(&chunk);
-            }
+                .is_some_and(is_event_stream);
             let envelope: Value = if sse {
-                let text = std::str::from_utf8(&bytes).map_err(|_| "gptadmin_invalid_response")?;
-                let data = text
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("data:"))
-                    .map(str::trim_start)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                serde_json::from_str(&data).map_err(|_| "gptadmin_invalid_response")?
+                let mut body = SseBody::new(response, 1024 * 1024);
+                loop {
+                    let frame = body.next_frame().await?;
+                    if frame["id"] == id {
+                        break frame;
+                    }
+                }
             } else {
+                let mut bytes = Vec::new();
+                while let Some(chunk) =
+                    response.chunk().await.map_err(|_| "gptadmin_unavailable")?
+                {
+                    if bytes.len() + chunk.len() > 1024 * 1024 {
+                        return Err("gptadmin_response_limit");
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
                 serde_json::from_slice(&bytes).map_err(|_| "gptadmin_invalid_response")?
             };
             if envelope["id"] != id || envelope["jsonrpc"] != "2.0" {
@@ -322,17 +338,16 @@ impl Relay {
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.split(';').next() == Some("text/event-stream"))
+            .is_some_and(is_event_stream)
         {
             return Err("gptadmin_unsupported");
         }
         let mut stream = ManagedStream {
-            response,
-            buffer: Vec::new(),
+            body: SseBody::new(response, 65536),
             id,
             uri: uri.to_owned(),
         };
-        let ack = stream.next_frame().await?;
+        let ack = stream.body.next_frame().await?;
         if ack["jsonrpc"] != "2.0"
             || ack["method"] != "notifications/subscriptions/acknowledged"
             || ack.pointer("/params/_meta/io.modelcontextprotocol~1subscriptionId")
@@ -537,7 +552,7 @@ impl crate::workflows::WorkflowResourceTransport for Relay {
         &'a self,
         target: &'a str,
         uri: &'a str,
-    ) -> crate::workflows::ResourceFuture<'a, crate::workflows::ResourceSubscription> {
+    ) -> crate::workflows::ResourceFuture<'a, crate::workflows::ResourceSubscription<'a>> {
         Box::pin(async move {
             let descriptor = self
                 .managed_descriptor(target)
@@ -558,6 +573,7 @@ impl crate::workflows::WorkflowResourceTransport for Relay {
                 .await
                 .map_err(str::to_owned)?;
             let id = stream.id.to_string();
+            let descriptor = std::sync::Arc::new(descriptor);
             let (sender, notifications) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(async move {
                 // shortcut: the engine receiver is unbounded, close after 64 wakes until it supports bounded coalescing.
@@ -574,34 +590,40 @@ impl crate::workflows::WorkflowResourceTransport for Relay {
                 id,
                 accepted_uris: vec![uri.to_owned()],
                 notifications,
+                read: Box::new(move || {
+                    let descriptor = descriptor.clone();
+                    Box::pin(async move {
+                        let result = self
+                            .managed_rpc(
+                                &descriptor,
+                                "resources/read",
+                                json!({"uri":uri}),
+                                Some(uri),
+                            )
+                            .await
+                            .map_err(str::to_owned)?;
+                        let contents = result["contents"]
+                            .as_array()
+                            .ok_or("gptadmin_invalid_response")?;
+                        if contents
+                            .iter()
+                            .any(|content| content["uri"].as_str() != Some(uri))
+                        {
+                            return Err("gptadmin_invalid_response".into());
+                        }
+                        Ok((!contents.is_empty()).then_some(result))
+                    })
+                }),
             })
         })
     }
+}
 
-    fn read<'a>(
-        &'a self,
-        target: &'a str,
-        uri: &'a str,
-    ) -> crate::workflows::ResourceFuture<'a, Option<Value>> {
-        Box::pin(async move {
-            if uri.trim().is_empty() {
-                return Err("gptadmin_denied_uri".to_owned());
-            }
-            let result = self
-                .managed_resource_call(target, "resources/read", json!({"uri":uri}), Some(uri))
-                .await
-                .map_err(str::to_owned)?;
-            let contents = result
-                .get("contents")
-                .and_then(Value::as_array)
-                .ok_or_else(|| "gptadmin_invalid_response".to_owned())?;
-            if contents.is_empty() {
-                Ok(None)
-            } else {
-                Ok(Some(result))
-            }
-        })
-    }
+fn is_event_stream(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
 fn instruction_context(value: &Value) -> Result<&str, &'static str> {
@@ -671,12 +693,6 @@ mod tests {
         );
         assert!(
             relay
-                .read("mcp:shell:fixture:child", "fixture://inbox")
-                .await
-                .is_err()
-        );
-        assert!(
-            relay
                 .resources_list("mcp:shell:fixture:child", None)
                 .await
                 .is_err()
@@ -697,6 +713,7 @@ mod tests {
         let path = "/connection/bound.bWNwOnNoZWxsOmZpeHR1cmU6Y2hpbGQ/mcp";
         let binding = "a".repeat(64);
         let server = std::thread::spawn(move || {
+            let rotated = "b".repeat(64);
             for step in 0..11 {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket
@@ -733,18 +750,24 @@ mod tests {
                     String::new()
                 } else if step == 0 {
                     json!({"jsonrpc":"2.0","id":id,"result":{}}).to_string()
-                } else if [2, 5, 7, 9].contains(&step) {
+                } else if [2, 5, 9].contains(&step) {
                     assert_eq!(request["params"]["name"], "discover");
                     assert_eq!(
                         request["params"]["arguments"],
                         json!({"query":target,"detail":"full"})
                     );
-                    json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":{"servers":[{"server_id":target,"meta":{"parent_server_id":"shell:fixture","child_ref":"child"},"managed_connection":{"target":target,"endpoint":path,"binding_generation":binding}}]}}}).to_string()
+                    let generation = if step == 2 { &binding } else { &rotated };
+                    json!({"jsonrpc":"2.0","id":id,"result":{"structuredContent":{"servers":[{"server_id":target,"meta":{"parent_server_id":"shell:fixture","child_ref":"child"},"managed_connection":{"target":target,"endpoint":path,"binding_generation":generation}}]}}}).to_string()
                 } else {
                     assert!(raw.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
                     assert!(!raw.lines().next().unwrap().contains(&binding));
+                    let generation = if [6, 10].contains(&step) {
+                        &rotated
+                    } else {
+                        &binding
+                    };
                     assert!(
-                        headers.contains(&format!("gptadmin-connection-binding: {binding}\r\n"))
+                        headers.contains(&format!("gptadmin-connection-binding: {generation}\r\n"))
                     );
                     assert!(headers.contains(&format!("mcp-method: {method}\r\n")));
                     assert!(headers.contains("mcp-protocol-version: 2026-07-28\r\n"));
@@ -765,12 +788,17 @@ mod tests {
                                 assert_eq!(method, "server/discover");
                                 json!({"capabilities":{"resources":{}}})
                             }
-                            6 => {
+                            7 | 8 => {
                                 assert_eq!(method, "resources/read");
                                 assert!(headers.contains("mcp-name: fixture://inbox\r\n"));
-                                json!({"contents":[{"uri":"fixture://inbox","text":"fixture"}]})
+                                let uri = if step == 7 {
+                                    "fixture://unrelated"
+                                } else {
+                                    "fixture://inbox"
+                                };
+                                json!({"contents":[{"uri":uri,"text":"fixture"}]})
                             }
-                            8 => {
+                            6 => {
                                 assert_eq!(method, "resources/list");
                                 json!({"resources":[{"uri":"fixture://inbox"}]})
                             }
@@ -784,6 +812,20 @@ mod tests {
                         json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
                     }
                 };
+                if step == 8 {
+                    let frames = format!(
+                        "data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}}\n\ndata: {body}\n\n"
+                    );
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+                    for chunk in frames.as_bytes().chunks(13) {
+                        write!(socket, "{:x}\r\n", chunk.len()).unwrap();
+                        socket.write_all(chunk).unwrap();
+                        socket.write_all(b"\r\n").unwrap();
+                    }
+                    // Deliberately leave the stream open until the client drops it.
+                    assert_eq!(socket.read(&mut buf).unwrap(), 0);
+                    continue;
+                }
                 let content_type = if step == 4 {
                     "text/event-stream"
                 } else {
@@ -804,17 +846,21 @@ mod tests {
         .unwrap();
         let mut subscription = relay.subscribe(target, "fixture://inbox").await.unwrap();
         assert_eq!(subscription.accepted_uris, ["fixture://inbox"]);
-        let result = relay
-            .read(target, "fixture://inbox")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(result["contents"][0]["text"], "fixture");
         assert_eq!(subscription.notifications.recv().await, Some(()));
         assert_eq!(
             relay.resources_list(target, None).await.unwrap()["resources"][0]["uri"],
             "fixture://inbox"
         );
+        assert_eq!(
+            (subscription.read)().await.unwrap_err(),
+            "gptadmin_invalid_response"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), (subscription.read)())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["contents"][0]["text"], "fixture");
         assert_eq!(
             relay
                 .resources_templates_list(target, Some("next"))

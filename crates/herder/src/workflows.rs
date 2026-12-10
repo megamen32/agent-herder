@@ -116,10 +116,11 @@ pub type Journal = BTreeMap<String, JournalValue>;
 pub type ResourceFuture<'a, T> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
 
-pub struct ResourceSubscription {
+pub struct ResourceSubscription<'a> {
     pub id: String,
     pub accepted_uris: Vec<String>,
     pub notifications: tokio::sync::mpsc::UnboundedReceiver<()>,
+    pub read: Box<dyn Fn() -> ResourceFuture<'a, Option<Value>> + Send + 'a>,
 }
 
 pub trait WorkflowResourceTransport: Send + Sync {
@@ -127,8 +128,7 @@ pub trait WorkflowResourceTransport: Send + Sync {
         &'a self,
         target: &'a str,
         uri: &'a str,
-    ) -> ResourceFuture<'a, ResourceSubscription>;
-    fn read<'a>(&'a self, target: &'a str, uri: &'a str) -> ResourceFuture<'a, Option<Value>>;
+    ) -> ResourceFuture<'a, ResourceSubscription<'a>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2128,10 +2128,19 @@ impl WorkflowApplication {
                 call.kind == "wait"
                     && call.args["kind"] == "mcpResource"
                     && !journal.contains_key(&call.key)
-                    && call.args["deadlineMs"]
-                        .as_u64()
-                        .is_some_and(|deadline| deadline <= unix_ms())
+                    && (self.resource_transport.is_none()
+                        || call.args["deadlineMs"]
+                            .as_u64()
+                            .is_some_and(|deadline| deadline <= unix_ms()))
             }) {
+                let error = if call.args["deadlineMs"]
+                    .as_u64()
+                    .is_some_and(|deadline| deadline <= unix_ms())
+                {
+                    "resource wait deadline exceeded"
+                } else {
+                    "resource waits are disabled"
+                };
                 let mut next = None;
                 let saved = self.jobs.update(&job.id, |job| {
                     if job.state == JobState::Waiting
@@ -2145,7 +2154,7 @@ impl WorkflowApplication {
                                     call.key.clone(),
                                     JournalValue::Err {
                                         ok: false,
-                                        error: "resource wait deadline exceeded".into(),
+                                        error: error.into(),
                                     },
                                 );
                                 result["journal"] = json!(current);
@@ -2424,8 +2433,9 @@ impl WorkflowApplication {
         let app = self.clone_for_task();
         tokio::spawn(async move {
             let subscribed = tokio::select! {
+                biased;
+                _ = app.wait_resource_stopped(&id, &call_key) => None,
                 result = transport.subscribe(&target, &uri) => Some(result),
-                _ = app.wait_resource_stopped(&id) => None,
             };
             if let Some(Ok(mut subscription)) = subscribed
                 && !subscription.id.is_empty()
@@ -2439,65 +2449,61 @@ impl WorkflowApplication {
                     .all(|accepted| accepted == &uri)
             {
                 app.resource_status(&id, &call_key, "active");
-                let mut read = true;
                 loop {
-                    if read {
-                        let outcome = tokio::select! {
-                            result = transport.read(&target, &uri) => Some(result),
-                            _ = app.wait_resource_stopped(&id) => None,
-                        };
-                        match outcome {
-                            Some(Ok(Some(value))) => {
-                                let mut resume = None;
-                                let persisted = app.jobs.update(&id, |job| {
-                                    if job.state != JobState::Waiting {
-                                        return;
-                                    }
-                                    let Some(result) = job.result.as_mut() else {
-                                        return;
-                                    };
-                                    if !result["pending"].as_array().is_some_and(|calls| {
-                                        calls.iter().any(|call| call["key"] == call_key)
-                                    }) {
-                                        return;
-                                    }
-                                    let Ok(mut journal) = serde_json::from_value::<Journal>(
-                                        result["journal"].clone(),
-                                    ) else {
-                                        return;
-                                    };
-                                    if journal.contains_key(&call_key) {
-                                        return;
-                                    }
-                                    journal.insert(
-                                        call_key.clone(),
-                                        JournalValue::Ok {
-                                            ok: true,
-                                            value: value.clone(),
-                                        },
-                                    );
-                                    result["journal"] = json!(journal);
-                                    resume = Some(journal);
-                                });
-                                if persisted.is_ok()
-                                    && let Some(journal) = resume
-                                {
-                                    app.spawn_advance(id.clone(), source.clone(), journal);
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = app.wait_resource_stopped(&id, &call_key) => None,
+                        result = (subscription.read)() => Some(result),
+                    };
+                    match outcome {
+                        Some(Ok(Some(value))) => {
+                            let mut resume = None;
+                            let persisted = app.jobs.update(&id, |job| {
+                                if job.state != JobState::Waiting {
+                                    return;
                                 }
-                                break;
+                                let Some(result) = job.result.as_mut() else {
+                                    return;
+                                };
+                                if !result["pending"].as_array().is_some_and(|calls| {
+                                    calls.iter().any(|call| call["key"] == call_key)
+                                }) {
+                                    return;
+                                }
+                                let Ok(mut journal) =
+                                    serde_json::from_value::<Journal>(result["journal"].clone())
+                                else {
+                                    return;
+                                };
+                                if journal.contains_key(&call_key) {
+                                    return;
+                                }
+                                journal.insert(
+                                    call_key.clone(),
+                                    JournalValue::Ok {
+                                        ok: true,
+                                        value: value.clone(),
+                                    },
+                                );
+                                result["journal"] = json!(journal);
+                                resume = Some(journal);
+                            });
+                            if persisted.is_ok()
+                                && let Some(journal) = resume
+                            {
+                                app.spawn_advance(id.clone(), source.clone(), journal);
                             }
-                            Some(Ok(None)) => read = false,
-                            _ => break,
+                            break;
                         }
+                        Some(Ok(None)) => {}
+                        _ => break,
                     }
                     tokio::select! {
+                        biased;
+                        _ = app.wait_resource_stopped(&id, &call_key) => break,
                         notification = subscription.notifications.recv() => {
                             if notification.is_none() { break; }
                             while subscription.notifications.try_recv().is_ok() {}
-                            read = true;
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                            if !app.jobs.get(&id).ok().flatten().is_some_and(|job| job.state == JobState::Waiting) { break; }
                         }
                     }
                 }
@@ -2527,15 +2533,17 @@ impl WorkflowApplication {
         });
     }
 
-    async fn wait_resource_stopped(&self, id: &str) {
+    async fn wait_resource_stopped(&self, id: &str, position: &str) {
         loop {
-            if !self
-                .jobs
-                .get(id)
-                .ok()
-                .flatten()
-                .is_some_and(|job| job.state == JobState::Waiting)
-            {
+            if !self.jobs.get(id).ok().flatten().is_some_and(|job| {
+                job.state == JobState::Waiting
+                    && job.result.is_some_and(|result| {
+                        result["journal"].get(position).is_none()
+                            && result["pending"].as_array().is_some_and(|calls| {
+                                calls.iter().any(|call| call["key"] == position)
+                            })
+                    })
+            }) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
@@ -6337,19 +6345,19 @@ mod tests {
                 &'a self,
                 _: &'a str,
                 uri: &'a str,
-            ) -> ResourceFuture<'a, ResourceSubscription> {
+            ) -> ResourceFuture<'a, ResourceSubscription<'a>> {
                 Box::pin(async move {
                     Ok(ResourceSubscription {
                         accepted_uris: vec![uri.into()],
                         id: "fixture".into(),
                         notifications: self.receiver.lock().unwrap().take().unwrap(),
+                        read: Box::new(|| {
+                            Box::pin(async {
+                                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                                Ok((n > 0).then(|| json!("ready")))
+                            })
+                        }),
                     })
-                })
-            }
-            fn read<'a>(&'a self, _: &'a str, _: &'a str) -> ResourceFuture<'a, Option<Value>> {
-                Box::pin(async move {
-                    let n = self.reads.fetch_add(1, Ordering::SeqCst);
-                    Ok((n > 0).then(|| json!("ready")))
                 })
             }
         }
@@ -6418,19 +6426,19 @@ mod tests {
                 &'a self,
                 _: &'a str,
                 uri: &'a str,
-            ) -> ResourceFuture<'a, ResourceSubscription> {
+            ) -> ResourceFuture<'a, ResourceSubscription<'a>> {
                 Box::pin(async move {
                     Ok(ResourceSubscription {
                         id: "private-id".into(),
                         accepted_uris: vec![uri.into()],
                         notifications: self.streams.lock().unwrap().pop_front().ok_or("offline")?,
+                        read: Box::new(|| {
+                            Box::pin(async {
+                                self.reads.fetch_add(1, Ordering::SeqCst);
+                                Ok(None)
+                            })
+                        }),
                     })
-                })
-            }
-            fn read<'a>(&'a self, _: &'a str, _: &'a str) -> ResourceFuture<'a, Option<Value>> {
-                Box::pin(async move {
-                    self.reads.fetch_add(1, Ordering::SeqCst);
-                    Ok(None)
                 })
             }
         }
@@ -6488,6 +6496,67 @@ mod tests {
         }
         assert!(second_tx.is_closed());
     }
+    #[tokio::test]
+    async fn disabled_resource_wait_returns_an_error_without_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&dir.path().join("owner.db")).unwrap();
+        let job = app
+            .jobs
+            .start("workflow", "disabled-resource", None)
+            .unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.tick();
+        for _ in 0..100 {
+            let saved = app.jobs.get(&job.id).unwrap().unwrap();
+            if saved.state == JobState::Failed {
+                assert_eq!(
+                    saved.metadata.unwrap()["journal"]["0:wait"]["error"],
+                    "resource waits are disabled"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("disabled resource wait remained suspended");
+    }
+
+    #[tokio::test]
+    async fn answered_resource_position_stops_while_job_remains_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&dir.path().join("owner.db")).unwrap();
+        let job = app
+            .jobs
+            .start("workflow", "resource-position", None)
+            .unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.jobs
+            .update(&job.id, |job| {
+                assert_eq!(job.state, JobState::Waiting);
+                job.result.as_mut().unwrap()["journal"]["0:wait"] =
+                    json!({"ok":false,"error":"resource wait deadline exceeded"});
+            })
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            app.wait_resource_stopped(&job.id, "0:wait"),
+        )
+        .await
+        .unwrap();
+        app.jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["pending"][0]["key"] = json!("1:wait");
+            })
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(25),
+                app.wait_resource_stopped(&job.id, "1:wait")
+            )
+            .await
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn resource_deadline_and_status_survive_registry_restart() {
         let dir = tempfile::tempdir().unwrap();

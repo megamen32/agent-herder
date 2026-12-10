@@ -1485,8 +1485,8 @@ fn build_owner(
             .map(|process| Arc::new(process.with_automatic_continuation(true)))
         })
         .transpose()?;
-    let workflow_relay = Relay::configured().map(Arc::new);
-    let workflows =
+    // Keep real resource waits disconnected until GPTAdmin #210 is verified.
+    let workflows = Arc::new(
         WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
             identity: identity.clone(),
             create: create.clone(),
@@ -1498,7 +1498,7 @@ fn build_owner(
                 Some(reconciler.clone()),
             ))),
             deliver: deliver.clone(),
-            mcp: workflow_relay.clone(),
+            mcp: Relay::configured().map(Arc::new),
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
                 messages: workflow_messages,
@@ -1507,13 +1507,8 @@ fn build_owner(
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
             reads: std::sync::OnceLock::new(),
-        });
-    // A compatible managed-child relay must be verified before explicit opt-in.
-    let workflows = Arc::new(match workflow_relay {
-        Some(relay) if std::env::var("HERDER_ENABLE_MANAGED_RESOURCE_WAITS").as_deref() == Ok("1") =>
-            workflows.with_resource_transport(relay),
-        _ => workflows,
-    });
+        }),
+    );
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
