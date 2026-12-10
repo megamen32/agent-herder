@@ -323,7 +323,14 @@ fn validate_tree(detail: &Value) -> Result<(), &'static str> {
             .ok_or(INVALID_DETAIL)?;
         let parent = match message.get("parent_message_uuid") {
             Some(Value::Null) => None,
-            Some(Value::String(id)) if id == "00000000-0000-0000-0000-000000000000" => None,
+            Some(Value::String(id))
+                if matches!(
+                    id.as_str(),
+                    "00000000-0000-0000-0000-000000000000" | "00000000-0000-4000-8000-000000000000"
+                ) =>
+            {
+                None
+            }
             Some(Value::String(id)) => Some(id.as_str()),
             _ => return Err(INVALID_DETAIL),
         };
@@ -441,7 +448,7 @@ mod tests {
         let project = "00000000-0000-4000-8000-000000000001";
         let thread = "00000000-0000-4000-8000-000000000002";
         let detail = json!({"uuid":thread,"project_uuid":project,"current_leaf_message_uuid":"reply",
-            "chat_messages":[{"uuid":"prompt","parent_message_uuid":"00000000-0000-0000-0000-000000000000","sender":"human","text":"synthetic","truncated":false},
+            "chat_messages":[{"uuid":"prompt","parent_message_uuid":"00000000-0000-4000-8000-000000000000","sender":"human","text":"synthetic","truncated":false},
             {"uuid":"reply","parent_message_uuid":"prompt","sender":"assistant","content":[{"type":"text","text":"synthetic"}],"truncated":false}],"unknown":{"preserve":true}});
         let acquire = |terminal, detail: Value| {
             collect_project(project, 1, |request| {
