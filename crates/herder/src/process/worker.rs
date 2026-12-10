@@ -246,12 +246,13 @@ fn supervise_command(
         unsafe {
             command.pre_exec(move || {
                 if let Some(cutoff) = remote_permit
-                    && super::remote_deadline::boot_millis()? >= cutoff {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "remote_start_permit_expired",
-                        ));
-                    }
+                    && super::remote_deadline::boot_millis()? >= cutoff
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "remote_start_permit_expired",
+                    ));
+                }
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
@@ -286,12 +287,13 @@ fn supervise_command(
     loop {
         let now = unix_millis()?;
         if record.root_exit.is_none()
-            && let Some(status) = child.try_wait()? {
-                record.root_exit = Some(ProcessExit {
-                    exit_code: status.code(),
-                    signal: status.signal(),
-                });
-            }
+            && let Some(status) = child.try_wait()?
+        {
+            record.root_exit = Some(ProcessExit {
+                exit_code: status.code(),
+                signal: status.signal(),
+            });
+        }
         let no_children_remaining = if record.root_exit.is_some() {
             let reaped = platform::reap_adopted(record.tree_scope.as_ref())?;
             descendant_failure |= reaped.failed;

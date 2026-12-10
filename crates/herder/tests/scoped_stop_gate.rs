@@ -4202,12 +4202,8 @@ async fn native_create_attribution_uses_authenticated_parent_session() {
     assert_eq!(result.is_error, Some(false));
 
     let db = Connection::open(&f.db).unwrap();
-    let callback = herder::application::completion::callback_descriptor(
-        &db,
-        "issued",
-        None,
-    )
-    .unwrap();
+    let callback =
+        herder::application::completion::callback_descriptor(&db, "issued", None).unwrap();
     assert_eq!(callback["parent"], serde_json::to_value(parent).unwrap());
     assert_ne!(callback["reason"], "no_parent", "{callback}");
 }

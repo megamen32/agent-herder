@@ -431,6 +431,7 @@ impl WorkflowApplication {
             .call(
                 &host.identity,
                 catalog::Request::Create(catalog::Create::Named {
+                    recover_only: false,
                     instance_ref,
                     name: format!("wf_{}_{}_deepseek", id, call.key.replace(':', "_")),
                     title: Some(self.child_session_title(id, &call.key, &call.args)),

@@ -125,7 +125,9 @@ fn send_options(
             s.len() <= 8_000
                 && match provider {
                     Provider::Zai => crate::domain::attachment::has_browser_caption(s),
-                    Provider::ChatGpt | Provider::DeepSeek => !files.is_empty() || !s.trim().is_empty(),
+                    Provider::ChatGpt | Provider::DeepSeek => {
+                        !files.is_empty() || !s.trim().is_empty()
+                    }
                 }
         })
         .ok_or(RpcError::Invalid)?;

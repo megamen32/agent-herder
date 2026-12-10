@@ -1,7 +1,7 @@
 //! One-shot universal waits in the canonical authority.
 pub use super::wait_sources::{
-    ContinuationCheck, DependencyRegistry, DependencySource, NativeOwner, NativeTurn, NativeTurnReader,
-    NativeTurnStatus, native_turn,
+    ContinuationCheck, DependencyRegistry, DependencySource, NativeOwner, NativeTurn,
+    NativeTurnReader, NativeTurnStatus, native_turn,
 };
 use super::{
     GateError, ScopedAuthority,
@@ -39,7 +39,10 @@ use std::{
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
     pin::Pin,
-    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use urlobservation::UrlObservation;
@@ -251,12 +254,15 @@ impl WaitAutomationApplication {
             return Ok(self.automatic_continuation.load(Ordering::Relaxed));
         };
         let supported = check.await?;
-        self.automatic_continuation.store(supported, Ordering::Relaxed);
+        self.automatic_continuation
+            .store(supported, Ordering::Relaxed);
         Ok(supported)
     }
 
     async fn require_automatic_continuation(&self, session_ref: &str) -> Result<()> {
-        if cloud_wait_session(session_ref).is_none() && !self.refresh_automatic_continuation().await? {
+        if cloud_wait_session(session_ref).is_none()
+            && !self.refresh_automatic_continuation().await?
+        {
             return Err(CONTINUATION_UNSUPPORTED);
         }
         Ok(())
@@ -1013,8 +1019,11 @@ impl WaitAutomationApplication {
         if state.settled() {
             return self.snapshot(rule);
         }
-        if state.phase == "armed" && cloud_wait_session(&rule.session_ref).is_none()
-            && !(*capability.get_or_init(|| self.refresh_automatic_continuation()).await)?
+        if state.phase == "armed"
+            && cloud_wait_session(&rule.session_ref).is_none()
+            && !(*capability
+                .get_or_init(|| self.refresh_automatic_continuation())
+                .await)?
         {
             state.phase = "failed".into();
             state.detail = Some(CONTINUATION_UNSUPPORTED.into());
@@ -1328,8 +1337,10 @@ impl WaitAutomationApplication {
         if actual != revision {
             return Err("revision_conflict");
         }
-        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "failed" | "cancelled")
-            && phase != "cancelled"
+        if matches!(
+            state.phase.as_str(),
+            "confirmed" | "rejected" | "failed" | "cancelled"
+        ) && phase != "cancelled"
         {
             return Err("wait_already_resolved");
         }
@@ -1818,9 +1829,10 @@ fn reject_cycle(
             return Err("wait_dependency_cycle");
         }
         if seen.insert(session.clone())
-            && let Some(next) = graph.get(&session) {
-                pending.extend(next.iter().cloned());
-            }
+            && let Some(next) = graph.get(&session)
+        {
+            pending.extend(next.iter().cloned());
+        }
     }
     Ok(())
 }
@@ -2053,7 +2065,10 @@ pub(super) fn cancel_for_stop(
             },
             None => WaitState::new(&rule),
         };
-        if matches!(state.phase.as_str(), "confirmed" | "rejected" | "failed" | "cancelled") {
+        if matches!(
+            state.phase.as_str(),
+            "confirmed" | "rejected" | "failed" | "cancelled"
+        ) {
             continue;
         }
         state.cancel("HumanStop cancelled this wait; releasing the hold does not reauthorize it");

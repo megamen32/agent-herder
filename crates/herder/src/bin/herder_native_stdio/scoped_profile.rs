@@ -735,7 +735,9 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
             if owner.ahap_script.is_none()
                 && owner.ahap_base_url.is_none()
                 && owner.ahap_env.is_empty() => {}
-        "chatgpt" | "deepseek" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
+        "chatgpt" | "deepseek" | "zai" if owner.ahap_script.is_none() => {
+            validate_native_browser(&owner)?
+        }
         "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
             let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
@@ -989,7 +991,8 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
         authority = authority.with_caller_session(owner.caller_session.clone());
     }
     if let Some(owner) = &p.owner
-        && ((matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai") && owner.ahap_script.is_none())
+        && ((matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai")
+            && owner.ahap_script.is_none())
             || (owner.kind == "codex"
                 && owner.fresh_remote_codex_authority
                 && owner.ahap_script.is_some()))

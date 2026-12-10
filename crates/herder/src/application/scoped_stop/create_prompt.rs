@@ -377,18 +377,16 @@ where
         // A pinned owner may report Start for first-input admission and Queue
         // after the session exists. Both identify the same already-receipted
         // first prompt; never turn that capability drift into a second send.
-        let mode_drift_match = [SendMode::Start, SendMode::Queue]
-            .into_iter()
-            .any(|mode| {
-                dispatch_payload_binding(
-                    &DispatchPlan {
-                        target: address.clone(),
-                        mode,
-                        expected_turn: None,
-                    },
-                    payload,
-                ) == hash
-            });
+        let mode_drift_match = [SendMode::Start, SendMode::Queue].into_iter().any(|mode| {
+            dispatch_payload_binding(
+                &DispatchPlan {
+                    target: address.clone(),
+                    mode,
+                    expected_turn: None,
+                },
+                payload,
+            ) == hash
+        });
         if hash != expected
             && !(matches!(state.as_str(), "admitted" | "confirmed")
                 && raw_receipt.is_some()

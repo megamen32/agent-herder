@@ -259,7 +259,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_messages",
         tool: "session",
         action: Some("messages"),
-        description: "Read paginated messages for a session.",
+        description: "Read paginated messages for a session; for OpenCode use cursor last_assistant for its latest assistant reply.",
         read_only: true,
     },
     Flat {
@@ -1570,6 +1570,8 @@ pub enum Create {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recover_only: bool,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]

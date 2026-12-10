@@ -72,6 +72,10 @@ def process_binary(pid: str) -> str:
     return str(Path(f"/proc/{pid}/exe").resolve())
 
 
+def process_digest(pid: int) -> str:
+    return digest(Path(f"/proc/{pid}/exe"))
+
+
 def render_service_command(
     binary: Path,
     port: int,
@@ -209,6 +213,182 @@ def restoration_snapshot(catalog: Path, unit: str, previous: str, sha: str,
     return config, command, port, origin
 
 
+def validate_same_revision(args: argparse.Namespace) -> None:
+    hashes = (args.expected_config_sha256, args.expected_dropin_sha256,
+              args.expected_link_sha256, args.expected_binary_sha256)
+    if (args.rollback or args.sha != args.previous_sha
+            or not re.fullmatch(r"[a-f0-9]{40}", args.sha)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", args.operation_id or "")
+            or not all(re.fullmatch(r"[a-f0-9]{64}", h or "") for h in hashes)
+            or not re.fullmatch(r"[a-fA-F0-9]{32}", args.expected_invocation or "")):
+        raise ValueError("same_revision_guard_invalid")
+    if os.environ.get(main_guard.EMERGENCY_ENV):
+        raise ValueError("same_revision_emergency_forbidden")
+
+
+def bytes_digest(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
+    validate_same_revision(args)
+    catalog = args.fleet_dir.expanduser().resolve(strict=True)
+    state = paths(catalog, args.unit)
+    release, manifest = candidate(catalog, args.sha)
+    binary = release / "herder-http"
+    backup = catalog / "rollback" / ("config-" + args.operation_id)
+    receipt_path = backup / "receipt.json"
+
+    def read_state():
+        if not state["current"].is_symlink():
+            raise ValueError("rust_current_link_invalid")
+        return (state["config"].read_bytes(), state["dropin"].read_bytes(),
+                os.readlink(state["current"]).encode())
+
+    def hashes(values):
+        return [bytes_digest(value) for value in values]
+
+    def check_generation(values):
+        config = json.loads(values[0])
+        if (config.get("sourceSha") != args.sha or config.get("runtime") != "rust-http"
+                or config.get("unit") != args.unit or config.get("binary") != str(binary)
+                or config.get("binarySha256") != manifest["binary_sha256"]
+                or state["current"].resolve() != release
+                or digest(binary) != args.expected_binary_sha256
+                or manifest["binary_sha256"] != args.expected_binary_sha256):
+            raise ValueError("same_revision_identity_changed")
+        port, origin = launch_endpoint(values[1], binary)
+        if config.get("port") != port:
+            raise ValueError("same_revision_identity_changed")
+        return port, origin
+
+    def ready(port, origin, previous_generation):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            generation = active_generation(args.unit, binary)
+            if (generation and generation != previous_generation
+                    and mcp_ready(port, origin, min(3., max(.1, deadline - time.monotonic())),
+                                  manifest.get("catalog", "legacy"))
+                    and active_generation(args.unit, binary) == generation):
+                return generation
+            time.sleep(.5)
+        raise RuntimeError("same_revision_readback_timeout")
+
+    lease.assert_healthy()
+    before = read_state()
+    old_port, old_origin = check_generation(before)
+    generation = active_generation(args.unit, binary)
+    expected = [args.expected_config_sha256, args.expected_dropin_sha256, args.expected_link_sha256]
+    if (hashes(before) != expected or not generation or generation[1] != args.expected_invocation
+            or process_digest(generation[0]) != args.expected_binary_sha256):
+        raise ValueError("same_revision_cas_changed")
+    if args.restore_config:
+        receipt = json.loads(receipt_path.read_text())
+        if (receipt.get("state") != "completed" or receipt.get("sha") != args.sha
+                or receipt.get("afterHashes") != expected):
+            raise ValueError("same_revision_restore_receipt_invalid")
+        target = tuple((backup / name).read_bytes() for name in ("node-config.json", "dropin", "current-target"))
+        if hashes(target) != receipt.get("beforeHashes"):
+            raise ValueError("same_revision_restore_backup_invalid")
+        target_port, target_origin = launch_endpoint(target[1], binary)
+    else:
+        if (not args.owner_profiles or args.public_origin is None or args.auth_config is None
+                or args.port is None or args.web_root is None):
+            raise ValueError("same_revision_explicit_config_required")
+        if not args.auth_config.is_absolute():
+            raise ValueError("rust_auth_config_invalid")
+        target_port, target_origin = args.port, canonical_origin(args.public_origin)
+        command = render_service_command(binary, target_port, args.owner_profiles, args.web_root,
+                                         target_origin, args.auth_config)
+        launch_endpoint(command, binary)
+        config = dict(json.loads(before[0]), port=target_port)
+        target = ((json.dumps(config, sort_keys=True) + "\n").encode(), command, before[2])
+        backup.mkdir(parents=True, mode=0o700, exist_ok=False)
+        for name, value in zip(("node-config.json", "dropin", "current-target"), before):
+            write_atomic(backup / name, value)
+    if (read_state() != before or active_generation(args.unit, binary) != generation
+            or digest(binary) != args.expected_binary_sha256
+            or process_digest(generation[0]) != args.expected_binary_sha256):
+        raise ValueError("same_revision_cas_changed")
+
+    owned_generation = generation
+    def ownership_guard():
+        lease.assert_healthy()
+        lease._call("renew")
+        lease.assert_healthy()
+        observed = read_state()
+        if (any(value not in (old, new) for value, old, new in zip(observed, before, target))
+                or not owned_generation
+                or active_generation(args.unit, binary) != owned_generation
+                or digest(binary) != args.expected_binary_sha256
+                or process_digest(owned_generation[0]) != args.expected_binary_sha256):
+            raise RuntimeError("cleanup_ownership_or_state_changed")
+    def install(values, guard=lambda: None):
+        nonlocal owned_generation
+        guard()
+        write_atomic(state["dropin"], values[1])
+        guard()
+        write_atomic(state["config"], values[0])
+        if os.readlink(state["current"]).encode() != values[2]:
+            guard()
+            link = catalog / (".current-config-" + args.operation_id)
+            link.symlink_to(os.fsdecode(values[2]))
+            os.replace(link, state["current"])
+        guard()
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        guard()
+        subprocess.run(shlex.split(args.restart_cmd), check=True)
+        owned_generation = active_generation(args.unit, binary)
+
+    try:
+        lease.assert_healthy()
+        install(target, ownership_guard)
+        new_generation = ready(target_port, target_origin, generation)
+        lease.assert_healthy()
+        if (read_state() != target or digest(binary) != args.expected_binary_sha256
+                or active_generation(args.unit, binary) != new_generation
+                or process_digest(new_generation[0]) != args.expected_binary_sha256):
+            raise ValueError("same_revision_cas_changed")
+        result = {"state": "restored" if args.restore_config else "completed", "sha": args.sha,
+                  "operationId": args.operation_id, "beforeHashes": hashes(before),
+                  "afterHashes": hashes(target), "beforeGeneration": generation,
+                  "afterGeneration": new_generation, "binarySha256": args.expected_binary_sha256,
+                  "mcpReady": True, "backup": str(backup)}
+        write_atomic(backup / ("restore-receipt.json" if args.restore_config else "receipt.json"),
+                     (json.dumps(result, sort_keys=True) + "\n").encode())
+        return result
+    except Exception as error:
+        def cleanup_guard():
+            try:
+                ownership_guard()
+            except Exception as guard_error:
+                try:
+                    observed = read_state()
+                    receipt = {"state": "cleanup_incomplete", "sha": args.sha,
+                               "operationId": args.operation_id, "observedHashes": hashes(observed),
+                               "observedGeneration": active_generation(args.unit, binary),
+                               "error": str(guard_error), "originalError": str(error)}
+                    write_atomic(backup / "cleanup-receipt.json",
+                                 (json.dumps(receipt, sort_keys=True) + "\n").encode())
+                except Exception as receipt_error:
+                    raise RuntimeError(f"same_revision_cleanup_incomplete: {guard_error}; receipt: {receipt_error}") from error
+                raise RuntimeError(f"same_revision_cleanup_incomplete: {guard_error}") from error
+        try:
+            cleanup_guard()
+            previous = owned_generation
+            install(before, cleanup_guard)
+            restored = ready(old_port, old_origin, previous)
+            if (read_state() != before or digest(binary) != args.expected_binary_sha256
+                    or active_generation(args.unit, binary) != restored
+                    or process_digest(restored[0]) != args.expected_binary_sha256):
+                raise RuntimeError("same_revision_cleanup_readback_changed")
+        except Exception as cleanup_error:
+            if "same_revision_cleanup_incomplete" in str(cleanup_error):
+                raise
+            raise RuntimeError(f"same_revision_cleanup_failed: {cleanup_error}; original: {error}") from error
+        raise
+
+
 def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
     lease.assert_healthy()
     catalog = args.fleet_dir.expanduser().resolve(strict=True)
@@ -334,7 +514,7 @@ def main() -> int:
     parser.add_argument("--unit", default="agent-herder.service")
     parser.add_argument("--sha", required=True)
     parser.add_argument("--previous-sha", required=True)
-    parser.add_argument("--port", type=int, default=18787)
+    parser.add_argument("--port", type=int)
     parser.add_argument("--public-origin")
     parser.add_argument("--auth-config", type=Path,
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
@@ -343,14 +523,29 @@ def main() -> int:
     parser.add_argument("--lease-client-sha", required=True)
     parser.add_argument("--lease-client-sha256", required=True)
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
-    parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")
+    parser.add_argument("--web-root", type=Path)
     parser.add_argument("--rollback", action="store_true")
+    parser.add_argument("--same-revision-config", action="store_true")
+    parser.add_argument("--restore-config", action="store_true")
+    parser.add_argument("--operation-id")
+    parser.add_argument("--expected-config-sha256")
+    parser.add_argument("--expected-dropin-sha256")
+    parser.add_argument("--expected-link-sha256")
+    parser.add_argument("--expected-binary-sha256")
+    parser.add_argument("--expected-invocation")
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
     if args.resource != args.unit:
         raise ValueError("resource_unit_mismatch")
+    if args.restore_config and not args.same_revision_config:
+        raise ValueError("same_revision_opt_in_required")
+    if args.same_revision_config:
+        validate_same_revision(args)
+    else:
+        args.port = args.port or 18787
+        args.web_root = args.web_root or ROOT / "dist/web-static"
     if not args.apply:
         print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
         return 0
@@ -364,7 +559,7 @@ def main() -> int:
     binary = str(args.lease_client.expanduser().resolve(strict=True))
     with ResourceLease(args.resource, binary, digest=args.lease_client_sha256) as lease:
         lease.client_sha = args.lease_client_sha
-        result = apply(args, lease)
+        result = same_revision(args, lease) if args.same_revision_config else apply(args, lease)
         result["resourceLease"] = lease.evidence
         print(json.dumps(result, sort_keys=True))
     return 0

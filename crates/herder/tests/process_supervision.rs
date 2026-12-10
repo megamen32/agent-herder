@@ -119,19 +119,20 @@ impl Drop for Fixture {
                 if let Ok(s) = self.store.status(&r) {
                     if matches!(s.record.request, ExecutionRequest::Start(_))
                         && let Some(p) = &s.record.process
-                            && observe_process(p) == ProcessObservation::Alive
-                                && unsafe { libc::getpgid(p.pid as i32) } == p.pid as i32
-                            {
-                                unsafe {
-                                    libc::kill(-(p.pid as i32), libc::SIGKILL);
-                                }
-                            }
-                    if let Some(p) = &s.record.worker
-                        && observe_process(p) == ProcessObservation::Alive {
-                            unsafe {
-                                libc::kill(p.pid as i32, libc::SIGKILL);
-                            }
+                        && observe_process(p) == ProcessObservation::Alive
+                        && unsafe { libc::getpgid(p.pid as i32) } == p.pid as i32
+                    {
+                        unsafe {
+                            libc::kill(-(p.pid as i32), libc::SIGKILL);
                         }
+                    }
+                    if let Some(p) = &s.record.worker
+                        && observe_process(p) == ProcessObservation::Alive
+                    {
+                        unsafe {
+                            libc::kill(p.pid as i32, libc::SIGKILL);
+                        }
+                    }
                 }
             }
         }
