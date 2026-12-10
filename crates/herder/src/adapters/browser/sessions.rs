@@ -293,12 +293,18 @@ fn stored_error(error: std::io::Error) -> RpcError {
     }
 }
 
+enum AnswerReadyState {
+    Unavailable,
+    Ready(Option<u64>),
+}
+
 /// One persistent read connection and at most one additional write connection.
 /// Created conversations retain their native route in the existing draft store.
 pub(super) struct Sessions {
     anchor: Page,
     writer: Option<(String, Page)>,
     drafts: DraftStore,
+    answer_ready: Option<(String, AnswerReadyState)>,
 }
 
 impl Sessions {
@@ -333,6 +339,7 @@ impl Sessions {
             anchor,
             drafts,
             writer: None,
+            answer_ready: None,
         })
     }
 
@@ -393,6 +400,104 @@ impl Sessions {
     }
 
     async fn activity(
+        &mut self,
+        config: &Config,
+        id: &str,
+        target: Option<&str>,
+    ) -> Result<BrowserActivity, RpcError> {
+        let status = self.read_activity(config, id, target).await?;
+        if status != BrowserActivity::Busy || config.provider != Provider::ChatGpt {
+            return Ok(status);
+        }
+        let (Some(mcp), Some(browser_id)) = (&config.bezbrowser, &config.browser_id) else {
+            return Ok(status);
+        };
+        if self
+            .answer_ready
+            .as_ref()
+            .is_none_or(|(id, _)| id != browser_id)
+        {
+            let mcp = mcp.clone();
+            let key = browser_id.clone();
+            let ensure_id = browser_id.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                crate::adapters::chatgpt::answer_ready_edge::ensure_script(mcp.as_ref(), &ensure_id)
+            })
+            .await;
+            let ready = matches!(
+                result,
+                Ok(Ok(
+                    crate::adapters::chatgpt::answer_ready_edge::Ensure::Ready
+                ))
+            );
+            if !ready {
+                eprintln!("ChatGPT answer-ready unavailable: {result:?}");
+            }
+            self.answer_ready = Some((
+                key,
+                if ready {
+                    AnswerReadyState::Ready(None)
+                } else {
+                    AnswerReadyState::Unavailable
+                },
+            ));
+            if !ready {
+                return Ok(status);
+            }
+        }
+        if matches!(self.answer_ready, Some((_, AnswerReadyState::Unavailable))) {
+            return Ok(status);
+        }
+        if matches!(self.answer_ready, Some((_, AnswerReadyState::Ready(None)))) {
+            // Start at the current end of the event stream, not old answers.
+            let mcp = config.bezbrowser.as_ref().unwrap().clone();
+            let initial_id = browser_id.clone();
+            let initial = tokio::task::spawn_blocking(move || {
+                crate::adapters::chatgpt::answer_ready_edge::poll_events(
+                    mcp.as_ref(),
+                    &initial_id,
+                    0,
+                    0,
+                )
+            })
+            .await;
+            match initial {
+                Ok(Ok((_, cursor))) => {
+                    self.answer_ready.as_mut().unwrap().1 = AnswerReadyState::Ready(Some(cursor))
+                }
+                error => {
+                    eprintln!("ChatGPT answer-ready initial poll failed: {error:?}");
+                    return self.read_activity(config, id, target).await;
+                }
+            }
+        }
+        let Some((_, AnswerReadyState::Ready(Some(cursor)))) = self.answer_ready.as_ref() else {
+            return Ok(status);
+        };
+        let cursor = *cursor;
+        let mcp = mcp.clone();
+        let browser_id = browser_id.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            crate::adapters::chatgpt::answer_ready_edge::poll_events(
+                mcp.as_ref(),
+                &browser_id,
+                cursor,
+                15000,
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok((events, next))) => {
+                let _hint =
+                    crate::adapters::chatgpt::answer_ready::completion_for(&events, id, cursor);
+                self.answer_ready.as_mut().unwrap().1 = AnswerReadyState::Ready(Some(next));
+            }
+            error => eprintln!("ChatGPT answer-ready poll failed: {error:?}"),
+        }
+        self.read_activity(config, id, target).await
+    }
+
+    async fn read_activity(
         &mut self,
         config: &Config,
         id: &str,
@@ -1149,6 +1254,125 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     const TEST_REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
+
+    struct ActivityBrowser {
+        calls: Mutex<Vec<(String, Value)>>,
+        activities: Mutex<std::collections::VecDeque<&'static str>>,
+        available: bool,
+        poll_error: bool,
+    }
+
+    impl BrowserMcp for ActivityBrowser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            let mut calls = self.calls.lock().unwrap();
+            calls.push((tool.into(), args.clone()));
+            match tool {
+                "browser_tabs" if args["action"] == "create" => {
+                    Ok(json!({"tab":{"tabId":1},"lease":{"leaseId":"lease-1"}}))
+                }
+                "browser_tab_claim" => Ok(json!({"lease":{"leaseId":"lease-2"}})),
+                "browser_status" => Ok(
+                    json!({"browsers":[{"browserId":"fixture", "userScripts": if self.available {"available"} else {"unavailable"}}]}),
+                ),
+                "browser_script_save" => Ok(json!({})),
+                "browser_script_events" if self.poll_error && args["waitMs"] != 0 => {
+                    Err(ParentSinkError::unknown("poll_failed"))
+                }
+                "browser_script_events" if args["waitMs"] != 0 && args["since"] == 10 => Ok(
+                    json!({"next":11,"events":[{"seq":11,"script":"herder-chatgpt-answer-ready","name":"answer-ready","data":{"conversationId":TEST_REMOTE,"ts":1}}]}),
+                ),
+                "browser_script_events" => Ok(json!({"next": 10, "events": []})),
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expression = args["params"]["expression"].as_str().unwrap();
+                    let value = if expression.contains("herder.chatgpt.activity") {
+                        let activity = self.activities.lock().unwrap().pop_front().unwrap();
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "value":{"id":TEST_REMOTE,"activity":activity}})
+                    } else {
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64)})
+                    };
+                    Ok(json!({"result":{"value":value}}))
+                }
+                "browser_cdp" => Ok(json!({})),
+                _ => panic!("unexpected operation: {tool}"),
+            }
+        }
+    }
+
+    async fn activity_fixture(
+        available: bool,
+        poll_error: bool,
+        activities: &[&'static str],
+    ) -> (Vec<BrowserActivity>, Vec<(String, Value)>) {
+        let home = tempfile::tempdir().unwrap();
+        let browser = Arc::new(ActivityBrowser {
+            calls: Mutex::new(vec![]),
+            activities: Mutex::new(activities.iter().copied().collect()),
+            available,
+            poll_error,
+        });
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {
+                node_id: "node".into(),
+                instance_id: "instance".into(),
+                browser_context_id: "fixture".into(),
+                target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(),
+            scope: "a".repeat(64),
+            origin_port: None,
+            extension: None,
+            browser_id: Some("fixture".into()),
+            bezbrowser_namespace: None,
+            bezbrowser_legacy_namespace: None,
+            bezbrowser: Some(browser.clone()),
+            home: home.path().into(),
+            cwd: home.path().into(),
+        };
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        let mut result = vec![sessions.activity(&config, TEST_REMOTE, None).await.unwrap()];
+        if !browser.activities.lock().unwrap().is_empty() {
+            result.push(sessions.activity(&config, TEST_REMOTE, None).await.unwrap());
+        }
+        let calls = browser.calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn answer_ready_activity_falls_back_and_caches_script() {
+        let (values, calls) =
+            activity_fixture(true, false, &["busy", "idle", "busy", "busy"]).await;
+        assert_eq!(values, [BrowserActivity::Idle, BrowserActivity::Busy]);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(tool, _)| tool == "browser_script_save")
+                .count(),
+            1
+        );
+        let waits: Vec<_> = calls
+            .iter()
+            .filter(|(tool, _)| tool == "browser_script_events")
+            .map(|(_, args)| args["waitMs"].as_u64().unwrap())
+            .collect();
+        assert_eq!(waits, [0, 15000, 15000]);
+        let (values, calls) = activity_fixture(false, false, &["busy", "busy"]).await;
+        assert_eq!(values, [BrowserActivity::Busy, BrowserActivity::Busy]);
+        assert!(
+            !calls
+                .iter()
+                .any(|(tool, _)| tool == "browser_script_events")
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(tool, _)| tool == "browser_status")
+                .count(),
+            1
+        );
+        let (values, _) = activity_fixture(true, true, &["busy", "idle"]).await;
+        assert_eq!(values, [BrowserActivity::Idle]);
+    }
 
     #[derive(Default)]
     struct StopBrowser {
