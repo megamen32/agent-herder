@@ -422,8 +422,23 @@ impl Sessions {
                 let draft = self.drafts.get(&key).map_err(stored_error)?;
                 let activity = match &draft.remote_id {
                     Some(remote) => {
-                        self.activity(config, remote, draft.target_id.as_deref())
-                            .await?
+                        let observed = self
+                            .activity(config, remote, draft.target_id.as_deref())
+                            .await?;
+                        if observed == BrowserActivity::Unknown
+                            && config.provider == Provider::ChatGpt
+                            && draft.state == DraftState::Admitted
+                        {
+                            self.reopen_for_activity(
+                                config,
+                                &key,
+                                remote,
+                                draft.target_id.as_deref(),
+                            )
+                            .await
+                        } else {
+                            observed
+                        }
                     }
                     None => local_activity(&draft),
                 };
@@ -779,6 +794,9 @@ impl Sessions {
                 Err(error) => return Err(error),
             }
         }
+        if self.anchor.on_route(config.provider, &remote).await? {
+            return self.anchor.cancel(&remote, input).await;
+        }
         if let Some(target) = saved_target.filter(|t| t != self.anchor.target())
             && let Ok(mut page) = Page::attach(config, &target).await
         {
@@ -795,14 +813,42 @@ impl Sessions {
                 }
             }
         }
-        if self.anchor.on_route(config.provider, &remote).await? {
-            return self.anchor.cancel(&remote, input).await;
-        }
         let target = self.anchor.existing_target(config, &remote).await?;
         let mut page = Page::attach(config, &target).await?;
         let result = page.cancel(&remote, input).await;
         page.release().await;
         result
+    }
+
+    /// The chat's Herder tab is gone (closed by a person or by cleanup), and the
+    /// conversation API alone does not say whether a turn runs. Reopen the chat
+    /// in a Herder tab, read its activity there, and remember the tab so later
+    /// owner processes find it.
+    async fn reopen_for_activity(
+        &mut self,
+        config: &Config,
+        key: &str,
+        remote: &str,
+        stored: Option<&str>,
+    ) -> BrowserActivity {
+        let anchor = self.anchor.target().to_owned();
+        let (target, activity) = match self.writer_for(config, remote, None).await {
+            Ok(page) => {
+                let target = page.target().to_owned();
+                let activity = page
+                    .activity(remote)
+                    .await
+                    .unwrap_or(BrowserActivity::Unknown);
+                (target, activity)
+            }
+            Err(_) => return BrowserActivity::Unknown,
+        };
+        if target != anchor
+            && let Some(expected) = stored
+        {
+            let _ = self.drafts.retarget(key, expected, &target);
+        }
+        activity
     }
 
     /// Never navigate a pinned or reattached tab. Only a newly created private
@@ -939,7 +985,23 @@ impl Sessions {
                     // state, so Stop and the next send find it at once.
                     let reopen =
                         (Instant::now() + DRAFT_CLEANUP_BUDGET).min(deadline + CLEANUP_BUDGET);
-                    let _ = timeout_at(reopen, self.writer_for(config, &remote, None)).await;
+                    // Each owner call may run in a new process: record the
+                    // new tab, or later status reads cannot find the chat.
+                    if let Ok(Ok(page)) =
+                        timeout_at(reopen, self.writer_for(config, &remote, None)).await
+                    {
+                        let reopened_target = page.target().to_owned();
+                        let expected = target;
+                        let drafts = self.drafts.clone();
+                        let key = key.to_owned();
+                        let _ = timeout_at(
+                            reopen,
+                            tokio::task::spawn_blocking(move || {
+                                drafts.retarget(&key, &expected, &reopened_target)
+                            }),
+                        )
+                        .await;
+                    }
                 } else {
                     self.writer = Some((remote, fresh));
                 }
@@ -1041,6 +1103,107 @@ fn should_close_unknown_target(provider: Provider) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::{browser_chat_parent::BrowserMcp, completion::ParentSinkError};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    const TEST_REMOTE: &str = "c0010000-0000-4000-8000-000000000001";
+
+    #[derive(Default)]
+    struct StopBrowser {
+        calls: Mutex<Vec<(String, Value)>>,
+        uncertain: AtomicBool,
+    }
+
+    impl BrowserMcp for StopBrowser {
+        fn call(&self, tool: &str, args: Value) -> Result<Value, ParentSinkError> {
+            self.calls.lock().unwrap().push((tool.into(), args.clone()));
+            let result = match tool {
+                "browser_tabs" if args["action"] == "create" => json!({
+                    "tab": {"tabId": 1}, "lease": {"leaseId": "lease-1"}
+                }),
+                "browser_tab_claim" => json!({"lease": {"leaseId": "lease-2"}}),
+                "browser_tab_release" => Value::Null,
+                "browser_cdp" if args["method"] == "Runtime.evaluate" => {
+                    let expression = args["params"]["expression"].as_str().unwrap();
+                    let tab = args["tabId"].as_u64().unwrap();
+                    let value = if expression.contains("herder.chatgpt.cancel") {
+                        if self.uncertain.load(Ordering::SeqCst) {
+                            json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64), "error":"unconfirmed"})
+                        } else {
+                            json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64),
+                                "value":{"id":TEST_REMOTE, "inputMessageId":"input", "stopped":tab == 1}})
+                        }
+                    } else if expression.contains("location.pathname") {
+                        json!({"origin":"https://chatgpt.com", "path":format!("/c/{TEST_REMOTE}"), "href":format!("https://chatgpt.com/c/{TEST_REMOTE}")})
+                    } else {
+                        json!({"origin":"https://chatgpt.com", "scope":"a".repeat(64)})
+                    };
+                    json!({"result":{"value":value}})
+                }
+                "browser_cdp" => json!({}),
+                _ => panic!("unexpected fake browser operation: {tool}"),
+            };
+            Ok(result)
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_uses_sending_anchor_once_with_two_targets() {
+        let home = tempfile::tempdir().unwrap();
+        let browser = Arc::new(StopBrowser::default());
+        let config = Config {
+            provider: Provider::ChatGpt,
+            identity: crate::adapters::cdp::CdpTargetIdentity {
+                node_id: "node".into(),
+                instance_id: "instance".into(),
+                browser_context_id: "fixture".into(),
+                target_id: "bezbrowser-anchor".into(),
+            },
+            endpoint: "https://chatgpt.com".into(),
+            scope: "a".repeat(64),
+            origin_port: None,
+            extension: None,
+            browser_id: Some("fixture".into()),
+            bezbrowser_namespace: None,
+            bezbrowser_legacy_namespace: None,
+            bezbrowser: Some(browser.clone()),
+            home: home.path().into(),
+            cwd: home.path().into(),
+        };
+        let mut sessions = Sessions::open(&config).await.unwrap();
+        let id = sessions.drafts.create("fixture").unwrap().id;
+        sessions.drafts.begin(&id).unwrap();
+        sessions
+            .drafts
+            .bind(&id, TEST_REMOTE, "input", "bezbrowser-tab-2")
+            .unwrap();
+        assert!(sessions.cancel(&config, &id, "input").await.unwrap());
+        browser.uncertain.store(true, Ordering::SeqCst);
+        assert!(sessions.cancel(&config, &id, "input").await.is_err());
+        let calls = browser.calls.lock().unwrap();
+        let stops: Vec<_> = calls
+            .iter()
+            .filter(|(tool, args)| {
+                tool == "browser_cdp"
+                    && args["params"]["expression"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("herder.chatgpt.cancel"))
+            })
+            .map(|(_, args)| args["tabId"].as_u64().unwrap())
+            .collect();
+        assert_eq!(
+            stops,
+            [1, 1],
+            "each stop must target the sending tab exactly once"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(tool, args)| tool == "browser_tab_claim" && args["tabId"] == 2)
+        );
+    }
 
     #[test]
     fn chatgpt_recovery_accepts_all_provider_draft_id_forms() {

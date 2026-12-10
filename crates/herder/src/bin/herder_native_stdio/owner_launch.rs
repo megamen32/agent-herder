@@ -45,7 +45,10 @@ use herder::{
         transport::{ApplicationFuture, ApplicationPort},
     },
     workflows::WorkflowApplication,
-    workflows::{CloudWorkflowCallback, WorkflowCompletionReader, WorkflowHost, WorkflowReadError},
+    workflows::{
+        CloudWorkflowCallback, WorkflowCompletionReader, WorkflowCreateResolver, WorkflowHost,
+        WorkflowReadError,
+    },
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -565,6 +568,33 @@ impl RecoveryListing for Control {
 struct OwnerNativeReader {
     control: Arc<Control>,
     reopened: Arc<NativeReader>,
+}
+
+pub(super) fn open_workflow_host(
+    (database, jobs, legacy_owner): (&std::path::Path, Arc<JobRegistry>, bool),
+    identity: ConnectionIdentity,
+    (create, deliver): (Arc<dyn ApplicationPort>, Arc<dyn ApplicationPort>),
+    create_resolver: Arc<dyn WorkflowCreateResolver>,
+    reader: Arc<dyn WorkflowCompletionReader>,
+    instance_ref: &str,
+    workspace: &std::path::Path,
+) -> std::io::Result<Arc<WorkflowApplication>> {
+    Ok(Arc::new(
+        WorkflowApplication::open_with_jobs(database, jobs)?
+            .with_legacy_jobs(legacy_owner)
+            .with_host(WorkflowHost {
+                identity,
+                create,
+                create_resolver: Some(create_resolver),
+                deliver,
+                mcp: Relay::configured().map(Arc::new),
+                callback: Some(Arc::new(CloudWorkflowCallback)),
+                reader,
+                instance_ref: instance_ref.to_owned(),
+                cwd: workspace.to_string_lossy().into_owned(),
+                reads: std::sync::OnceLock::new(),
+            }),
+    ))
 }
 
 struct CodexWorkflowReader {
@@ -1429,7 +1459,7 @@ fn build_owner(
             reconciler.clone(),
             policy.clone(),
         )
-        .with_workflow_jobs(Some(workflow_jobs))
+        .with_workflow_jobs(Some(workflow_jobs.clone()))
         .with_recovery_handoff(handoff, control.clone()),
     );
     let autopilot = opened
@@ -1485,29 +1515,25 @@ fn build_owner(
             .map(|process| Arc::new(process.with_automatic_continuation(true)))
         })
         .transpose()?;
-    let workflows = Arc::new(
-        WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
-            identity: identity.clone(),
-            create: create.clone(),
-            create_resolver: Some(Arc::new(ScopedCreateResolver::new(
-                identity.clone(),
-                grants.clone(),
-                authority.clone(),
-                Some(policy.clone()),
-                Some(reconciler.clone()),
-            ))),
-            deliver: deliver.clone(),
-            mcp: Relay::configured().map(Arc::new),
-            callback: Some(Arc::new(CloudWorkflowCallback)),
-            reader: Arc::new(CodexWorkflowReader {
-                messages: workflow_messages,
-                control: Some(control.clone()),
-            }),
-            instance_ref: instance.instance_id.clone(),
-            cwd: workspace.to_string_lossy().into_owned(),
-            reads: std::sync::OnceLock::new(),
+    // Keep real resource waits disconnected until GPTAdmin #210 is verified.
+    let workflows = open_workflow_host(
+        (&policy.db, workflow_jobs, opened.legacy_workflow_owner),
+        identity.clone(),
+        (create.clone(), deliver.clone()),
+        Arc::new(ScopedCreateResolver::new(
+            identity.clone(),
+            grants.clone(),
+            authority.clone(),
+            Some(policy.clone()),
+            Some(reconciler.clone()),
+        )),
+        Arc::new(CodexWorkflowReader {
+            messages: workflow_messages,
+            control: Some(control.clone()),
         }),
-    );
+        &instance.instance_id,
+        &workspace,
+    )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
@@ -1549,6 +1575,8 @@ fn build_owner(
             reader: control.reader.clone(),
         }),
         adapter_available: true,
+        workflow_engine: true,
+        legacy_workflow_owner: opened.legacy_workflow_owner,
         autopilot,
         process,
         harness: "codex".into(),

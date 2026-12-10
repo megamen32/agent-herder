@@ -114,6 +114,24 @@ pub enum StepResult {
 
 pub type Journal = BTreeMap<String, JournalValue>;
 
+pub type ResourceFuture<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send + 'a>>;
+
+pub struct ResourceSubscription<'a> {
+    pub id: String,
+    pub accepted_uris: Vec<String>,
+    pub notifications: tokio::sync::mpsc::UnboundedReceiver<()>,
+    pub read: Box<dyn Fn() -> ResourceFuture<'a, Option<Value>> + Send + 'a>,
+}
+
+pub trait WorkflowResourceTransport: Send + Sync {
+    fn subscribe<'a>(
+        &'a self,
+        target: &'a str,
+        uri: &'a str,
+    ) -> ResourceFuture<'a, ResourceSubscription<'a>>;
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
     pub name: String,
@@ -132,6 +150,7 @@ pub struct WorkflowDefinition {
 const BUILTIN_PREFIX: &str = "example.";
 
 const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine facade. `workflow_get` with name example.api returns this text.
+// Workflow tools are served by any owner running a workflow engine. Pass instance_ref to select it.
 //
 // A workflow is TypeScript and its default export is the entry point:
 //   export default async function main(args) { /* ... */ return result; }
@@ -162,6 +181,7 @@ const API_NOTES: &str = r#"// Workflow sandbox API: generated from the engine fa
 //   at most two same-session corrections before the route falls back.
 // - herder(tool, args) reads herder's own data in the host process under the caller's rights, for
 //   example herder("session_list", {}). Only operations that read are accepted; 20 s.
+// Resource waits require an explicitly attached transport; resource triggers are not implemented.
 // Built-in examples, source included in `workflow_get`: example.lead-branch-debt and
 //   example.lead-sessions-stalled.
 // Definitions named `example.*` are built into the binary and listed with builtin: true."#;
@@ -189,6 +209,14 @@ fn builtin_workflows() -> Vec<WorkflowDefinition> {
         WorkflowDefinition {
             name: format!("{BUILTIN_PREFIX}lead-sessions-stalled"),
             source: include_str!("../workflows/lead-sessions-stalled.ts").into(),
+            triggers: None,
+            revision: 1,
+            updated_at_ms: 0,
+            builtin: true,
+        },
+        WorkflowDefinition {
+            name: format!("{BUILTIN_PREFIX}bezbrowser-inbox"),
+            source: include_str!("../workflows/bezbrowser-inbox.ts").into(),
             triggers: None,
             revision: 1,
             updated_at_ms: 0,
@@ -309,6 +337,13 @@ pub struct BlockRepository {
 }
 
 impl WorkflowRepository {
+    fn lock_file(&self) -> io::Result<fs::File> {
+        let guard = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .open(self.path.with_extension("workflows.lock"))?;
+        guard.lock()?;
+        Ok(guard)
+    }
+
     pub fn open(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
@@ -361,6 +396,13 @@ impl WorkflowRepository {
             ));
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("workflows.lock"))?;
+        guard.lock()?;
         let mut file = self.read()?;
         let current = file.workflows.iter().find(|item| item.name == name);
         let current_revision = current.map_or(0, |item| item.revision.max(1));
@@ -413,6 +455,7 @@ impl WorkflowRepository {
             ));
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         let index = file
             .workflows
@@ -463,6 +506,7 @@ impl WorkflowRepository {
         enabled: bool,
     ) -> io::Result<WorkflowAutomation> {
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         let automation = file
             .automations
@@ -517,6 +561,7 @@ impl WorkflowRepository {
     ) -> io::Result<WorkflowStateView> {
         validate_state_key(workflow, key)?;
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         if let Some(existing) = file.state.iter().find(|item| {
             item.workflow == workflow && item.key == key && item.last_writer_key == writer_key
@@ -576,6 +621,7 @@ impl WorkflowRepository {
 
     fn delete_state_with_receipt(&self, workflow: &str, key: &str, revision: u64, receipt: Option<&str>) -> io::Result<Option<WorkflowStateView>> {
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         if receipt.is_some_and(|receipt| file.state_deletions.contains(receipt)) {
             return Ok(None);
@@ -647,6 +693,7 @@ impl WorkflowRepository {
 
     fn complete_cron(&self, automation_ref: &str, scheduled_at: u64, run_id: &str) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         if let Some(automation) = file.automations.iter_mut().find(|item| item.automation_ref == automation_ref && item.next_fire_at_ms == Some(scheduled_at)) {
             automation.last_fired_at_ms = Some(scheduled_at);
@@ -699,6 +746,7 @@ impl WorkflowRepository {
 
     fn migrate(&self) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         let previous = file.clone();
         let now = unix_ms();
@@ -732,7 +780,7 @@ impl WorkflowRepository {
     }
 
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
-        let temporary = self.path.with_extension("tmp");
+        let temporary = self.path.with_extension("workflows.tmp");
         let mut output = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -881,11 +929,12 @@ impl BlockRepository {
 
     pub fn list(&self) -> io::Result<Vec<BlockDefinition>> {
         let mut blocks = self.read()?;
-        let builtin = github_wait_ci();
-        if !blocks.iter().any(|block| block.name == builtin.name) {
-            blocks.push(builtin);
-            blocks.sort_by(|left, right| left.name.cmp(&right.name));
+        for builtin in [github_wait_ci(), resource_wait(), bezbrowser_wait_inbox()] {
+            if !blocks.iter().any(|block| block.name == builtin.name) {
+                blocks.push(builtin);
+            }
         }
+        blocks.sort_by(|left, right| left.name.cmp(&right.name));
         Ok(blocks)
     }
 
@@ -968,8 +1017,22 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
     }
     let mut normalized = String::with_capacity(json_object.len());
     let mut chars = json_object.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
     while let Some(character) = chars.next() {
-        if character.is_ascii_alphabetic() || character == '_' {
+        if in_string {
+            normalized.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == '"' {
+                in_string = false;
+            }
+        } else if character == '"' {
+            in_string = true;
+            normalized.push(character);
+        } else if character.is_ascii_alphabetic() || character == '_' {
             let mut identifier = character.to_string();
             while let Some(next) = chars.peek().copied()
                 && (next.is_ascii_alphanumeric() || next == '_')
@@ -995,8 +1058,16 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
         .get("cron")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    (webhook.is_some() || cron.is_some())
-        .then_some(vec![catalog::WorkflowTrigger { webhook, cron }])
+    let resource = object
+        .get("resource")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    (webhook.is_some() || cron.is_some() || resource.is_some()).then_some(vec![
+        catalog::WorkflowTrigger {
+            webhook,
+            cron,
+            resource,
+        },
+    ])
 }
 
 /// Static check only: the script is type-checked against the facade and never executed here.
@@ -1068,8 +1139,8 @@ fn is_codex_dispatch(harness: Option<&str>, remote: bool) -> bool {
         .unwrap_or(!remote)
 }
 
-fn model_for_create(is_codex: bool, remote: bool, model: Option<&str>) -> Option<String> {
-    (is_codex || remote)
+fn model_for_create(is_codex: bool, forward_model: bool, model: Option<&str>) -> Option<String> {
+    (is_codex || forward_model)
         .then(|| model.map(str::to_owned))
         .flatten()
 }
@@ -1157,8 +1228,9 @@ interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; instance
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
-/** Only { kind: "timer", delayMs } works here and any other kind fails the run. To wait on sessions, processes, files, URLs or webhooks, use the `wait` tool from a session. */
-declare function wait(condition: unknown): Promise<unknown>;
+/** Resource waits require an attached transport; notifications only wake a reread. */
+interface WorkflowResourceWait { kind: "mcpResource"; target: string; uri: string; deadlineMs?: number }
+declare function wait(condition: unknown): Promise<any>;
 /** Call an MCP tool through the owner's GPTAdmin binding; `target` is the server reference, for example "shell:<host>". Not limited to reads and not idempotent. */
 declare function mcp(target: string, tool: string, args: unknown): Promise<any>;
 /** Send `message` to an existing session. The delivery key follows from the call position, so a replay reuses it. */
@@ -1289,7 +1361,7 @@ const options = {
   noEmit: true,
   skipLibCheck: true,
 };
-const typecheckPath = sourcePath + '.typecheck.ts';
+const typecheckPath = require('path').resolve(sourcePath + '.typecheck.ts');
 const program = ts.createProgram([typecheckPath, facadePath], options);
 const diagnostics = ts.getPreEmitDiagnostics(program).filter(d => !d.file || d.file.fileName === typecheckPath);
 if (diagnostics.length) {
@@ -1469,6 +1541,22 @@ github.waitCI = async (owner: string, repo: string, runId: number) => {
   return github.waitCI(owner, repo, runId);
 };"#
         .into(),
+    }
+}
+pub fn resource_wait() -> BlockDefinition {
+    BlockDefinition {
+        name: "resource.wait".into(),
+        signature: "resource.wait(target: string, uri: string): Promise<any>".into(),
+        source: r#"globalThis.resource = globalThis.resource || {};
+resource.wait = async (target: string, uri: string) => await wait({ kind: "mcpResource", target, uri });"#.into(),
+    }
+}
+pub fn bezbrowser_wait_inbox() -> BlockDefinition {
+    BlockDefinition {
+        name: "bezbrowser.waitInbox".into(),
+        signature: "bezbrowser.waitInbox(target: string, browserId: string): Promise<any>".into(),
+        source: r#"globalThis.bezbrowser = globalThis.bezbrowser || {};
+bezbrowser.waitInbox = async (target: string, browserId: string) => await wait({ kind: "mcpResource", target, uri: `bezbrowser://chat/inbox/${encodeURIComponent(browserId)}` });"#.into(),
     }
 }
 
@@ -1968,6 +2056,7 @@ pub struct WorkflowApplication {
     blocks: BlockRepository,
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
+    owns_legacy_jobs: bool,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
     aborts: Arc<Mutex<BTreeMap<String, Arc<AtomicBool>>>>,
     slots: Arc<Mutex<ModelSlots>>,
@@ -1975,6 +2064,7 @@ pub struct WorkflowApplication {
     immediate_test_effect: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     immediate_test_write: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    resource_transport: Option<Arc<dyn WorkflowResourceTransport>>,
     #[cfg(target_os = "linux")]
     isolated_repair: Option<Arc<coderabbit::OwnerRepair>>,
 }
@@ -2056,46 +2146,70 @@ fn workflow_read_error_code(code: Option<&str>) -> Option<WorkflowReadError> {
     }
 }
 
-pub fn workflow_read_error(
-    error: crate::adapters::codex::read::CodexReadError,
-) -> WorkflowReadError {
-    use crate::adapters::codex::{
-        connection::{OpenError, RpcError},
-        read::CodexReadError,
-    };
+pub fn workflow_read_error(error: impl Into<WorkflowReadError>) -> WorkflowReadError {
+    error.into()
+}
 
-    match error {
-        CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
-            WorkflowReadError::Timeout
+impl From<crate::domain::adapter::ReadError> for WorkflowReadError {
+    fn from(error: crate::domain::adapter::ReadError) -> Self {
+        match error
+            .0
+            .strip_prefix("OpenCode message history returned HTTP ")
+            .and_then(|code| code.parse::<u16>().ok())
+        {
+            Some(401 | 403) => Self::Unauthorized,
+            Some(404 | 410) => Self::SessionMissing,
+            Some(429) => Self::RateLimited,
+            Some(500..=599) => Self::ServiceUnavailable,
+            Some(_) => Self::RequestRejected,
+            None if error.0.contains("rejected the configured identity") => Self::Unauthorized,
+            None if error.0.contains("timed out") => Self::Timeout,
+            None if error.0.contains("decoding response body") => Self::InvalidResponse,
+            None => Self::ConnectionUnavailable,
         }
-        CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
-            Some(401 | 403) => WorkflowReadError::Unauthorized,
-            Some(404 | 410) => WorkflowReadError::SessionMissing,
-            Some(429) => WorkflowReadError::RateLimited,
-            Some(500..=599) => WorkflowReadError::ServiceUnavailable,
-            Some(-32600 | -32602)
-                if message.starts_with("thread not found:")
-                    || message.starts_with("thread is archived:") =>
-            {
-                WorkflowReadError::SessionMissing
+    }
+}
+
+impl From<crate::adapters::codex::read::CodexReadError> for WorkflowReadError {
+    fn from(error: crate::adapters::codex::read::CodexReadError) -> Self {
+        use crate::adapters::codex::{
+            connection::{OpenError, RpcError},
+            read::CodexReadError,
+        };
+
+        match error {
+            CodexReadError::Rpc(RpcError::Timeout { .. }) | CodexReadError::ReceiptDeadline => {
+                WorkflowReadError::Timeout
             }
-            _ => WorkflowReadError::RequestRejected,
-        },
-        CodexReadError::Rpc(
-            RpcError::NotRunning
-            | RpcError::Process(_)
-            | RpcError::Disconnected { .. }
-            | RpcError::Read { .. }
-            | RpcError::Write { .. }
-            | RpcError::NotificationWrite { .. },
-        )
-        | CodexReadError::Open(
-            OpenError::Socket { .. }
-            | OpenError::Proxy(_)
-            | OpenError::Spawn(_)
-            | OpenError::PipeUnavailable(_),
-        ) => WorkflowReadError::ConnectionUnavailable,
-        _ => WorkflowReadError::InvalidResponse,
+            CodexReadError::Rpc(RpcError::Remote { code, message, .. }) => match code {
+                Some(401 | 403) => WorkflowReadError::Unauthorized,
+                Some(404 | 410) => WorkflowReadError::SessionMissing,
+                Some(429) => WorkflowReadError::RateLimited,
+                Some(500..=599) => WorkflowReadError::ServiceUnavailable,
+                Some(-32600 | -32602)
+                    if message.starts_with("thread not found:")
+                        || message.starts_with("thread is archived:") =>
+                {
+                    WorkflowReadError::SessionMissing
+                }
+                _ => WorkflowReadError::RequestRejected,
+            },
+            CodexReadError::Rpc(
+                RpcError::NotRunning
+                | RpcError::Process(_)
+                | RpcError::Disconnected { .. }
+                | RpcError::Read { .. }
+                | RpcError::Write { .. }
+                | RpcError::NotificationWrite { .. },
+            )
+            | CodexReadError::Open(
+                OpenError::Socket { .. }
+                | OpenError::Proxy(_)
+                | OpenError::Spawn(_)
+                | OpenError::PipeUnavailable(_),
+            ) => WorkflowReadError::ConnectionUnavailable,
+            _ => WorkflowReadError::InvalidResponse,
+        }
     }
 }
 
@@ -2112,6 +2226,10 @@ impl Default for AskObservation {
 }
 
 pub trait WorkflowCompletionReader: Send + Sync {
+    fn harness(&self) -> &'static str {
+        "codex"
+    }
+
     fn observe(
         &self,
         native_session_id: &str,
@@ -2724,6 +2842,14 @@ pub struct WorkflowHost {
 }
 
 impl WorkflowApplication {
+    pub async fn call_jobs(
+        &self,
+        identity: &ConnectionIdentity,
+        request: catalog::Request,
+    ) -> Option<CallToolResult> {
+        self.jobs.call(identity, request).await
+    }
+
     fn child_session_title(&self, id: &str, args: &Value) -> String {
         let job = self.jobs.get(id).ok().flatten();
         let workflow = job
@@ -2756,20 +2882,30 @@ impl WorkflowApplication {
 
     /// Both the workflow engine and the owner's wait tools open this store.
     pub fn open_jobs(database: &Path) -> io::Result<JobRegistry> {
-        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), |job| {
-            signed_finding(job)
-        })
+        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), signed_finding)
+    }
+
+    pub fn read_job(database: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        JobRegistry::read_job(&Self::workflow_jobs_path(database), id)
+    }
+
+    pub fn job_owner(job: &JobRecord) -> Option<&str> {
+        job.metadata.as_ref()?.get("owner_instance_id")?.as_str()
     }
 
     pub fn open(database: &Path) -> io::Result<Self> {
+        Self::open_with_jobs(database, Arc::new(Self::open_jobs(database)?))
+    }
+
+    pub fn open_with_jobs(database: &Path, jobs: Arc<JobRegistry>) -> io::Result<Self> {
         let workflows = WorkflowRepository::open(database.with_extension("workflows.json"))?;
         let blocks = BlockRepository::open(database.with_extension("blocks.json"))?;
-        let jobs = Arc::new(Self::open_jobs(database)?);
         Ok(Self {
             workflows,
             blocks,
             jobs,
             host: None,
+            owns_legacy_jobs: true,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
             aborts: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
@@ -2777,6 +2913,7 @@ impl WorkflowApplication {
             immediate_test_effect: None,
             #[cfg(test)]
             immediate_test_write: None,
+            resource_transport: None,
             #[cfg(target_os = "linux")]
             isolated_repair: coderabbit::OwnerRepair::configured()?.map(Arc::new),
         })
@@ -2784,6 +2921,13 @@ impl WorkflowApplication {
 
     pub fn with_host(mut self, host: WorkflowHost) -> Self {
         self.host = Some(Arc::new(host));
+        self
+    }
+    pub fn with_resource_transport(
+        mut self,
+        transport: Arc<dyn WorkflowResourceTransport>,
+    ) -> Self {
+        self.resource_transport = Some(transport);
         self
     }
 
@@ -2797,12 +2941,28 @@ impl WorkflowApplication {
         });
     }
 
+    pub fn with_legacy_jobs(mut self, owns_legacy_jobs: bool) -> Self {
+        self.owns_legacy_jobs = owns_legacy_jobs;
+        self
+    }
+
+    fn owns_job(&self, job: &JobRecord) -> bool {
+        match Self::job_owner(job) {
+            Some(owner) => self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.instance_ref == owner),
+            None => self.owns_legacy_jobs,
+        }
+    }
+
     fn clone_for_task(&self) -> Arc<Self> {
         Arc::new(Self {
             workflows: self.workflows.clone(),
             blocks: self.blocks.clone(),
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
+            owns_legacy_jobs: self.owns_legacy_jobs,
             inflight: Arc::clone(&self.inflight),
             aborts: Arc::clone(&self.aborts),
             slots: Arc::clone(&self.slots),
@@ -2810,6 +2970,7 @@ impl WorkflowApplication {
             immediate_test_effect: self.immediate_test_effect.clone(),
             #[cfg(test)]
             immediate_test_write: self.immediate_test_write.clone(),
+            resource_transport: self.resource_transport.clone(),
             #[cfg(target_os = "linux")]
             isolated_repair: self.isolated_repair.clone(),
         })
@@ -2894,6 +3055,9 @@ impl WorkflowApplication {
             "cpu_limit_ms": cpu_limit,
             "cpu_ms": 0
         });
+        if let Some(host) = &self.host {
+            metadata["owner_instance_id"] = json!(host.instance_ref);
+        }
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
         {
@@ -2914,6 +3078,11 @@ impl WorkflowApplication {
             })?;
         // A retry returns the admitted run as it is: replaying it would repeat its effects.
         if !created {
+            if manual_key.is_some() && job.metadata.as_ref().is_none_or(|existing| {
+                existing["args"] != metadata["args"] || existing["cpu_limit_ms"] != metadata["cpu_limit_ms"]
+            }) {
+                return Err("workflow_request_key_conflict");
+            }
             return Ok(job);
         }
         let id = job.id.clone();
@@ -2950,10 +3119,13 @@ impl WorkflowApplication {
             .map_err(|_| "coderabbit_owner_policy_mismatch")?;
         let identity =
             worktree_identity(&args["worktree"]).ok_or("coderabbit_snapshot_unavailable")?;
-        let metadata = json!({
+        let mut metadata = json!({
             "args":args, "worktree_identity":identity, "isolated_policy":policy,
             "github":{"repository_id":repo,"comment_id":comment,"delivery":delivery},
         });
+        if let Some(host) = &self.host {
+            metadata["owner_instance_id"] = json!(host.instance_ref);
+        }
         self.jobs
             .admit("workflow", request_key, None, Some(metadata), |job| {
                 let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
@@ -3100,6 +3272,7 @@ impl WorkflowApplication {
         let mut occupied = BTreeMap::<SlotKey, usize>::new();
         for dispatch in jobs
             .iter()
+            .filter(|job| self.owns_job(job))
             .filter(|job| {
                 matches!(
                     job.state,
@@ -3116,7 +3289,7 @@ impl WorkflowApplication {
                 *occupied.entry(key).or_default() += 1;
             }
         }
-        for job in &jobs {
+        for job in jobs.iter().filter(|job| self.owns_job(job)) {
             if signed_finding(job) && !job.state.terminal() {
                 self.tick_finding(job, &jobs);
                 continue;
@@ -3172,6 +3345,66 @@ impl WorkflowApplication {
             if pending.iter().any(|call| matches!(call.kind.as_str(), "http" | "browser") && result["dispatch"][&call.key]["immediate_intent"] == true) {
                 self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
+            }
+            if let Some(call) = pending.iter().find(|call| {
+                call.kind == "wait"
+                    && call.args["kind"] == "mcpResource"
+                    && !journal.contains_key(&call.key)
+                    && (self.resource_transport.is_none()
+                        || call.args["deadlineMs"]
+                            .as_u64()
+                            .is_some_and(|deadline| deadline <= unix_ms()))
+            }) {
+                let error = if call.args["deadlineMs"]
+                    .as_u64()
+                    .is_some_and(|deadline| deadline <= unix_ms())
+                {
+                    "resource wait deadline exceeded"
+                } else {
+                    "resource waits are disabled"
+                };
+                let mut next = None;
+                let saved = self.jobs.update(&job.id, |job| {
+                    if job.state == JobState::Waiting
+                        && let Some(result) = job.result.as_mut()
+                    {
+                        if let Ok(mut current) =
+                            serde_json::from_value::<Journal>(result["journal"].clone())
+                        {
+                            if !current.contains_key(&call.key) {
+                                current.insert(
+                                    call.key.clone(),
+                                    JournalValue::Err {
+                                        ok: false,
+                                        error: error.into(),
+                                    },
+                                );
+                                result["journal"] = json!(current);
+                                next = Some(current);
+                            }
+                        }
+                    }
+                });
+                if saved.is_ok()
+                    && let Some(next) = next
+                {
+                    self.spawn_advance(job.id.clone(), source.to_owned(), next);
+                }
+                continue;
+            }
+            if pending.iter().any(|call| {
+                call.kind == "wait"
+                    && call.args["kind"] == "mcpResource"
+                    && journal.contains_key(&call.key)
+            }) {
+                self.spawn_advance(job.id.clone(), source.to_owned(), journal);
+                continue;
+            }
+            for call in pending
+                .iter()
+                .filter(|call| call.kind == "wait" && call.args["kind"] == "mcpResource")
+            {
+                self.arm_resource(&job.id, source, call);
             }
             for call in pending.iter().filter(|call| call.kind == "agent.ask") {
                 if call.args["harness"] == "deepseek"
@@ -3410,6 +3643,155 @@ impl WorkflowApplication {
                     .workflows
                     .complete_cron(&automation.automation_ref, scheduled_at_ms, &run.id);
             }
+        }
+    }
+
+    fn arm_resource(&self, id: &str, source: &str, call: &PendingCall) {
+        let Some(transport) = self.resource_transport.clone() else {
+            return;
+        };
+        let (Some(target), Some(uri)) = (call.args["target"].as_str(), call.args["uri"].as_str())
+        else {
+            return;
+        };
+        if target.is_empty() || uri.is_empty() {
+            return;
+        }
+        let key = format!("resource:{id}:{}", call.key);
+        {
+            let mut inflight = self
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned");
+            if inflight.contains_key(&key) {
+                return;
+            }
+            inflight.insert(key.clone(), id.to_owned());
+        }
+        let (id, source, target, uri, call_key) = (
+            id.to_owned(),
+            source.to_owned(),
+            target.to_owned(),
+            uri.to_owned(),
+            call.key.clone(),
+        );
+        let app = self.clone_for_task();
+        tokio::spawn(async move {
+            let subscribed = tokio::select! {
+                biased;
+                _ = app.wait_resource_stopped(&id, &call_key) => None,
+                result = transport.subscribe(&target, &uri) => Some(result),
+            };
+            if let Some(Ok(mut subscription)) = subscribed
+                && !subscription.id.is_empty()
+                && subscription
+                    .accepted_uris
+                    .iter()
+                    .any(|accepted| accepted == &uri)
+                && subscription
+                    .accepted_uris
+                    .iter()
+                    .all(|accepted| accepted == &uri)
+            {
+                app.resource_status(&id, &call_key, "active");
+                loop {
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = app.wait_resource_stopped(&id, &call_key) => None,
+                        result = (subscription.read)() => Some(result),
+                    };
+                    match outcome {
+                        Some(Ok(Some(value))) => {
+                            let mut resume = None;
+                            let persisted = app.jobs.update(&id, |job| {
+                                if job.state != JobState::Waiting {
+                                    return;
+                                }
+                                let Some(result) = job.result.as_mut() else {
+                                    return;
+                                };
+                                if !result["pending"].as_array().is_some_and(|calls| {
+                                    calls.iter().any(|call| call["key"] == call_key)
+                                }) {
+                                    return;
+                                }
+                                let Ok(mut journal) =
+                                    serde_json::from_value::<Journal>(result["journal"].clone())
+                                else {
+                                    return;
+                                };
+                                if journal.contains_key(&call_key) {
+                                    return;
+                                }
+                                journal.insert(
+                                    call_key.clone(),
+                                    JournalValue::Ok {
+                                        ok: true,
+                                        value: value.clone(),
+                                    },
+                                );
+                                result["journal"] = json!(journal);
+                                resume = Some(journal);
+                            });
+                            if persisted.is_ok()
+                                && let Some(journal) = resume
+                            {
+                                app.spawn_advance(id.clone(), source.clone(), journal);
+                            }
+                            break;
+                        }
+                        Some(Ok(None)) => {}
+                        _ => break,
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = app.wait_resource_stopped(&id, &call_key) => break,
+                        notification = subscription.notifications.recv() => {
+                            if notification.is_none() { break; }
+                            while subscription.notifications.try_recv().is_ok() {}
+                        }
+                    }
+                }
+            }
+            app.inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&key);
+            app.resource_status(&id, &call_key, "reconnecting");
+        });
+    }
+
+    fn resource_status(&self, id: &str, key: &str, status: &str) {
+        let _ = self.jobs.update(id, |job| {
+            if job.state != JobState::Waiting {
+                return;
+            }
+            if let Some(waits) = job
+                .metadata
+                .as_mut()
+                .and_then(|m| m["armed_waits"].as_array_mut())
+            {
+                if let Some(wait) = waits.iter_mut().find(|wait| wait["position"] == key) {
+                    wait["status"] = json!(status);
+                }
+            }
+        });
+    }
+
+    async fn wait_resource_stopped(&self, id: &str, position: &str) {
+        loop {
+            if !self.jobs.get(id).ok().flatten().is_some_and(|job| {
+                job.state == JobState::Waiting
+                    && job.result.is_some_and(|result| {
+                        result["journal"].get(position).is_none()
+                            && result["pending"].as_array().is_some_and(|calls| {
+                                calls.iter().any(|call| call["key"] == position)
+                            })
+                    })
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -3718,6 +4100,9 @@ impl WorkflowApplication {
             Some((pending, due_at)) => {
                 metadata["pending"] = json!(pending);
                 metadata["due_at"] = json!(due_at);
+                metadata["armed_waits"] = json!(pending.iter().filter(|call| call.kind == "wait" && call.args["kind"] == "mcpResource").map(|call| json!({
+                    "position": call.key, "mode": "push", "status": "subscribing", "deadline_ms": call.args["deadlineMs"],
+                })).collect::<Vec<_>>());
                 json!({
                     "source": source,
                     "journal": journal,
@@ -3796,6 +4181,7 @@ impl WorkflowApplication {
                 "stable_ask_keys",
                 "workflow",
                 "definition_revision",
+                "owner_instance_id",
                 "workflow_name",
                 "cpu_limit_ms",
                 "cpu_ms",
@@ -3934,7 +4320,7 @@ impl WorkflowApplication {
                         .iter()
                         .filter(|call| call.kind == "wait")
                         .filter_map(|call| call.args["kind"].as_str())
-                        .find(|kind| *kind != "timer")
+                        .find(|kind| *kind != "timer" && *kind != "mcpResource")
                     {
                         let (_, metadata) = self.snapshot(
                             &id,
@@ -4955,7 +5341,13 @@ impl WorkflowApplication {
         let remote_instance = args["instance"]
             .as_str()
             .filter(|instance| !instance.is_empty() && *instance != host.instance_ref);
-        let is_codex = is_codex_dispatch(args["harness"].as_str(), remote_instance.is_some());
+        let local_opencode = remote_instance.is_none() && host.reader.harness() == "opencode";
+        let harness = if local_opencode {
+            Some("opencode")
+        } else {
+            args["harness"].as_str()
+        };
+        let is_codex = is_codex_dispatch(harness, remote_instance.is_some());
         if mutating && (!is_codex || remote_instance.is_some() || schema.is_some()) {
             fail("mutating ask requires a local Codex worker without schema corrections");
             return;
@@ -4968,9 +5360,7 @@ impl WorkflowApplication {
             return;
         };
         let instance = remote_instance.unwrap_or(&host.instance_ref);
-        let harness = args["harness"]
-            .as_str()
-            .unwrap_or(if is_codex { "codex" } else { "" });
+        let harness = harness.unwrap_or(if is_codex { "codex" } else { "" });
         let model = args["model"].as_str();
         let cwd = args["cwd"]
             .as_str()
@@ -5066,7 +5456,11 @@ impl WorkflowApplication {
                 name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
                 title: Some(self.child_session_title(&id, args)),
                 cwd: cwd.to_owned(),
-                model: model_for_create(is_codex, remote_instance.is_some(), model),
+                model: model_for_create(
+                    is_codex,
+                    remote_instance.is_some() || local_opencode,
+                    model,
+                ),
                 reasoning_effort: is_codex.then(|| effort.clone()).flatten(),
                 service_tier: None,
             });
@@ -7008,13 +7402,16 @@ impl ApplicationPort for WorkflowApplication {
                 catalog::Request::Workflow(catalog::Workflow::Status {
                     instance_ref: _,
                     run_id,
-                }) => self
-                    .jobs
-                    .get(&run_id)
-                    .ok()
-                    .flatten()
-                    .map(|job| CallToolResult::structured(json!({"run": run_view(&job)})))
-                    .or(Some(Self::error("workflow_run_not_found"))),
+                }) => Some(match self.jobs.get(&run_id) {
+                    Ok(Some(job)) => {
+                        let waits = job.metadata.as_ref().and_then(|m| m.get("armed_waits")).cloned().unwrap_or_else(|| json!([]));
+                        let mut run = run_view(&job);
+                        run["armed_waits"] = waits;
+                        CallToolResult::structured(json!({"run": run}))
+                    }
+                    Ok(None) => Self::error("workflow_run_not_found"),
+                    Err(_) => Self::error("workflow_store_unavailable"),
+                }),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     let job = self.jobs.cancel(&run_id).ok().flatten();
                     if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
@@ -7638,6 +8035,54 @@ mod tests {
     }
 
     #[test]
+    fn resource_source_contract_is_exposed_without_enabling_it() {
+        let source = "export const on = { resource: { target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' } }; export default async function main() { return await wait({ kind: 'mcpResource', target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' }); }";
+        let trigger = workflow_triggers_from_source(source).unwrap();
+        assert_eq!(
+            serde_json::to_value(&trigger[0]).unwrap()["resource"]["target"],
+            "bezbrowser"
+        );
+        assert_eq!(
+            serde_json::to_value(&trigger[0]).unwrap()["resource"]["uri"],
+            "bezbrowser://chat/inbox/browser"
+        );
+        assert!(
+            workflow_triggers_from_source("export const on = { resource: { target: 'x' } };")
+                .is_none()
+        );
+        validate_source(source).unwrap();
+        assert!(validate_source("export default async function main() { const request: WorkflowResourceWait = { kind: 'mcpResource', target: 1, uri: 'x' }; return wait(request); }").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = BlockRepository::open(dir.path().join("blocks.json"))
+            .unwrap()
+            .list()
+            .unwrap();
+        for name in ["resource.wait", "bezbrowser.waitInbox"] {
+            let block = blocks.iter().find(|block| block.name == name).unwrap();
+            validate_fragment(&block_declaration(&block.signature).unwrap(), &block.source)
+                .unwrap();
+        }
+        let generic = blocks
+            .iter()
+            .find(|block| block.name == "resource.wait")
+            .unwrap();
+        assert!(generic.source.contains("mcpResource"));
+        let example = builtin_workflows()
+            .into_iter()
+            .find(|workflow| workflow.name == "example.bezbrowser-inbox")
+            .unwrap();
+        validate_source(&compose_source(&blocks, &example.source)).unwrap();
+        let schema = schemars::schema_for!(catalog::WorkflowTrigger);
+        let schema = serde_json::to_value(schema).unwrap();
+        assert!(schema.to_string().contains("WorkflowResourceTrigger"));
+        assert!(
+            builtin_workflows()
+                .iter()
+                .any(|workflow| workflow.name == "example.bezbrowser-inbox"
+                    && workflow.triggers.is_none())
+        );
+    }
+    #[test]
     fn extracts_exported_webhook_trigger_metadata() {
         let source = r#"
             export const on = {
@@ -7658,6 +8103,7 @@ mod tests {
                     "match": {"conclusion": "failure"}
                 })),
                 cron: None,
+                resource: None,
             }])
         );
     }
@@ -7842,6 +8288,7 @@ mod tests {
         let next = app.start_run_with_request_key("sample".into(), source.into(), json!({}), None, Some("attempt-2".into())).unwrap();
         assert_eq!(first.id, retry.id);
         assert_ne!(first.id, next.id);
+        assert!(app.start_run_with_request_key("sample".into(), source.into(), json!({"changed":true}), None, Some("attempt-1".into())).is_err());
     }
 
     #[tokio::test]
@@ -8010,7 +8457,7 @@ mod tests {
     async fn save_preserves_explicit_mcp_triggers() {
         let directory = tempfile::tempdir().unwrap();
         let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
-        let trigger = catalog::WorkflowTrigger { cron: Some("0 9 * * *".into()), webhook: None };
+        let trigger = catalog::WorkflowTrigger { cron: Some("0 9 * * *".into()), webhook: None, resource: None };
         let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Save { instance_ref: None, name: "explicit".into(), source: "async function main() {}".into(), triggers: Some(vec![trigger.clone()]), expected_revision: Some(0) })).await.unwrap();
         assert_ne!(response.is_error, Some(true));
         assert_eq!(app.workflows.get("explicit").unwrap().unwrap().triggers, Some(vec![trigger]));
@@ -8128,6 +8575,38 @@ mod tests {
             assert_eq!(done.result, Some(json!(42)));
             assert_eq!(effects.load(std::sync::atomic::Ordering::SeqCst), 0, "{kind} was re-dispatched");
         }
+    }
+
+    #[test]
+    fn workflow_state_write_respects_cross_process_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("workflows.json");
+        let repository = WorkflowRepository::open(&path).unwrap();
+        let lock = fs::File::create(path.with_extension("workflows.lock")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                send.send(repository.set_state("sample", "cursor", json!(1), false, None, Some(0), None, "test")).unwrap();
+            });
+            let while_locked = receive.recv_timeout(Duration::from_millis(300));
+            lock.unlock().unwrap();
+            assert!(matches!(while_locked, Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+            receive.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn compiler_rejects_invalid_source_with_non_normalized_temp_path() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("nested")).unwrap();
+        let source = directory.path().join("nested/../workflow.ts");
+        let facade = directory.path().join("facade.d.ts");
+        fs::write(&source, "export default async function main() { const n: number = 'bad'; return n; }").unwrap();
+        fs::write(&facade, FACADE_DTS).unwrap();
+        let output = Command::new("node").arg("-e").arg(TYPESCRIPT_DRIVER)
+            .arg(typescript_module().unwrap()).arg(source).arg(facade).output().unwrap();
+        assert!(!output.status.success());
     }
 
     #[tokio::test]
@@ -8561,6 +9040,98 @@ mod tests {
     }
 
     #[test]
+    fn workflow_save_serializes_independent_repository_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.workflows.json");
+        let repositories = [WorkflowRepository::open(&path).unwrap(), WorkflowRepository::open(&path).unwrap()];
+        let lock = fs::File::create(path.with_extension("workflows.lock")).unwrap();
+        lock.lock().unwrap();
+        std::thread::scope(|scope| {
+            let (saved, finished) = std::sync::mpsc::channel();
+            for (name, repository) in ["first", "second"].into_iter().zip(repositories) {
+                let saved = saved.clone();
+                scope.spawn(move || {
+                    let result = repository.save(WorkflowDefinition {
+                        name: name.into(),
+                        source: "export default async function main() {}".into(),
+                        triggers: None,
+                        revision: 0,
+                        updated_at_ms: 0,
+                        builtin: false,
+                    });
+                    saved.send(result).unwrap();
+                });
+            }
+            let while_locked = finished.recv_timeout(std::time::Duration::from_secs(2));
+            lock.unlock().unwrap();
+            assert!(matches!(
+                while_locked,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            for _ in 0..2 {
+                finished.recv().unwrap().unwrap();
+            }
+        });
+        let repository = WorkflowRepository::open(path).unwrap();
+        assert!(repository.get("first").unwrap().is_some());
+        assert!(repository.get("second").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn shared_workflow_tick_only_resumes_its_owner_and_codex_resumes_legacy() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let mut codex = hosted(directory.path(), Arc::new(FakeReads));
+        let mut opencode = hosted(directory.path(), Arc::new(FakeReads));
+        let codex_app = Arc::get_mut(&mut codex).unwrap();
+        Arc::get_mut(codex_app.host.as_mut().unwrap())
+            .unwrap()
+            .instance_ref = "codex".into();
+        let opencode_app = Arc::get_mut(&mut opencode).unwrap();
+        Arc::get_mut(opencode_app.host.as_mut().unwrap())
+            .unwrap()
+            .instance_ref = "opencode".into();
+        opencode_app.owns_legacy_jobs = false;
+        let run = codex
+            .start_run(
+                "owned".into(),
+                "export default async function main() { await sleep(0); return 'owned'; }".into(),
+                json!({}),
+            )
+            .unwrap();
+        let legacy = codex.jobs.start("workflow", "legacy", None).unwrap();
+        codex
+            .advance(
+                legacy.id.clone(),
+                "async function main() { await sleep(0); return 'legacy'; }".into(),
+                Journal::new(),
+            )
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while codex.jobs.get(&run.id).unwrap().unwrap().state != JobState::Waiting {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for (id, owner) in [(&run.id, Some("codex")), (&legacy.id, None)] {
+            let stored = WorkflowApplication::read_job(&database, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(WorkflowApplication::job_owner(&stored), owner);
+            opencode.tick();
+            assert_eq!(opencode.jobs.get(id).unwrap().unwrap(), stored);
+        }
+        codex.tick();
+        assert_eq!(terminal(&codex, &run.id).await.result, Some(json!("owned")));
+        assert_eq!(
+            terminal(&codex, &legacy.id).await.result,
+            Some(json!("legacy"))
+        );
+    }
+
+    #[test]
     fn workflow_registry_path_is_shared_with_workflow_engine() {
         let database = Path::new("/var/lib/herder/owner.db");
         assert_eq!(
@@ -8702,6 +9273,295 @@ mod tests {
         assert_eq!(app.jobs.list().unwrap().len(), 2);
     }
 
+    #[tokio::test]
+    async fn resource_wait_persists_and_only_reads_on_notification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Fake {
+            reads: AtomicUsize,
+            receiver: Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+        }
+        impl WorkflowResourceTransport for Fake {
+            fn subscribe<'a>(
+                &'a self,
+                _: &'a str,
+                uri: &'a str,
+            ) -> ResourceFuture<'a, ResourceSubscription<'a>> {
+                Box::pin(async move {
+                    Ok(ResourceSubscription {
+                        accepted_uris: vec![uri.into()],
+                        id: "fixture".into(),
+                        notifications: self.receiver.lock().unwrap().take().unwrap(),
+                        read: Box::new(|| {
+                            Box::pin(async {
+                                let n = self.reads.fetch_add(1, Ordering::SeqCst);
+                                Ok((n > 0).then(|| json!("ready")))
+                            })
+                        }),
+                    })
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let fake = Arc::new(Fake {
+            reads: AtomicUsize::new(0),
+            receiver: Mutex::new(Some(receiver)),
+        });
+        let app = WorkflowApplication::open(&database)
+            .unwrap()
+            .with_resource_transport(fake.clone());
+        let job = app.jobs.start("workflow", "resource-test", None).unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        assert_eq!(
+            app.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        app.tick();
+        for _ in 0..100 {
+            if fake.reads.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        for _ in 0..3 {
+            app.tick();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        assert_eq!(
+            reopened.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
+        sender.send(()).unwrap();
+        for _ in 0..100 {
+            if app.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved = app.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("ready")));
+        assert_eq!(
+            saved.metadata.unwrap()["journal"]["0:wait"]["value"],
+            "ready"
+        );
+        let recovered = WorkflowApplication::open(&database).unwrap();
+        let saved = recovered.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("ready")));
+    }
+    #[tokio::test]
+    async fn resource_disconnect_reconciles_and_cancel_closes_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Fake {
+            reads: AtomicUsize,
+            streams: Mutex<std::collections::VecDeque<tokio::sync::mpsc::UnboundedReceiver<()>>>,
+        }
+        impl WorkflowResourceTransport for Fake {
+            fn subscribe<'a>(
+                &'a self,
+                _: &'a str,
+                uri: &'a str,
+            ) -> ResourceFuture<'a, ResourceSubscription<'a>> {
+                Box::pin(async move {
+                    Ok(ResourceSubscription {
+                        id: "private-id".into(),
+                        accepted_uris: vec![uri.into()],
+                        notifications: self.streams.lock().unwrap().pop_front().ok_or("offline")?,
+                        read: Box::new(|| {
+                            Box::pin(async {
+                                self.reads.fetch_add(1, Ordering::SeqCst);
+                                Ok(None)
+                            })
+                        }),
+                    })
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (first_tx, first_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (second_tx, second_rx) = tokio::sync::mpsc::unbounded_channel();
+        let fake = Arc::new(Fake {
+            reads: AtomicUsize::new(0),
+            streams: Mutex::new([first_rx, second_rx].into()),
+        });
+        let app = WorkflowApplication::open(&dir.path().join("owner.db"))
+            .unwrap()
+            .with_resource_transport(fake.clone());
+        let job = app.jobs.start("workflow", "reconnect", None).unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.tick();
+        for _ in 0..100 {
+            if fake.reads.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            app.jobs.get(&job.id).unwrap().unwrap().metadata.unwrap()["armed_waits"][0]["status"],
+            "active"
+        );
+        drop(first_tx);
+        for _ in 0..100 {
+            if app.jobs.get(&job.id).unwrap().unwrap().metadata.unwrap()["armed_waits"][0]["status"]
+                == "reconnecting"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        app.tick();
+        for _ in 0..100 {
+            if fake.reads.load(Ordering::SeqCst) == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.reads.load(Ordering::SeqCst), 2);
+        let status =
+            app.jobs.get(&job.id).unwrap().unwrap().metadata.unwrap()["armed_waits"].to_string();
+        assert!(!status.contains("private-id") && !status.contains("fixture"));
+        app.jobs.cancel(&job.id).unwrap();
+        app.tick();
+        for _ in 0..100 {
+            if second_tx.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(second_tx.is_closed());
+    }
+    #[tokio::test]
+    async fn disabled_resource_wait_returns_an_error_without_a_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&dir.path().join("owner.db")).unwrap();
+        let job = app
+            .jobs
+            .start("workflow", "disabled-resource", None)
+            .unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.tick();
+        for _ in 0..100 {
+            let saved = app.jobs.get(&job.id).unwrap().unwrap();
+            if saved.state == JobState::Failed {
+                assert_eq!(
+                    saved.metadata.unwrap()["journal"]["0:wait"]["error"],
+                    "resource waits are disabled"
+                );
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("disabled resource wait remained suspended");
+    }
+
+    #[tokio::test]
+    async fn answered_resource_position_stops_while_job_remains_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&dir.path().join("owner.db")).unwrap();
+        let job = app
+            .jobs
+            .start("workflow", "resource-position", None)
+            .unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.jobs
+            .update(&job.id, |job| {
+                assert_eq!(job.state, JobState::Waiting);
+                job.result.as_mut().unwrap()["journal"]["0:wait"] =
+                    json!({"ok":false,"error":"resource wait deadline exceeded"});
+            })
+            .unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            app.wait_resource_stopped(&job.id, "0:wait"),
+        )
+        .await
+        .unwrap();
+        app.jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["pending"][0]["key"] = json!("1:wait");
+            })
+            .unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(25),
+                app.wait_resource_stopped(&job.id, "1:wait")
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_deadline_and_status_survive_registry_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("owner.db");
+        let app = WorkflowApplication::open(&db).unwrap();
+        let job = app.jobs.start("workflow", "deadline", None).unwrap();
+        let deadline = unix_ms() + 100;
+        let source = format!(
+            "async function main() {{ try {{ await wait({{kind:'mcpResource',target:'fixture',uri:'fixture://inbox',deadlineMs:{deadline}}}); }} catch (e) {{ return 'expired'; }} }}"
+        );
+        app.advance(job.id.clone(), source, Journal::new()).await;
+        let saved = app.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(
+            saved.metadata.as_ref().unwrap()["armed_waits"][0]["deadline_ms"],
+            deadline
+        );
+        assert!(
+            !saved.metadata.as_ref().unwrap()["armed_waits"]
+                .to_string()
+                .contains("fixture")
+        );
+        drop(app);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let reopened = WorkflowApplication::open(&db).unwrap();
+        reopened.tick();
+        for _ in 0..100 {
+            if reopened.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved = reopened.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("expired")));
+        assert_eq!(
+            saved.metadata.unwrap()["journal"]["0:wait"]["error"],
+            "resource wait deadline exceeded"
+        );
+    }
+    #[tokio::test]
+    async fn resource_journal_answer_survives_restart_before_continuation() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let job = app.jobs.start("workflow", "resource-replay", None).unwrap();
+        app.advance(job.id.clone(), "async function main() { return await wait({kind:'mcpResource',target:'fixture',uri:'fixture://inbox'}); }".into(), Journal::new()).await;
+        app.jobs
+            .update(&job.id, |job| {
+                job.result.as_mut().unwrap()["journal"]["0:wait"] =
+                    json!({"ok":true,"value":"saved"});
+            })
+            .unwrap();
+        drop(app);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        reopened.tick();
+        for _ in 0..100 {
+            if reopened.jobs.get(&job.id).unwrap().unwrap().state == JobState::Completed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let saved = reopened.jobs.get(&job.id).unwrap().unwrap();
+        assert_eq!(saved.state, JobState::Completed);
+        assert_eq!(saved.result, Some(json!("saved")));
+    }
     #[tokio::test]
     async fn workflow_run_persists_waiting_sleep_state() {
         let directory = tempfile::tempdir().unwrap();

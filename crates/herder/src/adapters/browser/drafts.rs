@@ -83,6 +83,8 @@ enum Transition<'a> {
     MarkChatGptUncertain(&'a str),
     ResetBeforeClick(&'a str),
     MarkUncertain,
+    /// A ChatGPT chat moved to another Herder tab after its first send.
+    Retarget(&'a str),
     Confirm {
         remote: &'a str,
         message: &'a str,
@@ -269,6 +271,16 @@ impl Record {
                     native_reservation: None,
                     zai_attempt: None,
                     chatgpt_attempt: None,
+                    ..self
+                })
+            }
+            (Admitted, Transition::Retarget(target))
+                if provider == Provider::ChatGpt
+                    && valid_route(target)
+                    && self.target_id.is_some() =>
+            {
+                Ok(Self {
+                    target_id: Some(target.into()),
                     ..self
                 })
             }
@@ -532,6 +544,7 @@ fn save(dir: &Path, guard: &File, record: &Record) -> io::Result<()> {
     result
 }
 
+#[derive(Clone)]
 pub(super) struct DraftStore {
     root: PathBuf,
     provider: Option<Provider>,
@@ -557,6 +570,7 @@ impl DraftStore {
             .unwrap_or_else(|| home.join(DEFAULT_ROOT));
         let provider = match harness {
             "chatgpt" => Some(Provider::ChatGpt),
+            "deepseek" => Some(Provider::DeepSeek),
             "zai" => Some(Provider::Zai),
             _ => None,
         };
@@ -820,6 +834,29 @@ impl DraftStore {
         self.update(id, Transition::MarkUncertain)
     }
 
+    /// Point a confirmed ChatGPT chat at the Herder tab that now shows it, so
+    /// a later owner process attaches to it for status and sends.
+    pub(super) fn retarget(&self, id: &str, expected: &str, target_id: &str) -> io::Result<()> {
+        let (provider, dir, guard) = self.directory(false)?;
+        guard
+            .try_lock()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let record = read_record(&dir, provider, id)?;
+        if record.target_id.as_deref() != Some(expected)
+            || !record.target_binding.as_deref().is_some_and(|binding| {
+                binding == self.target_binding
+                    || self.legacy_target_binding.as_deref() == Some(binding)
+            })
+        {
+            return Err(conflict());
+        }
+        save(
+            &dir,
+            &guard,
+            &record.transition(provider, Transition::Retarget(target_id))?,
+        )
+    }
+
     pub(super) fn bind(
         &self,
         id: &str,
@@ -952,6 +989,40 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn deepseek_draft_can_be_created_and_read() {
+        let home = Home::new();
+        let store = home.store("deepseek");
+        let draft = store.create("test").unwrap();
+        assert_eq!(store.get(&draft.id).unwrap().id, draft.id);
+    }
+    #[test]
+    fn retarget_does_not_wait_for_a_contended_account_lock() {
+        let home = Home::new();
+        let store = home.store("chatgpt");
+        let id = store.create("chat").unwrap().id;
+        store.begin(&id).unwrap();
+        store.bind(&id, REMOTE, MESSAGE, "original-tab").unwrap();
+        let (_, _, guard) = store.directory(false).unwrap();
+        guard.lock().unwrap();
+        let worker = home.store("chatgpt");
+        let worker_id = id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(worker.retarget(&worker_id, "original-tab", "reopened-tab"));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_millis(250));
+        drop(guard);
+        handle.join().unwrap();
+        assert!(result.is_ok(), "retarget blocked the accepted receipt");
+        let draft = store.get(&id).unwrap();
+        assert_eq!(draft.state, DraftState::Admitted);
+        assert_eq!(draft.remote_id.as_deref(), Some(REMOTE));
+        assert_eq!(draft.first_message.as_deref(), Some(MESSAGE));
+        assert_eq!(draft.target_id.as_deref(), Some("original-tab"));
+        assert!(store.begin(&id).is_err());
     }
 
     #[test]
@@ -1097,6 +1168,13 @@ mod tests {
         );
         assert!(contender.bind(id, MESSAGE, REMOTE, "other-page").is_err());
         assert_eq!(home.disk("chatgpt", id), disk);
+        assert!(contender.retarget(id, "new-tab", "../tab").is_err());
+        contender.retarget(id, "new-tab", "reopened-tab").unwrap();
+        assert!(contender.retarget(id, "new-tab", "stale-tab").is_err());
+        let moved = store.get(id).unwrap();
+        assert_eq!(moved.state, DraftState::Admitted);
+        assert_eq!(moved.remote_id.as_deref(), Some(REMOTE));
+        assert_eq!(moved.target_id.as_deref(), Some("reopened-tab"));
     }
 
     #[test]
