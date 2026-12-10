@@ -44,6 +44,19 @@ fn input_error(
     CallToolResult::structured_error(value)
 }
 
+#[cfg(test)]
+mod model_tests {
+    use super::valid_owner_model;
+
+    #[test]
+    fn provider_qualified_model_ids_are_valid() {
+        assert!(valid_owner_model("opencodex/gpt-5.6-sol"));
+        assert!(valid_owner_model("openai:gpt-5.6-sol"));
+        assert!(!valid_owner_model("/gpt-5.6-sol"));
+        assert!(!valid_owner_model("openai/gpt 5.6"));
+    }
+}
+
 pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     authority: Arc<ScopedAuthority>,
     instance_ref: String,
@@ -57,6 +70,15 @@ pub struct ScopedCreateApplication<C, I, G, R, D, P> {
     delivery: Arc<D>,
     policy: Arc<P>,
     retain_until: String,
+}
+
+fn valid_owner_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 128
+        && model.as_bytes()[0].is_ascii_alphanumeric()
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:".contains(&b))
 }
 impl<C, I, G, R, D, P> ScopedCreateApplication<C, I, G, R, D, P> {
     pub fn with_named_cwd(mut self, cwd: Option<std::path::PathBuf>) -> Self {
@@ -337,19 +359,14 @@ where
                 output_schema: _,
             } = settings.clone();
             let settings = (settings != Default::default()).then_some(settings);
-            if model.as_deref().is_some_and(|s| {
-                owner.is_none()
-                    || s.is_empty()
-                    || s.len() > 128
-                    || !s.as_bytes()[0].is_ascii_alphanumeric()
-                    || !s
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }) {
+            if model
+                .as_deref()
+                .is_some_and(|s| owner.is_none() || !valid_owner_model(s))
+            {
                 return Some(input_error(
                     "invalid_model",
                     "model",
-                    "invalid Codex model",
+                    "invalid model",
                     "protected route model",
                     "Select the model supported by the owner binding.",
                 ));
