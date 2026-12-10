@@ -176,30 +176,35 @@ async function chatGptNative(operation, request, observeSend = null) {
   };
   const nativeActivity = entry => {
     const status = entry?.async_status;
-    if (status === 4) return 'unknown';
+    if (entry?.is_generating === true) return 'busy';
+    if (status === 4) return entry?.is_generating === false ? 'idle' : 'unknown';
     if (entry?.is_generating === true || ['running', 'pending', 'in_progress'].includes(status) ||
         (Number.isFinite(status) && status !== 0)) return 'busy';
     if (entry?.is_generating === false || status === 0 || ['idle', 'completed'].includes(status)) return 'idle';
     return 'unknown';
   };
   const activity = async (id, detail, inferIdleFromEditor = true) => {
-    if (exact(id) && document.readyState !== 'loading') {
-      const {busy, editor} = surface();
-      if (busy || (editor && inferIdleFromEditor)) return busy ? 'busy' : 'idle';
-    }
-    if (nativeActivity(detail) === 'busy') return 'busy';
+    const rendered = () => {
+      if (exact(id) && document.readyState !== 'loading') {
+        const {busy, editor} = surface();
+        if (busy || (editor && inferIdleFromEditor)) return busy ? 'busy' : 'idle';
+      }
+      return 'unknown';
+    };
+    const visibleState = rendered();
+    if (visibleState !== 'unknown') return visibleState;
+    // Read this conversation before the shared inventory. Explicit generation
+    // state is sufficient; an ambiguous numeric status alone remains unknown.
+    if (!detail) detail = await conversation(id, 1, true);
+    const afterRead = rendered();
+    if (afterRead !== 'unknown') return afterRead;
+    const state = nativeActivity(detail);
+    if (state !== 'unknown') return state;
     const rows = (await list(0, 100)).items.filter(row => row?.id === id);
     if (rows.length > 1) fail('invalid');
-    const listed = nativeActivity(rows[0]);
-    if (listed === 'busy') return 'busy';
-    if (!detail && (!rows.length || exact(id))) detail = await conversation(id, 1);
-    const state = nativeActivity(detail);
-    if (state === 'busy') return 'busy';
-    if (exact(id) && document.readyState !== 'loading') {
-      const {busy, editor} = surface();
-      if (busy || (editor && inferIdleFromEditor)) return busy ? 'busy' : 'idle';
-    }
-    return state === 'idle' ? state : listed;
+    const afterList = rendered();
+    if (afterList !== 'unknown') return afterList;
+    return nativeActivity(rows[0]);
   };
   try {
     const sameAccount = async () => {
