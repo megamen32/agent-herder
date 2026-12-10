@@ -197,7 +197,7 @@ fn callback_parent_route(
 
 use super::owner_callback_turns::ObservedTurn;
 
-fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
+fn cloud_message(harness: &str, name: &str, id: &str, turn: &ObservedTurn) -> String {
     let (outcome, detail) = match turn.status.as_str() {
         "failed" => (
             "failed",
@@ -232,7 +232,12 @@ fn cloud_message(name: &str, id: &str, turn: &ObservedTurn) -> String {
         ),
         _ => ("unknown", turn.status.clone()),
     };
-    format!("[herder callback] Codex {name} ({id}) outcome={outcome}: {detail}")
+    let harness = match harness {
+        "opencode" => "OpenCode",
+        "codex" => "Codex",
+        other => other,
+    };
+    format!("[herder callback] {harness} {name} ({id}) outcome={outcome}: {detail}")
 }
 
 #[cfg(test)]
@@ -286,7 +291,7 @@ mod callback_tests {
         let retries = ["b", "c", "e"].map(str::to_owned).into();
         let outcomes: Vec<_> = terminal_turns(&thread, &retries)
             .iter()
-            .map(|turn| cloud_message("probe", "child", turn))
+            .map(|turn| cloud_message("codex", "probe", "child", turn))
             .collect();
         assert_eq!(
             outcomes,
@@ -299,6 +304,24 @@ mod callback_tests {
                 "[herder callback] Codex probe (child) outcome=interrupted: FAILED (aborted): aborted",
                 "[herder callback] Codex probe (child) outcome=completed: completed without an assistant response",
             ]
+        );
+    }
+
+    #[test]
+    fn cloud_outcome_uses_the_child_harness_label() {
+        let turn = ObservedTurn {
+            turn_id: "turn".into(),
+            enrolled_turn: "turn".into(),
+            status: "failed".into(),
+            title: None,
+            last_assistant: None,
+            cause: None,
+            failure: Some("FAILED (unrecognized_provider): Unknown provider".into()),
+        };
+
+        assert_eq!(
+            cloud_message("opencode", "session", "child", &turn),
+            "[herder callback] OpenCode session (child) outcome=failed: FAILED (unrecognized_provider): Unknown provider"
         );
     }
 }
@@ -616,12 +639,17 @@ fn scan(
                         .and_then(|item| item.name.as_deref())
                         .or(turn.title.as_deref())
                         .unwrap_or("session");
-                    cloud_message(name, &address.native_session_id, &turn)
+                    cloud_message(&target.harness, name, &address.native_session_id, &turn)
                 } else if turn.failure.is_some() || turn.status == "retrying" {
                     format!(
                         "[Herder] Child {} {}",
                         child.0,
-                        cloud_message("session", &address.native_session_id, &turn)
+                        cloud_message(
+                            &target.harness,
+                            "session",
+                            &address.native_session_id,
+                            &turn,
+                        )
                     )
                 } else {
                     render(
