@@ -699,7 +699,10 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
-    fn read_message_snapshot(&mut self, a: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+    fn read_message_snapshot(
+        &mut self,
+        a: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
         ScopedMessageReader::read_message_snapshot(&mut *self.0.lock().map_err(|_| ())?, a)
     }
     fn read_workflow_turn(
@@ -1033,7 +1036,12 @@ impl ApplicationPort for OwnerApp {
                     .map_err(|_| ReadError("rollout unavailable".into()))?;
                     Ok((bytes, "jsonl"))
                 },
-                |address| self.interrupt.create.native_control().read_snapshot_thread(address),
+                |address| {
+                    self.interrupt
+                        .create
+                        .native_control()
+                        .read_snapshot_thread(address)
+                },
             ) {
                 return Some(result);
             }
@@ -1595,6 +1603,7 @@ fn build_owner(
             control: control.create.share_native_control(),
             reader: control.reader.clone(),
         }),
+        callback_events: None,
         adapter_available: true,
         workflow_engine: true,
         legacy_workflow_owner: opened.legacy_workflow_owner,

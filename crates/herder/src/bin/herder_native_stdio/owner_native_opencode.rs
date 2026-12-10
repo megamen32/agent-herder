@@ -522,7 +522,10 @@ fn opencode_failure(error: &serde_json::Value) -> String {
 struct MessageReader(Arc<Mutex<NativeReader>>);
 
 impl ScopedMessageReader for MessageReader {
-    fn read_message_snapshot(&mut self, target: &SessionAddress) -> Result<Option<Vec<serde_json::Value>>, ()> {
+    fn read_message_snapshot(
+        &mut self,
+        target: &SessionAddress,
+    ) -> Result<Option<Vec<serde_json::Value>>, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
         let target = target.clone();
         let messages = thread_block_on(async move {
@@ -531,8 +534,13 @@ impl ScopedMessageReader for MessageReader {
                 return Err(ReadError("session changed during message snapshot".into()));
             }
             Ok(first)
-        }).map_err(|_| ())?;
-        messages.into_iter().map(|message| serde_json::to_value(message).map_err(|_| ())).collect::<Result<Vec<_>, _>>().map(Some)
+        })
+        .map_err(|_| ())?;
+        messages
+            .into_iter()
+            .map(|message| serde_json::to_value(message).map_err(|_| ()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Some)
     }
     fn read_messages(&mut self, target: &SessionAddress) -> Result<serde_json::Value, ()> {
         let reader = self.0.lock().map_err(|_| ())?.clone();
@@ -1021,7 +1029,10 @@ impl ApplicationPort for OwnerApp {
                 &mut request
             {
                 match super::owner_reads::authorize_reference(
-                    identity, &self.policy, &self.instance, session_ref,
+                    identity,
+                    &self.policy,
+                    &self.instance,
+                    session_ref,
                 ) {
                     Ok((canonical, _, _)) => *session_ref = canonical.0,
                     Err(code) => {
@@ -1143,7 +1154,9 @@ impl ApplicationPort for OwnerApp {
                             .get_session(&address, "herder-search-metadata")
                             .await
                     })?;
-                    Ok(json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}))
+                    Ok(
+                        json!({"id":session.address.native_session_id,"title":session.title,"cwd":session.directory}),
+                    )
                 },
             ) {
                 return Some(result);
@@ -1443,6 +1456,7 @@ pub async fn build(
     Ok(BoundOwner {
         callback_mode: Some(catalog::DeliveryMode::Queue),
         callback_control: None,
+        callback_events: Some(control.control.connection().clone()),
         adapter_available: true,
         workflow_engine: true,
         legacy_workflow_owner: false,
