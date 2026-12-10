@@ -259,7 +259,7 @@ impl PageConnection {
             .map(|_| ())
     }
 
-    pub(super) async fn location(&mut self) -> Result<Value, CdpError> {
+    pub(crate) async fn location(&mut self) -> Result<Value, CdpError> {
         match self {
             Self::Direct(connection) => {
                 connection

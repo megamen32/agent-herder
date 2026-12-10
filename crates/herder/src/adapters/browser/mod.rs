@@ -53,6 +53,7 @@ pub enum BrowserActivity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
     ChatGpt,
+    DeepSeek,
     Zai,
 }
 
@@ -62,7 +63,7 @@ impl Provider {
         // and recheck the failed response and its exact input before clicking.
         match self {
             Self::ChatGpt => true,
-            Self::Zai => false,
+            Self::DeepSeek | Self::Zai => false,
         }
     }
 
@@ -73,6 +74,7 @@ impl Provider {
     fn name(self) -> &'static str {
         match self {
             Self::ChatGpt => "chatgpt",
+            Self::DeepSeek => "deepseek",
             Self::Zai => "zai",
         }
     }
@@ -80,6 +82,7 @@ impl Provider {
     fn origin(self) -> &'static str {
         match self {
             Self::ChatGpt => "https://chatgpt.com",
+            Self::DeepSeek => "https://chat.deepseek.com",
             Self::Zai => "https://chat.z.ai",
         }
     }
@@ -200,7 +203,7 @@ impl Config {
         args: impl Iterator<Item = OsString>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         const USAGE: &str =
-            "usage: herder-browser --harness chatgpt|zai --node NODE --instance INSTANCE";
+            "usage: herder-browser --harness chatgpt|deepseek|zai --node NODE --instance INSTANCE";
         let mut flags = BTreeMap::new();
         let mut args = args.map(|s| s.into_string().map_err(|_| USAGE));
         while let Some(flag) = args.next() {
@@ -215,6 +218,7 @@ impl Config {
         }
         let provider = match flags.get("--harness").map(String::as_str) {
             Some("chatgpt") => Provider::ChatGpt,
+            Some("deepseek") => Provider::DeepSeek,
             Some("zai") => Provider::Zai,
             _ => return Err(USAGE.into()),
         };

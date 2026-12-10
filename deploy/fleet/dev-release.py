@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import time
@@ -177,6 +178,10 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append", default=[])
     sub = root.add_subparsers(dest="action", required=True)
     sub.add_parser("status")
+    smoke = sub.add_parser("public-mcp-smoke", help="Read-only HTTPS smoke; never uses live credentials")
+    smoke.add_argument("--sha", required=True, help="Installed source SHA")
+    smoke.add_argument("--run-id", required=True, help="Unique label for the smoke receipt and request IDs")
+    smoke.add_argument("--public-ip", required=True, help="Current public DNS answer for agent.bezrabotnyi.com")
     build = sub.add_parser("build"); build.add_argument("--sha"); build.add_argument("--skip-build", action="store_true")
     green = sub.add_parser("green"); green.add_argument("--sha", required=True); green.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
     promote = sub.add_parser("promote"); promote.add_argument("--sha", required=True); promote.add_argument("--apply", action="store_true", default=argparse.SUPPRESS)
@@ -189,6 +194,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     args.catalog = args.catalog.expanduser().resolve(); args.state_dir = args.state_dir.expanduser().resolve()
     if args.action == "status": return status(args)
+    if args.action == "public-mcp-smoke":
+        return runpy.run_path(str(Path(__file__).with_name("public-mcp-smoke.py")))["main"](args)
     if args.action == "build": return run_command(build_command(args, full_sha(ROOT, args.sha)), "build", args.state_dir, True)
     if args.action == "green":
         if not candidate_path(args.catalog, args.sha).is_dir(): raise SystemExit(f"green candidate missing: {candidate_path(args.catalog, args.sha)}")

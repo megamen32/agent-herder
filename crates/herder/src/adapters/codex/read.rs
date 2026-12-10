@@ -377,7 +377,7 @@ impl CodexReader {
         Ok(json!({"turns":[turn]}))
     }
 
-    pub fn read_thread_with_turns(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
+    pub fn read_thread_status(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
         if self.shared_connection_closed() {
             self.reopen()?;
         }
@@ -396,11 +396,15 @@ impl CodexReader {
             }
             Err(error) => return Err(error.into()),
         };
-        let mut thread = response
+        response
             .get("thread")
             .filter(|thread| thread["id"] == thread_id)
             .cloned()
-            .ok_or_else(|| CodexReadError::InvalidThreadList("missing bound thread".into()))?;
+            .ok_or_else(|| CodexReadError::InvalidThreadList("missing bound thread".into()))
+    }
+
+    pub fn read_thread_with_turns(&mut self, thread_id: &str) -> Result<Value, CodexReadError> {
+        let mut thread = self.read_thread_status(thread_id)?;
         // The newest 100 turns with their summary items: callers read each
         // turn's final answer, and they walk turns oldest first.
         let turns = self.connection.request(
@@ -681,6 +685,30 @@ fn optional_cursor(result: &Value, name: &str) -> Result<Option<String>, CodexRe
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workflow_status_read_needs_only_thread_read() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("fake-codex");
+        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'status':{'type':'idle'}}}\n else: raise Exception(m)\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut reader = CodexReader::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable,
+                code_home: directory.path().to_owned(),
+                cwd: directory.path().to_owned(),
+                socket_path: None,
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(
+            reader.read_thread_status("child").unwrap()["status"]["type"],
+            "idle"
+        );
+    }
+
     #[test]
     fn workflow_read_reopens_exited_stdio_reader() {
         use std::os::unix::fs::PermissionsExt;

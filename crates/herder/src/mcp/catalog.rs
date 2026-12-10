@@ -97,9 +97,7 @@ fn object_input_schema(mut schema: serde_json::Value) -> serde_json::Value {
 
 pub fn coordination_is_read(name: &str, args: &serde_json::Value) -> bool {
     match name {
-        "coordination_note_get"
-        | "coordination_note_list"
-        | "human_messages" => true,
+        "coordination_note_get" | "coordination_note_list" | "human_messages" => true,
         "coordination_note" => matches!(args["action"].as_str(), Some("list" | "get")),
         "project_memory" => args["action"] == "read",
         "worker" => args["action"] == "list",
@@ -415,7 +413,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_export",
         tool: "export",
         action: Some("export"),
-        description: "Export the archived transcript or ranked excerpts for a session.",
+        description: "Export an archived session or a Claude Web project supplied by the browser boundary.",
         read_only: true,
     },
     Flat {
@@ -1554,6 +1552,8 @@ pub enum Create {
     Named {
         instance_ref: String,
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]
@@ -1683,6 +1683,7 @@ pub enum Search {
 pub enum ExportFormat {
     Common,
     Native,
+    ClaudeProject,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1694,6 +1695,8 @@ pub struct ExportOptions {
     pub inline: bool,
     #[serde(skip)]
     pub observation_only: bool,
+    pub output_dir: Option<String>,
+    pub document: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -1833,6 +1836,7 @@ pub enum Workflow {
         instance_ref: Option<String>,
         name: String,
         args: serde_json::Value,
+        limits: Option<WorkflowLimits>,
     },
     Status {
         instance_ref: Option<String>,
@@ -1854,6 +1858,12 @@ pub enum Workflow {
         delivery: String,
         args: serde_json::Value,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowLimits {
+    pub cpu_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2447,6 +2457,30 @@ mod tests {
     }
 
     #[test]
+    fn claude_project_export_is_in_the_native_tool_contract() {
+        let tool = discovery()
+            .into_iter()
+            .find(|tool| tool.name == "session_export")
+            .expect("session_export tool");
+        let arguments = json!({
+            "session_ref": "claude-web",
+            "format": "claude_project",
+            "outputDir": "/tmp/claude-export",
+            "document": {
+                "coordinator": {"id": "coordinator"},
+                "projects": []
+            }
+        });
+        assert!(
+            jsonschema::validator_for(&tool.input_schema)
+                .expect("valid tool schema")
+                .is_valid(&arguments),
+            "{:#}",
+            tool.input_schema
+        );
+    }
+
+    #[test]
     fn public_catalog_uses_flat_workflow_accounts_and_session_operations() {
         let names: std::collections::HashSet<_> = TOOL_NAMES.iter().copied().collect();
         assert!(names.contains("workflow_block_list"));
@@ -2845,7 +2879,10 @@ mod tests {
         assert!(dispatch("session_create", input.clone()).is_err());
         assert!(matches!(
             dispatch("session_create_cloud", input),
-            Ok(Dispatched { request: Request::Create(Create::Cloud { .. }), .. })
+            Ok(Dispatched {
+                request: Request::Create(Create::Cloud { .. }),
+                ..
+            })
         ));
     }
 

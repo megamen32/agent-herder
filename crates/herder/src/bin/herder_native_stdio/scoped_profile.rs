@@ -113,7 +113,7 @@ impl OwnerProfile {
 
     /// The protected profile has already selected and validated the child.
     pub fn has_ahap_runner(&self) -> bool {
-        self.ahap_script.is_some() || matches!(self.kind.as_str(), "chatgpt" | "zai")
+        self.ahap_script.is_some() || matches!(self.kind.as_str(), "chatgpt" | "deepseek" | "zai")
     }
 
     pub fn has_native_codex_binding(&self) -> bool {
@@ -150,7 +150,7 @@ fn allowed_adapter_env(kind: &str, name: &str) -> bool {
                 | "AHAP_ZCODE_TRANSPORT"
                 | "AHAP_ZCODE_CREATE_MODEL"
         ),
-        "chatgpt" | "zai" => matches!(
+        "chatgpt" | "deepseek" | "zai" => matches!(
             name,
             "AHAP_BROWSER_TRANSPORT"
                 | "AHAP_BEZBROWSER_CONFIG"
@@ -734,7 +734,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
             if owner.ahap_script.is_none()
                 && owner.ahap_base_url.is_none()
                 && owner.ahap_env.is_empty() => {}
-        "chatgpt" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
+        "chatgpt" | "deepseek" | "zai" if owner.ahap_script.is_none() => validate_native_browser(&owner)?,
         "opencode" if owner.ahap_script.is_none() && owner.ahap_base_url.is_some() => {
             trusted_executable(&owner.executable)?;
             let url = reqwest::Url::parse(owner.ahap_base_url.as_deref().ok_or_else(invalid)?)?;
@@ -757,7 +757,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
                 }
             }
         }
-        "opencode" | "codex" | "zcode" | "claude" | "chatgpt" | "zai" => {
+        "opencode" | "codex" | "zcode" | "claude" | "chatgpt" | "deepseek" | "zai" => {
             trusted_executable(&owner.executable)?;
             if !owner.ahap_script.as_ref().is_some_and(|p| p.is_absolute()) {
                 return Err(invalid().into());
@@ -791,7 +791,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
                         format!("unsupported adapter environment key {key}; use the documented keys for owner.kind, without process loader or identity overrides")).into());
                 }
             }
-            if matches!(owner.kind.as_str(), "chatgpt" | "zai") {
+            if matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai") {
                 validate_browser_binding(&owner.ahap_env)?;
             }
         }
@@ -826,7 +826,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
         return Err(invalid().into());
     }
     if owner.browser_recovery.as_ref().is_some_and(|recovery| {
-        !matches!(owner.kind.as_str(), "chatgpt" | "zai")
+        !matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai")
             || owner.ahap_script.is_some()
             || !recovery.valid_for_browser()
     }) {
@@ -987,7 +987,7 @@ fn open_profile(path: &Path) -> Result<(ScopedAuthority, Profile), Box<dyn std::
         authority = authority.with_caller_session(owner.caller_session.clone());
     }
     if let Some(owner) = &p.owner
-        && ((matches!(owner.kind.as_str(), "chatgpt" | "zai") && owner.ahap_script.is_none())
+        && ((matches!(owner.kind.as_str(), "chatgpt" | "deepseek" | "zai") && owner.ahap_script.is_none())
             || (owner.kind == "codex"
                 && owner.fresh_remote_codex_authority
                 && owner.ahap_script.is_some()))

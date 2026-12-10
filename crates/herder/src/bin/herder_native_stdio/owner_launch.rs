@@ -605,17 +605,15 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
     ) -> herder::workflows::AskObservation {
         use herder::workflows::{AskObservation, codex_ask_observation};
 
-        let result = self
-            .messages
-            .lock()
-            .map_err(|_| WorkflowReadError::ConnectionUnavailable)
-            .and_then(|mut reader| {
-                reader
-                    .read_workflow_turn(native_session_id, turn_id)
-                    .map_err(herder::workflows::workflow_read_error)
-            });
+        let Ok(mut reader) = self.messages.try_lock() else {
+            return AskObservation::default();
+        };
+        let result = reader
+            .read_workflow_turn(native_session_id, turn_id)
+            .map_err(herder::workflows::workflow_read_error);
         match result {
             Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
+            Err(WorkflowReadError::Timeout) => AskObservation::default(),
             Err(error) => AskObservation {
                 read_error: Some(error),
                 ..AskObservation::default()
@@ -1322,6 +1320,10 @@ fn build_owner(
         timeout,
     )?);
     let messages = Arc::new(Mutex::new(CodexReader::open(process.clone(), timeout)?));
+    let workflow_messages = Arc::new(Mutex::new(CodexReader::open(
+        process.clone(),
+        Duration::from_secs(2),
+    )?));
     let catalog_process = process.clone();
     let control = Arc::new(Control {
         create: Arc::new(CodexCreateControl::open(
@@ -1483,7 +1485,8 @@ fn build_owner(
             .map(|process| Arc::new(process.with_automatic_continuation(true)))
         })
         .transpose()?;
-    let workflows = Arc::new(
+    let workflow_relay = Relay::configured().map(Arc::new);
+    let workflows =
         WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
             identity: identity.clone(),
             create: create.clone(),
@@ -1495,17 +1498,22 @@ fn build_owner(
                 Some(reconciler.clone()),
             ))),
             deliver: deliver.clone(),
-            mcp: Relay::configured().map(Arc::new),
+            mcp: workflow_relay.clone(),
             callback: Some(Arc::new(CloudWorkflowCallback)),
             reader: Arc::new(CodexWorkflowReader {
-                messages: messages.clone(),
+                messages: workflow_messages,
                 control: Some(control.clone()),
             }),
             instance_ref: instance.instance_id.clone(),
             cwd: workspace.to_string_lossy().into_owned(),
             reads: std::sync::OnceLock::new(),
-        }),
-    );
+        });
+    // A compatible managed-child relay must be verified before explicit opt-in.
+    let workflows = Arc::new(match workflow_relay {
+        Some(relay) if std::env::var("HERDER_ENABLE_MANAGED_RESOURCE_WAITS").as_deref() == Ok("1") =>
+            workflows.with_resource_transport(relay),
+        _ => workflows,
+    });
     workflows.start_tick();
     let app = Arc::new(OwnerApp {
         models: super::owner_policy::models::Reader::new(
