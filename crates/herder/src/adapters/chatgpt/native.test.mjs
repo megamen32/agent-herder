@@ -5,8 +5,8 @@ import {readFile} from 'node:fs/promises';
 import {after, before, test} from 'node:test';
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE || 'playwright-core');
-const [native, composer, read, cancel, download] = await Promise.all(
-  ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
+const [native, composer, read, cancel, download, network] = await Promise.all(
+  ['native.js', 'composer.js', 'read.js', 'cancel.js', 'download.js', 'network.js'].map(file => readFile(new URL(file, import.meta.url), 'utf8'))
 );
 const origin = 'https://chatgpt.com';
 const scope = createHash('sha256').update('fixture').digest('hex');
@@ -52,7 +52,7 @@ async function fixture(t, id = null) {
   const operations = {activity: read, read, recovery: read, cancel, download};
   const call = (op, args = {}) => page.evaluate(
     '(' + native + ')(' + (operations[op] || composer) + ',' +
-    JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ')'
+    JSON.stringify({op, id, text, scope, maxBytes: 2 * 1024 * 1024, ...args}) + ',(' + network + '))'
   );
   return {page, call};
 }
@@ -734,4 +734,128 @@ test('provider rate limiting after the click never reports a definite refusal', 
   assert.equal(result.status, 429);
   assert.equal(result.reason, undefined);
   assert.equal(await page.evaluate(() => clicks), 1);
+});
+
+async function networkFixture(t, kind = 'accepted') {
+  const ctx = await fixture(t);
+  await ctx.page.evaluate(kind => {
+    const provider = window.fetch;
+    window.inventoryReads = window.historyReads = window.sitePosts = 0;
+    window.siteBody = null;
+    window.fetch = (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input.url, location.origin);
+      if (url.pathname === '/backend-api/conversations') {
+        inventoryReads++;
+        return Promise.resolve(new Response(null, {status: 429}));
+      }
+      if (/^\/backend-api\/(?:f\/)?conversation$/.test(url.pathname) && init?.method === 'POST') {
+        sitePosts++;
+        const values = kind === 'error'
+          ? [{conversation_id: 'fresh'}, {error: {message: 'private provider detail'}}]
+          : [{conversation_id: 'fresh', message: {id: 'assistant-new', author: {role: 'assistant'},
+              metadata: {parent_id: kind === 'wrong-parent' ? 'other-input' : 'input-new'},
+              status: 'in_progress', content: {content_type: 'text', parts: ['']}}}];
+        return Promise.resolve(new Response(values.map(value => 'data: ' + JSON.stringify(value) + '\n\n').join('')));
+      }
+      if (url.pathname.startsWith('/backend-api/conversation')) historyReads++;
+      return provider(input, init);
+    };
+    window.siteFetch = window.fetch;
+    document.querySelector('form').addEventListener('submit', () => {
+      if (kind === 'missing') return;
+      const body = JSON.stringify({action: 'next', parent_message_id: 'root-new', messages: [{
+        id: 'input-new', author: {role: 'user'}, content: {content_type: 'text', parts: ['same prompt']},
+      }]});
+      window.siteDone = fetch('/backend-api/f/conversation', {method: 'POST', body})
+        .then(response => response.text()).then(value => {
+          siteBody = value;
+          history.replaceState({}, '', '/c/fresh');
+        });
+    });
+  }, kind);
+  return ctx;
+}
+
+test('network first-send proof reads the original POST and confirms admission without inventory or a final', async t => {
+  const {page, call} = await networkFixture(t);
+  const ticket = 'network-first-send';
+  const before = (await call('baseline', {ticket, firstSendProof: 'network'})).value;
+  assert.deepEqual(before, []);
+  assert.equal((await call('fill', {ticket})).value, true);
+  assert.equal((await call('click', {ticket})).value, true);
+  await page.evaluate(() => siteDone);
+  const receipt = await call('receipt', {ticket, before});
+  assert.deepEqual(receipt.value, {id: 'fresh', messageId: 'input-new'});
+  assert.deepEqual(await page.evaluate(() => ({
+    inventoryReads, historyReads, sitePosts, clicks,
+    restored: fetch === siteFetch,
+    originalReadable: siteBody.includes('in_progress'),
+  })), {inventoryReads: 0, historyReads: 0, sitePosts: 1, clicks: 1, restored: true, originalReadable: true});
+  assert.equal((await call('click', {ticket})).value, false);
+  assert.equal(await page.evaluate(() => sitePosts), 1);
+  assert.doesNotMatch(JSON.stringify(receipt), /accessToken|private provider|parts|in_progress/);
+});
+
+test('missing, error-only and conflicting network evidence never authorizes another click', async t => {
+  for (const kind of ['missing', 'error', 'wrong-parent']) {
+    const {page, call} = await networkFixture(t, kind);
+    const ticket = 'network-' + kind;
+    const before = (await call('baseline', {ticket, firstSendProof: 'network'})).value;
+    assert.deepEqual(before, []);
+    assert.equal((await call('fill', {ticket})).value, true);
+    assert.equal((await call('click', {ticket})).value, true);
+    await page.evaluate(() => window.siteDone);
+    const receipt = await call('receipt', {ticket, before});
+    if (kind === 'missing') assert.deepEqual(receipt.value, {id: null, messageId: null});
+    else assert.equal(receipt.error, 'preflight');
+    assert.equal(receipt.reason, undefined, 'post-click uncertainty is not a definite refusal');
+    assert.equal((await call('click', {ticket})).value, false);
+    assert.deepEqual(await page.evaluate(() => [inventoryReads, historyReads, clicks, sitePosts]),
+      [0, 0, 1, kind === 'missing' ? 0 : 1]);
+    assert.doesNotMatch(JSON.stringify(receipt), /private provider/);
+  }
+});
+
+test('network first-send refuses attachments added after its text-only baseline', async t => {
+  const {page, call} = await networkFixture(t);
+  const ticket = 'network-no-attachment';
+  assert.deepEqual((await call('baseline', {ticket, firstSendProof: 'network'})).value, []);
+  const result = await call('fill', {ticket, attachments: [{
+    name: 'file.txt', mime_type: 'text/plain', data_base64: 'ZmlsZQ==',
+  }]});
+  assert.equal(result.value, false);
+  assert.equal(result.reason, 'chatgpt_fill_attachments_changed');
+  assert.deepEqual(await page.evaluate(() => [inputs, clicks, sitePosts, inventoryReads]), [0, 0, 0, 0]);
+});
+
+test('network receipts retain account, route and attempt binding', async t => {
+  for (const mismatch of ['scope', 'ticket', 'route']) {
+    const {page, call} = await networkFixture(t);
+    const ticket = 'network-bound-' + mismatch;
+    const before = (await call('baseline', {ticket, firstSendProof: 'network'})).value;
+    assert.equal((await call('fill', {ticket})).value, true);
+    assert.equal((await call('click', {ticket})).value, true);
+    await page.evaluate(() => window.siteDone);
+    const args = {ticket, before};
+    if (mismatch === 'scope') args.scope = 'unrelated-account';
+    if (mismatch === 'ticket') args.ticket = 'unrelated-attempt';
+    if (mismatch === 'route') await page.evaluate(() => history.replaceState({}, '', '/c/other'));
+    const receipt = await call('receipt', args);
+    assert.equal(receipt.error, mismatch === 'scope' ? 'account' : 'preflight');
+    assert.equal(receipt.reason, undefined);
+    assert.equal(receipt.value, undefined);
+    assert.equal((await call('click', {ticket})).value, false);
+    assert.deepEqual(await page.evaluate(() => [inventoryReads, historyReads, clicks, sitePosts]), [0, 0, 1, 1]);
+  }
+});
+
+test('missing observer cannot silently downgrade the selected network strategy', async t => {
+  const {page} = await networkFixture(t);
+  const result = await page.evaluate('(' + native + ')(' + composer + ',' + JSON.stringify({
+    op: 'baseline', id: null, text, scope, ticket: 'network-no-observer', firstSendProof: 'network',
+  }) + ')');
+  assert.equal(result.error, 'preflight');
+  assert.equal(result.reason, 'chatgpt_baseline_state_changed');
+  assert.equal(await page.evaluate(() => !!globalThis[Symbol.for('agent-herder.chatgpt.submission')]), false);
+  assert.deepEqual(await page.evaluate(() => [inputs, clicks, sitePosts, inventoryReads]), [0, 0, 0, 0]);
 });

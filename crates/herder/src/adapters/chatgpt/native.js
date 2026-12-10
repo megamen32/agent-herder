@@ -1,6 +1,6 @@
 // This function and its operation run inside the selected page. Only the
 // projection returned by the operation crosses the CDP boundary.
-async function chatGptNative(operation, request) {
+async function chatGptNative(operation, request, observeSend = null) {
   const origin = location.origin;
   if (origin !== 'https://chatgpt.com') return {origin, error: 'origin'};
   const options = {credentials: 'same-origin', cache: 'no-store', redirect: 'error'};
@@ -207,7 +207,7 @@ async function chatGptNative(operation, request) {
       return observed?.account?.id === account && (!userioBound || observed.user?.id === user);
     };
     const value = await operation(request, {get, list, activity, conversation, fullConversation, newestFirst, messageText, sameAccount,
-      validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, refuse, exact, surface, visible});
+      validId, validName, validMime, publicMessage, readFailedBoundary, filesOf, fail, refuse, exact, surface, visible, observeSend});
     return {origin, scope, value, ...(refusal ? {reason: refusal} : {})};
   } catch (error) {
     if (!(error instanceof ReadFailure)) throw error;
