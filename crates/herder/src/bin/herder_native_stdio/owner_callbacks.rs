@@ -21,7 +21,7 @@ use herder::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Weak,
     time::Duration,
 };
@@ -316,24 +316,83 @@ fn unchanged<K: std::hash::Hash + Eq>(
     stamp.is_some_and(|stamp| seen.get(child) == Some(stamp))
 }
 
-fn select_candidates(eligible: &[bool], cursor: &mut usize) -> HashSet<usize> {
-    let mut selected = HashSet::new();
-    if eligible.is_empty() {
-        return selected;
-    }
-    let start = *cursor % eligible.len();
-    for offset in 0..eligible.len() {
-        let index = (start + offset) % eligible.len();
-        if eligible[index] {
-            selected.insert(index);
-            if selected.len() == FULL_READ_BUDGET {
-                *cursor = (index + 1) % eligible.len();
-                return selected;
-            }
+fn select_candidates<K: Clone + Eq + std::hash::Hash>(
+    rows: &[(K, bool, bool)],
+    pending: &mut VecDeque<K>,
+) -> HashSet<K> {
+    let eligible: HashSet<_> = rows
+        .iter()
+        .filter(|(_, changed, controlled)| *changed && *controlled)
+        .map(|(key, _, _)| key.clone())
+        .collect();
+    pending.retain(|key| eligible.contains(key));
+    let mut queued: HashSet<_> = pending.iter().cloned().collect();
+    for (key, changed, controlled) in rows {
+        if *changed && *controlled && queued.insert(key.clone()) {
+            pending.push_back(key.clone());
         }
     }
-    *cursor = start;
+    let mut selected: HashSet<_> = rows
+        .iter()
+        .filter(|(_, _, controlled)| !*controlled)
+        .map(|(key, _, _)| key.clone())
+        .collect();
+    for _ in 0..FULL_READ_BUDGET {
+        let Some(key) = pending.pop_front() else {
+            break;
+        };
+        selected.insert(key);
+    }
     selected
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct RegistrationKey {
+    db: std::path::PathBuf,
+    generation: String,
+    principal: String,
+    reference: String,
+    native: String,
+    parent: DeliveryPeer,
+    completion: Option<(String, Option<String>)>,
+}
+
+fn registration_key(
+    db: &std::path::Path,
+    generation: &str,
+    principal: &str,
+    child: &TrackedChild,
+) -> RegistrationKey {
+    RegistrationKey {
+        db: db.to_path_buf(),
+        generation: generation.to_owned(),
+        principal: principal.to_owned(),
+        reference: child.reference.clone(),
+        native: child.target.native_session_id.clone(),
+        parent: child.parent.clone(),
+        completion: child
+            .completion
+            .as_ref()
+            .map(|c| (c.turn_id.clone(), c.name.clone())),
+    }
+}
+
+fn scan_work<A, T>(
+    selected: bool,
+    controlled: bool,
+    authorize: impl FnOnce() -> Option<A>,
+    running: impl FnOnce(&A) -> bool,
+    read: impl FnOnce(&A) -> T,
+) -> Option<(A, T)> {
+    if !selected {
+        return None;
+    }
+    let address = authorize()?;
+    if controlled && running(&address) {
+        return None;
+    }
+    let result = read(&address);
+    Some((address, result))
 }
 
 /// Terminal turns become outbox rows here. Only children with a parent are
@@ -341,8 +400,8 @@ fn select_candidates(eligible: &[bool], cursor: &mut usize) -> HashSet<usize> {
 /// sends what this scan accepted.
 fn scan(
     bindings: &[BoundOwner],
-    seen: &mut HashMap<(std::path::PathBuf, String, String, String, String), i64>,
-    cursor: &mut usize,
+    seen: &mut HashMap<RegistrationKey, i64>,
+    pending: &mut VecDeque<RegistrationKey>,
 ) -> (usize, usize) {
     let groups: Vec<_> = bindings
         .iter()
@@ -372,20 +431,20 @@ fn scan(
         .iter()
         .flat_map(|(binding, children, stamps)| {
             children.iter().map(move |child| {
-                let key = (
-                    binding.policy.db.clone(),
-                    binding.policy.generation.clone(),
-                    binding.policy.principal.0.clone(),
-                    child.reference.clone(),
-                    child.target.native_session_id.clone(),
+                let key = registration_key(
+                    &binding.policy.db,
+                    &binding.policy.generation,
+                    &binding.policy.principal.0,
+                    child,
                 );
-                !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id))
+                let changed =
+                    !unchanged(seen_ref, &key, stamps.get(&child.target.native_session_id));
+                (key, changed, binding.callback_control.is_some())
             })
         })
         .collect();
-    let selected = select_candidates(&eligible, cursor);
+    let mut selected = select_candidates(&eligible, pending);
     let mut full_reads = 0usize;
-    let mut index = 0usize;
     for (child_owner, children, stamps) in groups {
         let policy = &child_owner.policy;
         let Ok(authority) = ScopedAuthority::new(
@@ -393,7 +452,6 @@ fn scan(
             policy.gate.clone(),
             policy.generation.clone(),
         ) else {
-            index += children.len();
             continue;
         };
         let prefix = completion::callback_message_prefix();
@@ -406,53 +464,55 @@ fn scan(
                     .map(|callback| (child.reference.clone(), callback.turn_id.clone()))
             })
             .collect();
-        for TrackedChild {
-            reference,
-            parent,
-            target,
-            completion,
-        } in children
-        {
-            let selected_child = selected.contains(&index);
-            index += 1;
-            if !selected_child {
-                continue;
-            }
+        for tracked_child in children {
+            let key = registration_key(
+                &policy.db,
+                &policy.generation,
+                &policy.principal.0,
+                &tracked_child,
+            );
+            let selected_child = if child_owner.callback_control.is_some() {
+                selected.remove(&key)
+            } else {
+                true
+            };
+            let TrackedChild {
+                reference,
+                parent,
+                target,
+                completion,
+            } = tracked_child;
             if cyclic(&target, &edges[&policy.principal.0]) {
                 continue;
             }
-            let Ok((child, address, _)) = authorize_reference(
-                &child_owner.identity,
-                policy,
-                &child_owner.instance,
-                &reference,
+            let controlled = child_owner.callback_control.is_some();
+            let Some(((child, address), Ok(turns))) = scan_work(
+                selected_child,
+                controlled,
+                || {
+                    authorize_reference(
+                        &child_owner.identity,
+                        policy,
+                        &child_owner.instance,
+                        &reference,
+                    )
+                    .ok()
+                    .map(|(child, address, _)| (child, address))
+                },
+                |(_, address)| child_owner.callback_running(address),
+                |(child, address)| {
+                    full_reads += 1;
+                    if controlled {
+                        if let Some(stamp) = stamps
+                            .get(&target.native_session_id)
+                            .filter(|_| address.native_session_id == target.native_session_id)
+                        {
+                            seen.insert(key, *stamp);
+                        }
+                    }
+                    child_owner.callback_turns(address, child)
+                },
             ) else {
-                continue;
-            };
-            full_reads += 1;
-            if child_owner.callback_control.is_some() {
-                // A running turn changed the index too; its owner process knows.
-                if child_owner.callback_running(&address) {
-                    continue;
-                }
-                if let Some(stamp) = stamps
-                    .get(&target.native_session_id)
-                    .filter(|_| address.native_session_id == target.native_session_id)
-                {
-                    // Taken before the full read: a change during it counts again.
-                    seen.insert(
-                        (
-                            policy.db.clone(),
-                            policy.generation.clone(),
-                            policy.principal.0.clone(),
-                            reference.clone(),
-                            target.native_session_id.clone(),
-                        ),
-                        *stamp,
-                    );
-                }
-            }
-            let Ok(turns) = child_owner.callback_turns(&address, &child) else {
                 continue;
             };
             // A claude.ai parent is addressed by its own sender. Every other
@@ -837,7 +897,7 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
         }
     });
     let scan_bindings = bindings.clone();
-    let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), 0usize)));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new((HashMap::new(), VecDeque::new())));
     let mut tick = 0u32;
     tokio::spawn(async move {
         loop {
@@ -891,24 +951,253 @@ pub(super) fn start(bindings: Weak<Vec<BoundOwner>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    fn exercise_scan(
+        rows: &[(&str, bool, bool)],
+        pending: &mut VecDeque<String>,
+    ) -> (Vec<String>, usize, usize, usize) {
+        let selected = select_candidates(
+            &rows
+                .iter()
+                .map(|(key, eligible, controlled)| ((*key).to_string(), *eligible, *controlled))
+                .collect::<Vec<_>>(),
+            pending,
+        );
+        let auth = Cell::new(0);
+        let control = Cell::new(0);
+        let reads = Cell::new(0);
+        let mut handled = Vec::new();
+        for (key, _, controlled) in rows.iter() {
+            if scan_work(
+                selected.contains(*key),
+                *controlled,
+                || {
+                    auth.set(auth.get() + 1);
+                    Some(())
+                },
+                |_| {
+                    control.set(control.get() + 1);
+                    false
+                },
+                |_| {
+                    reads.set(reads.get() + 1);
+                },
+            )
+            .is_some()
+            {
+                handled.push((*key).to_string());
+            }
+        }
+        (handled, auth.get(), control.get(), reads.get())
+    }
+
+    #[test]
+    fn scan_work_counts_authorization_control_and_reads() {
+        let mut cursor = VecDeque::new();
+        let rows = [
+            ("unchanged", false, true),
+            ("changed", true, true),
+            ("unknown", true, true),
+        ];
+        assert_eq!(
+            exercise_scan(&rows, &mut cursor),
+            (vec!["changed".into(), "unknown".into()], 2, 2, 2)
+        );
+    }
+    #[test]
+    fn controlled_scan_bounds_actual_work_and_eventually_visits_every_row() {
+        let names: Vec<_> = (0..21).map(|i| i.to_string()).collect();
+        let rows: Vec<_> = names
+            .iter()
+            .map(|name| (name.as_str(), true, true))
+            .collect();
+        let mut pending = VecDeque::new();
+        let mut visited = HashSet::new();
+        for _ in 0..3 {
+            let (handled, auth, control, reads) = exercise_scan(&rows, &mut pending);
+            assert!(
+                auth <= FULL_READ_BUDGET
+                    && control <= FULL_READ_BUDGET
+                    && reads <= FULL_READ_BUDGET
+            );
+            visited.extend(handled);
+        }
+        assert_eq!(visited.len(), rows.len());
+    }
+
+    #[test]
+    fn registration_keys_distinguish_same_child_parent_and_completion() {
+        let parent = DeliveryPeer {
+            host_id: "host".into(),
+            harness: "codex".into(),
+            native_session_id: "parent-a".into(),
+        };
+        let mut row = TrackedChild {
+            reference: "ref".into(),
+            target: DeliveryPeer {
+                native_session_id: "native".into(),
+                ..parent.clone()
+            },
+            parent: parent.clone(),
+            completion: None,
+        };
+        let key = |row: &TrackedChild| {
+            registration_key(std::path::Path::new("db"), "generation", "owner", row)
+        };
+        let base = key(&row);
+        row.parent.native_session_id = "parent-b".into();
+        let other = key(&row);
+        row.parent = parent.clone();
+        row.completion = Some(CloudCompletion {
+            sender: parent,
+            turn_id: "turn".into(),
+            name: None,
+        });
+        let explicit = key(&row);
+        let seen = HashMap::from([(base.clone(), 7)]);
+        assert!(unchanged(&seen, &base, Some(&7)));
+        assert!(!unchanged(&seen, &other, Some(&7)));
+        assert!(!unchanged(&seen, &explicit, Some(&7)));
+        let selected = select_candidates(
+            &[(other, true, true), (explicit, true, true)],
+            &mut VecDeque::new(),
+        );
+        assert_eq!(selected.len(), 2);
+    }
+
+    #[test]
+    fn running_or_unauthorized_work_never_counts_as_a_full_read() {
+        let reads = Cell::new(0);
+        assert!(
+            scan_work::<(), ()>(
+                true,
+                true,
+                || None,
+                |_| false,
+                |_| reads.set(reads.get() + 1)
+            )
+            .is_none()
+        );
+        assert!(
+            scan_work(
+                true,
+                true,
+                || Some(()),
+                |_| true,
+                |_| reads.set(reads.get() + 1)
+            )
+            .is_none()
+        );
+        assert_eq!(reads.get(), 0);
+    }
+    #[test]
+    fn pending_queue_drops_removed_rows_and_moves_failed_rows_behind_waiters() {
+        let rows: Vec<_> = (0..20).map(|i| (i, true, true)).collect();
+        let mut pending = VecDeque::new();
+        let first = select_candidates(&rows, &mut pending);
+        assert!(first.contains(&0));
+        // Simulate denied, invalid and cyclic rows: none completes a read.
+        for id in first {
+            let _ = scan_work::<(), ()>(
+                true,
+                true,
+                || if id % 2 == 0 { None } else { Some(()) },
+                |_| true,
+                |_| (),
+            );
+        }
+        let next: Vec<_> = rows.into_iter().filter(|(id, _, _)| *id != 8).collect();
+        let second = select_candidates(&next, &mut pending);
+        assert!(!second.contains(&8));
+        assert!(second.contains(&9));
+        assert!(!second.contains(&0));
+    }
+
+    #[test]
+    fn uncontrolled_adapters_do_not_share_the_controlled_budget() {
+        let mut cursor = VecDeque::new();
+        let rows = vec![("uncontrolled", true, false); 16];
+        let (_, auth, control, reads) = exercise_scan(&rows, &mut cursor);
+        assert_eq!((auth, control, reads), (16, 0, 16));
+    }
+
+    #[test]
+    fn pending_registration_survives_reorder_and_new_arrivals() {
+        let mut cursor = VecDeque::new();
+        let first = [
+            ("a", true, true),
+            ("b", true, true),
+            ("c", true, true),
+            ("d", true, true),
+            ("e", true, true),
+            ("f", true, true),
+            ("g", true, true),
+            ("h", true, true),
+            ("pending", true, true),
+            ("i", true, true),
+            ("j", true, true),
+            ("k", true, true),
+            ("l", true, true),
+            ("m", true, true),
+            ("n", true, true),
+            ("o", true, true),
+        ];
+        assert!(
+            !exercise_scan(&first, &mut cursor)
+                .0
+                .contains(&"pending".into())
+        );
+        let second = [
+            ("pending", true, true),
+            ("i", true, true),
+            ("j", true, true),
+            ("k", true, true),
+            ("l", true, true),
+            ("m", true, true),
+            ("n", true, true),
+            ("o", true, true),
+            ("new1", true, true),
+            ("new2", true, true),
+            ("new3", true, true),
+            ("new4", true, true),
+            ("new5", true, true),
+            ("new6", true, true),
+            ("new7", true, true),
+            ("new8", true, true),
+        ];
+        assert!(
+            exercise_scan(&second, &mut cursor)
+                .0
+                .contains(&"pending".into())
+        );
+    }
     #[test]
     fn planner_skips_unchanged_before_authorization_or_control() {
-        let mut cursor = 0;
+        let mut cursor = VecDeque::new();
         let seen = HashMap::from([(String::from("native"), 7)]);
-        let eligible = [!unchanged(&seen, &String::from("native"), Some(&7))];
+        let eligible = [(
+            "native",
+            !unchanged(&seen, &String::from("native"), Some(&7)),
+            true,
+        )];
         assert!(select_candidates(&eligible, &mut cursor).is_empty());
     }
 
     #[test]
     fn planner_bounds_changed_and_unknown_work() {
-        let mut cursor = 0;
+        let mut cursor = VecDeque::new();
         let seen = HashMap::from([(String::from("native"), 7)]);
         let eligible: Vec<_> = (0..32)
             .map(|i| {
-                !unchanged(
-                    &seen,
-                    &String::from("native"),
-                    if i % 2 == 0 { Some(&8) } else { None },
+                (
+                    i,
+                    !unchanged(
+                        &seen,
+                        &String::from("native"),
+                        if i % 2 == 0 { Some(&8) } else { None },
+                    ),
+                    true,
                 )
             })
             .collect();
@@ -920,10 +1209,11 @@ mod tests {
 
     #[test]
     fn planner_rotates_until_every_candidate_is_selected() {
-        let mut cursor = 0;
+        let mut cursor = VecDeque::new();
         let mut selected = HashSet::new();
+        let rows: Vec<_> = (0..32).map(|i| (i, true, true)).collect();
         for _ in 0..5 {
-            selected.extend(select_candidates(&[true; 32], &mut cursor));
+            selected.extend(select_candidates(&rows, &mut cursor));
         }
         assert_eq!(selected.len(), 32);
     }
