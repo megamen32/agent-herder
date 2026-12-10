@@ -804,6 +804,14 @@ fn send_callback(
 ) -> Result<Option<Value>, ParentSinkError> {
     if let Some(session) = cloud_wait_session(&item.parent.0) {
         let sender = herder::application::browser_chat_parent::CloudCallbackSender::default();
+        if item.payload["kind"] == "explicit_cloud_delivery" {
+            let message = item.payload["message"]
+                .as_str()
+                .ok_or(ParentSinkError::unknown("invalid_callback"))?;
+            return sender
+                .send_explicit(session, message, &item.request_key)
+                .map(Some);
+        }
         return ClaudeWebParent {
             session_id: session,
             sender: &sender,

@@ -119,7 +119,7 @@ pub fn cloud_wait_session(reference: &str) -> Option<&str> {
         .filter(|session| valid_session(session))
 }
 
-fn valid_session(session: &str) -> bool {
+pub fn valid_session(session: &str) -> bool {
     session
         .strip_prefix("session_")
         .or_else(|| session.strip_prefix("cse_"))
@@ -413,6 +413,14 @@ mod tests {
             send("cmsg_01fake").unwrap_err().code,
             "invalid_cloud_session"
         );
+    }
+
+    #[test]
+    fn explicit_target_validation_accepts_only_supported_cloud_ids() {
+        assert!(valid_session("session_0163HBuECxj9a9oqnEhpxMyH"));
+        assert!(valid_session("cse_01AbC"));
+        assert!(!valid_session("session_bad-target"));
+        assert!(!valid_session("other_01AbC"));
     }
 
     #[test]

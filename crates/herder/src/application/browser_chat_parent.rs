@@ -37,7 +37,9 @@
 //! dedicated tab state. It only inspects that tab: delivery still uses the
 //! inactive tab Herder created and remembered. `"*"` is the final fallback.
 //! Without a match or `"*"`, delivery fails instead of reaching another chat.
-use super::claude_web_parent::{ClaudeCliCloudSessionSender, CloudSessionSender};
+use super::claude_web_parent::{
+    ClaudeCliCloudSessionSender, ClaudeWebParent, CloudSessionSender,
+};
 use super::completion::ParentSinkError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1091,6 +1093,32 @@ impl CloudSessionSender for CloudCallbackSender {
     }
 }
 
+impl CloudCallbackSender {
+    /// Explicit user delivery prefers the noninteractive CLI. The browser is
+    /// only a fallback for an exact configured session, never a wildcard.
+    pub fn send_explicit(
+        &self,
+        session: &str,
+        message: &str,
+        input_id: &str,
+    ) -> Result<Value, ParentSinkError> {
+        match (ClaudeWebParent {
+            session_id: session,
+            sender: &self.cli,
+        })
+        .send_message(message, input_id)
+        {
+            Err(error) if error.code == "cloud_session_not_found" => match &self.browser {
+                Some(browser) if browser.routes.contains_key(session) => {
+                    browser.send_message(session, message, input_id)
+                }
+                _ => Err(error),
+            },
+            result => result,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1105,6 +1133,41 @@ mod tests {
             composer: ComposerTarget::Project,
             composer_label: Some("Write your prompt to Claude".into()),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_delivery_uses_cli_and_preserves_not_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let script =
+            std::env::temp_dir().join(format!("herder-explicit-cloud-{}", std::process::id()));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$3\" = \"session_missing\" ]; then printf '%s' '{\"ok\":false,\"session_id\":\"session_missing\",\"error\":\"Request not allowed\"}'; exit 1; fi\nprintf '%s' '{\"ok\":true,\"session_id\":\"session_target\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sender = CloudCallbackSender {
+            browser: None,
+            cli: ClaudeCliCloudSessionSender {
+                executable: script.to_string_lossy().into_owned(),
+                config_dir: std::env::temp_dir(),
+            },
+        };
+        assert_eq!(
+            sender
+                .send_explicit("session_target", "hello", "key")
+                .unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            sender
+                .send_explicit("session_missing", "hello", "key")
+                .unwrap_err()
+                .code,
+            "cloud_session_not_found"
+        );
+        std::fs::remove_file(script).unwrap();
     }
 
     #[test]
