@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 import sys
 sys.path.insert(0, str(ROOT / "deploy/fleet"))
 from resource_lease import ResourceLease
+import main_guard
 
 DEFAULT_PUBLIC_ORIGIN = "https://agent.bezrabotnyi.com"
 DEFAULT_OWNER_PROFILES = [
@@ -230,8 +231,6 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
             catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
         )
     else:
-        if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", args.previous_sha, args.sha], check=False).returncode:
-            raise ValueError("candidate_does_not_descend")
         public_origin = args.public_origin
         if public_origin is None and current.get("runtime") == "rust-http":
             if old_dropin is None or not isinstance(current.get("binary"), str):
@@ -294,7 +293,8 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
                     raise ValueError("rust_runtime_generation_changed")
                 result = {"state": "completed", "runtime": "rust-http", "sha": args.sha,
                           "pid": generation[0], "invocation": generation[1], "mcpReady": True,
-                          "binary_sha256": manifest["binary_sha256"], "backup": str(backup)}
+                           "binary_sha256": manifest["binary_sha256"], "backup": str(backup),
+                           "lease_client": {"sha": lease.client_sha, "path": lease.bridge, "sha256": lease.digest}}
                 (catalog / "ci-receipts").mkdir(exist_ok=True)
                 write_atomic(catalog / "ci-receipts" / f"{args.sha}.rust.json",
                              (json.dumps(result, indent=2, sort_keys=True) + "\n").encode())
@@ -329,7 +329,6 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--resource-bridge", required=True)
     parser.add_argument("--resource", default="agent-herder.service")
     parser.add_argument("--fleet-dir", type=Path, required=True)
     parser.add_argument("--unit", default="agent-herder.service")
@@ -340,6 +339,9 @@ def main() -> int:
     parser.add_argument("--auth-config", type=Path,
                         help="auth configuration file passed to herder-http; {\"mode\":\"none\"} keeps the built-in OAuth door off")
     parser.add_argument("--restart-cmd")
+    parser.add_argument("--lease-client", type=Path, required=True)
+    parser.add_argument("--lease-client-sha", required=True)
+    parser.add_argument("--lease-client-sha256", required=True)
     parser.add_argument("--trusted-owner-profile", dest="owner_profiles", action="append")
     parser.add_argument("--web-root", type=Path, default=ROOT / "dist/web-static")
     parser.add_argument("--rollback", action="store_true")
@@ -352,7 +354,16 @@ def main() -> int:
     if not args.apply:
         print(json.dumps({"state": "planned", "runtime": "rust-http", "sha": args.sha, "previous_sha": args.previous_sha}))
         return 0
-    with ResourceLease(args.resource, args.resource_bridge) as lease:
+    catalog = args.fleet_dir.expanduser().resolve(strict=True)
+    if not re.fullmatch(r"[a-f0-9]{40}", args.lease_client_sha):
+        raise ValueError("lease_client_revision_invalid")
+    if not re.fullmatch(r"[a-f0-9]{64}", args.lease_client_sha256):
+        raise ValueError("lease_client_digest_invalid")
+    if not args.rollback:
+        main_guard.check_deployable(["git", "-C", str(ROOT)], args.previous_sha, args.sha)
+    binary = str(args.lease_client.expanduser().resolve(strict=True))
+    with ResourceLease(args.resource, binary, digest=args.lease_client_sha256) as lease:
+        lease.client_sha = args.lease_client_sha
         result = apply(args, lease)
         result["resourceLease"] = lease.evidence
         print(json.dumps(result, sort_keys=True))
