@@ -515,11 +515,11 @@ mod tests {
         let registry = JobRegistry::open(&path).unwrap();
         assert_eq!(
             registry.get(&job.id).unwrap().unwrap().state,
-            JobState::Cancelled
+            JobState::Cancelling
         );
         assert_eq!(
             registry.resume_interrupted(&job.id).unwrap().unwrap().state,
-            JobState::Cancelled
+            JobState::Cancelling
         );
     }
 

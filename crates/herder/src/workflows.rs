@@ -2849,10 +2849,10 @@ impl WorkflowApplication {
                     }
                     if let Some((created, _)) = session_ref_from_create_content(&content) {
                         session = Some(created);
-                    } else if !create_effect_is_none(&content) {
-                        reconciled = false;
-                        continue;
                     } else {
+                        // This is a replay of an admitted create; its immediate error cannot
+                        // prove that the original attempt had no effect.
+                        reconciled = false;
                         continue;
                     }
                 }
@@ -2863,8 +2863,9 @@ impl WorkflowApplication {
                     let metadata = job.metadata.get_or_insert_with(|| json!({}));
                     if !metadata["events"].is_array() { metadata["events"] = json!([]); }
                     let events = metadata["events"].as_array_mut().expect("events is an array");
-                    if let Some(event) = events.iter().find(|event| event["kind"] == "cancel" && event["key"] == key) {
-                        if event["outcome"] != "started" { return; }
+                    if let Some(event) = events.iter_mut().find(|event| event["kind"] == "cancel" && event["key"] == key) {
+                        if event["outcome"] == "confirmed" { return; }
+                        event["outcome"] = json!("started");
                     } else {
                         events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
                     }
@@ -2903,6 +2904,9 @@ impl WorkflowApplication {
                     Some(_) => "failed".to_owned(),
                     None => "unavailable".to_owned(),
                 };
+                if outcome != "confirmed" {
+                    reconciled = false;
+                }
                 let _ = application.jobs.update(&id, |job| {
                     if let Some(events) = job
                         .metadata
@@ -7485,6 +7489,20 @@ mod tests {
         );
     }
 
+    async fn wait_for_cancel_attempt(application: &WorkflowApplication, id: &str) {
+        let claim = format!("cancel:{id}");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if !application.inflight.lock().unwrap().contains_key(&claim) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn run_args_and_trigger_events_reach_main() {
         let directory = tempfile::tempdir().unwrap();
@@ -8407,6 +8425,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_retries_unavailable_stop_with_the_same_request_key() {
+        struct Stops {
+            attempts: AtomicUsize,
+            keys: Arc<Mutex<Vec<String>>>,
+        }
+        impl ApplicationPort for Stops {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let catalog::Request::Stop(catalog::Stop::Stop { request_key, .. }) = request
+                    else {
+                        return None;
+                    };
+                    self.keys.lock().unwrap().push(request_key);
+                    (self.attempts.fetch_add(1, Ordering::SeqCst) > 0)
+                        .then(|| CallToolResult::structured(json!({"outcome":"confirmed"})))
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let port: Arc<dyn ApplicationPort> = Arc::new(Stops {
+            attempts: AtomicUsize::new(0),
+            keys: keys.clone(),
+        });
+        let application = hosted(directory.path(), port.clone());
+        application.attach_reads(port);
+        let job = application
+            .jobs
+            .start("workflow", "retry-stop", None)
+            .unwrap();
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Cancelling;
+            job.result = Some(json!({"pending":[{"key":"0:agent.ask"}], "dispatch":{"0:agent.ask":{"session_ref":"session:child"}}, "journal":{}}));
+        }).unwrap();
+
+        application.tick();
+        wait_for_cancel_attempt(&application, &job.id).await;
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        application.tick();
+        assert_eq!(
+            terminal(&application, &job.id).await.state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            *keys.lock().unwrap(),
+            vec![
+                format!("wf-cancel:{}:0:agent.ask", job.id),
+                format!("wf-cancel:{}:0:agent.ask", job.id),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn cancellation_waits_for_admitted_child_create() {
         let directory = tempfile::tempdir().unwrap();
         let stops = Arc::new(AtomicUsize::new(0));
@@ -8544,6 +8622,92 @@ mod tests {
             JobState::Cancelling
         );
 
+        application.tick();
+        assert_eq!(
+            terminal(&application, &job.id).await.state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            *stops.lock().unwrap(),
+            vec![format!("wf-cancel:{}:0:agent.ask", job.id)]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_does_not_treat_retry_effect_none_as_create_absence() {
+        struct CreateThenStop {
+            creates: AtomicUsize,
+            stops: Arc<Mutex<Vec<String>>>,
+        }
+        impl ApplicationPort for CreateThenStop {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    match request {
+                        catalog::Request::Create(catalog::Create::Named { .. }) => {
+                            Some(if self.creates.fetch_add(1, Ordering::SeqCst) == 0 {
+                                CallToolResult::structured_error(
+                                    json!({"code":"unsupported_model","effect":"none"}),
+                                )
+                            } else {
+                                CallToolResult::structured(
+                                    json!({"state":"created","session_ref":"session:recovered"}),
+                                )
+                            })
+                        }
+                        catalog::Request::Stop(catalog::Stop::Stop { request_key, .. }) => {
+                            self.stops.lock().unwrap().push(request_key);
+                            Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                        }
+                        _ => None,
+                    }
+                })
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let stops = Arc::new(Mutex::new(Vec::new()));
+        let port: Arc<dyn ApplicationPort> = Arc::new(CreateThenStop {
+            creates: AtomicUsize::new(0),
+            stops: stops.clone(),
+        });
+        let application = hosted(directory.path(), port.clone());
+        let job = application
+            .jobs
+            .start("workflow", "retry-none", None)
+            .unwrap();
+        let create = catalog::Create::Named {
+            instance_ref: "test-instance".into(),
+            name: format!("wf_{}_0_agent_ask", job.id),
+            title: Some("child".into()),
+            cwd: directory.path().to_string_lossy().into_owned(),
+            model: Some("stale-model".into()),
+            reasoning_effort: None,
+            service_tier: None,
+        };
+        application
+            .jobs
+            .update(&job.id, |job| {
+                job.state = JobState::Cancelling;
+                job.result = Some(json!({
+                    "pending":[{"key":"0:agent.ask"}],
+                    "dispatch":{"0:agent.ask":{"create_request":create,"remote":false}},
+                    "journal":{}
+                }));
+            })
+            .unwrap();
+        application.attach_reads(port);
+
+        application.tick();
+        wait_for_cancel_attempt(&application, &job.id).await;
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        assert!(stops.lock().unwrap().is_empty());
         application.tick();
         assert_eq!(
             terminal(&application, &job.id).await.state,
