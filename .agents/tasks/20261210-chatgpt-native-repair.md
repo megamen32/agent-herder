@@ -64,3 +64,16 @@ Run artifacts: /home/roomhacker/.cache/herder-chatgpt-fix-20261210/. Each AHAP o
 - nginx100 stream config /etc/nginx/stream.d/server100-direct443.conf forwards normal SNI to127.0.0.1:8444. Its t.gptadmin vhost proxies the existing bezbrowser-node route to FRP127.0.0.1:8079.
 - nginx44 already runs in portable-nginx-runtime with host networking, config /var/lib/portable-nginx/current/nginx.conf. Existing lane192.168.2.5:18444 forwards to127.0.0.1:18445; the latter expects PROXY protocol and terminates TLS. The stream currently allows HAOS192.168.2.101 only. Ports80/443 belong to Xray.
 - A direct new-domain SNI route to nginx44 is feasible using that separate lane, with compatible PROXY forwarding, router allow entry, domain/certificate and bezbrowser Host/publicUrl configuration. Existing daemon44 listens127.0.0.1:17865 and supports /mcp + /bridge. This is a proposal only; no migration/deploy/DNS/TLS/bootstrap changes.
+
+
+## User priority change: central Bezbrowser fleet first
+
+The user clarified that Bezbrowser itself must first be configured at one address, updated across the fleet, and released with automatic updating. Finish Herder afterwards. Deployment authorization now covers Bezbrowser and its required ingress; Herder still must not be merged or deployed.
+
+Herder is parked with all task work preserved:
+- Root integrated original attachment32367021 as7cb1464d and callback core1f31d7dc as8a06d31b. This combined branch is NOT a verified final candidate.
+- Task3 correction74f8f65c7fc3a15de563fece72c7c5c473b992cf is pushed on fix/chatgpt-attachments, clean. Root still must cherry-pick only74f8 over its adopted baseline, preserve bounded reason errors and text-only network strategy. Node targeted8/8 then4/4 passed; four Rust upload/digest cases remain unverified after cold compile timeout600s. No live attachment acceptance.
+- Task4 finalae849b571f247983166e1a49b5da71c7e50ff214 is pushed on fix/chatgpt-parent-callback-20261210, clean. Root still must cherry-pickae849 over core1f31. Four Rust unit checks passed. Actual owner fixture proved correct terminal text/outbox/parent attribution, then exposed loss of full chatgpt:: native parent ID during alias normalization. Final exact-ID correction is committed but not rebuilt/tested. Existing callback excerpt limit600 characters is unchanged.
+- Warm Task4 worktree /home/roomhacker/herder-worktrees/chatgpt-parent-callback-20261210 is handed to root with no running owned tests/builds. Actual Cargo build-dir /srv/storage/cargo-builds/6e/ef67b1ee482203 can be reused by creating Task5 branch in place after resumption.
+- Task5 remains unimplemented. Use ScopedMessageReader workflow observation boundary and AHAP NativeTurnReader with native_message_id_from_receipt. Echo exact encoded workflow receipt, observe decoded native input ID; never satisfy a requested turn from later unrelated user text.
+- Latest Mac recon: daemon0.4.2, actual maha worker manifest0.3.2 and pro1000.4.0. Persisted ws://127.0.0.1:17865/bridge, browser IDs and per-daemon key comparison match. Chrome has no TCP connection to17865; no evidence supports an alternate daemon destination. Saved state cannot establish in-memory worker lastError.
