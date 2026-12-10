@@ -346,7 +346,12 @@ impl<S: CloudSessionSender> ParentSink for ClaudeWebParent<'_, S> {
         let message = item.payload["message"]
             .as_str()
             .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-        self.send_message(message, &item.request_key).map(Some)
+        let message = if message.starts_with("[herder callback]") {
+            message.to_owned()
+        } else {
+            format!("[herder callback] {message}")
+        };
+        self.send_message(&message, &item.request_key).map(Some)
     }
 }
 
@@ -387,7 +392,10 @@ mod tests {
             message: &str,
             key: &str,
         ) -> Result<Value, ParentSinkError> {
-            assert_eq!((id, message, key), ("session_01fake", "done", "stable"));
+            assert_eq!(
+                (id, message, key),
+                ("session_01fake", "[herder callback] done", "stable")
+            );
             Ok(json!({"ok":true,"session_id":id}))
         }
     }
@@ -430,7 +438,7 @@ mod tests {
                 message: &str,
                 key: &str,
             ) -> Result<Value, ParentSinkError> {
-                assert_eq!((id, message), ("session_test", "done"));
+                assert_eq!((id, message), ("session_test", "[herder callback] done"));
                 let mut keys = self.0.borrow_mut();
                 keys.push(key.into());
                 if keys.len() == 1 {
