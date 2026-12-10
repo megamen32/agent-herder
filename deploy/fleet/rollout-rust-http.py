@@ -109,6 +109,29 @@ def launch_endpoint(command: bytes, binary: Path) -> tuple[int, str]:
     return port, canonical_origin(match[2])
 
 
+def check_rollback_workflows(command: bytes, binary: Path) -> None:
+    launch_endpoint(command, binary)
+    for profile in re.findall(r" --trusted-owner-profile ([^\s]+)", command.decode()):
+        database = Path(json.loads(Path(profile).read_text())["database"])
+        if not database.is_absolute():
+            raise ValueError("workflow_store_rollback_database_invalid")
+        store = database.with_suffix(".workflows.json")
+        try:
+            value = json.loads(store.read_bytes())
+        except FileNotFoundError:
+            continue
+        if (isinstance(value, dict) and value.keys() == {"workflows"}
+                and isinstance(value["workflows"], list)
+                and all(isinstance(row, dict) and {"name", "source"} <= row.keys()
+                        and row.keys() <= {"name", "source", "triggers", "builtin"}
+                        for row in value["workflows"])):
+            continue
+        probe = subprocess.run([str(binary), "--check-workflow-store", str(store)],
+                               capture_output=True, timeout=10, check=False)
+        if probe.returncode:
+            raise ValueError("workflow_store_rollback_incompatible")
+
+
 def canonical_origin(value: str) -> str:
     origin = urlsplit(value)
     if (origin.scheme not in ("http", "https") or not origin.hostname
@@ -229,6 +252,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         config, command, port, public_origin = restoration_snapshot(
             catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
         )
+        check_rollback_workflows(command, binary)
     else:
         if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", args.previous_sha, args.sha], check=False).returncode:
             raise ValueError("candidate_does_not_descend")
@@ -311,6 +335,8 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
                 or observed_link not in (old_link, str(release))
                 or (observed_link is None and state["current"].exists())):
             raise RuntimeError("rust_rollback_state_changed")
+        if old_dropin is not None and current.get("runtime") == "rust-http":
+            check_rollback_workflows(old_dropin, Path(current["binary"]))
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:

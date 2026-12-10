@@ -340,8 +340,8 @@ pub struct BlockDefinition {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WorkflowFile {
-    #[serde(default)]
     workflows: Vec<WorkflowDefinition>,
     #[serde(default)]
     explicit_triggers: std::collections::BTreeSet<String>,
@@ -361,6 +361,21 @@ struct WorkflowFile {
     deleted_workflow_revisions: BTreeMap<String, u64>,
     #[serde(default)]
     automation_revisions: BTreeMap<String, u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkflowEnvelope<T> {
+    // Older Rust writers require a vector here, even if they default missing fields.
+    workflows: (),
+    herder_workflows_v2: T,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredWorkflows {
+    Current(WorkflowEnvelope<WorkflowFile>),
+    Legacy(WorkflowFile),
 }
 
 fn check_state_lifetime(file: &WorkflowFile, workflow: &str, revision: Option<u64>) -> io::Result<()> {
@@ -387,8 +402,19 @@ pub struct BlockRepository {
 
 impl WorkflowRepository {
     fn lock_file(&self) -> io::Result<fs::File> {
-        let guard = OpenOptions::new().read(true).write(true).create(true).truncate(false)
-            .open(self.path.with_extension("workflows.lock"))?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let guard = options.open(self.path.with_extension("workflows.lock"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            guard.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         guard.lock()?;
         Ok(guard)
     }
@@ -446,13 +472,7 @@ impl WorkflowRepository {
             ));
         }
         let _guard = self.lock.lock().map_err(lock_error)?;
-        let guard = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("workflows.lock"))?;
-        guard.lock()?;
+        let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
         let current = file.workflows.iter().find(|item| item.name == name);
         let marked_explicit = file.explicit_triggers.contains(name);
@@ -865,19 +885,30 @@ impl WorkflowRepository {
     }
 
     fn read(&self) -> io::Result<WorkflowFile> {
-        match fs::read(&self.path) {
+        Ok(Self::read_with_format(&self.path)?.0)
+    }
+
+    /// Validate a rollback target's store without locking, migrating, or writing it.
+    pub fn check_store(path: &Path) -> io::Result<()> {
+        Self::read_with_format(path).map(|_| ())
+    }
+
+    fn read_with_format(path: &Path) -> io::Result<(WorkflowFile, bool)> {
+        match fs::read(path) {
             Ok(bytes) => {
-                let mut file: WorkflowFile = serde_json::from_slice(&bytes)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                let (mut file, legacy) = match serde_json::from_slice(&bytes).map_err(invalid_data)? {
+                    StoredWorkflows::Current(envelope) => (envelope.herder_workflows_v2, false),
+                    StoredWorkflows::Legacy(file) => (file, true),
+                };
                 for workflow in &mut file.workflows {
                     workflow.revision = workflow.revision.max(1);
                     if workflow.triggers.is_none() {
                         workflow.triggers = workflow_triggers_from_source(&workflow.source);
                     }
                 }
-                Ok(file)
+                Ok((file, legacy))
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(WorkflowFile::default()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((WorkflowFile::default(), false)),
             Err(error) => Err(error),
         }
     }
@@ -890,7 +921,7 @@ impl WorkflowRepository {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
         }
-        let mut file = self.read()?;
+        let (mut file, legacy) = Self::read_with_format(&self.path)?;
         let previous = file.clone();
         let now = unix_ms();
         for workflow in file.workflows.clone() {
@@ -916,7 +947,7 @@ impl WorkflowRepository {
         }
         file.revisions
             .sort_by(|left, right| (&left.name, left.revision).cmp(&(&right.name, right.revision)));
-        if file != previous {
+        if legacy || file != previous {
             self.write(&file)?;
         }
         Ok(())
@@ -925,7 +956,8 @@ impl WorkflowRepository {
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
         let parent = self.path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut output = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut output, file).map_err(invalid_data)?;
+        let envelope = WorkflowEnvelope { workflows: (), herder_workflows_v2: file };
+        serde_json::to_writer(&mut output, &envelope).map_err(invalid_data)?;
         std::io::Write::flush(&mut output)?;
         output.as_file().sync_all()?;
         output.persist(&self.path).map_err(|error| error.error)?;
@@ -8384,6 +8416,41 @@ mod tests {
         let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
         reopened.admit_cron(occurrence, &jobs, |_| Some(cron_test_run(occurrence))).unwrap();
         assert!(reopened.claim_due_cron(due).unwrap().is_empty());
+    }
+
+    #[test]
+    fn upgraded_store_refuses_legacy_rust_writers() {
+        #[derive(Deserialize)]
+        struct LegacyFile {
+            #[serde(default)]
+            workflows: Vec<WorkflowDefinition>,
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.workflows.json");
+        fs::write(&path, br#"{"workflows":[],"state_revisions":{"demo":3}}"#).unwrap();
+        let repository = WorkflowRepository::open(&path).unwrap();
+        let legacy = serde_json::from_slice::<LegacyFile>(&fs::read(&path).unwrap());
+        assert!(legacy.map(|file| file.workflows).is_err());
+        assert_eq!(repository.read().unwrap().state_revisions.get("demo"), Some(&3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_store_and_lock_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.workflows.json");
+        let lock = path.with_extension("workflows.lock");
+        fs::write(&path, br#"{"workflows":[]}"#).unwrap();
+        fs::write(&lock, []).unwrap();
+        for file in [&path, &lock] {
+            fs::set_permissions(file, fs::Permissions::from_mode(0o666)).unwrap();
+        }
+        let repository = WorkflowRepository::open(&path).unwrap();
+        repository.save_source("demo", "export default async function main() {}", None).unwrap();
+        for file in [&path, &lock] {
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

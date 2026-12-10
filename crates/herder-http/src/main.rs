@@ -64,6 +64,12 @@ fn main() -> Result<(), &'static str> {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut addr: SocketAddr = "127.0.0.1:8787".parse()?;
     let raw_args: Vec<String> = std::env::args().collect();
+    if let [_, flag, path] = raw_args.as_slice()
+        && flag == "--check-workflow-store"
+    {
+        herder::workflows::WorkflowRepository::check_store(Path::new(path))?;
+        return Ok(());
+    }
     let arg_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let mut args = raw_args.iter().skip(1);
     let (mut config, mut web, mut insecure) = (None, None, false);
