@@ -709,7 +709,7 @@ fn codex_session_links_read_and_export_over_stdio() {
     let exported = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"sessionId":"codex://threads/fake-thread?hostId=local","inline":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":"codex://threads/fake-thread?hostId=local","format":"native"}}}),
     );
     let path = exported["result"]["structuredContent"]["handle"]["path"]
         .as_str()
@@ -724,7 +724,7 @@ fn codex_session_links_read_and_export_over_stdio() {
     let foreign = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"sessionId":"codex://threads/fake-thread?hostId=wrong"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":"codex://threads/fake-thread?hostId=wrong","format":"native"}}}),
     );
     assert_eq!(
         foreign["result"]["structuredContent"]["code"], "unauthorized",
@@ -749,7 +749,7 @@ fn codex_session_links_read_and_export_over_stdio() {
     let escaped = call(
         &mut input,
         &mut out,
-        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"export","arguments":{"sessionId":"codex:fake-thread"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"_meta":meta,"name":"session_export","arguments":{"session_ref":"codex:fake-thread","format":"native"}}}),
     );
     assert_eq!(
         escaped["result"]["structuredContent"]["code"], "rollout_unavailable",
