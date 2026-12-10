@@ -42,6 +42,7 @@ pub enum Admission {
     Duplicate,
     Conflict,
     Invalid,
+    TooLarge,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -451,6 +452,10 @@ impl<F: Fn() -> u64> CompletionCore<F> {
             attempt_log: Vec::new(),
         };
         let raw = serde_json::to_string(&record).map_err(|_| OutboxError::StoreUnavailable)?;
+        // Leave room for first-lease metadata and a bounded transport receipt.
+        if strict_payload && raw.len() > 60 * 1024 {
+            return Ok(Admission::TooLarge);
+        }
         Ok(
             match self
                 .writer
@@ -616,6 +621,16 @@ mod tests {
             core.accept_delivery(&event, json!({"message":"changed"}))
                 .unwrap(),
             Admission::Conflict
+        );
+
+        let large = ChildCompletion {
+            event_id: "large-key".into(),
+            ..event
+        };
+        assert_eq!(
+            core.accept_delivery(&large, json!({"message":"x".repeat(61 * 1024)}))
+                .unwrap(),
+            Admission::TooLarge
         );
     }
 

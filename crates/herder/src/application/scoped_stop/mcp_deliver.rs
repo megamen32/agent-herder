@@ -426,13 +426,27 @@ fn cloud_delivery(
     let payload = json!({"kind":"explicit_cloud_delivery","message":message});
     let admission = authority
         .callback_store(|writer| {
-            CompletionCore::new(writer, now_ms).accept_delivery(&event, payload)
+            let held: bool = writer
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM humanstop_holds WHERE released_at IS NULL AND scope_ref IN ('global', ?1)) OR EXISTS(SELECT 1 FROM holds WHERE released_at IS NULL AND session_ref IN ('global', ?2))",
+                    rusqlite::params![format!("session:{}", event.parent.as_ref().unwrap().0), event.parent.as_ref().unwrap().0],
+                    |row| row.get(0),
+                )
+                .map_err(|_| "store_unavailable")?;
+            if held {
+                return Err("delivery_blocked");
+            }
+            CompletionCore::new(writer, now_ms)
+                .accept_delivery(&event, payload)
+                .map_err(|_| "store_unavailable")
         })
         .map_err(|_| "store_unavailable")?
-        .map_err(|_| "store_unavailable")?;
+        ?;
     match admission {
         Admission::Conflict => return Err("idempotency_conflict"),
         Admission::Invalid => return Err("invalid_request"),
+        Admission::TooLarge => return Err("payload_too_large"),
         Admission::Accepted | Admission::Duplicate => {}
     }
     let existing = authority
@@ -448,10 +462,16 @@ fn cloud_delivery(
         .callback_store(|writer| CompletionCore::new(writer, now_ms).acquire_lease(&event, 600_000))
         .map_err(|_| "store_unavailable")?;
     let Ok(lease) = lease else {
+        if existing
+            .as_ref()
+            .is_some_and(|status| status["last_attempt"]["outcome"] == "sending")
+        {
+            return Err("delivery_state_unknown");
+        }
         return existing.ok_or("delivery_unavailable");
     };
     let attempted = send();
-    authority
+    let settled = authority
         .settle_callback(|writer| {
             let mut core = CompletionCore::new(writer, now_ms);
             match &attempted {
@@ -464,12 +484,15 @@ fn cloud_delivery(
                 Err(error) => core.release(&event, lease, error),
             }
         })
-        .map_err(|_| "store_unavailable")?
-        .map_err(|_| "store_unavailable")?;
+        .map_err(|_| "delivery_state_unknown")?
+        .map_err(|_| "delivery_state_unknown")?;
+    if !settled {
+        return Err("delivery_state_unknown");
+    }
     let status = authority
         .callback_store(|writer| outbox_status(writer.connection(), &key))
-        .map_err(|_| "store_unavailable")?
-        .ok_or("store_unavailable")?;
+        .map_err(|_| "delivery_state_unknown")?
+        .ok_or("delivery_state_unknown")?;
     Ok(status)
 }
 
@@ -613,6 +636,9 @@ where
                             }))
                         }
                     }
+                    Ok(Err("delivery_state_unknown")) => CallToolResult::structured_error(
+                        json!({"code":"delivery_state_unknown","effect":"unknown"}),
+                    ),
                     Ok(Err(code)) => {
                         CallToolResult::structured_error(json!({"code":code,"effect":"none"}))
                     }

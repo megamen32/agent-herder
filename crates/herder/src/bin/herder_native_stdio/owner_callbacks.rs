@@ -808,9 +808,12 @@ fn send_callback(
             let message = item.payload["message"]
                 .as_str()
                 .ok_or(ParentSinkError::unknown("invalid_callback"))?;
-            return sender
-                .send_explicit(session, message, &item.request_key)
-                .map(Some);
+            return match sender.send_explicit(session, message, &item.request_key) {
+                Err(error) if error.code == "cloud_session_not_found" => {
+                    Ok(Some(json!({"outcome":"cloud_session_not_found"})))
+                }
+                result => result.map(Some),
+            };
         }
         return ClaudeWebParent {
             session_id: session,
