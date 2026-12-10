@@ -447,7 +447,30 @@ impl ChatGptReader {
             arm_attempt(&before, &ticket)?;
         }
         let mut fill = args.clone();
-        fill["attachments"] = json!(attachments);
+        if !attachments.is_empty() && self.cdp.is_bezbrowser() {
+            let mut picker = args.clone();
+            picker["attachments"] = json!(
+                attachments
+                    .iter()
+                    .map(|file| json!({
+                        "name": file.name,
+                        "mime_type": file.mime_type,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            let selector = self
+                .native("picker", picker)
+                .await
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+                .ok_or(BeforeSend)?;
+            self.cdp
+                .upload_files(&selector, attachments)
+                .await
+                .map_err(|_| BeforeSend)?;
+        } else {
+            fill["attachments"] = json!(attachments);
+        }
         match self.native("fill", fill).await {
             Ok(Value::Bool(true)) => {}
             Ok(Value::String(status)) if status == "unknown" => {

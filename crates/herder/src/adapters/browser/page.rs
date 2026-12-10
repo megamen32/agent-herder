@@ -383,6 +383,48 @@ impl PageConnection {
         }
     }
 
+    pub(crate) async fn upload_files(
+        &mut self,
+        selector: &str,
+        files: &[crate::adapters::browser::BrowserAttachment],
+    ) -> Result<(), CdpError> {
+        let Self::Bezbrowser {
+            mcp,
+            browser_id,
+            session_id,
+            tab,
+            lease,
+            ..
+        } = self
+        else {
+            return Err(CdpError::Protocol);
+        };
+        renew_lease(mcp, browser_id, session_id, *tab, lease).await?;
+        let files = files
+            .iter()
+            .map(|file| {
+                json!({
+                    "name": file.name,
+                    "mimeType": file.mime_type,
+                    "data": file.data_base64,
+                })
+            })
+            .collect::<Vec<_>>();
+        call_mcp(
+            mcp.clone(),
+            "browser_files_upload",
+            json!({
+                "browserId": browser_id,
+                "tabId": tab,
+                "leaseId": lease.id,
+                "selector": selector,
+                "files": files,
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub(crate) async fn close(self) {
         match self {
             Self::Direct(connection) => connection.close().await,
@@ -643,6 +685,7 @@ mod tests {
                 "browser_cdp" => Ok(json!({"result": {"value": {
                     "origin": "https://chatgpt.com", "path": "/", "href": "https://chatgpt.com/"
                 }}})),
+                "browser_files_upload" => Ok(json!({"uploaded": 1})),
                 "browser_tab_release" | "browser_tabs" => Ok(Value::Null),
                 _ => Err(ParentSinkError::unknown("browser_chat_tool_error")),
             }
@@ -697,6 +740,39 @@ mod tests {
                 .filter(|(tool, _)| tool == "browser_cdp")
                 .all(|(_, args)| args.get("sessionId").is_none())
         );
+    }
+
+    #[tokio::test]
+    async fn bezbrowser_uploads_inline_files_to_the_selected_remote_input() {
+        let fake = Arc::new(FakeMcp::default());
+        let mut page = PageConnection::claim_bezbrowser(
+            fake.clone(),
+            "browser".into(),
+            identity(),
+            None,
+            "https://chatgpt.com",
+        )
+        .await
+        .unwrap();
+        page.upload_files(
+            "[data-herder-upload=\"ticket\"]",
+            &[crate::domain::attachment::InlineAttachment {
+                name: "note.txt".into(),
+                mime_type: "text/plain".into(),
+                data_base64: "aGVsbG8K".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        let calls = fake.calls.lock().unwrap();
+        let (_, args) = calls
+            .iter()
+            .find(|(tool, _)| tool == "browser_files_upload")
+            .unwrap();
+        assert_eq!(args["selector"], "[data-herder-upload=\"ticket\"]");
+        assert_eq!(args["files"][0]["name"], "note.txt");
+        assert_eq!(args["files"][0]["mimeType"], "text/plain");
+        assert_eq!(args["files"][0]["data"], "aGVsbG8K");
     }
 
     #[tokio::test]

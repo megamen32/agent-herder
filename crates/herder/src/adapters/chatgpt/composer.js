@@ -11,9 +11,10 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
   const remove = '[data-testid*="remove-file"],[aria-label^="Remove file" i],[aria-label^="Remove attachment" i],' +
     '[aria-label^="Remove image" i],[aria-label^="Удалить файл" i],[aria-label^="Удалить вложение" i],[aria-label^="Удалить изображение" i]';
   const preview = '[data-file-id],[data-attachment-id],[data-testid*="file-thumbnail"],[data-testid*="file-preview"],' +
-    '[data-testid*="attachment-preview"],[data-testid*="file-pill"],[data-testid*="attachment-chip"],' + remove;
+    '[data-testid*="attachment-preview"],[data-testid*="file-pill"],[data-testid*="attachment-chip"],' +
+    '.group\\/composer-attachment,' + remove;
   const clean = form => !inputs().some(input => input.files.length) && !form.querySelector(preview);
-  const prepareFiles = (form, attachments) => {
+  const filePicker = (form, attachments) => {
     const accepts = (input, file) => !input.accept.trim() || input.accept.split(',').some(pattern => {
       const token = pattern.trim().toLowerCase();
       if (token.startsWith('.')) return file.name.toLowerCase().endsWith(token);
@@ -26,13 +27,17 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
       !input.disabled && (input.multiple || attachments.length === 1) && attachments.every(f => accepts(input, f)));
     const generic = candidates.filter(input => input.id === 'upload-files');
     const pickers = generic.length ? generic : candidates;
-    if (pickers.length !== 1) return null;
+    return pickers.length === 1 ? pickers[0] : null;
+  };
+  const prepareFiles = (form, attachments) => {
+    const input = filePicker(form, attachments);
+    if (!input) return null;
     const transfer = new DataTransfer();
     for (const {name, mime_type, data_base64} of attachments) {
       const bytes = Uint8Array.from(atob(data_base64), char => char.charCodeAt(0));
       transfer.items.add(new File([bytes], name, {type: mime_type}));
     }
-    return {input: pickers[0], files: [...transfer.files], transfer};
+    return {input, files: [...transfer.files], transfer};
   };
   const stageFiles = (form, batch, listeners) => {
     const {input, transfer} = batch;
@@ -265,18 +270,31 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     globalThis.__herderCdpInsertTextTicket === request.ticket;
   const prepared = editor => editor && globalThis[witnessKey] === witness && witness?.editor === editor && witness.target === id &&
     witness.scope === request.scope && witness.ticket === request.ticket && !witness.clicked;
+  if (request.op === 'picker') {
+    const {editor, form} = controls(id);
+    if (!prepared(editor) || witness.started || !empty(editor) || !clean(form)) return false;
+    let input = null;
+    for (let i = 0; i < 100 && !input; ++i) {
+      input = filePicker(form, request.attachments ?? []);
+      if (!input) await pause(100);
+    }
+    if (!input || controls(id).form !== form || !empty(editor) || !clean(form)) return false;
+    input.dataset.herderUpload = request.ticket;
+    witness.uploadedInput = input;
+    return `[data-herder-upload="${request.ticket}"]`;
+  }
   if (request.op === 'fill') {
     const {editor, form} = controls(id);
+    const uploaded = witness?.uploadedInput;
     if (!prepared(editor) || witness.started) return reject('not_prepared');
     if (!cdpInserted && !empty(editor)) return reject('draft_not_empty');
-    if (!clean(form)) return reject('attachments_pending');
+    if (!clean(form) && !(uploaded?.files.length && uploaded.form === form)) return reject('attachments_pending');
     const attachments = request.attachments ?? [];
-    if (witness.network && attachments.length) return reject('attachments_changed');
-    const batch = attachments.length ? prepareFiles(form, attachments) : null;
-    if (attachments.length && !batch) return reject('picker_unavailable');
+    if (witness.network && (attachments.length || uploaded)) return reject('attachments_changed');
     witness.started = true;
     editor.focus();
-    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) || !clean(form)) return reject('focus_changed');
+    if (document.activeElement !== editor || controls(id).editor !== editor || (!cdpInserted && !empty(editor)) ||
+        (!clean(form) && !(uploaded?.files.length && uploaded.form === form))) return reject('focus_changed');
     const listeners = witness.listeners = new AbortController();
     const options = {capture: true, signal: listeners.signal};
     form.addEventListener('submit', () => { witness.outsideSend = true; }, options);
@@ -298,7 +316,14 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     if (text && draft(editor) !== text) return reject('draft_mismatch');
     delete globalThis.__herderCdpInsertTextTicket;
     if (recovery) editor.addEventListener('input', () => { witness.draftChanged = true; }, options);
-    if (batch) {
+    let batch = uploaded?.files.length ? {input: uploaded, files: [...uploaded.files]} : null;
+    uploaded?.removeAttribute('data-herder-upload');
+    for (let i = 0; attachments.length && i < 100 && !batch; ++i) {
+      batch = prepareFiles(form, attachments);
+      if (!batch) await pause(100);
+    }
+    if (attachments.length && !batch) return reject('picker_unavailable');
+    if (batch && !uploaded) {
       if (controls(id).form !== form || !clean(form) || draft(editor) !== text) return reject('state_changed');
       witness.batch = batch;
       stageFiles(form, batch, listeners);
