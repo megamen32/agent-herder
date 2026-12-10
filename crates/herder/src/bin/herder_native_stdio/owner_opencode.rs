@@ -673,6 +673,7 @@ pub(super) struct CallbackCodex {
 pub struct BoundOwner {
     pub(super) callback_mode: Option<catalog::DeliveryMode>,
     pub(super) callback_control: Option<CallbackCodex>,
+    pub(super) callback_events: Option<herder::adapters::opencode::connection::OpenCodeConnection>,
     pub adapter_available: bool,
     pub workflow_engine: bool,
     pub legacy_workflow_owner: bool,
@@ -1072,6 +1073,7 @@ pub fn build_with_registry(
             catalog::DeliveryMode::Queue
         }),
         callback_control: None,
+        callback_events: None,
         adapter_available: true,
         workflow_engine: false,
         legacy_workflow_owner: false,
