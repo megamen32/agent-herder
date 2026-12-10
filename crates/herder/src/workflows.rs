@@ -2652,7 +2652,7 @@ impl WorkflowApplication {
             return;
         };
         let mut claimed_journal = None;
-        let _ = self.jobs.update(&id, |job| {
+        let result = self.jobs.update(&id, |job| {
             let Some(result) = job.result.as_ref() else {
                 return;
             };
@@ -2677,7 +2677,7 @@ impl WorkflowApplication {
             job.state = JobState::Running;
             job.status_message = Some("workflow running".into());
         });
-        let Some(journal) = claimed_journal else {
+        let Some(journal) = claimed_journal.filter(|_| result.is_ok()) else {
             eprintln!("[workflow {id}] discarded stale poll for {key}");
             return;
         };
@@ -8131,6 +8131,46 @@ mod tests {
         assert_eq!(done.state, JobState::Cancelled);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert_eq!(done.metadata.unwrap()["events"][0]["kind"], "cancel");
+    }
+
+    #[tokio::test]
+    async fn failed_poll_claim_does_not_spawn_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let application = WorkflowApplication::open(&database).unwrap();
+        let job = application
+            .jobs
+            .start("workflow", "failed-claim", None)
+            .unwrap();
+        let dispatch = json!({"native_session_id":"child", "session_ref":"session:child"});
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.result = Some(json!({"journal":{}, "pending":[{"key":"0:agent.ask"}], "dispatch":{"0:agent.ask":dispatch}}));
+        }).unwrap();
+        let tmp = WorkflowApplication::workflow_jobs_path(&database).with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let mut answer = Journal::new();
+        answer.insert(
+            "0:agent.ask".into(),
+            JournalValue::Ok {
+                ok: true,
+                value: json!("answer"),
+            },
+        );
+        application.spawn_advance_from_poll(
+            job.id.clone(),
+            "export default async function main() { return 'done'; }".into(),
+            answer,
+            "0:agent.ask".into(),
+            dispatch,
+            None,
+        );
+        std::fs::remove_dir(&tmp).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Waiting
+        );
     }
 
     #[tokio::test]
