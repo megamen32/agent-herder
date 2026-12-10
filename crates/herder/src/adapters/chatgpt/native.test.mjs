@@ -692,3 +692,46 @@ test('fill and click refusals retain false and a finite stage reason', async t =
   assert.equal(click.reason, 'chatgpt_click_mode_changed');
   assert.equal(await page.evaluate(() => clicks), 0);
 });
+
+
+test('baseline rate limiting sends nothing and never arms a witness or retries inventory', async t => {
+  const {page, call} = await fixture(t);
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.inventoryReads = 0;
+    window.fetch = async path => {
+      if (new URL(path, location.origin).pathname === '/backend-api/conversations') {
+        inventoryReads++;
+        return new Response(null, {status: 429});
+      }
+      return original(path);
+    };
+  });
+  const result = await call('baseline', {ticket: 'rate-limited-first-send'});
+  assert.equal(result.error, 'provider');
+  assert.equal(result.status, 429);
+  assert.deepEqual(await page.evaluate(() => ({
+    inventoryReads, inputs, clicks,
+    hasWitness: !!globalThis[Symbol.for('agent-herder.chatgpt.submission')],
+    draft: document.querySelector('textarea').value,
+  })), {inventoryReads: 1, inputs: 0, clicks: 0, hasWitness: false, draft: ''});
+});
+
+test('provider rate limiting after the click never reports a definite refusal', async t => {
+  const {page, call} = await fixture(t);
+  const ticket = 'rate-limited-receipt';
+  const before = (await call('baseline', {ticket})).value;
+  assert.equal((await call('fill', {ticket})).value, true);
+  assert.equal((await call('click', {ticket})).value, true);
+  await page.evaluate(() => {
+    history.replaceState({}, '', '/c/fresh');
+    const original = window.fetch;
+    window.fetch = async path => new URL(path, location.origin).pathname === '/backend-api/conversations/fresh'
+      ? new Response(null, {status: 429}) : original(path);
+  });
+  const result = await call('receipt', {ticket, before});
+  assert.equal(result.error, 'provider');
+  assert.equal(result.status, 429);
+  assert.equal(result.reason, undefined);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
