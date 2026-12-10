@@ -79,6 +79,15 @@ test('pending attachments preserve an empty draft and block navigation, input an
   assert.deepEqual(await page.evaluate(() => [clicks, document.querySelector('textarea').value]), [0, text]);
 });
 
+test('a leftover home text draft does not block opening a chat in a Herder tab', async t => {
+  const {page, call} = await fixture(t);
+  await page.locator('textarea').fill('text a failed send left behind');
+  // The fixture blocks the navigation itself; the call must get past preflight.
+  const opened = await call('open', {id: 'old'}).catch(() => ({navigated: true}));
+  assert.notEqual(opened.error, 'preflight');
+  assert.ok(opened.value === true || opened.navigated);
+});
+
 test('ambiguous send controls and a changed account preserve the draft', async t => {
   const {page, call} = await fixture(t, 'old');
   const duplicate = () => page.locator('form').evaluate(form => form.append(form.querySelector('button').cloneNode(true)));
@@ -307,6 +316,19 @@ test('a conversation keeps the explicit ChatGPT mode label without the home togg
   await page.locator('[aria-haspopup="menu"]').evaluate(el => el.setAttribute('aria-label', 'Switch mode, current mode: Work'));
   assert.equal((await call('click')).value, false);
   assert.equal(await page.evaluate(() => clicks), 0);
+});
+
+test('a Russian UI mode switch names regular Chat inside a conversation', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-haspopup="menu" aria-label="Переключить режим, текущий режим: ChatGPT">ChatGPT</button>' +
+      '<button aria-label="Выбрать модель ChatGPT">6 Pro</button>';
+  });
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
 });
 
 test('a first-send witness is bound to the same attempt ticket', async t => {

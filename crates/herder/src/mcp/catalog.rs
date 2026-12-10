@@ -490,42 +490,42 @@ pub const FLAT: &[Flat] = &[
         name: "workflow_list",
         tool: "workflow",
         action: Some("list"),
-        description: "List saved durable workflows.",
+        description: "List saved durable workflows. Select any owner running a workflow engine with instance_ref.",
         read_only: true,
     },
     Flat {
         name: "workflow_get",
         tool: "workflow",
         action: Some("get"),
-        description: "Read one workflow; use name=example.api for the built-in API reference.",
+        description: "Read one workflow on the engine selected by instance_ref; use name=example.api for the built-in API reference.",
         read_only: true,
     },
     Flat {
         name: "workflow_status",
         tool: "workflow",
         action: Some("status"),
-        description: "Read the status and outcome of a workflow run.",
+        description: "Read the status and outcome of a workflow run on the engine selected by instance_ref.",
         read_only: true,
     },
     Flat {
         name: "workflow_save",
         tool: "workflow",
         action: Some("save"),
-        description: "Type-check and save a durable workflow.",
+        description: "Type-check and save a durable workflow on the engine selected by instance_ref.",
         read_only: false,
     },
     Flat {
         name: "workflow_run",
         tool: "workflow",
         action: Some("run"),
-        description: "Run a saved workflow with stable name and arguments.",
+        description: "Run a saved workflow with stable name and arguments on the engine selected by instance_ref.",
         read_only: false,
     },
     Flat {
         name: "workflow_cancel",
         tool: "workflow",
         action: Some("cancel"),
-        description: "Cancel a durable workflow run.",
+        description: "Cancel a durable workflow run on the engine selected by instance_ref.",
         read_only: false,
     },
     Flat {
@@ -1806,6 +1806,14 @@ pub enum TimerTrigger {
 pub struct WorkflowTrigger {
     pub webhook: Option<serde_json::Value>,
     pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<WorkflowResourceTrigger>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowResourceTrigger {
+    pub target: String,
+    pub uri: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

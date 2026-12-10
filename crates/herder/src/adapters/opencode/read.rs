@@ -157,6 +157,7 @@ struct MessageTimeWire {
 #[derive(Deserialize)]
 struct AssistantTimeWire {
     created: f64,
+    streamed: Option<f64>,
     completed: Option<f64>,
 }
 
@@ -165,8 +166,30 @@ struct AssistantTimeWire {
 enum AssistantContentWire {
     #[serde(rename = "text")]
     Text { text: String },
+    #[serde(rename = "tool")]
+    Tool {
+        state: ToolStateWire,
+        time: Option<PartTimeWire>,
+    },
+    #[serde(rename = "reasoning")]
+    Reasoning { time: Option<PartTimeWire> },
     #[serde(other)]
     Other,
+}
+#[derive(Deserialize)]
+struct ToolStateWire {
+    status: String,
+}
+#[derive(Deserialize)]
+struct PartTimeWire {
+    created: f64,
+    ran: Option<f64>,
+    completed: Option<f64>,
+}
+impl PartTimeWire {
+    fn latest(&self) -> f64 {
+        self.completed.or(self.ran).unwrap_or(self.created)
+    }
 }
 
 /// One native OpenCode message projected without inventing turn links.
@@ -180,6 +203,12 @@ pub struct OpenCodeMessage {
     pub partial: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub phase: Option<&'static str>,
+    #[serde(skip)]
+    pub running_tool: bool,
+    #[serde(skip)]
+    pub activity: f64,
+    #[serde(skip)]
+    pub error: Option<serde_json::Value>,
 }
 
 /// A bounded page returned by the native message-history route.
@@ -424,8 +453,51 @@ impl OpenCodeSessionReader {
         address: &SessionAddress,
         request_id: impl Into<String>,
     ) -> Result<OpenCodeSessionMessages, ReadError> {
+        self.message_page(address, request_id, "").await
+    }
+
+    /// Fetch enough of the newest history to include the active turn's user message.
+    pub async fn workflow_turn_messages(
+        &self,
+        address: &SessionAddress,
+    ) -> Result<OpenCodeSessionMessages, ReadError> {
+        let request_id = "herder-workflow-messages";
+        let mut history = self
+            .message_page(address, request_id, "?order=desc")
+            .await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut url = self.connection.endpoint().clone();
+        while !history
+            .messages
+            .iter()
+            .any(|message| message.role == "user")
+        {
+            let Some(cursor) = history.next.take() else {
+                break;
+            };
+            if !seen.insert(cursor.clone()) {
+                return Err(ReadError(
+                    "OpenCode message history repeated a cursor".into(),
+                ));
+            }
+            url.set_query(None);
+            url.query_pairs_mut().append_pair("cursor", &cursor);
+            let query = format!("?{}", url.query().unwrap_or_default());
+            let page = self.message_page(address, request_id, &query).await?;
+            history.messages.extend(page.messages);
+            history.next = page.next;
+        }
+        Ok(history)
+    }
+
+    async fn message_page(
+        &self,
+        address: &SessionAddress,
+        request_id: impl Into<String>,
+        query: &str,
+    ) -> Result<OpenCodeSessionMessages, ReadError> {
         self.validate_address(address)?;
-        let path = format!("/api/session/{}/message", address.native_session_id);
+        let path = format!("/api/session/{}/message{query}", address.native_session_id);
         let response = self
             .connection
             .request(request_id, Method::GET, &path)
@@ -534,7 +606,7 @@ impl OpenCodeSessionReader {
                     .into_iter()
                     .filter_map(|part| match part {
                         AssistantContentWire::Text { text } => Some(text),
-                        AssistantContentWire::Other => None,
+                        _ => None,
                     })
                     .collect::<Vec<_>>()
                     .join(""),
@@ -601,6 +673,9 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             completed: None,
             partial: None,
             phase: None,
+            running_tool: false,
+            activity: time.created,
+            error: None,
         }),
         MessageWire::Assistant {
             id,
@@ -608,27 +683,46 @@ fn project_message(message: MessageWire) -> Option<OpenCodeMessage> {
             content,
             finish,
             error,
-        } => Some(OpenCodeMessage {
-            id,
-            role: "assistant".into(),
-            text: content
-                .into_iter()
-                .filter_map(|part| match part {
-                    AssistantContentWire::Text { text } => Some(text),
-                    AssistantContentWire::Other => None,
-                })
-                .collect::<Vec<_>>()
-                .join(""),
-            created: time.created,
-            completed: time.completed,
-            partial: time.completed.map(|_| false),
-            phase: (finish.as_deref() == Some("stop")
-                && error.is_none()
-                && time
-                    .completed
-                    .is_some_and(|completed| completed >= time.created))
-            .then_some("stop"),
-        }),
+        } => {
+            let mut activity = time.completed.or(time.streamed).unwrap_or(time.created);
+            let mut running_tool = false;
+            let mut text = String::new();
+            for part in content {
+                match part {
+                    AssistantContentWire::Text { text: part } => text.push_str(&part),
+                    AssistantContentWire::Tool { state, time } => {
+                        running_tool |= matches!(state.status.as_str(), "streaming" | "running");
+                        if let Some(time) = time {
+                            activity = activity.max(time.latest());
+                        }
+                    }
+                    AssistantContentWire::Reasoning { time } => {
+                        if let Some(time) = time {
+                            activity = activity.max(time.latest());
+                        }
+                    }
+                    AssistantContentWire::Other => {}
+                }
+            }
+            Some(OpenCodeMessage {
+                id,
+                role: "assistant".into(),
+                text,
+                created: time.created,
+                completed: time.completed,
+                partial: time.completed.map(|_| false),
+                phase: (finish.as_deref() == Some("stop")
+                    && !running_tool
+                    && error.is_none()
+                    && time
+                        .completed
+                        .is_some_and(|completed| completed >= time.created))
+                .then_some("stop"),
+                running_tool,
+                activity,
+                error,
+            })
+        }
         MessageWire::Other => None,
     }
 }

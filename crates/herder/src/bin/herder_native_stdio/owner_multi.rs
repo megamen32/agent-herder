@@ -10,6 +10,7 @@ use herder::{
         create_prompt::FreshSessionGrantPolicy, mcp_task_server::ScopedTaskServer,
     },
     domain::address::SessionRef,
+    workflows::WorkflowApplication,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -222,7 +223,7 @@ impl MultiOwner {
 enum AwaitRoute {
     Instance(String),
     Session(String),
-    Workflow,
+    Workflow(String),
 }
 
 /// Where `wait action=await` must run: the owner of the awaited session or
@@ -244,9 +245,33 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
     }
     match target.get("kind").and_then(Value::as_str)? {
         "session" => text("session_ref").map(AwaitRoute::Session),
-        "workflow_run" => Some(AwaitRoute::Workflow),
+        "workflow_run" => text("run_id").map(AwaitRoute::Workflow),
         _ => None,
     }
+}
+
+fn workflow_owner(bindings: &[BoundOwner], run_id: &str) -> Option<String> {
+    let mut databases = HashSet::new();
+    let mut owner = None;
+    for binding in bindings.iter().filter(|binding| binding.workflow_engine) {
+        let db = &binding.policy.db;
+        if !databases.insert(db) {
+            continue;
+        }
+        let Some(job) = WorkflowApplication::read_job(db, run_id).ok()? else {
+            continue;
+        };
+        let instance = WorkflowApplication::job_owner(&job).or_else(|| {
+            bindings
+                .iter()
+                .find(|candidate| candidate.legacy_workflow_owner && &candidate.policy.db == db)
+                .map(|candidate| candidate.instance.instance_id.as_str())
+        })?;
+        if owner.replace(instance.to_owned()).is_some() {
+            return None;
+        }
+    }
+    owner
 }
 
 fn register_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Option<String> {
@@ -312,9 +337,56 @@ impl MultiOwner {
             let binding = match route {
                 AwaitRoute::Instance(instance) => self.by_instance(&instance).ok(),
                 AwaitRoute::Session(session) => self.by_session(&session).ok(),
-                AwaitRoute::Workflow => self.bindings.iter().find(|binding| {
-                    binding.adapter_available && serves_listing("workflow", &binding.harness)
-                }),
+                AwaitRoute::Workflow(run_id) => {
+                    use herder::mcp::await_turn;
+                    use std::time::Duration;
+                    let begun = tokio::time::Instant::now();
+                    let timeout = args.get("timeout_ms").and_then(|value| {
+                        herder::mcp::lax_int::lax_int(value.clone()).ok().flatten()
+                    });
+                    let limit = Duration::from_millis(await_turn::timeout_ms(timeout));
+                    let deadline = begun + limit;
+                    let bindings = self.bindings.clone();
+                    let lookup_id = run_id.clone();
+                    let lookup =
+                        tokio::task::spawn_blocking(move || workflow_owner(&bindings, &lookup_id));
+                    let results = tokio::select! {
+                        _ = ctx.ct.cancelled() => return Ok(denied("cancelled")),
+                        results = tokio::time::timeout_at(deadline, lookup) => results,
+                    };
+                    let Ok(results) = results else {
+                        return Ok(CallToolResult::structured(await_turn::timed_out(
+                            &herder::mcp::catalog::AwaitKind::WorkflowRun {
+                                run_id,
+                                instance_ref: None,
+                            },
+                            begun.elapsed().as_millis() as u64,
+                            &Value::Null,
+                        ))
+                        .into());
+                    };
+                    let Some(owner) = results
+                        .ok()
+                        .flatten()
+                        .and_then(|id| self.by_instance(&id).ok())
+                        .filter(|binding| binding.workflow_engine)
+                    else {
+                        return Ok(CallToolResult::structured_error(json!({
+                            "code":"instance_or_session_required", "effect":"none",
+                            "message":"Cannot identify one workflow owner; pass target.instance_ref."
+                        })).into());
+                    };
+                    let mut request = request;
+                    if timeout.is_some() || args.get("timeout_ms").is_none_or(Value::is_null) {
+                        let mut args = args;
+                        args.insert(
+                            "timeout_ms".into(),
+                            json!(limit.saturating_sub(begun.elapsed()).as_millis().max(1) as u64),
+                        );
+                        request.arguments = Some(args);
+                    }
+                    return owner.server.call_tool(request, ctx).await;
+                }
             };
             return match binding {
                 Some(binding) => binding.server.call_tool(request, ctx).await,
@@ -686,7 +758,8 @@ impl MultiOwner {
                 .bindings
                 .iter()
                 .filter(|binding| {
-                    binding.adapter_available && serves_listing(route_name, &binding.harness)
+                    binding.adapter_available
+                        && serves_listing(route_name, binding.workflow_engine, &binding.harness)
                 })
                 .collect();
             return match candidates.as_slice() {
@@ -930,8 +1003,9 @@ impl ServerHandler for MultiOwner {
             .await
     }
 }
+
 async fn build_bindings(
-    profiles: Vec<OpenedOwner>,
+    mut profiles: Vec<OpenedOwner>,
 ) -> Result<Vec<BoundOwner>, Box<dyn std::error::Error>> {
     let principal = &profiles
         .first()
@@ -952,6 +1026,16 @@ async fn build_bindings(
                 "multi-owner requires one principal and distinct AHAP instance refs".into(),
             );
         }
+    }
+    // Match the legacy store's first Codex owner when profiles share a database.
+    let mut codex: Vec<_> = profiles
+        .iter_mut()
+        .filter(|profile| profile.legacy_workflow_owner)
+        .collect();
+    codex.sort_by(|a, b| a.owner.instance.cmp(&b.owner.instance));
+    let mut databases = HashSet::new();
+    for profile in codex {
+        profile.legacy_workflow_owner = databases.insert(profile.database.clone());
     }
     let registry =
         Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
@@ -1067,12 +1151,12 @@ pub(super) async fn serve_bindings(
 }
 
 /// Which owner bindings answer an instance-scoped listing when the caller
-/// omits instance_ref. Workflows run only in the native Codex owner; workflow
+/// omits instance_ref. The native Codex and OpenCode owners serve workflows;
 /// jobs also exist in the zcode owner's job registry.
-fn serves_listing(tool: &str, harness: &str) -> bool {
+fn serves_listing(tool: &str, workflow_engine: bool, harness: &str) -> bool {
     match tool {
-        "workflow" | "workflow_block" => harness == "codex",
-        "job_list" => matches!(harness, "codex" | "zcode"),
+        "workflow" | "workflow_block" => workflow_engine,
+        "job_list" => workflow_engine || harness == "zcode",
         _ => false,
     }
 }
@@ -1101,7 +1185,7 @@ mod tests {
                 "{tool} keeps its own routing"
             );
         }
-        // Workflows live in the native Codex owner only.
+        // Await takes its instance and run identifiers from the nested target.
         assert_eq!(
             await_route(
                 "wait",
@@ -1119,7 +1203,7 @@ mod tests {
                 "wait",
                 json!({"action":"await","target":{"kind":"workflow_run","run_id":"r"}}).as_object()
             ),
-            Some(AwaitRoute::Workflow)
+            Some(AwaitRoute::Workflow("r".into()))
         );
         assert_eq!(
             await_route(
@@ -1136,19 +1220,27 @@ mod tests {
             ),
             Some(AwaitRoute::Session("s2".into()))
         );
-        assert!(serves_listing("workflow", "codex"));
-        assert!(serves_listing("workflow_block", "codex"));
-        assert!(!serves_listing("workflow", "zcode"));
-        assert!(!serves_listing("workflow_block", "zcode"));
+        assert!(serves_listing("workflow", true, "codex"));
+        assert!(serves_listing("workflow", true, "opencode"));
+        assert!(serves_listing("job_list", true, "opencode"));
+        assert!(serves_listing("workflow_block", true, "codex"));
+        assert!(!serves_listing("workflow", false, "zcode"));
+        assert!(!serves_listing("workflow_block", false, "zcode"));
         // Jobs also exist in the zcode owner's registry.
-        assert!(serves_listing("job_list", "codex"));
-        assert!(serves_listing("job_list", "zcode"));
+        assert!(serves_listing("job_list", true, "codex"));
+        assert!(serves_listing("job_list", false, "zcode"));
         // A browser, unknown or unlabelled owner never answers these listings.
         for harness in [
             "chatgpt", "zai", "opencode", "hermes", "claude", "qoder", "",
         ] {
-            assert!(!serves_listing("job_list", harness), "job_list/{harness}");
-            assert!(!serves_listing("workflow", harness), "workflow/{harness}");
+            assert!(
+                !serves_listing("job_list", false, harness),
+                "job_list/{harness}"
+            );
+            assert!(
+                !serves_listing("workflow", false, harness),
+                "workflow/{harness}"
+            );
         }
     }
 }

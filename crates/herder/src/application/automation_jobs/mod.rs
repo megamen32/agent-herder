@@ -137,12 +137,23 @@ impl JobRegistry {
             .truncate(false)
             .open(self.path.with_extension("lock"))?;
         guard.lock()?;
-        let store = match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Store::default(),
-            Err(e) => return Err(e),
-        };
-        Ok((guard, store))
+        Ok((guard, Self::read_store(&self.path)?))
+    }
+
+    fn read_store(path: &Path) -> io::Result<Store> {
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(invalid_store),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Store::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn read_job(path: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        // Writers replace the whole file atomically, so routing needs no write lock.
+        Ok(Self::read_store(path)?
+            .jobs
+            .into_iter()
+            .find(|job| job.id == id))
     }
 
     pub fn start(
@@ -319,9 +330,17 @@ impl JobRegistry {
     /// Serialize an effect's dispatch with STOP. The caller must durably record
     /// its intent first and release this lock before waiting for the effect.
     #[cfg(target_os = "linux")]
-    pub(crate) fn while_running<T>(&self, id: &str, dispatch: impl FnOnce() -> T) -> io::Result<Option<T>> {
+    pub(crate) fn while_running<T>(
+        &self,
+        id: &str,
+        dispatch: impl FnOnce() -> T,
+    ) -> io::Result<Option<T>> {
         let (_guard, store) = self.load()?;
-        Ok(store.jobs.iter().any(|job| job.id == id && job.state == JobState::Running).then(dispatch))
+        Ok(store
+            .jobs
+            .iter()
+            .any(|job| job.id == id && job.state == JobState::Running)
+            .then(dispatch))
     }
 
     /// Reopen a job whose owner process exited before it completed. Callers

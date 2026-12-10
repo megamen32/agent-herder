@@ -612,6 +612,7 @@ pub struct OpenedOwner {
     pub authority: ScopedAuthority,
     pub owner: OwnerProfile,
     pub database: PathBuf,
+    pub legacy_workflow_owner: bool,
     pub gate: PathBuf,
     pub generation: String,
 }
@@ -834,6 +835,7 @@ fn open_bound_owner(path: &Path, stdio: bool) -> Result<OpenedOwner, Box<dyn std
     }
     Ok(OpenedOwner {
         authority,
+        legacy_workflow_owner: owner.has_native_codex_binding(),
         owner,
         database: profile.database,
         gate: profile.gate,
