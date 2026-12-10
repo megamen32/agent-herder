@@ -318,6 +318,19 @@ test('a conversation keeps the explicit ChatGPT mode label without the home togg
   assert.equal(await page.evaluate(() => clicks), 0);
 });
 
+test('a Russian UI mode switch names regular Chat inside a conversation', async t => {
+  const {page, call} = await fixture(t, 'old');
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="mode-selector"]').outerHTML =
+      '<button aria-haspopup="menu" aria-label="Переключить режим, текущий режим: ChatGPT">ChatGPT</button>' +
+      '<button aria-label="Выбрать модель ChatGPT">6 Pro</button>';
+  });
+  assert.deepEqual((await call('baseline')).value, ['old-user']);
+  assert.equal((await call('fill')).value, true);
+  assert.equal((await call('click')).value, true);
+  assert.equal(await page.evaluate(() => clicks), 1);
+});
+
 test('a first-send witness is bound to the same attempt ticket', async t => {
   const {page, call} = await fixture(t);
   const args = {ticket: 'attempt-1'};

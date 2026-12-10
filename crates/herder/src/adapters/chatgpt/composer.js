@@ -101,9 +101,11 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const [button] = candidates;
     return {editor, form, button: button && !button.disabled && button.getAttribute('aria-disabled') !== 'true' ? button : null};
   };
+  // The mode switch label is localized: English and Russian UIs are known.
+  const SWITCH_LABEL = /^(?:Switch mode, current mode|Переключить режим, текущий режим):\s*(.*)$/i;
   const modeControl = () => {
     const buttons = [...document.querySelectorAll('button')].filter(visible);
-    const switcher = buttons.find(button => /^Switch mode, current mode:/i.test(button.getAttribute('aria-label') || ''));
+    const switcher = buttons.find(button => SWITCH_LABEL.test((button.getAttribute('aria-label') || '').trim()));
     return switcher ?? buttons.find(button => {
       const label = (button.getAttribute('aria-label') || '').trim();
       const testid = button.getAttribute('data-testid') || '';
@@ -119,7 +121,8 @@ async function useChatGptComposer(request, {list, activity, conversation, newest
     const text = (button.innerText || '').trim();
     const value = `${label} ${text}`;
     if (/\bWork\b|Работа/i.test(value)) return 'work';
-    if (/^Switch mode, current mode: ChatGPT$/i.test(label)) {
+    const current = SWITCH_LABEL.exec(label)?.[1]?.trim();
+    if (current !== undefined && /^ChatGPT$/i.test(current)) {
       // The hydrated switch calls Chat “ChatGPT”. Confirm the selected regular Chat toggle.
       const selected = [...document.querySelectorAll('button[aria-pressed="true"]')].filter(visible)
         .map(b => (b.innerText || '').trim()).filter(t => /^(Chat|Work|Чат|Работа)$/i.test(t));
