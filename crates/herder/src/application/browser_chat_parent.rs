@@ -933,6 +933,12 @@ fn configured_route<'a>(
         .map(|(key, route)| (key.as_str(), route))
 }
 
+fn has_discoverable_project_route(routes: &BTreeMap<String, ChatRoute>) -> bool {
+    routes
+        .iter()
+        .any(|(key, route)| key.as_str() != WILDCARD && route.project)
+}
+
 fn remembered_route(path: &Path, session: &str) -> Option<RouteBinding> {
     read_route_memory_from(&route_memory_path(path)).remove(session)
 }
@@ -1016,6 +1022,9 @@ impl<M: BrowserMcp> BrowserChatSender<M> {
         &self,
         session: &str,
     ) -> Result<Option<(&str, &ChatRoute)>, ParentSinkError> {
+        if !has_discoverable_project_route(&self.routes) {
+            return Ok(None);
+        }
         let path = self
             .tab_file
             .as_deref()
@@ -1258,6 +1267,11 @@ mod tests {
             ("disabled".into(), route()),
             (WILDCARD.into(), project.clone()),
         ]);
+        assert!(has_discoverable_project_route(&routes));
+        assert!(!has_discoverable_project_route(&BTreeMap::from([(
+            WILDCARD.into(),
+            project.clone()
+        )])));
         let binding = RouteBinding {
             route: "telegram".into(),
             browser_id: project.browser_id,
