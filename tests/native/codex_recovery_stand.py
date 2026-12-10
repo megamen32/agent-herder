@@ -339,7 +339,8 @@ def attest_proxies(owner, codex, socket_path):
             children.update((task / "children").read_text().split())
         except FileNotFoundError:
             continue
-    require(len(children) == 3, f"expected three independent native Codex proxy processes, got {len(children)}")
+    # Recovery, session, workflow readers and create/control each own a proxy.
+    require(len(children) == 4, f"expected four independent native Codex proxy processes, got {len(children)}")
     command = [str(codex), "app-server", "proxy", "--sock", str(socket_path.resolve(strict=True))]
     for pid in children:
         process = Path(f"/proc/{pid}")
