@@ -675,7 +675,11 @@ impl WorkflowRepository {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
-        let receipt = serde_json::to_string(&(workflow, key, writer_key)).map_err(invalid_data)?;
+        check_state_lifetime(&file, workflow, definition_revision)?;
+        let receipt = match file.deleted_workflow_revisions.get(workflow) {
+            Some(deleted) => serde_json::to_string(&(workflow, key, writer_key, deleted)),
+            None => serde_json::to_string(&(workflow, key, writer_key)),
+        }.map_err(invalid_data)?;
         let fingerprint = if record_receipt {
             let payload = serde_json::to_vec(&(&value, secret, &metadata, expected_revision)).map_err(invalid_data)?;
             Some(digest(&payload))
@@ -683,12 +687,11 @@ impl WorkflowRepository {
             None
         };
         if record_receipt && let Some(result) = file.state_receipts.get(&receipt) {
-            if file.state_receipt_fingerprints.get(&receipt).is_some_and(|saved| Some(saved) != fingerprint.as_ref()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow state request key was reused with a different payload"));
+            if file.state_receipt_fingerprints.get(&receipt) != fingerprint.as_ref() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "workflow state request key payload conflicts with the saved receipt"));
             }
             return Ok(result.clone());
         }
-        check_state_lifetime(&file, workflow, definition_revision)?;
         if key.starts_with("__http_cookie/") {
             let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
             if !Self::is_builtin_name(workflow)
@@ -769,10 +772,10 @@ impl WorkflowRepository {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
+        check_state_lifetime(&file, workflow, definition_revision)?;
         if receipt.is_some_and(|receipt| file.state_deletions.contains(receipt)) {
             return Ok(None);
         }
-        check_state_lifetime(&file, workflow, definition_revision)?;
         let index = file
             .state
             .iter()
@@ -3619,7 +3622,11 @@ impl WorkflowApplication {
             };
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
-            if pending.iter().any(|call| matches!(call.kind.as_str(), "http" | "browser") && result["dispatch"][&call.key]["immediate_intent"] == true) {
+            if pending.iter().any(|call| {
+                matches!(call.kind.as_str(), "state.set" | "state.delete")
+                    || (matches!(call.kind.as_str(), "http" | "browser")
+                        && result["dispatch"][&call.key]["immediate_intent"] == true)
+            }) {
                 self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
             }
@@ -4441,6 +4448,7 @@ impl WorkflowApplication {
                 "stable_ask_keys",
                 "workflow",
                 "definition_revision",
+                "cron_automation_revision",
                 "owner_instance_id",
                 "workflow_name",
                 "requested_cpu_limit_ms",
@@ -4640,18 +4648,26 @@ impl WorkflowApplication {
                                     return;
                                 }
                                 let guarded = matches!(call.kind.as_str(), "http" | "browser");
-                                if guarded {
+                                if guarded || matches!(call.kind.as_str(), "state.set" | "state.delete") {
                                     let (mut result, metadata) = self.snapshot(&id, &source, &journal, &events, &args, Some((&pending, None)), completion_cursor);
-                                    if result["dispatch"][&call.key]["immediate_intent"] == true {
-                                        self.record(&id, JobState::Failed, Some(format!("{} outcome unknown after interrupted dispatch", call.kind)), None, metadata);
-                                        return;
+                                    if guarded {
+                                        if result["dispatch"][&call.key]["immediate_intent"] == true {
+                                            self.record(&id, JobState::Failed, Some(format!("{} outcome unknown after interrupted dispatch", call.kind)), None, metadata);
+                                            return;
+                                        }
+                                        result["dispatch"][&call.key]["immediate_intent"] = json!(true);
                                     }
-                                    result["dispatch"][&call.key]["immediate_intent"] = json!(true);
                                     if !self.persist_immediate_snapshot(&id, &result).await {
                                         return;
                                     }
                                 }
                                 let outcome = self.execute_immediate(&id, call).await;
+                                #[cfg(test)]
+                                if call.kind == "state.set" && outcome.is_ok()
+                                    && let Some(effect) = &self.immediate_test_effect
+                                {
+                                    effect();
+                                }
                                 let value = match outcome {
                                     Ok(value) => JournalValue::Ok { ok: true, value },
                                     Err(error) => JournalValue::Err { ok: false, error },
@@ -9005,6 +9021,21 @@ mod tests {
         assert_eq!(changed.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
+    #[test]
+    fn state_receipt_without_fingerprint_is_a_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.db");
+        let app = WorkflowApplication::open(&path).unwrap();
+        app.workflows.set_state("sample", "cursor", json!(1), false, None, None, None, "key").unwrap();
+        let mut file = app.workflows.read().unwrap();
+        file.state_receipt_fingerprints.clear();
+        app.workflows.write(&file).unwrap();
+        drop(app);
+        let app = WorkflowApplication::open(&path).unwrap();
+        let replay = app.workflows.set_state("sample", "cursor", json!(2), false, None, None, None, "key");
+        assert_eq!(replay.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
     #[tokio::test]
     async fn cron_restart_recovers_admission_before_ack_after_definition_edit() {
         let directory = tempfile::tempdir().unwrap();
@@ -9031,6 +9062,7 @@ mod tests {
             "definition_revision": definition.revision,
             "cron_automation_revision": occurrence.automation_revision,
         })), |_| false).unwrap().0;
+        app.record(&run.id, JobState::Completed, None, Some(json!(42)), json!({"args": event}));
         drop(app);
 
         let reopened = WorkflowApplication::open(&database).unwrap();
@@ -9186,11 +9218,36 @@ mod tests {
         repo.delete("sample", first.revision).unwrap();
         repo.save_source("sample", "async function main() {}", Some(0)).unwrap();
         assert!(repo.list_state("sample").unwrap().is_empty());
-        repo.set_state("sample", "cursor", json!(2), false, None, None, None, "replacement").unwrap();
+        repo.set_state("sample", "cursor", json!(2), false, None, None, None, "request-1").unwrap();
         assert!(repo.set_state_for_revision("sample", "cursor", json!(3), false, None, None, Some("old"), "old-write", Some(first.revision), true).is_err());
         let current = repo.list_state("sample").unwrap()[0].revision;
         assert!(repo.delete_state_for_revision("sample", "cursor", current, Some("old-delete"), Some(first.revision)).is_err());
         assert_eq!(repo.state_value("sample", "cursor").unwrap(), Some(json!(2)));
+    }
+
+    #[tokio::test]
+    async fn state_replay_keeps_the_original_write_key_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("owner.db");
+        let mut app = WorkflowApplication::open(&database).unwrap();
+        let source = compile_workflow("async function main() { const key = await state.get('pointer'); await state.set(String(key), 42); }").unwrap();
+        let pointer = |app: &WorkflowApplication, key: &str| {
+            app.workflows.set_state("sample", "pointer", json!(key), false, None, None, None, key).unwrap();
+        };
+        pointer(&app, "original");
+        app.immediate_test_effect = Some(Arc::new(|| panic!("simulated crash after state write")));
+        let run = app.jobs.admit("workflow", "state-replay", None, Some(json!({"workflow":"sample", "source":source})), |_| false).unwrap().0;
+        app.jobs.update(&run.id, |job| job.state = JobState::Running).unwrap();
+        let task_app = app.clone_for_task();
+        let id = run.id.clone();
+        assert!(tokio::spawn(async move { task_app.advance(id, source, Journal::new()).await }).await.is_err());
+        assert_eq!(app.workflows.state_value("sample", "original").unwrap(), Some(json!(42)));
+        drop(app);
+        let reopened = WorkflowApplication::open(&database).unwrap();
+        pointer(&reopened, "replacement");
+        reopened.tick();
+        assert_eq!(terminal(&reopened, &run.id).await.state, JobState::Completed);
+        assert_eq!(reopened.workflows.state_value("sample", "replacement").unwrap(), None);
     }
 
     #[tokio::test]
