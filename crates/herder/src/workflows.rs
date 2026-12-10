@@ -2810,8 +2810,11 @@ impl WorkflowApplication {
                     let metadata = job.metadata.get_or_insert_with(|| json!({}));
                     if !metadata["events"].is_array() { metadata["events"] = json!([]); }
                     let events = metadata["events"].as_array_mut().expect("events is an array");
-                    if events.iter().any(|event| event["kind"] == "cancel" && event["key"] == key) { return; }
-                    events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
+                    if let Some(event) = events.iter().find(|event| event["kind"] == "cancel" && event["key"] == key) {
+                        if event["outcome"] != "started" { return; }
+                    } else {
+                        events.push(json!({"kind":"cancel", "key":key, "session_ref":session, "outcome":"started"}));
+                    }
                     started = true;
                 });
                 if !started {
@@ -8142,6 +8145,55 @@ mod tests {
         assert_eq!(done.state, JobState::Cancelled);
         assert_eq!(stops.load(Ordering::SeqCst), 1);
         assert_eq!(done.metadata.unwrap()["events"][0]["kind"], "cancel");
+    }
+
+    #[tokio::test]
+    async fn cancellation_retries_started_stop_after_owner_restart() {
+        struct Stops(Arc<Mutex<Vec<String>>>);
+        impl ApplicationPort for Stops {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    if let catalog::Request::Stop(catalog::Stop::Stop { request_key, .. }) = request
+                    {
+                        self.0.lock().unwrap().push(request_key);
+                    }
+                    Some(CallToolResult::structured(json!({"outcome":"confirmed"})))
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let keys = Arc::new(Mutex::new(Vec::new()));
+        let port: Arc<dyn ApplicationPort> = Arc::new(Stops(keys.clone()));
+        let application = hosted(directory.path(), port.clone());
+        let job = application
+            .jobs
+            .start("workflow", "restart-cancel", None)
+            .unwrap();
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Cancelling;
+            job.result = Some(json!({"pending":[{"key":"0:agent.ask", "kind":"agent.ask", "args":{}}], "dispatch":{"0:agent.ask":{"session_ref":"session:child"}}, "journal":{}}));
+            job.metadata = Some(json!({"events":[{"kind":"cancel", "key":"0:agent.ask", "session_ref":"session:child", "outcome":"started"}]}));
+        }).unwrap();
+        drop(application);
+        let application = hosted(directory.path(), port.clone());
+        application.attach_reads(port);
+        assert_eq!(
+            application.jobs.get(&job.id).unwrap().unwrap().state,
+            JobState::Cancelling
+        );
+        application.tick();
+        assert_eq!(
+            terminal(&application, &job.id).await.state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            *keys.lock().unwrap(),
+            vec![format!("wf-cancel:{}:0:agent.ask", job.id)]
+        );
     }
 
     #[tokio::test]

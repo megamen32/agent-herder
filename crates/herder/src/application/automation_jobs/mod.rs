@@ -98,6 +98,9 @@ impl JobRegistry {
             let owner = registry.owner_file(&job.id)?;
             match owner.try_lock() {
                 Ok(()) => {
+                    if job.kind == "workflow" && job.state == JobState::Cancelling {
+                        continue;
+                    }
                     job.updated_at_ms = now_ms();
                     if job.state == JobState::Cancelling {
                         job.state = JobState::Cancelled;
