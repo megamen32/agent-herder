@@ -694,6 +694,7 @@ pub struct BoundOwner {
 
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {
     let registry = Arc::new(DependencyRegistry::new());
+    let message_prefix = opened.owner.callback_message_prefix.clone();
     let fallback = opened.clone();
     let binding = match build_with_registry(opened, registry.clone()) {
         Ok(binding) => binding,
@@ -704,6 +705,7 @@ pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>
         }
     };
     registry.configure(vec![binding.source.clone()])?;
+    crate::local_owner::configure_callback_delivery(std::slice::from_ref(&binding), message_prefix);
     automation_driver::start(vec![binding.driver_owner()])?;
     super::owner_multi::serve_bindings(vec![binding]).await
 }

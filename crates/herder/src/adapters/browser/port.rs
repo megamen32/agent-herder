@@ -369,19 +369,7 @@ impl Page {
                 let skip = rows.len().saturating_sub(limit);
                 rows.into_iter()
                     .skip(skip)
-                    .map(|m| {
-                        let role = match m.role {
-                            ChatGptRole::User => "user",
-                            ChatGptRole::Assistant => "assistant",
-                        };
-                        let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
-                        if let Some(t) = m.create_time.and_then(|s| {
-                            chrono::DateTime::from_timestamp_millis((s * 1000.0) as i64)
-                        }) {
-                            row["timestamp"] = json!(t.to_rfc3339());
-                        }
-                        row
-                    })
+                    .map(|m| chatgpt_message(session, m))
                     .collect()
             }
             Self::DeepSeek(page) => {
@@ -507,6 +495,30 @@ impl Page {
     }
 }
 
+fn chatgpt_message(session: &str, m: crate::adapters::chatgpt::NormalizedMessage) -> Value {
+    let role = match m.role {
+        ChatGptRole::User => "user",
+        ChatGptRole::Assistant => "assistant",
+    };
+    let mut row = message(session, m.id, role, m.text, m.model, m.attachments);
+    if let Some(phase) = m.phase {
+        row["phase"] = json!(phase);
+    }
+    if let Some(status) = m.completion_status {
+        row["completionStatus"] = json!(status);
+    }
+    if let Some(ended) = m.end_turn {
+        row["endTurn"] = json!(ended);
+    }
+    if let Some(t) = m
+        .create_time
+        .and_then(|s| chrono::DateTime::from_timestamp_millis((s * 1000.0) as i64))
+    {
+        row["timestamp"] = json!(t.to_rfc3339());
+    }
+    row
+}
+
 fn message(
     session: &str,
     id: String,
@@ -531,4 +543,37 @@ fn message(
         row["model"] = Value::String(model);
     }
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chatgpt_completion_metadata_survives_public_message_projection() {
+        let source = json!({
+            "id":"answer", "role":"assistant", "text":"PONG callback", "create_time":2.0,
+            "model":null, "phase":"final", "completionStatus":"finished_successfully", "endTurn":true
+        });
+        let project =
+            |value| chatgpt_message("chatgpt::child", serde_json::from_value(value).unwrap());
+        let message = project(source.clone());
+        assert_eq!(message["phase"], "final");
+        assert_eq!(message["completionStatus"], "finished_successfully");
+        assert_eq!(message["endTurn"], true);
+        assert_eq!(message["sessionId"], "chatgpt::child");
+        assert_eq!(message["nativeMessageId"], "answer");
+        let mut partial = source.clone();
+        partial["endTurn"] = json!(false);
+        assert_eq!(project(partial)["endTurn"], false);
+        let mut absent = source;
+        let fields = absent.as_object_mut().unwrap();
+        fields.remove("phase");
+        fields.remove("completionStatus");
+        fields.remove("endTurn");
+        let absent = project(absent);
+        for field in ["phase", "completionStatus", "endTurn"] {
+            assert!(absent.get(field).is_none());
+        }
+    }
 }

@@ -3,6 +3,7 @@
 #[path = "zcode/recovery.rs"]
 mod admission_readback;
 mod browser_interrupt;
+mod chatgpt_turn;
 
 use crate::{
     adapters::{
@@ -340,6 +341,12 @@ impl AhapOpenCode {
         if !self.matches(address) || !valid_native_id(event_id) {
             return Ok(false);
         }
+        if self.policy.harness == "chatgpt" && self.native_browser() {
+            return Ok(chatgpt_turn::read(self, address)?.is_some_and(|turn| {
+                turn.turn_id == event_id
+                    && turn.status == crate::application::scoped_stop::wait_automation::NativeTurnStatus::Completed
+            }));
+        }
         let session = self.raw_call("getSession", json!({"id": address.native_session_id}))?;
         Ok(exact_completed_turn(
             &session,
@@ -549,6 +556,9 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
         if !self.matches(target) {
             return Err(ReadError("wrong instance".into()));
         }
+        if self.policy.harness == "chatgpt" && self.native_browser() {
+            return chatgpt_turn::read(self, target);
+        }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
         if !exact_native_session(&session, &target.native_session_id, &self.policy.harness) {
             return Ok(None);
@@ -581,6 +591,9 @@ impl crate::application::scoped_stop::wait_automation::NativeTurnReader for Ahap
     {
         if !self.matches(target) || !valid_native_id(turn_id) {
             return Ok(None);
+        }
+        if self.policy.harness == "chatgpt" && self.native_browser() {
+            return Ok(chatgpt_turn::read(self, target)?.filter(|turn| turn.turn_id == turn_id));
         }
         let session = self.raw_call("getSession", json!({"id":target.native_session_id}))?;
         Ok(
@@ -1476,6 +1489,7 @@ for line in sys.stdin:
  elif m=='getSessionMessages':
   v=[{'id':native_id,'role':'user','text':'hi','inputId':'key'}]
   if os.environ['MODE']=='recovery' or os.environ['MODE']=='zcode_eof' and os.path.exists(os.environ['TRACE']+'.wire'):v=[{'id':native_id,'nativeMessageId':native_id,'role':'user','sourceCommandId':'queue_agent-herder:auto:key','sessionId':session}]
+  if os.environ['MODE']=='chatgpt-turn':v=json.load(open(os.environ['TRACE']+'.messages'))
   if os.environ['MODE']=='duplicate':v.append({'id':native_id,'role':'assistant','text':'ambiguous'})
   if automatic:v=[{'id':native_id,'nativeMessageId':native_id,'role':'system','nativeInputType':'synthetic','inputId':'key','sessionId':session}]
  else:raise Exception(m)
@@ -1831,6 +1845,137 @@ for line in sys.stdin:
         let trace = fs::read_to_string(f.0.join("trace")).unwrap();
         assert!(!trace.lines().any(|m| m == "createSession"));
     }
+    #[test]
+    fn chatgpt_completion_reads_exact_final_answer_for_latest_native_input() {
+        use crate::application::scoped_stop::wait_automation::{
+            NativeTurnReader, NativeTurnStatus,
+        };
+        let (f, adapter) =
+            setup_with_policy("chatgpt-turn", "chatgpt", SendMode::Queue, "chatgpt::child")
+                .unwrap();
+        let target = SessionAddress {
+            instance: adapter.instance.clone(),
+            native_session_id: "chatgpt::child".into(),
+        };
+        let row = |id, role, text| {
+            json!({
+                "id":id, "nativeMessageId":id, "sessionId":"chatgpt::child", "role":role, "text":text
+            })
+        };
+        let final_answer = |id, text| {
+            let mut answer = row(id, "assistant", text);
+            answer["phase"] = json!("final");
+            answer["completionStatus"] = json!("finished_successfully");
+            answer["endTurn"] = json!(true);
+            answer
+        };
+        let mut commentary = row("commentary", "assistant", "not the final answer");
+        commentary["phase"] = json!("commentary");
+        commentary["endTurn"] = json!(false);
+        let complete = vec![
+            row("old-input", "user", "old question"),
+            final_answer("old-answer", "stale answer"),
+            row("current-input", "user", "current question"),
+            commentary,
+            final_answer("current-answer", "PONG callback"),
+        ];
+        let write = |rows: &[Value]| {
+            fs::write(
+                f.0.join("trace.messages"),
+                serde_json::to_vec(rows).unwrap(),
+            )
+            .unwrap()
+        };
+        write(&complete);
+        let observed = adapter
+            .current_turn(&target)
+            .unwrap()
+            .expect("terminal ChatGPT turn");
+        assert_eq!(observed.turn_id, "current-input");
+        assert_eq!(observed.status, NativeTurnStatus::Completed);
+        assert_eq!(observed.last_assistant.as_deref(), Some("PONG callback"));
+        assert_eq!(
+            adapter.observed_turn(&target, "current-input").unwrap(),
+            Some(observed)
+        );
+        assert!(
+            adapter
+                .observed_turn(&target, "old-input")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            adapter
+                .confirms_completed_turn(&target, "current-input")
+                .unwrap()
+        );
+        assert!(
+            !adapter
+                .confirms_completed_turn(&target, "old-input")
+                .unwrap()
+        );
+
+        for (field, value) in [
+            ("endTurn", json!(false)),
+            ("completionStatus", json!("in_progress")),
+        ] {
+            let mut rows = complete.clone();
+            rows[4][field] = value;
+            write(&rows);
+            let turn = adapter
+                .current_turn(&target)
+                .unwrap()
+                .expect("running native input");
+            assert_eq!(turn.status, NativeTurnStatus::Running, "{field}");
+            assert_eq!(turn.last_assistant, None);
+            assert!(
+                !adapter
+                    .confirms_completed_turn(&target, "current-input")
+                    .unwrap()
+            );
+        }
+        for (field, value) in [
+            ("endTurn", Value::Null),
+            ("completionStatus", Value::Null),
+            ("phase", json!("commentary")),
+            ("phase", json!("analysis")),
+            ("recipient", json!("private-tool")),
+            ("role", json!("tool")),
+            ("sessionId", json!("chatgpt::other")),
+            ("nativeMessageId", json!("other-answer")),
+            ("id", json!("current-input")),
+            ("partial", json!(true)),
+        ] {
+            let mut rows = complete.clone();
+            rows[4][field] = value;
+            write(&rows);
+            assert!(adapter.current_turn(&target).unwrap().is_none(), "{field}");
+        }
+        write(&complete[..3]);
+        assert!(adapter.current_turn(&target).unwrap().is_none());
+        let mut newer = complete;
+        newer.push(row("later-input", "user", "unrelated later turn"));
+        write(&newer);
+        assert!(
+            adapter
+                .observed_turn(&target, "current-input")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !adapter
+                .confirms_completed_turn(&target, "current-input")
+                .unwrap()
+        );
+        drop(adapter);
+        assert!(
+            !fs::read_to_string(f.0.join("trace"))
+                .unwrap()
+                .lines()
+                .any(|method| matches!(method, "sendMessage" | "createSession"))
+        );
+    }
+
     #[test]
     fn browser_adapter_refusal_preserves_only_closed_reasons_and_unknown_stays_unknown() {
         for (mode, expected) in [
