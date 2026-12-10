@@ -86,6 +86,13 @@ const overview: WorkflowOverview = {
 };
 
 describe("workflow API contract", () => {
+  it("exposes workflow sections as native navigation buttons, not incomplete tabs", () => {
+    const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection="definitions" />);
+    expect(markup).toContain('<nav class="workflow-tabs" aria-label="Разделы workflows">');
+    expect(markup).not.toContain('role="tab');
+    expect(markup).toContain('aria-current="page"');
+    expect(markup.match(/<button type="button" aria-current=/g)).toHaveLength(4);
+  });
   it.each(["executions", "active"] as const)("offers inspection retry on %s", (section) => {
     const execution = { ...overview.activeRuns[0], inspectionErrors: { graph: "graph unavailable" } };
     const markup = renderToStaticMarkup(<WorkflowWorkspace overview={overview} initialSection={section} selectedExecution={execution} onRetryInspection={() => {}} />);

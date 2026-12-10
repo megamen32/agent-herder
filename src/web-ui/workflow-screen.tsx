@@ -196,7 +196,7 @@ export function WorkflowWorkspace({
       </div>
     </header>
 
-    <nav className="workflow-tabs" role="tablist" aria-label="Разделы workflows">{(Object.keys(sectionLabels) as WorkflowSection[]).map((id) => <button type="button" role="tab" aria-selected={section === id} key={id} onClick={() => chooseSection(id)}>{sectionLabels[id]}<span>{id === "definitions" ? overview.definitions.length : id === "automations" ? overview.automations.length : id === "executions" ? overview.executions.length : overview.activeRuns.length}</span></button>)}</nav>
+    <nav className="workflow-tabs" aria-label="Разделы workflows">{(Object.keys(sectionLabels) as WorkflowSection[]).map((id) => <button type="button" aria-current={section === id ? "page" : "false"} key={id} onClick={() => chooseSection(id)}>{sectionLabels[id]}<span>{id === "definitions" ? overview.definitions.length : id === "automations" ? overview.automations.length : id === "executions" ? overview.executions.length : overview.activeRuns.length}</span></button>)}</nav>
     {operationError && <div className="workflow-operation-error" role="alert">{operationError}</div>}
 
     {section === "definitions" && <div className="workflow-definition-layout">

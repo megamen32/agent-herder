@@ -7,7 +7,7 @@
 .workflow-summary b { color: var(--text); font-size: 18px; font-weight: 550; }
 .workflow-tabs { display: flex; gap: 5px; max-width: 1500px; margin: 0 auto 18px; padding: 4px; overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-1); }
 .workflow-tabs button { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 8px 13px; border-radius: 9px; background: transparent; color: var(--muted); white-space: nowrap; }
-.workflow-tabs button[aria-selected="true"] { background: var(--surface-hover); color: var(--text); }
+.workflow-tabs button[aria-current="page"] { background: var(--surface-hover); color: var(--text); }
 .workflow-tabs span { display: grid; min-width: 20px; height: 20px; place-items: center; border-radius: 999px; background: var(--surface-3); font-size: 10px; }
 .workflow-tabs button:focus-visible, .workflow-definition-items button:focus-visible, .workflow-run-row:focus-visible, .workflow-automation button:focus-visible, .workflow-session-link:focus-visible, .workflow-code-field textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .workflow-operation-error, .workflow-run-error { max-width: 1500px; margin: 0 auto 14px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--status-error) 45%, var(--border)); border-radius: 9px; background: color-mix(in srgb, var(--status-error) 9%, var(--surface-1)); color: var(--status-error); }
