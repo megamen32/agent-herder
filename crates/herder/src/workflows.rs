@@ -874,6 +874,7 @@ pub struct WorkflowApplication {
     blocks: BlockRepository,
     jobs: Arc<JobRegistry>,
     host: Option<Arc<WorkflowHost>>,
+    owns_legacy_jobs: bool,
     inflight: Arc<Mutex<BTreeMap<String, String>>>,
     slots: Arc<Mutex<ModelSlots>>,
     #[cfg(target_os = "linux")]
@@ -1631,11 +1632,15 @@ impl WorkflowApplication {
 
     /// Both the workflow engine and the owner's wait tools open this store.
     pub fn open_jobs(database: &Path) -> io::Result<JobRegistry> {
-        Self::open_job_store(Self::workflow_jobs_path(database))
+        JobRegistry::open_with_queued(Self::workflow_jobs_path(database), signed_finding)
     }
 
-    pub fn open_job_store(path: PathBuf) -> io::Result<JobRegistry> {
-        JobRegistry::open_with_queued(path, signed_finding)
+    pub fn read_job(database: &Path, id: &str) -> io::Result<Option<JobRecord>> {
+        JobRegistry::read_job(&Self::workflow_jobs_path(database), id)
+    }
+
+    pub fn job_owner(job: &JobRecord) -> Option<&str> {
+        job.metadata.as_ref()?.get("owner_instance_id")?.as_str()
     }
 
     pub fn open(database: &Path) -> io::Result<Self> {
@@ -1650,6 +1655,7 @@ impl WorkflowApplication {
             blocks,
             jobs,
             host: None,
+            owns_legacy_jobs: true,
             inflight: Arc::new(Mutex::new(BTreeMap::new())),
             slots: Arc::new(Mutex::new(ModelSlots::default())),
             #[cfg(target_os = "linux")]
@@ -1672,12 +1678,28 @@ impl WorkflowApplication {
         });
     }
 
+    pub fn with_legacy_jobs(mut self, owns_legacy_jobs: bool) -> Self {
+        self.owns_legacy_jobs = owns_legacy_jobs;
+        self
+    }
+
+    fn owns_job(&self, job: &JobRecord) -> bool {
+        match Self::job_owner(job) {
+            Some(owner) => self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.instance_ref == owner),
+            None => self.owns_legacy_jobs,
+        }
+    }
+
     fn clone_for_task(&self) -> Arc<Self> {
         Arc::new(Self {
             workflows: self.workflows.clone(),
             blocks: self.blocks.clone(),
             jobs: Arc::clone(&self.jobs),
             host: self.host.clone(),
+            owns_legacy_jobs: self.owns_legacy_jobs,
             inflight: Arc::clone(&self.inflight),
             slots: Arc::clone(&self.slots),
             #[cfg(target_os = "linux")]
@@ -1722,6 +1744,9 @@ impl WorkflowApplication {
             }
         }
         let mut metadata = json!({"args": args, "stable_ask_keys": true});
+        if let Some(host) = &self.host {
+            metadata["owner_instance_id"] = json!(host.instance_ref);
+        }
         if name == "coderabbit-fix"
             && let Some(identity) = worktree_identity(&args["worktree"])
         {
@@ -1778,10 +1803,13 @@ impl WorkflowApplication {
             .map_err(|_| "coderabbit_owner_policy_mismatch")?;
         let identity =
             worktree_identity(&args["worktree"]).ok_or("coderabbit_snapshot_unavailable")?;
-        let metadata = json!({
+        let mut metadata = json!({
             "args":args, "worktree_identity":identity, "isolated_policy":policy,
             "github":{"repository_id":repo,"comment_id":comment,"delivery":delivery},
         });
+        if let Some(host) = &self.host {
+            metadata["owner_instance_id"] = json!(host.instance_ref);
+        }
         self.jobs
             .admit("workflow", request_key, None, Some(metadata), |job| {
                 let existing = job.metadata.as_ref().unwrap_or(&Value::Null);
@@ -1935,6 +1963,7 @@ impl WorkflowApplication {
         let mut occupied = BTreeMap::<SlotKey, usize>::new();
         for dispatch in jobs
             .iter()
+            .filter(|job| self.owns_job(job))
             .filter(|job| {
                 matches!(
                     job.state,
@@ -1951,7 +1980,7 @@ impl WorkflowApplication {
                 *occupied.entry(key).or_default() += 1;
             }
         }
-        for job in &jobs {
+        for job in jobs.iter().filter(|job| self.owns_job(job)) {
             if signed_finding(job) && !job.state.terminal() {
                 self.tick_finding(job, &jobs);
                 continue;
@@ -2338,6 +2367,7 @@ impl WorkflowApplication {
                 "worktree_identity",
                 "repair_worker",
                 "stable_ask_keys",
+                "owner_instance_id",
             ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
@@ -5430,32 +5460,57 @@ mod tests {
         assert!(repository.get("second").unwrap().is_some());
     }
 
-    #[test]
-    fn workflow_tick_and_wait_use_the_selected_job_store() {
+    #[tokio::test]
+    async fn shared_workflow_tick_only_resumes_its_owner_and_codex_resumes_legacy() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("owner.db");
-        let first = WorkflowApplication::open(&database).unwrap();
-        let second_jobs = Arc::new(
-            WorkflowApplication::open_job_store(
-                directory.path().join("owner.workflow-jobs.other.json"),
+        let mut codex = hosted(directory.path(), Arc::new(FakeReads));
+        let mut opencode = hosted(directory.path(), Arc::new(FakeReads));
+        let codex_app = Arc::get_mut(&mut codex).unwrap();
+        Arc::get_mut(codex_app.host.as_mut().unwrap())
+            .unwrap()
+            .instance_ref = "codex".into();
+        let opencode_app = Arc::get_mut(&mut opencode).unwrap();
+        Arc::get_mut(opencode_app.host.as_mut().unwrap())
+            .unwrap()
+            .instance_ref = "opencode".into();
+        opencode_app.owns_legacy_jobs = false;
+        let run = codex
+            .start_run(
+                "owned".into(),
+                "export default async function main() { await sleep(0); return 'owned'; }".into(),
+                json!({}),
             )
-            .unwrap(),
-        );
-        let second = WorkflowApplication::open_with_jobs(&database, second_jobs.clone()).unwrap();
-        let job = second_jobs.start("workflow", "second-owner", None).unwrap();
-        second_jobs
-            .update(&job.id, |record| record.state = JobState::Cancelling)
             .unwrap();
-        first.tick();
+        let legacy = codex.jobs.start("workflow", "legacy", None).unwrap();
+        codex
+            .advance(
+                legacy.id.clone(),
+                "async function main() { await sleep(0); return 'legacy'; }".into(),
+                Journal::new(),
+            )
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while codex.jobs.get(&run.id).unwrap().unwrap().state != JobState::Waiting {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for (id, owner) in [(&run.id, Some("codex")), (&legacy.id, None)] {
+            let stored = WorkflowApplication::read_job(&database, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(WorkflowApplication::job_owner(&stored), owner);
+            opencode.tick();
+            assert_eq!(opencode.jobs.get(id).unwrap().unwrap(), stored);
+        }
+        codex.tick();
+        assert_eq!(terminal(&codex, &run.id).await.result, Some(json!("owned")));
         assert_eq!(
-            second_jobs.get(&job.id).unwrap().unwrap().state,
-            JobState::Cancelling
-        );
-        assert!(first.jobs.get(&job.id).unwrap().is_none());
-        second.tick();
-        assert_eq!(
-            second_jobs.get(&job.id).unwrap().unwrap().state,
-            JobState::Cancelled
+            terminal(&codex, &legacy.id).await.result,
+            Some(json!("legacy"))
         );
     }
 

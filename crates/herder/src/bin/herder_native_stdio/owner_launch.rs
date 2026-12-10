@@ -571,7 +571,7 @@ struct OwnerNativeReader {
 }
 
 pub(super) fn open_workflow_host(
-    (database, jobs): (&std::path::Path, Arc<JobRegistry>),
+    (database, jobs, legacy_owner): (&std::path::Path, Arc<JobRegistry>, bool),
     identity: ConnectionIdentity,
     (create, deliver): (Arc<dyn ApplicationPort>, Arc<dyn ApplicationPort>),
     create_resolver: Arc<dyn WorkflowCreateResolver>,
@@ -580,18 +580,20 @@ pub(super) fn open_workflow_host(
     workspace: &std::path::Path,
 ) -> std::io::Result<Arc<WorkflowApplication>> {
     Ok(Arc::new(
-        WorkflowApplication::open_with_jobs(database, jobs)?.with_host(WorkflowHost {
-            identity,
-            create,
-            create_resolver: Some(create_resolver),
-            deliver,
-            mcp: Relay::configured().map(Arc::new),
-            callback: Some(Arc::new(CloudWorkflowCallback)),
-            reader,
-            instance_ref: instance_ref.to_owned(),
-            cwd: workspace.to_string_lossy().into_owned(),
-            reads: std::sync::OnceLock::new(),
-        }),
+        WorkflowApplication::open_with_jobs(database, jobs)?
+            .with_legacy_jobs(legacy_owner)
+            .with_host(WorkflowHost {
+                identity,
+                create,
+                create_resolver: Some(create_resolver),
+                deliver,
+                mcp: Relay::configured().map(Arc::new),
+                callback: Some(Arc::new(CloudWorkflowCallback)),
+                reader,
+                instance_ref: instance_ref.to_owned(),
+                cwd: workspace.to_string_lossy().into_owned(),
+                reads: std::sync::OnceLock::new(),
+            }),
     ))
 }
 
@@ -1445,9 +1447,7 @@ fn build_owner(
         .codex_recovery
         .as_ref()
         .and_then(|profile| profile.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_job_store(
-        opened.workflow_jobs_path,
-    )?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1514,7 +1514,7 @@ fn build_owner(
         })
         .transpose()?;
     let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs),
+        (&policy.db, workflow_jobs, opened.legacy_workflow_owner),
         identity.clone(),
         (create.clone(), deliver.clone()),
         Arc::new(ScopedCreateResolver::new(
@@ -1573,6 +1573,7 @@ fn build_owner(
         }),
         adapter_available: true,
         workflow_engine: true,
+        legacy_workflow_owner: opened.legacy_workflow_owner,
         autopilot,
         process,
         harness: "codex".into(),

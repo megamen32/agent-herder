@@ -10,6 +10,7 @@ use herder::{
         create_prompt::FreshSessionGrantPolicy, mcp_task_server::ScopedTaskServer,
     },
     domain::address::SessionRef,
+    workflows::WorkflowApplication,
 };
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
@@ -249,10 +250,24 @@ fn await_route(tool: &str, args: Option<&serde_json::Map<String, Value>>) -> Opt
     }
 }
 
-fn unique_workflow_owner<T>(probes: impl IntoIterator<Item = (T, Option<bool>)>) -> Option<T> {
+fn workflow_owner(bindings: &[BoundOwner], run_id: &str) -> Option<String> {
+    let mut databases = HashSet::new();
     let mut owner = None;
-    for (binding, found) in probes {
-        if found? && owner.replace(binding).is_some() {
+    for binding in bindings.iter().filter(|binding| binding.workflow_engine) {
+        let db = &binding.policy.db;
+        if !databases.insert(db) {
+            continue;
+        }
+        let Some(job) = WorkflowApplication::read_job(db, run_id).ok()? else {
+            continue;
+        };
+        let instance = WorkflowApplication::job_owner(&job).or_else(|| {
+            bindings
+                .iter()
+                .find(|candidate| candidate.legacy_workflow_owner && &candidate.policy.db == db)
+                .map(|candidate| candidate.instance.instance_id.as_str())
+        })?;
+        if owner.replace(instance.to_owned()).is_some() {
             return None;
         }
     }
@@ -326,42 +341,18 @@ impl MultiOwner {
                     use herder::mcp::await_turn;
                     use std::time::Duration;
                     let begun = tokio::time::Instant::now();
-                    let limit = Duration::from_millis(await_turn::timeout_ms(
-                        args.get("timeout_ms").and_then(Value::as_u64),
-                    ));
+                    let timeout = args.get("timeout_ms").and_then(|value| {
+                        herder::mcp::lax_int::lax_int(value.clone()).ok().flatten()
+                    });
+                    let limit = Duration::from_millis(await_turn::timeout_ms(timeout));
                     let deadline = begun + limit;
-                    let status = CallToolRequestParams::new("workflow_status").with_arguments(
-                        serde_json::Map::from_iter([("run_id".into(), json!(run_id))]),
-                    );
-                    let probes = self
-                        .bindings
-                        .iter()
-                        .filter(|binding| binding.workflow_engine)
-                        .map(|binding| {
-                            let probe = binding.server.call_tool(status.clone(), ctx.clone());
-                            let expected_run_id = &run_id;
-                            async move {
-                                let found = match probe.await {
-                                    Ok(CallToolResponse::Complete(result)) => {
-                                        result.structured_content.and_then(|content| {
-                                            if result.is_error == Some(true) {
-                                                (content["code"] == "workflow_run_not_found")
-                                                    .then_some(false)
-                                            } else {
-                                                (content["run"]["id"].as_str()
-                                                    == Some(expected_run_id.as_str()))
-                                                .then_some(true)
-                                            }
-                                        })
-                                    }
-                                    _ => None,
-                                };
-                                (binding, found)
-                            }
-                        });
+                    let bindings = self.bindings.clone();
+                    let lookup_id = run_id.clone();
+                    let lookup =
+                        tokio::task::spawn_blocking(move || workflow_owner(&bindings, &lookup_id));
                     let results = tokio::select! {
                         _ = ctx.ct.cancelled() => return Ok(denied("cancelled")),
-                        results = tokio::time::timeout_at(deadline, futures_util::future::join_all(probes)) => results,
+                        results = tokio::time::timeout_at(deadline, lookup) => results,
                     };
                     let Ok(results) = results else {
                         return Ok(CallToolResult::structured(await_turn::timed_out(
@@ -374,14 +365,19 @@ impl MultiOwner {
                         ))
                         .into());
                     };
-                    let Some(owner) = unique_workflow_owner(results) else {
+                    let Some(owner) = results
+                        .ok()
+                        .flatten()
+                        .and_then(|id| self.by_instance(&id).ok())
+                        .filter(|binding| binding.workflow_engine)
+                    else {
                         return Ok(CallToolResult::structured_error(json!({
                             "code":"instance_or_session_required", "effect":"none",
                             "message":"Cannot identify one workflow owner; pass target.instance_ref."
                         })).into());
                     };
                     let mut request = request;
-                    if args.get("timeout_ms").is_none_or(Value::is_u64) {
+                    if timeout.is_some() || args.get("timeout_ms").is_none_or(Value::is_null) {
                         let mut args = args;
                         args.insert(
                             "timeout_ms".into(),
@@ -1007,29 +1003,6 @@ impl ServerHandler for MultiOwner {
             .await
     }
 }
-fn isolate_workflow_stores(profiles: &mut [OpenedOwner]) {
-    let mut engines: Vec<_> = profiles
-        .iter_mut()
-        .filter(|profile| {
-            profile.owner.has_native_codex_binding()
-                || owner_launch::has_native_opencode_binding(&profile.owner)
-        })
-        .collect();
-    // Keep legacy runs on the original Codex store when profiles share a DB.
-    engines.sort_by_key(|profile| {
-        (
-            !profile.owner.has_native_codex_binding(),
-            profile.owner.instance.clone(),
-        )
-    });
-    let mut used = HashSet::new();
-    for profile in engines {
-        if !used.insert(profile.workflow_jobs_path.clone()) {
-            profile.workflow_jobs_path = profile.separate_workflow_jobs_path();
-            used.insert(profile.workflow_jobs_path.clone());
-        }
-    }
-}
 
 async fn build_bindings(
     mut profiles: Vec<OpenedOwner>,
@@ -1054,7 +1027,16 @@ async fn build_bindings(
             );
         }
     }
-    isolate_workflow_stores(&mut profiles);
+    // Match the legacy store's first Codex owner when profiles share a database.
+    let mut codex: Vec<_> = profiles
+        .iter_mut()
+        .filter(|profile| profile.legacy_workflow_owner)
+        .collect();
+    codex.sort_by(|a, b| a.owner.instance.cmp(&b.owner.instance));
+    let mut databases = HashSet::new();
+    for profile in codex {
+        profile.legacy_workflow_owner = databases.insert(profile.database.clone());
+    }
     let registry =
         Arc::new(herder::application::scoped_stop::wait_automation::DependencyRegistry::new());
     // Read before the profiles move into their owners.
@@ -1187,27 +1169,6 @@ fn is_instance_scoped_listing(tool: &str) -> bool {
 mod tests {
     use super::{AwaitRoute, await_route, is_instance_scoped_listing, serves_listing};
     use serde_json::json;
-
-    #[test]
-    fn workflow_wait_selects_only_a_confirmed_unique_owner() {
-        use super::unique_workflow_owner;
-        assert_eq!(
-            unique_workflow_owner([("opencode", Some(false)), ("codex", Some(true))]),
-            Some("codex")
-        );
-        assert_eq!(
-            unique_workflow_owner([("opencode", Some(true)), ("codex", Some(true))]),
-            None
-        );
-        assert_eq!(
-            unique_workflow_owner([("opencode", None), ("codex", Some(true))]),
-            None
-        );
-        assert_eq!(
-            unique_workflow_owner([("opencode", Some(false)), ("codex", Some(false))]),
-            None
-        );
-    }
 
     #[test]
     fn instance_scoped_listings_name_their_serving_harnesses() {

@@ -901,7 +901,9 @@ impl ApplicationPort for OwnerApp {
             }
             if matches!(
                 &request,
-                catalog::Request::JobList(_) | catalog::Request::JobGet(_)
+                catalog::Request::JobList(_)
+                    | catalog::Request::JobGet(_)
+                    | catalog::Request::JobCancel(_)
             ) {
                 if !matches!(identity.caller(), Caller::Principal(p) if p.id == self.policy.principal)
                 {
@@ -1222,9 +1224,7 @@ pub async fn build(
     ));
     let profile = opened.owner.opencode_recovery;
     let handoff = profile.as_ref().and_then(|p| p.legacy_handoff.clone());
-    let workflow_jobs = Arc::new(WorkflowApplication::open_job_store(
-        opened.workflow_jobs_path,
-    )?);
+    let workflow_jobs = Arc::new(WorkflowApplication::open_jobs(&policy.db)?);
     let waits = Arc::new(
         WaitAutomationApplication::new(
             source.clone(),
@@ -1251,7 +1251,7 @@ pub async fn build(
     });
     let messages = Arc::new(Mutex::new((*reader).clone()));
     let workflows = open_workflow_host(
-        (&policy.db, workflow_jobs),
+        (&policy.db, workflow_jobs, false),
         identity.clone(),
         (create.clone(), deliver.clone()),
         Arc::new(ScopedCreateResolver::new(
@@ -1296,6 +1296,7 @@ pub async fn build(
         callback_control: None,
         adapter_available: true,
         workflow_engine: true,
+        legacy_workflow_owner: false,
         autopilot: None,
         harness: "opencode".into(),
         session_recovery,
