@@ -5,8 +5,10 @@ mod workflows;
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use herder::{application::scoped_stop::mcp_task_server::ScopedTaskServer, mcp::catalog};
@@ -271,7 +273,24 @@ async fn message_status(
     }
     Ok(Json(result))
 }
-pub fn routes(panel: Panel) -> Router {
+async fn workflow_owner(
+    State(oauth): State<Arc<crate::oauth::OAuthService>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if oauth.check_owner(request.headers()).await.is_err() {
+        return error(StatusCode::UNAUTHORIZED, "owner_sso_required").into_response();
+    }
+    next.run(request).await
+}
+
+pub fn routes(panel: Panel, workflow_sso: Option<Arc<crate::oauth::OAuthService>>) -> Router {
+    let workflows = workflows::routes();
+    let workflows = if let Some(oauth) = workflow_sso {
+        workflows.route_layer(middleware::from_fn_with_state(oauth, workflow_owner))
+    } else {
+        workflows
+    };
     Router::new()
         .route(
             "/api/rag/settings",
@@ -291,7 +310,32 @@ pub fn routes(panel: Panel) -> Router {
             "/api/sessions/{harness}/{id}/message-status",
             get(message_status),
         )
-        .merge(workflows::routes())
+        .merge(workflows)
         .layer(axum::Extension(events::Journal::new()))
         .with_state(panel)
+}
+
+#[cfg(test)]
+mod workflow_access_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn workflow_owner_gate_rejects_anonymous_reads_and_mutations() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Arc::new(crate::oauth::OAuthService::new(
+            directory.path().join("oauth.json"),
+            "https://agent.example".into(),
+            "https://agent.example/mcp".into(),
+        ));
+        let app = Router::new()
+            .route("/api/workflows", get(|| async { StatusCode::OK }).post(|| async { StatusCode::CREATED }))
+            .route_layer(middleware::from_fn_with_state(service, workflow_owner));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/workflows", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(client.post(&url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        server.abort();
+    }
 }

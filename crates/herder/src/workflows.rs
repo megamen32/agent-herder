@@ -473,6 +473,10 @@ impl WorkflowRepository {
             file.automation_revisions.insert(automation.automation_ref.clone(), automation.revision);
         }
         file.automations.retain(|item| item.workflow != name);
+        file.state.retain(|item| {
+            item.workflow != name || (!item.key.starts_with("__http_cookie/")
+                && !item.metadata.as_ref().is_some_and(|metadata| metadata.get("httpOrigin").is_some()))
+        });
         self.write(&file)?;
         Ok(removed)
     }
@@ -560,9 +564,28 @@ impl WorkflowRepository {
         writer_key: &str,
     ) -> io::Result<WorkflowStateView> {
         validate_state_key(workflow, key)?;
+        if let Some(origin) = metadata.as_ref().and_then(|metadata| metadata.get("httpOrigin")) {
+            let valid = origin.as_str().and_then(|text| reqwest::Url::parse(text).ok().map(|url| (text, url)))
+                .is_some_and(|(text, url)| url.scheme() == "https" && url.origin().ascii_serialization() == text);
+            if !valid || !secret || !value.as_str().is_some_and(|value| !value.is_empty()) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "HTTP grants require a nonempty secret and a canonical HTTPS origin"));
+            }
+        }
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
         let mut file = self.read()?;
+        if key.starts_with("__http_cookie/") {
+            let revision = metadata.as_ref().and_then(|value| value["definitionRevision"].as_u64());
+            if !Self::is_builtin_name(workflow)
+                && !file.workflows.iter().any(|item| item.name == workflow && Some(item.revision) == revision)
+            {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "workflow definition changed before cookie capture"));
+            }
+            let entries = file.state.iter().filter(|item| item.workflow == workflow && item.key.starts_with("__http_cookie/"));
+            if entries.clone().count() >= 64 && !entries.into_iter().any(|item| item.key == key) {
+                return Err(io::Error::other("workflow cookie capacity reached"));
+            }
+        }
         if let Some(existing) = file.state.iter().find(|item| {
             item.workflow == workflow && item.key == key && item.last_writer_key == writer_key
         }) {
@@ -657,12 +680,15 @@ impl WorkflowRepository {
             }))
     }
 
-    fn resolve_secret(&self, secret_ref: &str) -> io::Result<Option<String>> {
+    fn resolve_secret(&self, workflow: &str, origin: &str, secret_ref: &str) -> io::Result<Option<String>> {
         let value = self
             .read()?
             .state
             .into_iter()
-            .find(|item| item.secret && item.secret_ref.as_deref() == Some(secret_ref))
+            .find(|item| {
+                item.workflow == workflow && item.secret && item.secret_ref.as_deref() == Some(secret_ref)
+                    && item.metadata.as_ref().and_then(|metadata| metadata["httpOrigin"].as_str()) == Some(origin)
+            })
             .map(|item| item.value);
         value
             .map(|value| {
@@ -747,6 +773,11 @@ impl WorkflowRepository {
     fn migrate(&self) -> io::Result<()> {
         let _guard = self.lock.lock().map_err(lock_error)?;
         let _file_guard = self.lock_file()?;
+        #[cfg(unix)]
+        if self.path.try_exists()? {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
+        }
         let mut file = self.read()?;
         let previous = file.clone();
         let now = unix_ms();
@@ -780,17 +811,13 @@ impl WorkflowRepository {
     }
 
     fn write(&self, file: &WorkflowFile) -> io::Result<()> {
-        let temporary = self.path.with_extension("workflows.tmp");
-        let mut output = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)?;
-        serde_json::to_writer(&mut output, file)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let parent = self.path.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut output = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut output, file).map_err(invalid_data)?;
         std::io::Write::flush(&mut output)?;
-        output.sync_all()?;
-        fs::rename(temporary, &self.path)
+        output.as_file().sync_all()?;
+        output.persist(&self.path).map_err(|error| error.error)?;
+        Ok(())
     }
 }
 
@@ -1318,6 +1345,7 @@ interface WorkflowHttpRequest {
   query?: { [key: string]: WorkflowSecretValue | number | boolean | Array<WorkflowSecretValue | number | boolean> };
   headers?: { [key: string]: WorkflowSecretValue };
   cookies?: { [key: string]: WorkflowSecretValue };
+  captureCookies?: boolean;
   body?: unknown;
   timeoutMs?: number;
   retries?: number;
@@ -1331,7 +1359,7 @@ interface WorkflowHttpResponse {
   text: string;
   json: any | null;
 }
-/** Native bounded HTTP. Every target and redirect is checked against the SSRF policy. Secret references are resolved only in the host. */
+/** Native bounded HTTP. Secrets require an owner grant in state metadata (httpOrigin), HTTPS, and same-origin redirects. Cookie capture is off unless requested. */
 declare function http(request: WorkflowHttpRequest): Promise<WorkflowHttpResponse>;
 /** Call one existing bezbrowser child tool through a GPTAdmin node target. */
 declare function browser(target: string, tool: string, args: { [key: string]: unknown }): Promise<any>;
@@ -1578,6 +1606,8 @@ struct WorkflowHttpRequest {
     headers: BTreeMap<String, Value>,
     #[serde(default)]
     cookies: BTreeMap<String, Value>,
+    #[serde(default)]
+    capture_cookies: bool,
     body: Option<Value>,
     timeout_ms: Option<u64>,
     retries: Option<u64>,
@@ -1599,6 +1629,7 @@ struct MaterializedHttpRequest {
     redirects: u64,
     response_limit: usize,
     secrets: Vec<String>,
+    capture_cookies: bool,
 }
 
 struct RawHttpResponse {
@@ -1761,22 +1792,26 @@ fn materialize_http_request(
         return Err("HTTP method is not supported".into());
     }
     let mut url = validate_http_url_with_policy(&request.url, allow_private)?;
-    let mut secrets = Vec::new();
+    let mut secrets: Vec<String> = url.query_pairs()
+        .filter(|(key, value)| sensitive_header(key) && !value.is_empty())
+        .map(|(_, value)| value.into_owned()).collect();
     {
         let mut query = url.query_pairs_mut();
         for (key, value) in request.query {
             if let Some(values) = value.as_array() {
                 for value in values {
-                    query.append_pair(
-                        &key,
-                        &resolve_http_value(value, &mut resolve_secret, &mut secrets)?,
-                    );
+                    let value = resolve_http_value(value, &mut resolve_secret, &mut secrets)?;
+                    if sensitive_header(&key) && !value.is_empty() {
+                        secrets.push(value.clone());
+                    }
+                    query.append_pair(&key, &value);
                 }
             } else {
-                query.append_pair(
-                    &key,
-                    &resolve_http_value(&value, &mut resolve_secret, &mut secrets)?,
-                );
+                let value = resolve_http_value(&value, &mut resolve_secret, &mut secrets)?;
+                if sensitive_header(&key) && !value.is_empty() {
+                    secrets.push(value.clone());
+                }
+                query.append_pair(&key, &value);
             }
         }
     }
@@ -1784,9 +1819,21 @@ fn materialize_http_request(
     for (name, value) in request.headers {
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| "HTTP header name is invalid".to_owned())?;
+        if name == reqwest::header::HOST {
+            return Err("HTTP Host header overrides are not allowed".into());
+        }
         let value = resolve_http_value(&value, &mut resolve_secret, &mut secrets)?;
         if sensitive_header(name.as_str()) && !value.is_empty() {
             secrets.push(value.clone());
+            if matches!(name.as_str(), "authorization" | "proxy-authorization") {
+                if let Some((_, credential)) = value.split_once(' ') {
+                    secrets.push(credential.trim().to_owned());
+                }
+            } else if name == reqwest::header::COOKIE {
+                secrets.extend(value.split(';').filter_map(|pair| {
+                    pair.split_once('=').map(|(_, value)| value.trim().to_owned())
+                }));
+            }
         }
         let value = reqwest::header::HeaderValue::from_str(&value)
             .map_err(|_| "HTTP header value is invalid".to_owned())?;
@@ -1871,6 +1918,7 @@ fn materialize_http_request(
         redirects,
         response_limit,
         secrets,
+        capture_cookies: request.capture_cookies,
     })
 }
 
@@ -1943,8 +1991,8 @@ async fn execute_http_attempt(
                 .join(location)
                 .map_err(|_| "HTTP redirect location is invalid".to_owned())?;
             validate_http_url_with_policy(next.as_str(), allow_private)?;
-            if !same_origin(&url, &next) && !request.secrets.is_empty() {
-                return Err("HTTP cross-origin redirect blocked for request containing secrets".into());
+            if !same_origin(&url, &next) && (!request.secrets.is_empty() || request.capture_cookies) {
+                return Err("HTTP cross-origin redirect blocked for credentials or cookie capture".into());
             }
             forward_sensitive &= same_origin(&url, &next);
             if status == reqwest::StatusCode::SEE_OTHER
@@ -2005,12 +2053,14 @@ fn parse_set_cookie(header: &str) -> Option<(String, String)> {
 }
 
 fn sensitive_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase().replace('_', "-");
     matches!(
         name.as_str(),
         "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-api-key" | "api-key"
     ) || name.contains("token")
         || name.contains("secret")
+        || name.contains("password")
+        || name.contains("api-key")
 }
 
 fn redact_text(text: String, secrets: &[String]) -> String {
@@ -2040,6 +2090,7 @@ fn redact_json(value: Value, secrets: &[String]) -> Value {
         Value::String(text) => Value::String(redact_text(text, secrets)),
         Value::Array(items) => Value::Array(items.into_iter().map(|item| redact_json(item, secrets)).collect()),
         Value::Object(items) => Value::Object(items.into_iter().map(|(key, value)| (redact_text(key, secrets), redact_json(value, secrets))).collect()),
+        Value::Number(_) | Value::Bool(_) if redact_text(value.to_string(), secrets) != value.to_string() => json!("[REDACTED]"),
         other => other,
     }
 }
@@ -4587,14 +4638,28 @@ impl WorkflowApplication {
             }
             "http" => {
                 let request: WorkflowHttpRequest = serde_json::from_value(call.args.clone())
-                    .map_err(|error| format!("invalid HTTP request: {error}"))?;
+                    .map_err(|_| "invalid HTTP request".to_owned())?;
+                let url = validate_http_url(&request.url)?;
+                let origin = url.origin().ascii_serialization();
+                let workflow = self.workflow_for_run(run_id)?;
+                let capture_origin = if request.capture_cookies {
+                    if url.scheme() != "https" {
+                        return Err("HTTP cookie capture requires HTTPS".into());
+                    }
+                    Some(origin.as_str())
+                } else {
+                    None
+                };
                 let response = execute_http_request(
                     request,
-                    |secret_ref| self.resolve_secret_ref(secret_ref),
+                    |secret_ref| self.resolve_secret_ref(&workflow, &origin, secret_ref),
                     false,
                 )
                 .await?;
-                self.project_http_response(run_id, &call.key, response)
+                if response.status >= 400 {
+                    return Err(format!("HTTP request failed with status {}", response.status));
+                }
+                self.project_http_response(run_id, &call.key, capture_origin, response)
             }
             "browser" => {
                 let target = call.args["target"]
@@ -4657,6 +4722,9 @@ impl WorkflowApplication {
                     .get("metadata")
                     .cloned()
                     .filter(|value| !value.is_null());
+                if key()?.starts_with("__http_cookie/") || metadata.as_ref().is_some_and(|value| value.get("httpOrigin").is_some()) {
+                    return Err("HTTP grants are managed outside workflow code".into());
+                }
                 let revision = match call.args.get("expectedRevision") {
                     None | Some(Value::Null) => None,
                     Some(value) => Some(value.as_u64().ok_or_else(|| "expectedRevision must be a non-negative integer".to_owned())?),
@@ -4688,19 +4756,9 @@ impl WorkflowApplication {
         }
     }
 
-    fn resolve_secret_ref(&self, secret_ref: &str) -> Result<String, String> {
-        if let Some(name) = secret_ref.strip_prefix("env:") {
-            if name.is_empty()
-                || !name
-                    .bytes()
-                    .all(|byte| byte == b'_' || byte.is_ascii_uppercase() || byte.is_ascii_digit())
-            {
-                return Err("environment secret reference is invalid".into());
-            }
-            return std::env::var(name).map_err(|_| "environment secret is unavailable".into());
-        }
+    fn resolve_secret_ref(&self, workflow: &str, origin: &str, secret_ref: &str) -> Result<String, String> {
         self.workflows
-            .resolve_secret(secret_ref)
+            .resolve_secret(workflow, origin, secret_ref)
             .map_err(|_| "workflow secret store is unavailable".to_owned())?
             .ok_or_else(|| "workflow secret reference is unavailable".to_owned())
     }
@@ -4709,6 +4767,7 @@ impl WorkflowApplication {
         &self,
         run_id: &str,
         call_key: &str,
+        capture_origin: Option<&str>,
         response: RawHttpResponse,
     ) -> Result<Value, String> {
         let workflow = self.workflow_for_run(run_id)?;
@@ -4729,7 +4788,16 @@ impl WorkflowApplication {
             headers.insert(name, json!(values));
         }
         let mut cookies = Vec::new();
-        for (index, (name, value)) in response.cookies.into_iter().enumerate() {
+        let revision = if capture_origin.is_some() {
+            self.jobs.get(run_id).map_err(|_| "workflow run store unavailable".to_owned())?
+                .and_then(|job| job.metadata)
+                .and_then(|metadata| metadata["definition_revision"].as_u64())
+        } else {
+            None
+        };
+        for (index, (name, value)) in response.cookies.into_iter().enumerate().filter(|(_, (name, value))| {
+            capture_origin.is_some() && name.len() <= 256 && !value.is_empty() && value.len() <= 4096
+        }).take(8) {
             let state = self
                 .workflows
                 .set_state(
@@ -4737,13 +4805,13 @@ impl WorkflowApplication {
                     &format!("__http_cookie/{run_id}/{call_key}/{index}"),
                     json!(value),
                     true,
-                    Some(json!({"kind":"http_cookie","name":name})),
+                    Some(json!({"kind":"http_cookie","httpOrigin":capture_origin,"definitionRevision":revision})),
                     None,
                     Some(run_id),
                     &format!("{run_id}:{call_key}:cookie:{index}"),
                 )
                 .map_err(|_| "workflow cookie store unavailable".to_owned())?;
-            cookies.push(json!({"name":name,"value":{"secretRef":state.secret_ref}}));
+            cookies.push(json!({"name":redact_text(name, &secrets),"value":{"secretRef":state.secret_ref}}));
         }
         Ok(json!({
             "status":response.status,
@@ -6929,7 +6997,11 @@ pub fn execution_graph(run: &JobRecord) -> Value {
             "id":format!("call:{key}"),
             "kind":kind,
             "call_key":key,
-            "status":if journal.is_some_and(|journal| journal.contains_key(&key)) { "completed" } else { "pending" },
+            "status":match journal.and_then(|journal| journal.get(&key)) {
+                Some(receipt) if receipt["ok"] == false => "failed",
+                Some(_) => "completed",
+                None => "pending",
+            },
         });
         if let Some(dispatch) = dispatch
             && let Some(session_ref) = dispatch["session_ref"].as_str()
@@ -7197,6 +7269,11 @@ fn redact_sensitive_json(value: &mut Value, parent: Option<&str>) {
             }
         }
         Value::Object(object) => {
+            if object.get("kind").and_then(Value::as_str) == Some("http")
+                && let Some(args) = object.get_mut("args")
+            {
+                *args = json!("[REDACTED]");
+            }
             if matches!(parent, Some("cookies")) {
                 for value in object.values_mut() {
                     *value = json!("[REDACTED]");
@@ -8325,7 +8402,7 @@ mod tests {
         let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
         let run = app.jobs.admit("workflow", "escaped", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
         let response = RawHttpResponse { status:200, headers:BTreeMap::new(), cookies:vec![], text:r#"{"echo":"\u0073ecret"}"#.into(), secrets:vec!["secret".into()] };
-        assert!(!app.project_http_response(&run.id, "0:http", response).unwrap().to_string().contains("secret"));
+        assert!(!app.project_http_response(&run.id, "0:http", None, response).unwrap().to_string().contains("secret"));
     }
 
     #[tokio::test]
@@ -8399,8 +8476,9 @@ mod tests {
 
     #[test]
     fn completed_execution_graph_uses_engine_journal() {
-        let run = JobRecord { id:"run".into(), kind:"workflow".into(), request_key:"key".into(), state:JobState::Completed, created_at_ms:1, updated_at_ms:2, owner_session_id:None, progress:100, status_message:None, result:Some(json!({"journal":{}})), metadata:Some(json!({"journal":{"0:http":{"ok":true,"value":null}},"workflow":"sample"})), error:None };
+        let run = JobRecord { id:"run".into(), kind:"workflow".into(), request_key:"key".into(), state:JobState::Completed, created_at_ms:1, updated_at_ms:2, owner_session_id:None, progress:100, status_message:None, result:Some(json!({"journal":{}})), metadata:Some(json!({"journal":{"0:http":{"ok":true,"value":null},"1:http":{"ok":false,"error":"HTTP transport failed"}},"workflow":"sample"})), error:None };
         assert_eq!(execution_graph(&run)["nodes"][0]["kind"], "http");
+        assert_eq!(execution_graph(&run)["nodes"][1]["status"], "failed");
     }
 
     #[tokio::test]
@@ -8462,23 +8540,50 @@ mod tests {
         let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
         let run = app.jobs.admit("workflow", "cookie-test", None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
         let response = RawHttpResponse { status: 200, headers: BTreeMap::from([("x-echo".into(), vec!["cookie-secret".into()])]), cookies: vec![("sid".into(), "cookie-secret".into())], text: "{\"cookie\":\"cookie-secret\"}".into(), secrets: vec![] };
-        let projected = app.project_http_response(&run.id, "0:http", response).unwrap();
+        let projected = app.project_http_response(&run.id, "0:http", None, response).unwrap();
         assert!(!projected.to_string().contains("cookie-secret"));
+        assert_eq!(projected["cookies"], json!([]));
+        assert!(app.workflows.list_state("sample").unwrap().is_empty());
+    }
+
+    #[test]
+    fn http_grant_uses_the_existing_mcp_state_dto() {
+        let request = catalog::dispatch("workflow_state_set", json!({
+            "name":"sample", "key":"auth", "value":"credential", "secret":true,
+            "metadata":{"httpOrigin":"https://example.com"},
+        })).unwrap();
+        let catalog::Request::Workflow(catalog::Workflow::StateSet { name, key, value, secret, metadata, .. }) = request.request else {
+            panic!("expected workflow state set");
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let repo = WorkflowRepository::open(directory.path().join("workflows.json")).unwrap();
+        let state = repo.set_state(&name, &key, value, secret, metadata, None, None, "grant").unwrap();
+        assert!(state.value.is_none());
+        let reference = state.secret_ref.unwrap();
+        assert_eq!(repo.resolve_secret(&name, "https://example.com", &reference).unwrap().as_deref(), Some("credential"));
+        assert!(repo.resolve_secret(&name, "https://example.com:8443", &reference).unwrap().is_none());
     }
 
     #[tokio::test]
     async fn http_cookies_are_isolated_by_run() {
         let directory = tempfile::tempdir().unwrap();
         let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let definition = app.workflows.save_source("sample", "async function main() {}", Some(0)).unwrap();
+        let origin = "https://example.com";
         let mut refs = Vec::new();
         for value in ["first", "second"] {
-            let run = app.jobs.admit("workflow", value, None, Some(json!({"workflow":"sample"})), |_| false).unwrap().0;
+            let run = app.jobs.admit("workflow", value, None, Some(json!({"workflow":"sample","definition_revision":definition.revision})), |_| false).unwrap().0;
             let response = RawHttpResponse { status: 200, headers: BTreeMap::new(), cookies: vec![("sid".into(), value.into())], text: String::new(), secrets: vec![] };
-            refs.push(app.project_http_response(&run.id, "0:http", response).unwrap()["cookies"][0]["value"]["secretRef"].as_str().unwrap().to_owned());
+            refs.push(app.project_http_response(&run.id, "0:http", Some(origin), response).unwrap()["cookies"][0]["value"]["secretRef"].as_str().unwrap().to_owned());
         }
         assert_ne!(refs[0], refs[1]);
-        assert_eq!(app.resolve_secret_ref(&refs[0]).unwrap(), "first");
-        assert_eq!(app.resolve_secret_ref(&refs[1]).unwrap(), "second");
+        assert_eq!(app.resolve_secret_ref("sample", origin, &refs[0]).unwrap(), "first");
+        assert_eq!(app.resolve_secret_ref("sample", origin, &refs[1]).unwrap(), "second");
+        assert!(app.resolve_secret_ref("other", origin, &refs[0]).is_err());
+        assert!(app.resolve_secret_ref("sample", "https://other.example", &refs[0]).is_err());
+        assert!(app.resolve_secret_ref("sample", origin, "env:PATH").is_err());
+        app.workflows.delete("sample", definition.revision).unwrap();
+        assert!(app.resolve_secret_ref("sample", origin, &refs[0]).is_err());
     }
 
     #[tokio::test]
@@ -8904,6 +9009,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let application = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        application.workflows.save_source("sample", "async function main() {}", Some(0)).unwrap();
         let run = application
             .jobs
             .admit(
@@ -8916,7 +9022,7 @@ mod tests {
             .unwrap()
             .0;
         let projected = application
-            .project_http_response(&run.id, "0:http", raw)
+            .project_http_response(&run.id, "0:http", Some("https://example.com"), raw)
             .unwrap();
         let serialized = projected.to_string();
         assert!(!serialized.contains("top\\\"secret"), "{serialized}");

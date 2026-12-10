@@ -320,9 +320,11 @@ mod tests {
             "value":"secret",
             "secret":true,
             "requestKey":"request-1",
+            "metadata":{"httpOrigin":"https://example.com"},
         }))
         .unwrap();
         assert!(state.secret);
         assert_eq!(state.request_key.as_deref(), Some("request-1"));
+        assert_eq!(state.metadata.unwrap()["httpOrigin"], "https://example.com");
     }
 }

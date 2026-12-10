@@ -581,7 +581,7 @@ pub const FLAT: &[Flat] = &[
         name: "workflow_state_set",
         tool: "workflow",
         action: Some("state_set"),
-        description: "Set durable workflow state at an optional expected revision.",
+        description: "Set durable workflow state at an optional expected revision. For a secret, metadata.httpOrigin grants HTTP use at that exact HTTPS origin.",
         read_only: false,
     },
     Flat {

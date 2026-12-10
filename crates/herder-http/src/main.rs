@@ -306,6 +306,7 @@ async fn serve_http<H: ServerHandler + 'static>(
     oauth: Arc<oauth::OAuthService>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let auth_mode = cfg.mode();
+    let workflow_sso = matches!(auth_mode, "oauth" | "none").then(|| oauth.clone());
     let protect = access::prepare(cfg, address, insecure, oauth.clone())?;
     let host = origin
         .split_once("://")
@@ -369,11 +370,14 @@ async fn serve_http<H: ServerHandler + 'static>(
             server.clone(),
             harness.clone(),
         ))
-        .merge(panel::routes(panel::Panel {
-            server: server.clone(),
-            harness,
-            host: node,
-        }));
+        .merge(panel::routes(
+            panel::Panel {
+                server: server.clone(),
+                harness,
+                host: node,
+            },
+            workflow_sso,
+        ));
     if let Some(root) = web {
         if !root.join("index.html").is_file() {
             return Err("web root must contain built index.html".into());
