@@ -22,3 +22,7 @@ directory until restoration is no longer needed. A failed restart triggers a
 guarded restoration and checks the new restored generation and MCP readiness;
 if external changes prevent safe restoration, the command reports failure
 instead of overwriting them.
+Cleanup renews its lease and rechecks the witnessed service generation before
+each restoration step and restart. If either guard fails, cleanup stops and
+writes `cleanup-receipt.json` with the observed hashes and generation; the
+original configuration may require a later, separately guarded recovery.

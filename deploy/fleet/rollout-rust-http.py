@@ -311,15 +311,23 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
             or process_digest(generation[0]) != args.expected_binary_sha256):
         raise ValueError("same_revision_cas_changed")
 
-    def install(values):
+    owned_generation = generation
+    def install(values, guard=lambda: None):
+        nonlocal owned_generation
+        guard()
         write_atomic(state["dropin"], values[1])
+        guard()
         write_atomic(state["config"], values[0])
         if os.readlink(state["current"]).encode() != values[2]:
+            guard()
             link = catalog / (".current-config-" + args.operation_id)
             link.symlink_to(os.fsdecode(values[2]))
             os.replace(link, state["current"])
+        guard()
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        guard()
         subprocess.run(shlex.split(args.restart_cmd), check=True)
+        owned_generation = active_generation(args.unit, binary)
 
     try:
         lease.assert_healthy()
@@ -339,18 +347,42 @@ def same_revision(args: argparse.Namespace, lease: ResourceLease) -> dict[str, o
                      (json.dumps(result, sort_keys=True) + "\n").encode())
         return result
     except Exception as error:
-        observed = read_state()
-        if any(value not in (old, new) for value, old, new in zip(observed, before, target)):
-            raise RuntimeError("same_revision_cleanup_state_changed") from error
+        def cleanup_guard():
+            try:
+                lease.assert_healthy()
+                lease._call("renew")
+                lease.assert_healthy()
+                observed = read_state()
+                if (any(value not in (old, new) for value, old, new in zip(observed, before, target))
+                        or not owned_generation
+                        or active_generation(args.unit, binary) != owned_generation
+                        or digest(binary) != args.expected_binary_sha256
+                        or process_digest(owned_generation[0]) != args.expected_binary_sha256):
+                    raise RuntimeError("cleanup_ownership_or_state_changed")
+            except Exception as guard_error:
+                try:
+                    observed = read_state()
+                    receipt = {"state": "cleanup_incomplete", "sha": args.sha,
+                               "operationId": args.operation_id, "observedHashes": hashes(observed),
+                               "observedGeneration": active_generation(args.unit, binary),
+                               "error": str(guard_error), "originalError": str(error)}
+                    write_atomic(backup / "cleanup-receipt.json",
+                                 (json.dumps(receipt, sort_keys=True) + "\n").encode())
+                except Exception as receipt_error:
+                    raise RuntimeError(f"same_revision_cleanup_incomplete: {guard_error}; receipt: {receipt_error}") from error
+                raise RuntimeError(f"same_revision_cleanup_incomplete: {guard_error}") from error
         try:
-            previous = active_generation(args.unit, binary)
-            install(before)
+            cleanup_guard()
+            previous = owned_generation
+            install(before, cleanup_guard)
             restored = ready(old_port, old_origin, previous)
             if (read_state() != before or digest(binary) != args.expected_binary_sha256
                     or active_generation(args.unit, binary) != restored
                     or process_digest(restored[0]) != args.expected_binary_sha256):
                 raise RuntimeError("same_revision_cleanup_readback_changed")
         except Exception as cleanup_error:
+            if "same_revision_cleanup_incomplete" in str(cleanup_error):
+                raise
             raise RuntimeError(f"same_revision_cleanup_failed: {cleanup_error}; original: {error}") from error
         raise
 
