@@ -2849,6 +2849,10 @@ impl WorkflowApplication {
                         reconciled = false;
                         continue;
                     };
+                    let mut request = request;
+                    if let catalog::Create::Named { recover_only, .. } = &mut request {
+                        *recover_only = true;
+                    }
                     let Some(result) = port
                         .call(&host.identity, catalog::Request::Create(request))
                         .await
@@ -2924,7 +2928,16 @@ impl WorkflowApplication {
                         .structured_content
                         .as_ref()
                         .map(|content| {
-                            if content["native_interrupt"] == "acknowledged" {
+                            if content["hold"] == "active"
+                                && matches!(
+                                    content["native_interrupt"].as_str(),
+                                    Some(
+                                        "acknowledged"
+                                            | "not_sent"
+                                            | "not_attempted_no_known_handoff"
+                                    )
+                                )
+                            {
                                 "confirmed"
                             } else {
                                 content["outcome"].as_str().unwrap_or("accepted")
@@ -4191,6 +4204,7 @@ impl WorkflowApplication {
                 instance_ref: instance.to_owned(),
                 name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
                 title: Some(self.child_session_title(&id, args)),
+                recover_only: false,
                 cwd: cwd.to_owned(),
                 model: model_for_create(
                     is_codex,
@@ -8551,6 +8565,64 @@ mod tests {
         assert_eq!(done.metadata.unwrap()["events"][0]["outcome"], "confirmed");
     }
 
+    async fn cancellation_after_stop_response(response: Value) -> JobRecord {
+        struct StopResponse(Value);
+        impl ApplicationPort for StopResponse {
+            fn call<'a>(
+                &'a self,
+                _: &'a ConnectionIdentity,
+                request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    assert!(matches!(request, catalog::Request::Stop(_)));
+                    Some(CallToolResult::structured(self.0.clone()))
+                })
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let port: Arc<dyn ApplicationPort> = Arc::new(StopResponse(response));
+        let application = hosted(directory.path(), port.clone());
+        application.attach_reads(port);
+        let job = application
+            .jobs
+            .start("workflow", "stop-response", None)
+            .unwrap();
+        application.jobs.update(&job.id, |job| {
+            job.state = JobState::Cancelling;
+            job.result = Some(json!({"pending":[{"key":"0:agent.ask"}], "dispatch":{"0:agent.ask":{"session_ref":"session:child"}}, "journal":{}}));
+        }).unwrap();
+        application.tick();
+        wait_for_cancel_attempt(&application, &job.id).await;
+        application.jobs.get(&job.id).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancellation_finishes_when_the_exact_turn_already_completed() {
+        let job = cancellation_after_stop_response(
+            json!({"hold":"active","native_interrupt":"not_sent"}),
+        )
+        .await;
+        assert_eq!(job.state, JobState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn cancellation_finishes_when_hold_preceded_every_handoff() {
+        let job = cancellation_after_stop_response(
+            json!({"hold":"active","native_interrupt":"not_attempted_no_known_handoff"}),
+        )
+        .await;
+        assert_eq!(job.state, JobState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn cancellation_waits_when_active_turn_stop_is_unconfirmed() {
+        let job = cancellation_after_stop_response(
+            json!({"hold":"active","native_interrupt":"required_or_reconcile"}),
+        )
+        .await;
+        assert_eq!(job.state, JobState::Cancelling);
+    }
+
     #[tokio::test]
     async fn cancellation_waits_for_admitted_child_create() {
         let directory = tempfile::tempdir().unwrap();
@@ -8645,6 +8717,7 @@ mod tests {
             instance_ref: "test-instance".into(),
             name: format!("wf_{}_0_agent_ask", job.id),
             title: Some("child".into()),
+            recover_only: false,
             cwd: directory.path().to_string_lossy().into_owned(),
             model: None,
             reasoning_effort: None,
@@ -8701,7 +8774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_reuses_a_recovered_session_before_replaying_create() {
+    async fn cancellation_recovers_without_recreating_and_preserves_the_recorded_intent() {
         struct RecoverThenStop {
             creates: AtomicUsize,
             stops: AtomicUsize,
@@ -8714,7 +8787,13 @@ mod tests {
             ) -> ApplicationFuture<'a> {
                 Box::pin(async move {
                     match request {
-                        catalog::Request::Create(_) => {
+                        catalog::Request::Create(catalog::Create::Named {
+                            title,
+                            recover_only,
+                            ..
+                        }) => {
+                            assert!(recover_only);
+                            assert_eq!(title.as_deref(), Some("stored child title"));
                             assert_eq!(self.creates.fetch_add(1, Ordering::SeqCst), 0);
                             Some(CallToolResult::structured(
                                 json!({"session_ref":"session:recovered"}),
@@ -8748,7 +8827,8 @@ mod tests {
         let create = catalog::Create::Named {
             instance_ref: "test-instance".into(),
             name: "child".into(),
-            title: None,
+            title: Some("stored child title".into()),
+            recover_only: false,
             cwd: "/tmp".into(),
             model: Some("removed-model".into()),
             reasoning_effort: None,
@@ -8780,7 +8860,13 @@ mod tests {
                 request: catalog::Request,
             ) -> ApplicationFuture<'a> {
                 Box::pin(async move {
-                    assert!(matches!(request, catalog::Request::Create(_)));
+                    assert!(matches!(
+                        request,
+                        catalog::Request::Create(catalog::Create::Named {
+                            recover_only: true,
+                            ..
+                        })
+                    ));
                     self.0.fetch_add(1, Ordering::SeqCst);
                     Some(CallToolResult::structured_error(
                         json!({"code":"create_not_sent","effect":"none"}),
@@ -8799,6 +8885,7 @@ mod tests {
             instance_ref: "test-instance".into(),
             name: "child".into(),
             title: None,
+            recover_only: false,
             cwd: "/tmp".into(),
             model: None,
             reasoning_effort: None,
@@ -8867,6 +8954,7 @@ mod tests {
             instance_ref: "test-instance".into(),
             name: format!("wf_{}_0_agent_ask", job.id),
             title: Some("child".into()),
+            recover_only: false,
             cwd: directory.path().to_string_lossy().into_owned(),
             model: Some("stale-model".into()),
             reasoning_effort: None,
