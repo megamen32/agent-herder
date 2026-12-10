@@ -225,15 +225,17 @@ pub(super) fn indexed_dated_excerpt(
         } else {
             date
         };
-        Ok(date.and_hms_opt(0, 0, 0)
+        Ok(date
+            .and_hms_opt(0, 0, 0)
             .ok_or(rusqlite::Error::InvalidQuery)?
-            .and_utc().timestamp_millis())
+            .and_utc()
+            .timestamp_millis())
     };
     let from_ms = from.map(|date| midnight(date, false)).transpose()?;
     let to_ms = to.map(|date| midnight(date, true)).transpose()?;
-    if let Some(excerpt) = herder::search::messages::dated_excerpt(
-        connection, session_ref, query, from_ms, to_ms,
-    )? {
+    if let Some(excerpt) =
+        herder::search::messages::dated_excerpt(connection, session_ref, query, from_ms, to_ms)?
+    {
         return Ok(Some(excerpt));
     }
     let legacy: Option<String> = connection.query_row(
@@ -307,36 +309,81 @@ mod tests {
         use herder::search::messages::{IndexedMessage, upsert_complete_messages};
         use rusqlite::{Connection, functions::FunctionFlags};
         let mut connection = Connection::open_in_memory().unwrap();
-        connection.create_scalar_function(
-            "herder_writer_version", 0, FunctionFlags::SQLITE_UTF8, |_| Ok(5_i32),
-        ).unwrap();
+        connection
+            .create_scalar_function(
+                "herder_writer_version",
+                0,
+                FunctionFlags::SQLITE_UTF8,
+                |_| Ok(5_i32),
+            )
+            .unwrap();
         connection.execute_batch("CREATE VIRTUAL TABLE session_search_fts USING fts5(session_ref UNINDEXED, content, tokenize='unicode61'); CREATE TABLE session_search_state(session_ref TEXT PRIMARY KEY NOT NULL, snapshot_id TEXT NOT NULL, content_truncated INTEGER NOT NULL CHECK(content_truncated IN (0,1))) STRICT; PRAGMA user_version=4;").unwrap();
-        connection.execute_batch(include_str!("../../store/migration_v4_v5.sql")).unwrap();
-        let start = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()
-            .and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp_millis();
-        let messages = [(start - 1, "before"), (start + 86_399_999, "inside"), (start + 86_400_000, "after")]
-            .into_iter().enumerate().map(|(i, (timestamp_ms, label))| IndexedMessage {
-                message_id: format!("m{i}"), message_no: (i + 1) as u64,
-                role: "user".into(), text: format!("needle {label}"), is_final: false,
-                finished_at: None, timestamp_ms: Some(timestamp_ms),
-            }).collect::<Vec<_>>();
+        connection
+            .execute_batch(include_str!("../../store/migration_v4_v5.sql"))
+            .unwrap();
+        let start = NaiveDate::from_ymd_opt(2026, 12, 10)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let messages = [
+            (start - 1, "before"),
+            (start + 86_399_999, "inside"),
+            (start + 86_400_000, "after"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (timestamp_ms, label))| IndexedMessage {
+            message_id: format!("m{i}"),
+            message_no: (i + 1) as u64,
+            role: "user".into(),
+            text: format!("needle {label}"),
+            is_final: false,
+            finished_at: None,
+            timestamp_ms: Some(timestamp_ms),
+        })
+        .collect::<Vec<_>>();
         upsert_complete_messages(&mut connection, "session", &messages).unwrap();
         let excerpt = indexed_dated_excerpt(
-            &connection, "session", "needle", Some("2026-12-10"), Some("2026-12-10"),
-        ).unwrap().expect("native timestamp match");
+            &connection,
+            "session",
+            "needle",
+            Some("2026-12-10"),
+            Some("2026-12-10"),
+        )
+        .unwrap()
+        .expect("native timestamp match");
         assert!(excerpt.contains("inside"), "{excerpt}");
         assert!(!excerpt.contains("before") && !excerpt.contains("after"));
-        assert!(indexed_dated_excerpt(
-            &connection, "session", "needle", Some("2026-12-12"), Some("2026-12-12"),
-        ).unwrap().is_none());
+        assert!(
+            indexed_dated_excerpt(
+                &connection,
+                "session",
+                "needle",
+                Some("2026-12-12"),
+                Some("2026-12-12"),
+            )
+            .unwrap()
+            .is_none()
+        );
         let legacy = json!({"messages":[{"role":"assistant","timestamp":"2026-12-10T12:00:00Z","text":"legacyneedle kept"}]}).to_string();
         connection.execute(
             "INSERT INTO session_search_messages(session_ref,message_id,message_no,role,content,is_final) VALUES(?1,'@legacy',0,'legacy',?2,0)",
             rusqlite::params!["legacy-session", legacy],
         ).unwrap();
-        assert!(indexed_dated_excerpt(
-            &connection, "legacy-session", "legacyneedle", Some("2026-12-10"), Some("2026-12-10"),
-        ).unwrap().unwrap().contains("kept"));
+        assert!(
+            indexed_dated_excerpt(
+                &connection,
+                "legacy-session",
+                "legacyneedle",
+                Some("2026-12-10"),
+                Some("2026-12-10"),
+            )
+            .unwrap()
+            .unwrap()
+            .contains("kept")
+        );
     }
 
     #[test]

@@ -259,7 +259,7 @@ pub const FLAT: &[Flat] = &[
         name: "session_messages",
         tool: "session",
         action: Some("messages"),
-        description: "Read paginated messages for a session.",
+        description: "Read paginated messages for a session; for OpenCode use cursor last_assistant for its latest assistant reply.",
         read_only: true,
     },
     Flat {
@@ -1556,7 +1556,9 @@ fn session_search_around() -> u32 {
     1
 }
 
-fn bounded_search_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+fn bounded_search_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
     let value = u32::deserialize(deserializer)?;
     if (1..=20).contains(&value) {
         Ok(value)
@@ -1565,7 +1567,9 @@ fn bounded_search_limit<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Re
     }
 }
 
-fn bounded_search_around<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+fn bounded_search_around<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u32, D::Error> {
     let value = u32::deserialize(deserializer)?;
     if value <= 3 {
         Ok(value)
@@ -1608,6 +1612,8 @@ pub enum Create {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recover_only: bool,
         cwd: String,
         model: Option<String>,
         #[serde(rename = "reasoningEffort")]
@@ -2580,20 +2586,35 @@ mod tests {
     fn session_search_flat_tools_are_read_only_and_default_to_bounded_reads() {
         let tools = discovery();
         for name in ["session_search", "session_last_assistant"] {
-            let tool = tools.iter().find(|tool| tool.name == name).expect("flat tool");
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .expect("flat tool");
             assert!(tool.read_only_hint);
             assert!(tool.input_schema["properties"].get("action").is_none());
         }
-        let read = dispatch("session_search", json!({"session_ref":"s","query":"needle"})).unwrap();
+        let read = dispatch(
+            "session_search",
+            json!({"session_ref":"s","query":"needle"}),
+        )
+        .unwrap();
         assert_eq!(read.access, Access::Read);
-        let Request::Session(session) = read.request else { panic!("session request"); };
-        assert_eq!(serde_json::to_value(session).unwrap(),
-            json!({"action":"search","session_ref":"s","query":"needle","limit":5,"around":1}));
+        let Request::Session(session) = read.request else {
+            panic!("session request");
+        };
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            json!({"action":"search","session_ref":"s","query":"needle","limit":5,"around":1})
+        );
         let read = dispatch("session_last_assistant", json!({"session_ref":"s"})).unwrap();
         assert_eq!(read.access, Access::Read);
-        let Request::Session(session) = read.request else { panic!("session request"); };
-        assert_eq!(serde_json::to_value(session).unwrap(),
-            json!({"action":"last_assistant","session_ref":"s"}));
+        let Request::Session(session) = read.request else {
+            panic!("session request");
+        };
+        assert_eq!(
+            serde_json::to_value(session).unwrap(),
+            json!({"action":"last_assistant","session_ref":"s"})
+        );
     }
 
     #[test]
@@ -2608,11 +2629,19 @@ mod tests {
         ] {
             assert!(dispatch("session_search", args).is_err());
         }
-        let read = dispatch("session_search",
-            json!({"session_ref":"s","query":"x","limit":"20","around":"0"})).unwrap();
+        let read = dispatch(
+            "session_search",
+            json!({"session_ref":"s","query":"x","limit":"20","around":"0"}),
+        )
+        .unwrap();
         assert_eq!(read.access, Access::Read);
-        assert!(dispatch("session_last_assistant",
-            json!({"session_ref":"s","limit":200})).is_err());
+        assert!(
+            dispatch(
+                "session_last_assistant",
+                json!({"session_ref":"s","limit":200})
+            )
+            .is_err()
+        );
     }
 
     #[test]

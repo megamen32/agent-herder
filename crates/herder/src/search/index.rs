@@ -83,8 +83,19 @@ pub fn update_session(
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 5 {
         return super::messages::update_legacy_snapshot(
-            connection, &session_ref, snapshot_id, content, content_truncated,
-        ).map(|changed| if changed { IndexOutcome::Updated } else { IndexOutcome::Unchanged });
+            connection,
+            &session_ref,
+            snapshot_id,
+            content,
+            content_truncated,
+        )
+        .map(|changed| {
+            if changed {
+                IndexOutcome::Updated
+            } else {
+                IndexOutcome::Unchanged
+            }
+        });
     }
 
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -219,18 +230,35 @@ fn search_page_inner(
     let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version == 5 {
         let (rows, total_hits) = super::messages::global_page(
-            connection, query, &allowed_refs, offset, limit.get(), before_hits,
+            connection,
+            query,
+            &allowed_refs,
+            offset,
+            limit.get(),
+            before_hits,
         )?;
-        let hits = rows.into_iter().map(|(session_ref, excerpt)| {
-            let session = serde_json::from_str(&session_ref).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    session_ref.len(), rusqlite::types::Type::Text, Box::new(error),
-                )
-            })?;
-            Ok(SearchHit { session, excerpt })
-        }).collect::<rusqlite::Result<Vec<_>>>()?;
-        let next_offset = offset.checked_add(hits.len()).filter(|next| *next < total_hits);
-        return Ok(SearchPage { hits, total_hits, next_offset, coverage });
+        let hits = rows
+            .into_iter()
+            .map(|(session_ref, excerpt)| {
+                let session = serde_json::from_str(&session_ref).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        session_ref.len(),
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(SearchHit { session, excerpt })
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_offset = offset
+            .checked_add(hits.len())
+            .filter(|next| *next < total_hits);
+        return Ok(SearchPage {
+            hits,
+            total_hits,
+            next_offset,
+            coverage,
+        });
     }
 
     let allowed_json = serde_json::to_string(&allowed_refs)
@@ -770,30 +798,54 @@ mod tests {
         let own = address("node", "instance", "own");
         let hidden = address("node", "instance", "hidden");
         let message = |number, text: &str| crate::search::messages::IndexedMessage {
-            message_id: format!("id-{number}"), message_no: number,
-            role: "assistant".into(), text: text.into(), finished_at: None, timestamp_ms: None, is_final: true,
+            message_id: format!("id-{number}"),
+            message_no: number,
+            role: "assistant".into(),
+            text: text.into(),
+            finished_at: None,
+            timestamp_ms: None,
+            is_final: true,
         };
         for session in [&own, &hidden] {
             crate::search::messages::upsert_complete_messages(
-                &mut connection, &super::canonical_session_ref(session).unwrap(),
+                &mut connection,
+                &super::canonical_session_ref(session).unwrap(),
                 &[message(1, "alpha first"), message(2, "beta second")],
-            ).unwrap();
+            )
+            .unwrap();
         }
         let page = super::search_page(
-            &connection, "alpha beta", &[own.clone()], true, 0,
+            &connection,
+            "alpha beta",
+            &[own.clone()],
+            true,
+            0,
             NonZeroUsize::new(1).unwrap(),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(page.total_hits, 1);
         assert_eq!(page.hits.len(), 1);
         assert_eq!(page.hits[0].session, own);
         assert_eq!(page.next_offset, None);
         assert_eq!(page.coverage, super::SearchCoverage::Complete);
-        assert_eq!(super::update_session(
-            &mut connection, &own, "raw", "obsolete whole transcript", false,
-        ).unwrap(), IndexOutcome::Unchanged);
-        assert_eq!(connection.query_row(
-            "SELECT count(*) FROM session_search_messages", [], |row| row.get::<_, i64>(0),
-        ).unwrap(), 4);
+        assert_eq!(
+            super::update_session(
+                &mut connection,
+                &own,
+                "raw",
+                "obsolete whole transcript",
+                false,
+            )
+            .unwrap(),
+            IndexOutcome::Unchanged
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM session_search_messages", [], |row| {
+                    row.get::<_, i64>(0)
+                },)
+                .unwrap(),
+            4
+        );
     }
-
 }

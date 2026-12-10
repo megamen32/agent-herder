@@ -301,24 +301,25 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Ok(store) = ExecutionStore::open(&self.config.execution_root, &self.config.node_ref)
-            && let Ok(entries) = fs::read_dir(&self.config.execution_root) {
-                let references: Vec<_> = entries
-                    .filter_map(Result::ok)
-                    .filter_map(|entry| entry.file_name().into_string().ok())
-                    .filter(|name| name.starts_with("exec-"))
-                    .collect();
-                for reference in &references {
-                    let _ = store.cancel(reference);
-                }
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline
-                    && references
-                        .iter()
-                        .any(|r| store.status(r).is_ok_and(|s| s.record.receipt.is_none()))
-                {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
+            && let Ok(entries) = fs::read_dir(&self.config.execution_root)
+        {
+            let references: Vec<_> = entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| name.starts_with("exec-"))
+                .collect();
+            for reference in &references {
+                let _ = store.cancel(reference);
             }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline
+                && references
+                    .iter()
+                    .any(|r| store.status(r).is_ok_and(|s| s.record.receipt.is_none()))
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = fs::remove_dir_all(&self.root);
     }
 }

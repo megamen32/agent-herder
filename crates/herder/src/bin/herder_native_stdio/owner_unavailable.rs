@@ -93,7 +93,12 @@ impl ApplicationPort for App {
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let request = request.into_owner_read();
-            if let Some(result) = super::owner_reads::indexed_call(identity, &request, &self.policy, &self.policy.instance) {
+            if let Some(result) = super::owner_reads::indexed_call(
+                identity,
+                &request,
+                &self.policy,
+                &self.policy.instance,
+            ) {
                 return Some(result);
             }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {

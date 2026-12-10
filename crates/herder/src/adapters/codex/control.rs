@@ -661,7 +661,10 @@ impl CodexControl {
                 &target.native_session_id,
                 &receipt.native_id,
                 Instant::now() + self.timeout,
-            ).ok().flatten().as_deref(),
+            )
+            .ok()
+            .flatten()
+            .as_deref(),
             Some("completed" | "interrupted" | "failed")
         )
     }

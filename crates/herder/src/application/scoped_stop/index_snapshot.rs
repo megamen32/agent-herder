@@ -48,8 +48,22 @@ impl ScopedAuthority {
                 // Release this guard before entering it; native I/O is already over.
                 drop(writer);
                 drop(_gate);
-                return self.observe_message_observations(identity, grants, session, instance, &observed.messages, !truncated)
-                    .map(|changed| if changed == 0 { index::IndexOutcome::Unchanged } else { index::IndexOutcome::Updated })
+                return self
+                    .observe_message_observations(
+                        identity,
+                        grants,
+                        session,
+                        instance,
+                        &observed.messages,
+                        !truncated,
+                    )
+                    .map(|changed| {
+                        if changed == 0 {
+                            index::IndexOutcome::Unchanged
+                        } else {
+                            index::IndexOutcome::Updated
+                        }
+                    })
                     .map_err(|_| GateError::Store);
             }
         }

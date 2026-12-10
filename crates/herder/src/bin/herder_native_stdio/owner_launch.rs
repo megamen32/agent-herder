@@ -643,7 +643,6 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
             .map_err(herder::workflows::workflow_read_error);
         match result {
             Ok(thread) => codex_ask_observation(&thread, turn_id, last_message_id),
-            Err(WorkflowReadError::Timeout) => AskObservation::default(),
             Err(error) => AskObservation {
                 read_error: Some(error),
                 ..AskObservation::default()
@@ -654,6 +653,39 @@ impl WorkflowCompletionReader for CodexWorkflowReader {
 #[cfg(test)]
 #[path = "owner_recovery_receipt_tests.rs"]
 mod receipt_tests;
+
+#[cfg(test)]
+mod workflow_reader_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn codex_workflow_read_timeout_is_reported() {
+        let home = tempfile::tempdir().unwrap();
+        let executable = home.path().join("codex");
+        fs::write(&executable, "#!/usr/bin/python3\nimport json, os, sys, time\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n if r['method'] == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n else: time.sleep(2)\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let messages = CodexReader::open(
+            CodexInstance {
+                instance_id: "test".into(),
+                executable,
+                code_home: home.path().into(),
+                cwd: home.path().into(),
+                socket_path: None,
+            },
+            Duration::from_millis(300),
+        )
+        .unwrap();
+        let reader = CodexWorkflowReader {
+            messages: Arc::new(Mutex::new(messages)),
+            control: None,
+        };
+        assert!(matches!(
+            reader.observe("child", Some("turn"), None).read_error,
+            Some(WorkflowReadError::Timeout)
+        ));
+    }
+}
 
 impl NativeSessionReader for OwnerNativeReader {
     async fn snapshot(&self, target: &SessionAddress) -> Result<SessionSnapshot, ReadError> {
@@ -699,7 +731,10 @@ impl NativeSessionReader for OwnerNativeReader {
 }
 struct SharedRead(Arc<Mutex<CodexReader>>);
 impl ScopedMessageReader for SharedRead {
-    fn read_index_observation(&mut self, address: &SessionAddress) -> Result<Option<serde_json::Value>, ()> {
+    fn read_index_observation(
+        &mut self,
+        address: &SessionAddress,
+    ) -> Result<Option<serde_json::Value>, ()> {
         ScopedMessageReader::read_index_observation(&mut *self.0.lock().map_err(|_| ())?, address)
     }
     fn read_message_snapshot(
@@ -772,7 +807,9 @@ impl ApplicationPort for OwnerApp {
                 );
             }
             let mut request = request.into_owner_read();
-            if let Some(result) = super::owner_reads::indexed_call(identity, &request, &self.policy, &self.instance) {
+            if let Some(result) =
+                super::owner_reads::indexed_call(identity, &request, &self.policy, &self.instance)
+            {
                 return Some(result);
             }
             if let catalog::Request::Session(catalog::Session::Messages { session_ref, .. }) =
@@ -966,7 +1003,13 @@ impl ApplicationPort for OwnerApp {
                         _ => "unknown",
                     };
                     let raw = json!({"lineage":super::owner_reads::export_lineage(identity,&self.policy,&canonical)?,"source":{"kind":"native-file","location":path,"format":"jsonl"},"complete":true,"timestampCoverage":"native","currentTask":thread["currentTask"],"lastActivityAt":thread["updatedAt"].as_i64().and_then(|s|s.checked_mul(1000))});
-                    super::owner_reads::observe_transcript(identity, &self.policy, &canonical, &bytes, true);
+                    super::owner_reads::observe_transcript(
+                        identity,
+                        &self.policy,
+                        &canonical,
+                        &bytes,
+                        true,
+                    );
                     let mut result = super::transcript_archive::Archive {
                         workspace: &self.workspace,
                         harness: "codex",
