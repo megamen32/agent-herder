@@ -232,6 +232,9 @@ fn collect_project(
     if coordinator["uuid"] != project || !coordinator["name"].is_string() {
         return Err("claude_project_identity_mismatch");
     }
+    if coordinator["is_private"].as_bool() != Some(true) {
+        return Err("claude_project_not_private");
+    }
     let mut ids = BTreeMap::new();
     let mut offset = 0_u64;
     let mut total = None;
@@ -297,6 +300,19 @@ fn collect_project(
     })
 }
 
+fn nonblank(value: &Value) -> bool {
+    value.as_str().is_some_and(|text| !text.trim().is_empty())
+}
+
+fn has_payload(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().any(has_payload),
+        Value::Object(fields) => fields.values().any(has_payload),
+        Value::Number(_) | Value::Bool(_) => true,
+        _ => nonblank(value),
+    }
+}
+
 fn validate_tree(detail: &Value) -> Result<(), &'static str> {
     let messages = detail["chat_messages"].as_array().ok_or(INVALID_DETAIL)?;
     let mut parents = BTreeMap::new();
@@ -311,19 +327,38 @@ fn validate_tree(detail: &Value) -> Result<(), &'static str> {
             Some(Value::String(id)) => Some(id.as_str()),
             _ => return Err(INVALID_DETAIL),
         };
+        let meaningful_content = message["content"].as_array().is_some_and(|blocks| {
+            blocks.iter().any(|block| match block["type"].as_str() {
+                Some("text") => nonblank(&block["text"]),
+                Some(kind) if !kind.trim().is_empty() => block.as_object().is_some_and(|fields| {
+                    fields.iter().any(|(key, value)| {
+                        !matches!(
+                            key.as_str(),
+                            "type" | "start_timestamp" | "stop_timestamp" | "citations"
+                        ) && has_payload(value)
+                    })
+                }),
+                _ => false,
+            })
+        });
         if message["truncated"] != false
             || !message["sender"].is_string()
-            || !(message["text"].is_string() || message["content"].is_array())
+            || !(nonblank(&message["text"]) || meaningful_content)
             || parents.insert(id, parent).is_some()
         {
             return Err(INVALID_DETAIL);
         }
     }
-    match detail.get("current_leaf_message_uuid") {
-        Some(Value::Null) if parents.is_empty() => (),
-        Some(Value::String(leaf)) if parents.contains_key(leaf.as_str()) => (),
-        _ => return Err(INVALID_DETAIL),
+    let leaf = detail["current_leaf_message_uuid"]
+        .as_str()
+        .ok_or(INVALID_DETAIL)?;
+    if !parents.contains_key(leaf)
+        || parents.values().any(|parent| *parent == Some(leaf))
+        || parents.values().filter(|parent| parent.is_none()).count() != 1
+    {
+        return Err(INVALID_DETAIL);
     }
+    // With one root, every complete acyclic parent chain reaches that root.
     let mut visited = BTreeSet::new();
     for mut id in parents.keys().copied() {
         let mut path = BTreeSet::new();
@@ -344,6 +379,63 @@ fn validate_tree(detail: &Value) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_export_requires_explicit_private_project() {
+        let project = "00000000-0000-4000-8000-000000000001";
+        for private in [json!(null), json!(false), json!("true"), json!(1)] {
+            let mut metadata = json!({"uuid": project, "name": "QA"});
+            if !private.is_null() {
+                metadata["is_private"] = private;
+            }
+            let result = collect_project(project, 1, |request| match request {
+                ProjectRead::Metadata => Ok(metadata.clone()),
+                _ => Err(INCOMPLETE),
+            });
+            assert_eq!(result.err(), Some("claude_project_not_private"));
+        }
+    }
+
+    #[test]
+    fn claude_export_requires_one_complete_rooted_tree_with_a_terminal_leaf() {
+        let message = |id, parent| {
+            json!({"uuid":id,"parent_message_uuid":parent,
+            "sender":"human","text":"QA","truncated":false})
+        };
+        let tree = json!({"current_leaf_message_uuid":"reply","chat_messages":[
+            message("root", None), message("reply", Some("root")), message("branch", Some("root"))
+        ]});
+        assert_eq!(validate_tree(&tree), Ok(()));
+        let mut invalid = Vec::new();
+        for (index, key, value) in [
+            (2, "parent_message_uuid", json!(null)),
+            (2, "parent_message_uuid", json!("missing")),
+            (2, "parent_message_uuid", json!("branch")),
+            (2, "text", json!(" \n")),
+            (2, "truncated", json!(true)),
+        ] {
+            let mut broken = tree.clone();
+            broken["chat_messages"][index][key] = value;
+            invalid.push(broken);
+        }
+        for leaf in ["root", "missing"] {
+            let mut broken = tree.clone();
+            broken["current_leaf_message_uuid"] = json!(leaf);
+            invalid.push(broken);
+        }
+        for content in [json!([]), json!([null, {}, {"type":"text","text":" "}])] {
+            let mut broken = tree.clone();
+            broken["chat_messages"][2]["text"] = json!("");
+            broken["chat_messages"][2]["content"] = content;
+            invalid.push(broken);
+        }
+        invalid.push(json!({"current_leaf_message_uuid":null,"chat_messages":[]}));
+        let accepted: Vec<_> = invalid
+            .iter()
+            .enumerate()
+            .filter_map(|(index, detail)| validate_tree(detail).is_ok().then_some(index))
+            .collect();
+        assert!(accepted.is_empty(), "accepted invalid cases: {accepted:?}");
+    }
     #[test]
     fn claude_export_project_pages_and_raw_detail() {
         let project = "00000000-0000-4000-8000-000000000001";
@@ -390,7 +482,7 @@ mod tests {
         ] {
             let result = collect_project(project, 1, |request| {
                 Ok(match request {
-                    ProjectRead::Metadata => json!({"uuid":project,"name":"QA"}),
+                    ProjectRead::Metadata => json!({"uuid":project,"name":"QA","is_private":true}),
                     ProjectRead::Page(0) => page(row(first), 0, 2, Some(true)),
                     ProjectRead::Page(1) => last.clone(),
                     _ => panic!("invalid inventory must be rejected before detail acquisition"),
