@@ -16,6 +16,7 @@ import type { ResumeAfterBackend } from "../resume-after.js";
 import type { CanonicalAutomationClient } from "../canonical-herder.js";
 import { meshDeliverySchema } from "../mesh/delivery-schema.js";
 import { sessionIdentity } from "../session-identity.js";
+import { normalizeSessionReference } from "../session-reference.js";
 import type { HerderEventBus } from "../herder-events.js";
 import type { HerderJobRegistry } from "../herder-jobs.js";
 import { userMessageJobId, UserMessageDelivery } from "../user-message-delivery.js";
@@ -35,6 +36,7 @@ import {
   ResumeAgentSchema,
   SetSessionTargetSchema,
   SetSessionTargetResultSchema,
+  ExportTranscriptSchema,
 } from "../mcp-tools/definitions.js";
 import {
   listAgentsResult,
@@ -507,13 +509,13 @@ export function registerSessionTools(server: McpServer, deps: {
   server.registerTool("list_agents", { description: "Historical/session browsing. For a current global active inventory with actual code work hosts, multiple paths and freshness use list_active_sessions. List coding agent sessions, including ZCode. Filter by harness, status, age (maxAge seconds), folder (CWD prefix like ~/apps) or machine (hostId). Omitted hostId lists sessions of every machine. Can show last message preview.", inputSchema: z.object({
     harness: z.enum(["all", "opencode", "claude", "codex", "qoder", "hermes", "zcode", "fast-agent", "chatgpt", "zai", "minimax-code", "browser-chat"]).optional().default("all"),
     status: z.enum(["all", "running", "idle", "needs_input", "stopped", "error"]).optional().default("all"),
-    limit: laxInt({ min: 1, max: 100 }).optional().default(20), maxAge: laxInt({ min: 0 }).optional(), folder: z.string().optional(),
+    limit: laxInt({ min: 1, max: 100 }).optional().default(20), offset: laxInt({ min: 0, max: 10000 }).optional().default(0), query: z.string().trim().min(1).max(512).optional(), maxAge: laxInt({ min: 0 }).optional(), folder: z.string().optional(),
     hostId: z.string().trim().min(1).max(512).optional().describe("Filter by machine. Omitted lists sessions of every machine."),
     includeLastMessage: z.boolean().optional().default(false),
   }), outputSchema: z.object({
     complete: z.boolean(), unavailable: z.array(z.object({harness:z.string(),error:z.string()})),
     sessions: z.array(sessionSchema), total: z.number().int().min(0), limited: z.boolean(),
-    filters: z.object({ harness: z.string(), status: z.string(), maxAge: z.number().optional(), folder: z.string().optional(), hostId: z.string().optional(), includeLastMessage: z.boolean() }),
+    filters: z.object({ harness: z.string(), status: z.string(), maxAge: z.number().optional(), folder: z.string().optional(), hostId: z.string().optional(), query: z.string().optional(), offset: z.number().optional(), includeLastMessage: z.boolean() }),
   }) }, async (args) => {
     const peer = selectedRemotePeer(args.hostId);
     if (peer) {
@@ -541,7 +543,8 @@ export function registerSessionTools(server: McpServer, deps: {
     const result = await readModelQuotas();
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
   });
-  server.registerTool("agent_info", { description: "Read a session with its full latest user and assistant messages by default. Use view=preview for short latest-message previews, view=digest for a paged short history, view=transcript for complete native exports with nextCursor, or view=compact for metadata only. For the available full transcript call export_transcript; its result is a file, not the transcript text.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional(), view: z.enum(["recent", "preview", "compact", "messages","digest","transcript"]).optional().default("recent"), beforeMessageId:z.string().min(1).optional(), cursor:z.string().min(1).max(4096).optional(), fullText:z.boolean().optional(), limit: laxInt({ min: 1, max: 200 }).optional().default(20) }), outputSchema: z.object({ session: sessionSchema.nullable(), conversation: z.unknown().optional() }) }, async (args) => {
+  server.registerTool("agent_info", { description: "Read a session with its full latest user and assistant messages by default. Use view=preview for short latest-message previews, view=digest for a paged short history, view=transcript for complete native exports with nextCursor, or view=compact for metadata only. For the available full transcript call export_transcript; its result is a file, not the transcript text.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional(), view: z.enum(["recent", "preview", "compact", "messages","digest","transcript"]).optional().default("recent"), beforeMessageId:z.string().min(1).optional(), cursor:z.string().min(1).max(4096).optional(), fullText:z.boolean().optional(), limit: laxInt({ min: 1, max: 200 }).optional().default(20) }), outputSchema: z.object({ session: sessionSchema.nullable(), conversation: z.unknown().optional(), candidates: z.array(z.unknown()).optional() }) }, async (args) => {
+    args = normalizeSessionReference(args);
     // Models occasionally combine the harness and exact native ID in one field.
     // Only split a known harness followed by a single ID; never guess a target.
     const prefixed = args.sessionId.trim().match(/^(\S+)\s+(\S+)$/);
@@ -626,7 +629,8 @@ export function registerSessionTools(server: McpServer, deps: {
     const requestedHost = normalizeHostId(args.hostId, hostname());
     if (requestedHost.toLowerCase() !== hostname().toLowerCase()) {
       const peer = (deps.routingPeers ?? fleetPeers()).find(candidate => candidate.hostId.toLowerCase() === requestedHost.toLowerCase());
-      if (!peer || !args.harness) throw new Error("remote_session_host_and_harness_required");
+      if (!peer) throw new Error(`host_target_unavailable:${requestedHost}`);
+      if (!args.harness) throw new Error("remote_session_harness_required");
       const scope = await deps.integratorRuntime?.adapterForSession({ hostId: peer.hostId, harness: args.harness, nativeSessionId: args.sessionId });
       if (scope?.kind === "deny") throw new Error("project_session_scope_unavailable");
       // Scoped sessions must remain on their configured adapter; the ordinary
@@ -648,8 +652,15 @@ export function registerSessionTools(server: McpServer, deps: {
     const route = await sessionRoute(args);
     if (route.denied) throw new Error("project_session_scope_unavailable");
     if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
-    const session = await agentInfoResult(route.adapters, route.args);
-    return respond(session, route.adapters);
+    try {
+      const session = await agentInfoResult(route.adapters, route.args);
+      return respond(session, route.adapters);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (!message.startsWith("session_ambiguous:")) throw error;
+      const candidates = JSON.parse(message.slice("session_ambiguous:".length));
+      return {content:[{type:"text" as const,text:JSON.stringify({candidates})}],structuredContent:{session:null,candidates}};
+    }
   });
   server.registerTool("session_identity", {
     description:
@@ -803,11 +814,16 @@ export function registerSessionTools(server: McpServer, deps: {
     };
   });
 
-  server.registerTool("find_parent", { description: "Find the native parent session of an agent session.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional() }), outputSchema: z.object({ session: sessionSchema.nullable(), parent: sessionSchema.nullable(), supported: z.boolean(), error: z.string().optional() }) }, async (args) => {
-    const result = await findParentResult(adapters, args);
+  server.registerTool("find_parent", { description: "Find the native parent session of an agent session.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), hostId: z.string().trim().min(1).max(512).optional() }), outputSchema: z.object({ session: sessionSchema.nullable(), parent: sessionSchema.nullable(), supported: z.boolean(), error: z.string().optional() }) }, async (args) => {
+    args = normalizeSessionReference(args);
+    const route = await sessionRoute(args);
+    if (route.denied) throw new Error("project_session_scope_unavailable");
+    if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
+    const result = await findParentResult(route.adapters, route.args);
     return { content: [{ type: "text" as const, text: formatFindParentResult(args.sessionId, result) }], structuredContent: result };
   });
   server.registerTool("list_children", { description: "List the native child sessions of an agent session.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional() }), outputSchema: z.object({ session: sessionSchema.nullable(), children: z.array(sessionSchema), supported: z.boolean(), error: z.string().optional() }) }, async (args) => {
+    args = normalizeSessionReference(args);
     const route = await sessionRoute(args);
     if (route.denied) throw new Error("project_session_scope_unavailable");
     if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
@@ -815,13 +831,23 @@ export function registerSessionTools(server: McpServer, deps: {
     return { content: [{ type: "text" as const, text: formatListChildrenResult(args.sessionId, result) }], structuredContent: result };
   });
 
-  server.registerTool("export_transcript", { description: "Export the raw adapter-owned transcript and return a filesystem navigation card.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional() }) }, async (args) => {
+  server.registerTool("export_transcript", { description: "Export the raw adapter-owned transcript and return a filesystem navigation card.", inputSchema: ExportTranscriptSchema }, async (args) => {
+    args = normalizeSessionReference(args);
+    const remote = selectedRemotePeer(args.hostId);
+    if (remote) {
+      if (!args.harness) throw new Error("remote_session_harness_required");
+      const scope = await deps.integratorRuntime?.adapterForSession({hostId:remote.hostId,harness:args.harness,nativeSessionId:args.sessionId});
+      if (scope && scope.kind !== "ordinary") throw new Error("project_session_scope_unavailable");
+      const {hostId: _hostId, ...ownerArgs} = args;
+      return await (peerTransport ?? new FleetDirectTransport([remote])).call(`mcp:shell:${remote.hostId}:AgentHerder`, "export_transcript", ownerArgs) as {content:Array<{type:"text";text:string}>};
+    }
     const route = await sessionRoute(args);
     if (route.denied) throw new Error("project_session_scope_unavailable");
     if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
     return { content: [{ type: "text" as const, text: await handleExportTranscript(route.adapters, route.args) }] };
   });
-  server.registerTool("export_transcript_async", { description: "Export a raw adapter-owned transcript as a Herder background job.", inputSchema: z.object({ sessionId: z.string(), harness: harnessSchema.optional(), ownerSessionId: z.string().optional() }) }, async (args) => {
+  server.registerTool("export_transcript_async", { description: "Export a raw adapter-owned transcript as a Herder background job.", inputSchema: ExportTranscriptSchema.extend({ownerSessionId: z.string().optional()}) }, async (args) => {
+    args = normalizeSessionReference(args);
     const route = await sessionRoute(args);
     if (route.denied) throw new Error("project_session_scope_unavailable");
     if (route.hostTargetUnavailable) throw new Error(`host_target_unavailable:${route.hostTargetUnavailable}`);
