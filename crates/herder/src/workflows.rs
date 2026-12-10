@@ -660,6 +660,16 @@ declare var workflowGlobal: any;
 interface AgentTool { name: string; description?: string; effect: "read" | "write"; inputSchema: unknown; }
 interface AgentAskOptions { tools?: AgentTool[]; finalSchema?: unknown; instance?: string; limits?: { maxRounds?: number; maxToolCalls?: number; maxOutputBytes?: number }; timeoutMs?: number; }
 declare function agent(harness: string, model?: string): { ask<T = string>(prompt: string, options?: AgentAskOptions): Promise<T> };
+interface StepFacade {
+  ask: typeof ask; agent: typeof agent; mcp: typeof mcp; deliver: typeof deliver;
+  callback: typeof callback; sleep: typeof sleep; wait: typeof wait; git: typeof git;
+  herder: typeof herder; log: typeof log; phase: typeof phase; now: typeof now;
+  step: typeof step;
+}
+interface StepOptions { deps: unknown; }
+/** Journal a named, dependency-addressed unit of work. Calls in its body must use the scoped facade. */
+declare function step<T>(name: string, fn: (s: StepFacade) => Promise<T> | T): Promise<T>;
+declare function step<T>(name: string, options: StepOptions, fn: (s: StepFacade) => Promise<T> | T): Promise<T>;
 /** Pause the run for `value` milliseconds; the pause survives a restart. */
 declare function sleep(value: number): Promise<null>;
 /** Resource waits require an attached transport; notifications only wake a reread. */
@@ -677,6 +687,9 @@ declare function now(): Promise<number>;
 declare function log(value: unknown): Promise<null>;
 /** Record an intermediate structured result; status exposes the latest report. */
 declare function report(value: unknown): Promise<null>;
+interface ArtifactOptions { title: string; description?: string; kind: "markdown" | "json"; primary?: boolean; }
+/** Attach durable content to this run. */
+declare function artifact(id: string, content: string | unknown, options: ArtifactOptions): Promise<null>;
 /** Append a named step to the run's event list. */
 declare function phase(value: string): Promise<null>;
 /** Call `fn(attempt)` until it resolves or `count` attempts are used; rethrows the last error. */
@@ -774,6 +787,30 @@ if (diagnostics.length) {
   process.exit(2);
 }
 const parsed = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.ES2020, true, ts.ScriptKind.TS);
+const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','step','artifact','report']);
+const bareStepCalls = [];
+const inspectStepBody = body => {
+  const visit = node => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && facadeCalls.has(node.expression.text)) {
+      const pos = parsed.getLineAndCharacterOfPosition(node.expression.getStart(parsed));
+      bareStepCalls.push(`${sourcePath}:${pos.line + 1}:${pos.character + 1} ${node.expression.text}() inside step body; use s.${node.expression.text}()`);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+};
+const findSteps = node => {
+  if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'step') {
+    const body = node.arguments[node.arguments.length - 1];
+    if ((ts.isArrowFunction(body) || ts.isFunctionExpression(body)) && body.body) inspectStepBody(body.body);
+  }
+  ts.forEachChild(node, findSteps);
+};
+findSteps(parsed);
+if (bareStepCalls.length) {
+  process.stderr.write(bareStepCalls.join('\n') + '\n');
+  process.exit(2);
+}
 const limitsDeclaration = parsed.statements.find(s => ts.isVariableStatement(s)
   && s.modifiers?.some(m => m.kind === ts.SyntaxKind.ExportKeyword)
   && s.declarationList.declarations.some(d => ts.isIdentifier(d.name) && d.name.text === 'limits'));
@@ -1759,7 +1796,7 @@ impl WorkflowApplication {
         self.jobs.call(identity, request).await
     }
 
-    fn child_session_title(&self, id: &str, args: &Value) -> String {
+    fn child_session_title(&self, id: &str, key: &str, args: &Value) -> String {
         let job = self.jobs.get(id).ok().flatten();
         let workflow = job
             .as_ref()
@@ -1770,12 +1807,17 @@ impl WorkflowApplication {
                     .or_else(|| job.request_key.split(':').next())
             })
             .unwrap_or("workflow");
-        let phase = job
-            .as_ref()
-            .and_then(|job| job.metadata.as_ref())
-            .and_then(|metadata| metadata["events"].as_array())
-            .and_then(|events| events.iter().rev().find(|event| event["kind"] == "phase"))
-            .and_then(|event| event["value"].as_str());
+        let step = key.strip_prefix("step:").and_then(|key| {
+            key.split_once('@')
+                .map(|(path, _)| path.replace('#', " · #"))
+        });
+        let phase = step.as_deref().or_else(|| {
+            job.as_ref()
+                .and_then(|job| job.metadata.as_ref())
+                .and_then(|metadata| metadata["events"].as_array())
+                .and_then(|events| events.iter().rev().find(|event| event["kind"] == "phase"))
+                .and_then(|event| event["value"].as_str())
+        });
         child_title(workflow, phase, args["prompt"].as_str().unwrap_or_default())
     }
     /// Let `herder()` reads run through the owner's own application under the host identity.
@@ -4077,7 +4119,7 @@ impl WorkflowApplication {
             let request = catalog::Request::Create(catalog::Create::Named {
                 instance_ref: instance.to_owned(),
                 name: format!("wf_{}_{}", id, call.key.replace(':', "_")),
-                title: Some(self.child_session_title(&id, args)),
+                title: Some(self.child_session_title(&id, &call.key, args)),
                 cwd: cwd.to_owned(),
                 model: model_for_create(
                     is_codex,
@@ -5748,6 +5790,13 @@ const __c = (kind, args, key = `${__sequence.value++}:${kind}`) => {
   if (raw.done) return raw.ok === false ? Promise.reject(raw.error) : Promise.resolve(raw.value);
   return new Promise(() => {});
 };
+__c.__key = kind => `${__sequence.value++}:${kind}`;
+const __canonical = value => {
+  if (Array.isArray(value)) return `[${value.map(__canonical).join(",")}]`;
+  if (value && typeof value === "object") return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${__canonical(value[key])}`).join(",")}}`;
+  return JSON.stringify(value);
+};
+const __stepOccurrences = new Map();
 globalThis.REVIEW_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -5771,18 +5820,6 @@ globalThis.REVIEW_SCHEMA = {
     }
   }
 };
-const agent = (harness, model) => ({ ask: (prompt, options = {}) => harness === "deepseek" && (options.tools || options.finalSchema) ? __c("agent.ask", { harness, model, prompt, options }) : ask(prompt, { ...options, harness, model }) });
-const sleep = value => __c("sleep", { value });
-const wait = condition => __c("wait", condition);
-const mcp = (target, tool, args) => __c("mcp", { target, tool, args });
-const git = operation => __c("git", operation);
-const herder = (tool, args) => __c("herder", { tool, args });
-const deliver = value => __c("deliver", value);
-const callback = (sessionId, text) => __c("callback", { sessionId, text });
-const now = () => __c("now", {});
-const log = value => __c("log", { value });
-const report = value => __c("report", { value });
-const phase = value => __c("phase", { value });
 const retry = async (count, fn) => {
   let last;
   for (let attempt = 0; attempt < count; attempt++) {
@@ -5797,8 +5834,8 @@ const fallback = async (...fns) => {
   }
   throw last;
 };
-const ask = async (prompt, options = {}, schemaConstraint) => {
-  const askKey = __stableAskKeys ? `${__sequence.value++}:agent.ask` : null;
+const __ask = async (call, prompt, options = {}, schemaConstraint) => {
+  const askKey = __stableAskKeys ? call.__key("agent.ask") : null;
   const steps = options.route && options.route.length ? options.route : [options];
   const mutating = options.mutating === true;
   const route = mutating ? steps.slice(0, 1) : steps;
@@ -5808,10 +5845,10 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
   for (const [index, step] of route.entries()) {
     for (let attempt = 1; ; attempt++) {
       const key = askKey === null
-        ? `${__sequence.value++}:agent.ask`
+        ? call.__key("agent.ask")
         : index === 0 && attempt === 1 ? askKey : `${askKey}:${index}:${attempt}`;
       try {
-        const value = await __c("agent.ask", {
+        const value = await call("agent.ask", {
           harness: step.harness ?? null, model: step.model ?? null, instance: step.instance ?? null,
           cwd: step.cwd ?? null, prompt, timeout_ms: mutating ? null : step.timeoutMs ?? options.timeoutMs ?? null,
           max_ms: mutating ? null : step.maxMs ?? options.maxMs ?? null, effort: step.effort ?? options.effort ?? null,
@@ -5821,7 +5858,7 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
           ...(mutating ? { mutating: true } : {})
         }, key);
-        if (legacyErrors.length) await log({ ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: legacyErrors });
+        if (legacyErrors.length) await call("log", { value: { ask: "recovered", instance: step.instance ?? null, model: step.model ?? null, attempt, after: legacyErrors } });
         return value;
       } catch (error) {
         previous = key;
@@ -5839,7 +5876,7 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
           legacyErrors.push(`${step.instance ? step.instance + "/" : ""}${step.model ?? "default"}#${attempt}: ${lastError}`);
           if (!mutating && attempt <= (step.retries ?? options.retries ?? 0)) {
             const backoffMs = step.backoffMs ?? options.backoffMs ?? 0;
-            if (backoffMs > 0) await sleep(backoffMs * attempt);
+            if (backoffMs > 0) await call("sleep", { value: backoffMs * attempt });
             continue;
           }
         } else if (mutating || !lastError.startsWith("schema")) {
@@ -5851,6 +5888,42 @@ const ask = async (prompt, options = {}, schemaConstraint) => {
   }
   throw new Error(legacyErrors.length ? `ask failed on every route step: ${legacyErrors.join("; ")}` : lastError);
 };
+const makeFacade = call => {
+  const facade = {};
+  facade.ask = (prompt, options = {}, schemaConstraint) => __ask(call, prompt, options, schemaConstraint);
+  facade.agent = (harness, model) => ({ ask: (prompt, options = {}) => harness === "deepseek" && (options.tools || options.finalSchema) ? call("agent.ask", { harness, model, prompt, options }) : facade.ask(prompt, { ...options, harness, model }) });
+  facade.sleep = value => call("sleep", { value });
+  facade.wait = condition => call("wait", condition);
+  facade.mcp = (target, tool, args) => call("mcp", { target, tool, args });
+  facade.git = operation => call("git", operation);
+  facade.herder = (tool, args) => call("herder", { tool, args });
+  facade.deliver = value => call("deliver", value);
+  facade.callback = (sessionId, text) => call("callback", { sessionId, text });
+  facade.now = () => call("now", {});
+  facade.log = value => call("log", { value });
+  facade.report = value => call("report", { value });
+  facade.phase = value => call("phase", { value });
+  facade.artifact = (id, content, options) => call("artifact", { id, content, options });
+  facade.step = (name, options, fn) => __step(call, name, options, fn);
+  return facade;
+};
+const __step = async (parentCall, name, options, fn) => {
+  if (typeof options === "function") { fn = options; options = {}; }
+  const occurrence = (__stepOccurrences.get(name) ?? 0) + 1;
+  __stepOccurrences.set(name, occurrence);
+  const hash = options && Object.prototype.hasOwnProperty.call(options, "deps") ? __hash(__canonical(options.deps)) : "-";
+  const stepKey = `step:${name}#${occurrence}@${hash}`;
+  let sequence = 0;
+  const scopedCall = (kind, args, key = `${stepKey}/${sequence++}:${kind}`) => parentCall(kind, args, key);
+  scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;
+  const replay = JSON.parse(__lookup(stepKey));
+  if (replay.done) return replay.ok === false ? Promise.reject(replay.error) : replay.value;
+  const value = await fn(makeFacade(scopedCall));
+  return scopedCall("step", { value }, stepKey).then(() => value);
+};
+const __global = makeFacade(__c);
+const { agent, sleep, wait, mcp, git, herder, deliver, callback, now, log, report, phase, artifact, ask } = __global;
+const step = (name, options, fn) => __step(__c, name, options, fn);
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);
   const requestsChanges = reviews.some(review => review.verdict === "request_changes");
@@ -6004,13 +6077,35 @@ fn run_step_interruptible(
         }
         r#"{"done":false}"#.to_owned()
     });
+    let lookup_state = Arc::clone(&state);
+    let host_lookup = Func::from(move |key: String| -> String {
+        let state = lookup_state
+            .lock()
+            .expect("workflow host state is not poisoned");
+        serde_json::to_string(&match state.journal.get(&key) {
+            Some(JournalValue::Ok { value, .. }) => {
+                json!({"done": true, "ok": true, "value": value})
+            }
+            Some(JournalValue::Err { error, .. }) => {
+                json!({"done": true, "ok": false, "error": error})
+            }
+            None => json!({"done": false}),
+        })
+        .expect("workflow journal lookup serializes")
+    });
 
     let result = context.with(|ctx| {
         ctx.globals()
             .set("__call", host_call)
             .map_err(|error| error.to_string())?;
         ctx.globals()
+            .set("__lookup", host_lookup)
+            .map_err(|error| error.to_string())?;
+        ctx.globals()
             .set("__stableAskKeys", stable_ask_keys)
+            .map_err(|error| error.to_string())?;
+        ctx.globals()
+            .set("__hash", Func::from(|value: String| digest(value.as_bytes())[..16].to_owned()))
             .map_err(|error| error.to_string())?;
         let source_cpu = cpu.clone();
         ctx.globals().set("__setCpuLimit", Func::from(move |value: u64| {
@@ -6101,6 +6196,72 @@ mod tests {
 
     fn add(journal: &mut Journal, key: &str, value: Value) {
         journal.insert(key.into(), JournalValue::Ok { ok: true, value });
+    }
+
+    #[test]
+    fn named_step_replays_without_running_its_body() {
+        let source = r#"async function main() {
+            return step("arch", async s => s.mcp("target", "inspect", {}));
+        }"#;
+        let StepResult::Suspended(calls) = run_step(source, &Journal::new(), &Value::Null) else {
+            panic!("step must suspend on its scoped call");
+        };
+        assert_eq!(calls[0].key, "step:arch#1@-/0:mcp");
+        let mut journal = Journal::new();
+        add(&mut journal, &calls[0].key, json!({"answer": 7}));
+        let StepResult::Suspended(completed) = run_step(source, &journal, &Value::Null) else {
+            panic!("step completion must be journaled");
+        };
+        assert_eq!(completed[0].key, "step:arch#1@-");
+        add(&mut journal, &completed[0].key, json!({"answer": 7}));
+        assert_eq!(
+            run_step(source, &journal, &Value::Null),
+            StepResult::Completed(json!({"answer": 7}))
+        );
+    }
+
+    #[test]
+    fn step_occurrences_and_changed_dependencies_have_distinct_keys() {
+        let source = r#"async function main(args) {
+            const first = await step("review", { deps: { round: args.round } }, async s => s.now());
+            return step("review", { deps: { round: args.round + 1 } }, async s => s.now());
+        }"#;
+        let StepResult::Suspended(first) = run_step(source, &Journal::new(), &json!({"round": 1}))
+        else {
+            panic!()
+        };
+        assert!(first[0].key.starts_with("step:review#1@"));
+        let first_key = first[0].key.clone();
+        let mut journal = Journal::new();
+        add(&mut journal, &first_key, json!(1));
+        let StepResult::Suspended(done) = run_step(source, &journal, &json!({"round": 1})) else {
+            panic!()
+        };
+        let step_key = done[0].key.clone();
+        add(&mut journal, &step_key, json!(1));
+        let StepResult::Suspended(second) = run_step(source, &journal, &json!({"round": 1})) else {
+            panic!()
+        };
+        assert!(second[0].key.starts_with("step:review#2@"));
+        assert_ne!(first_key.split('/').next(), second[0].key.split('/').next());
+        let StepResult::Suspended(changed) =
+            run_step(source, &Journal::new(), &json!({"round": 2}))
+        else {
+            panic!()
+        };
+        assert_ne!(first_key, changed[0].key);
+    }
+
+    #[test]
+    fn save_rejects_bare_facade_calls_inside_step_body() {
+        let error = validate_source(
+            r#"export default async function main() {
+            return step("bad", async s => ask("wrong"));
+        }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("use s.ask()"), "{error}");
     }
 
     #[test]
