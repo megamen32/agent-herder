@@ -6,10 +6,10 @@ Base: e6b9465f79e0b141fba769a16eb9873dd9b8f3e6 in megamen32/agent-herder. Work o
 
 ## Ordered work
 
-1. First send: expose adapter_refused reason; verify PONG on pro100 and maha with fresh keys; failure regression test. In progress.
-2. Maha second turn: fix activity/native read, live PONG then PONG2. Pending.
-3. Attachments: continue fix/chatgpt-attachments after checking ownership, live 10 KiB attachment and quoted answer. Pending after 1/2.
-4. Parent callback: notify_parent with exact sender identity, answer arrives in owned test parent chat. Pending; parallel with 3.
+1. First send: expose adapter_refused reason; verify PONG on pro100 and maha with fresh keys; failure regression test. Implemented and tested; live acceptance blocked by disconnected profiles.
+2. Maha second turn: fix activity/native read, live PONG then PONG2. Implemented and tested; live acceptance blocked by disconnected profiles.
+3. Attachments: continue fix/chatgpt-attachments after checking ownership, live 10 KiB attachment and quoted answer. In progress in parallel with 4; preserve existing 32367021.
+4. Parent callback: notify_parent with exact sender identity, answer arrives in owned test parent chat. In progress in parallel with 3 in a new owned worktree.
 5. Workflow ask route instance chatgpt-pro100: wait for terminal turn and return final answer. Pending after 3/4.
 
 ## Task 1 evidence
@@ -39,3 +39,15 @@ Run artifacts: /home/roomhacker/.cache/herder-chatgpt-fix-20261210/. Each AHAP o
 - GPTAdmin direct server-100 catalog became stale during the task. Existing authorized Mac -> SSH server-100 route was verified against root worktree HEAD and uid1000; no services or routes changed. Work resumed there.
 - Both browser profiles are currently absent from browser_status through the original adapter stdio configuration. Live reconciliation/acceptance is blocked on their reconnection. No browser restarts, extension changes, or user-tab operations performed.
 - Task2 investigation: Sessions::activity currently asks anchor inventory before reattaching the stored owned writer; an inventory error prevents reaching that writer. Preserve account/route binding and test the failing inventory path when correcting order.
+
+## Tasks 1/2 combined candidate
+
+- Root HEAD before this status update: fa5960157abfb6e028e1af4517c2b9d1024162f3. Root branch fix/chatgpt-first-send-20261210 contains reviewed reason, upper projection, passive send and activity changes.
+- Upper reason commit83a2fea2 was cherry-picked as51f99f12. Targeted integration RED2 -> GREEN3 (1/1); six focused Rust library checks passed. Generated create JSON text and structuredContent now agree after reason/callback projection. Legacy broad-test idempotency-conflict shape failure is pre-existing and not claimed green.
+- Passive first text send commit8270f9f7 was cherry-picked as6b94d694. Pure observer22/22 and native fixture39/39 passed. It makes no observer requests and requires positive exact input admission; it does not claim assistant completion. Unsupported SSE shapes or Request-object preparation stay Unknown.
+- Task2 owned branch fix/chatgpt-maha-activity-20261210, commit4141df1a7cd2991a0c80e43b67ef20dbbec9630d; cherry-picked asfa596015. Append-only test conflict was resolved by retaining all network fixtures plus all three activity fixtures.
+- Task2 Node RED: provider error on inventory429 despite explicit exact-conversation generation state. Rust RED: two functional failures from anchor-first ordering and swallowed saved-target identity. GREEN:37/37 JS and3/3 Rust. Saved and cached owned targets verify exact route; stored-target account mismatches propagate; no user-tab search. Native status4 alone staysUnknown, explicit generation flags can decide, contradictory busy status and late Stop retain priority.
+- Combined native+network JavaScript suite:64/64 passed. Log: /home/roomhacker/.cache/herder-chatgpt-fix-20261210/logs/native-network-activity.log.
+- Task3 assigned to helper on user-named fix/chatgpt-attachments. Existing worktree was clean at32367021, an attachment fix atop e6. Preserve its history and validate upload bytes/readiness.
+- Task4 assigned to helper in a new owned branch fromfa596015. Foreign dirty terminal worktree at e39eb02e is read-only reference, never reset or committed in place.
+- User asked about central bezbrowser on44. Read-only source review supports one daemon with /mcp and /bridge. Existing44 daemon is0.4.2 with one local connected profile; pro100/maha absent. Proposed hostname currently has certificate name mismatch and HTTP502. No migration, DNS, TLS, service, extension or bootstrap changes made.
