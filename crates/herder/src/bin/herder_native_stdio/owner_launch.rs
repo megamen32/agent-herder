@@ -1485,6 +1485,7 @@ fn build_owner(
             .map(|process| Arc::new(process.with_automatic_continuation(true)))
         })
         .transpose()?;
+    // Keep real resource waits disconnected until GPTAdmin #210 is verified.
     let workflows = Arc::new(
         WorkflowApplication::open(&policy.db)?.with_host(WorkflowHost {
             identity: identity.clone(),

@@ -1806,6 +1806,14 @@ pub enum TimerTrigger {
 pub struct WorkflowTrigger {
     pub webhook: Option<serde_json::Value>,
     pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<WorkflowResourceTrigger>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowResourceTrigger {
+    pub target: String,
+    pub uri: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
