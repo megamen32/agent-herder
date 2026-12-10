@@ -378,6 +378,15 @@ struct WorkflowEnvelope<T> {
 enum StoredWorkflows {
     Current(WorkflowEnvelope<WorkflowFile>),
     Legacy(WorkflowFile),
+    LegacyTypeScript(Vec<LegacyTypeScriptWorkflow>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LegacyTypeScriptWorkflow {
+    name: String,
+    source: String,
+    updated_at: String,
 }
 
 fn check_state_lifetime(file: &WorkflowFile, workflow: &str, revision: Option<u64>) -> io::Result<()> {
@@ -915,6 +924,25 @@ impl WorkflowRepository {
                 let (mut file, legacy) = match serde_json::from_slice(&bytes).map_err(invalid_data)? {
                     StoredWorkflows::Current(envelope) => (envelope.herder_workflows_v2, false),
                     StoredWorkflows::Legacy(file) => (file, true),
+                    StoredWorkflows::LegacyTypeScript(rows) => {
+                        let workflows = rows
+                            .into_iter()
+                            .map(|row| {
+                                let updated_at_ms = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
+                                    .map_err(invalid_data)?
+                                    .timestamp_millis();
+                                Ok(WorkflowDefinition {
+                                    name: row.name,
+                                    source: row.source,
+                                    triggers: None,
+                                    revision: 1,
+                                    updated_at_ms: u64::try_from(updated_at_ms).map_err(invalid_data)?,
+                                    builtin: false,
+                                })
+                            })
+                            .collect::<io::Result<_>>()?;
+                        (WorkflowFile { workflows, ..WorkflowFile::default() }, true)
+                    }
                 };
                 for workflow in &mut file.workflows {
                     workflow.revision = workflow.revision.max(1);
@@ -8451,6 +8479,25 @@ mod tests {
         let jobs = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
         reopened.admit_cron(occurrence, &jobs, |_| Some(cron_test_run(occurrence))).unwrap();
         assert!(reopened.claim_due_cron(due).unwrap().is_empty());
+    }
+
+    #[test]
+    fn legacy_typescript_array_migrates_and_probe_leaves_store_unchanged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("owner.workflows.json");
+        let legacy = br#"[{"name":"demo","source":"export default async function main() {}","updatedAt":"2026-12-10T00:00:00.000Z"}]"#;
+        fs::write(&path, legacy).unwrap();
+        WorkflowRepository::check_store(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        assert!(!path.with_extension("workflows.lock").exists());
+
+        let repository = WorkflowRepository::open(&path).unwrap();
+        let definition = repository.get("demo").unwrap().unwrap();
+        assert_eq!(definition.updated_at_ms, 1796860800000);
+        let migrated = fs::read(&path).unwrap();
+        assert!(serde_json::from_slice::<Vec<serde_json::Value>>(&migrated).is_err());
+        WorkflowRepository::check_store(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), migrated);
     }
 
     #[test]

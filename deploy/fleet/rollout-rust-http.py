@@ -109,13 +109,19 @@ def launch_endpoint(command: bytes, binary: Path) -> tuple[int, str]:
     return port, canonical_origin(match[2])
 
 
-def check_rollback_workflows(command: bytes, binary: Path) -> None:
+def workflow_stores(command: bytes, binary: Path) -> list[Path]:
     launch_endpoint(command, binary)
+    stores = []
     for profile in re.findall(r" --trusted-owner-profile ([^\s]+)", command.decode()):
         database = Path(json.loads(Path(profile).read_text())["database"])
         if not database.is_absolute():
             raise ValueError("workflow_store_rollback_database_invalid")
-        store = database.with_suffix(".workflows.json")
+        stores.append(database.with_suffix(".workflows.json"))
+    return stores
+
+
+def check_rollback_workflows(stores: list[Path], binary: Path | None) -> None:
+    for store in stores:
         try:
             value = json.loads(store.read_bytes())
         except FileNotFoundError:
@@ -126,10 +132,75 @@ def check_rollback_workflows(command: bytes, binary: Path) -> None:
                         and row.keys() <= {"name", "source", "triggers", "builtin"}
                         for row in value["workflows"])):
             continue
-        probe = subprocess.run([str(binary), "--check-workflow-store", str(store)],
-                               capture_output=True, timeout=10, check=False)
-        if probe.returncode:
+        if binary is None or subprocess.run(
+            [str(binary), "--check-workflow-store", str(store)],
+            capture_output=True, timeout=10, check=False,
+        ).returncode:
             raise ValueError("workflow_store_rollback_incompatible")
+
+
+def quiesce_unit(unit: str, cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
+    def status() -> dict[str, str]:
+        result = subprocess.run(
+            ["systemctl", "--user", "show", unit, "-p", "LoadState", "-p", "ActiveState",
+             "-p", "MainPID", "-p", "ControlGroup", "-p", "TriggeredBy"],
+            capture_output=True, text=True, check=True,
+        )
+        return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+    before = status()
+    group = before.get("ControlGroup", "")
+    if (not (cgroup_root / "cgroup.controllers").is_file()
+            or before.get("LoadState") != "loaded"
+            or before.get("TriggeredBy") != ""
+            or (not group and (before.get("ActiveState"), before.get("MainPID")) != ("inactive", "0"))):
+        raise ValueError("workflow_writers_not_quiescent")
+    subprocess.run(["systemctl", "--user", "stop", unit], check=True)
+    after = status()
+    if (after.get("LoadState"), after.get("ActiveState"), after.get("MainPID")) != ("loaded", "inactive", "0"):
+        raise ValueError("workflow_writers_not_quiescent")
+    for name in {group, after.get("ControlGroup", "")} - {""}:
+        path = cgroup_root / name.lstrip("/") / "cgroup.events"
+        try:
+            events = path.read_text().splitlines()
+        except FileNotFoundError:
+            # A removed cgroup cannot contain descendants.
+            if path.parent.exists():
+                raise ValueError("workflow_writers_not_quiescent")
+        else:
+            if "populated 0" not in events:
+                raise ValueError("workflow_writers_not_quiescent")
+
+
+def verify_external_workflow_writers(stores: list[Path], proc: Path = Path("/proc")) -> None:
+    targets = {store.resolve() for store in stores}
+    identities = set()
+    for target in targets:
+        try:
+            stat = target.stat()
+        except FileNotFoundError:
+            continue
+        identities.add((stat.st_dev, stat.st_ino))
+    for process in proc.iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != os.geteuid():
+                continue
+            environment = (process / "environ").read_bytes().split(b"\0")
+            prefix = b"AGENT_HERDER_WORKFLOW_STATE="
+            override = next((entry[len(prefix):] for entry in environment if entry.startswith(prefix)), b"")
+            root = Path(os.fsdecode(override)) if override else Path(".herder-workflows")
+            if not root.is_absolute():
+                root = (process / "cwd").readlink() / root
+            legacy = root / "workflows.json"
+            if legacy.resolve() in targets:
+                raise ValueError("workflow_writers_not_quiescent")
+            stat = legacy.stat()
+            if (stat.st_dev, stat.st_ino) in identities:
+                raise ValueError("workflow_writers_not_quiescent")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
 
 
 def canonical_origin(value: str) -> str:
@@ -252,7 +323,6 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         config, command, port, public_origin = restoration_snapshot(
             catalog, args.unit, args.previous_sha, args.sha, binary, manifest["binary_sha256"],
         )
-        check_rollback_workflows(command, binary)
     else:
         if subprocess.run(["git", "-C", str(ROOT), "merge-base", "--is-ancestor", args.previous_sha, args.sha], check=False).returncode:
             raise ValueError("candidate_does_not_descend")
@@ -294,15 +364,25 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         raise ValueError("current_release_changed")
     if state["config"].read_bytes() != old_config:
         raise ValueError("current_release_changed")
+    stores = workflow_stores(command, binary)
+    previous_binary = Path(current["binary"]) if current.get("runtime") == "rust-http" else None
+    previous_stores = workflow_stores(old_dropin, previous_binary) if old_dropin is not None and previous_binary else []
+    affected_stores = stores + previous_stores
+    # Refuse known-incompatible targets without taking the running service down.
+    check_rollback_workflows(affected_stores, binary)
+    quiesce_unit(args.unit)
+    verify_external_workflow_writers(affected_stores)
     try:
         lease.assert_healthy()
+        check_rollback_workflows(affected_stores, binary)
         write_atomic(state["dropin"], command, 0o600)
         write_atomic(state["config"], config)
         temporary_link = catalog / f".current-rust-{os.getpid()}"
         temporary_link.symlink_to(release)
         os.replace(temporary_link, state["current"])
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        subprocess.run(shlex.split(args.restart_cmd), check=True)
+        verify_external_workflow_writers(affected_stores)
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=True)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             lease.assert_healthy()
@@ -335,8 +415,9 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
                 or observed_link not in (old_link, str(release))
                 or (observed_link is None and state["current"].exists())):
             raise RuntimeError("rust_rollback_state_changed")
-        if old_dropin is not None and current.get("runtime") == "rust-http":
-            check_rollback_workflows(old_dropin, Path(current["binary"]))
+        quiesce_unit(args.unit)
+        verify_external_workflow_writers(affected_stores)
+        check_rollback_workflows(affected_stores, previous_binary)
         if old_dropin is None:
             state["dropin"].unlink(missing_ok=True)
         else:
@@ -349,7 +430,7 @@ def apply(args: argparse.Namespace, lease: ResourceLease) -> dict[str, object]:
         else:
             state["current"].unlink(missing_ok=True)
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-        subprocess.run(shlex.split(args.restart_cmd), check=False)
+        subprocess.run(["systemctl", "--user", "start", args.unit], check=False)
         raise
 
 
@@ -373,6 +454,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.restart_cmd is None:
         args.restart_cmd = f"systemctl --user restart {args.unit}"
+    if shlex.split(args.restart_cmd) != ["systemctl", "--user", "restart", args.unit]:
+        raise ValueError("rust_restart_must_use_managed_unit")
     if args.resource != args.unit:
         raise ValueError("resource_unit_mismatch")
     if not args.apply:

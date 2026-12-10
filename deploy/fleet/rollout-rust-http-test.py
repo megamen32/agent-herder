@@ -1,8 +1,11 @@
 import importlib.util
+from argparse import Namespace
+import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[2]
 def load(name, path):
     spec = importlib.util.spec_from_file_location(name, ROOT / path)
@@ -12,6 +15,85 @@ def load(name, path):
 rollout = load("rollout_rust_http", "deploy/fleet/rollout-rust-http.py")
 builder = load("build_rust_http", "deploy/fleet/build-rust-http.py")
 class CatalogSelection(unittest.TestCase):
+    def test_apply_refuses_to_switch_or_start_when_quiescence_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old, new = "a" * 40, "b" * 40
+            release = root / new
+            profile = root / "profile.json"
+            profile.write_text(json.dumps({"database": str(root / "owner.db")}))
+            state = {key: root / key for key in ("config", "current", "dropin")}
+            state["config"].write_text(json.dumps({"sourceSha": old}))
+            args = Namespace(fleet_dir=root, unit="herder.service", previous_sha=old, sha=new,
+                             rollback=False, public_origin=None, port=18787, auth_config=None,
+                             owner_profiles=[profile], web_root=root)
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "quiesce_unit", side_effect=ValueError("workflow_writers_not_quiescent")),
+                  patch.object(rollout.subprocess, "run", return_value=Mock(returncode=0)) as commands):
+                with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                    rollout.apply(args, Mock(spec=rollout.ResourceLease))
+                self.assertEqual(commands.call_count, 1)  # Only the ancestry check.
+            self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], old)
+            self.assertFalse(state["current"].exists())
+            self.assertFalse(state["dropin"].exists())
+
+            events = []
+            store = root / "owner.workflows.json"
+
+            def systemctl(command, **_):
+                if command[:1] == ["git"] or command[-1] == "daemon-reload":
+                    return Mock(returncode=0)
+                self.assertEqual(command, ["systemctl", "--user", "start", args.unit])
+                self.assertEqual(events, ["quiesced"])
+                events.append("candidate started")
+                store.write_text('{"workflows":null,"herder_workflows_v2":{"workflows":[]}}')
+                raise rollout.subprocess.CalledProcessError(1, command)
+
+            with (patch.object(rollout, "paths", return_value=state),
+                  patch.object(rollout, "candidate", return_value=(release, {"binary_sha256": "fixture"})),
+                  patch.object(rollout, "quiesce_unit", side_effect=lambda _: events.append("quiesced")),
+                  patch.object(rollout, "verify_external_workflow_writers"),
+                  patch.object(rollout.subprocess, "run", side_effect=systemctl)):
+                with self.assertRaisesRegex(ValueError, "workflow_store_rollback_incompatible"):
+                    rollout.apply(args, Mock(spec=rollout.ResourceLease))
+            self.assertEqual(events, ["quiesced", "candidate started", "quiesced"])
+            self.assertEqual(json.loads(state["config"].read_text())["sourceSha"], new)
+
+    def test_external_legacy_writer_using_store_alias_prevents_cutover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = root / "owner.workflows.json"
+            (root / "workflows.json").symlink_to(store)
+            process = root / "1234"
+            process.mkdir()
+            (process / "environ").write_bytes(os.fsencode(f"AGENT_HERDER_WORKFLOW_STATE={root}\0"))
+            with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                rollout.verify_external_workflow_writers([store], root)
+
+    def test_stop_is_followed_by_positive_cgroup_readback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "cgroup.controllers").touch()
+            group = root / "herder.service"
+            group.mkdir()
+            events = group / "cgroup.events"
+            events.write_text("populated 0\nfrozen 0\n")
+            active = "LoadState=loaded\nActiveState=active\nMainPID=42\nControlGroup=/herder.service\nTriggeredBy=\n"
+            stopped = "LoadState=loaded\nActiveState=inactive\nMainPID=0\nControlGroup=\n"
+            with patch.object(rollout.subprocess, "run", side_effect=[
+                Mock(stdout=active), Mock(), Mock(stdout=stopped),
+            ]) as systemctl:
+                rollout.quiesce_unit("herder.service", root)
+                self.assertEqual(systemctl.call_args_list[1].args[0],
+                                 ["systemctl", "--user", "stop", "herder.service"])
+            events.write_text("populated 1\nfrozen 0\n")
+            with patch.object(rollout.subprocess, "run", side_effect=[
+                Mock(stdout=active), Mock(), Mock(stdout=stopped),
+            ]):
+                with self.assertRaisesRegex(ValueError, "workflow_writers_not_quiescent"):
+                    rollout.quiesce_unit("herder.service", root)
+
     def test_rollback_checks_target_support_for_upgraded_workflow_store(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -22,14 +104,17 @@ class CatalogSelection(unittest.TestCase):
             store = root / "owner.workflows.json"
             store.write_text('{"workflows":[]}')
             with patch.object(rollout.subprocess, "run") as probe:
-                rollout.check_rollback_workflows(command, binary)
+                stores = rollout.workflow_stores(command, binary)
+                rollout.check_rollback_workflows(stores, binary)
                 probe.assert_not_called()
                 store.write_text('{"workflows":null,"herder_workflows_v2":{"workflows":[]}}')
                 probe.return_value.returncode = 1
                 with self.assertRaisesRegex(ValueError, "workflow_store_rollback_incompatible"):
-                    rollout.check_rollback_workflows(command, binary)
+                    rollout.check_rollback_workflows(stores, binary)
+                with self.assertRaisesRegex(ValueError, "workflow_store_rollback_incompatible"):
+                    rollout.check_rollback_workflows(stores, None)
                 probe.return_value.returncode = 0
-                rollout.check_rollback_workflows(command, binary)
+                rollout.check_rollback_workflows(stores, binary)
                 self.assertEqual(probe.call_args.args[0], [str(binary), "--check-workflow-store", str(store)])
 
     def test_target_catalogs(self):
