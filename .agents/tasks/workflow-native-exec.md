@@ -243,6 +243,22 @@ Upstream main has advanced to `bd4093c1b68eb8a40fcbb12291088927e407adfb`.
 Its new workflow APIs must be integrated into this feature branch and covered by
 regressions before the final suite. No new development agents are being launched.
 
+## Integration with revisioned upstream workflows (RED checkpoint)
+
+Published the explicitly approved follow-ups as `44005be2a987c5d05ecb5acc7d780eb622e60b32`.
+The supported-host launcher suite confirms that all three corrected scenarios now
+pass: 75 passed, one unrelated OpenCode discovery/recovery scenario failed, and
+11 existing tests were ignored. That failure remains open for final validation;
+the full Cargo gate is not claimed green.
+
+The merge of main `bd4093c1b68eb8a40fcbb12291088927e407adfb` into this feature branch
+requires native/revisioned-journal interoperation. New regressions cover native
+receipt retention on resume, explicit refusal of changed native replay and
+uncertain outcomes, wrapped error revisions, scoped `s.exec`, settlement order
+through completed named steps, receipt issue revisions, and authorization on the
+new artifact/resume entry points. This checkpoint deliberately records the RED
+tests before those interoperation fixes. It is not a release candidate.
+
 ## Measurement definitions and limitations
 
 Five native `/usr/bin/true` samples measured admission-to-spawn at 31–995 ms,

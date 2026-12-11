@@ -1069,6 +1069,8 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
             key.into(),
             super::JournalValue::Exec {
                 native_exec: answer,
+                rev: 0,
+                issued_rev: 0,
             },
         );
         super::sequence_journal(&mut journal);
@@ -1083,6 +1085,30 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
         .max()
         .map_or(0, |order| order.saturating_add(1));
     result["journal"][key] = json!(super::JournalValue::Exec {
-        native_exec: answer
+        native_exec: answer,
+        rev: 0,
+        issued_rev: 0,
     });
+}
+
+#[cfg(test)]
+mod native_main_integration_tests {
+    use super::*;
+
+    #[test]
+    fn native_main_integration_receipt_is_stamped_with_its_original_issue_revision() {
+        let mut result = json!({
+            "stable_exec_order":true,
+            "pending":[{"key":"1:exec","kind":"exec","args":{"optionsHash":"synthetic"},"issued_rev":3}],
+            "journal":{"0:log":{"ok":true,"value":null,"rev":5,"issued_rev":2}}
+        });
+        let answer: ExecJournal = serde_json::from_value(json!({"optionsHash":"synthetic"})).unwrap();
+        record_exec_answer(&mut result, "1:exec", answer);
+        let journal: super::super::Journal = serde_json::from_value(result["journal"].clone()).unwrap();
+        assert_eq!(journal["1:exec"].revision(), 6);
+        assert_eq!(journal["1:exec"].issued_revision(), 3);
+        let saved = result.clone();
+        record_exec_answer(&mut result, "1:exec", serde_json::from_value(json!({"optionsHash":"synthetic"})).unwrap());
+        assert_eq!(result, saved, "reading the same completion must not stamp it a second time");
+    }
 }
