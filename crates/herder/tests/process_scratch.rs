@@ -340,7 +340,7 @@ fn finalizer_failure_and_lost_ack_retry_never_replay_or_extend_marker() {
     .unwrap();
     let mut record: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("record.json")).unwrap()).unwrap();
-    record["finalization_pending"] = true;
+    record["finalization_pending"] = serde_json::Value::Bool(true);
     fs::write(
         dir.join("record.json"),
         serde_json::to_vec(&record).unwrap(),
