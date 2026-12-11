@@ -784,6 +784,84 @@ fn definitely_not_sent(error: &RpcError) -> bool {
     )
 }
 
+#[derive(Default)]
+struct StatusPaginationState {
+    pages_read: usize,
+    cursor: Option<String>,
+    seen: HashSet<String>,
+}
+
+enum StatusPaginationObservation {
+    BeforeRequest(Option<Duration>),
+    Page(Value),
+}
+
+enum StatusPaginationDecision {
+    ObserveBudget,
+    Request { params: Value, timeout: Duration },
+    NextCursor(String),
+    Complete(Result<Option<String>, RpcError>),
+}
+
+/// Decide one pagination step from data. No clock or RPC callback runs here.
+fn decide_status_pagination(
+    thread_id: &str,
+    turn_id: &str,
+    state: &StatusPaginationState,
+    observed: StatusPaginationObservation,
+) -> StatusPaginationDecision {
+    let malformed = |reason: &str| {
+        StatusPaginationDecision::Complete(Err(RpcError::MalformedResponse {
+            request_id: 0,
+            reason: reason.into(),
+        }))
+    };
+    match observed {
+        StatusPaginationObservation::BeforeRequest(remaining) => {
+            // The old for-loop checks its page limit before observing time.
+            if state.pages_read >= LOOKUP_MAX_PAGES {
+                return malformed("thread/turns/list pagination limit reached");
+            }
+            match remaining {
+                None => StatusPaginationDecision::ObserveBudget,
+                Some(timeout) if timeout.is_zero() => {
+                    StatusPaginationDecision::Complete(Err(RpcError::Timeout { request_id: 0 }))
+                }
+                Some(timeout) => StatusPaginationDecision::Request {
+                    params: json!({
+                        "threadId": thread_id,
+                        "cursor": state.cursor,
+                        "limit": LOOKUP_PAGE_LIMIT,
+                        "sortDirection": "desc",
+                        "itemsView": "notLoaded",
+                    }),
+                    timeout,
+                },
+            }
+        }
+        StatusPaginationObservation::Page(response) => {
+            let Some(turns) = response.get("data").and_then(Value::as_array) else {
+                return malformed("thread/turns/list response omitted data array");
+            };
+            for turn in turns {
+                if turn.get("id").and_then(Value::as_str) == Some(turn_id) {
+                    return StatusPaginationDecision::Complete(Ok(turn
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)));
+                }
+            }
+            match response.get("nextCursor").and_then(Value::as_str) {
+                None => StatusPaginationDecision::Complete(Ok(None)),
+                Some(next) if state.seen.contains(next) => {
+                    malformed("thread/turns/list repeated pagination cursor")
+                }
+                Some(next) => StatusPaginationDecision::NextCursor(next.to_owned()),
+            }
+        }
+    }
+}
+
 fn read_turn_status(
     connection: &mut CodexConnection,
     thread_id: &str,
@@ -799,7 +877,7 @@ fn read_turn_status(
     )
 }
 
-// Keep one deadline across all pages; the adapter owns clock and RPC effects.
+// The wrapper keeps one deadline; this shell only observes and applies steps.
 fn read_turn_status_with<D: Copy>(
     thread_id: &str,
     turn_id: &str,
@@ -807,54 +885,25 @@ fn read_turn_status_with<D: Copy>(
     mut remaining: impl FnMut(D) -> Duration,
     mut request: impl FnMut(Value, Duration) -> Result<Value, RpcError>,
 ) -> Result<Option<String>, RpcError> {
-    let mut cursor: Option<String> = None;
-    let mut seen = HashSet::new();
-    for _ in 0..LOOKUP_MAX_PAGES {
-        let timeout = remaining(deadline);
-        if timeout.is_zero() {
-            return Err(RpcError::Timeout { request_id: 0 });
-        }
-        let response = request(
-            json!({
-                "threadId": thread_id,
-                "cursor": cursor,
-                "limit": LOOKUP_PAGE_LIMIT,
-                "sortDirection": "desc",
-                "itemsView": "notLoaded",
-            }),
-            timeout,
-        )?;
-        let turns = response
-            .get("data")
-            .and_then(Value::as_array)
-            .ok_or_else(|| RpcError::MalformedResponse {
-                request_id: 0,
-                reason: "thread/turns/list response omitted data array".into(),
-            })?;
-        for turn in turns {
-            if turn.get("id").and_then(Value::as_str) == Some(turn_id) {
-                return Ok(turn
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned));
+    let mut state = StatusPaginationState::default();
+    let mut observed = StatusPaginationObservation::BeforeRequest(None);
+    loop {
+        match decide_status_pagination(thread_id, turn_id, &state, observed) {
+            StatusPaginationDecision::ObserveBudget => {
+                observed = StatusPaginationObservation::BeforeRequest(Some(remaining(deadline)));
             }
-        }
-        let next = response.get("nextCursor").and_then(Value::as_str);
-        match next {
-            None => return Ok(None),
-            Some(next) if !seen.insert(next.to_owned()) => {
-                return Err(RpcError::MalformedResponse {
-                    request_id: 0,
-                    reason: "thread/turns/list repeated pagination cursor".into(),
-                });
+            StatusPaginationDecision::Request { params, timeout } => {
+                observed = StatusPaginationObservation::Page(request(params, timeout)?);
             }
-            Some(next) => cursor = Some(next.to_owned()),
+            StatusPaginationDecision::NextCursor(cursor) => {
+                state.pages_read += 1;
+                state.seen.insert(cursor.clone());
+                state.cursor = Some(cursor);
+                observed = StatusPaginationObservation::BeforeRequest(None);
+            }
+            StatusPaginationDecision::Complete(result) => return result,
         }
     }
-    Err(RpcError::MalformedResponse {
-        request_id: 0,
-        reason: "thread/turns/list pagination limit reached".into(),
-    })
 }
 
 impl CodexControl {
@@ -1070,6 +1119,170 @@ fn map_rpc_error(error: RpcError) -> SubmitError {
 mod tests {
     use super::*;
     use crate::domain::address::{NodeRef, SessionAddress};
+
+    #[test]
+    fn status_pagination_decision_table() {
+        use StatusPaginationObservation::{BeforeRequest, Page};
+        let state = |pages_read, cursor: Option<&str>, seen: &[&str]| StatusPaginationState {
+            pages_read,
+            cursor: cursor.map(str::to_owned),
+            seen: seen.iter().map(|value| (*value).to_owned()).collect(),
+        };
+        let request = |cursor: Value, timeout_ms| {
+            json!({
+                "request": {"threadId": "thread-exact", "cursor": cursor,
+                    "limit": LOOKUP_PAGE_LIMIT, "sortDirection": "desc", "itemsView": "notLoaded"},
+                "timeout_ms": timeout_ms,
+            })
+        };
+        let missing_data = json!({"malformed": "thread/turns/list response omitted data array"});
+        let page_limit = json!({"malformed": "thread/turns/list pagination limit reached"});
+        let cases = [
+            (
+                "budget is observed only when another page is allowed",
+                state(0, None, &[]),
+                BeforeRequest(None),
+                json!("observe_budget"),
+            ),
+            (
+                "zero budget never requests a page",
+                state(0, None, &[]),
+                BeforeRequest(Some(Duration::ZERO)),
+                json!({"timeout": 0}),
+            ),
+            (
+                "first request preserves protocol fields",
+                state(0, None, &[]),
+                BeforeRequest(Some(Duration::from_millis(15))),
+                request(Value::Null, 15),
+            ),
+            (
+                "continuation request uses exact cursor",
+                state(1, Some("page-2"), &["page-2"]),
+                BeforeRequest(Some(Duration::from_millis(10))),
+                request(json!("page-2"), 10),
+            ),
+            (
+                "page limit needs no clock observation",
+                state(LOOKUP_MAX_PAGES, Some("last"), &["last"]),
+                BeforeRequest(None),
+                page_limit.clone(),
+            ),
+            (
+                "page limit precedes exhausted budget",
+                state(LOOKUP_MAX_PAGES, None, &[]),
+                BeforeRequest(Some(Duration::ZERO)),
+                page_limit,
+            ),
+            (
+                "missing data remains malformed",
+                state(0, None, &[]),
+                Page(json!({})),
+                missing_data.clone(),
+            ),
+            (
+                "nonarray data remains malformed",
+                state(0, None, &[]),
+                Page(json!({"data": {}})),
+                missing_data,
+            ),
+            (
+                "exact turn beats repeated cursor",
+                state(1, Some("again"), &["again"]),
+                Page(
+                    json!({"data": [{"id":"other","status":"completed"},{"id":"turn-exact","status":"inProgress"}], "nextCursor":"again"}),
+                ),
+                json!({"complete": "inProgress"}),
+            ),
+            (
+                "first matching turn without status ends lookup",
+                state(0, None, &[]),
+                Page(
+                    json!({"data": [{"id":"turn-exact"},{"id":"turn-exact","status":"inProgress"}], "nextCursor":"next"}),
+                ),
+                json!({"complete": null}),
+            ),
+            (
+                "nonstring status remains absent",
+                state(0, None, &[]),
+                Page(json!({"data": [{"id":"turn-exact","status":3}]})),
+                json!({"complete": null}),
+            ),
+            (
+                "empty string status stays present",
+                state(0, None, &[]),
+                Page(json!({"data": [{"id":"turn-exact","status":""}]})),
+                json!({"complete": ""}),
+            ),
+            (
+                "missing next cursor ends lookup",
+                state(0, None, &[]),
+                Page(json!({"data": [{"id":"other","status":"inProgress"}]})),
+                json!({"complete": null}),
+            ),
+            (
+                "nonstring next cursor ends lookup",
+                state(0, None, &[]),
+                Page(json!({"data": [], "nextCursor":3})),
+                json!({"complete": null}),
+            ),
+            (
+                "empty cursor remains a valid next cursor",
+                state(0, None, &[]),
+                Page(json!({"data": [], "nextCursor":""})),
+                json!({"next_cursor": ""}),
+            ),
+            (
+                "new cursor advances",
+                state(1, Some("page-2"), &["page-2"]),
+                Page(json!({"data": [], "nextCursor":"page-3"})),
+                json!({"next_cursor": "page-3"}),
+            ),
+            (
+                "repeated cursor is malformed",
+                state(1, Some("again"), &["again"]),
+                Page(json!({"data": [], "nextCursor":"again"})),
+                json!({"malformed": "thread/turns/list repeated pagination cursor"}),
+            ),
+            (
+                "last allowed page is still searched",
+                state(LOOKUP_MAX_PAGES - 1, Some("last"), &["last"]),
+                Page(
+                    json!({"data": [{"id":"turn-exact","status":"completed"}], "nextCursor":"last"}),
+                ),
+                json!({"complete": "completed"}),
+            ),
+            (
+                "last page continuation reaches the limit on the next step",
+                state(LOOKUP_MAX_PAGES - 1, Some("last"), &["last"]),
+                Page(json!({"data": [], "nextCursor":"beyond"})),
+                json!({"next_cursor": "beyond"}),
+            ),
+        ];
+        for (name, state, observed, expected) in cases {
+            let actual =
+                match decide_status_pagination("thread-exact", "turn-exact", &state, observed) {
+                    StatusPaginationDecision::ObserveBudget => json!("observe_budget"),
+                    StatusPaginationDecision::Request { params, timeout } => {
+                        json!({"request": params, "timeout_ms": timeout.as_millis()})
+                    }
+                    StatusPaginationDecision::NextCursor(cursor) => json!({"next_cursor": cursor}),
+                    StatusPaginationDecision::Complete(Ok(status)) => json!({"complete": status}),
+                    StatusPaginationDecision::Complete(Err(RpcError::Timeout { request_id })) => {
+                        json!({"timeout": request_id})
+                    }
+                    StatusPaginationDecision::Complete(Err(RpcError::MalformedResponse {
+                        request_id,
+                        reason,
+                    })) => {
+                        assert_eq!(request_id, 0, "{name}");
+                        json!({"malformed": reason})
+                    }
+                    StatusPaginationDecision::Complete(Err(error)) => panic!("{name}: {error:?}"),
+                };
+            assert_eq!(actual, expected, "{name}");
+        }
+    }
 
     #[test]
     fn rpc_submit_error_decision_table() {
