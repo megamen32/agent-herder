@@ -21,8 +21,8 @@ excluded. Existing `ask`, `mcp`, `git`, `herder` and `wait` contracts must remai
 - Latest checked main: `bd4093c1b68eb8a40fcbb12291088927e407adfb` (named steps, resume, reports and artifacts are integrated).
 - Coordinator: ChatGPT; policy, composition, integration, acceptance and publication.
 - Runtime and workflow contributors completed their separate code assignments.
-- Independent security/durability and integration reviews of the main implementation are complete; the last authorization follow-ups still need final review.
-- Current stage: draft PR opened; final supported-host full-suite acceptance remains open.
+- Independent security/durability and integration reviews of the main implementation are complete; CodeRabbit is reviewing all 40 changed files at `d080b0e0`, including the final authorization, replay/resume and recovery corrections.
+- Current stage: PR #277 is ready for independent review; full Cargo-through-native-MCP acceptance is running on `d080b0e071435a542360f33b82cdbc656ea7e0b4`.
 
 The native implementation, targeted regressions, warnings-denied clippy and
 binary builds pass. Full acceptance remains open until the real Git/Cargo MCP
@@ -369,3 +369,41 @@ session/adapter counts stay zero, and restart/replay/cancellation still pass.
 The two normal MCP tests pass; the full-project Cargo acceptance and benchmark
 remain explicit entry points. No GPTAdmin or model adapter exists in this
 fixture.
+
+## Final candidate checks and review in progress
+
+The unchanged OpenCode discovery/restart scenario is GREEN on
+`d080b0e071435a542360f33b82cdbc656ea7e0b4` (4.99 seconds of test execution), as
+are both pure recovery scheduling tests. All-target clippy with warnings denied,
+Herder and HTTP binary builds, and both HTTP library tests pass. No timeout or
+assertion was relaxed. Log: `candidate-final-gates-and-mcp.log`.
+
+PR #277 was marked ready for review without merge or deployment. CodeRabbit's
+existing repository integration is reviewing all 40 changed files, against main
+`bd4093c1`; review request:
+https://github.com/megamen32/agent-herder/pull/277#issuecomment-7611367010.
+No new development agent or model-backed command session was created.
+
+The full Cargo suite is executing inside the actual isolated MCP native workflow.
+Its library phase has passed 926 tests with zero failures and 17 existing ignored
+tests; subsequent binary/integration targets are still running. This partial
+progress does not yet satisfy the full Cargo acceptance gate.
+
+## Full acceptance result and fixture contention follow-up
+
+The full MCP run on `d080b0e0` completed with Git exit 0 and Cargo exit 101.
+All 926 library tests passed; the launcher target reported 74 passed, two failed
+(OpenCode discovery and confirmed-wait replay), 11 existing ignored. Thus the
+full gate remains open. The same 17 OpenCode tests pass together in an isolated
+traced run. A complete launcher trace exposes other known-no-effect gate errors
+in test-client assertions, including `wait_register` and read-only handoff
+status. These are transient `scope_unavailable` / `effect: none` responses, not
+permission to repeat an uncertain native effect.
+
+The fixture's existing retry decision is extracted unchanged and a pure RED
+matrix requires a stable key for retrying wait registration, rejects UNKNOWN,
+and handles the existing read-only migration-busy response. The acceptance Cargo
+command now uses `--no-fail-fast`, preserving failure exit status while collecting
+all later target results instead of stopping at the first failing target. No
+existing test deadline, ignore flag, assertion or production authorization is
+relaxed.

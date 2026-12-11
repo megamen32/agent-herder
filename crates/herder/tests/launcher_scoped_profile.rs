@@ -1400,6 +1400,44 @@ fn opencode_fixture_rpc(
     response["result"].clone()
 }
 
+fn fixture_retryable_scope_busy(
+    name: &str,
+    _args: &serde_json::Value,
+    content: &serde_json::Value,
+) -> bool {
+    (name == "wait_await" || name.starts_with("automation_") || name == "deliver_receipt")
+        && matches!(
+            content["code"].as_str(),
+            Some("scope_unavailable" | "scope_busy")
+        )
+}
+
+#[test]
+fn fixture_scope_retry_requires_no_effect_and_stable_wait_key() {
+    use serde_json::json;
+    let keyed = json!({"request_key":"same-admission"});
+    let none = json!({"code":"scope_unavailable","effect":"none"});
+    let unknown = json!({"code":"scope_unavailable","effect":"unknown"});
+    let denied = json!({"code":"unauthorized","effect":"none"});
+    let migration = json!({"code":"legacy_migration_unavailable","effect":"none"});
+    let cases = [
+        ("automation_get", json!({}), none.clone(), true),
+        ("deliver_receipt", json!({}), none.clone(), true),
+        ("wait_register", keyed.clone(), none.clone(), true),
+        ("wait_register", json!({}), none.clone(), false),
+        ("wait_register", keyed.clone(), unknown.clone(), false),
+        ("automation_get", json!({}), unknown, false),
+        ("wait_register", keyed.clone(), denied, false),
+        ("deliver", keyed, none, false),
+        ("automation_wait_status", json!({}), migration, true),
+    ];
+    let actual: Vec<_> = cases.iter()
+        .map(|(name, args, content, _)| fixture_retryable_scope_busy(name, args, content))
+        .collect();
+    let expected: Vec<_> = cases.iter().map(|(_, _, _, expected)| *expected).collect();
+    assert_eq!(actual, expected);
+}
+
 fn call_opencode_fixture(
     owner: &mut std::process::Child,
     name: &str,
@@ -1422,13 +1460,7 @@ fn call_opencode_fixture(
         let content = &response["structuredContent"];
         assert!(content.is_object(), "{response}");
         // The background sweep can briefly hold the scope gate.
-        if flat_name != "wait_await"
-            && !flat_name.starts_with("automation_")
-            && flat_name != "deliver_receipt"
-            || !matches!(
-                content["code"].as_str(),
-                Some("scope_unavailable" | "scope_busy")
-            )
+        if !fixture_retryable_scope_busy(flat_name, &flat_args, content)
             || Instant::now() >= deadline
         {
             return content.clone();

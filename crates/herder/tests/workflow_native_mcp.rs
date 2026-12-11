@@ -436,7 +436,7 @@ fn native_mcp_full_git_and_cargo_acceptance() {
     let mut client = f.start();
     client.save("real-native-project",r#"export default async function main(args: { worktree: string }) {
       const git = await exec({argv:["git","status","--short"],cwd:args.worktree});
-      const tests = await exec({argv:["cargo","test","--locked","--manifest-path","crates/herder/Cargo.toml"],cwd:args.worktree,timeoutMs:1800000,maxOutputBytes:1048576});
+      const tests = await exec({argv:["cargo","test","--locked","--no-fail-fast","--manifest-path","crates/herder/Cargo.toml"],cwd:args.worktree,timeoutMs:1800000,maxOutputBytes:1048576});
       return {git,tests};
     }"#);
     let started = Instant::now();
