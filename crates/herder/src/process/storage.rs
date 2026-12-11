@@ -409,9 +409,25 @@ impl ExecutionStore {
     fn active_reservations(&self) -> io::Result<BTreeSet<String>> {
         let path = self.root.join("active-reservations.json");
         match read_json::<ActiveReservations>(&path) {
-            Ok(index) => {
+            Ok(mut index) => {
                 if index.version != 1 { return Err(invalid("unsupported capacity index")); }
-                for reference in &index.executions { self.execution_directory(reference)?; }
+                let before = index.executions.len();
+                for reference in index.executions.clone() {
+                    let record = match self.load_record(&reference) {
+                        Ok(record) => record,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound && self.unadmitted_directory(&reference)? => {
+                            index.executions.remove(&reference);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if record.receipt.as_ref().is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running) {
+                        index.executions.remove(&reference);
+                    }
+                }
+                if index.executions.len() != before {
+                    self.save_active_reservations(&index.executions)?;
+                }
                 return Ok(index.executions);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => (),

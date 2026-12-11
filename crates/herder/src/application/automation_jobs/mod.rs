@@ -285,6 +285,77 @@ impl JobRegistry {
         Ok(store.jobs.clone())
     }
 
+    /// Claim a journaled workflow continuation before starting any guest code.
+    /// `activate` only changes the durable snapshot. A failed publication releases
+    /// the owner lease because this continuation is proven not to have started.
+    pub(crate) fn claim_workflow(
+        &self,
+        id: &str,
+        activate: impl FnOnce(&mut JobRecord) -> bool,
+    ) -> io::Result<bool> {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(false);
+        };
+        if job.kind != "workflow"
+            || !matches!(job.state, JobState::Queued | JobState::Waiting | JobState::Interrupted)
+        {
+            return Ok(false);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        let acquired = if owned.contains_key(id) {
+            false
+        } else {
+            let owner = self.owner_file(id)?;
+            match owner.try_lock() {
+                Ok(()) => { owned.insert(id.to_owned(), owner); true }
+                Err(TryLockError::WouldBlock) => return Ok(false),
+                Err(TryLockError::Error(error)) => return Err(error),
+            }
+        };
+        if !activate(job) {
+            if acquired { owned.remove(id); }
+            return Ok(false);
+        }
+        job.state = JobState::Running;
+        job.updated_at_ms = now_ms();
+        job.error = None;
+        if let Err(error) = self.persist(&store) {
+            owned.remove(id);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    /// Reconcile an abandoned claim through the existing owner-file lease. A
+    /// visible Running record alone is not evidence that a guest was started.
+    /// Live owners, including another registry in this process, are never taken
+    /// over. The workflow engine must replay its saved journal before effects.
+    pub(crate) fn recover_unowned_running(&self, id: &str) -> io::Result<Option<JobRecord>> {
+        let (_guard, mut store) = self.load()?;
+        let Some(job) = store.jobs.iter_mut().find(|job| job.id == id) else {
+            return Ok(None);
+        };
+        if job.kind != "workflow" || job.state != JobState::Running {
+            return Ok(None);
+        }
+        let mut owned = self.owned.lock().map_err(lock_error)?;
+        if owned.contains_key(id) { return Ok(None); }
+        let owner = self.owner_file(id)?;
+        match owner.try_lock() {
+            Ok(()) => (),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        job.state = JobState::Interrupted;
+        job.updated_at_ms = now_ms();
+        job.error = Some("workflow claim has no active owner; recovering its saved journal".into());
+        let result = job.clone();
+        self.persist(&store)?;
+        owned.insert(id.to_owned(), owner);
+        Ok(Some(result))
+    }
+
     /// Record external completion evidence without reopening the job or changing its terminal time.
     pub(crate) fn reconcile_metadata(
         &self,

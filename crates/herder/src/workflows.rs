@@ -2959,6 +2959,15 @@ impl WorkflowApplication {
             }
         }
         for job in jobs.iter().filter(|job| self.owns_job(job)) {
+            let recovered;
+            let job = if job.state == JobState::Running && !signed_finding(job) {
+                match self.jobs.recover_unowned_running(&job.id) {
+                    Ok(Some(record)) => { recovered = record; &recovered }
+                    _ => continue,
+                }
+            } else {
+                job
+            };
             if signed_finding(job) && !job.state.terminal() {
                 self.tick_finding(job, &jobs);
                 continue;
@@ -3047,12 +3056,8 @@ impl WorkflowApplication {
             // An immediate completion may have been committed immediately before
             // a crash. Its continuation must resume from that saved settlement,
             // even when it did not involve an external wait or process.
-            if job
-                .metadata
-                .as_ref()
-                .is_some_and(|metadata| metadata["stable_exec_order"] == true)
-                && (pending.is_empty()
-                    || pending.iter().any(|call| journal.contains_key(&call.key)))
+            if pending.is_empty()
+                || pending.iter().any(|call| journal.contains_key(&call.key))
             {
                 self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
@@ -3498,9 +3503,9 @@ impl WorkflowApplication {
             return;
         };
         let mut claimed_journal = None;
-        let persisted = self.jobs.update(&id, |job| {
+        let persisted = self.jobs.claim_workflow(&id, |job| {
             let Some(result) = job.result.as_ref() else {
-                return;
+                return false;
             };
             if job.state != JobState::Waiting
                 || !result["pending"]
@@ -3509,21 +3514,21 @@ impl WorkflowApplication {
                 || result["dispatch"][&key]["native_session_id"] != dispatch["native_session_id"]
                 || result["dispatch"][&key]["session_ref"] != dispatch["session_ref"]
             {
-                return;
+                return false;
             }
             let Ok(mut current) = serde_json::from_value::<Journal>(result["journal"].clone())
             else {
-                return;
+                return false;
             };
             if current.contains_key(&key) {
-                return;
+                return false;
             }
             let Some(call) = result["pending"]
                 .as_array()
                 .and_then(|pending| pending.iter().find(|entry| entry["key"] == key))
                 .and_then(|entry| serde_json::from_value::<PendingCall>(entry.clone()).ok())
             else {
-                return;
+                return false;
             };
             stamp_journal(&mut current, &call, answer);
             if job
@@ -3546,10 +3551,10 @@ impl WorkflowApplication {
                 }
             }
             claimed_journal = Some(current);
-            job.state = JobState::Running;
             job.status_message = Some("workflow running".into());
+            true
         });
-        let Some(journal) = claimed_journal.filter(|_| persisted.is_ok()) else {
+        let Some(journal) = claimed_journal.filter(|_| matches!(persisted, Ok(true))) else {
             eprintln!("[workflow {id}] discarded stale poll for {key}");
             return;
         };
@@ -3568,8 +3573,7 @@ impl WorkflowApplication {
         mut journal: Journal,
         completion_cursor: Option<(String, String)>,
     ) {
-        let mut claimed = false;
-        let result = self.jobs.update(&id, |job| {
+        let result = self.jobs.claim_workflow(&id, |job| {
             if matches!(
                 job.state,
                 JobState::Queued | JobState::Waiting | JobState::Interrupted
@@ -3598,22 +3602,19 @@ impl WorkflowApplication {
                     .is_some_and(|metadata| metadata["stable_exec_order"] == true)
                 {
                     sequence_journal(&mut journal);
-                    let result = job.result.get_or_insert_with(|| {
-                        json!({
-                            "source": source,
-                            "pending": [],
-                            "dispatch": {},
-                            "stable_exec_order": true,
-                        })
-                    });
-                    result["journal"] = json!(journal);
                 }
-                job.state = JobState::Running;
+                // Every claim retains a replayable snapshot, including the
+                // first claim of a workflow without native execution enabled.
+                let result = job.result.get_or_insert_with(|| {
+                    json!({"source": source, "pending": [], "dispatch": {}})
+                });
+                result["journal"] = json!(journal);
                 job.status_message = Some("workflow running".into());
-                claimed = true;
+                return true;
             }
+            false
         });
-        if result.is_err() || !claimed {
+        if !matches!(result, Ok(true)) {
             return;
         }
         self.advance_claimed(id, source, journal, completion_cursor);

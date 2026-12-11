@@ -1394,8 +1394,10 @@ fn fixture_retryable_scope_busy(
 ) -> bool {
     if content["effect"] != "none" { return false; }
     let read = matches!(name, "wait_await" | "automation_get" | "automation_list" | "automation_wait_status" | "deliver_receipt");
-    let keyed_registration = name == "wait_register" && args["request_key"].as_str().is_some_and(|key| !key.is_empty());
+    let keyed_registration = matches!(name, "wait_register" | "session_register")
+        && args["request_key"].as_str().is_some_and(|key| !key.is_empty());
     ((read || keyed_registration) && matches!(content["code"].as_str(), Some("scope_unavailable" | "scope_busy")))
+        || (name == "session_register" && keyed_registration && content["code"] == "authority_busy")
         || (name == "automation_wait_status" && content["code"] == "legacy_migration_unavailable")
 }
 
@@ -3883,19 +3885,35 @@ for line in sys.stdin:
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut seq = 0;
         let mut call = |method: &str, mut params: serde_json::Value| {
-            seq += 1;
             params["_meta"] = meta.clone();
-            writeln!(
-                input,
-                "{}",
-                serde_json::json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params})
-            )
-            .unwrap();
-            input.flush().unwrap();
-            let mut line = String::new();
-            output.read_line(&mut line).unwrap();
-            assert!(!line.is_empty(), "core exited before reply");
-            serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            loop {
+                seq += 1;
+                writeln!(
+                    input,
+                    "{}",
+                    serde_json::json!({"jsonrpc":"2.0","id":seq,"method":method,"params":params})
+                )
+                .unwrap();
+                input.flush().unwrap();
+                let mut line = String::new();
+                output.read_line(&mut line).unwrap();
+                assert!(!line.is_empty(), "core exited before reply");
+                let response = serde_json::from_str::<serde_json::Value>(&line).unwrap();
+                // Repeat only an explicitly effect-free operation, preserving
+                // the registration key and all arguments across contention.
+                if method != "tools/call"
+                    || !fixture_retryable_scope_busy(
+                        params["name"].as_str().unwrap_or_default(),
+                        &params["arguments"],
+                        &response["result"]["structuredContent"],
+                    )
+                    || std::time::Instant::now() >= deadline
+                {
+                    return response;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         };
         let discover = call(
             "tools/call",
