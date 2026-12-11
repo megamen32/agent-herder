@@ -65,7 +65,7 @@ impl Fixture {
             allowed: Arc::new(AtomicBool::new(true)),
         }
     }
-    fn application(&self) -> Arc<WorkflowApplication> {
+    fn executor(&self) -> Arc<NativeExec> {
         let allowed = self.allowed.clone();
         let policy = NativeExecPolicy::new(
             self.config.clone(),
@@ -78,18 +78,20 @@ impl Fixture {
         )
         .unwrap()
         .with_authority_check(Arc::new(move || allowed.load(Ordering::SeqCst)));
-        let executor = NativeExec::new(
+        Arc::new(NativeExec::new(
             ExecutionStore::open(&self.runtime.execution_root, &self.runtime.node_ref).unwrap(),
             self.runtime.worker.clone(),
             policy,
             identity("alice"),
             "native-test-instance".into(),
-        );
+        ))
+    }
+    fn application(&self) -> Arc<WorkflowApplication> {
         // No WorkflowHost, AI adapter, model port, or GPTAdmin relay is attached.
         Arc::new(
             WorkflowApplication::open(&self.database)
                 .unwrap()
-                .with_native_exec(Arc::new(executor)),
+                .with_native_exec(self.executor()),
         )
     }
     async fn save_run(
@@ -130,6 +132,61 @@ impl Fixture {
             .unwrap()
             .into()
     }
+}
+
+#[test]
+fn review_native_cancel_reconciles_proven_reboot_without_a_supervisor() {
+    let f = Fixture::new();
+    let executor = f.executor();
+    let prepared = executor.prepare("alice", "lost-worker", "0:exec", &json!({"argv":["/usr/bin/true"]})).unwrap();
+    let store = ExecutionStore::from_existing_root(&f.runtime.execution_root).unwrap();
+    let mut record = store.status(&prepared.execution_id).unwrap().record;
+    record.state = herder::process::ExecutionState::Running;
+    let mut worker = herder::process::capture_process(std::process::id(), "native-test-node").unwrap();
+    worker.boot_id = "synthetic-previous-boot".into();
+    record.worker = Some(worker);
+    fs::write(store.execution_directory(&prepared.execution_id).unwrap().join("record.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+    let cancelled = executor.cancel("alice", "lost-worker", &prepared).expect("lost worker must be reconciled without restarting it");
+    assert!(matches!(cancelled, herder::workflows::native_exec::ExecCancellation::Stopped(_)));
+    let receipt = store.status(&prepared.execution_id).unwrap().record.receipt.unwrap();
+    assert_eq!(receipt.reason, herder::process::CompletionReason::ObservationLost);
+    assert!(receipt.tree_complete && !receipt.process_may_be_running);
+    assert!(executor.result("alice", "lost-worker", &prepared).is_err());
+}
+
+#[tokio::test]
+async fn review_native_accepted_stop_survives_authority_revocation() {
+    let f = Fixture::new();
+    let app = f.application();
+    app.start_tick();
+    let id = f.save_run(&app, "accepted-stop", r#"export default async function main() {
+        return await exec({argv:["/bin/sh","-c","echo ready > accepted.ready; /bin/sleep 30"],timeoutMs:60000});
+    }"#, json!({})).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !f.workspace.join("accepted.ready").exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let response = app.call(&identity("alice"), catalog::Request::Workflow(catalog::Workflow::Cancel {instance_ref:None,run_id:id.clone()})).await.unwrap();
+    assert_ne!(response.is_error, Some(true));
+    f.allowed.store(false, Ordering::SeqCst);
+    let jobs = WorkflowApplication::open_jobs(&f.database).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while jobs.get(&id).unwrap().unwrap().state != herder::application::automation_jobs::JobState::Cancelled {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("accepted STOP must finish without restoring revoked launch/read authority");
+}
+
+#[tokio::test]
+async fn review_native_status_uses_metadata_when_user_result_has_dispatch_field() {
+    let f = Fixture::new();
+    let app = f.application();
+    app.start_tick();
+    let id = f.save_run(&app, "user-dispatch", r#"export default async function main() {
+        await exec({argv:["/usr/bin/true"]}); return {dispatch:{}};
+    }"#, json!({})).await;
+    let run = terminal(&app, &id).await;
+    assert_eq!(run["result"], json!({"dispatch":{}}));
+    assert_eq!(run["executions"].as_array().unwrap().len(), 1);
 }
 
 async fn status(app: &WorkflowApplication, id: &str) -> Value {

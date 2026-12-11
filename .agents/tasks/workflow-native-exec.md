@@ -407,3 +407,19 @@ command now uses `--no-fail-fast`, preserving failure exit status while collecti
 all later target results instead of stopping at the first failing target. No
 existing test deadline, ignore flag, assertion or production authorization is
 relaxed.
+
+## Independent review: corrections in progress
+
+CodeRabbit reviewed `d080b0e0` and requested changes (review 6293819566).
+The coordinator is verifying and correcting the findings directly; no new
+development helpers are being created. Confirmed risks include causal replay
+after a caught prerequisite error, sandbox environment values in launcher argv,
+PID-namespace descendants, durable admission gaps, and cancellation after
+supervisor loss or authority revocation. None of these are treated as acceptable
+exactly-once limitations. The PR remains open; merge and deployment are forbidden.
+
+The first review RED batch adds regressions for these boundaries plus invalid
+UTF-8 process names, incomplete sandbox capabilities, worker spawn failure,
+hash-only input admission, timer deadline preservation and status metadata.
+Only the process-stat parser is extracted unchanged to permit an I/O-free test.
+The previous fixture retry matrix is already RED on `a175d0fe`.

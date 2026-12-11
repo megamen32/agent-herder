@@ -155,6 +155,46 @@ fn native_io_delivers_unicode_stdin_and_captures_exact_stdout() {
 }
 
 #[test]
+fn review_native_isolated_completion_waits_for_background_effect() {
+    let f = Fixture::new();
+    let request = f.isolated_request("background", vec!["/bin/sh", "-c",
+        "(/bin/sleep 0.1; printf completed > background-effect) & exit 7"]);
+    let marker = request.cwd.join("background-effect");
+    let execution = f.start(request);
+    let result = f.complete(&execution);
+    assert_eq!(result.record.receipt.unwrap().exit_code, Some(7));
+    assert_eq!(fs::read_to_string(marker).unwrap(), "completed",
+        "PID 1 must not terminate a surviving descendant on root command exit");
+}
+
+#[test]
+fn review_native_hash_only_input_is_replay_only() {
+    let f = Fixture::new();
+    let mut request = f.request("hash-only", vec!["/usr/bin/true"], "", 64);
+    let options = request.io.as_mut().unwrap();
+    options.env.clear();
+    options.input_hash = Some("b".repeat(64));
+    assert_eq!(f.store.prepare_start(request).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn review_native_failed_direct_worker_spawn_releases_reservation() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let worker = f.directory.path().join("non-executable-worker");
+    fs::write(&worker, "synthetic non-executable").unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o600)).unwrap();
+    let limits = ExecutionLimits { per_scope: 1, per_principal: 1, total: 1 };
+    let first = f.store.prepare_start_limited(f.request("worker-denied", vec!["/usr/bin/true"], "", 64), limits).unwrap();
+    assert!(f.store.launch_prepared_with_backend(&first.execution_ref, &worker, WorkerBackend::Direct).is_err());
+    let receipt = f.store.status(&first.execution_ref).unwrap().record.receipt.expect("spawn failure proves no worker was launched");
+    assert_eq!(receipt.reason, CompletionReason::LaunchFailed);
+    assert!(receipt.tree_complete && !receipt.process_may_be_running);
+    let next = f.store.prepare_start_limited(f.request("after-worker-denied", vec!["/usr/bin/true"], "", 64), limits).unwrap();
+    f.store.try_cancel_unlaunched(&next.execution_ref).unwrap();
+}
+
+#[test]
 fn native_io_argv_does_not_invoke_an_implicit_shell() {
     let f = Fixture::new();
     let literal = "two words; $(touch unexpected) * $VISIBLE";

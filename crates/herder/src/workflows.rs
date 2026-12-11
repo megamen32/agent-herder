@@ -14733,4 +14733,58 @@ mod tests {
             StepResult::Completed(json!(["a2", "b2"]))
         );
     }
+
+    #[test]
+    fn review_native_resume_preserves_caught_errors_that_selected_an_execution_key() {
+        let journal = Journal::from([
+            ("0:mcp".into(), JournalValue::Err { ok: false, error: "fallback selected".into(), rev: 1, issued_rev: 0 }),
+            ("step:publish@fallback:0:exec".into(), JournalValue::Exec {
+                rev: 2, issued_rev: 1,
+                native_exec: serde_json::from_value(json!({"optionsHash":"a".repeat(64),"resolutionOrder":0})).unwrap(),
+            }),
+            ("2:mcp".into(), JournalValue::Err { ok: false, error: "later failure".into(), rev: 3, issued_rev: 2 }),
+        ]);
+        let replay = native_resume_journal(&journal, true, false, &[]).unwrap();
+        assert_eq!(replay.get("0:mcp"), journal.get("0:mcp"),
+            "retrying a caught dependency can select a fresh native key and repeat an external effect");
+        assert_eq!(replay, journal, "native replay conservatively freezes recorded causal decisions");
+    }
+
+    #[tokio::test]
+    async fn review_cancel_registry_read_error_is_not_a_not_found_or_an_unchecked_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("review.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        std::fs::write(WorkflowApplication::workflow_jobs_path(&database), b"corrupt").unwrap();
+        let response = app.call(&principal(), catalog::Request::Workflow(catalog::Workflow::Cancel {
+            instance_ref: None, run_id: "missing".into(),
+        })).await.unwrap();
+        assert_eq!(response.structured_content.unwrap()["code"], "workflow_store_unavailable");
+    }
+
+    #[tokio::test]
+    async fn review_admitted_queued_workflow_recovers_before_first_claim() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("review.db");
+        let jobs = WorkflowApplication::open_jobs(&database).unwrap();
+        let (job, _) = jobs.admit("workflow", "review-queued", None,
+            Some(json!({"source":"async function main() { return 'recovered'; }", "args":{}, "native_exec_protocol":1})), |_| false).unwrap();
+        drop(jobs);
+        let app = WorkflowApplication::open(&database).unwrap();
+        let finished = terminal_with_ticks(&app, &job.id).await;
+        assert_eq!(finished.state, JobState::Completed, "{finished:?}");
+        assert_eq!(finished.result, Some(json!("recovered")));
+    }
+
+    #[tokio::test]
+    async fn review_pending_timer_keeps_original_deadline_across_native_admission_replays() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&temp.path().join("review.db")).unwrap();
+        let job = app.jobs.start("workflow", "review-timer", None).unwrap();
+        let pending = vec![PendingCall {key:"1:sleep".into(),kind:"sleep".into(),args:json!({"value":100}),issued_rev:0}];
+        let (first, meta) = app.snapshot(&job.id, "source", &Journal::new(), &[], &json!({}), Some((&pending, Some(100))), None);
+        app.jobs.update(&job.id, |job| { job.result=Some(first);job.metadata=Some(meta); }).unwrap();
+        let (next, _) = app.snapshot(&job.id, "source", &Journal::new(), &[], &json!({}), Some((&pending, Some(999))), None);
+        assert_eq!(next["due_at"], 100, "slot contention cannot restart an existing sleep");
+    }
 }

@@ -23,7 +23,10 @@ fn proc_stat(pid: u32) -> io::Result<ProcStat> {
     if pid == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid pid"));
     }
-    let raw = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_proc_stat(&fs::read(format!("/proc/{pid}/stat"))?)
+}
+fn parse_proc_stat(raw: &[u8]) -> io::Result<ProcStat> {
+    let raw = std::str::from_utf8(raw).map_err(io::Error::other)?;
     let tail = raw
         .rsplit_once(") ")
         .ok_or_else(|| io::Error::other("invalid proc stat"))?
@@ -47,6 +50,25 @@ fn proc_stat(pid: u32) -> io::Result<ProcStat> {
         start_ticks,
         parent_pid,
     })
+}
+
+#[cfg(test)]
+mod proc_stat_tests {
+    use super::*;
+
+    #[test]
+    fn review_proc_stat_accepts_non_utf8_comm_and_checks_identity_fields() {
+        for comm in [b"normal".as_slice(), b"bad\xff) embedded (name"] {
+            let mut raw = b"7 (".to_vec();
+            raw.extend_from_slice(comm);
+            raw.extend_from_slice(b") S 42 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 123\n");
+            let stat = parse_proc_stat(&raw).expect("comm is arbitrary kernel bytes");
+            assert_eq!((stat.state, stat.parent_pid, stat.start_ticks), ('S', 42, 123));
+        }
+        for raw in [b"7 invalid".as_slice(), b"7 (name) S invalid", b"7 (name) S 42"] {
+            assert!(parse_proc_stat(raw).is_err());
+        }
+    }
 }
 pub fn capture_process(pid: u32, node_ref: &str) -> io::Result<ProcessIdentity> {
     let boot = boot_id()?;

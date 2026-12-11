@@ -72,10 +72,33 @@ fn native_isolation_never_passes_guest_loader_env_to_bubblewrap() {
         .get_args()
         .map(|x| x.to_string_lossy().into_owned())
         .collect();
-    assert!(
-        args.windows(3)
-            .any(|x| x == ["--setenv", "LD_PRELOAD", "/untrusted.so"])
-    );
+    assert!(!args.iter().any(|arg| arg.contains("/untrusted.so")),
+        "private guest values must never enter the host launcher argv: {args:?}");
+}
+
+#[test]
+fn review_native_isolation_probe_requires_fd_mount_capabilities() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let mut isolation = policy(temp.path());
+    let launcher = temp.path().join("legacy-bwrap");
+    fs::write(&launcher, "#!/bin/sh\nfor arg do\n case \"$arg\" in --bind-fd|--ro-bind-fd) exit 64;; esac\ndone\nexec /usr/bin/bwrap \"$@\"\n").unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    isolation.bubblewrap = launcher;
+    assert!(isolation::available(&isolation).is_err(),
+        "an otherwise functional sandbox without pinned mounts is unavailable");
+}
+
+#[test]
+fn review_native_isolation_private_env_reaches_only_the_guest() {
+    let temp = tempfile::tempdir().unwrap();
+    let env = BTreeMap::from([("PRIVATE_CANARY".into(), "synthetic-secret-значение".into())]);
+    let mut command = isolation::command(&["/usr/bin/env".into()], temp.path(), &policy(temp.path()), &env).unwrap();
+    assert!(!command.get_args().any(|arg| arg.to_string_lossy().contains("synthetic-secret")));
+    assert!(!command.get_envs().any(|(_, value)| value.is_some()));
+    let output = command.output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, "PRIVATE_CANARY=synthetic-secret-значение\n".as_bytes());
 }
 
 #[test]
