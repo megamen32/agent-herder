@@ -245,6 +245,25 @@ pub type Journal = BTreeMap<String, JournalValue>;
 const UNCONFIRMED_EXTERNAL_EFFECT: &str =
     "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt";
 
+// Preserve the existing durable finalization schema. Only the reconciliation
+// failure must drain AI children as well as native processes; ordinary native
+// completion must not stop a previously completed ask.
+fn finalization_drains_ai(job: &JobRecord) -> bool {
+    job.metadata.as_ref().is_some_and(|metadata| {
+        let intent = &metadata["native_finalization"];
+        intent["state"] == "failed"
+            && intent["error"].as_str() == Some(UNCONFIRMED_EXTERNAL_EFFECT)
+    })
+}
+
+fn holds_model_slots(state: &JobState) -> bool {
+    matches!(
+        state,
+        JobState::Waiting | JobState::Queued | JobState::Interrupted
+            | JobState::Running | JobState::Cancelling
+    )
+}
+
 /// An unresolved durable intent is a host-side barrier, not a guest exception.
 /// In particular, retry/catch and explicit resume must not allocate another key.
 fn journal_has_unconfirmed_effect(journal: &Journal) -> bool {
@@ -2964,15 +2983,7 @@ impl WorkflowApplication {
         for dispatch in jobs
             .iter()
             .filter(|job| self.owns_job(job))
-            .filter(|job| {
-                matches!(
-                    job.state,
-                    JobState::Waiting
-                        | JobState::Queued
-                        | JobState::Interrupted
-                        | JobState::Running
-                )
-            })
+            .filter(|job| holds_model_slots(&job.state))
             .filter_map(|job| job.result.as_ref()?.get("dispatch")?.as_object())
             .flat_map(|dispatch| dispatch.values())
         {
@@ -3692,6 +3703,7 @@ impl WorkflowApplication {
             .metadata
             .as_ref()
             .is_some_and(|metadata| metadata.get("native_finalization").is_some())
+            && !finalization_drains_ai(&job)
         {
             let mut finalized = false;
             let saved = self.jobs.update(id, |job| {
@@ -3702,6 +3714,7 @@ impl WorkflowApplication {
                         .metadata
                         .as_ref()
                         .is_some_and(|metadata| metadata.get("native_finalization").is_some())
+                    && !finalization_drains_ai(job)
                 {
                     native_exec::finish_cancellation(job);
                     finalized = true;
@@ -3741,6 +3754,7 @@ impl WorkflowApplication {
                 })?
             })
             .collect::<BTreeMap<_, _>>();
+        let drain_ai = finalization_drains_ai(&job);
         let children: Vec<(String, Option<String>, bool, Option<catalog::Create>)> = job
             .result
             .as_ref()
@@ -3750,6 +3764,15 @@ impl WorkflowApplication {
                         .iter()
                         .filter_map(|call| {
                             let key = call["key"].as_str()?;
+                            // A settled successful ask is not an active child
+                            // of an automatic reconciliation failure.
+                            if drain_ai && call["kind"] == "agent.ask"
+                                && result["journal"].get(key)
+                                    .and_then(|value| serde_json::from_value::<JournalValue>(value.clone()).ok())
+                                    .is_some_and(|answer| answer.is_ok())
+                            {
+                                return None;
+                            }
                             let dispatch = &result["dispatch"][key];
                             let session = dispatch["session_ref"]
                                 .as_str()
@@ -4127,8 +4150,10 @@ impl WorkflowApplication {
                     metadata[key] = value.clone();
                 }
             }
+            let drain_ai = state == JobState::Failed
+                && error.as_deref() == Some(UNCONFIRMED_EXTERNAL_EFFECT);
             if matches!(state, JobState::Completed | JobState::Failed)
-                && native_exec::has_exec_work(job)
+                && (native_exec::has_exec_work(job) || drain_ai)
             {
                 metadata["native_finalization"] = json!(native_exec::NativeFinalization {
                     state,
@@ -4137,8 +4162,11 @@ impl WorkflowApplication {
                 });
                 job.metadata = Some(metadata);
                 job.state = JobState::Cancelling;
-                job.status_message =
-                    Some("workflow finishing; stopping remaining native processes".into());
+                job.status_message = Some(if drain_ai {
+                    "workflow requires reconciliation; stopping remaining children".into()
+                } else {
+                    "workflow finishing; stopping remaining native processes".into()
+                });
                 finalizing = true;
                 recorded = true;
                 return;
@@ -4498,8 +4526,17 @@ impl WorkflowApplication {
                             }
                             _ => {}
                         }
-                        if stable_exec_order && journal.len() != before {
-                            sequence_journal(&mut journal);
+                        // Publish every external reply before running guest
+                        // code again, even for an old unsequenced journal.
+                        // Otherwise an unrelated CPU checkpoint can consume a
+                        // failure while the external intent remains unresolved.
+                        let external_reply = matches!(
+                            call.kind.as_str(), "mcp" | "deliver" | "callback" | "git" | "herder"
+                        );
+                        if external_reply || stable_exec_order && journal.len() != before {
+                            if stable_exec_order {
+                                sequence_journal(&mut journal);
+                            }
                             let (result, metadata) = self.snapshot(
                                 &id,
                                 &source,
@@ -15110,7 +15147,17 @@ mod tests {
             assert_eq!(result.state, JobState::Completed, "{result:?}");
             assert_eq!(calls.load(Ordering::SeqCst), 1,
                 "a publication fault after an external effect must not resend it");
+            let failed_publication = app.jobs.last_failed_publication(&job.id)
+                .expect("directory sync failure must actually have fired");
+            assert_eq!(failed_publication.state, JobState::Running,
+                "the fault must hit the external reply checkpoint before guest continuation");
+            let failed_journal: Journal = serde_json::from_value(
+                failed_publication.result.unwrap()["journal"].clone()).unwrap();
+            assert_eq!(failed_journal.len(), 1);
+            assert!(failed_journal.values().all(JournalValue::is_ok),
+                "the fault must hit the successful reply, not the pre-call intent or CPU checkpoint");
             let journal: Journal = serde_json::from_value(result.metadata.unwrap()["journal"].clone()).unwrap();
+            assert_eq!(failed_journal, journal, "the identical settlement must be retained");
             assert!(journal.values().all(JournalValue::is_ok));
             assert_eq!(journal.values().any(|v| matches!(v, JournalValue::Sequenced { .. })),
                 stable_exec_order);
@@ -15156,6 +15203,130 @@ mod tests {
             assert_eq!(finished.error.as_deref(), Some(UNCONFIRMED_EXTERNAL_EFFECT));
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(app.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.err(),
+                Some("workflow_resume_requires_reconciliation"));
+        }
+    }
+
+    #[test]
+    fn cancelling_workflow_holds_model_slots_until_terminal() {
+        for (state, expected) in [
+            (JobState::Queued, true), (JobState::Running, true),
+            (JobState::Waiting, true), (JobState::Interrupted, true),
+            (JobState::Cancelling, true), (JobState::Completed, false),
+            (JobState::Failed, false), (JobState::Cancelled, false),
+        ] {
+            assert_eq!(holds_model_slots(&state), expected, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn review_unconfirmed_effect_drains_active_ask_before_failure() {
+        struct ControlledStop {
+            confirmed: AtomicBool,
+            requests: Mutex<Vec<String>>,
+            unexpected: AtomicUsize,
+        }
+        impl ApplicationPort for ControlledStop {
+            fn call<'a>(
+                &'a self, _: &'a ConnectionIdentity, request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let catalog::Request::Stop(catalog::Stop::Stop { request_key, session_ref, .. }) = request
+                    else {
+                        self.unexpected.fetch_add(1, Ordering::SeqCst);
+                        return None;
+                    };
+                    assert_eq!(session_ref, "session:active-child");
+                    self.requests.lock().unwrap().push(request_key);
+                    Some(CallToolResult::structured(if self.confirmed.load(Ordering::SeqCst) {
+                        json!({"hold":"active","native_interrupt":"acknowledged"})
+                    } else {
+                        json!({"outcome":"accepted"})
+                    }))
+                })
+            }
+        }
+
+        for stable_exec_order in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("owner.db");
+            let owner = WorkflowApplication::open(&database).unwrap();
+            let source = "async function main() { return await Promise.all([retry(2, () => callback('session','once')), ask('work',{model:'sol'})]); }";
+            let (job, _) = owner.jobs.admit("workflow", "unconfirmed-parallel-ask", None,
+                Some(json!({"source":source,"args":{},"stable_exec_order":stable_exec_order})),
+                |_| false).unwrap();
+            let mut journal = Journal::from([
+                ("0:callback".into(), JournalValue::Err {
+                    ok:false,error:UNCONFIRMED_EXTERNAL_EFFECT.into(),rev:1,issued_rev:0,
+                }),
+                ("2:agent.ask".into(), JournalValue::Ok {
+                    ok:true,value:json!("already finished"),rev:2,issued_rev:0,
+                }),
+            ]);
+            if stable_exec_order { sequence_journal(&mut journal); }
+            assert!(owner.jobs.claim_workflow(&job.id, |job| {
+                job.result = Some(json!({
+                    "source":source,"journal":journal,"stable_exec_order":stable_exec_order,
+                    "pending":[
+                        {"key":"0:callback","kind":"callback","args":{}},
+                        {"key":"1:agent.ask","kind":"agent.ask","args":{}},
+                        {"key":"2:agent.ask","kind":"agent.ask","args":{}}
+                    ],
+                    "dispatch":{
+                        "1:agent.ask":{"session_ref":"session:active-child","dispatched":true,
+                            "slot":["test-instance","sol"]},
+                        "2:agent.ask":{"session_ref":"session:completed-child","dispatched":true}
+                    }
+                }));
+                job.metadata.as_mut().unwrap()["journal"] = json!(journal);
+                true
+            }).unwrap());
+            // The durable intent may have been published by a lost owner.
+            drop(owner);
+            let port = Arc::new(ControlledStop {
+                confirmed:false.into(),requests:Mutex::new(Vec::new()),unexpected:0.into(),
+            });
+            let app = hosted(directory.path(),port.clone());
+            app.attach_reads(port.clone());
+            app.slots.lock().unwrap().limits.insert(("test-instance".into(),"sol".into()),1);
+            app.tick();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let saved = app.jobs.get(&job.id).unwrap().unwrap();
+                    assert_ne!(saved.state, JobState::Failed,
+                        "failure cannot be published before the active child confirms STOP");
+                    if saved.state == JobState::Cancelling
+                        && saved.metadata.as_ref().and_then(|meta| meta["events"].as_array())
+                            .is_some_and(|events| events.iter().any(|event| event["outcome"] == "accepted"))
+                    {
+                        assert!(finalization_drains_ai(&saved));
+                        assert!(!saved.result.unwrap()["pending"].as_array().unwrap().is_empty());
+                        break;
+                    }
+                    app.tick();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("unconfirmed external effect must initiate child cancellation");
+            let next = app.start_run("other-model-work".into(),
+                "async function main() { return await ask('next',{model:'sol',retries:0}); }".into(),
+                Value::Null).unwrap();
+            wait_for_dispatch(&app, &next.id, "queued_for_slot").await;
+            assert_eq!(port.unexpected.load(Ordering::SeqCst),0,
+                "the old model slot must not be reallocated before confirmed STOP");
+            app.jobs.cancel(&next.id).unwrap();
+            app.cancel(&next.id);
+            assert_eq!(terminal_with_ticks(&app,&next.id).await.state,JobState::Cancelled);
+            port.confirmed.store(true,Ordering::SeqCst);
+            let failed=terminal_with_ticks(&app,&job.id).await;
+            assert_eq!(failed.state,JobState::Failed);
+            assert_eq!(failed.error.as_deref(),Some(UNCONFIRMED_EXTERNAL_EFFECT));
+            assert_eq!(failed.result.unwrap()["pending"],json!([]));
+            let requests=port.requests.lock().unwrap();
+            assert!(!requests.is_empty());
+            assert!(requests.iter().all(|key| key==&format!("wf-cancel:{}:1:agent.ask",job.id)),
+                "only the active child is stopped, always with the same request key");
+            drop(requests);
+            assert_eq!(app.resume_run(&job.id,catalog::WorkflowResumeSource::Same,&[]).await.err(),
                 Some("workflow_resume_requires_reconciliation"));
         }
     }

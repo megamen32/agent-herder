@@ -83,6 +83,8 @@ pub struct JobRegistry {
     owned: Mutex<HashMap<String, File>>,
     #[cfg(test)]
     fail_next_directory_sync: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    last_failed_publication: Mutex<Option<Store>>,
 }
 
 impl JobRegistry {
@@ -104,6 +106,8 @@ impl JobRegistry {
             owned: Mutex::default(),
             #[cfg(test)]
             fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            last_failed_publication: Mutex::new(None),
         };
         fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
         let (_guard, mut store) = registry.load()?;
@@ -525,6 +529,12 @@ impl JobRegistry {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg(test)]
+    pub(crate) fn last_failed_publication(&self, id: &str) -> Option<JobRecord> {
+        self.last_failed_publication.lock().unwrap().as_ref()?
+            .jobs.iter().find(|job| job.id == id).cloned()
+    }
+
     fn persist(&self, store: &Store) -> io::Result<()> {
         let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
         // Opening can fail even when rename is permitted (e.g. mode 0300).
@@ -542,6 +552,7 @@ impl JobRegistry {
         fs::rename(temporary, &self.path)?;
         #[cfg(test)]
         if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            *self.last_failed_publication.lock().unwrap() = Some(store.clone());
             return Err(io::Error::other(UnconfirmedPublication(io::Error::other("injected directory sync failure"))));
         }
         // Persist the replacement directory entry as well as the file contents.
