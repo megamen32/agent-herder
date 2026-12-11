@@ -799,30 +799,27 @@ pub(super) mod test_fixture {
     use serde_json::Value;
     use std::{
         io::{self, BufRead, BufReader, Write},
-        net::Shutdown,
-        os::unix::net::{UnixListener, UnixStream},
+        net::{Shutdown, TcpListener, TcpStream},
         thread::{self, JoinHandle},
         time::Duration,
     };
 
     /// A separate test channel; stdout remains exclusively JSON-RPC.
     pub struct RpcBarrier {
-        listener: UnixListener,
-        root: tempfile::TempDir,
+        listener: TcpListener,
     }
 
     impl RpcBarrier {
         pub fn new() -> Self {
-            let root = tempfile::tempdir().unwrap();
-            let listener = UnixListener::bind(root.path().join("barrier")).unwrap();
-            Self { listener, root }
+            // Each fixture gets its own loopback port, independent of TMPDIR length.
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            Self { listener }
         }
 
         pub fn python_prelude(&self) -> String {
-            let path =
-                serde_json::to_string(self.root.path().join("barrier").to_str().unwrap()).unwrap();
+            let port = self.listener.local_addr().unwrap().port();
             format!(
-                "import socket\nbarrier=socket.socket(socket.AF_UNIX)\nbarrier.settimeout(10)\nbarrier.connect({path})\n"
+                "import socket\nbarrier=socket.socket(socket.AF_INET)\nbarrier.settimeout(10)\nbarrier.connect(('127.0.0.1', {port}))\n"
             )
         }
 
@@ -841,7 +838,7 @@ pub(super) mod test_fixture {
     }
 
     pub struct RpcBarrierPeer {
-        stream: UnixStream,
+        stream: TcpStream,
     }
 
     impl RpcBarrierPeer {
@@ -870,7 +867,7 @@ pub(super) mod test_fixture {
     }
 
     pub struct RpcBarrierWorker {
-        cancel: UnixStream,
+        cancel: TcpStream,
         worker: Option<JoinHandle<io::Result<Value>>>,
     }
 
