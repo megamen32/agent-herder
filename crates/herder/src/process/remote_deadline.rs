@@ -827,8 +827,6 @@ mod tests {
                 cwd: home.path().canonicalize().unwrap(),
                 deadline_unix_ms: None,
                 stop_grace_ms: 200,
-                io: None,
-                scratch: None,
             })
             .unwrap();
 
