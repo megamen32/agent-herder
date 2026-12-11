@@ -790,15 +790,31 @@ fn read_turn_status(
     turn_id: &str,
     deadline: Instant,
 ) -> Result<Option<String>, RpcError> {
+    read_turn_status_with(
+        thread_id,
+        turn_id,
+        deadline,
+        |deadline| deadline.saturating_duration_since(Instant::now()),
+        |params, timeout| connection.request("thread/turns/list", params, timeout),
+    )
+}
+
+// Keep one deadline across all pages; the adapter owns clock and RPC effects.
+fn read_turn_status_with<D: Copy>(
+    thread_id: &str,
+    turn_id: &str,
+    deadline: D,
+    mut remaining: impl FnMut(D) -> Duration,
+    mut request: impl FnMut(Value, Duration) -> Result<Value, RpcError>,
+) -> Result<Option<String>, RpcError> {
     let mut cursor: Option<String> = None;
     let mut seen = HashSet::new();
     for _ in 0..LOOKUP_MAX_PAGES {
-        let timeout = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining(deadline);
         if timeout.is_zero() {
             return Err(RpcError::Timeout { request_id: 0 });
         }
-        let response = connection.request(
-            "thread/turns/list",
+        let response = request(
             json!({
                 "threadId": thread_id,
                 "cursor": cursor,
@@ -1055,40 +1071,233 @@ mod tests {
     use super::*;
     use crate::domain::address::{NodeRef, SessionAddress};
 
+    #[test]
+    fn rpc_submit_error_decision_table() {
+        use std::io;
+        let cases = [
+            ("not running", RpcError::NotRunning, true),
+            ("ID exhausted", RpcError::RequestIdExhausted, true),
+            (
+                "process observation",
+                RpcError::Process(io::Error::other("cannot inspect")),
+                true,
+            ),
+            (
+                "encode before send",
+                RpcError::Encode(serde_json::from_str::<Value>("{").unwrap_err()),
+                true,
+            ),
+            (
+                "confirmed pre-admission rejection",
+                RpcError::Remote {
+                    request_id: 7,
+                    code: Some(-32600),
+                    message: "rejected".into(),
+                },
+                true,
+            ),
+            (
+                "other remote rejection",
+                RpcError::Remote {
+                    request_id: 7,
+                    code: Some(-32601),
+                    message: "unknown method".into(),
+                },
+                false,
+            ),
+            (
+                "remote code absent",
+                RpcError::Remote {
+                    request_id: 7,
+                    code: None,
+                    message: "unknown".into(),
+                },
+                false,
+            ),
+            (
+                "partial write",
+                RpcError::Write {
+                    request_id: 7,
+                    source: io::Error::other("partial"),
+                },
+                false,
+            ),
+            (
+                "notification write",
+                RpcError::NotificationWrite {
+                    method: "event".into(),
+                    source: io::Error::other("partial"),
+                },
+                false,
+            ),
+            (
+                "read after send",
+                RpcError::Read {
+                    request_id: 7,
+                    source: io::Error::other("read failed"),
+                },
+                false,
+            ),
+            (
+                "disconnected after send",
+                RpcError::Disconnected { request_id: 7 },
+                false,
+            ),
+            (
+                "timeout after send",
+                RpcError::Timeout { request_id: 7 },
+                false,
+            ),
+            (
+                "malformed response",
+                RpcError::MalformedResponse {
+                    request_id: 7,
+                    reason: "missing result".into(),
+                },
+                false,
+            ),
+        ];
+        for (name, error, expected_not_sent) in cases {
+            let expected_reason = error.to_string();
+            match map_rpc_error(error) {
+                SubmitError::DefinitelyNotSent { reason } => {
+                    assert!(expected_not_sent, "{name}");
+                    assert_eq!(reason, expected_reason, "{name}");
+                }
+                SubmitError::OutcomeUnknown { receipt, reason } => {
+                    assert!(!expected_not_sent, "{name}");
+                    assert!(receipt.is_none(), "{name}");
+                    assert_eq!(reason, expected_reason, "{name}");
+                }
+                other => panic!("unexpected RPC error mapping for {name}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn status_pages_share_one_deadline_decision_table() {
+        let deadline = Duration::from_millis(150);
+        let mut observed_now = [0, 70, 140, 150].into_iter();
+        let mut deadlines = Vec::new();
+        let mut budgets = Vec::new();
+        let mut cursors = Vec::new();
+        let result = read_turn_status_with(
+            "thread-exact",
+            "turn-exact",
+            deadline,
+            |observed_deadline| {
+                deadlines.push(observed_deadline.as_millis());
+                observed_deadline
+                    .saturating_sub(Duration::from_millis(observed_now.next().unwrap()))
+            },
+            |params, budget| {
+                assert_eq!(params["threadId"], "thread-exact");
+                assert_eq!(params["limit"], LOOKUP_PAGE_LIMIT);
+                assert_eq!(params["sortDirection"], "desc");
+                assert_eq!(params["itemsView"], "notLoaded");
+                budgets.push(budget.as_millis());
+                cursors.push(params["cursor"].clone());
+                Ok(json!({"data": [], "nextCursor": format!("page-{}", budgets.len() + 1)}))
+            },
+        );
+        assert!(matches!(result, Err(RpcError::Timeout { request_id: 0 })));
+        assert_eq!(deadlines, [150; 4]);
+        assert_eq!(budgets, [150, 80, 10]);
+        assert_eq!(cursors, [Value::Null, json!("page-2"), json!("page-3")]);
+        assert!(observed_now.next().is_none());
+    }
+
     static FIXTURE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
-    fn interrupt_uses_one_deadline_across_status_pages() {
+    fn interrupt_does_not_send_after_status_page_timeout() {
         let _fixture = fixture_lock();
-        let script = "import json, os, sys, time\ncount=0\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/turns/list':\n  time.sleep(0.07); count+=1\n  result={'data':([{'id':'turn-exact','status':'inProgress'}] if count == 3 else []),'nextCursor': (str(count) if count < 3 else None)}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}),flush=True)\n";
-        let (control, root) = fake_control(script, Duration::from_millis(150));
+        let barrier = super::super::connection::test_fixture::RpcBarrier::new();
+        let script = format!(
+            "{}{}",
+            barrier.python_prelude(),
+            r#"import json, os, sys
+count=0
+for line in sys.stdin:
+ r=json.loads(line)
+ if 'id' not in r: continue
+ m=r['method']
+ with open(os.path.join(os.environ['CODEX_HOME'],'requests'),'a') as f: f.write(json.dumps(r)+'\n')
+ if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}
+ elif m == 'thread/turns/list':
+  count+=1
+  if count == 3:
+   barrier.sendall((json.dumps(r)+'\n').encode())
+   assert barrier.recv(1)==b'R'
+   sys.exit(0)
+  result={'data':[], 'nextCursor':'page-'+str(count+1)}
+ else: result={}
+ print(json.dumps({'id':r['id'],'result':result}),flush=True)
+"#
+        );
+        let fixture = fake_control(&script, Duration::from_millis(150));
+        let control = &fixture.control;
+        let mut peer = barrier.accept();
         let started = Instant::now();
         let result =
-            control.interrupt_exact(&interrupt_target(&control, "thread-exact"), "turn-exact");
+            control.interrupt_exact(&interrupt_target(control, "thread-exact"), "turn-exact");
+        let elapsed = started.elapsed();
+        // Release the peer before assertions, even when the outcome is wrong.
+        let observed = peer.request();
+        let released = peer.release();
+        let observed = observed.unwrap();
+        released.unwrap();
+        assert_eq!(observed["method"], "thread/turns/list");
+        assert_eq!(observed["params"]["cursor"], "page-3");
         assert!(
             matches!(result, InterruptOutcome::DefinitelyNotSent { .. }),
             "{result:?}"
         );
-        assert!(started.elapsed() < Duration::from_millis(500));
-        drop(control);
-        let _ = fs::remove_dir_all(root);
+        assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+        let requests: Vec<Value> = fs::read_to_string(fixture.root.path().join("home/requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|r| r["method"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "initialize",
+                "thread/turns/list",
+                "thread/turns/list",
+                "thread/turns/list"
+            ]
+        );
+        assert_eq!(
+            requests[1..]
+                .iter()
+                .map(|r| r["params"]["cursor"].clone())
+                .collect::<Vec<_>>(),
+            [Value::Null, json!("page-2"), json!("page-3")]
+        );
     }
 
     #[test]
     fn busy_control_does_not_wait_unbounded_for_interrupt() {
         let _fixture = fixture_lock();
-        let (control, root) =
-            fake_control(&interrupt_server("interrupted"), Duration::from_millis(100));
-        let control = std::sync::Arc::new(control);
+        let fixture = std::sync::Arc::new(fake_control(
+            &fixture_server(
+                "with open(os.path.join(os.environ['CODEX_HOME'],'methods'),'a') as f: f.write(m+'\\n')",
+            ),
+            Duration::from_millis(100),
+        ));
         let target = SessionAddress {
-            instance: control.instance.clone(),
+            instance: fixture.control.instance.clone(),
             native_session_id: "thread-exact".into(),
         };
-        let guard = control.state.lock().unwrap();
-        let child = control.clone();
+        let guard = fixture.control.state.lock().unwrap();
+        let child = fixture.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            tx.send(child.interrupt_exact(&target, "turn-exact"))
+            tx.send(child.control.interrupt_exact(&target, "turn-exact"))
                 .unwrap();
         });
         let result = rx.recv_timeout(Duration::from_millis(500));
@@ -1098,25 +1307,24 @@ mod tests {
             matches!(result, Ok(InterruptOutcome::DefinitelyNotSent { .. })),
             "busy interrupt must not wait or send: {result:?}"
         );
-        drop(control);
-        let _ = fs::remove_dir_all(root);
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
+        assert_eq!(methods.lines().collect::<Vec<_>>(), ["initialize"]);
     }
 
     #[test]
     fn busy_control_does_not_wait_unbounded_for_create() {
         let _fixture = fixture_lock();
-        let (control, root) = fake_control(
+        let fixture = std::sync::Arc::new(fake_control(
             &fixture_server(
                 "with open(os.path.join(os.environ['CODEX_HOME'],'methods'),'a') as f: f.write(m+'\\n')",
             ),
             Duration::from_millis(100),
-        );
-        let control = std::sync::Arc::new(control);
-        let guard = control.state.lock().unwrap();
-        let child = control.clone();
+        ));
+        let guard = fixture.control.state.lock().unwrap();
+        let child = fixture.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            tx.send(child.start_thread("/tmp")).unwrap();
+            tx.send(child.control.start_thread("/tmp")).unwrap();
         });
         let result = rx.recv_timeout(Duration::from_millis(500));
         drop(guard);
@@ -1125,10 +1333,8 @@ mod tests {
             matches!(result, Ok(Err(SubmitError::DefinitelyNotSent { .. }))),
             "busy connection must reject without waiting or sending: {result:?}"
         );
-        let methods = fs::read_to_string(root.join("home/methods")).unwrap();
-        assert!(!methods.lines().any(|method| method == "thread/start"));
-        drop(control);
-        let _ = fs::remove_dir_all(root);
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
+        assert_eq!(methods.lines().collect::<Vec<_>>(), ["initialize"]);
     }
 
     fn fixture_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1139,54 +1345,44 @@ mod tests {
     fn rename_thread_sets_name_and_reads_it_back() {
         let _fixture = fixture_lock();
         let server = "import json, os, sys\nname='Before'\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read': result={'thread':{'id':p['threadId'],'name':name}}\n elif m == 'thread/name/set': name=p['name']; result={}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}), flush=True)\n";
-        let (control, root) = fake_control(server, Duration::from_secs(2));
+        let fixture = fake_control(server, Duration::from_secs(2));
+        let control = &fixture.control;
         let result = control.rename_thread("thread-1", "After").unwrap();
         assert_eq!(result["previousTitle"], "Before");
         assert_eq!(result["title"], "After");
-        drop(control);
-        let _ = fs::remove_dir_all(root);
     }
 
-    pub(super) fn fake_control(server_body: &str, timeout: Duration) -> (CodexControl, PathBuf) {
-        use std::{fs, os::unix::fs::PermissionsExt, time::SystemTime};
+    struct ControlFixture {
+        // Drop the controller (and reap its child) before removing the directory.
+        control: CodexControl,
+        root: tempfile::TempDir,
+    }
 
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.tmp")
-            .join(format!(
-                "herder-codex-control-{}-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        let home = root.join("home");
+    fn fake_control(server_body: &str, timeout: Duration) -> ControlFixture {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
         fs::create_dir_all(&home).unwrap();
-        let executable = root.join("fake-codex");
-        let staged_executable = root.join("fake-codex.tmp");
-        let script = format!("#!/usr/bin/python3\n{server_body}");
-        fs::write(&staged_executable, script).unwrap();
-        fs::rename(&staged_executable, &executable).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        // The script is closed before launch and read by a stable executable.
+        fs::write(root.path().join("app-server"), server_body).unwrap();
         let instance = InstanceRef {
             node: NodeRef("test-node".into()),
             instance_id: "test-instance".into(),
         };
-        let control = CodexControl::open(
+        let mut control = CodexControl::open(
             CodexInstance {
                 instance_id: instance.instance_id.clone(),
-                executable,
-                code_home: home.clone(),
-                cwd: root.clone(),
+                executable: PathBuf::from("/usr/bin/python3"),
+                code_home: home,
+                cwd: root.path().to_path_buf(),
                 socket_path: None,
             },
             instance,
-            timeout,
+            Duration::from_secs(2),
         )
         .unwrap();
-        (control, root)
+        // Initialization is setup, not part of the operation's bounded budget.
+        control.timeout = timeout;
+        ControlFixture { control, root }
     }
 
     fn fixture_server(extra: &str) -> String {
@@ -1208,7 +1404,8 @@ mod tests {
         let script = fixture_server(
             "if m == 'thread/read': assert p['threadId']=='thread-1'; result={'thread':{'id':'thread-1','status':{'type':'active'},'turns':[{'id':'turn-1','status':'inProgress'}] if p['includeTurns'] else []}}",
         );
-        let (control, _root) = fake_control(&script, Duration::from_secs(2));
+        let fixture = fake_control(&script, Duration::from_secs(2));
+        let control = &fixture.control;
         let target = control.start_thread("/tmp").unwrap();
         assert_eq!(
             control.read_delivery_snapshot(&target).unwrap()["turns"][0]["id"],
@@ -1220,8 +1417,8 @@ mod tests {
     async fn starts_only_a_controller_created_thread_and_correlates_read_only_receipt() {
         let _fixture = fixture_lock();
         let transient_error = "if m == 'thread/items/list' and not globals().get('_transient_error_sent'): _transient_error_sent=True; print(json.dumps({'id':r['id'],'error':{'code':-32601,'message':'thread/items/list is not supported yet'}}), flush=True); continue";
-        let (control, _root) =
-            fake_control(&fixture_server(transient_error), Duration::from_secs(2));
+        let fixture = fake_control(&fixture_server(transient_error), Duration::from_secs(2));
+        let control = &fixture.control;
         let target = control.start_thread("/tmp").unwrap();
         assert_eq!(target.native_session_id, "thread-1");
         drop(_fixture);
@@ -1254,7 +1451,8 @@ mod tests {
     fn write_fence_needs_a_terminal_turn_for_the_exact_request() {
         let _fixture = fixture_lock();
         let script = "if m == 'thread/turns/list':\n  n=globals().get('checked',0); globals()['checked']=n+1\n  result={'data':[{'id':'other','status':'completed'},{'id':'turn-1','status':'inProgress' if n==0 else 'interrupted'}], 'nextCursor':None}";
-        let (control, _root) = fake_control(&fixture_server(script), Duration::from_secs(2));
+        let fixture = fake_control(&fixture_server(script), Duration::from_secs(2));
+        let control = &fixture.control;
         let target = control.start_thread("/tmp").unwrap();
         assert!(!control.request_finished(&target, &RequestKey("different-request".into())));
         assert!(!control.request_finished(&target, &RequestKey("request-1".into())));
@@ -1268,7 +1466,8 @@ mod tests {
  if m == 'thread/read': result={'thread':thread}
  if m == 'thread/resume': result={'thread':thread,'modelProvider':'openai'}; globals()['resumed']=True
  if m == 'turn/start': assert globals().get('resumed') and p['clientUserMessageId']=='wake-key'"#;
-        let (control, _root) = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let fixture = fake_control(&fixture_server(server), Duration::from_secs(2));
+        let control = &fixture.control;
         let target = SessionAddress {
             instance: control.instance().clone(),
             native_session_id: "thread-existing".into(),
@@ -1289,7 +1488,8 @@ mod tests {
     #[tokio::test]
     async fn queue_is_rejected_before_native_submission() {
         let _fixture = fixture_lock();
-        let (control, _root) = fake_control(&fixture_server(""), Duration::from_secs(2));
+        let fixture = fake_control(&fixture_server(""), Duration::from_secs(2));
+        let control = &fixture.control;
         drop(_fixture);
         let error = control
             .submit(
@@ -1313,7 +1513,8 @@ mod tests {
     fn idle_wait_reads_turns_separately_from_thread_metadata() {
         let _fixture = fixture_lock();
         let body = "import json, os, sys\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']; p=r['params']\n if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}\n elif m == 'thread/read':\n  assert p['includeTurns'] is False\n  result={'thread':{'id':p['threadId'],'status':{'type':'active'}}}\n elif m == 'thread/turns/list': result={'data':[], 'nextCursor':None}\n else: result={}\n print(json.dumps({'id':r['id'],'result':result}), flush=True)";
-        let (control, _root) = fake_control(body, Duration::from_secs(2));
+        let fixture = fake_control(body, Duration::from_secs(2));
+        let control = &fixture.control;
         let target = SessionAddress {
             instance: control.instance().clone(),
             native_session_id: "thread-empty".into(),
@@ -1322,11 +1523,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_out_submission_is_unknown_and_is_not_retried() {
+    async fn disconnect_after_send_is_unknown_and_submission_is_not_retried() {
         let _fixture = fixture_lock();
-        let body = "import json, os, sys, time\nfor line in sys.stdin:\n r=json.loads(line)\n if 'id' not in r: continue\n m=r['method']\n if m == 'initialize': print(json.dumps({'id':r['id'],'result':{'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}}), flush=True)\n elif m == 'thread/start': print(json.dumps({'id':r['id'],'result':{'thread':{'id':'thread-1'}}}), flush=True)\n elif m == 'turn/start': time.sleep(1)\n";
-        let (control, _root) = fake_control(body, Duration::from_millis(100));
+        let barrier = super::super::connection::test_fixture::RpcBarrier::new();
+        let body = format!(
+            "{}{}",
+            barrier.python_prelude(),
+            fixture_server(
+                "with open(os.path.join(os.environ['CODEX_HOME'],'methods'),'a') as f: f.write(m+'\\n')\n if m == 'turn/start': barrier.sendall((json.dumps(r)+'\\n').encode()); assert barrier.recv(1)==b'R'; sys.exit(0)"
+            )
+        );
+        let fixture = fake_control(&body, Duration::from_secs(2));
+        let control = &fixture.control;
         let target = control.start_thread("/tmp").unwrap();
+        let worker = barrier.accept().release_in_background();
         drop(_fixture);
         let result = control
             .submit(
@@ -1339,7 +1549,18 @@ mod tests {
                 &RequestKey("request-3".into()),
             )
             .await;
-        assert!(matches!(result, Err(SubmitError::OutcomeUnknown { .. })));
+        let observed = worker.finish();
+        assert_eq!(observed["method"], "turn/start");
+        assert_eq!(observed["id"], 3);
+        assert!(matches!(
+            result,
+            Err(SubmitError::OutcomeUnknown { reason, .. }) if reason.contains("disconnected after request 3")
+        ));
+        let methods = fs::read_to_string(fixture.root.path().join("home/methods")).unwrap();
+        assert_eq!(
+            methods.lines().collect::<Vec<_>>(),
+            ["initialize", "thread/start", "turn/start"]
+        );
     }
 
     fn interrupt_target(control: &CodexControl, thread: &str) -> SessionAddress {
@@ -1352,10 +1573,10 @@ mod tests {
     #[test]
     fn interrupts_only_the_exact_active_turn() {
         let _fixture = fixture_lock();
-        let (control, _root) =
-            fake_control(&interrupt_server("interrupted"), Duration::from_secs(2));
+        let fixture = fake_control(&interrupt_server("interrupted"), Duration::from_secs(2));
+        let control = &fixture.control;
         assert_eq!(
-            control.interrupt_exact(&interrupt_target(&control, "thread-exact"), "turn-exact"),
+            control.interrupt_exact(&interrupt_target(control, "thread-exact"), "turn-exact"),
             InterruptOutcome::Interrupted
         );
     }
@@ -1363,15 +1584,16 @@ mod tests {
     #[test]
     fn wrong_instance_and_stale_turn_are_refused_before_interrupt() {
         let _fixture = fixture_lock();
-        let (control, _root) = fake_control(&interrupt_server("completed"), Duration::from_secs(2));
-        let mut wrong_instance = interrupt_target(&control, "thread-exact");
+        let fixture = fake_control(&interrupt_server("completed"), Duration::from_secs(2));
+        let control = &fixture.control;
+        let mut wrong_instance = interrupt_target(control, "thread-exact");
         wrong_instance.instance.instance_id = "other-profile".into();
         assert!(matches!(
             control.interrupt_exact(&wrong_instance, "turn-exact"),
             InterruptOutcome::DefinitelyNotSent { .. }
         ));
         assert!(matches!(
-            control.interrupt_exact(&interrupt_target(&control, "thread-exact"), "stale-turn"),
+            control.interrupt_exact(&interrupt_target(control, "thread-exact"), "stale-turn"),
             InterruptOutcome::DefinitelyNotSent { .. }
         ));
     }
@@ -1379,10 +1601,10 @@ mod tests {
     #[test]
     fn timeout_reads_back_exact_turn_without_repeating_interrupt() {
         let _fixture = fixture_lock();
-        let (control, _root) =
-            fake_control(&interrupt_server("interrupted"), Duration::from_millis(100));
+        let fixture = fake_control(&interrupt_server("interrupted"), Duration::from_millis(100));
+        let control = &fixture.control;
         assert_eq!(
-            control.interrupt_exact(&interrupt_target(&control, "thread-exact"), "turn-exact"),
+            control.interrupt_exact(&interrupt_target(control, "thread-exact"), "turn-exact"),
             InterruptOutcome::Interrupted
         );
     }
@@ -1390,10 +1612,10 @@ mod tests {
     #[test]
     fn timeout_with_still_running_exact_turn_remains_unknown() {
         let _fixture = fixture_lock();
-        let (control, _root) =
-            fake_control(&interrupt_server("inProgress"), Duration::from_millis(100));
+        let fixture = fake_control(&interrupt_server("inProgress"), Duration::from_millis(100));
+        let control = &fixture.control;
         assert!(matches!(
-            control.interrupt_exact(&interrupt_target(&control, "thread-exact"), "turn-exact"),
+            control.interrupt_exact(&interrupt_target(control, "thread-exact"), "turn-exact"),
             InterruptOutcome::OutcomeUnknown { .. }
         ));
     }
