@@ -2,6 +2,7 @@ use super::{platform, types::*, unix_millis};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -26,6 +27,15 @@ pub struct ExecutionStore {
 struct StoreMetadata {
     schema_version: u32,
     node_ref: String,
+}
+
+/// Conservative capacity references in the existing store, under store.lock.
+/// Records and completion receipts remain the authority for every outcome.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveReservations {
+    version: u32,
+    executions: BTreeSet<String>,
 }
 
 pub(crate) struct FileLock {
@@ -307,6 +317,9 @@ impl ExecutionStore {
                 if r.stop_grace_ms > 300_000 {
                     return Err(invalid("stop grace exceeds five minutes"));
                 }
+                if let Some(io) = &r.io {
+                    super::native_io::validate(io)?;
+                }
             }
             ExecutionRequest::Attach(r) => {
                 if r.process.node_ref != self.node_ref
@@ -329,6 +342,143 @@ impl ExecutionStore {
     pub fn prepare_start(&self, request: StartRequest) -> io::Result<ExecutionRecord> {
         self.prepare(ExecutionRequest::Start(request))
     }
+    /// Reserve capacity durably before launch. A repeated request consumes no
+    /// additional slot. Uncertain executions count until their tree is proven
+    /// empty; a control-plane restart therefore cannot over-admit work.
+    pub fn prepare_start_limited(
+        &self,
+        request: StartRequest,
+        limits: ExecutionLimits,
+    ) -> io::Result<ExecutionRecord> {
+        if limits.per_scope == 0 || limits.per_principal == 0 || limits.total == 0 {
+            return Err(invalid("execution limits must be positive"));
+        }
+        let _admission = lock(&self.root.join("store.lock"), true)?.expect("blocking lock");
+        let request = self.validate_request(ExecutionRequest::Start(request))?;
+        let reference = execution_ref_for(
+            request.principal_ref(),
+            request.session_ref(),
+            request.request_key(),
+        );
+        match self.load_record(&reference) {
+            Ok(_) => return self.prepare_locked(request),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let mut total = 0;
+        let mut principal = 0;
+        let mut scope = 0;
+        let mut active = self.active_reservations()?;
+        for name in active.clone() {
+            let record = match self.load_record(&name) {
+                Ok(record) => record,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && self.unadmitted_directory(&name)? =>
+                {
+                    active.remove(&name);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if record
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running)
+            {
+                active.remove(&name);
+                continue;
+            }
+            total += 1;
+            if record.principal_ref == request.principal_ref() {
+                principal += 1;
+                if record.session_ref == request.session_ref() {
+                    scope += 1;
+                }
+            }
+        }
+        self.save_active_reservations(&active)?;
+        if total >= limits.total || principal >= limits.per_principal || scope >= limits.per_scope {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "exec_resource_exhausted",
+            ));
+        }
+        self.prepare_locked(request)
+    }
+
+    // Called only while the pre-existing admission lock is held. An old store
+    // is indexed once; afterwards admission reads only potentially live work.
+    fn active_reservations(&self) -> io::Result<BTreeSet<String>> {
+        let path = self.root.join("active-reservations.json");
+        match read_json::<ActiveReservations>(&path) {
+            Ok(mut index) => {
+                if index.version != 1 { return Err(invalid("unsupported capacity index")); }
+                let before = index.executions.len();
+                for reference in index.executions.clone() {
+                    let record = match self.load_record(&reference) {
+                        Ok(record) => record,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound && self.unadmitted_directory(&reference)? => {
+                            index.executions.remove(&reference);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if record.receipt.as_ref().is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running) {
+                        index.executions.remove(&reference);
+                    }
+                }
+                if index.executions.len() != before {
+                    self.save_active_reservations(&index.executions)?;
+                }
+                return Ok(index.executions);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let mut active = BTreeSet::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+            if !name.starts_with("exec-") { continue; }
+            let record = match self.load_record(&name) {
+                Ok(record) => record,
+                Err(error) if error.kind() == io::ErrorKind::NotFound && self.unadmitted_directory(&name)? => continue,
+                Err(error) => return Err(error),
+            };
+            if !record.receipt.as_ref().is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running) {
+                active.insert(name);
+            }
+        }
+        self.save_active_reservations(&active)?;
+        Ok(active)
+    }
+
+    fn save_active_reservations(&self, executions: &BTreeSet<String>) -> io::Result<()> {
+        atomic_json(&self.root.join("active-reservations.json"), &ActiveReservations {version:1,executions:executions.clone()})
+    }
+    /// Preparation can crash after making its directory/input but before the
+    /// first record commit. These artifacts cannot admit a worker. Anything
+    /// suggesting launch or completion remains an explicit reconciliation error.
+    fn unadmitted_directory(&self, execution_ref: &str) -> io::Result<bool> {
+        let directory = self.execution_directory(execution_ref)?;
+        verify_directory(&directory)?;
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Ok(false);
+            };
+            let preparation_file = name == "record.lock"
+                || name == "input.json"
+                || ((name.starts_with(".record.json.") || name.starts_with(".input.json."))
+                    && name.ends_with(".tmp"));
+            if !preparation_file || !entry.file_type()?.is_file() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     pub fn prepare_attach(&self, request: AttachRequest) -> io::Result<ExecutionRecord> {
         self.prepare(ExecutionRequest::Attach(request))
     }
@@ -339,7 +489,20 @@ impl ExecutionStore {
         self.prepare(ExecutionRequest::RemoteStart(request))
     }
     fn prepare(&self, request: ExecutionRequest) -> io::Result<ExecutionRecord> {
+        let _admission = lock(&self.root.join("store.lock"), true)?.expect("blocking lock");
         let request = self.validate_request(request)?;
+        self.prepare_locked(request)
+    }
+    fn prepare_locked(&self, mut request: ExecutionRequest) -> io::Result<ExecutionRecord> {
+        let input = match &mut request {
+            ExecutionRequest::Start(start) => start
+                .io
+                .as_mut()
+                .map(super::native_io::separate_input)
+                .transpose()?
+                .flatten(),
+            _ => None,
+        };
         let execution_ref = execution_ref_for(
             request.principal_ref(),
             request.session_ref(),
@@ -366,6 +529,16 @@ impl ExecutionStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
+        let io_progress = match &request {
+            ExecutionRequest::Start(start) if start.io.is_some() => Some(ProcessIoStats::default()),
+            _ => None,
+        };
+        if io_progress.is_some() && input.is_none() {
+            return Err(invalid("new native execution requires its private input artifact"));
+        }
+        if let Some(input) = input {
+            atomic_json(&dir.join("input.json"), &input)?;
+        }
         let record = ExecutionRecord {
             schema_version: 1,
             execution_ref,
@@ -388,7 +561,13 @@ impl ExecutionStore {
             finalization_pending: false,
             finalization_error: None,
             observation_detail: None,
+            io_progress,
         };
+        // Index before record publication: a crash can over-count a harmless
+        // preparation, but can never publish launchable work outside capacity.
+        let mut active = self.active_reservations()?;
+        active.insert(record.execution_ref.clone());
+        self.save_active_reservations(&active)?;
         atomic_json(&path, &record)?;
         Ok(record)
     }
@@ -450,6 +629,11 @@ impl ExecutionStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
             }
+        }
+        if record.receipt.as_ref().is_some_and(|receipt| receipt.tree_complete)
+            && matches!(&record.request, ExecutionRequest::Start(request) if request.io.is_some())
+        {
+            remove_private_input(&dir)?;
         }
         Ok(record)
     }
@@ -630,7 +814,38 @@ impl ExecutionStore {
                 Err(e) => return Err(e),
             }
         }
-        let mut worker = command.spawn()?;
+        let mut worker = match command.spawn() {
+            Ok(worker) => worker,
+            Err(error) => {
+                // Direct spawn's exec barrier proves the supervisor never ran.
+                // Preserve launch admission and a terminal receipt under the
+                // same lock; do not make an ambiguous attempt replayable.
+                if !use_systemd && !remote && record.receipt.is_none() {
+                    // A previous supervisor may have spawned successfully and
+                    // acquired worker.lock after our original Prepared snapshot.
+                    // Never publish a tree-complete LaunchFailed over that worker.
+                    let Some(_worker_gate) = lock(&dir.join("worker.lock"), false)? else {
+                        return Err(error);
+                    };
+                    let mut record = self.load_record(execution_ref)?;
+                    if record.state != ExecutionState::Prepared || record.receipt.is_some() {
+                        return Err(error);
+                    }
+                    let receipt = CompletionReceipt {
+                        execution_ref: execution_ref.into(), node_ref: self.node_ref.clone(),
+                        reason: CompletionReason::LaunchFailed, started_at_unix_ms: None,
+                        finished_at_unix_ms: unix_millis()?, exit_code: None, signal: None,
+                        descendant_failure: false, tree_complete: true, process_may_be_running: false,
+                        evidence_source: "direct_supervisor_spawn_refused".into(),
+                        stdout_path: dir.join("stdout.log"), stderr_path: dir.join("stderr.log"),
+                        detail: Some(format!("supervisor spawn failed: {error}")),
+                        io_result: record.io_progress.clone(),
+                    };
+                    self.finish(&mut record, receipt)?;
+                }
+                return Err(error);
+            }
+        };
         // Do not retain the MCP request or leave a zombie if this control plane lives.
         let _ = std::thread::Builder::new()
             .name("herder-execution-reaper".into())
@@ -690,6 +905,7 @@ impl ExecutionStore {
                 }
             }
             let receipt = CompletionReceipt {
+                io_result: record.io_progress.clone(),
                 execution_ref: execution_ref.into(),
                 node_ref: self.node_ref.clone(),
                 reason: CompletionReason::Cancelled,
@@ -781,6 +997,97 @@ impl ExecutionStore {
             scratch,
         })
     }
+    /// Read only the bounded retained output, never the private command inputs.
+    pub fn read_output(&self, execution_ref: &str) -> io::Result<ProcessOutput> {
+        let record = self.load_record(execution_ref)?;
+        let ExecutionRequest::Start(request) = &record.request else {
+            return Err(invalid("bounded output requires a native start request"));
+        };
+        if record.receipt.as_ref().and_then(|receipt| receipt.io_result.as_ref())
+            .is_some_and(|stats| stats.capture_error.is_some())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "native output capture is incomplete"));
+        }
+        let options = request
+            .io
+            .as_ref()
+            .ok_or_else(|| invalid("bounded output was not configured"))?;
+        let directory = self.execution_directory(execution_ref)?;
+        let completed_lengths = record
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.io_result.as_ref())
+            .map(|stats| (stats.stored_stdout_bytes, stats.stored_stderr_bytes));
+        let mut stats = record
+            .receipt
+            .as_ref()
+            .and_then(|v| v.io_result.clone())
+            .or(record.io_progress)
+            .unwrap_or_default();
+        let mut remaining = options.max_output_bytes as usize;
+        let mut read_stream = |name: &str, expected_length: Option<u64>| -> io::Result<String> {
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(directory.join(name))
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return if expected_length.is_some_and(|length| length != 0) {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "completed execution output is missing; reconciliation required",
+                        ))
+                    } else {
+                        Ok(String::new())
+                    };
+                }
+                Err(error) => return Err(error),
+            };
+            verify_private_file(&file, true)?;
+            let actual_length = file.metadata()?.len();
+            if expected_length.is_some_and(|length| actual_length != length) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "completed execution output length changed; reconciliation required",
+                ));
+            }
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(options.max_output_bytes + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > options.max_output_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bounded execution log exceeds policy",
+                ));
+            }
+            if expected_length.is_some_and(|length| length != bytes.len() as u64) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "completed execution output length changed; reconciliation required",
+                ));
+            }
+            let mut value = String::from_utf8_lossy(&bytes).into_owned();
+            if value.len() > remaining {
+                let mut end = remaining;
+                while !value.is_char_boundary(end) {
+                    end -= 1;
+                }
+                value.truncate(end);
+                stats.truncated = true;
+            }
+            remaining -= value.len();
+            Ok(value)
+        };
+        let stdout = read_stream("stdout.log", completed_lengths.map(|lengths| lengths.0))?;
+        let stderr = read_stream("stderr.log", completed_lengths.map(|lengths| lengths.1))?;
+        Ok(ProcessOutput {
+            stdout,
+            stderr,
+            stats,
+        })
+    }
     /// Reconciliation never launches work. A lost supervisor preserves uncertainty.
     pub fn reconcile(&self, execution_ref: &str) -> io::Result<ExecutionSnapshot> {
         let mut snapshot = self.status(execution_ref)?;
@@ -817,6 +1124,9 @@ impl ExecutionStore {
                 if supervised && (rebooted || empty_scope) {
                     let dir = self.execution_directory(execution_ref)?;
                     let receipt = CompletionReceipt {
+                        // Heartbeat counters remain useful observations, but
+                        // they are not final capture lengths after worker loss.
+                        io_result: None,
                         execution_ref: execution_ref.into(), node_ref: self.node_ref.clone(),
                         reason: CompletionReason::ObservationLost,
                         started_at_unix_ms: snapshot.record.started_at_unix_ms,
@@ -953,7 +1263,19 @@ impl ExecutionStore {
         };
         record.receipt = Some(durable);
         record.finalization_pending = true;
-        atomic_json(&dir.join("record.json"), record)
+        atomic_json(&dir.join("record.json"), record)?;
+        if matches!(&record.request, ExecutionRequest::Start(request) if request.io.is_some()) {
+            remove_private_input(&dir)?;
+        }
+        Ok(())
+    }
+}
+
+fn remove_private_input(directory: &Path) -> io::Result<()> {
+    match fs::remove_file(directory.join("input.json")) {
+        Ok(()) => File::open(directory)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

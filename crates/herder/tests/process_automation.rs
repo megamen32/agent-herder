@@ -647,6 +647,7 @@ async fn completion_available_during_registration_returns_ready_without_wake() {
         .store()
         .prepare_start(StartRequest {
             scratch: None,
+            io: None,
             principal_ref: "alice".into(),
             session_ref: "parent".into(),
             request_key: key.clone(),
@@ -1180,6 +1181,7 @@ mod remote_wait_status {
             let mut record = fixture.store().prepare_remote_start(spec.clone()).unwrap();
             let mut observed = remote.prepare_start(spec.command()).unwrap();
             let receipt = CompletionReceipt {
+                io_result: None,
                 execution_ref: record.execution_ref.clone(),
                 node_ref: executor.node_ref.clone(),
                 reason: CompletionReason::Exited,
@@ -1782,6 +1784,7 @@ async fn stop_after_durable_registration_before_launch_prevents_a_new_build_afte
         .store()
         .prepare_start(StartRequest {
             scratch: None,
+            io: None,
             principal_ref: "alice".into(),
             session_ref: session_ref.clone(),
             request_key: request_key.clone(),
@@ -1999,6 +2002,7 @@ async fn disabled_continuation_blocks_prepared_recovery_but_keeps_cancel_cleanup
         .store()
         .prepare_start(StartRequest {
             scratch: None,
+            io: None,
             principal_ref: "alice".into(),
             session_ref: session_ref.clone(),
             request_key: request_key.clone(),

@@ -123,6 +123,7 @@ impl Fixture {
         let record = store
             .prepare_start(StartRequest {
                 scratch: None,
+                io: None,
                 principal_ref: "alice".into(),
                 session_ref: "session-fixture".into(),
                 request_key: "fixture-request".into(),
@@ -195,6 +196,7 @@ impl Fixture {
     }
     fn receipt(&self, complete: bool) -> CompletionReceipt {
         CompletionReceipt {
+            io_result: None,
             execution_ref: self.record.execution_ref.clone(),
             node_ref: self.record.node_ref.clone(),
             reason: if complete {

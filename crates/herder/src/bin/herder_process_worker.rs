@@ -1,5 +1,41 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() {
+    let mut internal = std::env::args_os().skip(1);
+    if internal.next().as_deref() == Some(std::ffi::OsStr::new("--isolated-child")) {
+        let descriptor = internal
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse::<std::os::fd::RawFd>().ok());
+        let deadline = internal.next().and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse::<u64>().ok());
+        let separator = internal.next();
+        let result = match (descriptor, deadline, separator.as_deref()) {
+            (Some(descriptor), Some(deadline), Some(value)) if descriptor >= 3 && value == "--" => {
+                use std::os::fd::FromRawFd;
+                // from_raw_fd requires an open descriptor. Validate both the
+                // raw handle and its socket type before transferring ownership.
+                let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+                if flags < 0 {
+                    std::process::exit(1);
+                }
+                let mut socket_type: libc::c_int = 0;
+                let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                if unsafe { libc::getsockopt(descriptor, libc::SOL_SOCKET, libc::SO_TYPE,
+                    (&mut socket_type as *mut libc::c_int).cast(), &mut length) } != 0
+                    || socket_type != libc::SOCK_STREAM {
+                    std::process::exit(1);
+                }
+                // This internal entry point owns the inherited descriptor;
+                // there is no second Rust owner in the freshly exec'd process.
+                let descriptor = unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor) };
+                herder::process::run_isolated_child(descriptor, internal.collect(), (deadline != 0).then_some(deadline))
+            }
+            _ => Err(std::io::Error::other("invalid isolated helper invocation")),
+        };
+        // Guest stdin/stdout/stderr belong exclusively to the requested program.
+        // A missing private receipt is reconciled by the outer existing worker.
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     let mut store = None;
     let mut execution = None;
     let mut remote_config = None;

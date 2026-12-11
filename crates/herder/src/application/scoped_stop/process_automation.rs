@@ -634,6 +634,7 @@ impl ProcessAutomationApplication {
                 }
                 self.store
                     .prepare_start(StartRequest {
+                        io: None,
                         principal_ref: rule.principal.clone(),
                         session_ref: rule.session_ref.clone(),
                         request_key: rule.request_key.clone(),

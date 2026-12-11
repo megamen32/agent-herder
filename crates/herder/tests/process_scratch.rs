@@ -86,6 +86,7 @@ impl Fixture {
         let record = self
             .store
             .prepare_start(StartRequest {
+                io: None,
                 principal_ref: "scratch-qa".into(),
                 session_ref: self.root.display().to_string(),
                 request_key: key.into(),

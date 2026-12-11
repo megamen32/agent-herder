@@ -184,6 +184,7 @@ impl RemoteTransport for FakeRemote {
         }
         if self.terminal && self.record.receipt.is_none() {
             let receipt = CompletionReceipt {
+                io_result: None,
                 execution_ref: self.record.execution_ref.clone(),
                 node_ref: self.store.node_ref().into(),
                 reason: if action == "cancel" {

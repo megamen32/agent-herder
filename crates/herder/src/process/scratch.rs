@@ -814,6 +814,7 @@ mod tests {
             stdout_path: "/store/stdout".into(),
             stderr_path: "/store/stderr".into(),
             detail: None,
+            io_result: None,
         };
         // load_record saw no receipt; finish() published it before the second read.
         assert!(!reservation_stopped(None, Some(&receipt), "exec-one", "node").unwrap());
