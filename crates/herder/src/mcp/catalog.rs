@@ -985,6 +985,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "workflow_cancel",
     "workflow_trigger",
     "workflow_resume",
+    "workflow_answer",
     "workflow_artifact",
     "workflow_block_list",
     "workflow_block_get",
