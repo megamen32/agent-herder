@@ -352,11 +352,66 @@ fn attach_observes_exact_birth_and_never_claims_success_on_disappearance() {
 #[cfg(target_os = "linux")]
 #[test]
 fn lost_direct_supervisor_never_replays_or_guesses_tree_empty() {
-    let f = Fixture::new();
-    let request = f.request("worker-crash", "printf x >> effect; sleep 2");
+    use std::{
+        io::{Read, Write},
+        os::{fd::AsRawFd, unix::net::UnixListener},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    // The existing fixture cleans up its own worker before TempDir is dropped.
+    let f = Fixture {
+        store: ExecutionStore::open(root.path(), "test-node").unwrap(),
+        root: root.path().to_path_buf(),
+    };
+    let socket = f.root.join("ready");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut request = f.request("worker-crash", "");
+    request.argv = vec![
+        "/usr/bin/python3".into(),
+        "-c".into(),
+        "import socket, sys\nwith open('effect','a') as f: f.write('x')\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ns.sendall(b'R')\ns.recv(1)\n".into(),
+        socket.to_str().unwrap().into(),
+    ];
     let r = f.start(request.clone());
     let reference = r.record.execution_ref;
-    let live = f.until(&reference, |s| s.confirmed_live);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("readiness accept failed: {error}"),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "owned command did not reach its barrier"
+        );
+        let mut fd = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let result = unsafe {
+            libc::poll(
+                &mut fd,
+                1,
+                remaining.as_millis().clamp(1, i32::MAX as u128) as i32,
+            )
+        };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        }
+    };
+    peer.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+    let mut ready = [0];
+    peer.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, *b"R");
+    let live = f.until(&reference, |s| {
+        s.confirmed_live && s.record.process.is_some()
+    });
+    let process = live.record.process.unwrap();
     let worker = live.record.worker.unwrap();
     assert_eq!(observe_process(&worker), ProcessObservation::Alive);
     unsafe {
@@ -367,6 +422,7 @@ fn lost_direct_supervisor_never_replays_or_guesses_tree_empty() {
     });
     assert_eq!(gone.record.state, ExecutionState::Unknown);
     assert!(gone.record.receipt.is_none());
+    assert_eq!(observe_process(&process), ProcessObservation::Alive);
     let repeated = f.store.prepare_start(request).unwrap();
     let snapshot = f
         .store
@@ -374,7 +430,9 @@ fn lost_direct_supervisor_never_replays_or_guesses_tree_empty() {
         .unwrap();
     assert_eq!(snapshot.record.state, ExecutionState::Unknown);
     assert_eq!(fs::read_to_string(f.root.join("effect")).unwrap(), "x");
+    peer.write_all(b"R").unwrap();
 }
+
 #[test]
 fn receipt_written_before_record_is_recovered_without_reexecution() {
     let f = Fixture::new();
