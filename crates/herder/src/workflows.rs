@@ -9211,10 +9211,35 @@ mod tests {
         // Occupy native admission without launching a worker process.
         let held = executor.prepare("owner", "held-native-slot", "0:exec",
             &json!({"argv":["/bin/true"]})).unwrap();
-        let child = Arc::new(RetryingChild::default());
+        // The ordinary RetryingChild fixture only acknowledges an interrupt.
+        // Real confirmed STOP also persists a hold, which the cancellation gate
+        // requires before it can retire an active child.
+        struct ConfirmingChild(RetryingChild);
+        impl ApplicationPort for ConfirmingChild {
+            fn call<'a>(
+                &'a self, identity: &'a ConnectionIdentity, request: catalog::Request,
+            ) -> ApplicationFuture<'a> {
+                Box::pin(async move {
+                    let is_stop = matches!(request, catalog::Request::Stop(_));
+                    let mut result = self.0.call(identity, request).await?;
+                    if is_stop {
+                        result = CallToolResult::structured(json!({
+                            "hold":"active", "native_interrupt":"acknowledged"
+                        }));
+                    }
+                    Some(result)
+                })
+            }
+        }
+        let child = Arc::new(ConfirmingChild(RetryingChild::default()));
         let turns = Arc::new(ControlledTurns(false.into()));
-        let app = retry_host(directory.path(), &child, turns.clone())
-            .with_native_exec(executor.clone());
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap()
+            .with_host(WorkflowHost {
+                identity: principal(), create: child.clone(), create_resolver: None,
+                deliver: child.clone(), mcp: None, callback: None, reader: turns.clone(),
+                instance_ref: "test-instance".into(),
+                cwd: directory.path().to_string_lossy().into_owned(), reads: OnceLock::new(),
+            }).with_native_exec(executor.clone());
         app.slots.lock().unwrap().limits.insert(("test-instance".into(), "sol".into()), 1);
         let first = app.start_run("occupied-model".into(),
             "async function main() { return await ask('first', {model:'sol', retries:0}); }".into(),
