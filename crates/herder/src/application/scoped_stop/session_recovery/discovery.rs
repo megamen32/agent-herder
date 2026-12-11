@@ -12,7 +12,7 @@ use rusqlite::{OptionalExtension, params};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// A page from this owner's native instance, ordered by last activity.
@@ -141,6 +141,192 @@ impl NativePages {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryScanSource {
+    Native,
+    Cohort,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryScanDeadline {
+    Halfway,
+    End,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecoveryScanStep {
+    source: RecoveryScanSource,
+    deadline: RecoveryScanDeadline,
+    start_limit: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryScanPlan {
+    NativeOnly {
+        start_limit: u32,
+    },
+    Split {
+        first: RecoveryScanStep,
+        second: RecoveryScanStep,
+        next_native_first: bool,
+    },
+}
+
+fn recovery_scan_plan(has_cohort: bool, native_first: bool, start_limit: u32) -> RecoveryScanPlan {
+    if !has_cohort {
+        return RecoveryScanPlan::NativeOnly { start_limit };
+    }
+    let native_limit = start_limit / 2;
+    let cohort_limit = start_limit - native_limit;
+    let (first_source, first_limit, second_source, second_limit) = if native_first {
+        (
+            RecoveryScanSource::Native,
+            native_limit,
+            RecoveryScanSource::Cohort,
+            cohort_limit,
+        )
+    } else {
+        (
+            RecoveryScanSource::Cohort,
+            cohort_limit,
+            RecoveryScanSource::Native,
+            native_limit,
+        )
+    };
+    RecoveryScanPlan::Split {
+        first: RecoveryScanStep {
+            source: first_source,
+            deadline: RecoveryScanDeadline::Halfway,
+            start_limit: first_limit,
+        },
+        second: RecoveryScanStep {
+            source: second_source,
+            deadline: RecoveryScanDeadline::End,
+            start_limit: second_limit,
+        },
+        next_native_first: !native_first,
+    }
+}
+
+enum RecoveryCandidateFacts {
+    Source {
+        instance_matches: bool,
+        harness_matches: bool,
+    },
+    Owner {
+        owned: bool,
+    },
+    Budget {
+        remaining: Duration,
+        starts: u32,
+        start_limit: u32,
+    },
+    Registered(Option<SessionRef>),
+    Binding(Option<SessionRef>),
+    AncestorInstance {
+        matches: bool,
+    },
+    AncestorBinding {
+        exists: bool,
+    },
+    RegistrationOwner {
+        owned: bool,
+    },
+    RegistrationHold {
+        held: bool,
+    },
+    Native {
+        in_cohort: bool,
+        is_recent: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryCandidateDecision {
+    Continue,
+    Skip,
+    Stop,
+    Recover(SessionRef),
+    Register,
+    Invalid,
+    Unavailable,
+}
+
+fn recovery_candidate_decision(facts: RecoveryCandidateFacts) -> RecoveryCandidateDecision {
+    use RecoveryCandidateDecision as D;
+    match facts {
+        RecoveryCandidateFacts::Source {
+            instance_matches,
+            harness_matches,
+        } => {
+            if instance_matches && harness_matches {
+                D::Continue
+            } else {
+                D::Skip
+            }
+        }
+        RecoveryCandidateFacts::Owner { owned } => {
+            if owned {
+                D::Continue
+            } else {
+                D::Skip
+            }
+        }
+        RecoveryCandidateFacts::Budget {
+            remaining,
+            starts,
+            start_limit,
+        } => {
+            if remaining.is_zero() || starts >= start_limit {
+                D::Stop
+            } else {
+                D::Continue
+            }
+        }
+        RecoveryCandidateFacts::Registered(session) | RecoveryCandidateFacts::Binding(session) => {
+            session.map_or(D::Continue, D::Recover)
+        }
+        RecoveryCandidateFacts::AncestorInstance { matches } => {
+            if matches {
+                D::Continue
+            } else {
+                D::Invalid
+            }
+        }
+        RecoveryCandidateFacts::AncestorBinding { exists } => {
+            if exists {
+                D::Continue
+            } else {
+                D::Register
+            }
+        }
+        RecoveryCandidateFacts::RegistrationOwner { owned } => {
+            if owned {
+                D::Continue
+            } else {
+                D::Unavailable
+            }
+        }
+        RecoveryCandidateFacts::RegistrationHold { held } => {
+            if held {
+                D::Unavailable
+            } else {
+                D::Register
+            }
+        }
+        RecoveryCandidateFacts::Native {
+            in_cohort,
+            is_recent,
+        } => {
+            if !in_cohort && is_recent {
+                D::Continue
+            } else {
+                D::Skip
+            }
+        }
+    }
+}
+
 impl SessionRecovery {
     pub(super) fn recover_cohort(
         &self,
@@ -153,7 +339,12 @@ impl SessionRecovery {
     ) {
         let mut starts = 0;
         for id in ids.iter().skip(*offset).take(PAGE_SIZE as usize) {
-            if Instant::now() >= deadline || starts >= start_limit {
+            if recovery_candidate_decision(RecoveryCandidateFacts::Budget {
+                remaining: deadline.saturating_duration_since(Instant::now()),
+                starts,
+                start_limit,
+            }) == RecoveryCandidateDecision::Stop
+            {
                 break;
             }
             *offset += 1;
@@ -181,36 +372,45 @@ impl SessionRecovery {
             .legacy_handoff
             .as_ref()
             .and_then(|h| h.cohort());
-        let Some(ids) = ids else {
-            self.discover(
-                identity,
-                principal,
-                &mut scan.native,
-                deadline,
-                MAX_STARTS_PER_TICK,
-            );
-            return;
-        };
-        // Each source keeps its own cursor and half the starts. A slow native
-        // operation can overrun its deadline, so alternate who gets to go first.
-        let now = Instant::now();
-        let halfway = now + deadline.saturating_duration_since(now) / 2;
-        let half = MAX_STARTS_PER_TICK / 2;
-        let native_first = scan.workspaces_first;
-        scan.workspaces_first = !native_first;
-        if native_first {
-            self.discover(identity, principal, &mut scan.native, halfway, half);
-        }
-        self.recover_cohort(
-            identity,
-            principal,
-            ids,
-            &mut scan.cohort_offset,
-            if native_first { deadline } else { halfway },
-            MAX_STARTS_PER_TICK - half,
-        );
-        if !native_first {
-            self.discover(identity, principal, &mut scan.native, deadline, half);
+        match recovery_scan_plan(ids.is_some(), scan.workspaces_first, MAX_STARTS_PER_TICK) {
+            RecoveryScanPlan::NativeOnly { start_limit } => {
+                self.discover(identity, principal, &mut scan.native, deadline, start_limit);
+            }
+            RecoveryScanPlan::Split {
+                first,
+                second,
+                next_native_first,
+            } => {
+                // Observe the same monotonic boundary once, after reading the cohort.
+                // Deadline tags retain nanosecond precision and the original end Instant.
+                let now = Instant::now();
+                let halfway = now + deadline.saturating_duration_since(now) / 2;
+                scan.workspaces_first = next_native_first;
+                let ids = ids.expect("split scan has a cohort");
+                for step in [first, second] {
+                    let until = match step.deadline {
+                        RecoveryScanDeadline::Halfway => halfway,
+                        RecoveryScanDeadline::End => deadline,
+                    };
+                    match step.source {
+                        RecoveryScanSource::Native => self.discover(
+                            identity,
+                            principal,
+                            &mut scan.native,
+                            until,
+                            step.start_limit,
+                        ),
+                        RecoveryScanSource::Cohort => self.recover_cohort(
+                            identity,
+                            principal,
+                            ids,
+                            &mut scan.cohort_offset,
+                            until,
+                            step.start_limit,
+                        ),
+                    }
+                }
+            }
         }
     }
 
@@ -223,8 +423,10 @@ impl SessionRecovery {
         start_limit: u32,
     ) {
         let listing = self.discovery.listing.as_ref();
-        if listing.instance() != self.control.instance()
-            || listing.harness() != self.control.harness()
+        if recovery_candidate_decision(RecoveryCandidateFacts::Source {
+            instance_matches: listing.instance() == self.control.instance(),
+            harness_matches: listing.harness() == self.control.harness(),
+        }) == RecoveryCandidateDecision::Skip
         {
             return;
         }
@@ -238,8 +440,13 @@ impl SessionRecovery {
         let visit = |id: &str, updated| {
             // Explicit IDs have their own cursor, including IDs absent from
             // the native recent page.
-            if !exact.is_some_and(|ids| ids.contains(id))
-                && recent(updated)
+            let in_cohort = exact.is_some_and(|ids| ids.contains(id));
+            // Keep the existing clock-aware recency observation at its original boundary.
+            let is_recent = if in_cohort { false } else { recent(updated) };
+            if recovery_candidate_decision(RecoveryCandidateFacts::Native {
+                in_cohort,
+                is_recent,
+            }) == RecoveryCandidateDecision::Continue
                 && self
                     .recover_listed(identity, principal, id)
                     .unwrap_or(false)
@@ -269,7 +476,10 @@ impl SessionRecovery {
             return Ok(false);
         };
         let probe = self.discovery.listing.as_ref();
-        if probe.instance() != self.control.instance() || probe.harness() != self.control.harness()
+        if recovery_candidate_decision(RecoveryCandidateFacts::Source {
+            instance_matches: probe.instance() == self.control.instance(),
+            harness_matches: probe.harness() == self.control.harness(),
+        }) == RecoveryCandidateDecision::Skip
         {
             return Ok(false);
         }
@@ -277,9 +487,11 @@ impl SessionRecovery {
             instance: self.control.instance().clone(),
             native_session_id: id.into(),
         };
-        if !handoff
+        let owned = handoff
             .owns_native(probe.harness(), &address)
-            .map_err(|_| GateError::Unavailable)?
+            .map_err(|_| GateError::Unavailable)?;
+        if recovery_candidate_decision(RecoveryCandidateFacts::Owner { owned })
+            == RecoveryCandidateDecision::Skip
         {
             return Ok(false);
         }
@@ -292,24 +504,33 @@ impl SessionRecovery {
                 params![address.instance.node.0, address.instance.instance_id, id], |row| row.get(0).map(SessionRef),
             ).optional().map_err(|_| GateError::Store)?
         };
-        if let Some(session) = registered {
+        if let RecoveryCandidateDecision::Recover(session) =
+            recovery_candidate_decision(RecoveryCandidateFacts::Registered(registered))
+        {
             return self.recover(identity, principal, &session);
         }
-        let session = match self.waits.recovery_binding(identity, &address)? {
-            Some(session) => session,
-            None => {
+        let binding = self.waits.recovery_binding(identity, &address)?;
+        let session = match recovery_candidate_decision(RecoveryCandidateFacts::Binding(binding)) {
+            RecoveryCandidateDecision::Recover(session) => session,
+            _ => {
                 let Some((_, boundary)) = self.eligible_boundary(&address)? else {
                     return Ok(false);
                 };
                 // The ordinary gate requires a verified binding for every native parent.
                 for ancestor in &boundary.ancestors {
-                    if ancestor.address.instance != address.instance {
+                    if recovery_candidate_decision(RecoveryCandidateFacts::AncestorInstance {
+                        matches: ancestor.address.instance == address.instance,
+                    }) == RecoveryCandidateDecision::Invalid
+                    {
                         return Err(GateError::Invalid);
                     }
-                    if self
+                    let exists = self
                         .waits
                         .recovery_binding(identity, &ancestor.address)?
-                        .is_none()
+                        .is_some();
+                    if recovery_candidate_decision(RecoveryCandidateFacts::AncestorBinding {
+                        exists,
+                    }) == RecoveryCandidateDecision::Register
                     {
                         self.register_discovered(identity, &ancestor.address)?;
                     }
@@ -326,14 +547,21 @@ impl SessionRecovery {
         address: &SessionAddress,
     ) -> Result<SessionRef, GateError> {
         let harness = self.control.harness();
-        if self
+        let owned = self
             .profile
             .legacy_handoff
             .as_ref()
-            .is_none_or(|h| !h.owns_native(harness, address).unwrap_or(false))
-            || self
-                .profile
-                .recovery_held(harness, &address.native_session_id)
+            .is_some_and(|h| h.owns_native(harness, address).unwrap_or(false));
+        if recovery_candidate_decision(RecoveryCandidateFacts::RegistrationOwner { owned })
+            == RecoveryCandidateDecision::Unavailable
+        {
+            return Err(GateError::Unavailable);
+        }
+        let held = self
+            .profile
+            .recovery_held(harness, &address.native_session_id);
+        if recovery_candidate_decision(RecoveryCandidateFacts::RegistrationHold { held })
+            == RecoveryCandidateDecision::Unavailable
         {
             return Err(GateError::Unavailable);
         }
@@ -360,6 +588,242 @@ impl SessionRecovery {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn recovery_scan_plan_preserves_source_order_deadlines_and_limits() {
+        let cases = [
+            (
+                false,
+                false,
+                5,
+                RecoveryScanPlan::NativeOnly { start_limit: 5 },
+            ),
+            (
+                false,
+                true,
+                0,
+                RecoveryScanPlan::NativeOnly { start_limit: 0 },
+            ),
+            (
+                true,
+                true,
+                5,
+                RecoveryScanPlan::Split {
+                    first: RecoveryScanStep {
+                        source: RecoveryScanSource::Native,
+                        deadline: RecoveryScanDeadline::Halfway,
+                        start_limit: 2,
+                    },
+                    second: RecoveryScanStep {
+                        source: RecoveryScanSource::Cohort,
+                        deadline: RecoveryScanDeadline::End,
+                        start_limit: 3,
+                    },
+                    next_native_first: false,
+                },
+            ),
+            (
+                true,
+                false,
+                5,
+                RecoveryScanPlan::Split {
+                    first: RecoveryScanStep {
+                        source: RecoveryScanSource::Cohort,
+                        deadline: RecoveryScanDeadline::Halfway,
+                        start_limit: 3,
+                    },
+                    second: RecoveryScanStep {
+                        source: RecoveryScanSource::Native,
+                        deadline: RecoveryScanDeadline::End,
+                        start_limit: 2,
+                    },
+                    next_native_first: true,
+                },
+            ),
+            (
+                true,
+                true,
+                0,
+                RecoveryScanPlan::Split {
+                    first: RecoveryScanStep {
+                        source: RecoveryScanSource::Native,
+                        deadline: RecoveryScanDeadline::Halfway,
+                        start_limit: 0,
+                    },
+                    second: RecoveryScanStep {
+                        source: RecoveryScanSource::Cohort,
+                        deadline: RecoveryScanDeadline::End,
+                        start_limit: 0,
+                    },
+                    next_native_first: false,
+                },
+            ),
+        ];
+        for (has_cohort, native_first, limit, expected) in cases {
+            assert_eq!(
+                recovery_scan_plan(has_cohort, native_first, limit),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_candidate_decision_is_data_only_and_keeps_registered_reconciliation() {
+        use RecoveryCandidateDecision as D;
+        use RecoveryCandidateFacts as F;
+        let session = || SessionRef("session".into());
+        let cases = [
+            (
+                "foreign instance",
+                F::Source {
+                    instance_matches: false,
+                    harness_matches: true,
+                },
+                D::Skip,
+            ),
+            (
+                "foreign harness",
+                F::Source {
+                    instance_matches: true,
+                    harness_matches: false,
+                },
+                D::Skip,
+            ),
+            (
+                "same source",
+                F::Source {
+                    instance_matches: true,
+                    harness_matches: true,
+                },
+                D::Continue,
+            ),
+            ("foreign owner", F::Owner { owned: false }, D::Skip),
+            ("owned", F::Owner { owned: true }, D::Continue),
+            (
+                "budget available",
+                F::Budget {
+                    remaining: Duration::from_nanos(1),
+                    starts: 1,
+                    start_limit: 2,
+                },
+                D::Continue,
+            ),
+            (
+                "deadline reached",
+                F::Budget {
+                    remaining: Duration::ZERO,
+                    starts: 1,
+                    start_limit: 2,
+                },
+                D::Stop,
+            ),
+            (
+                "starts exhausted",
+                F::Budget {
+                    remaining: Duration::from_secs(1),
+                    starts: 2,
+                    start_limit: 2,
+                },
+                D::Stop,
+            ),
+            (
+                "no starts",
+                F::Budget {
+                    remaining: Duration::from_secs(1),
+                    starts: 0,
+                    start_limit: 0,
+                },
+                D::Stop,
+            ),
+            (
+                "registered, before any held check",
+                F::Registered(Some(session())),
+                D::Recover(session()),
+            ),
+            ("unregistered", F::Registered(None), D::Continue),
+            (
+                "existing binding",
+                F::Binding(Some(session())),
+                D::Recover(session()),
+            ),
+            ("no binding", F::Binding(None), D::Continue),
+            (
+                "foreign ancestor",
+                F::AncestorInstance { matches: false },
+                D::Invalid,
+            ),
+            (
+                "same ancestor",
+                F::AncestorInstance { matches: true },
+                D::Continue,
+            ),
+            (
+                "missing ancestor",
+                F::AncestorBinding { exists: false },
+                D::Register,
+            ),
+            (
+                "bound ancestor",
+                F::AncestorBinding { exists: true },
+                D::Continue,
+            ),
+            (
+                "registration foreign owner",
+                F::RegistrationOwner { owned: false },
+                D::Unavailable,
+            ),
+            (
+                "registration owner accepted",
+                F::RegistrationOwner { owned: true },
+                D::Continue,
+            ),
+            (
+                "held registration",
+                F::RegistrationHold { held: true },
+                D::Unavailable,
+            ),
+            (
+                "unheld registration",
+                F::RegistrationHold { held: false },
+                D::Register,
+            ),
+            (
+                "recent explicit cohort uses its own cursor",
+                F::Native {
+                    in_cohort: true,
+                    is_recent: true,
+                },
+                D::Skip,
+            ),
+            (
+                "old explicit cohort uses its own cursor",
+                F::Native {
+                    in_cohort: true,
+                    is_recent: false,
+                },
+                D::Skip,
+            ),
+            (
+                "recent native candidate",
+                F::Native {
+                    in_cohort: false,
+                    is_recent: true,
+                },
+                D::Continue,
+            ),
+            (
+                "native recency refused",
+                F::Native {
+                    in_cohort: false,
+                    is_recent: false,
+                },
+                D::Skip,
+            ),
+        ];
+        for (name, facts, expected) in cases {
+            assert_eq!(recovery_candidate_decision(facts), expected, "{name}");
+        }
+    }
 
     #[test]
     fn only_an_entirely_old_native_page_ends_the_recent_window() {
