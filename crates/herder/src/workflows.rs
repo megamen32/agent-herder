@@ -3350,11 +3350,7 @@ impl WorkflowApplication {
                             application
                                 .dispatch_agent(job_id, source, journal, call, host)
                                 .await;
-                            application
-                                .inflight
-                                .lock()
-                                .expect("workflow dispatch state is not poisoned")
-                                .remove(&inflight_key);
+                            application.finish_host_operation(&inflight_key);
                         });
                     }
                 }
@@ -3363,7 +3359,7 @@ impl WorkflowApplication {
             // but neither may a queued model request starve an available
             // native slot. Both schedulers have now had their turn.
             if retry_native_admission {
-                self.retry_exec_admission(&job.id, source);
+                self.retry_exec_admission(&job.id);
             }
         }
     }
@@ -4996,11 +4992,7 @@ impl WorkflowApplication {
             application
                 .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, host)
                 .await;
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&key);
+            application.finish_host_operation(&key);
         });
     }
 
@@ -5166,11 +5158,7 @@ impl WorkflowApplication {
                     Some(&expected),
                 );
             }
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&key);
+            application.finish_host_operation(&key);
         });
     }
 
@@ -5281,11 +5269,7 @@ impl WorkflowApplication {
             application
                 .apply_ask_observation(&id, &source, &journal, &call, &dispatch, observed, host)
                 .await;
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&inflight_key);
+            application.finish_host_operation(&inflight_key);
         });
     }
 
@@ -5983,11 +5967,7 @@ impl WorkflowApplication {
                     None,
                 );
             }
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&inflight_key);
+            application.finish_host_operation(&inflight_key);
         });
     }
 
@@ -6176,11 +6156,7 @@ impl WorkflowApplication {
                 }
                 _ => {}
             }
-            application
-                .inflight
-                .lock()
-                .expect("workflow dispatch state is not poisoned")
-                .remove(&receipt_guard);
+            application.finish_host_operation(&receipt_guard);
         });
     }
 
@@ -15205,6 +15181,48 @@ mod tests {
             assert_eq!(app.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.err(),
                 Some("workflow_resume_requires_reconciliation"));
         }
+    }
+
+    #[tokio::test]
+    async fn review_admission_replay_waits_for_poll_checkpoint_then_progresses() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = WorkflowApplication::open(&directory.path().join("owner.db")).unwrap();
+        let source = "async function main() { return 'resumed'; }";
+        let job = app.jobs.start("workflow", "poll-before-admission", None).unwrap();
+        app.jobs.update(&job.id, |job| {
+            job.state = JobState::Waiting;
+            job.metadata = Some(json!({"source":source,"args":null}));
+            job.result = Some(json!({
+                "source":source,"journal":{},
+                "pending":[{"key":"0:agent.ask","kind":"agent.ask","args":{}},
+                    {"key":"1:exec","kind":"exec","args":{"optionsHash":"synthetic"}}],
+                "dispatch":{"0:agent.ask":{"dispatched":true},
+                    "1:exec":{"kind":"exec","state":"queued"}}
+            }));
+        }).unwrap();
+        let poll = format!("poll:{}:0:agent.ask",job.id);
+        let receipt = format!("receipt:{}:0:agent.ask",job.id);
+        let other = "poll:another-workflow:0:agent.ask".to_owned();
+        {
+            let mut inflight=app.inflight.lock().unwrap();
+            inflight.insert(poll.clone(),job.id.clone());
+            inflight.insert(receipt.clone(),job.id.clone());
+            inflight.insert(other.clone(),"another-workflow".into());
+        }
+        app.retry_exec_admission(&job.id);
+        assert_eq!(app.jobs.get(&job.id).unwrap().unwrap().state,JobState::Waiting);
+        app.finish_host_operation(&poll);
+        assert_eq!(app.jobs.get(&job.id).unwrap().unwrap().state,JobState::Waiting);
+        // Model-side settlement finishes before native admission can replay.
+        app.jobs.update(&job.id, |job| {
+            job.result.as_mut().unwrap()["dispatch"]["0:agent.ask"]["turn_id"]=json!("corrected-turn");
+        }).unwrap();
+        app.finish_host_operation(&receipt);
+        let done=terminal(&app,&job.id).await;
+        assert_eq!(done.state,JobState::Completed);
+        assert_eq!(done.result,Some(json!("resumed")));
+        assert_eq!(done.metadata.unwrap()["dispatch"]["0:agent.ask"]["turn_id"],"corrected-turn");
+        assert!(app.inflight.lock().unwrap().contains_key(&other));
     }
 
     #[test]
