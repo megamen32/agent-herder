@@ -5,8 +5,15 @@ use super::{
     unix_millis,
 };
 use std::{
+    fs::OpenOptions,
     io,
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::OpenOptionsExt,
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
     process::{Command, Stdio},
     thread,
     time::Duration,
@@ -17,6 +24,9 @@ use std::{
 pub trait ExecutionHooks {
     fn before_spawn(&mut self, _record: &ExecutionRecord) -> io::Result<()> {
         Ok(())
+    }
+    fn scratch_directory(&self) -> Option<&std::path::Path> {
+        None
     }
     fn tick(&mut self, _record: &ExecutionRecord) -> io::Result<()> {
         Ok(())
@@ -94,10 +104,24 @@ pub fn run_worker_with_hooks(
             store,
             &mut record,
             hooks,
-            CompletionReason::LeaseLost,
+            super::scratch::hook_failure_reason(&error),
             tree_complete,
             false,
             Some(bounded_detail(error)),
+        )?;
+        return Ok(WorkerOutcome::Completed);
+    }
+    if matches!(&record.request, ExecutionRequest::Start(r) if r.scratch.is_some())
+        && hooks.scratch_directory().is_none()
+    {
+        finish(
+            store,
+            &mut record,
+            hooks,
+            CompletionReason::StorageDenied,
+            true,
+            false,
+            Some("scratch request has no native storage admission".into()),
         )?;
         return Ok(WorkerOutcome::Completed);
     }
@@ -149,6 +173,13 @@ fn finish(
     detail: Option<String>,
 ) -> io::Result<()> {
     let directory = store.execution_directory(&record.execution_ref)?;
+    if matches!(&record.request, ExecutionRequest::Start(r) if r.scratch.is_some()) {
+        // Retain results before making scratch eligible, including empty logs
+        // for an admission denial. These paths are outside the scratch root.
+        for name in ["stdout.log", "stderr.log"] {
+            open_private(&directory.join(name), true, true)?.sync_all()?;
+        }
+    }
     let receipt = CompletionReceipt {
         execution_ref: record.execution_ref.clone(),
         node_ref: record.node_ref.clone(),
@@ -168,8 +199,12 @@ fn finish(
         stdout_path: directory.join("stdout.log"),
         stderr_path: directory.join("stderr.log"),
         detail,
+        io_result: record.io_progress.clone(),
     };
     store.finish(record, receipt)?;
+    if matches!(&record.request, ExecutionRequest::Start(request) if request.io.is_some()) {
+        let _ = std::fs::remove_file(directory.join("input.json"));
+    }
     finalize_hooks(store, record, hooks)
 }
 
@@ -232,19 +267,100 @@ fn supervise_command(
     }
     let remote_permit = super::remote_deadline::spawn_cutoff(store, &record)?;
     let directory = store.execution_directory(&record.execution_ref)?;
+    let mut native_logs = None;
+    let mut native_options = None;
+    let mut isolated_launch = None;
     let spawn = (|| {
         let stdout = open_private(&directory.join("stdout.log"), true, true)?;
         let stderr = open_private(&directory.join("stderr.log"), true, true)?;
-        let mut command = Command::new(&request.argv[0]);
-        command
-            .args(&request.argv[1..])
-            .current_dir(&request.cwd)
-            .env("HERDER_EXECUTION_REF", &record.execution_ref)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr));
+        let options = request
+            .io
+            .as_ref()
+            .map(|options| super::native_io::load_input(&directory, options))
+            .transpose()?;
+        let native = options.is_some();
+        let pinned_cwd = if native {
+            if request.cwd.canonicalize()? != request.cwd {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "native cwd identity changed",
+                ));
+            }
+            Some(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&request.cwd)?,
+            )
+        } else {
+            None
+        };
+        let mut command = match options.as_ref().and_then(|options| {
+            options
+                .isolation
+                .as_ref()
+                .map(|isolation| (options, isolation))
+        }) {
+            Some((options, isolation)) => {
+                let (command, observation) = super::isolation::command_observed(
+                    &request.argv,
+                    &request.cwd,
+                    isolation,
+                    &options.env,
+                    request.deadline_unix_ms,
+                )?;
+                isolated_launch = Some(observation);
+                command
+            }
+            None => {
+                let mut command = Command::new(&request.argv[0]);
+                command.args(&request.argv[1..]).current_dir(&request.cwd);
+                if let Some(options) = &options {
+                    command.env_clear().envs(&options.env);
+                } else {
+                    command.env("HERDER_EXECUTION_REF", &record.execution_ref);
+                }
+                command
+            }
+        };
+        if native {
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            native_logs = Some((stdout, stderr));
+        } else {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(stdout))
+                .stderr(Stdio::from(stderr));
+        }
+        if !native {
+            if let Some(scratch) = hooks.scratch_directory() {
+                command.env("HERDER_SCRATCH_DIR", scratch);
+            } else {
+                command.env_remove("HERDER_SCRATCH_DIR");
+            }
+        }
+        native_options = options;
+        let deadline = request.deadline_unix_ms;
         unsafe {
             command.pre_exec(move || {
+                if native {
+                    // Service managers may supply a permissive mask. Native
+                    // commands start with private creation permissions on every
+                    // backend; a program can explicitly change its own mask.
+                    libc::umask(0o077);
+                    #[cfg(target_os = "linux")]
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if let Some(cwd) = &pinned_cwd
+                        && libc::fchdir(cwd.as_raw_fd()) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 if let Some(cutoff) = remote_permit
                     && super::remote_deadline::boot_millis()? >= cutoff
                 {
@@ -256,6 +372,20 @@ fn supervise_command(
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
+                // Last boundary before exec, after all input/mount/cwd work.
+                // clock_gettime is async-signal-safe; no allocator or Rust
+                // clock initialization is permitted in this forked child.
+                if let Some(deadline) = deadline {
+                    let mut time: libc::timespec = std::mem::zeroed();
+                    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut time) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let now = (time.tv_sec as u64).saturating_mul(1000)
+                        .saturating_add(time.tv_nsec as u64 / 1_000_000);
+                    if now >= deadline {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
+                }
                 Ok(())
             });
         }
@@ -264,11 +394,18 @@ fn supervise_command(
     let mut child = match spawn {
         Ok(child) => child,
         Err(error) => {
+            let reason = if error.raw_os_error() == Some(libc::ETIMEDOUT)
+                && request.deadline_unix_ms.is_some_and(|deadline| unix_millis().is_ok_and(|now| now >= deadline))
+            {
+                CompletionReason::TimedOut
+            } else {
+                CompletionReason::LaunchFailed
+            };
             finish(
                 store,
                 &mut record,
                 hooks,
-                CompletionReason::LaunchFailed,
+                reason,
                 true,
                 false,
                 Some(bounded_detail(error)),
@@ -276,16 +413,67 @@ fn supervise_command(
             return Ok(WorkerOutcome::Completed);
         }
     };
+    let mut io_failure = None;
+    let mut capture = match (native_logs, &native_options) {
+        (Some((stdout, stderr)), Some(options)) => {
+            match super::native_io::Capture::attach(&mut child, stdout, stderr, options) {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    // Use the ordinary supervised stop path below, including
+                    // adopted descendants and the kernel empty-tree proof.
+                    io_failure = Some(bounded_detail(error));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    if native_options.take().is_some() {
+        // The worker has taken the input; recovery observes its execution and
+        // never needs to replay these bytes. Its digest remains in the record.
+        let _ = std::fs::remove_file(directory.join("input.json"));
+    }
     record.started_at_unix_ms = Some(unix_millis()?);
     record.process = platform::capture_process(child.id(), store.node_ref()).ok();
     record.state = ExecutionState::Running;
     record.heartbeat_at_unix_ms = Some(unix_millis()?);
     store.save_record(&record)?;
     let mut descendant_failure = false;
-    let mut stop: Option<(CompletionReason, u64, String)> = None;
+    let mut stop = io_failure.map(|detail| {
+        (
+            CompletionReason::ObservationLost,
+            record
+                .started_at_unix_ms
+                .unwrap_or(record.created_at_unix_ms),
+            detail,
+        )
+    });
     let mut last_saved = 0_u64;
     loop {
         let now = unix_millis()?;
+        if let Some(observation) = &mut isolated_launch
+            && let Err(error) = observation.poll()
+            && stop.is_none()
+        {
+            stop = Some((
+                CompletionReason::ObservationLost,
+                now,
+                bounded_detail(error),
+            ));
+        }
+        if let Some(capture) = &capture {
+            match capture.progress() {
+                Ok(stats) => record.io_progress = Some(stats),
+                Err(error) if stop.is_none() => {
+                    stop = Some((
+                        CompletionReason::ObservationLost,
+                        now,
+                        bounded_detail(error),
+                    ))
+                }
+                Err(_) => (),
+            }
+        }
         if record.root_exit.is_none()
             && let Some(status) = child.try_wait()?
         {
@@ -307,6 +495,52 @@ fn supervise_command(
         // subreaper, or a private Darwin coalition containing only this worker.
         // Process enumeration alone can miss a concurrently reparented child.
         if no_children_remaining && members.is_empty() {
+            if let Some(capture) = capture.take() {
+                match capture.finish() {
+                    Ok(stats) => record.io_progress = Some(stats),
+                    Err(error) => {
+                        let detail = bounded_detail(error);
+                        record.io_progress.get_or_insert_with(Default::default).capture_error = Some(detail.clone());
+                        stop = Some(capture_failure_stop(stop, now, detail));
+                    }
+                }
+            }
+            if let Some(observation) = isolated_launch.take() {
+                // bwrap's own status conflates signals with exit 128+n. Only a
+                // positive private helper message supplies the program result.
+                record.root_exit = None;
+                match observation.finish() {
+                    Ok(super::native_spawn::Result::TimedOut) if stop.is_none() => {
+                        stop = Some((CompletionReason::TimedOut, now, "absolute deadline reached before isolated command spawn".into()));
+                    }
+                    Ok(super::native_spawn::Result::Completed(status, child_failed)) => {
+                        record.root_exit = Some(status);
+                        descendant_failure |= child_failed;
+                    }
+                    Ok(super::native_spawn::Result::SpawnFailed(errno)) if stop.is_none() => {
+                        let detail = errno.map_or_else(
+                            || "isolated program could not be started".into(),
+                            |errno| {
+                                format!(
+                                    "isolated program could not be started: {}",
+                                    io::Error::from_raw_os_error(errno)
+                                )
+                            },
+                        );
+                        stop = Some((CompletionReason::LaunchFailed, now, detail));
+                    }
+                    Err(error) if stop.is_none() => {
+                        // Lost handoff may follow an external effect. Preserve
+                        // uncertainty, rather than claiming that spawn failed.
+                        stop = Some((
+                            CompletionReason::ObservationLost,
+                            now,
+                            bounded_detail(error),
+                        ));
+                    }
+                    _ => (),
+                }
+            }
             let (reason, detail) = match &stop {
                 Some((reason, _, detail)) => (*reason, Some(detail.clone())),
                 None => (CompletionReason::Exited, None),
@@ -329,7 +563,11 @@ fn supervise_command(
         }
         if stop.is_none() {
             if let Err(error) = hooks.tick(&record) {
-                stop = Some((CompletionReason::LeaseLost, now, bounded_detail(error)));
+                stop = Some((
+                    super::scratch::hook_failure_reason(&error),
+                    now,
+                    bounded_detail(error),
+                ));
             } else if store.cancellation_requested(&record.execution_ref)? {
                 stop = Some((
                     CompletionReason::Cancelled,
@@ -361,6 +599,15 @@ fn supervise_command(
             }
         }
         thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn capture_failure_stop(
+    previous: Option<(CompletionReason, u64, String)>, now: u64, detail: String,
+) -> (CompletionReason, u64, String) {
+    match previous {
+        Some((reason, started, previous)) => (reason, started, format!("{previous}; output capture failed: {detail}")),
+        None => (CompletionReason::ObservationLost, now, detail),
     }
 }
 
@@ -422,5 +669,20 @@ fn watch_existing(
             return Ok(WorkerOutcome::Completed);
         }
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod capture_decision_tests {
+    use super::*;
+
+    #[test]
+    fn native_capture_failure_preserves_a_confirmed_stop_reason() {
+        for reason in [CompletionReason::TimedOut,CompletionReason::Cancelled,CompletionReason::LeaseLost] {
+            let result=capture_failure_stop(Some((reason,10,"stop proven".into())),20,"sync failed".into());
+            assert_eq!((result.0,result.1),(reason,10));
+            assert!(result.2.contains("sync failed"));
+        }
+        assert_eq!(capture_failure_stop(None,20,"sync failed".into()).0,CompletionReason::ObservationLost);
     }
 }

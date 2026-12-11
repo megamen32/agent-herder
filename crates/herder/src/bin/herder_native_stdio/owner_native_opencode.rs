@@ -1415,6 +1415,13 @@ pub async fn build(
             .with_caller_session(opened.owner.caller_session.clone()),
     );
     let config = ProcessRuntimeConfig::from_environment()?;
+    let native_exec = super::owner_launch::open_native_exec(
+        opened.owner.native_exec.clone(),
+        config.as_ref(),
+        &policy,
+        &authority,
+        &identity,
+    )?;
     let mut deliver = ScopedDeliverApplication::new(
         authority.clone(),
         instance.clone(),
@@ -1504,6 +1511,7 @@ pub async fn build(
         reader.clone(),
         &instance.instance_id,
         &opened.owner.cwd,
+        native_exec,
     )?;
     workflows.start_tick();
     let app = Arc::new(OwnerApp {

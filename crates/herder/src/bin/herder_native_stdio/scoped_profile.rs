@@ -41,6 +41,9 @@ pub struct FleetPeerProfile {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnerProfile {
+    /// Privileged local process capability. Absent profiles cannot use exec().
+    #[serde(default)]
+    pub native_exec: Option<herder::workflows::native_policy::NativeExecConfig>,
     #[serde(
         default = "default_owner_request_limit",
         deserialize_with = "owner_request_limit"
@@ -1021,6 +1024,7 @@ mod enrollment_tests {
     use herder::application::scoped_stop::enroll::ExistingSessionApproval;
     fn owner() -> OwnerProfile {
         OwnerProfile {
+            native_exec: None,
             request_limit: default_owner_request_limit(),
             fleet_peers: Vec::new(),
             codex_metadata_inventory: false,

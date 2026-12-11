@@ -1784,6 +1784,9 @@ pub enum ProcessExecution {
         cwd: String,
         deadline_unix_ms: Option<u64>,
         stop_grace_ms: Option<u64>,
+        /// Opt in to the installed local disk budget and terminal scratch lifecycle.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scratch: Option<crate::process::scratch::ScratchRequest>,
     },
     /// Observe an existing local process by birth and boot identity. Attachment cannot invent an exit code or ownership of an untracked process tree.
     Attach {
