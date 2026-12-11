@@ -3032,7 +3032,7 @@ impl WorkflowApplication {
                 let mut next = journal;
                 for call in pending.iter().filter(|call| {
                     (call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer"))
-                        && !result["timer_deadlines"][&call.key].as_u64().is_some_and(|due| due > unix_ms())
+                        && result["timer_deadlines"][&call.key].as_u64().is_none_or(|due| due <= unix_ms())
                 }) {
                     stamp_journal(&mut next, call, JournalValue::Ok {
                         ok: true, value: Value::Null, rev: 0, issued_rev: 0,

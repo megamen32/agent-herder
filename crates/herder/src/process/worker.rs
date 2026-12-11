@@ -575,21 +575,6 @@ fn capture_failure_stop(
     }
 }
 
-#[cfg(test)]
-mod capture_decision_tests {
-    use super::*;
-
-    #[test]
-    fn native_capture_failure_preserves_a_confirmed_stop_reason() {
-        for reason in [CompletionReason::TimedOut,CompletionReason::Cancelled,CompletionReason::LeaseLost] {
-            let result=capture_failure_stop(Some((reason,10,"stop proven".into())),20,"sync failed".into());
-            assert_eq!((result.0,result.1),(reason,10));
-            assert!(result.2.contains("sync failed"));
-        }
-        assert_eq!(capture_failure_stop(None,20,"sync failed".into()).0,CompletionReason::ObservationLost);
-    }
-}
-
 fn watch_existing(
     store: &ExecutionStore,
     mut record: ExecutionRecord,
@@ -648,5 +633,20 @@ fn watch_existing(
             return Ok(WorkerOutcome::Completed);
         }
         thread::sleep(Duration::from_millis(250));
+    }
+}
+
+#[cfg(test)]
+mod capture_decision_tests {
+    use super::*;
+
+    #[test]
+    fn native_capture_failure_preserves_a_confirmed_stop_reason() {
+        for reason in [CompletionReason::TimedOut,CompletionReason::Cancelled,CompletionReason::LeaseLost] {
+            let result=capture_failure_stop(Some((reason,10,"stop proven".into())),20,"sync failed".into());
+            assert_eq!((result.0,result.1),(reason,10));
+            assert!(result.2.contains("sync failed"));
+        }
+        assert_eq!(capture_failure_stop(None,20,"sync failed".into()).0,CompletionReason::ObservationLost);
     }
 }

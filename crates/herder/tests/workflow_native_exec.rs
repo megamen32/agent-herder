@@ -639,6 +639,36 @@ async fn workflow_native_exec_terminal_spawn_failure_retires_running_sibling() {
 }
 
 #[tokio::test]
+async fn review_native_capacity_wait_does_not_starve_a_racing_timer() {
+    let mut f = Fixture::new();
+    f.config.max_workflow_processes = 1;
+    f.config.max_owner_processes = 1;
+    let executor = f.executor();
+    let held = executor
+        .prepare("alice", "held-owner-slot", "0:exec", &json!({"argv":["/usr/bin/true"]}))
+        .unwrap();
+    let app = f.application();
+    app.start_tick();
+    let id = f.save_run(&app, "timer-with-full-capacity", r#"export default async function main() {
+        return await Promise.race([
+            exec({argv:["/usr/bin/touch","forbidden-effect"]}),
+            sleep(25).then(() => "timer")
+        ]);
+    }"#, json!({})).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(8), terminal(&app, &id)).await;
+    if outcome.is_err() {
+        app.call(&identity("alice"), catalog::Request::Workflow(catalog::Workflow::Cancel {
+            instance_ref: None, run_id: id.clone(),
+        })).await.unwrap();
+    }
+    executor.cancel("alice", "held-owner-slot", &held).unwrap();
+    let run = outcome.expect("a settled timer must progress while owner capacity stays occupied");
+    assert_eq!(run["state"], "completed", "{run}");
+    assert_eq!(run["result"], "timer");
+    assert!(!f.workspace.join("forbidden-effect").exists());
+}
+
+#[tokio::test]
 async fn workflow_native_exec_terminal_race_preserves_winner_and_retires_loser() {
     let f = Fixture::new();
     let app = f.application();

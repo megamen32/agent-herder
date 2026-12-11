@@ -236,9 +236,12 @@ intended. Legacy runs without native work retain the existing resume behavior.
 The artifact and resume entry points check the same owner, instance and current
 native policy as status and cancellation.
 
-The existing `workflow_run` contract reuses a run for the same workflow name and
-arguments. For an intentionally new operation, include a new explicit request ID
-in its arguments (for example `args.requestId`), and reuse that ID if the client
-must retry the admission request. Recovery of an uncertain existing operation
-must keep its original run identity; do not generate a fresh request ID as an
-automatic error fallback.
+The existing `workflow_run` contract reuses a run when the workflow name,
+original argument representation and original `limits.cpu_ms` are unchanged.
+Retry the same request payload, including any `args.requestId`: do not convert
+string-valued JSON arguments into an equivalent object, or change the CPU limit,
+because either change can allocate a different run and execute native effects
+again. For an intentionally new operation, include a new explicit request ID
+in its arguments. Recovery of an uncertain existing operation must keep its
+original run identity; do not generate a fresh request ID as an automatic error
+fallback.

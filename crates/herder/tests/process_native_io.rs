@@ -168,6 +168,41 @@ fn review_native_isolated_completion_waits_for_background_effect() {
 }
 
 #[test]
+fn review_native_isolated_helper_rejects_an_expired_deadline_before_the_guest_effect() {
+    use std::{io::Read, os::{fd::AsRawFd, unix::{net::UnixStream, process::CommandExt}}};
+    let f = Fixture::new();
+    let (mut reader, writer) = UnixStream::pair().unwrap();
+    reader.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let descriptor = writer.as_raw_fd();
+    // Exercise the final helper boundary without the outer worker's earlier
+    // timeout check. A delayed namespace setup must never start an expired guest.
+    let mut command = herder::process::isolation::base_command(Path::new("/usr/bin/bwrap"), false);
+    for path in ["/usr", "/bin", "/lib", "/lib64"] {
+        if Path::new(path).exists() { command.args(["--ro-bind", path, path]); }
+    }
+    command.arg("--bind").arg(f.directory.path()).arg("/work")
+        .args(["--ro-bind", env!("CARGO_BIN_EXE_herder_process_worker"), "/herder-process-launch",
+            "--chdir", "/work", "--as-pid-1", "--", "/herder-process-launch", "--isolated-child"])
+        .arg(descriptor.to_string()).arg((unix_millis().unwrap() - 1).to_string())
+        .args(["--", "/usr/bin/touch", "forbidden-effect"]);
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(writer.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = command.output().unwrap();
+    drop(command);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let mut receipt = String::new();
+    reader.read_to_string(&mut receipt).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&receipt).unwrap(), json!({"event":"deadline_expired"}));
+    assert!(!f.directory.path().join("forbidden-effect").exists());
+}
+
+#[test]
 fn review_native_hash_only_input_is_replay_only() {
     let f = Fixture::new();
     let mut request = f.request("hash-only", vec!["/usr/bin/true"], "", 64);

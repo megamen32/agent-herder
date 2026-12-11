@@ -458,3 +458,21 @@ owner-bound; and limits native wait evidence to completion metadata so it cannot
 bypass current-policy result reads. A conservative capacity index is persisted
 before new records, and retains uncertain work. The accepted mixed native/AI STOP
 test now includes a changed policy generation and a revoked fresh-launch grant.
+
+Checkpoint `13568942`: all 15 matching library review tests pass; the native
+selection passes 113 library, 31 process IO, 14 workflow, six isolation, eight
+policy and two real MCP tests (four existing opt-in/Chrome exclusions). The
+fixture retry decision also passes. The MCP run exercises Git, observed session
+counts, stable execution identity across a release-file-controlled restart,
+marker replay, generic job aliases and owned descendant cancellation.
+Evidence: `candidate-review-green2.log`.
+
+Clippy identified three mechanical issues in that checkpoint: two test modules
+preceded production items and a timer condition was nonminimal. The follow-up
+moves the test modules and simplifies the equivalent predicate, without lint
+suppression. It also adds integration checks for a timer racing an exec with a
+fully occupied owner slot, and for the isolated helper's final deadline check.
+The admission retry documentation now explicitly preserves the original CPU
+limit and the original JSON argument representation as required by the existing
+run-key contract. The full Cargo/MCP gate and refreshed independent review
+remain outstanding.
