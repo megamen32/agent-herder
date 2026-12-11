@@ -1439,10 +1439,8 @@ for line in sys.stdin:
  if m == 'initialize': result={'codexHome':os.path.realpath(os.environ['CODEX_HOME'])}
  elif m == 'thread/turns/list':
   count+=1
-  if count == 3:
-   barrier.sendall((json.dumps(r)+'\n').encode())
+  if count == 1:
    assert barrier.recv(1)==b'R'
-   sys.exit(0)
   result={'data':[], 'nextCursor':'page-'+str(count+1)}
  else: result={}
  print(json.dumps({'id':r['id'],'result':result}),flush=True)
@@ -1455,13 +1453,18 @@ for line in sys.stdin:
         let result =
             control.interrupt_exact(&interrupt_target(control, "thread-exact"), "turn-exact");
         let elapsed = started.elapsed();
-        // Release the peer before assertions, even when the outcome is wrong.
-        let observed = peer.request();
-        let released = peer.release();
-        let observed = observed.unwrap();
-        released.unwrap();
-        assert_eq!(observed["method"], "thread/turns/list");
-        assert_eq!(observed["params"]["cursor"], "page-3");
+        // A valid timeout may happen before any status page reaches the fake.
+        // Release without waiting for a particular page, then fence stdin so the
+        // request log proves that no interrupt was queued behind a late page.
+        peer.release().unwrap();
+        let fence = control
+            .state
+            .lock()
+            .unwrap()
+            .connection
+            .request("fixture/fence", json!({}), Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(fence, json!({}));
         assert!(
             matches!(result, InterruptOutcome::DefinitelyNotSent { .. }),
             "{result:?}"
@@ -1472,25 +1475,15 @@ for line in sys.stdin:
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|r| r["method"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            [
-                "initialize",
-                "thread/turns/list",
-                "thread/turns/list",
-                "thread/turns/list"
-            ]
-        );
-        assert_eq!(
-            requests[1..]
-                .iter()
-                .map(|r| r["params"]["cursor"].clone())
-                .collect::<Vec<_>>(),
-            [Value::Null, json!("page-2"), json!("page-3")]
-        );
+        assert!(requests.len() >= 2, "{requests:?}");
+        assert_eq!(requests.first().unwrap()["method"], "initialize");
+        assert_eq!(requests.last().unwrap()["method"], "fixture/fence");
+        let pages = &requests[1..requests.len() - 1];
+        assert!(pages.len() <= 1, "{requests:?}");
+        for page in pages {
+            assert_eq!(page["method"], "thread/turns/list");
+            assert_eq!(page["params"]["cursor"], Value::Null);
+        }
     }
 
     #[test]
