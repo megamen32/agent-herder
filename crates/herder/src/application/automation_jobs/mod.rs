@@ -65,6 +65,19 @@ struct Store {
     jobs: Vec<JobRecord>,
 }
 
+#[derive(Debug)]
+struct UnconfirmedPublication(io::Error);
+impl std::fmt::Display for UnconfirmedPublication {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "job publication is visible but durability is unconfirmed: {}", self.0)
+    }
+}
+impl std::error::Error for UnconfirmedPublication {}
+
+pub(crate) fn publication_unconfirmed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|source| source.is::<UnconfirmedPublication>())
+}
+
 pub struct JobRegistry {
     path: PathBuf,
     owned: Mutex<HashMap<String, File>>,
@@ -238,6 +251,15 @@ impl JobRegistry {
             .map_err(lock_error)?
             .insert(job.id.clone(), owner);
         Ok((job, true))
+    }
+
+    /// Release a continuation lease only after its task has stopped. A later
+    /// tick may then reconcile the visible journal rather than leave Running
+    /// pinned to an owner whose checkpoint write failed.
+    pub(crate) fn release_unconfirmed_claim(&self, id: &str) {
+        if let Ok(mut owned) = self.owned.lock() {
+            owned.remove(id);
+        }
     }
 
     pub fn get(&self, id: &str) -> io::Result<Option<JobRecord>> {
@@ -520,15 +542,13 @@ impl JobRegistry {
         fs::rename(temporary, &self.path)?;
         #[cfg(test)]
         if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            return Err(io::Error::other("injected directory sync failure after job publication"));
+            return Err(io::Error::other(UnconfirmedPublication(io::Error::other("injected directory sync failure"))));
         }
         // Persist the replacement directory entry as well as the file contents.
         // A saved workflow settlement must precede its guest continuation even
         // when the node, rather than only the owner process, loses power.
         #[cfg(unix)]
-        parent.sync_all().map_err(|error| io::Error::other(format!(
-            "job publication is visible but durability is unconfirmed: {error}"
-        )))?;
+        parent.sync_all().map_err(|error| io::Error::other(UnconfirmedPublication(error)))?;
         Ok(())
     }
 }
@@ -561,8 +581,9 @@ impl JobRegistry {
         };
         Some(match result {
             Ok(value) => CallToolResult::structured(value),
-            Err(_) => CallToolResult::structured_error(
-                serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
+            Err(error) => CallToolResult::structured_error(
+                serde_json::json!({"code":"job_store_unavailable",
+                    "effect": if publication_unconfirmed(&error) { "unknown" } else { "none" }}),
             ),
         })
     }
@@ -790,6 +811,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn review_stop_post_rename_sync_failure_reports_unknown_effect() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry = JobRegistry::open(directory.path().join("jobs.json")).unwrap();
+        let job = registry.start("workflow", "stop-publication-failure", None).unwrap();
+        registry.fail_next_directory_sync();
+        let error = registry.cancel(&job.id).unwrap_err();
+        assert!(publication_unconfirmed(&error));
+        assert_eq!(registry.get(&job.id).unwrap().unwrap().state, JobState::Cancelling);
+    }
+
     #[test]
     fn native_job_publication_opens_directory_before_rename() {
         use std::os::unix::fs::PermissionsExt;

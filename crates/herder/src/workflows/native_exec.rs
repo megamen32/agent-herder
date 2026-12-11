@@ -998,7 +998,32 @@ impl super::WorkflowApplication {
                 metadata["journal"] = result["journal"].clone();
             });
         }
-        (answered || queued) && self.resume_after_exec(id, source)
+        // An exhausted native slot must not prevent an independent ask()
+        // sibling from being admitted through its own model-slot scheduler.
+        // Once the ask has a durable dispatch, normal queued-exec replay may
+        // resume on the next tick.
+        let unstarted_ask = queued && calls.iter().any(|call| {
+            call.kind == "agent.ask"
+                && self.jobs.get(id).ok().flatten().and_then(|job| job.result)
+                    .is_some_and(|result| result["dispatch"][&call.key].is_null())
+        });
+        (answered || queued && !unstarted_ask) && self.resume_after_exec(id, source)
+    }
+
+    pub(super) fn validate_resume_outputs(&self, job: &super::JobRecord) -> Result<(), &'static str> {
+        let descriptors = exec_descriptors(job);
+        if descriptors.is_empty() { return Ok(()); }
+        let executor = self.native_exec.as_ref().ok_or("exec_not_authorized")?;
+        for descriptor in descriptors {
+            let snapshot = executor.store.status(&descriptor.execution_id)
+                .map_err(|_| "exec_reconcile_required")?;
+            if snapshot.record.receipt.is_some()
+                && executor.store.read_output(&descriptor.execution_id).is_err()
+            {
+                return Err("exec_reconcile_required");
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn exec_status(&self, job: &super::JobRecord) -> Vec<Value> {

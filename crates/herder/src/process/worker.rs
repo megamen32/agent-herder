@@ -482,8 +482,9 @@ fn supervise_command(
                     Ok(super::native_spawn::Result::TimedOut) if stop.is_none() => {
                         stop = Some((CompletionReason::TimedOut, now, "absolute deadline reached before isolated command spawn".into()));
                     }
-                    Ok(super::native_spawn::Result::Completed(status)) => {
+                    Ok(super::native_spawn::Result::Completed(status, child_failed)) => {
                         record.root_exit = Some(status);
+                        descendant_failure |= child_failed;
                     }
                     Ok(super::native_spawn::Result::SpawnFailed(errno)) if stop.is_none() => {
                         let detail = errno.map_or_else(

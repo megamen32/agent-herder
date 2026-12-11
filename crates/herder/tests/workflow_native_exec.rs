@@ -562,12 +562,20 @@ async fn workflow_native_exec_mixed_sleep_branch_replays_without_false_conflict(
 
 async fn assert_native_tree_retired(f: &Fixture, run: &Value) {
     let store = ExecutionStore::from_existing_root(&f.runtime.execution_root).unwrap();
-    let ids: Vec<_> = run["executions"]
-        .as_array()
+    // Discover the actual execution artifacts independently of the terminal
+    // workflow response. An accidentally empty dispatch must fail the test,
+    // not silently make the ownership assertion vacuously true.
+    let ids: Vec<String> = fs::read_dir(&f.runtime.execution_root)
         .unwrap()
-        .iter()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("exec-"))
+        .collect();
+    assert!(!ids.is_empty(), "expected an admitted native sibling");
+    let reported: Vec<_> = run["executions"].as_array().unwrap().iter()
         .map(|status| status["executionId"].as_str().unwrap().to_owned())
         .collect();
+    assert!(ids.iter().all(|id| reported.contains(id)),
+        "terminal workflow omitted an execution persisted in the process store: {ids:?}; {run}");
     let unfinished: Vec<_> = ids
         .iter()
         .filter(|id| {
@@ -636,6 +644,32 @@ async fn workflow_native_exec_terminal_invalid_arguments_retires_prepared_siblin
 #[tokio::test]
 async fn workflow_native_exec_terminal_spawn_failure_retires_running_sibling() {
     terminal_failure_retires_sibling(r#"(async () => { await exec({argv:["/bin/sh","-c","while [ ! -f running-sibling.ready ]; do /bin/sleep 0.02; done"]}); return await exec({argv:["/missing-native-test-program"]}); })()"#).await;
+}
+
+#[tokio::test]
+async fn review_resume_refuses_a_missing_completed_process_output() {
+    let f = Fixture::new();
+    let app = f.application();
+    app.start_tick();
+    let source = r#"export default async function main() {
+        await exec({argv:["/usr/bin/printf","recover-me"]});
+        throw new Error("later-workflow-failure");
+    }"#;
+    let id = f.save_run(&app, "native-missing-output", source, json!({})).await;
+    let run = terminal(&app, &id).await;
+    assert_eq!(run["state"], "failed", "{run}");
+    let execution_id = run["executions"][0]["executionId"].as_str().unwrap();
+    let stdout = f.runtime.execution_root.join(execution_id).join("stdout.log");
+    assert_eq!(fs::read(&stdout).unwrap(), b"recover-me");
+    fs::remove_file(stdout).unwrap();
+    let resume = app.call(&identity("alice"),
+        catalog::Request::Workflow(catalog::Workflow::Resume {
+            instance_ref: None, run_id: id.clone(), source: None, rerun: vec![],
+        })).await.unwrap();
+    assert_eq!(resume.is_error, Some(true), "{resume:?}");
+    assert_eq!(resume.structured_content.unwrap()["code"], "exec_reconcile_required");
+    assert_eq!(status(&app, &id).await["state"], "failed",
+        "resume must not be accepted before verifying its saved output");
 }
 
 #[tokio::test]

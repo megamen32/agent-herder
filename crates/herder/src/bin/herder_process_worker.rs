@@ -12,6 +12,19 @@ fn main() {
         let result = match (descriptor, deadline, separator.as_deref()) {
             (Some(descriptor), Some(deadline), Some(value)) if descriptor >= 3 && value == "--" => {
                 use std::os::fd::FromRawFd;
+                // from_raw_fd requires an open descriptor. Validate both the
+                // raw handle and its socket type before transferring ownership.
+                let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+                if flags < 0 {
+                    std::process::exit(1);
+                }
+                let mut socket_type: libc::c_int = 0;
+                let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                if unsafe { libc::getsockopt(descriptor, libc::SOL_SOCKET, libc::SO_TYPE,
+                    (&mut socket_type as *mut libc::c_int).cast(), &mut length) } != 0
+                    || socket_type != libc::SOCK_STREAM {
+                    std::process::exit(1);
+                }
                 // This internal entry point owns the inherited descriptor;
                 // there is no second Rust owner in the freshly exec'd process.
                 let descriptor = unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor) };

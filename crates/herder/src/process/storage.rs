@@ -818,7 +818,16 @@ impl ExecutionStore {
                 // Preserve launch admission and a terminal receipt under the
                 // same lock; do not make an ambiguous attempt replayable.
                 if !use_systemd && !remote && record.receipt.is_none() {
-                    let mut record = record;
+                    // A previous supervisor may have spawned successfully and
+                    // acquired worker.lock after our original Prepared snapshot.
+                    // Never publish a tree-complete LaunchFailed over that worker.
+                    let Some(_worker_gate) = lock(&dir.join("worker.lock"), false)? else {
+                        return Err(error);
+                    };
+                    let mut record = self.load_record(execution_ref)?;
+                    if record.state != ExecutionState::Prepared || record.receipt.is_some() {
+                        return Err(error);
+                    }
                     let receipt = CompletionReceipt {
                         execution_ref: execution_ref.into(), node_ref: self.node_ref.clone(),
                         reason: CompletionReason::LaunchFailed, started_at_unix_ms: None,

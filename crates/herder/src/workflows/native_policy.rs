@@ -129,6 +129,9 @@ fn invalid_cwd() -> ExecError {
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, ExecError> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(invalid_cwd());
+    }
     let observed = fs::canonicalize(path).ok().map(|resolved| {
         let is_directory = resolved.is_dir();
         (resolved, is_directory)
@@ -307,7 +310,10 @@ impl NativeExecPolicy {
         config.default_cwd = canonical(&config.default_cwd)?;
         let read_only = match &config.isolation {
             NativeIsolation::TrustedUser => Vec::new(),
-            NativeIsolation::Bubblewrap { read_only, .. } => read_only.iter().map(|path| configured_root(path)).collect::<Result<_, _>>()?,
+            NativeIsolation::Bubblewrap { read_only, .. } => {
+                if read_only.len() > 32 { return Err(invalid()); }
+                read_only.iter().map(|path| configured_root(path)).collect::<Result<_, _>>()?
+            },
         };
         let system_roots: Vec<_> = ["/usr", "/bin", "/lib", "/lib64"].iter()
             .filter_map(|path| fs::canonicalize(path).ok()).collect();
@@ -376,16 +382,14 @@ impl NativeExecPolicy {
         options: &ExecOptions,
     ) -> Result<ValidatedExec, ExecError> {
         self.authorize_identity(identity)?;
+        validate_options(&self.config, options)?;
         let cwd = canonical(options.cwd.as_deref().map(Path::new).unwrap_or(&self.config.default_cwd));
         plan_execution(&self.config, options, cwd, self.isolation.as_ref(), &self.generation)
     }
 }
 
 // All policy decisions below consume observations supplied by the adapter.
-fn plan_execution(
-    config: &NativeExecConfig, options: &ExecOptions,
-    cwd_observation: Result<PathBuf, ExecError>, isolation: Option<&ProcessIsolation>, generation: &str,
-) -> Result<ValidatedExec, ExecError> {
+fn validate_options(config: &NativeExecConfig, options: &ExecOptions) -> Result<(), ExecError> {
         let timeout = options.timeout_ms.unwrap_or(config.default_timeout_ms);
         let output = options
             .max_output_bytes
@@ -407,6 +411,16 @@ fn plan_execution(
         {
             return Err(invalid());
         }
+        Ok(())
+}
+
+fn plan_execution(
+    config: &NativeExecConfig, options: &ExecOptions,
+    cwd_observation: Result<PathBuf, ExecError>, isolation: Option<&ProcessIsolation>, generation: &str,
+) -> Result<ValidatedExec, ExecError> {
+        validate_options(config, options)?;
+        let timeout = options.timeout_ms.unwrap_or(config.default_timeout_ms);
+        let output = options.max_output_bytes.unwrap_or(config.max_output_bytes);
         let cwd = cwd_observation?;
         if !config.allowed_cwds.iter().any(|r| cwd.starts_with(r)) {
             return Err(invalid_cwd());

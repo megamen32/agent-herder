@@ -2714,6 +2714,9 @@ impl WorkflowApplication {
             }
         };
         let kept = native_resume_journal(&old, native_exec::has_exec_work(&job), source_changed, rerun)?;
+        // A confirmed process receipt with missing result files is not a
+        // replayable completion. Refuse resume before reopening this run.
+        self.validate_resume_outputs(&job)?;
         let dropped: Vec<String> = old
             .keys()
             .filter(|key| !kept.contains_key(*key))
@@ -3039,10 +3042,14 @@ impl WorkflowApplication {
             // capacity. Commit it before the admission-only replay can occur.
             if result["due_at"].as_u64().is_some_and(|due| due <= unix_ms()) {
                 let mut next = journal;
-                for call in pending.iter().filter(|call| {
+                let mut due_calls: Vec<_> = pending.iter().filter(|call| {
                     (call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer"))
                         && result["timer_deadlines"][&call.key].as_u64().is_none_or(|due| due <= unix_ms())
-                }) {
+                }).collect();
+                // If multiple timers expire between ticks, settle the earliest
+                // deadline first rather than arbitrarily picking source order.
+                due_calls.sort_by_key(|call| result["timer_deadlines"][&call.key].as_u64().unwrap_or(u64::MAX));
+                for call in due_calls {
                     stamp_journal(&mut next, call, JournalValue::Ok {
                         ok: true, value: Value::Null, rev: 0, issued_rev: 0,
                     });
@@ -4404,6 +4411,26 @@ impl WorkflowApplication {
                                     self.cancel(&id);
                                     return;
                                 }
+                                // The external effect can happen before a reply is
+                                // durable. Commit an intent first; after an owner
+                                // crash, an unconfirmed call must NOT be replayed.
+                                stamp_journal(&mut journal, call, JournalValue::Err {
+                                    ok: false,
+                                    error: "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt".into(),
+                                    rev: 0,
+                                    issued_rev: 0,
+                                });
+                                if stable_exec_order { sequence_journal(&mut journal); }
+                                let (intent, metadata) = self.snapshot(
+                                    &id, &source, &journal, &events, &args,
+                                    Some((&pending, due_at)), completion_cursor,
+                                );
+                                if !self.record(&id, JobState::Running, None, Some(intent), metadata) {
+                                    // Guest execution has not started: allow the
+                                    // ordinary tick to recover the claim.
+                                    self.jobs.release_unconfirmed_claim(&id);
+                                    return;
+                                }
                                 let outcome = self.execute_immediate(call).await;
                                 let value = match outcome {
                                     Ok(value) => JournalValue::Ok {
@@ -4443,8 +4470,25 @@ impl WorkflowApplication {
                                 Some((&pending, due_at)),
                                 completion_cursor,
                             );
-                            if !self.record(&id, JobState::Running, None, Some(result), metadata) {
-                                return;
+                            // The reply is held in memory and MUST NOT be
+                            // obtained by calling the external tool a second
+                            // time. Keep retrying this identical checkpoint
+                            // if persistence is temporarily unavailable.
+                            let mut retries = 0;
+                            while !self.record(&id, JobState::Running, None, Some(result.clone()), metadata.clone()) {
+                                if self.is_cancelling(&id) { return; }
+                                if self.jobs.get(&id).is_ok_and(|job| job.is_some_and(|job| job.state != JobState::Running)) {
+                                    return;
+                                }
+                                retries += 1;
+                                if retries >= 50 {
+                                    // The pre-effect intent is durable. A later
+                                    // tick may replay either this answer or an
+                                    // unconfirmed receipt, never the external call.
+                                    self.jobs.release_unconfirmed_claim(&id);
+                                    return;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                             }
                         }
                     }
@@ -7037,12 +7081,17 @@ impl ApplicationPort for WorkflowApplication {
                 },
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     if let Err(error) = self.authorize_run_access(identity, &run_id) { return Some(error); }
-                    let job = self.jobs.cancel(&run_id).ok().flatten();
-                    if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
-                        self.abort(&run_id);
+                    match self.jobs.cancel(&run_id) {
+                        Ok(Some(job)) => {
+                            if job.state == JobState::Cancelling { self.abort(&run_id); }
+                            Some(CallToolResult::structured(json!({"run":job})))
+                        }
+                        Ok(None) => Some(Self::error("workflow_run_not_found")),
+                        Err(error) => Some(CallToolResult::structured_error(json!({
+                            "code":"workflow_store_unavailable",
+                            "effect":if crate::application::automation_jobs::publication_unconfirmed(&error) { "unknown" } else { "none" }
+                        }))),
                     }
-                    job.map(|job| CallToolResult::structured(json!({"run": job})))
-                        .or(Some(Self::error("workflow_run_not_found")))
                 },
                 catalog::Request::Workflow(catalog::Workflow::Trigger { event, .. }) => {
                     match self.trigger_event(&event) {
@@ -14821,6 +14870,48 @@ mod tests {
             instance_ref: None, run_id: "missing".into(),
         })).await.unwrap();
         assert_eq!(response.structured_content.unwrap()["code"], "workflow_store_unavailable");
+    }
+
+    struct ReviewPostCallCheckpoint {
+        jobs: Arc<JobRegistry>,
+        calls: Arc<AtomicUsize>,
+    }
+    impl WorkflowCallback for ReviewPostCallCheckpoint {
+        fn send(&self, _: &str, _: &str, _: &str) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.jobs.fail_next_directory_sync();
+            Ok(json!({"ok":true}))
+        }
+    }
+
+    #[tokio::test]
+    async fn review_external_effect_is_not_repeated_when_result_checkpoint_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = WorkflowApplication::open(&temp.path().join("review.db")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback = Arc::new(ReviewPostCallCheckpoint {
+            jobs: base.jobs.clone(),
+            calls: calls.clone(),
+        });
+        let deliver = Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+        let app = Arc::new(base.with_host(WorkflowHost {
+            identity: principal(),
+            create: deliver.clone(),
+            create_resolver: None,
+            deliver,
+            mcp: None,
+            callback: Some(callback),
+            reader: Arc::new(NoCompletion),
+            instance_ref: "test-instance".into(),
+            cwd: temp.path().to_string_lossy().into_owned(),
+            reads: OnceLock::new(),
+        }));
+        let source = "async function main() { await callback('session','once'); return 'done'; }";
+        let job = app.start_run("checkpoint-after-external".into(), source.into(), Value::Null).unwrap();
+        let result = terminal_with_ticks(&app, &job.id).await;
+        assert_eq!(result.state, JobState::Completed, "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1,
+            "a publication fault after an external effect must not resend it");
     }
 
     #[tokio::test]

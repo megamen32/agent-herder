@@ -28,13 +28,15 @@ enum Message {
     Completed {
         exit_code: Option<i32>,
         signal: Option<i32>,
+        #[serde(default)]
+        descendant_failure: bool,
     },
 }
 
 pub(crate) enum Result {
     TimedOut,
     SpawnFailed(Option<i32>),
-    Completed(ProcessExit),
+    Completed(ProcessExit, bool),
 }
 
 /// No guest output passes through this channel. Only the trusted helper owns
@@ -122,13 +124,13 @@ impl Observation {
                 Result::SpawnFailed(errno)
             }
             Some(Message::Spawned) => match messages.next().transpose() {
-                Ok(Some(Message::Completed { exit_code, signal }))
+                Ok(Some(Message::Completed { exit_code, signal, descendant_failure }))
                     if matches!(
                         (exit_code, signal),
                         (Some(0..=255), None) | (None, Some(1..=127))
                     ) =>
                 {
-                    Result::Completed(ProcessExit { exit_code, signal })
+                    Result::Completed(ProcessExit { exit_code, signal }, descendant_failure)
                 }
                 _ => return Err(invalid("isolated command outcome requires reconciliation")),
             },
@@ -223,10 +225,14 @@ pub fn run(status_fd: OwnedFd, argv: Vec<OsString>, deadline_unix_ms: Option<u64
     // Namespace PID 1 adopts every orphan. Exiting after only the root wait
     // would cause the kernel to kill a successful command's background work.
     // The existing outer supervisor still owns cancellation and the deadline.
+    let mut descendant_failure = false;
     loop {
         let mut child_status = 0;
         let waited = unsafe { libc::waitpid(-1, &mut child_status, 0) };
-        if waited > 0 { continue; }
+        if waited > 0 {
+            descendant_failure |= !(libc::WIFEXITED(child_status) && libc::WEXITSTATUS(child_status) == 0);
+            continue;
+        }
         let error = io::Error::last_os_error();
         match error.raw_os_error() {
             Some(libc::ECHILD) => break,
@@ -239,6 +245,7 @@ pub fn run(status_fd: OwnedFd, argv: Vec<OsString>, deadline_unix_ms: Option<u64
         Message::Completed {
             exit_code: result.code(),
             signal: result.signal(),
+            descendant_failure,
         },
     )
 }

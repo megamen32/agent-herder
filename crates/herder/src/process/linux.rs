@@ -136,7 +136,10 @@ fn children_from_proc_scan(pid: u32) -> io::Result<Vec<u32>> {
         match proc_stat(child) {
             Ok(stat) if stat.parent_pid == pid => children.push(child),
             Ok(_) => (),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            // Unknown candidate processes are not proof of our tree's state.
+            // Permission-denied candidates may belong to another UID under hidepid.
+            // The owned subreaper's ECHILD remains the final tree-empty proof.
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => (),
             Err(error) => return Err(error),
         }
     }

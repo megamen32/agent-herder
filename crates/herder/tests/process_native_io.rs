@@ -7,6 +7,7 @@ use herder::process::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -20,6 +21,8 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let directory = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let store =
             ExecutionStore::open(directory.path().join("executions"), "native-io-test").unwrap();
         Self { directory, store }
@@ -57,6 +60,7 @@ impl Fixture {
     fn isolated_request(&self, key: &str, argv: Vec<&str>) -> StartRequest {
         let workspace = self.directory.path().join(key);
         fs::create_dir(&workspace).unwrap();
+        fs::set_permissions(&workspace, fs::Permissions::from_mode(0o700)).unwrap();
         let bubblewrap = self.directory.path().join(format!("{key}-bwrap"));
         fs::copy("/usr/bin/bwrap", &bubblewrap).unwrap();
         let mut request = self.request(key, argv, "", 65536);

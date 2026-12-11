@@ -111,7 +111,8 @@ pub fn available(isolation: &ProcessIsolation) -> io::Result<()> {
     command.arg("--bind-fd").arg(read_write.as_raw_fd().to_string()).arg("/herder-probe-rw");
     let arguments = private_arguments(&BTreeMap::new())?;
     command.arg("--args").arg(arguments.as_raw_fd().to_string());
-    inherit_files(&mut command, vec![read_only, read_write, arguments]);
+    let arguments_fd = arguments.as_raw_fd();
+    inherit_files(&mut command, vec![read_only, read_write, arguments], arguments_fd);
     // bubblewrap's json-status protocol emits exit-code only after its exec
     // barrier succeeds. Exercise that capability, not a version string or the
     // launcher's exit status alone. Real commands use the worker helper below
@@ -290,7 +291,8 @@ fn command_inner(
     }
     command.arg("--chdir").arg(cwd).arg("--clearenv");
     let arguments = private_arguments(env)?;
-    command.arg("--args").arg(arguments.as_raw_fd().to_string());
+    let arguments_fd = arguments.as_raw_fd();
+    command.arg("--args").arg(arguments_fd.to_string());
     pins.push(arguments);
     if let Some((helper, status_fd, deadline)) = helper {
         let file = pin_mount(helper)?;
@@ -314,7 +316,7 @@ fn command_inner(
     }
     // The fd list is prepared before fork; the pre-exec hook only performs
     // async-signal-safe syscalls. bwrap consumes/ closes the inherited mount fds.
-    inherit_files(&mut command, pins);
+    inherit_files(&mut command, pins, arguments_fd);
     Ok(command)
 }
 
@@ -342,11 +344,23 @@ fn private_arguments(env: &BTreeMap<String, String>) -> io::Result<File> {
     Ok(file)
 }
 
-fn inherit_files(command: &mut Command, pins: Vec<File>) {
+fn inherit_files(command: &mut Command, pins: Vec<File>, arguments_fd: RawFd) {
     let fds: Vec<RawFd> = pins.iter().map(AsRawFd::as_raw_fd).collect();
+    // A second spawn of the same Command must not reuse bwrap's consumed
+    // memfd offset. Opening proc/self/fd creates a distinct file description
+    // for every child; no private environment value enters process argv.
+    let reopens = std::ffi::CString::new(format!("/proc/self/fd/{arguments_fd}")).expect("fd path");
     unsafe {
         command.pre_exec(move || {
             let _keep_alive = &pins;
+            let fresh = libc::open(reopens.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fresh < 0 { return Err(io::Error::last_os_error()); }
+            if libc::dup2(fresh, arguments_fd) < 0 {
+                let error = io::Error::last_os_error();
+                libc::close(fresh);
+                return Err(error);
+            }
+            libc::close(fresh);
             for fd in &fds {
                 if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
