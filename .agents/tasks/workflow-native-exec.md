@@ -17,8 +17,8 @@ excluded. Existing `ask`, `mcp`, `git`, `herder` and `wait` contracts must remai
 - Branch: `feat/workflow-native-exec`.
 - Worktree name: `workflow-native-exec`, an isolated development checkout.
 - Original base: `b87cd5547c5b5d31ce6cb26bdd494774a9e4b677`.
-- Integrated current base: `951eca507d0a6eafcba4779e795eb087cdec48ac`.
-- Latest checked main: `bd4093c1b68eb8a40fcbb12291088927e407adfb` (new named steps, resume, reports and artifacts; integration is pending).
+- Integrated current base: `bd4093c1b68eb8a40fcbb12291088927e407adfb`.
+- Latest checked main: `bd4093c1b68eb8a40fcbb12291088927e407adfb` (named steps, resume, reports and artifacts are integrated).
 - Coordinator: ChatGPT; policy, composition, integration, acceptance and publication.
 - Runtime and workflow contributors completed their separate code assignments.
 - Independent security/durability and integration reviews of the main implementation are complete; the last authorization follow-ups still need final review.
@@ -318,3 +318,32 @@ order. Artifact/resume now apply current owner/instance/native-policy checks.
 The existing revocation fixture covers these new entry points, and the real MCP
 restart/marker acceptance now uses scoped exec within a named step. GREEN and
 full acceptance are still required on the published fix.
+
+## Revisioned integration GREEN and remaining recovery regression
+
+Checkpoint `2cd7e06993223d1d757c4c36825406fd475698a6` passes all 173 workflow
+module tests, 11 workflow-native integration tests and both normal MCP acceptance
+tests (two explicit acceptance/benchmark entry points are not selected here).
+Warnings-denied all-target clippy, Herder/HTTP binary builds and HTTP library
+tests pass. Log: `candidate-main-integration-green.log`.
+GitHub Actions also passes release/core tests and Linux/macOS routing. The
+separate fake-model Codex recovery job retains its known baseline failure:
+https://github.com/megamen32/agent-herder/actions/runs/48719502072.
+
+A Node comparison of the actual prelude against upstream demonstrated a legacy
+microtask-order regression introduced by ordered named-step replay. The order of
+the two following MCP calls was reversed. The correction applies ordered replay
+only to sequenced native journals; the Node probe now matches upstream. A Rust
+regression and a real MCP same-source resume/artifact marker check are added;
+their supported-host GREEN is pending at this checkpoint.
+
+The remaining OpenCode discovery test also fails when run alone with a private,
+empty HOME. Network tracing proves no session-list request is sent. File/lock
+tracing shows the first activated recovery scan loses the authority gate with
+EAGAIN, then consumes the full 30-second scan interval despite never scanning.
+The existing fixture's 12-second deadline exposes this production scheduling
+race. No timeout or assertion is being relaxed. The page-interval decision is
+first extracted unchanged and characterized; a new pure regression expects a
+busy gate to retry on the next ordinary driver tick. This is a deliberate RED
+checkpoint before changing that decision. Traces contain only isolated fixture
+processes; no production profile or service was inspected or modified.

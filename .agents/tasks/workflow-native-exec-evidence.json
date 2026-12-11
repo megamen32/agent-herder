@@ -1,7 +1,7 @@
 {
-  "version": 4,
+  "version": 5,
   "branch": "feat/workflow-native-exec",
-  "base": "951eca507d0a6eafcba4779e795eb087cdec48ac",
+  "base": "bd4093c1b68eb8a40fcbb12291088927e407adfb",
   "validationScope": "Isolated Linux development fixtures; no production deployment.",
   "tdd": {
     "nativeRuntime": "RED before implementation, GREEN after fixes",
@@ -337,5 +337,35 @@
   "latestLocallyValidatedWorkflowBlob": "812c4a808572ac6693c0e6a3ab03c99666689302",
   "latestCheckedMain": "f493e06fc411c6792bf919c23cb8681b9e7b0808",
   "latestLocallyValidatedWorkerBlob": "cd15aab12a2cb9372b6aacae194ff357e817eb1b",
-  "latestMainObserved": "bd4093c1b68eb8a40fcbb12291088927e407adfb"
+  "latestMainObserved": "bd4093c1b68eb8a40fcbb12291088927e407adfb",
+  "revisionedIntegration": {
+    "commit": "2cd7e06993223d1d757c4c36825406fd475698a6",
+    "log": "candidate-main-integration-green.log",
+    "workflowTests": 173,
+    "nativeWorkflowTests": 11,
+    "normalMcpTests": 2,
+    "clippyExitCode": 0,
+    "herderBinsExitCode": 0,
+    "httpBinsExitCode": 0,
+    "httpTestsExitCode": 0,
+    "ci": "https://github.com/megamen32/agent-herder/actions/runs/48719502072",
+    "ciRecoveryStand": "baseline failure; overall CI is not green"
+  },
+  "remainingRecoveryRegression": {
+    "test": "native_opencode_owner_discovers_and_recovers_an_unregistered_session_once",
+    "reproducedIsolatedHome": true,
+    "networkTrace": "candidate-opencode-network.trace",
+    "fileTrace": "candidate-opencode-files.trace",
+    "observation": "first activated scan gets gate EAGAIN and consumes 30-second cooldown without listing",
+    "pureDecisionRedPending": true
+  },
+  "legacyNamedStepOrder": {
+    "red": "actual prelude reversed legacy MCP step keys compared to main",
+    "nodeGreen": true,
+    "rustGreenPending": true
+  },
+  "sameSourceResumeMarker": {
+    "realMcpTestAdded": true,
+    "greenPending": true
+  }
 }

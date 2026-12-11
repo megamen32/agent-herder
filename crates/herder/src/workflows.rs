@@ -7193,7 +7193,10 @@ const __step = async (parentCall, name, options, fn) => {
   scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;
   scopedCall.__stepKey = stepKey;
   const replay = JSON.parse(__lookup(stepKey));
-  if (replay.done) return parentCall("step", {}, stepKey);
+  if (replay.done) {
+    if (replay.ordered) return parentCall("step", {}, stepKey);
+    return replay.ok === false ? Promise.reject(replay.error) : replay.value;
+  }
   const value = await fn(makeFacade(scopedCall));
   return scopedCall("step", { value }, stepKey).then(() => value);
 };
@@ -7588,6 +7591,22 @@ mod tests {
         };
         assert_eq!(pending.iter().map(|call| (call.key.as_str(), call.args["argv"][0].as_str())).collect::<Vec<_>>(),
                    [("0:exec", Some("fast")), ("1:exec", Some("slow"))]);
+    }
+
+    #[test]
+    fn native_main_integration_preserves_legacy_named_step_microtask_order() {
+        let source = r#"async function main() {
+            return await Promise.all([
+                (async () => { await step("saved", async s => s.log("never")); return mcp("from-step", "read", {}); })(),
+                (async () => { await Promise.resolve(); return mcp("microtask", "read", {}); })()
+            ]);
+        }"#;
+        let journal = Journal::from([("step:saved#1@-".into(), revised_ok(Value::Null, 1, 0))]);
+        let StepResult::Suspended(pending) = run_step(source, &journal, &Value::Null) else {
+            panic!("legacy continuations remain suspended at their original MCP keys");
+        };
+        assert_eq!(pending.iter().map(|call| (call.key.as_str(), call.args["target"].as_str())).collect::<Vec<_>>(),
+                   [("0:mcp", Some("from-step")), ("1:mcp", Some("microtask"))]);
     }
 
     #[test]

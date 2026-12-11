@@ -349,6 +349,23 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
     );
     f.assert_no_sessions();
 
+    client.save("native-resume-marker", r#"export default async function main(args: { work: string }) {
+      const result = await exec({argv:["/bin/sh","-c","printf 'resume-once\\n' >> resume-marker.txt"],cwd:args.work});
+      await artifact("receipt", {executionId:result.executionId,exitCode:result.exitCode}, {title:"Native receipt",kind:"json"});
+      throw new Error("synthetic failure after native completion");
+    }"#);
+    let resume_id = client.run("native-resume-marker", json!({"work":f.work}));
+    let failed = client.until(&resume_id, |value| value["state"] == "failed");
+    let receipt = client.call("workflow_artifact", json!({"run_id":resume_id,"id":"receipt"}));
+    assert_eq!(failed["executions"].as_array().unwrap().len(), 1);
+    let original_execution = failed["executions"][0]["executionId"].clone();
+    assert!(receipt["artifact"]["content"].as_str().unwrap().contains(original_execution.as_str().unwrap()));
+    assert_eq!(client.call("workflow_resume", json!({"run_id":resume_id,"source":"same"}))["run_id"], resume_id);
+    let repeated = client.until(&resume_id, |value| value["state"] == "failed");
+    assert_eq!(repeated["executions"][0]["executionId"], original_execution);
+    assert_eq!(fs::read_to_string(f.work.join("resume-marker.txt")).unwrap(), "resume-once\n");
+    f.assert_no_sessions();
+
     client.save("native-cancel",r#"export default async function main(args: { work: string }) {
        return await exec({argv:["/bin/sh","-c","setsid /bin/sleep 20 & /bin/sleep 20"],cwd:args.work,timeoutMs:10000});
     }"#);

@@ -47,6 +47,11 @@ const PAGE_SIZE: u32 = 32;
 const MAX_STARTS_PER_TICK: u32 = 8;
 const RETAIN_UNTIL: &str = "9999-12-31T23:59:59Z";
 
+// The driver supplies the page observation; the policy itself has no I/O.
+fn scan_interval_after_page(_error: Option<&GateError>) -> Duration {
+    SCAN_INTERVAL
+}
+
 fn now_ms() -> Option<u64> {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -871,8 +876,11 @@ impl AutomationTick for SessionRecovery {
                 let wide = handoff.is_some_and(|h| h.instance_wide || h.scans_workspaces());
                 // A settled or archived thread can disappear from listing while its
                 // previous admission still needs receipt reconciliation.
-                let Ok(sessions) = authority.session_page(&principal, instance, &scan.after, wide)
-                else {
+                let sessions = authority.session_page(&principal, instance, &scan.after, wide);
+                if scan_interval_after_page(sessions.as_ref().err()).is_zero() {
+                    scan.last_tick = None;
+                }
+                let Ok(sessions) = sessions else {
                     return;
                 };
                 let mut starts = 0;
@@ -1188,6 +1196,18 @@ mod tests {
         fs,
         os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     };
+
+    #[test]
+    fn scan_interval_preserves_completed_and_failed_page_cooldowns() {
+        for error in [None, Some(GateError::Unavailable), Some(GateError::Store)] {
+            assert_eq!(scan_interval_after_page(error.as_ref()), SCAN_INTERVAL);
+        }
+    }
+
+    #[test]
+    fn scan_interval_retries_gate_contention_on_next_driver_tick() {
+        assert_eq!(scan_interval_after_page(Some(&GateError::Busy)), Duration::ZERO);
+    }
 
     pub(super) struct TestState(pub(super) PathBuf);
 
