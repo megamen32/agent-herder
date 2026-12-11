@@ -47,7 +47,11 @@ impl ProcessResourceApplication {
         }
     }
 
-    fn snapshot(&self, descriptor: ResourceDescriptor) -> io::Result<Value> {
+    fn snapshot(
+        &self,
+        descriptor: ResourceDescriptor,
+        now: impl FnOnce() -> Result<u128, ()>,
+    ) -> io::Result<Value> {
         let authority = &self.config.resources;
         let resource_ref = descriptor.resource_ref();
         let owner = claim::read_current(authority, resource_ref, Authorization::Authorized)?;
@@ -81,11 +85,12 @@ impl ProcessResourceApplication {
         let (dir, _) =
             authority.read_local_resource_marker(resource_ref, Authorization::Authorized)?;
         let declarations = (|| {
-            let now = claim::now_seconds()?;
+            let now_ms = now().map_err(|_| io::Error::other("system clock unavailable"))?;
             self.read_declarations(&dir, resource_ref)?
                 .into_iter()
                 .map(|record| {
-                    let expired = claim::parse_expiry_seconds(&record.expires_at)? <= now;
+                    let expired =
+                        declaration_expiry(&record.expires_at, now_ms)? == ExpiryDecision::Expired;
                     Ok(json!({"declaration":record,"expired":expired,"advisory":true}))
                 })
                 .collect::<io::Result<Vec<_>>>()
@@ -109,6 +114,7 @@ impl ProcessResourceApplication {
         principal: &PrincipalId,
         resource_ref: &ResourceRef,
         operation: Declaration,
+        now: impl FnOnce() -> Result<u128, ()>,
     ) -> io::Result<Value> {
         let authority = &self.config.resources;
         registry::get(authority, resource_ref, Authorization::Authorized)?;
@@ -124,7 +130,12 @@ impl ProcessResourceApplication {
                 || [worktree.as_str(), scope.as_str(), purpose.as_str()]
                     .iter()
                     .any(|v| v.is_empty() || v.len() > 4096)
-                || claim::parse_expiry_seconds(expires_at)? <= claim::now_seconds()?)
+                || {
+                    claim::parse_expiry_seconds(expires_at)?;
+                    let now_ms = now().map_err(|_| io::Error::other("system clock unavailable"))?;
+                    let expiry = declaration_expiry(expires_at, now_ms)?;
+                    expiry == ExpiryDecision::Expired
+                })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -283,9 +294,16 @@ impl ApplicationPort for ProcessResourceApplication {
                 return None;
             }
             use super::lease_queue::{self, Operation};
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default();
+            let observed_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let now = observed_now.as_ref().copied().unwrap_or_default();
+            // Declarations preserve clock errors; queue operations keep their
+            // existing epoch fallback.
+            let declaration_now = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|instant| instant.as_millis())
+                    .map_err(|_| ())
+            };
             let queue_op = match &request {
                 Resource::Acquire {
                     resource_ref,
@@ -355,7 +373,7 @@ impl ApplicationPort for ProcessResourceApplication {
                     resources.truncate(PAGE_SIZE);
                     let resources = resources
                         .into_iter()
-                        .map(|d| self.snapshot(d))
+                        .map(|d| self.snapshot(d, declaration_now))
                         .collect::<io::Result<Vec<_>>>()?;
                     Ok(json!({"resources":resources,"next_cursor":next_cursor}))
                 })(),
@@ -364,11 +382,11 @@ impl ApplicationPort for ProcessResourceApplication {
                     &resource_ref,
                     Authorization::Authorized,
                 )
-                .and_then(|descriptor| self.snapshot(descriptor)),
+                .and_then(|descriptor| self.snapshot(descriptor, declaration_now)),
                 Resource::Declare {
                     resource_ref,
                     declaration,
-                } => self.declare(&principal, &resource_ref, declaration),
+                } => self.declare(&principal, &resource_ref, declaration, declaration_now),
                 mutation => {
                     let resource_ref = match &mutation {
                         Resource::Register { resource_ref, .. }
@@ -399,6 +417,25 @@ impl ApplicationPort for ProcessResourceApplication {
             })
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpiryDecision {
+    Current,
+    Expired,
+}
+
+type ExpiryError = io::Error;
+
+/// Preserve the claim timestamp parser's second precision, including rounded
+/// down fractional deadlines, without reading a clock or multiplying expiry.
+fn declaration_expiry(expires_at: &str, now_ms: u128) -> Result<ExpiryDecision, ExpiryError> {
+    let expires_at_seconds = claim::parse_expiry_seconds(expires_at)?;
+    Ok(if u128::from(expires_at_seconds) <= now_ms / 1_000 {
+        ExpiryDecision::Expired
+    } else {
+        ExpiryDecision::Current
+    })
 }
 
 /// Advisory coordination only. Expiry marks a declaration stale for readers;
@@ -462,25 +499,17 @@ mod tests {
         },
         ownership::manifest::{AuthorityRoute, StorageAuthority, StorageId, StorageMarker},
     };
-    use std::{
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::path::PathBuf;
 
     struct Fixture {
+        _temp_dir: tempfile::TempDir,
         root: PathBuf,
         config: ProcessRuntimeConfig,
     }
     impl Fixture {
         fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "herder-resource-dispatch-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
+            let temp_dir = tempfile::tempdir().unwrap();
+            let root = temp_dir.path().join("resource-dispatch");
             let config = ProcessRuntimeConfig {
                 scratch_policy: None,
                 remote_executors: Vec::new(),
@@ -497,7 +526,11 @@ mod tests {
                 },
                 administrators: vec!["alice".into(), "bob".into()],
             };
-            Self { root, config }
+            Self {
+                _temp_dir: temp_dir,
+                root,
+                config,
+            }
         }
         fn initialize(&self) {
             fs::create_dir_all(self.config.resources.root.join("resources")).unwrap();
@@ -539,11 +572,6 @@ mod tests {
             );
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
-    }
     fn identity(who: &str) -> ConnectionIdentity {
         ConnectionIdentity::new(
             Caller::Principal(VerifiedPrincipal {
@@ -558,6 +586,80 @@ mod tests {
     fn value(result: CallToolResult) -> Value {
         assert_ne!(result.is_error, Some(true), "{result:?}");
         result.structured_content.unwrap()
+    }
+
+    #[test]
+    fn declaration_expiry_preserves_second_precision_and_timestamp_validation() {
+        let cases = [
+            (
+                "before deadline",
+                "unix-seconds:2",
+                1_999,
+                Ok(ExpiryDecision::Current),
+            ),
+            (
+                "at deadline",
+                "unix-seconds:2",
+                2_000,
+                Ok(ExpiryDecision::Expired),
+            ),
+            (
+                "after deadline",
+                "unix-seconds:2",
+                2_001,
+                Ok(ExpiryDecision::Expired),
+            ),
+            (
+                "fractional deadline rounds down",
+                "1970-01-01T00:00:02.999Z",
+                2_000,
+                Ok(ExpiryDecision::Expired),
+            ),
+            (
+                "leap day",
+                "2024-02-29T00:00:00Z",
+                1_709_164_799_999,
+                Ok(ExpiryDecision::Current),
+            ),
+            (
+                "leap day boundary",
+                "2024-02-29T00:00:00Z",
+                1_709_164_800_000,
+                Ok(ExpiryDecision::Expired),
+            ),
+            (
+                "utc offset",
+                "1970-01-01T01:00:02+01:00",
+                2_000,
+                Ok(ExpiryDecision::Expired),
+            ),
+            (
+                "largest unix timestamp",
+                "unix-seconds:18446744073709551615",
+                u128::from(u64::MAX) * 1_000 - 1,
+                Ok(ExpiryDecision::Current),
+            ),
+            ("empty", "", 0, Err(io::ErrorKind::InvalidInput)),
+            (
+                "invalid timestamp",
+                "not-a-time",
+                0,
+                Err(io::ErrorKind::InvalidInput),
+            ),
+            (
+                "invalid leap day",
+                "2023-02-29T00:00:00Z",
+                0,
+                Err(io::ErrorKind::InvalidInput),
+            ),
+        ];
+        for (case, expires_at, now_ms, expected) in cases {
+            assert_eq!(
+                declaration_expiry(expires_at, now_ms).map_err(|error| error.kind()),
+                expected,
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -751,6 +853,24 @@ mod tests {
         );
         assert_eq!(snapshot["declarations"][0]["advisory"], true);
         assert_eq!(snapshot["declarations"][0]["expired"], false);
+        let descriptor =
+            registry::get(&f.config.resources, &resource(), Authorization::Authorized).unwrap();
+        let expired = f
+            .app()
+            .snapshot(descriptor, || Ok(4_070_908_800_000))
+            .unwrap();
+        assert_eq!(expired["declarations"][0]["expired"], true);
+        assert_eq!(expired["declarations"][0]["advisory"], true);
+        assert_eq!(expired["claim"], snapshot["claim"]);
+        let descriptor =
+            registry::get(&f.config.resources, &resource(), Authorization::Authorized).unwrap();
+        let clock_unavailable = f.app().snapshot(descriptor, || Err(())).unwrap();
+        assert_eq!(clock_unavailable["declarations_unavailable"], true);
+        assert_eq!(
+            clock_unavailable["declarations_error"],
+            "system clock unavailable"
+        );
+        assert_eq!(clock_unavailable["claim"], snapshot["claim"]);
         value(f.call("alice", remove).await);
         assert_eq!(
             f.config
@@ -882,6 +1002,7 @@ mod tests {
                 &PrincipalId("alice".into()),
                 &resource(),
                 operation,
+                || Ok(0),
             );
             tx.send(result).unwrap();
         });
