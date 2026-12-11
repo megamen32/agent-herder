@@ -60,7 +60,7 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
         config_observed = CHECK["observe_path"](config_path, document=True)
         pair.private_object(config_path, {config_path: config_observed}, os.geteuid(), "file")
         config = config_observed["json"]
-        profiles, observations = CHECK["observe_config"](config, [str(p.expanduser().resolve(strict=True)) for p in owner_profiles])
+        profiles, observations = CHECK["observe_config"](config, [str(p.expanduser().absolute()) for p in owner_profiles])
         pair.require(config["worker"] == str(worker), "input_worker_mismatch")
         worker_observed = CHECK["observe_path"](str(worker))
         observations[str(worker)] = worker_observed
@@ -71,7 +71,7 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
         runtime = {"version": 1, "source_sha": process_source_sha, "worker": selected["worker"],
                    "worker_sha256": worker_observed["sha256"], "config": str(candidate / "process-config.json"),
                    "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
-                   "owner_profiles": [{"path": p["path"], "sha256": p["sha256"]} for p in profiles],
+                   "owner_profiles": [p["binding"] for p in profiles],
                    "root_identities": pair.captured_roots(config, observations, os.geteuid())}
         manifest["process_runtime"] = runtime
         prepared = worker, config_bytes
