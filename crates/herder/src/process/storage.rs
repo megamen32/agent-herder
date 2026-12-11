@@ -472,6 +472,9 @@ impl ExecutionStore {
             ExecutionRequest::Start(start) if start.io.is_some() => Some(ProcessIoStats::default()),
             _ => None,
         };
+        if io_progress.is_some() && input.is_none() {
+            return Err(invalid("new native execution requires its private input artifact"));
+        }
         if let Some(input) = input {
             atomic_json(&dir.join("input.json"), &input)?;
         }
@@ -560,6 +563,11 @@ impl ExecutionStore {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(e),
             }
+        }
+        if record.receipt.as_ref().is_some_and(|receipt| receipt.tree_complete)
+            && matches!(&record.request, ExecutionRequest::Start(request) if request.io.is_some())
+        {
+            remove_private_input(&dir)?;
         }
         Ok(record)
     }
@@ -740,7 +748,29 @@ impl ExecutionStore {
                 Err(e) => return Err(e),
             }
         }
-        let mut worker = command.spawn()?;
+        let mut worker = match command.spawn() {
+            Ok(worker) => worker,
+            Err(error) => {
+                // Direct spawn's exec barrier proves the supervisor never ran.
+                // Preserve launch admission and a terminal receipt under the
+                // same lock; do not make an ambiguous attempt replayable.
+                if !use_systemd && !remote && record.receipt.is_none() {
+                    let mut record = record;
+                    let receipt = CompletionReceipt {
+                        execution_ref: execution_ref.into(), node_ref: self.node_ref.clone(),
+                        reason: CompletionReason::LaunchFailed, started_at_unix_ms: None,
+                        finished_at_unix_ms: unix_millis()?, exit_code: None, signal: None,
+                        descendant_failure: false, tree_complete: true, process_may_be_running: false,
+                        evidence_source: "direct_supervisor_spawn_refused".into(),
+                        stdout_path: dir.join("stdout.log"), stderr_path: dir.join("stderr.log"),
+                        detail: Some(format!("supervisor spawn failed: {error}")),
+                        io_result: record.io_progress.clone(),
+                    };
+                    self.finish(&mut record, receipt)?;
+                }
+                return Err(error);
+            }
+        };
         // Do not retain the MCP request or leave a zombie if this control plane lives.
         let _ = std::thread::Builder::new()
             .name("herder-execution-reaper".into())
@@ -1012,7 +1042,9 @@ impl ExecutionStore {
                 if supervised && (rebooted || empty_scope) {
                     let dir = self.execution_directory(execution_ref)?;
                     let receipt = CompletionReceipt {
-                        io_result: snapshot.record.io_progress.clone(),
+                        // Heartbeat counters remain useful observations, but
+                        // they are not final capture lengths after worker loss.
+                        io_result: None,
                         execution_ref: execution_ref.into(), node_ref: self.node_ref.clone(),
                         reason: CompletionReason::ObservationLost,
                         started_at_unix_ms: snapshot.record.started_at_unix_ms,
@@ -1151,9 +1183,17 @@ impl ExecutionStore {
         record.finalization_pending = true;
         atomic_json(&dir.join("record.json"), record)?;
         if matches!(&record.request, ExecutionRequest::Start(request) if request.io.is_some()) {
-            let _ = fs::remove_file(dir.join("input.json"));
+            remove_private_input(&dir)?;
         }
         Ok(())
+    }
+}
+
+fn remove_private_input(directory: &Path) -> io::Result<()> {
+    match fs::remove_file(directory.join("input.json")) {
+        Ok(()) => File::open(directory)?.sync_all(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

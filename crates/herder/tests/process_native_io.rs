@@ -19,7 +19,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
         let store =
             ExecutionStore::open(directory.path().join("executions"), "native-io-test").unwrap();
         Self { directory, store }

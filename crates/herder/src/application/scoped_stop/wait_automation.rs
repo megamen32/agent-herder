@@ -735,6 +735,18 @@ impl WaitAutomationApplication {
                     .get(run_id)
                     .map_err(|_| "workflow_store_unavailable")?
                     .ok_or("workflow_run_not_found")?;
+                let principal = self.principal(identity)?;
+                let metadata = job.metadata.as_ref();
+                if !crate::workflows::workflow_job_access_allowed(
+                    Some(principal), Some(principal),
+                    metadata.and_then(|meta| meta["owner_principal"].as_str()),
+                    metadata.is_some_and(|meta| meta["native_exec_policy"].is_string()),
+                    metadata.and_then(|meta| meta["owner_instance_id"].as_str()) == Some(self.source.instance.instance_id.as_str()),
+                ) {
+                    // Conceal both existence and result; a wait rule does not
+                    // confer authority over another owner's workflow receipt.
+                    return Err("workflow_run_not_found");
+                }
                 if matches!(
                     job.state,
                     crate::application::automation_jobs::JobState::Completed

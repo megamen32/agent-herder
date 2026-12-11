@@ -15,7 +15,7 @@ fn policy(workspace: &std::path::Path) -> ProcessIsolation {
 
 #[test]
 fn native_isolation_hides_unmounted_owner_state_and_keeps_literal_arguments() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
     let work = temp.path().join("work");
     fs::create_dir(&work).unwrap();
     let secret = temp.path().join("other-owner-state");
@@ -54,7 +54,7 @@ fn native_isolation_hides_unmounted_owner_state_and_keeps_literal_arguments() {
 
 #[test]
 fn native_isolation_never_passes_guest_loader_env_to_bubblewrap() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
     let env = BTreeMap::from([("LD_PRELOAD".into(), "/untrusted.so".into())]);
     let command = isolation::command(
         &["/usr/bin/true".into()],
@@ -79,7 +79,7 @@ fn native_isolation_never_passes_guest_loader_env_to_bubblewrap() {
 #[test]
 fn review_native_isolation_probe_requires_fd_mount_capabilities() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
     let mut isolation = policy(temp.path());
     let launcher = temp.path().join("legacy-bwrap");
     fs::write(&launcher, "#!/bin/sh\nfor arg do\n case \"$arg\" in --bind-fd|--ro-bind-fd) exit 64;; esac\ndone\nexec /usr/bin/bwrap \"$@\"\n").unwrap();
@@ -91,7 +91,7 @@ fn review_native_isolation_probe_requires_fd_mount_capabilities() {
 
 #[test]
 fn review_native_isolation_private_env_reaches_only_the_guest() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
     let env = BTreeMap::from([("PRIVATE_CANARY".into(), "synthetic-secret-значение".into())]);
     let mut command = isolation::command(&["/usr/bin/env".into()], temp.path(), &policy(temp.path()), &env).unwrap();
     assert!(!command.get_args().any(|arg| arg.to_string_lossy().contains("synthetic-secret")));
@@ -103,7 +103,7 @@ fn review_native_isolation_private_env_reaches_only_the_guest() {
 
 #[test]
 fn native_isolation_missing_sandbox_is_an_error_without_a_host_fallback() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
     let mut isolation = policy(temp.path());
     isolation.bubblewrap = temp.path().join("does-not-exist");
     assert!(isolation::available(&isolation).is_err());
@@ -125,7 +125,7 @@ fn native_isolation_missing_sandbox_is_an_error_without_a_host_fallback() {
 #[test]
 fn native_isolation_rejects_a_replaceable_launcher_in_a_writable_parent() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(std::env::var_os("HOME").expect("protected test home")).unwrap();
     let shared = temp.path().join("shared");
     fs::create_dir(&shared).unwrap();
     let isolation = policy(&shared);

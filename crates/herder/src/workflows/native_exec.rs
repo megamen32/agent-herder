@@ -322,6 +322,9 @@ impl NativeExec {
         Ok(())
     }
     fn spec_hash(&self, owner: &str, run_id: &str, step_key: &str, hash: &str) -> String {
+        self.spec_hash_for_generation(owner, run_id, step_key, hash, self.policy.generation())
+    }
+    fn spec_hash_for_generation(&self, owner: &str, run_id: &str, step_key: &str, hash: &str, generation: &str) -> String {
         hex_digest(
             &serde_json::to_vec(&(
                 owner,
@@ -329,7 +332,7 @@ impl NativeExec {
                 run_id,
                 step_key,
                 hash,
-                self.policy.generation(),
+                generation,
             ))
             .expect("strings serialize"),
         )
@@ -343,7 +346,7 @@ impl NativeExec {
             && record.principal_ref == descriptor.principal
             && record.session_ref == self.scope(&descriptor.run_id)
             && record.request_key == descriptor.step_key
-            && matches!(&record.request, ExecutionRequest::Start(request) if request.io.as_ref().is_some_and(|options| options.spec_hash == self.spec_hash(&descriptor.principal, &descriptor.run_id, &descriptor.step_key, &descriptor.options_hash)));
+            && matches!(&record.request, ExecutionRequest::Start(request) if request.io.as_ref().is_some_and(|options| options.spec_hash == self.spec_hash_for_generation(&descriptor.principal, &descriptor.run_id, &descriptor.step_key, &descriptor.options_hash, &descriptor.policy_generation)));
         if valid {
             Ok(())
         } else {
@@ -496,7 +499,7 @@ impl NativeExec {
             .status(&descriptor.execution_id)
             .map_err(|_| unavailable(&descriptor.execution_id))?;
         self.verify_record(descriptor, &snapshot.record)?;
-        Ok(status_value(descriptor, &snapshot.record))
+        Ok(status_value(descriptor, &snapshot.record, super::unix_ms()))
     }
 
     /// Recover the prepare -> workflow-snapshot crash window using the exact
@@ -507,8 +510,9 @@ impl NativeExec {
         run_id: &str,
         step_key: &str,
         options_hash: &str,
+        generation: &str,
     ) -> Result<Option<PreparedExec>, ExecError> {
-        self.verify_principal(owner)?;
+        self.verify_stop_owner(owner)?;
         let execution_id = execution_ref_for(owner, &self.scope(run_id), step_key);
         let snapshot = match self.store.status(&execution_id) {
             Ok(snapshot) => snapshot,
@@ -522,7 +526,7 @@ impl NativeExec {
             instance: self.instance_ref.clone(),
             run_id: run_id.into(),
             step_key: step_key.into(),
-            policy_generation: self.policy.generation().into(),
+            policy_generation: generation.into(),
             // Only cancellation diagnostics use this reconstructed duration;
             // the authoritative absolute deadline remains in the process record.
             timeout_ms: snapshot
@@ -543,6 +547,26 @@ impl NativeExec {
         descriptor: &PreparedExec,
     ) -> Result<ExecCancellation, ExecError> {
         self.verify_descriptor(owner, run_id, descriptor)?;
+        self.cancel_accepted(owner, run_id, descriptor)
+    }
+
+    // This narrow capability is used only for a durable Cancelling job. It
+    // cannot launch or return output and does not restore a revoked grant.
+    fn verify_stop_owner(&self, owner: &str) -> Result<(), ExecError> {
+        if principal(&self.identity) != Some(owner) {
+            return Err(ExecError::new("exec_not_authorized", "execution owner changed"));
+        }
+        self.policy.authorize_bound_identity(&self.identity)
+    }
+
+    fn cancel_accepted(&self, owner: &str, run_id: &str, descriptor: &PreparedExec) -> Result<ExecCancellation, ExecError> {
+        self.verify_stop_owner(owner)?;
+        if descriptor.principal != owner || descriptor.instance != self.instance_ref
+            || descriptor.run_id != run_id
+            || execution_ref_for(owner, &self.scope(run_id), &descriptor.step_key) != descriptor.execution_id
+        {
+            return Err(ExecError::new("exec_not_authorized", "execution stop identity changed"));
+        }
         let original = self
             .store
             .status(&descriptor.execution_id)
@@ -555,12 +579,21 @@ impl NativeExec {
         {
             UnlaunchedCancellation::Cancelled(snapshot)
             | UnlaunchedCancellation::AlreadyTerminal(snapshot) => snapshot,
-            UnlaunchedCancellation::NotProven(_) => self
-                .store
-                .cancel(&descriptor.execution_id)
-                .map_err(|_| unavailable(&descriptor.execution_id))?,
+            UnlaunchedCancellation::NotProven(_) => {
+                let reconciled = if !original.worker_lock_held && original.record.receipt.is_none() {
+                    self.store.reconcile(&descriptor.execution_id)
+                } else {
+                    Ok(original)
+                }.map_err(|_| unavailable(&descriptor.execution_id))?;
+                if reconciled.record.receipt.is_some() {
+                    reconciled
+                } else {
+                    self.store.cancel(&descriptor.execution_id)
+                        .map_err(|_| unavailable(&descriptor.execution_id))?
+                }
+            }
         };
-        let status = status_value(descriptor, &snapshot.record);
+        let status = status_value(descriptor, &snapshot.record, super::unix_ms());
         if snapshot
             .record
             .receipt
@@ -640,7 +673,7 @@ impl NativeExec {
         {
             return Err(unavailable(&descriptor.execution_id));
         }
-        Ok(ExecProgress::Pending(status_value(descriptor, record)))
+        Ok(ExecProgress::Pending(status_value(descriptor, record, super::unix_ms())))
     }
 }
 
@@ -662,7 +695,7 @@ fn signal_name(signal: i32) -> String {
         _ => format!("SIG{signal}"),
     }
 }
-fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord) -> Value {
+fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord, now_ms: u64) -> Value {
     let state = match record.receipt.as_ref().map(|receipt| receipt.reason) {
         Some(CompletionReason::Exited) => "completed",
         Some(CompletionReason::Cancelled) => "cancelled",
@@ -688,11 +721,25 @@ fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord) -> Value {
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|time| time.to_rfc3339());
     json!({"kind":"exec","executionId":descriptor.execution_id,"state":state,
-        "startedAt":started_at,"elapsedMs":record.started_at_unix_ms.map(|started| record.receipt.as_ref().map_or_else(super::unix_ms, |receipt| receipt.finished_at_unix_ms).saturating_sub(started)).unwrap_or(0),
+        "startedAt":started_at,"elapsedMs":record.started_at_unix_ms.map(|started| record.receipt.as_ref().map_or(now_ms, |receipt| receipt.finished_at_unix_ms).saturating_sub(started)).unwrap_or(0),
         "timeoutMs":descriptor.timeout_ms,"stdoutBytes":stats.map_or(0, |stats| stats.stdout_bytes),"stderrBytes":stats.map_or(0, |stats| stats.stderr_bytes)})
 }
 
 impl super::WorkflowApplication {
+    fn exec_stop_owner_for(&self, job: &super::JobRecord) -> Result<String, ExecError> {
+        let executor = self.native_exec.as_ref().ok_or_else(|| ExecError::new("exec_not_authorized", "native executor unavailable"))?;
+        let metadata = job.metadata.as_ref().ok_or_else(|| ExecError::new("exec_not_authorized", "execution owner unavailable"))?;
+        let owner = metadata["owner_principal"].as_str().ok_or_else(|| ExecError::new("exec_not_authorized", "execution owner unavailable"))?;
+        if job.state != super::JobState::Cancelling
+            || metadata["owner_instance_id"].as_str() != Some(executor.instance_ref())
+            || self.owner_instance() != Some(executor.instance_ref())
+        {
+            return Err(ExecError::new("exec_not_authorized", "durable stop owner mismatch"));
+        }
+        executor.verify_stop_owner(owner)?;
+        Ok(owner.into())
+    }
+
     pub(super) fn exec_owner_for(&self, job: &super::JobRecord) -> Result<String, ExecError> {
         let owner = job
             .metadata
@@ -952,7 +999,7 @@ impl super::WorkflowApplication {
     /// False means termination remains unconfirmed. Keep Cancelling durable and
     /// let the existing tick reconcile; never report success from a signal send.
     pub(super) fn cancel_exec_calls(&self, job: &super::JobRecord) -> bool {
-        let owner = self.exec_owner_for(job);
+        let owner = self.exec_stop_owner_for(job);
         let mut descriptors: BTreeMap<String, PreparedExec> = exec_descriptors(job)
             .into_iter()
             .map(|descriptor| (descriptor.step_key.clone(), descriptor))
@@ -979,7 +1026,8 @@ impl super::WorkflowApplication {
                 self.native_exec
                     .as_ref()
                     .expect("authorized executor")
-                    .recover_descriptor(owner, &job.id, key, hash)
+                    .recover_descriptor(owner, &job.id, key, hash,
+                        job.metadata.as_ref().and_then(|meta| meta["native_exec_policy"].as_str()).unwrap_or_default())
             });
             match recovered {
                 Ok(Some(descriptor)) => {
@@ -1003,7 +1051,7 @@ impl super::WorkflowApplication {
                 self.native_exec
                     .as_ref()
                     .expect("authorized executor")
-                    .cancel(owner, &job.id, &descriptor)
+                    .cancel_accepted(owner, &job.id, &descriptor)
             });
             if !matches!(outcome, Ok(ExecCancellation::Stopped(_))) {
                 complete = false;
@@ -1014,7 +1062,11 @@ impl super::WorkflowApplication {
                 result["dispatch"][&descriptor.step_key]["nativeExec"] = json!(descriptor);
                 match &outcome {
                     Ok(ExecCancellation::Stopped(status)) => {
-                        record_exec_answer(result, &descriptor.step_key, ExecJournal::completed(descriptor.clone()));
+                        let mut receipt = ExecJournal::completed(descriptor.clone());
+                        if status["state"] == "reconcile_required" {
+                            receipt.error = Some(unavailable(&descriptor.execution_id));
+                        }
+                        record_exec_answer(result, &descriptor.step_key, receipt);
                         result["dispatch"][&descriptor.step_key]["status"] = status.clone();
                     }
                     Ok(ExecCancellation::Pending(status)) => {
@@ -1039,8 +1091,7 @@ impl super::WorkflowApplication {
 }
 
 fn exec_descriptors(job: &super::JobRecord) -> Vec<PreparedExec> {
-    job.result
-        .as_ref()
+    (if job.state.terminal() { job.metadata.as_ref() } else { job.result.as_ref() })
         .and_then(|result| result.get("dispatch"))
         .or_else(|| {
             job.metadata

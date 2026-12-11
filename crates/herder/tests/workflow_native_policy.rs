@@ -142,7 +142,7 @@ fn native_policy_rejects_parent_escape_symlink_escape_and_private_mount_overlap(
 
 #[test]
 fn native_policy_rechecks_authority_and_binds_generation() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     let policy = f.policy().unwrap();
     let original = policy.generation().to_owned();
     let revoked = policy.with_authority_check(Arc::new(|| false));
@@ -155,19 +155,8 @@ fn native_policy_rechecks_authority_and_binds_generation() {
             .code,
         "exec_not_authorized"
     );
-    let mut changed = f.config.clone();
-    changed["max_timeout_ms"] = json!(120_000);
-    let cfg = serde_json::from_value(changed).unwrap();
-    let changed = NativeExecPolicy::new(
-        cfg,
-        "alice",
-        "test-node",
-        "test-instance",
-        "generation-1",
-        &f.runtime,
-        vec![],
-    )
-    .unwrap();
+    f.config["max_timeout_ms"] = json!(120_000);
+    let changed = f.policy().unwrap();
     assert_ne!(original, changed.generation());
 }
 

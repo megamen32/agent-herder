@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     ffi::CString,
     fs::{self, File, OpenOptions},
-    io,
+    io::{self, Seek, Write},
     os::{
         fd::{AsRawFd, FromRawFd, RawFd},
         unix::{
@@ -103,6 +103,15 @@ pub fn available(isolation: &ProcessIsolation) -> io::Result<()> {
     trusted_executable(&isolation.bubblewrap)?;
     let mut command = base_command(&isolation.bubblewrap, isolation.deny_network);
     add_system_mounts(&mut command);
+    // Exercise the same pinned-fd mount and private-argument capabilities used
+    // by actual executions, rather than accepting a partially capable bwrap.
+    let read_only = pin_mount(Path::new("/usr"))?;
+    let read_write = pin_mount(isolation.read_write.first().ok_or_else(|| denied("sandbox has no workspace"))?)?;
+    command.arg("--ro-bind-fd").arg(read_only.as_raw_fd().to_string()).arg("/herder-probe-ro");
+    command.arg("--bind-fd").arg(read_write.as_raw_fd().to_string()).arg("/herder-probe-rw");
+    let arguments = private_arguments(&BTreeMap::new())?;
+    command.arg("--args").arg(arguments.as_raw_fd().to_string());
+    inherit_files(&mut command, vec![read_only, read_write, arguments]);
     // bubblewrap's json-status protocol emits exit-code only after its exec
     // barrier succeeds. Exercise that capability, not a version string or the
     // launcher's exit status alone. Real commands use the worker helper below
@@ -229,6 +238,7 @@ pub(crate) fn command_observed(
     cwd: &Path,
     isolation: &ProcessIsolation,
     env: &BTreeMap<String, String>,
+    deadline_unix_ms: Option<u64>,
 ) -> io::Result<(Command, super::native_spawn::Observation)> {
     let helper = std::env::current_exe()?.canonicalize()?;
     trusted_executable(&helper)?;
@@ -238,7 +248,7 @@ pub(crate) fn command_observed(
         cwd,
         isolation,
         env,
-        Some((&helper, writer.as_raw_fd())),
+        Some((&helper, writer.as_raw_fd(), deadline_unix_ms)),
     )?;
     super::native_spawn::inherit_status(&mut command, writer);
     Ok((command, observation))
@@ -249,7 +259,7 @@ fn command_inner(
     cwd: &Path,
     isolation: &ProcessIsolation,
     env: &BTreeMap<String, String>,
-    helper: Option<(&Path, RawFd)>,
+    helper: Option<(&Path, RawFd, Option<u64>)>,
 ) -> io::Result<Command> {
     trusted_executable(&isolation.bubblewrap)?;
     if argv.is_empty()
@@ -279,10 +289,10 @@ fn command_inner(
         }
     }
     command.arg("--chdir").arg(cwd).arg("--clearenv");
-    for (name, value) in env {
-        command.arg("--setenv").arg(name).arg(value);
-    }
-    if let Some((helper, status_fd)) = helper {
+    let arguments = private_arguments(env)?;
+    command.arg("--args").arg(arguments.as_raw_fd().to_string());
+    pins.push(arguments);
+    if let Some((helper, status_fd, deadline)) = helper {
         let file = pin_mount(helper)?;
         command
             // The trusted nondumpable helper is namespace PID1. There must
@@ -296,6 +306,7 @@ fn command_inner(
         command
             .args(["--", "/herder-process-launch", "--isolated-child"])
             .arg(status_fd.to_string())
+            .arg(deadline.unwrap_or(0).to_string())
             .arg("--")
             .args(argv);
     } else {
@@ -303,6 +314,35 @@ fn command_inner(
     }
     // The fd list is prepared before fork; the pre-exec hook only performs
     // async-signal-safe syscalls. bwrap consumes/ closes the inherited mount fds.
+    inherit_files(&mut command, pins);
+    Ok(command)
+}
+
+fn private_arguments(env: &BTreeMap<String, String>) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    let fd = unsafe { libc::memfd_create(c"herder-sandbox-arguments".as_ptr(), libc::MFD_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = -1;
+    if fd < 0 {
+        return Err(io::Error::other("private sandbox argument descriptor unavailable"));
+    }
+    // This anonymous descriptor never has a host pathname or argv value. Only
+    // the launcher consumes it; its CLOEXEC flag is cleared for that one exec.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    for (name, value) in env {
+        if name.is_empty() || name.contains(['\0', '=']) || value.contains('\0') {
+            return Err(denied("invalid private sandbox environment"));
+        }
+        for argument in ["--setenv", name, value] {
+            file.write_all(argument.as_bytes())?;
+            file.write_all(&[0])?;
+        }
+    }
+    file.rewind()?;
+    Ok(file)
+}
+
+fn inherit_files(command: &mut Command, pins: Vec<File>) {
     let fds: Vec<RawFd> = pins.iter().map(AsRawFd::as_raw_fd).collect();
     unsafe {
         command.pre_exec(move || {
@@ -315,7 +355,6 @@ fn command_inner(
             Ok(())
         });
     }
-    Ok(command)
 }
 
 #[cfg(all(test, target_os = "linux"))]

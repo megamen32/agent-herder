@@ -232,7 +232,7 @@ fn zcode_parent_is_registered_for_callback_without_losing_attribution() {
     assert!(!fixture.root.join("callback-sent").exists());
     fs::write(fixture.root.join("child-completed"), "").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    while (parent_binding_count(&fixture.db) == 0 || !fixture.root.join("callback-sent").exists())
+    while (parent_binding_count(&fixture.db) == 0 || fs::read_to_string(fixture.root.join("callback-sent")).unwrap_or_default().is_empty())
         && std::time::Instant::now() < deadline
     {
         thread::sleep(Duration::from_millis(100));

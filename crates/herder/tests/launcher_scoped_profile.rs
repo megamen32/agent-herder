@@ -1328,22 +1328,9 @@ fn recovery_wait_status(
     harness: &str,
     target: &str,
 ) -> serde_json::Value {
-    use std::io::{BufRead, BufReader, Write};
-    let input = child.stdin.as_mut().unwrap();
-    writeln!(
-        input,
-        "{}",
-        serde_json::json!({"jsonrpc":"2.0","id":target,"method":"tools/call",
-        "params":{"_meta":recovery_client_meta(),"name":"automation_wait_status","arguments":{
-                  "harness":harness,"native_session_id":target,"node_ref":"local"}}})
-    )
-    .unwrap();
-    input.flush().unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.as_mut().unwrap())
-        .read_line(&mut line)
-        .unwrap();
-    serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["structuredContent"].clone()
+    call_opencode_fixture(child, "automation_wait_status", serde_json::json!({
+        "harness":harness,"native_session_id":target,"node_ref":"local"
+    }))
 }
 
 fn check_unmapped_recovery_fences(child: &mut std::process::Child, harness: &str) {
@@ -1402,14 +1389,14 @@ fn opencode_fixture_rpc(
 
 fn fixture_retryable_scope_busy(
     name: &str,
-    _args: &serde_json::Value,
+    args: &serde_json::Value,
     content: &serde_json::Value,
 ) -> bool {
-    (name == "wait_await" || name.starts_with("automation_") || name == "deliver_receipt")
-        && matches!(
-            content["code"].as_str(),
-            Some("scope_unavailable" | "scope_busy")
-        )
+    if content["effect"] != "none" { return false; }
+    let read = matches!(name, "wait_await" | "automation_get" | "automation_list" | "automation_wait_status" | "deliver_receipt");
+    let keyed_registration = name == "wait_register" && args["request_key"].as_str().is_some_and(|key| !key.is_empty());
+    ((read || keyed_registration) && matches!(content["code"].as_str(), Some("scope_unavailable" | "scope_busy")))
+        || (name == "automation_wait_status" && content["code"] == "legacy_migration_unavailable")
 }
 
 #[test]

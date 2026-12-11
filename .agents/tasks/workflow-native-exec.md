@@ -423,3 +423,10 @@ UTF-8 process names, incomplete sandbox capabilities, worker spawn failure,
 hash-only input admission, timer deadline preservation and status metadata.
 Only the process-stat parser is extracted unchanged to permit an I/O-free test.
 The previous fixture retry matrix is already RED on `a175d0fe`.
+
+On `297619d1`, all 13 new review regressions failed for their intended reasons
+(not compilation errors); eight existing matching library tests passed. Evidence:
+`candidate-review-red.log`. The next candidate fixes those confirmed boundaries,
+shares workflow wait authorization, and retains process uncertainty separately
+from an empty-tree proof. Policy/core extraction and remaining review validation
+are still in progress; this is not a claim that the full acceptance gate passed.

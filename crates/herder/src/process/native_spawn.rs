@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     io::{self, Read, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, RawFd},
+        fd::{AsRawFd, OwnedFd},
         unix::{net::UnixStream, process::ExitStatusExt},
     },
     process::{Command, Stdio},
@@ -20,6 +20,7 @@ const MAX_HANDOFF_BYTES: usize = 4096;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
+    DeadlineExpired,
     Spawned,
     SpawnFailed {
         errno: Option<i32>,
@@ -31,6 +32,7 @@ enum Message {
 }
 
 pub(crate) enum Result {
+    TimedOut,
     SpawnFailed(Option<i32>),
     Completed(ProcessExit),
 }
@@ -115,6 +117,7 @@ impl Observation {
             .transpose()
             .map_err(|_| invalid("invalid isolated launch handoff"))?;
         let result = match first {
+            Some(Message::DeadlineExpired) => Result::TimedOut,
             Some(Message::SpawnFailed { errno }) if errno.is_none_or(|value| value > 0) => {
                 Result::SpawnFailed(errno)
             }
@@ -150,8 +153,9 @@ fn send(stream: &mut UnixStream, message: Message) -> io::Result<()> {
 
 /// Internal mode of herder_process_worker. It opens no store, reads no profile,
 /// and cannot admit work. Its lifetime is owned by the outer existing worker.
-pub fn run(status_fd: RawFd, argv: Vec<OsString>) -> io::Result<()> {
-    if status_fd < 3 || argv.is_empty() || unsafe { libc::geteuid() } == 0 {
+pub fn run(status_fd: OwnedFd, argv: Vec<OsString>, deadline_unix_ms: Option<u64>) -> io::Result<()> {
+    let raw_fd = status_fd.as_raw_fd();
+    if raw_fd < 3 || argv.is_empty() || unsafe { libc::geteuid() } == 0 {
         return Err(invalid("invalid isolated launch helper invocation"));
     }
     #[cfg(target_os = "linux")]
@@ -168,8 +172,8 @@ pub fn run(status_fd: RawFd, argv: Vec<OsString>) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
-    let flags = unsafe { libc::fcntl(status_fd, libc::F_GETFD) };
-    if flags < 0 || unsafe { libc::fcntl(status_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(raw_fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return Err(io::Error::last_os_error());
     }
     // The descriptor is supplied by our own outer worker. Reject another fd
@@ -178,7 +182,7 @@ pub fn run(status_fd: RawFd, argv: Vec<OsString>) -> io::Result<()> {
     let mut length = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     if unsafe {
         libc::getsockopt(
-            status_fd,
+            raw_fd,
             libc::SOL_SOCKET,
             libc::SO_TYPE,
             (&mut socket_type as *mut libc::c_int).cast(),
@@ -191,13 +195,16 @@ pub fn run(status_fd: RawFd, argv: Vec<OsString>) -> io::Result<()> {
             "isolated launch requires its private status socket",
         ));
     }
-    let mut status = unsafe { UnixStream::from_raw_fd(status_fd) };
+    let mut status = UnixStream::from(status_fd);
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if super::unix_millis().is_ok_and(|now| deadline_unix_ms.is_some_and(|deadline| now >= deadline)) {
+        return send(&mut status, Message::DeadlineExpired);
+    }
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -212,6 +219,20 @@ pub fn run(status_fd: RawFd, argv: Vec<OsString>) -> io::Result<()> {
     };
     send(&mut status, Message::Spawned)?;
     let result = child.wait()?;
+    // Namespace PID 1 adopts every orphan. Exiting after only the root wait
+    // would cause the kernel to kill a successful command's background work.
+    // The existing outer supervisor still owns cancellation and the deadline.
+    loop {
+        let mut child_status = 0;
+        let waited = unsafe { libc::waitpid(-1, &mut child_status, 0) };
+        if waited > 0 { continue; }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ECHILD) => break,
+            Some(libc::EINTR) => continue,
+            _ => return Err(error),
+        }
+    }
     send(
         &mut status,
         Message::Completed {

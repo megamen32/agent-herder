@@ -26,11 +26,11 @@ fn proc_stat(pid: u32) -> io::Result<ProcStat> {
     parse_proc_stat(&fs::read(format!("/proc/{pid}/stat"))?)
 }
 fn parse_proc_stat(raw: &[u8]) -> io::Result<ProcStat> {
-    let raw = std::str::from_utf8(raw).map_err(io::Error::other)?;
-    let tail = raw
-        .rsplit_once(") ")
-        .ok_or_else(|| io::Error::other("invalid proc stat"))?
-        .1;
+    // comm is arbitrary kernel bytes, including ')' and invalid UTF-8. Only
+    // the fields after its final delimiter form the ASCII identity snapshot.
+    let end = raw.windows(2).rposition(|pair| pair == b") ")
+        .ok_or_else(|| io::Error::other("invalid proc stat"))?;
+    let tail = std::str::from_utf8(&raw[end + 2..]).map_err(io::Error::other)?;
     let fields: Vec<&str> = tail.split_whitespace().collect();
     let state = fields
         .first()

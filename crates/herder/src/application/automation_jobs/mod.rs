@@ -424,6 +424,10 @@ impl JobRegistry {
 
     fn persist(&self, store: &Store) -> io::Result<()> {
         let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
+        // Opening can fail even when rename is permitted (e.g. mode 0300).
+        // Establish that capability before publishing a different visible job.
+        #[cfg(unix)]
+        let parent = fs::File::open(self.path.parent().unwrap_or(Path::new(".")))?;
         let temporary = self.path.with_extension("tmp");
         let mut file = OpenOptions::new()
             .create(true)
@@ -437,9 +441,9 @@ impl JobRegistry {
         // A saved workflow settlement must precede its guest continuation even
         // when the node, rather than only the owner process, loses power.
         #[cfg(unix)]
-        if let Some(parent) = self.path.parent() {
-            fs::File::open(parent)?.sync_all()?;
-        }
+        parent.sync_all().map_err(|error| io::Error::other(format!(
+            "job publication is visible but durability is unconfirmed: {error}"
+        )))?;
         Ok(())
     }
 }

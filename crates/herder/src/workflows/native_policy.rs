@@ -390,10 +390,17 @@ impl NativeExecPolicy {
     }
 
     pub fn authorize_identity(&self, identity: &ConnectionIdentity) -> Result<(), ExecError> {
+        self.authorize_bound_identity(identity)?;
+        if self.authority_check.as_ref().is_some_and(|check| !check()) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    pub(super) fn authorize_bound_identity(&self, identity: &ConnectionIdentity) -> Result<(), ExecError> {
         if !matches!(identity.caller(),Caller::Principal(p) if p.id.0==self.principal)
             || self.config.uid != unsafe { libc::geteuid() }
             || self.config.gid != unsafe { libc::getegid() }
-            || self.authority_check.as_ref().is_some_and(|check| !check())
         {
             return Err(denied());
         }

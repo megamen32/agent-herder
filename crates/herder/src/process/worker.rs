@@ -283,6 +283,7 @@ fn supervise_command(
                     &request.cwd,
                     isolation,
                     &options.env,
+                    request.deadline_unix_ms,
                 )?;
                 isolated_launch = Some(observation);
                 command
@@ -311,6 +312,7 @@ fn supervise_command(
                 .stderr(Stdio::from(stderr));
         }
         native_options = options;
+        let deadline = request.deadline_unix_ms;
         unsafe {
             command.pre_exec(move || {
                 if native {
@@ -339,6 +341,20 @@ fn supervise_command(
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
+                // Last boundary before exec, after all input/mount/cwd work.
+                // clock_gettime is async-signal-safe; no allocator or Rust
+                // clock initialization is permitted in this forked child.
+                if let Some(deadline) = deadline {
+                    let mut time: libc::timespec = std::mem::zeroed();
+                    if libc::clock_gettime(libc::CLOCK_REALTIME, &mut time) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let now = (time.tv_sec as u64).saturating_mul(1000)
+                        .saturating_add(time.tv_nsec as u64 / 1_000_000);
+                    if now >= deadline {
+                        return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
+                    }
+                }
                 Ok(())
             });
         }
@@ -347,11 +363,18 @@ fn supervise_command(
     let mut child = match spawn {
         Ok(child) => child,
         Err(error) => {
+            let reason = if error.raw_os_error() == Some(libc::ETIMEDOUT)
+                && request.deadline_unix_ms.is_some_and(|deadline| unix_millis().is_ok_and(|now| now >= deadline))
+            {
+                CompletionReason::TimedOut
+            } else {
+                CompletionReason::LaunchFailed
+            };
             finish(
                 store,
                 &mut record,
                 hooks,
-                CompletionReason::LaunchFailed,
+                reason,
                 true,
                 false,
                 Some(bounded_detail(error)),
@@ -458,6 +481,9 @@ fn supervise_command(
                 // positive private helper message supplies the program result.
                 record.root_exit = None;
                 match observation.finish() {
+                    Ok(super::native_spawn::Result::TimedOut) if stop.is_none() => {
+                        stop = Some((CompletionReason::TimedOut, now, "absolute deadline reached before isolated command spawn".into()));
+                    }
                     Ok(super::native_spawn::Result::Completed(status)) => {
                         record.root_exit = Some(status);
                     }

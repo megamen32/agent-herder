@@ -363,13 +363,14 @@ fn native_resume_journal(
     }) {
         return Err("exec_reconcile_required");
     }
-    let mut kept = resume_journal(journal, source_changed, rerun);
-    // Native outcomes are immutable even when a sibling failed, the process
-    // failed to spawn, or an explicit cancellation completed its process tree.
-    // Replaying the same source must observe that result, never reissue it.
-    kept.extend(journal.iter().filter(|(_, value)| value.native_receipt().is_some())
-        .map(|(key, value)| (key.clone(), value.clone())));
-    Ok(kept)
+    if has_native_work || has_receipts {
+        // A caught error may have selected a dependency, branch or named step
+        // key. Recomputing even a non-native prerequisite can allocate a fresh
+        // native identity. Preserve every recorded causal decision, including
+        // errors; arbitrary guest control flow has no smaller proven frontier.
+        return Ok(journal.clone());
+    }
+    Ok(resume_journal(journal, source_changed, rerun))
 }
 
 fn last_report(events: &[Value]) -> Value {
@@ -2087,7 +2088,7 @@ fn workflow_caller_allowed(caller: Option<&str>, owner: Option<&str>) -> bool {
     caller.is_some_and(|principal| owner.is_none_or(|owner| owner == principal))
 }
 
-fn workflow_job_access_allowed(
+pub(crate) fn workflow_job_access_allowed(
     caller: Option<&str>,
     host_owner: Option<&str>,
     recorded_owner: Option<&str>,
@@ -2097,6 +2098,23 @@ fn workflow_job_access_allowed(
     workflow_caller_allowed(caller, host_owner)
         && workflow_caller_allowed(caller, recorded_owner.or(host_owner))
         && (!native_enabled || instance_matches)
+}
+
+fn timer_deadlines(pending: &[PendingCall], previous: Option<&Value>, due_at: Option<u64>, now: u64) -> BTreeMap<String, u64> {
+    let timers: Vec<_> = pending.iter().filter(|call| call.kind == "sleep"
+        || (call.kind == "wait" && call.args["kind"] == "timer")).collect();
+    timers.iter().map(|call| {
+        let saved = previous.and_then(|previous| {
+            previous["timer_deadlines"][&call.key].as_u64().or_else(|| {
+                previous["pending"].as_array()
+                    .filter(|calls| calls.iter().any(|saved| saved["key"] == call.key && saved["kind"] == call.kind))
+                    .and_then(|_| previous["due_at"].as_u64())
+            })
+        });
+        let delay = if call.kind == "sleep" { call.args["value"].as_u64() } else { call.args["delayMs"].as_u64() }.unwrap_or(0);
+        let initial = if timers.len() == 1 { due_at } else { None }.unwrap_or_else(|| now.saturating_add(delay));
+        (call.key.clone(), saved.unwrap_or(initial))
+    }).collect()
 }
 
 pub struct WorkflowHost {
@@ -2276,13 +2294,16 @@ impl WorkflowApplication {
             catalog::Request::JobCancel(input) => (input.job_id.clone(), true),
             _ => return None,
         };
-        if let Ok(Some(job)) = self.jobs.get(&id) {
-            if !self.caller_owns_job(identity, &job) {
-                return Some(Self::error("unauthorized"));
-            }
-            if let Err(error) = self.authorize_exec_job(&job) {
-                return Some(CallToolResult::structured_error(json!(error)));
-            }
+        let job = match self.jobs.get(&id) {
+            Ok(Some(job)) => job,
+            Ok(None) => return Some(Self::error("job_not_found")),
+            Err(_) => return Some(Self::error("job_store_unavailable")),
+        };
+        if !self.caller_owns_job(identity, &job) {
+            return Some(Self::error("unauthorized"));
+        }
+        if let Err(error) = self.authorize_exec_job(&job) {
+            return Some(CallToolResult::structured_error(json!(error)));
         }
         let response = self.jobs.call(identity, request).await;
         if cancelling
@@ -2340,7 +2361,7 @@ impl WorkflowApplication {
                 || job
                     .metadata
                     .as_ref()
-                    .is_some_and(|metadata| metadata["native_exec_protocol"] == 1)
+                    .is_some_and(|metadata| metadata["native_exec_protocol"] == 1 || metadata["source"].is_string())
         })
     }
 
@@ -2534,7 +2555,9 @@ impl WorkflowApplication {
                 return Ok(job);
             }
         }
-        let mut metadata = json!({"args": args, "stable_ask_keys": true, "workflow_name": name, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
+        // Admission and its exact compiled source are one durable write. A
+        // Queued run has not claimed a guest step and can safely be recovered.
+        let mut metadata = json!({"source": source, "args": args, "stable_ask_keys": true, "workflow_name": name, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
         if let Some(instance) = self.owner_instance() {
             metadata["owner_instance_id"] = json!(instance);
         }
@@ -2944,6 +2967,21 @@ impl WorkflowApplication {
                 self.cancel(&job.id);
                 continue;
             }
+            if job.state == JobState::Queued {
+                if let Some(source) = job.metadata.as_ref().and_then(|meta| meta["source"].as_str()) {
+                    // spawn_advance durably claims the record before effects;
+                    // concurrent ticks and repeated Run calls share that claim.
+                    self.spawn_advance(job.id.clone(), source.to_owned(), Journal::new());
+                } else {
+                    let _ = self.jobs.update(&job.id, |job| {
+                        if job.state == JobState::Queued {
+                            job.state = JobState::Failed;
+                            job.error = Some("workflow_snapshot_missing".into());
+                        }
+                    });
+                }
+                continue;
+            }
             if !matches!(job.state, JobState::Waiting | JobState::Interrupted) {
                 if job.state.terminal()
                     && let Some((worker, key)) = repair_worker(job)
@@ -2988,6 +3026,21 @@ impl WorkflowApplication {
             }
             let pending: Vec<PendingCall> =
                 serde_json::from_value(result["pending"].clone()).unwrap_or_default();
+            // A due timer is a settled sibling, even if an exec is waiting for
+            // capacity. Commit it before the admission-only replay can occur.
+            if result["due_at"].as_u64().is_some_and(|due| due <= unix_ms()) {
+                let mut next = journal;
+                for call in pending.iter().filter(|call| {
+                    (call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer"))
+                        && !result["timer_deadlines"][&call.key].as_u64().is_some_and(|due| due > unix_ms())
+                }) {
+                    stamp_journal(&mut next, call, JournalValue::Ok {
+                        ok: true, value: Value::Null, rev: 0, issued_rev: 0,
+                    });
+                }
+                self.spawn_advance(job.id.clone(), source.to_owned(), next);
+                continue;
+            }
             if self.drive_exec_calls(&job.id, source, &pending) {
                 continue;
             }
@@ -3262,25 +3315,6 @@ impl WorkflowApplication {
                     }
                 }
             }
-            let due_at = result["due_at"].as_u64();
-            if due_at.is_some_and(|due| due <= unix_ms()) {
-                let mut next = journal;
-                for call in pending.iter().filter(|call| {
-                    call.kind == "sleep" || (call.kind == "wait" && call.args["kind"] == "timer")
-                }) {
-                    stamp_journal(
-                        &mut next,
-                        call,
-                        JournalValue::Ok {
-                            ok: true,
-                            value: Value::Null,
-                            rev: 0,
-                            issued_rev: 0,
-                        },
-                    );
-                }
-                self.spawn_advance(job.id.clone(), source.to_owned(), next);
-            }
         }
     }
 
@@ -3503,6 +3537,13 @@ impl WorkflowApplication {
             // can allocate their next step identities.
             if let Some(result) = job.result.as_mut() {
                 result["journal"] = json!(current);
+                if let Some(cursor) = &cursor {
+                    result["dispatch"][&key]["last_message_id"] = json!(cursor);
+                }
+                if let Some(metadata) = &mut job.metadata {
+                    metadata["journal"] = result["journal"].clone();
+                    metadata["dispatch"] = result["dispatch"].clone();
+                }
             }
             claimed_journal = Some(current);
             job.state = JobState::Running;
@@ -3965,6 +4006,8 @@ impl WorkflowApplication {
                     })
                     .collect();
                 let previous = self.jobs.get(id).ok().flatten().and_then(|job| job.result);
+                let timers = timer_deadlines(&pending, previous.as_ref(), due_at, unix_ms());
+                let due_at = timers.values().copied().min();
                 let pending: Vec<PendingCall> = pending
                     .iter()
                     .map(|call| {
@@ -4003,6 +4046,7 @@ impl WorkflowApplication {
                     "journal": journal,
                     "pending": pending,
                     "due_at": due_at,
+                    "timer_deadlines": timers,
                     "dispatch": dispatch,
                     "cpu_ms": cpu_ms,
                     "stable_exec_order": stable_exec_order,
@@ -6991,10 +7035,7 @@ impl ApplicationPort for WorkflowApplication {
                     }
                 },
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
-                    if let Ok(Some(job)) = self.jobs.get(&run_id) {
-                        if !self.caller_owns_job(identity, &job) { return Some(Self::error("unauthorized")); }
-                        if let Err(error) = self.authorize_exec_job(&job) { return Some(CallToolResult::structured_error(json!(error))); }
-                    }
+                    if let Err(error) = self.authorize_run_access(identity, &run_id) { return Some(error); }
                     let job = self.jobs.cancel(&run_id).ok().flatten();
                     if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
                         self.abort(&run_id);
@@ -7529,7 +7570,7 @@ mod tests {
         ]);
         sequence_journal(&mut journal);
         let resumed = native_resume_journal(&journal, true, false, &[]).unwrap();
-        assert_eq!(resumed.keys().cloned().collect::<Vec<_>>(), ["1:exec", "2:exec"]);
+        assert_eq!(resumed.keys().cloned().collect::<Vec<_>>(), ["0:mcp", "1:exec", "2:exec"]);
         assert_eq!(resumed["1:exec"], journal["1:exec"]);
         assert_eq!(resumed["2:exec"], journal["2:exec"]);
     }
@@ -14786,5 +14827,19 @@ mod tests {
         app.jobs.update(&job.id, |job| { job.result=Some(first);job.metadata=Some(meta); }).unwrap();
         let (next, _) = app.snapshot(&job.id, "source", &Journal::new(), &[], &json!({}), Some((&pending, Some(999))), None);
         assert_eq!(next["due_at"], 100, "slot contention cannot restart an existing sleep");
+    }
+
+    #[test]
+    fn review_timer_deadline_plan_retains_each_pending_timer_independently() {
+        let calls = vec![
+            PendingCall {key:"a".into(),kind:"sleep".into(),args:json!({"value":10}),issued_rev:0},
+            PendingCall {key:"b".into(),kind:"wait".into(),args:json!({"kind":"timer","delayMs":30}),issued_rev:0},
+        ];
+        let first = timer_deadlines(&calls, None, None, 100);
+        assert_eq!(first, BTreeMap::from([("a".into(),110),("b".into(),130)]));
+        let prior = json!({"pending":calls,"timer_deadlines":first,"due_at":110});
+        assert_eq!(timer_deadlines(&calls, Some(&prior), Some(999), 200), first);
+        assert_eq!(timer_deadlines(&calls[1..], Some(&prior), None, 500), BTreeMap::from([("b".into(),130)]));
+        assert!(timer_deadlines(&[], Some(&prior), Some(1), 200).is_empty());
     }
 }

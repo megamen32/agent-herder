@@ -6,10 +6,16 @@ fn main() {
             .next()
             .and_then(|value| value.into_string().ok())
             .and_then(|value| value.parse::<std::os::fd::RawFd>().ok());
+        let deadline = internal.next().and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse::<u64>().ok());
         let separator = internal.next();
-        let result = match (descriptor, separator.as_deref()) {
-            (Some(descriptor), Some(value)) if value == "--" => {
-                herder::process::run_isolated_child(descriptor, internal.collect())
+        let result = match (descriptor, deadline, separator.as_deref()) {
+            (Some(descriptor), Some(deadline), Some(value)) if descriptor >= 3 && value == "--" => {
+                use std::os::fd::FromRawFd;
+                // This internal entry point owns the inherited descriptor;
+                // there is no second Rust owner in the freshly exec'd process.
+                let descriptor = unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor) };
+                herder::process::run_isolated_child(descriptor, internal.collect(), (deadline != 0).then_some(deadline))
             }
             _ => Err(std::io::Error::other("invalid isolated helper invocation")),
         };
