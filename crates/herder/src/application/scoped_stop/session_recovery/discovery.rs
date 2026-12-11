@@ -209,9 +209,11 @@ fn recovery_scan_plan(has_cohort: bool, native_first: bool, start_limit: u32) ->
 }
 
 enum RecoveryCandidateFacts {
-    Source {
-        instance_matches: bool,
-        harness_matches: bool,
+    SourceInstance {
+        matches: bool,
+    },
+    SourceHarness {
+        matches: bool,
     },
     Owner {
         owned: bool,
@@ -235,8 +237,10 @@ enum RecoveryCandidateFacts {
     RegistrationHold {
         held: bool,
     },
-    Native {
+    NativeMembership {
         in_cohort: bool,
+    },
+    NativeRecency {
         is_recent: bool,
     },
 }
@@ -255,11 +259,10 @@ enum RecoveryCandidateDecision {
 fn recovery_candidate_decision(facts: RecoveryCandidateFacts) -> RecoveryCandidateDecision {
     use RecoveryCandidateDecision as D;
     match facts {
-        RecoveryCandidateFacts::Source {
-            instance_matches,
-            harness_matches,
-        } => {
-            if instance_matches && harness_matches {
+        RecoveryCandidateFacts::SourceInstance { matches }
+        | RecoveryCandidateFacts::SourceHarness { matches }
+        | RecoveryCandidateFacts::NativeRecency { is_recent: matches } => {
+            if matches {
                 D::Continue
             } else {
                 D::Skip
@@ -314,14 +317,11 @@ fn recovery_candidate_decision(facts: RecoveryCandidateFacts) -> RecoveryCandida
                 D::Register
             }
         }
-        RecoveryCandidateFacts::Native {
-            in_cohort,
-            is_recent,
-        } => {
-            if !in_cohort && is_recent {
-                D::Continue
-            } else {
+        RecoveryCandidateFacts::NativeMembership { in_cohort } => {
+            if in_cohort {
                 D::Skip
+            } else {
+                D::Continue
             }
         }
     }
@@ -423,10 +423,12 @@ impl SessionRecovery {
         start_limit: u32,
     ) {
         let listing = self.discovery.listing.as_ref();
-        if recovery_candidate_decision(RecoveryCandidateFacts::Source {
-            instance_matches: listing.instance() == self.control.instance(),
-            harness_matches: listing.harness() == self.control.harness(),
+        if recovery_candidate_decision(RecoveryCandidateFacts::SourceInstance {
+            matches: listing.instance() == self.control.instance(),
         }) == RecoveryCandidateDecision::Skip
+            || recovery_candidate_decision(RecoveryCandidateFacts::SourceHarness {
+                matches: listing.harness() == self.control.harness(),
+            }) == RecoveryCandidateDecision::Skip
         {
             return;
         }
@@ -441,12 +443,12 @@ impl SessionRecovery {
             // Explicit IDs have their own cursor, including IDs absent from
             // the native recent page.
             let in_cohort = exact.is_some_and(|ids| ids.contains(id));
-            // Keep the existing clock-aware recency observation at its original boundary.
-            let is_recent = if in_cohort { false } else { recent(updated) };
-            if recovery_candidate_decision(RecoveryCandidateFacts::Native {
-                in_cohort,
-                is_recent,
-            }) == RecoveryCandidateDecision::Continue
+            if recovery_candidate_decision(RecoveryCandidateFacts::NativeMembership { in_cohort })
+                == RecoveryCandidateDecision::Continue
+                // Keep the clock observation after the cohort decision, as before.
+                && recovery_candidate_decision(RecoveryCandidateFacts::NativeRecency {
+                    is_recent: recent(updated),
+                }) == RecoveryCandidateDecision::Continue
                 && self
                     .recover_listed(identity, principal, id)
                     .unwrap_or(false)
@@ -476,10 +478,12 @@ impl SessionRecovery {
             return Ok(false);
         };
         let probe = self.discovery.listing.as_ref();
-        if recovery_candidate_decision(RecoveryCandidateFacts::Source {
-            instance_matches: probe.instance() == self.control.instance(),
-            harness_matches: probe.harness() == self.control.harness(),
+        if recovery_candidate_decision(RecoveryCandidateFacts::SourceInstance {
+            matches: probe.instance() == self.control.instance(),
         }) == RecoveryCandidateDecision::Skip
+            || recovery_candidate_decision(RecoveryCandidateFacts::SourceHarness {
+                matches: probe.harness() == self.control.harness(),
+            }) == RecoveryCandidateDecision::Skip
         {
             return Ok(false);
         }
@@ -675,26 +679,22 @@ mod tests {
         let cases = [
             (
                 "foreign instance",
-                F::Source {
-                    instance_matches: false,
-                    harness_matches: true,
-                },
+                F::SourceInstance { matches: false },
                 D::Skip,
+            ),
+            (
+                "same instance",
+                F::SourceInstance { matches: true },
+                D::Continue,
             ),
             (
                 "foreign harness",
-                F::Source {
-                    instance_matches: true,
-                    harness_matches: false,
-                },
+                F::SourceHarness { matches: false },
                 D::Skip,
             ),
             (
-                "same source",
-                F::Source {
-                    instance_matches: true,
-                    harness_matches: true,
-                },
+                "same harness",
+                F::SourceHarness { matches: true },
                 D::Continue,
             ),
             ("foreign owner", F::Owner { owned: false }, D::Skip),
@@ -788,35 +788,23 @@ mod tests {
                 D::Register,
             ),
             (
-                "recent explicit cohort uses its own cursor",
-                F::Native {
-                    in_cohort: true,
-                    is_recent: true,
-                },
+                "explicit cohort uses its own cursor",
+                F::NativeMembership { in_cohort: true },
                 D::Skip,
             ),
             (
-                "old explicit cohort uses its own cursor",
-                F::Native {
-                    in_cohort: true,
-                    is_recent: false,
-                },
-                D::Skip,
+                "native candidate needs recency observation",
+                F::NativeMembership { in_cohort: false },
+                D::Continue,
             ),
             (
                 "recent native candidate",
-                F::Native {
-                    in_cohort: false,
-                    is_recent: true,
-                },
+                F::NativeRecency { is_recent: true },
                 D::Continue,
             ),
             (
                 "native recency refused",
-                F::Native {
-                    in_cohort: false,
-                    is_recent: false,
-                },
+                F::NativeRecency { is_recent: false },
                 D::Skip,
             ),
         ];
