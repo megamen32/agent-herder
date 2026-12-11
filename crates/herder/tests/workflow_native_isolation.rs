@@ -98,7 +98,12 @@ fn review_native_isolation_private_env_reaches_only_the_guest() {
     assert!(!command.get_envs().any(|(_, value)| value.is_some()));
     let output = command.output().unwrap();
     assert!(output.status.success());
-    assert_eq!(output.stdout, "PRIVATE_CANARY=synthetic-secret-значение\n".as_bytes());
+    let output = String::from_utf8(output.stdout).unwrap();
+    let actual: BTreeMap<_, _> = output.lines().map(|line| line.split_once('=').unwrap()).collect();
+    assert_eq!(actual, BTreeMap::from([
+        ("PRIVATE_CANARY", "synthetic-secret-значение"),
+        ("PWD", temp.path().to_str().unwrap()),
+    ]));
 }
 
 #[test]

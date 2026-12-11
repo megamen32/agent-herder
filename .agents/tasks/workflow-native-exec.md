@@ -430,3 +430,17 @@ On `297619d1`, all 13 new review regressions failed for their intended reasons
 shares workflow wait authorization, and retains process uncertainty separately
 from an empty-tree proof. Policy/core extraction and remaining review validation
 are still in progress; this is not a claim that the full acceptance gate passed.
+
+Candidate `aca6f100`: 99 library tests, 29 native IO tests, all 14 native workflow
+tests and all eight policy tests pass. Five of six isolation tests pass; the
+private-env test additionally observes bubblewrap's documented workspace `PWD`.
+Its exact environment assertion is corrected to allow only the requested canary
+and that known workspace value. No host environment is allowed. Remaining
+library RED cases are included in the next focused run.
+
+The next RED checkpoint extends the real MCP test to generic job aliases with
+an unavailable AI adapter, requires actual descendant readiness/termination,
+and uses a release file across the server restart. It also reproduces repeated
+historical record reads in capacity admission. The planned capacity index lives
+inside the existing execution store and its existing admission lock; no manager,
+scheduler or independent job journal is added.

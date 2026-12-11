@@ -613,7 +613,7 @@ async fn terminal_failure_retires_sibling(first: &str) {
     app.start_tick();
     let source = format!(
         r#"export default async function main() {{ return await Promise.all([
-            {first}, exec({{argv:["/bin/sh","-c","sleep 30 & wait"],timeoutMs:60000}})
+            {first}, exec({{argv:["/bin/sh","-c","echo ready > running-sibling.ready; sleep 30 & wait"],timeoutMs:60000}})
         ]); }}"#
     );
     let id = f
@@ -635,7 +635,7 @@ async fn workflow_native_exec_terminal_invalid_arguments_retires_prepared_siblin
 
 #[tokio::test]
 async fn workflow_native_exec_terminal_spawn_failure_retires_running_sibling() {
-    terminal_failure_retires_sibling(r#"(async () => { await sleep(1000); return await exec({argv:["/missing-native-test-program"]}); })()"#).await;
+    terminal_failure_retires_sibling(r#"(async () => { await exec({argv:["/bin/sh","-c","while [ ! -f running-sibling.ready ]; do /bin/sleep 0.02; done"]}); return await exec({argv:["/missing-native-test-program"]}); })()"#).await;
 }
 
 #[tokio::test]

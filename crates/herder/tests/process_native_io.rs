@@ -195,6 +195,37 @@ fn review_native_failed_direct_worker_spawn_releases_reservation() {
 }
 
 #[test]
+fn review_native_admission_does_not_reread_retired_execution_history() {
+    let f = Fixture::new();
+    let limits = ExecutionLimits { per_scope: 1, per_principal: 1, total: 1 };
+    let first = f.store.prepare_start_limited(f.request("retired", vec!["/usr/bin/true"], "", 64), limits).unwrap();
+    f.store.try_cancel_unlaunched(&first.execution_ref).unwrap();
+    let second = f.store.prepare_start_limited(f.request("active", vec!["/usr/bin/true"], "", 64), limits).unwrap();
+    // Admission has verified the first receipt and retired its capacity. Make
+    // only that historical record unavailable to detect accidental re-reading.
+    let directory = f.store.execution_directory(&first.execution_ref).unwrap();
+    fs::rename(directory.join("record.json"), directory.join("retained-record.json")).unwrap();
+    f.store.try_cancel_unlaunched(&second.execution_ref).unwrap();
+    let third = f.store.prepare_start_limited(f.request("next", vec!["/usr/bin/true"], "", 64), limits)
+        .expect("capacity reconciliation should inspect active reservations, not all historical records");
+    f.store.try_cancel_unlaunched(&third.execution_ref).unwrap();
+}
+
+#[test]
+fn review_native_terminal_receipt_recovery_retries_private_input_cleanup() {
+    let f = Fixture::new();
+    let request = f.request("cleanup", vec!["/usr/bin/true"], "synthetic-private-input", 64);
+    let record = f.store.prepare_start(request).unwrap();
+    let directory = f.store.execution_directory(&record.execution_ref).unwrap();
+    let input = fs::read(directory.join("input.json")).unwrap();
+    f.store.try_cancel_unlaunched(&record.execution_ref).unwrap();
+    fs::write(directory.join("input.json"), input).unwrap();
+    let snapshot = f.store.status(&record.execution_ref).unwrap();
+    assert!(snapshot.record.receipt.unwrap().tree_complete);
+    assert!(!directory.join("input.json").exists());
+}
+
+#[test]
 fn native_io_argv_does_not_invoke_an_implicit_shell() {
     let f = Fixture::new();
     let literal = "two words; $(touch unexpected) * $VISIBLE";
@@ -670,16 +701,25 @@ fn native_io_timeout_and_cancel_finish_owned_descendants() {
         ("timeout", false, CompletionReason::TimedOut),
         ("cancel", true, CompletionReason::Cancelled),
     ] {
+        let marker = f.directory.path().join(format!("{key}.pid"));
+        let command = format!("setsid /bin/sh -c 'echo $$ > {key}.pid; exec /bin/sleep 20' & wait");
         let mut request = f.request(
             key,
-            vec!["/bin/sh", "-c", "setsid /bin/sleep 20 & /bin/sleep 20"],
+            vec!["/bin/sh", "-c", &command],
             "",
             64,
         );
         if !cancel {
-            request.deadline_unix_ms = Some(unix_millis().unwrap() + 200);
+            request.deadline_unix_ms = Some(unix_millis().unwrap() + 2000);
         }
         let execution = f.start(request);
+        let ready_deadline = Instant::now() + Duration::from_secs(3);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(&marker).ok().and_then(|text| text.trim().parse::<u32>().ok()) { break pid; }
+            assert!(Instant::now() < ready_deadline, "owned descendant must actually start before testing termination");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let child = herder::process::capture_process(pid, "native-io-test").unwrap();
         if cancel {
             f.store.cancel(&execution).unwrap();
         }
@@ -687,6 +727,7 @@ fn native_io_timeout_and_cancel_finish_owned_descendants() {
         assert_eq!(receipt.reason, expected);
         assert!(receipt.tree_complete);
         assert!(!receipt.process_may_be_running);
+        assert_eq!(herder::process::observe_process(&child), herder::process::ProcessObservation::Gone);
     }
 }
 

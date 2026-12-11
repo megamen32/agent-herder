@@ -315,7 +315,7 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
     );
     client.save("native-marker",r#"export default async function main(args: { work: string }) {
       const git = await exec({argv:["git","status","--short"],cwd:args.work});
-      const marker = await step("marker", async s => s.exec({argv:["/bin/sh","-c","printf 'one-marker\\n' >> marker.txt; sleep 3; printf finished"],cwd:args.work,timeoutMs:10000}));
+      const marker = await step("marker", async s => s.exec({argv:["/bin/sh","-c","printf 'one-marker\\n' >> marker.txt; while [ ! -f restart.release ]; do /bin/sleep 0.02; done; printf finished"],cwd:args.work,timeoutMs:10000}));
       return {git,marker};
     }"#);
     let args = json!({"work":f.work});
@@ -324,7 +324,7 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
         value["executions"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["state"] == "running"))
-            && f.work.join("marker.txt").exists()
+            && fs::read_to_string(f.work.join("marker.txt")).is_ok_and(|text| text == "one-marker\n")
     });
     let execution = running["executions"]
         .as_array()
@@ -335,6 +335,8 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
         .clone();
     drop(client); // SIGKILL only the dev Herder, leaving its detached worker alive.
     let mut client = f.start();
+    client.until(&id, |value| value["executions"].as_array().is_some_and(|rows| rows.iter().any(|row| row["executionId"] == execution && row["state"] == "running")));
+    fs::write(f.work.join("restart.release"), "continue").unwrap();
     let complete = client.until(&id, |value| value["state"] == "completed");
     assert_eq!(complete["result"]["git"]["exitCode"], 0);
     assert_eq!(complete["result"]["marker"]["stdout"], "finished");
@@ -343,6 +345,8 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
         assert_eq!(client.status(&id)["state"], "completed");
     }
     assert_eq!(client.run("native-marker", args), id);
+    assert_eq!(client.call("job_get", json!({"jobId":id}))["job"]["id"],id);
+    assert!(client.call("job_list", json!({"limit":20}))["jobs"].as_array().unwrap().iter().any(|job| job["id"] == id));
     assert_eq!(
         fs::read_to_string(f.work.join("marker.txt")).unwrap(),
         "one-marker\n"
@@ -367,16 +371,19 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
     f.assert_no_sessions();
 
     client.save("native-cancel",r#"export default async function main(args: { work: string }) {
-       return await exec({argv:["/bin/sh","-c","setsid /bin/sleep 20 & /bin/sleep 20"],cwd:args.work,timeoutMs:10000});
+       return await exec({argv:["/bin/sh","-c","setsid /bin/sh -c 'echo $$ > detached.pid; exec /bin/sleep 20' & wait"],cwd:args.work,timeoutMs:10000});
     }"#);
     let mut unrelated = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     let cancel = client.run("native-cancel", json!({"work":f.work}));
     client.until(&cancel, |value| {
-        value["executions"]
+        fs::read_to_string(f.work.join("detached.pid")).is_ok_and(|text| text.trim().parse::<u32>().is_ok()) && value["executions"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|r| r["state"] == "running"))
     });
+    let descendant: u32 = fs::read_to_string(f.work.join("detached.pid")).unwrap().trim().parse().unwrap();
+    let descendant = herder::process::capture_process(descendant, "mcp-test").unwrap();
     client.call("workflow_cancel", json!({"run_id":cancel}));
+    assert_eq!(client.call("job_cancel", json!({"jobId":cancel}))["job"]["id"],cancel);
     let cancelled = client.until(&cancel, |value| value["state"] == "cancelled");
     assert!(
         cancelled["executions"]
@@ -385,6 +392,7 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
             .iter()
             .all(|r| r["state"] == "cancelled")
     );
+    assert_eq!(herder::process::observe_process(&descendant), herder::process::ProcessObservation::Gone, "cancelled receipt must match actual descendant termination");
     assert!(unrelated.try_wait().unwrap().is_none());
     unrelated.kill().unwrap();
     unrelated.wait().unwrap();
