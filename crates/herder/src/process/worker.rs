@@ -208,6 +208,147 @@ fn finish(
     finalize_hooks(store, record, hooks)
 }
 
+type SupervisionStop = (CompletionReason, u64, String);
+
+#[derive(Debug)]
+enum HookObservation {
+    NotObserved,
+    Passed,
+    Failed {
+        reason: CompletionReason,
+        detail: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct SupervisionFacts<'a> {
+    stop: Option<&'a SupervisionStop>,
+    isolation_failure: Option<&'a str>,
+    capture_failure: Option<&'a str>,
+    root_exited: bool,
+    root_observed: bool,
+    kernel_tree_empty: Option<bool>,
+    members_empty: Option<bool>,
+    heartbeat_applied: bool,
+    last_saved_ms: u64,
+    hook: &'a HookObservation,
+    cancellation_requested: Option<bool>,
+    deadline_ms: Option<u64>,
+    stop_grace_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopSignal {
+    Term,
+    Kill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupervisionAction {
+    ObserveRoot,
+    ObserveKernelTree,
+    ObserveMembers,
+    CompleteTree,
+    RecordHeartbeat { persist: bool },
+    ObserveHook,
+    ObserveCancellation,
+    Signal(StopSignal),
+    Continue,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SupervisionDecision {
+    stop: Option<SupervisionStop>,
+    action: SupervisionAction,
+}
+
+/// Choose observations and stop actions from one cycle's data and fixed time.
+fn supervision_decision(now_ms: u64, facts: SupervisionFacts<'_>) -> SupervisionDecision {
+    let mut stop = facts.stop.cloned().or_else(|| {
+        facts
+            .isolation_failure
+            .or(facts.capture_failure)
+            .map(|detail| (CompletionReason::ObservationLost, now_ms, detail.to_owned()))
+    });
+    let observation = if !facts.root_exited && !facts.root_observed {
+        Some(SupervisionAction::ObserveRoot)
+    } else if facts.root_exited && facts.kernel_tree_empty.is_none() {
+        Some(SupervisionAction::ObserveKernelTree)
+    } else if facts.members_empty.is_none() {
+        Some(SupervisionAction::ObserveMembers)
+    } else {
+        None
+    };
+    if let Some(action) = observation {
+        return SupervisionDecision { stop, action };
+    }
+    // Completion proof wins before any fresh heartbeat, hook, cancel or deadline.
+    if facts.root_exited
+        && facts.kernel_tree_empty == Some(true)
+        && facts.members_empty == Some(true)
+    {
+        return SupervisionDecision {
+            stop,
+            action: SupervisionAction::CompleteTree,
+        };
+    }
+    if !facts.heartbeat_applied {
+        return SupervisionDecision {
+            stop,
+            action: SupervisionAction::RecordHeartbeat {
+                persist: now_ms.saturating_sub(facts.last_saved_ms) >= 500,
+            },
+        };
+    }
+    if stop.is_none() {
+        match facts.hook {
+            HookObservation::NotObserved => {
+                return SupervisionDecision {
+                    stop,
+                    action: SupervisionAction::ObserveHook,
+                };
+            }
+            HookObservation::Passed => {}
+            HookObservation::Failed { reason, detail } => {
+                stop = Some((*reason, now_ms, detail.clone()));
+            }
+        }
+    }
+    if stop.is_none() {
+        match facts.cancellation_requested {
+            None => {
+                return SupervisionDecision {
+                    stop,
+                    action: SupervisionAction::ObserveCancellation,
+                };
+            }
+            Some(true) => {
+                stop = Some((
+                    CompletionReason::Cancelled,
+                    now_ms,
+                    "execution cancellation requested".into(),
+                ));
+            }
+            Some(false) if facts.deadline_ms.is_some_and(|deadline| now_ms >= deadline) => {
+                stop = Some((
+                    CompletionReason::TimedOut,
+                    now_ms,
+                    "absolute execution deadline reached".into(),
+                ));
+            }
+            Some(false) => {}
+        }
+    }
+    let action = match &stop {
+        Some((_, since, _)) if now_ms.saturating_sub(*since) >= facts.stop_grace_ms => {
+            SupervisionAction::Signal(StopSignal::Kill)
+        }
+        Some(_) => SupervisionAction::Signal(StopSignal::Term),
+        None => SupervisionAction::Continue,
+    };
+    SupervisionDecision { stop, action }
+}
+
 fn supervise_command(
     store: &ExecutionStore,
     mut record: ExecutionRecord,
@@ -380,7 +521,8 @@ fn supervise_command(
                     if libc::clock_gettime(libc::CLOCK_REALTIME, &mut time) != 0 {
                         return Err(io::Error::last_os_error());
                     }
-                    let now = (time.tv_sec as u64).saturating_mul(1000)
+                    let now = (time.tv_sec as u64)
+                        .saturating_mul(1000)
                         .saturating_add(time.tv_nsec as u64 / 1_000_000);
                     if now >= deadline {
                         return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
@@ -395,7 +537,9 @@ fn supervise_command(
         Ok(child) => child,
         Err(error) => {
             let reason = if error.raw_os_error() == Some(libc::ETIMEDOUT)
-                && request.deadline_unix_ms.is_some_and(|deadline| unix_millis().is_ok_and(|now| now >= deadline))
+                && request
+                    .deadline_unix_ms
+                    .is_some_and(|deadline| unix_millis().is_ok_and(|now| now >= deadline))
             {
                 CompletionReason::TimedOut
             } else {
@@ -451,151 +595,177 @@ fn supervise_command(
     let mut last_saved = 0_u64;
     loop {
         let now = unix_millis()?;
-        if let Some(observation) = &mut isolated_launch
-            && let Err(error) = observation.poll()
-            && stop.is_none()
-        {
-            stop = Some((
-                CompletionReason::ObservationLost,
-                now,
-                bounded_detail(error),
-            ));
-        }
-        if let Some(capture) = &capture {
-            match capture.progress() {
-                Ok(stats) => record.io_progress = Some(stats),
-                Err(error) if stop.is_none() => {
-                    stop = Some((
-                        CompletionReason::ObservationLost,
-                        now,
-                        bounded_detail(error),
-                    ))
-                }
-                Err(_) => (),
+        // These observations happen once every cycle, including during a stop.
+        let isolation_failure = isolated_launch
+            .as_mut()
+            .and_then(|observation| observation.poll().err())
+            .map(bounded_detail);
+        let capture_failure = match capture.as_ref().map(|capture| capture.progress()) {
+            Some(Ok(stats)) => {
+                record.io_progress = Some(stats);
+                None
             }
-        }
-        if record.root_exit.is_none()
-            && let Some(status) = child.try_wait()?
-        {
-            record.root_exit = Some(ProcessExit {
-                exit_code: status.code(),
-                signal: status.signal(),
-            });
-        }
-        let no_children_remaining = if record.root_exit.is_some() {
-            let reaped = platform::reap_adopted(record.tree_scope.as_ref())?;
-            descendant_failure |= reaped.failed;
-            reaped.none_remaining
-        } else {
-            false
+            Some(Err(error)) => Some(bounded_detail(error)),
+            None => None,
         };
-        let members = platform::descendants(std::process::id(), store.node_ref())?;
-        record.observed_members = members.iter().take(256).cloned().collect();
-        // The platform's kernel proof is decisive: ECHILD from a Linux
-        // subreaper, or a private Darwin coalition containing only this worker.
-        // Process enumeration alone can miss a concurrently reparented child.
-        if no_children_remaining && members.is_empty() {
-            if let Some(capture) = capture.take() {
-                match capture.finish() {
-                    Ok(stats) => record.io_progress = Some(stats),
-                    Err(error) => {
-                        let detail = bounded_detail(error);
-                        record.io_progress.get_or_insert_with(Default::default).capture_error = Some(detail.clone());
-                        stop = Some(capture_failure_stop(stop, now, detail));
+        let mut root_observed = false;
+        let mut kernel_tree_empty = None;
+        let mut members_empty = None;
+        let mut heartbeat_applied = false;
+        let mut hook = HookObservation::NotObserved;
+        let mut cancellation_requested = None;
+        loop {
+            let decision = supervision_decision(
+                now,
+                SupervisionFacts {
+                    stop: stop.as_ref(),
+                    isolation_failure: isolation_failure.as_deref(),
+                    capture_failure: capture_failure.as_deref(),
+                    root_exited: record.root_exit.is_some(),
+                    root_observed,
+                    kernel_tree_empty,
+                    members_empty,
+                    heartbeat_applied,
+                    last_saved_ms: last_saved,
+                    hook: &hook,
+                    cancellation_requested,
+                    deadline_ms: request.deadline_unix_ms,
+                    stop_grace_ms: request.stop_grace_ms,
+                },
+            );
+            stop = decision.stop;
+            match decision.action {
+                SupervisionAction::ObserveRoot => {
+                    if let Some(status) = child.try_wait()? {
+                        record.root_exit = Some(ProcessExit {
+                            exit_code: status.code(),
+                            signal: status.signal(),
+                        });
                     }
+                    root_observed = true;
                 }
-            }
-            if let Some(observation) = isolated_launch.take() {
-                // bwrap's own status conflates signals with exit 128+n. Only a
-                // positive private helper message supplies the program result.
-                record.root_exit = None;
-                match observation.finish() {
-                    Ok(super::native_spawn::Result::TimedOut) if stop.is_none() => {
-                        stop = Some((CompletionReason::TimedOut, now, "absolute deadline reached before isolated command spawn".into()));
+                SupervisionAction::ObserveKernelTree => {
+                    let reaped = platform::reap_adopted(record.tree_scope.as_ref())?;
+                    descendant_failure |= reaped.failed;
+                    kernel_tree_empty = Some(reaped.none_remaining);
+                }
+                SupervisionAction::ObserveMembers => {
+                    let members = platform::descendants(std::process::id(), store.node_ref())?;
+                    record.observed_members = members.iter().take(256).cloned().collect();
+                    members_empty = Some(members.is_empty());
+                }
+                SupervisionAction::CompleteTree => {
+                    if let Some(capture) = capture.take() {
+                        match capture.finish() {
+                            Ok(stats) => record.io_progress = Some(stats),
+                            Err(error) => {
+                                let detail = bounded_detail(error);
+                                record
+                                    .io_progress
+                                    .get_or_insert_with(Default::default)
+                                    .capture_error = Some(detail.clone());
+                                stop = Some(capture_failure_stop(stop, now, detail));
+                            }
+                        }
                     }
-                    Ok(super::native_spawn::Result::Completed(status, child_failed)) => {
-                        record.root_exit = Some(status);
-                        descendant_failure |= child_failed;
+                    if let Some(observation) = isolated_launch.take() {
+                        // bwrap's own status conflates signals with exit 128+n. Only a
+                        // positive private helper message supplies the program result.
+                        record.root_exit = None;
+                        match observation.finish() {
+                            Ok(super::native_spawn::Result::TimedOut) if stop.is_none() => {
+                                stop = Some((
+                                    CompletionReason::TimedOut,
+                                    now,
+                                    "absolute deadline reached before isolated command spawn"
+                                        .into(),
+                                ));
+                            }
+                            Ok(super::native_spawn::Result::Completed(status, child_failed)) => {
+                                record.root_exit = Some(status);
+                                descendant_failure |= child_failed;
+                            }
+                            Ok(super::native_spawn::Result::SpawnFailed(errno))
+                                if stop.is_none() =>
+                            {
+                                let detail = errno.map_or_else(
+                                    || "isolated program could not be started".into(),
+                                    |errno| {
+                                        format!(
+                                            "isolated program could not be started: {}",
+                                            io::Error::from_raw_os_error(errno)
+                                        )
+                                    },
+                                );
+                                stop = Some((CompletionReason::LaunchFailed, now, detail));
+                            }
+                            Err(error) if stop.is_none() => {
+                                // Lost handoff may follow an external effect. Preserve
+                                // uncertainty, rather than claiming that spawn failed.
+                                stop = Some((
+                                    CompletionReason::ObservationLost,
+                                    now,
+                                    bounded_detail(error),
+                                ));
+                            }
+                            _ => (),
+                        }
                     }
-                    Ok(super::native_spawn::Result::SpawnFailed(errno)) if stop.is_none() => {
-                        let detail = errno.map_or_else(
-                            || "isolated program could not be started".into(),
-                            |errno| {
-                                format!(
-                                    "isolated program could not be started: {}",
-                                    io::Error::from_raw_os_error(errno)
-                                )
-                            },
-                        );
-                        stop = Some((CompletionReason::LaunchFailed, now, detail));
+                    let (reason, detail) = match &stop {
+                        Some((reason, _, detail)) => (*reason, Some(detail.clone())),
+                        None => (CompletionReason::Exited, None),
+                    };
+                    finish(
+                        store,
+                        &mut record,
+                        hooks,
+                        reason,
+                        true,
+                        descendant_failure,
+                        detail,
+                    )?;
+                    return Ok(WorkerOutcome::Completed);
+                }
+                SupervisionAction::RecordHeartbeat { persist } => {
+                    record.heartbeat_at_unix_ms = Some(now);
+                    if persist {
+                        store.save_record(&record)?;
+                        last_saved = now;
                     }
-                    Err(error) if stop.is_none() => {
-                        // Lost handoff may follow an external effect. Preserve
-                        // uncertainty, rather than claiming that spawn failed.
-                        stop = Some((
-                            CompletionReason::ObservationLost,
-                            now,
-                            bounded_detail(error),
+                    heartbeat_applied = true;
+                }
+                SupervisionAction::ObserveHook => {
+                    hook = match hooks.tick(&record) {
+                        Ok(()) => HookObservation::Passed,
+                        Err(error) => HookObservation::Failed {
+                            reason: super::scratch::hook_failure_reason(&error),
+                            detail: bounded_detail(error),
+                        },
+                    };
+                }
+                SupervisionAction::ObserveCancellation => {
+                    cancellation_requested =
+                        Some(store.cancellation_requested(&record.execution_ref)?);
+                }
+                SupervisionAction::Signal(signal) => {
+                    let (reason, _, detail) =
+                        stop.as_ref().expect("a signal decision has a stop reason");
+                    record.observation_detail = Some(format!("{reason:?}: {detail}"));
+                    let signal = match signal {
+                        StopSignal::Term => libc::SIGTERM,
+                        StopSignal::Kill => libc::SIGKILL,
+                    };
+                    if let Err(error) =
+                        platform::signal_tree(std::process::id(), store.node_ref(), signal)
+                    {
+                        record.observation_detail = Some(format!(
+                            "{reason:?}; stop not confirmed: {}",
+                            bounded_detail(error)
                         ));
                     }
-                    _ => (),
+                    break;
                 }
-            }
-            let (reason, detail) = match &stop {
-                Some((reason, _, detail)) => (*reason, Some(detail.clone())),
-                None => (CompletionReason::Exited, None),
-            };
-            finish(
-                store,
-                &mut record,
-                hooks,
-                reason,
-                true,
-                descendant_failure,
-                detail,
-            )?;
-            return Ok(WorkerOutcome::Completed);
-        }
-        record.heartbeat_at_unix_ms = Some(now);
-        if now.saturating_sub(last_saved) >= 500 {
-            store.save_record(&record)?;
-            last_saved = now;
-        }
-        if stop.is_none() {
-            if let Err(error) = hooks.tick(&record) {
-                stop = Some((
-                    super::scratch::hook_failure_reason(&error),
-                    now,
-                    bounded_detail(error),
-                ));
-            } else if store.cancellation_requested(&record.execution_ref)? {
-                stop = Some((
-                    CompletionReason::Cancelled,
-                    now,
-                    "execution cancellation requested".into(),
-                ));
-            } else if request.deadline_unix_ms.is_some_and(|v| now >= v) {
-                stop = Some((
-                    CompletionReason::TimedOut,
-                    now,
-                    "absolute execution deadline reached".into(),
-                ));
-            }
-        }
-        if let Some((reason, since, detail)) = &stop {
-            record.observation_detail = Some(format!("{reason:?}: {detail}"));
-            let signal = if now.saturating_sub(*since) >= request.stop_grace_ms {
-                libc::SIGKILL
-            } else {
-                libc::SIGTERM
-            };
-            if let Err(error) = platform::signal_tree(std::process::id(), store.node_ref(), signal)
-            {
-                // Do not manufacture a stopped tree or grant permission to reuse it.
-                record.observation_detail = Some(format!(
-                    "{reason:?}; stop not confirmed: {}",
-                    bounded_detail(error)
-                ));
+                SupervisionAction::Continue => break,
             }
         }
         thread::sleep(Duration::from_millis(200));
@@ -603,10 +773,16 @@ fn supervise_command(
 }
 
 fn capture_failure_stop(
-    previous: Option<(CompletionReason, u64, String)>, now: u64, detail: String,
+    previous: Option<(CompletionReason, u64, String)>,
+    now: u64,
+    detail: String,
 ) -> (CompletionReason, u64, String) {
     match previous {
-        Some((reason, started, previous)) => (reason, started, format!("{previous}; output capture failed: {detail}")),
+        Some((reason, started, previous)) => (
+            reason,
+            started,
+            format!("{previous}; output capture failed: {detail}"),
+        ),
         None => (CompletionReason::ObservationLost, now, detail),
     }
 }
@@ -677,12 +853,406 @@ mod capture_decision_tests {
     use super::*;
 
     #[test]
+    fn supervision_decision_table() {
+        use SupervisionAction::*;
+        let passed = HookObservation::Passed;
+        let unobserved = HookObservation::NotObserved;
+        let failed = HookObservation::Failed {
+            reason: CompletionReason::StoragePressure,
+            detail: "disk floor".into(),
+        };
+        let previous = (CompletionReason::Cancelled, 1_000, "previous stop".into());
+        let steady = SupervisionFacts {
+            stop: None,
+            isolation_failure: None,
+            capture_failure: None,
+            root_exited: false,
+            root_observed: true,
+            kernel_tree_empty: None,
+            members_empty: Some(false),
+            heartbeat_applied: true,
+            last_saved_ms: 1_000,
+            hook: &passed,
+            cancellation_requested: Some(false),
+            deadline_ms: None,
+            stop_grace_ms: 100,
+        };
+        let expected = |action, stop| SupervisionDecision { action, stop };
+        let stopped = |reason, since, detail: &str| Some((reason, since, detail.to_owned()));
+        let mut cases = vec![
+            (
+                "observe a running root before its tree",
+                1_000,
+                SupervisionFacts {
+                    root_observed: false,
+                    members_empty: None,
+                    heartbeat_applied: false,
+                    hook: &unobserved,
+                    cancellation_requested: None,
+                    ..steady
+                },
+                expected(ObserveRoot, None),
+            ),
+            (
+                "known root exit needs a kernel proof",
+                1_000,
+                SupervisionFacts {
+                    root_exited: true,
+                    root_observed: false,
+                    members_empty: None,
+                    ..steady
+                },
+                expected(ObserveKernelTree, None),
+            ),
+            (
+                "live root still requires descendant observation",
+                1_000,
+                SupervisionFacts {
+                    members_empty: None,
+                    ..steady
+                },
+                expected(ObserveMembers, None),
+            ),
+            (
+                "members follow the kernel observation",
+                1_000,
+                SupervisionFacts {
+                    root_exited: true,
+                    kernel_tree_empty: Some(false),
+                    members_empty: None,
+                    ..steady
+                },
+                expected(ObserveMembers, None),
+            ),
+            (
+                "empty enumeration alone is not completion",
+                1_000,
+                SupervisionFacts {
+                    root_exited: true,
+                    kernel_tree_empty: Some(false),
+                    members_empty: Some(true),
+                    ..steady
+                },
+                expected(Continue, None),
+            ),
+            (
+                "kernel proof does not hide an observed member",
+                1_000,
+                SupervisionFacts {
+                    root_exited: true,
+                    kernel_tree_empty: Some(true),
+                    ..steady
+                },
+                expected(Continue, None),
+            ),
+            (
+                "completion still requires root exit",
+                1_000,
+                SupervisionFacts {
+                    kernel_tree_empty: Some(true),
+                    members_empty: Some(true),
+                    ..steady
+                },
+                expected(Continue, None),
+            ),
+            (
+                "completion precedes fresh hook cancel and deadline",
+                1_000,
+                SupervisionFacts {
+                    root_exited: true,
+                    kernel_tree_empty: Some(true),
+                    members_empty: Some(true),
+                    heartbeat_applied: false,
+                    hook: &unobserved,
+                    cancellation_requested: None,
+                    deadline_ms: Some(0),
+                    ..steady
+                },
+                expected(CompleteTree, None),
+            ),
+            (
+                "completion preserves an existing stop",
+                1_000,
+                SupervisionFacts {
+                    stop: Some(&previous),
+                    root_exited: true,
+                    kernel_tree_empty: Some(true),
+                    members_empty: Some(true),
+                    ..steady
+                },
+                expected(CompleteTree, Some(previous.clone())),
+            ),
+            (
+                "existing stop wins over every later cause",
+                1_050,
+                SupervisionFacts {
+                    stop: Some(&previous),
+                    isolation_failure: Some("isolation"),
+                    capture_failure: Some("capture"),
+                    hook: &failed,
+                    cancellation_requested: Some(true),
+                    deadline_ms: Some(0),
+                    ..steady
+                },
+                expected(Signal(StopSignal::Term), Some(previous.clone())),
+            ),
+            (
+                "isolation error precedes capture error",
+                1_000,
+                SupervisionFacts {
+                    isolation_failure: Some("isolation"),
+                    capture_failure: Some("capture"),
+                    ..steady
+                },
+                expected(
+                    Signal(StopSignal::Term),
+                    stopped(CompletionReason::ObservationLost, 1_000, "isolation"),
+                ),
+            ),
+            (
+                "capture failure precedes hook failure",
+                1_000,
+                SupervisionFacts {
+                    capture_failure: Some("capture"),
+                    hook: &failed,
+                    ..steady
+                },
+                expected(
+                    Signal(StopSignal::Term),
+                    stopped(CompletionReason::ObservationLost, 1_000, "capture"),
+                ),
+            ),
+            (
+                "capture failure is observation lost",
+                1_000,
+                SupervisionFacts {
+                    capture_failure: Some("capture"),
+                    ..steady
+                },
+                expected(
+                    Signal(StopSignal::Term),
+                    stopped(CompletionReason::ObservationLost, 1_000, "capture"),
+                ),
+            ),
+            (
+                "hook is observed before cancellation",
+                1_000,
+                SupervisionFacts {
+                    hook: &unobserved,
+                    cancellation_requested: None,
+                    deadline_ms: Some(0),
+                    ..steady
+                },
+                expected(ObserveHook, None),
+            ),
+            (
+                "typed hook reason is retained before cancellation",
+                1_000,
+                SupervisionFacts {
+                    hook: &failed,
+                    cancellation_requested: Some(true),
+                    ..steady
+                },
+                expected(
+                    Signal(StopSignal::Term),
+                    stopped(CompletionReason::StoragePressure, 1_000, "disk floor"),
+                ),
+            ),
+            (
+                "hook error precedes deadline",
+                1_000,
+                SupervisionFacts {
+                    hook: &failed,
+                    deadline_ms: Some(0),
+                    ..steady
+                },
+                expected(
+                    Signal(StopSignal::Term),
+                    stopped(CompletionReason::StoragePressure, 1_000, "disk floor"),
+                ),
+            ),
+            (
+                "cancellation is read even at an expired deadline",
+                1_000,
+                SupervisionFacts {
+                    cancellation_requested: None,
+                    deadline_ms: Some(0),
+                    ..steady
+                },
+                expected(ObserveCancellation, None),
+            ),
+            (
+                "cancellation precedes deadline",
+                1_000,
+                SupervisionFacts {
+                    cancellation_requested: Some(true),
+                    deadline_ms: Some(0),
+                    ..steady
+                },
+                expected(
+                    Signal(StopSignal::Term),
+                    stopped(
+                        CompletionReason::Cancelled,
+                        1_000,
+                        "execution cancellation requested",
+                    ),
+                ),
+            ),
+            (
+                "no stop continues supervision",
+                1_000,
+                steady,
+                expected(Continue, None),
+            ),
+            (
+                "completion retains the first observation failure",
+                1_000,
+                SupervisionFacts {
+                    root_exited: true,
+                    kernel_tree_empty: Some(true),
+                    members_empty: Some(true),
+                    isolation_failure: Some("isolation"),
+                    ..steady
+                },
+                expected(
+                    CompleteTree,
+                    stopped(CompletionReason::ObservationLost, 1_000, "isolation"),
+                ),
+            ),
+            (
+                "stopping still applies heartbeat before signaling",
+                1_000,
+                SupervisionFacts {
+                    stop: Some(&previous),
+                    heartbeat_applied: false,
+                    last_saved_ms: 0,
+                    ..steady
+                },
+                expected(RecordHeartbeat { persist: true }, Some(previous.clone())),
+            ),
+            (
+                "observation failure still observes root before signaling",
+                1_000,
+                SupervisionFacts {
+                    isolation_failure: Some("isolation"),
+                    root_observed: false,
+                    members_empty: None,
+                    ..steady
+                },
+                expected(
+                    ObserveRoot,
+                    stopped(CompletionReason::ObservationLost, 1_000, "isolation"),
+                ),
+            ),
+            (
+                "an existing stop still obtains the kernel proof",
+                1_000,
+                SupervisionFacts {
+                    stop: Some(&previous),
+                    root_exited: true,
+                    ..steady
+                },
+                expected(ObserveKernelTree, Some(previous.clone())),
+            ),
+        ];
+        for (name, now, persist) in [
+            ("heartbeat before boundary", 1_499, false),
+            ("heartbeat at boundary", 1_500, true),
+            ("heartbeat after boundary", 1_501, true),
+        ] {
+            cases.push((
+                name,
+                now,
+                SupervisionFacts {
+                    heartbeat_applied: false,
+                    ..steady
+                },
+                expected(RecordHeartbeat { persist }, None),
+            ));
+        }
+        for (name, now, signal) in [
+            ("before grace sends term", 1_099, StopSignal::Term),
+            ("at grace sends kill", 1_100, StopSignal::Kill),
+            ("after grace sends kill", 1_101, StopSignal::Kill),
+        ] {
+            cases.push((
+                name,
+                now,
+                SupervisionFacts {
+                    stop: Some(&previous),
+                    ..steady
+                },
+                expected(Signal(signal), Some(previous.clone())),
+            ));
+        }
+        cases.push((
+            "zero grace kills immediately",
+            1_000,
+            SupervisionFacts {
+                stop: Some(&previous),
+                stop_grace_ms: 0,
+                ..steady
+            },
+            expected(Signal(StopSignal::Kill), Some(previous.clone())),
+        ));
+        cases.push((
+            "clock rollback saturates grace elapsed time",
+            900,
+            SupervisionFacts {
+                stop: Some(&previous),
+                ..steady
+            },
+            expected(Signal(StopSignal::Term), Some(previous.clone())),
+        ));
+        for (name, now, expired) in [
+            ("before deadline continues", 999, false),
+            ("at deadline stops", 1_000, true),
+            ("after deadline stops", 1_001, true),
+        ] {
+            cases.push((
+                name,
+                now,
+                SupervisionFacts {
+                    deadline_ms: Some(1_000),
+                    ..steady
+                },
+                if expired {
+                    expected(
+                        Signal(StopSignal::Term),
+                        stopped(
+                            CompletionReason::TimedOut,
+                            now,
+                            "absolute execution deadline reached",
+                        ),
+                    )
+                } else {
+                    expected(Continue, None)
+                },
+            ));
+        }
+        for (name, now, facts, expected) in cases {
+            assert_eq!(supervision_decision(now, facts), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn native_capture_failure_preserves_a_confirmed_stop_reason() {
-        for reason in [CompletionReason::TimedOut,CompletionReason::Cancelled,CompletionReason::LeaseLost] {
-            let result=capture_failure_stop(Some((reason,10,"stop proven".into())),20,"sync failed".into());
-            assert_eq!((result.0,result.1),(reason,10));
+        for reason in [
+            CompletionReason::TimedOut,
+            CompletionReason::Cancelled,
+            CompletionReason::LeaseLost,
+        ] {
+            let result = capture_failure_stop(
+                Some((reason, 10, "stop proven".into())),
+                20,
+                "sync failed".into(),
+            );
+            assert_eq!((result.0, result.1), (reason, 10));
             assert!(result.2.contains("sync failed"));
         }
-        assert_eq!(capture_failure_stop(None,20,"sync failed".into()).0,CompletionReason::ObservationLost);
+        assert_eq!(
+            capture_failure_stop(None, 20, "sync failed".into()).0,
+            CompletionReason::ObservationLost
+        );
     }
 }
