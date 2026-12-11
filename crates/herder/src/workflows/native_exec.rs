@@ -950,7 +950,7 @@ impl super::WorkflowApplication {
         id: &str,
         source: &str,
         calls: &[super::PendingCall],
-    ) -> bool {
+    ) -> ExecTick {
         let mut answered = false;
         let mut queued = false;
         for call in calls.iter().filter(|call| call.kind == "exec") {
@@ -1000,12 +1000,25 @@ impl super::WorkflowApplication {
                 metadata["journal"] = result["journal"].clone();
             });
         }
-        // A queue marker is not admission. Give an independent ask sibling
-        // the model-slot scheduler even when it has previously been queued.
-        let unstarted_ask = queued && self.jobs.get(id).ok().flatten()
-            .and_then(|job| job.result)
-            .is_some_and(|result| has_unadmitted_ask(calls, &result));
-        (answered || queued && !unstarted_ask) && self.resume_after_exec(id, source)
+        let action = exec_tick_action(answered, queued);
+        if action == ExecTick::Answered {
+            self.resume_after_exec(id, source);
+        }
+        action
+    }
+
+    /// Replay to regenerate sanitized exec arguments only after the other waits
+    /// have been serviced. Do not claim Running while a new child dispatch is
+    /// in flight: dispatch must finish its durable Waiting-state checkpoints.
+    pub(super) fn retry_exec_admission(&self, id: &str, source: &str) {
+        let inflight = self
+            .inflight
+            .lock()
+            .expect("workflow dispatch state is not poisoned");
+        let prefix = format!("{id}:");
+        if !inflight.keys().any(|key| key.starts_with(&prefix)) {
+            self.resume_after_exec(id, source);
+        }
     }
 
     pub(super) fn validate_resume_outputs(&self, job: &super::JobRecord) -> Result<(), &'static str> {
@@ -1137,14 +1150,21 @@ fn exec_descriptors(job: &super::JobRecord) -> Vec<PreparedExec> {
         .collect()
 }
 
-/// Pure admission decision: a queued model request still needs dispatch.
-fn has_unadmitted_ask(calls: &[super::PendingCall], result: &Value) -> bool {
-    calls.iter().any(|call| {
-        let dispatch = &result["dispatch"][&call.key];
-        call.kind == "agent.ask"
-            && result["journal"].get(&call.key).is_none()
-            && (dispatch.is_null() || dispatch["queued_for_slot"] == true)
-    })
+/// A completed sibling is replayed first; admission-only replay is deferred
+/// until the other independent waits have had their scheduling pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExecTick {
+    Answered,
+    RetryAdmission,
+    Idle,
+}
+
+fn exec_tick_action(answered: bool, queued: bool) -> ExecTick {
+    match (answered, queued) {
+        (true, _) => ExecTick::Answered,
+        (false, true) => ExecTick::RetryAdmission,
+        (false, false) => ExecTick::Idle,
+    }
 }
 
 // Called under the existing JobRegistry mutation lock. Resolution order is
@@ -1182,20 +1202,14 @@ mod native_main_integration_tests {
     use super::*;
 
     #[test]
-    fn queued_native_replay_yields_to_unadmitted_model_sibling() {
-        let ask = super::super::PendingCall {
-            key: "ask".into(), kind: "agent.ask".into(), args: Value::Null, issued_rev: 0,
-        };
-        for (dispatch, journal, expected) in [
-            (Value::Null, json!({}), true),
-            (json!({"queued_for_slot":true}), json!({}), true),
-            (json!({"queued_for_slot":true,"attempts":1}), json!({}), true),
-            (json!({"queued_for_slot":null,"slot":"model"}), json!({}), false),
-            (json!({"dispatched":true}), json!({}), false),
-            (json!({"queued_for_slot":true}), json!({"ask":{"ok":true,"value":null}}), false),
+    fn native_tick_prioritizes_answers_and_defers_admission_only_replay() {
+        for (answered, queued, expected) in [
+            (true, true, ExecTick::Answered),
+            (true, false, ExecTick::Answered),
+            (false, true, ExecTick::RetryAdmission),
+            (false, false, ExecTick::Idle),
         ] {
-            assert_eq!(has_unadmitted_ask(std::slice::from_ref(&ask),
-                &json!({"dispatch":{"ask":dispatch},"journal":journal})), expected);
+            assert_eq!(exec_tick_action(answered, queued), expected);
         }
     }
 

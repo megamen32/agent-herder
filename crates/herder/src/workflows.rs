@@ -3076,9 +3076,11 @@ impl WorkflowApplication {
                 self.spawn_advance(job.id.clone(), source.to_owned(), next);
                 continue;
             }
-            if self.drive_exec_calls(&job.id, source, &pending) {
-                continue;
-            }
+            let retry_native_admission = match self.drive_exec_calls(&job.id, source, &pending) {
+                native_exec::ExecTick::Answered => continue,
+                native_exec::ExecTick::RetryAdmission => true,
+                native_exec::ExecTick::Idle => false,
+            };
             // An immediate completion may have been committed immediately before
             // a crash. Its continuation must resume from that saved settlement,
             // even when it did not involve an external wait or process.
@@ -3345,6 +3347,12 @@ impl WorkflowApplication {
                         });
                     }
                 }
+            }
+            // Admission-only replay must not preempt another ready scheduler,
+            // but neither may a queued model request starve an available
+            // native slot. Both schedulers have now had their turn.
+            if retry_native_admission {
+                self.retry_exec_admission(&job.id, source);
             }
         }
     }
@@ -9170,6 +9178,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn review_native_capacity_does_not_starve_queued_ask() {
+        assert_mixed_capacity_progress(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn review_queued_ask_does_not_starve_native_capacity() {
+        assert_mixed_capacity_progress(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn assert_mixed_capacity_progress(release_model_first: bool) {
         use crate::application::process_bindings::ProcessRuntimeConfig;
         use crate::process::ExecutionStore;
         use native_policy::{NativeExecConfig, NativeExecPolicy};
@@ -9251,17 +9270,42 @@ mod tests {
         wait_for_dispatch(&app, &second.id, "queued_for_slot").await;
         assert_ne!(first_dispatch(&app, &second.id)["dispatched"], true);
 
-        // Only the model slot is freed. The native slot remains occupied.
-        turns.0.store(true, Ordering::SeqCst);
-        assert_eq!(terminal_with_ticks(&app, &first.id).await.state, JobState::Completed);
-        wait_for_dispatch(&app, &second.id, "dispatched").await;
-        let mixed = app.jobs.get(&second.id).unwrap().unwrap().result.unwrap();
-        assert!(mixed["dispatch"]["1:exec"]["nativeExec"].is_null(),
-            "ask must be admitted before the queued exec obtains a native slot");
-        app.jobs.cancel(&second.id).unwrap();
-        app.cancel(&second.id);
-        executor.cancel("owner", "held-native-slot", &held).unwrap();
+        if release_model_first {
+            // Free only the model slot. Native capacity stays occupied.
+            turns.0.store(true, Ordering::SeqCst);
+            assert_eq!(terminal_with_ticks(&app, &first.id).await.state, JobState::Completed);
+            wait_for_dispatch(&app, &second.id, "dispatched").await;
+            let mixed = app.jobs.get(&second.id).unwrap().unwrap().result.unwrap();
+            assert!(mixed["dispatch"]["1:exec"]["nativeExec"].is_null(),
+                "ask must be admitted before the queued exec obtains a native slot");
+            app.jobs.cancel(&second.id).unwrap();
+            app.cancel(&second.id);
+            executor.cancel("owner", "held-native-slot", &held).unwrap();
+        } else {
+            // Free only the native slot. The first model turn remains pending.
+            executor.cancel("owner", "held-native-slot", &held).unwrap();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let mixed = app.jobs.get(&second.id).unwrap().unwrap().result.unwrap();
+                    if !mixed["dispatch"]["1:exec"]["nativeExec"].is_null() {
+                        assert_eq!(mixed["dispatch"]["0:agent.ask"]["queued_for_slot"], true);
+                        assert_ne!(mixed["dispatch"]["0:agent.ask"]["dispatched"], true);
+                        break;
+                    }
+                    app.tick();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("native admission must progress before model capacity is released");
+            assert_eq!(app.jobs.get(&first.id).unwrap().unwrap().state, JobState::Waiting);
+            app.jobs.cancel(&second.id).unwrap();
+            app.cancel(&second.id);
+            app.jobs.cancel(&first.id).unwrap();
+            app.cancel(&first.id);
+        }
         assert_eq!(terminal_with_ticks(&app, &second.id).await.state, JobState::Cancelled);
+        if !release_model_first {
+            assert_eq!(terminal_with_ticks(&app, &first.id).await.state, JobState::Cancelled);
+        }
     }
 
     #[test]
