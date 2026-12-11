@@ -68,6 +68,8 @@ struct Store {
 pub struct JobRegistry {
     path: PathBuf,
     owned: Mutex<HashMap<String, File>>,
+    #[cfg(test)]
+    fail_next_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 impl JobRegistry {
@@ -87,6 +89,8 @@ impl JobRegistry {
         let registry = Self {
             path: path.into(),
             owned: Mutex::default(),
+            #[cfg(test)]
+            fail_next_directory_sync: std::sync::atomic::AtomicBool::new(false),
         };
         fs::create_dir_all(registry.path.parent().unwrap_or(Path::new(".")))?;
         let (_guard, mut store) = registry.load()?;
@@ -422,6 +426,12 @@ impl JobRegistry {
         Ok(Some(result))
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_next_directory_sync(&self) {
+        self.fail_next_directory_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn persist(&self, store: &Store) -> io::Result<()> {
         let bytes = serde_json::to_vec(store).map_err(invalid_store)?;
         // Opening can fail even when rename is permitted (e.g. mode 0300).
@@ -437,6 +447,10 @@ impl JobRegistry {
         std::io::Write::write_all(&mut file, &bytes)?;
         file.sync_all()?;
         fs::rename(temporary, &self.path)?;
+        #[cfg(test)]
+        if self.fail_next_directory_sync.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("injected directory sync failure after job publication"));
+        }
         // Persist the replacement directory entry as well as the file contents.
         // A saved workflow settlement must precede its guest continuation even
         // when the node, rather than only the owner process, loses power.

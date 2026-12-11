@@ -14837,6 +14837,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_unconfirmed_initial_claim_recovers_without_restarting_owner() {
+        for stable_exec_order in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("review.db");
+            let app = WorkflowApplication::open(&database).unwrap();
+            let source = "async function main() { await report({effect:'once'}); return 'recovered'; }";
+            let (job, _) = app.jobs.admit("workflow", "unconfirmed-first-claim", None,
+                Some(json!({"source":source,"args":{},"stable_exec_order":stable_exec_order})), |_| false).unwrap();
+            app.jobs.fail_next_directory_sync();
+            app.spawn_advance(job.id.clone(), source.into(), Journal::new());
+            tokio::task::yield_now().await;
+            let unconfirmed = app.jobs.get(&job.id).unwrap().unwrap();
+            assert_eq!(unconfirmed.state, JobState::Running);
+            assert!(unconfirmed.metadata.as_ref().unwrap()["events"].is_null(),
+                "the guest must not run after an unconfirmed claim");
+            let finished = terminal_with_ticks(&app, &job.id).await;
+            assert_eq!(finished.state, JobState::Completed, "{finished:?}");
+            assert_eq!(finished.result, Some(json!("recovered")));
+            let events = finished.metadata.unwrap()["events"].as_array().unwrap().clone();
+            assert_eq!(events.iter().filter(|event| event["kind"] == "report").count(), 1);
+            for _ in 0..3 { app.tick(); }
+            assert_eq!(app.jobs.get(&job.id).unwrap().unwrap().state, JobState::Completed);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_unconfirmed_poll_claim_keeps_settlement_and_cursor_without_repeating_effect() {
+        for stable_exec_order in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let app = WorkflowApplication::open(&temp.path().join("review.db")).unwrap();
+            let source = "async function main() { await report({effect:'once'}); return 'recovered'; }";
+            let job = app.jobs.start("workflow", "unconfirmed-poll-claim", None).unwrap();
+            let dispatch = json!({"native_session_id":"child","session_ref":"session:child"});
+            let pending = PendingCall {key:"0:report".into(),kind:"report".into(),args:json!({"value":{"effect":"once"}}),issued_rev:0};
+            app.jobs.update(&job.id, |job| {
+                job.state = JobState::Waiting;
+                job.metadata = Some(json!({"source":source,"args":{},"stable_exec_order":stable_exec_order,
+                    "events":[{"kind":"report","value":{"effect":"once"}}]}));
+                job.result = Some(json!({"source":source,"journal":{},"pending":[pending],"dispatch":{"0:report":dispatch}}));
+            }).unwrap();
+            let mut answer = Journal::new();
+            answer.insert("0:report".into(), JournalValue::Ok {ok:true,value:Value::Null,rev:0,issued_rev:0});
+            app.jobs.fail_next_directory_sync();
+            app.spawn_advance_from_poll(job.id.clone(), source.into(), answer, "0:report".into(), dispatch, Some("message-1".into()));
+            tokio::task::yield_now().await;
+            let unconfirmed = app.jobs.get(&job.id).unwrap().unwrap();
+            assert_eq!(unconfirmed.state, JobState::Running);
+            let snapshot = unconfirmed.result.unwrap();
+            assert_eq!(snapshot["journal"]["0:report"]["ok"], true);
+            assert_eq!(snapshot["dispatch"]["0:report"]["last_message_id"], "message-1");
+            let finished = terminal_with_ticks(&app, &job.id).await;
+            assert_eq!(finished.state, JobState::Completed, "{finished:?}");
+            assert_eq!(finished.result, Some(json!("recovered")));
+            let metadata = finished.metadata.unwrap();
+            assert_eq!(metadata["dispatch"]["0:report"]["last_message_id"], "message-1");
+            assert_eq!(metadata["events"].as_array().unwrap().iter().filter(|event| event["kind"] == "report").count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_running_workflow_with_live_owner_is_never_reclaimed_by_ticks() {
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("review.db");
+        let app = WorkflowApplication::open(&database).unwrap();
+        let job = app.jobs.start("workflow", "live-owner", None).unwrap();
+        app.jobs.update(&job.id, |job| {
+            job.state = JobState::Running;
+            job.metadata = Some(json!({"source":"async function main(){return 'duplicate';}"}));
+        }).unwrap();
+        let peer = WorkflowApplication::open(&database).unwrap();
+        for _ in 0..3 { app.tick(); peer.tick(); }
+        assert_eq!(app.jobs.get(&job.id).unwrap().unwrap().state, JobState::Running);
+        assert!(app.jobs.get(&job.id).unwrap().unwrap().result.is_none());
+    }
+
+    #[tokio::test]
     async fn review_pending_timer_keeps_original_deadline_across_native_admission_replays() {
         let temp = tempfile::tempdir().unwrap();
         let app = WorkflowApplication::open(&temp.path().join("review.db")).unwrap();
