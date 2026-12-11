@@ -2,7 +2,10 @@ use std::{
     collections::HashSet,
     net::ToSocketAddrs,
     process::Command,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, Receiver},
+    },
 };
 
 use chrono::Utc;
@@ -76,20 +79,42 @@ pub(super) fn observe(turn: &Value, provider: &str, config: impl FnOnce() -> Opt
     let seen = OBSERVED_FAILURES.get_or_init(|| Mutex::new(HashSet::new()));
     observe_with_launcher(turn, seen, |turn_id| {
         let provider = provider.to_owned();
-        let endpoint = config()
-            .as_ref()
-            .and_then(|c| c["base_url"].as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let proxy_env_set = proxy_env_set();
-        std::thread::Builder::new()
-            .name("capacity-route".into())
-            .spawn(move || {
-                let record = diagnostic(&turn_id, &provider, &endpoint, proxy_env_set);
-                eprintln!("codex capacity route {record}");
-            })
-            .map(|_| ())
+        launch_with_config(
+            || {
+                let endpoint = config()
+                    .as_ref()
+                    .and_then(|c| c["base_url"].as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                (endpoint, proxy_env_set())
+            },
+            |receiver| {
+                std::thread::Builder::new()
+                    .name("capacity-route".into())
+                    .spawn(move || {
+                        let Ok((endpoint, proxy_env_set)) = receiver.recv() else {
+                            return;
+                        };
+                        let record = diagnostic(&turn_id, &provider, &endpoint, proxy_env_set);
+                        eprintln!("codex capacity route {record}");
+                    })
+                    .map(|_| ())
+            },
+        )
     });
+}
+
+fn launch_with_config(
+    config: impl FnOnce() -> (String, bool),
+    spawn: impl FnOnce(Receiver<(String, bool)>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    // Configuration may share the recovery RPC deadline; refused spawns must not read it.
+    spawn(receiver)?;
+    let payload = config();
+    // A worker that disconnected after admission does not make the spawn retryable.
+    let _ = sender.send(payload);
+    Ok(())
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -210,6 +235,90 @@ mod tests {
         ] {
             assert_eq!(capacity_spawn_decision(started), expected);
         }
+    }
+
+    #[test]
+    fn capacity_failed_spawn_does_not_read_config() {
+        let turn = json!({"id":"t1","error":{"codexErrorInfo":"serverOverloaded"}});
+        let seen = Mutex::new(HashSet::from(["other".to_owned()]));
+        let attempts = std::cell::Cell::new(0);
+        let config_calls = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            observe_with_launcher(&turn, &seen, |_| {
+                launch_with_config(
+                    || {
+                        config_calls.set(config_calls.get() + 1);
+                        ("http://fixture.invalid".to_owned(), false)
+                    },
+                    |_| {
+                        attempts.set(attempts.get() + 1);
+                        Err(std::io::Error::other("fixture spawn failure"))
+                    },
+                )
+            });
+        }
+        assert_eq!(
+            config_calls.get(),
+            0,
+            "a refused diagnostic spawn must not consume the recovery RPC budget"
+        );
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(*seen.lock().unwrap(), HashSet::from(["other".to_owned()]));
+    }
+
+    #[test]
+    fn capacity_successful_spawn_receives_config_once_after_admission() {
+        let turn = json!({"id":"t1","error":{"codexErrorInfo":"serverOverloaded"}});
+        let seen = Mutex::new(HashSet::new());
+        let events = std::cell::RefCell::new(Vec::new());
+        let receiver = std::cell::RefCell::new(None);
+        for _ in 0..2 {
+            observe_with_launcher(&turn, &seen, |_| {
+                launch_with_config(
+                    || {
+                        events.borrow_mut().push("config");
+                        ("http://fixture.invalid".to_owned(), true)
+                    },
+                    |channel| {
+                        events.borrow_mut().push("spawn");
+                        *receiver.borrow_mut() = Some(channel);
+                        Ok(())
+                    },
+                )
+            });
+        }
+        assert_eq!(*events.borrow(), vec!["spawn", "config"]);
+        assert_eq!(
+            receiver.into_inner().unwrap().try_recv().unwrap(),
+            ("http://fixture.invalid".to_owned(), true)
+        );
+        assert!(seen.lock().unwrap().contains("t1"));
+    }
+
+    #[test]
+    fn capacity_disconnected_worker_does_not_release_successful_spawn() {
+        let turn = json!({"id":"t1","error":{"codexErrorInfo":"serverOverloaded"}});
+        let seen = Mutex::new(HashSet::new());
+        let attempts = std::cell::Cell::new(0);
+        let config_calls = std::cell::Cell::new(0);
+        for _ in 0..2 {
+            observe_with_launcher(&turn, &seen, |_| {
+                launch_with_config(
+                    || {
+                        config_calls.set(config_calls.get() + 1);
+                        ("http://fixture.invalid".to_owned(), false)
+                    },
+                    |receiver| {
+                        attempts.set(attempts.get() + 1);
+                        drop(receiver);
+                        Ok(())
+                    },
+                )
+            });
+        }
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(config_calls.get(), 1);
+        assert!(seen.lock().unwrap().contains("t1"));
     }
 
     #[test]
