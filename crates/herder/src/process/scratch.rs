@@ -286,9 +286,8 @@ fn available_bytes(path: &Path) -> io::Result<u64> {
         return Err(io::Error::last_os_error());
     }
     let value = unsafe { value.assume_init() };
-    (value.f_bavail as u64)
-        .checked_mul(value.f_frsize as u64)
-        .ok_or_else(|| invalid("free-space observation overflow"))
+    u64::try_from(u128::from(value.f_bavail) * u128::from(value.f_frsize))
+        .map_err(|_| invalid("free-space observation overflow"))
 }
 
 impl ExecutionStore {
