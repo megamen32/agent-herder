@@ -247,6 +247,28 @@ fn review_native_admission_does_not_reread_retired_execution_history() {
 }
 
 #[test]
+fn review_native_legacy_admission_retires_confirmed_capacity_without_native_traffic() {
+    let f = Fixture::new();
+    let mut first = f.request("legacy-retired", vec!["/usr/bin/true"], "", 64);
+    first.io = None;
+    let first = f.store.prepare_start(first).unwrap();
+    f.store.try_cancel_unlaunched(&first.execution_ref).unwrap();
+    let mut second = f.request("legacy-active", vec!["/usr/bin/true"], "", 64);
+    second.io = None;
+    let second = f.store.prepare_start(second).unwrap();
+    // A legacy-only interval must retire proven completions too. A later
+    // native admission must not depend on every archived historical record.
+    let directory = f.store.execution_directory(&first.execution_ref).unwrap();
+    fs::rename(directory.join("record.json"), directory.join("retained-record.json")).unwrap();
+    f.store.try_cancel_unlaunched(&second.execution_ref).unwrap();
+    let third = f.store.prepare_start_limited(
+        f.request("native-after-legacy", vec!["/usr/bin/true"], "", 64),
+        ExecutionLimits { per_scope: 1, per_principal: 1, total: 1 },
+    ).expect("legacy admissions must keep completed history out of the active reservation index");
+    f.store.try_cancel_unlaunched(&third.execution_ref).unwrap();
+}
+
+#[test]
 fn review_native_terminal_receipt_recovery_retries_private_input_cleanup() {
     let f = Fixture::new();
     let request = f.request("cleanup", vec!["/usr/bin/true"], "synthetic-private-input", 64);
