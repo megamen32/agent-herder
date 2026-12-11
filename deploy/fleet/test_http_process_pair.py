@@ -1,0 +1,158 @@
+"""Pure decisions for optional HTTP worker/config enrollment."""
+import copy
+import unittest
+
+import http_process_pair as pair
+
+SHA = "a" * 40
+RELEASE = "/fixture/releases/" + SHA
+
+
+def fixture():
+    execution = {"path": "/fixture/executions", "device": 7, "inode": 11}
+    resources = {"path": "/fixture/resources", "device": 7, "inode": 12}
+    scratch = {"path": "/fixture/.tmp/expiring", "device": 7, "inode": 13}
+    config = {
+        "version": 1, "node_ref": "node-a", "worker": RELEASE + "/herder_process_worker",
+        "execution_root": execution["path"],
+        "resources": {"storage_id": "resources-a", "authority_node": "node-a",
+                      "root": resources["path"], "schema": "resources-v1", "route": {"type": "local"}},
+        "administrators": ["owner-a"], "remote_executors": [],
+        "scratch_policy": {"version": 1, "policy_ref": "policy-a", "execution_store": execution,
+                           "scratch_root": scratch, "minimum_available_bytes": 1,
+                           "max_task_bytes": 10, "max_reserved_bytes": 20, "retention_hours": 24,
+                           "marker_program": "/fixture/marker.py", "marker_sha256": "1" * 64},
+    }
+    profiles = [{"path": "/fixture/profile.json", "sha256": "2" * 64,
+                 "principal": "owner-a", "node_ref": "node-a"}]
+    runtime = {"version": 1, "source_sha": SHA, "worker": config["worker"],
+               "worker_sha256": "3" * 64, "config": RELEASE + "/process-config.json",
+               "config_sha256": "4" * 64, "owner_profiles": [{"path": p["path"], "sha256": p["sha256"]} for p in profiles],
+               "root_identities": {"execution_root": execution, "resources_root": resources}}
+    manifest = {"source_sha": SHA, "process_runtime": runtime}
+    observations = {}
+    for identity in (execution, resources, scratch):
+        observations[identity["path"]] = {"kind": "directory", "canonical": identity["path"],
+                                           "uid": 1000, "mode": 0o700, "empty": True,
+                                           "device": identity["device"], "inode": identity["inode"]}
+    for path, digest in ((runtime["worker"], runtime["worker_sha256"]),
+                         (runtime["config"], runtime["config_sha256"]),
+                         (profiles[0]["path"], profiles[0]["sha256"]),
+                         (config["scratch_policy"]["marker_program"], "1" * 64)):
+        observations[path] = {"kind": "file", "canonical": path, "uid": 1000,
+                              "mode": 0o500, "sha256": digest}
+    observations[execution["path"] + "/scratch-policy.json"] = {"kind": "missing"}
+    observations[resources["path"] + "/storage.json"] = {
+        "kind": "file", "canonical": resources["path"] + "/storage.json", "uid": 1000,
+        "mode": 0o600, "json": {"schema": "resources-v1", "storage_id": "resources-a"}}
+    return manifest, config, profiles, observations
+
+
+class PairRules(unittest.TestCase):
+    def test_absence_preserves_legacy(self):
+        self.assertIsNone(pair.validate_pair({"source_sha": SHA}, RELEASE, None, [], {}, 1000))
+        self.assertEqual(pair.command_prefix(None), "")
+
+    def test_complete_pair_does_not_mutate_input(self):
+        manifest, config, profiles, observed = fixture()
+        saved = copy.deepcopy((manifest, config, profiles, observed))
+        self.assertEqual(pair.validate_pair(manifest, RELEASE, config, profiles, observed, 1000), config)
+        self.assertEqual((manifest, config, profiles, observed), saved)
+
+    def test_rejects_pair_and_shape_drift(self):
+        mutations = [
+            lambda m, c, p, o: m["process_runtime"].pop("config_sha256"),
+            lambda m, c, p, o: m["process_runtime"].update(source_sha="b" * 40),
+            lambda m, c, p, o: m["process_runtime"].update(worker="/other/worker"),
+            lambda m, c, p, o: c.update(worker="/other/worker"),
+            lambda m, c, p, o: c.update(unrecognized=True),
+            lambda m, c, p, o: c["scratch_policy"].update(unrecognized=True),
+            lambda m, c, p, o: c["scratch_policy"].update(max_task_bytes=True),
+            lambda m, c, p, o: c["scratch_policy"].update(max_task_bytes=21),
+            lambda m, c, p, o: c["scratch_policy"].update(retention_hours=169),
+            lambda m, c, p, o: c["scratch_policy"]["execution_store"].update(path="/other/store"),
+            lambda m, c, p, o: c["scratch_policy"]["scratch_root"].update(path="/fixture/executions/.tmp/expiring"),
+            lambda m, c, p, o: c.update(administrators=["untrusted"]),
+            lambda m, c, p, o: p[0].update(node_ref="other-node"),
+            lambda m, c, p, o: o[c["worker"]].update(sha256="9" * 64),
+            lambda m, c, p, o: o[c["execution_root"]].update(inode=999),
+            lambda m, c, p, o: o[c["execution_root"]].update(mode=0o777),
+            lambda m, c, p, o: o[c["resources"]["root"] + "/storage.json"]["json"].update(storage_id="foreign"),
+            lambda m, c, p, o: o[c["execution_root"]].update(empty=False),
+        ]
+        for mutate in mutations:
+            with self.subTest(mutation=mutate.__code__.co_firstlineno):
+                m, c, p, o = fixture(); mutate(m, c, p, o)
+                with self.assertRaises(ValueError):
+                    pair.validate_pair(m, RELEASE, c, p, o, 1000)
+
+    def test_existing_policy_is_immutable(self):
+        m, c, p, o = fixture()
+        path = c["execution_root"] + "/scratch-policy.json"
+        o[path] = {"kind": "file", "canonical": path, "uid": 1000, "mode": 0o600,
+                   "json": copy.deepcopy(c["scratch_policy"])}
+        pair.validate_pair(m, RELEASE, c, p, o, 1000)
+        o[path]["json"]["max_task_bytes"] -= 1
+        with self.assertRaises(ValueError):
+            pair.validate_pair(m, RELEASE, c, p, o, 1000)
+        o[path]["json"] = dict(c["scratch_policy"], version=True)
+        with self.assertRaises(ValueError): pair.validate_pair(m, RELEASE, c, p, o, 1000)
+
+    def test_existing_execution_node_and_public_settings_are_preserved(self):
+        m, c, p, o = fixture()
+        path = c["execution_root"] + "/store.json"
+        o[path] = {"kind": "file", "canonical": path, "uid": 1000, "mode": 0o600,
+                   "json": {"schema_version": 1, "node_ref": c["node_ref"]}}
+        o[c["execution_root"]]["empty"] = False
+        pair.validate_pair(m, RELEASE, c, p, o, 1000)
+        o[path]["json"]["node_ref"] = "foreign"
+        with self.assertRaises(ValueError): pair.validate_pair(m, RELEASE, c, p, o, 1000)
+        for invalid_schema in (True, 1.0):
+            o[path]["json"] = {"schema_version": invalid_schema, "node_ref": c["node_ref"]}
+            with self.subTest(schema=invalid_schema), self.assertRaises(ValueError):
+                pair.validate_pair(m, RELEASE, c, p, o, 1000)
+        launch = {"port": 18787, "profiles": ["/p"], "auth_config": "/auth", "web_root": "/web",
+                  "public_origin": "https://example.test", "process_config": None}
+        pair.preserve_launch_settings(launch, dict(launch, process_config="/paired"))
+        for key in ("port", "profiles", "auth_config", "web_root", "public_origin"):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                pair.preserve_launch_settings(launch, dict(launch, **{key: "changed"}))
+
+    def test_resource_authority_requires_its_preexisting_marker(self):
+        m, c, p, o = fixture()
+        o[c["resources"]["root"] + "/storage.json"] = {"kind": "missing"}
+        o[c["resources"]["root"]]["empty"] = True
+        with self.assertRaisesRegex(ValueError, "resource_authority_unprovisioned"):
+            pair.validate_pair(m, RELEASE, c, p, o, 1000)
+
+    def test_authority_transition_and_explicit_restore(self):
+        _, c, _, _ = fixture()
+        pair.preserve_authority(None, c)
+        moved_worker = dict(c, worker="/new/release/herder_process_worker")
+        pair.preserve_authority(c, moved_worker)
+        prior = dict(c); prior.pop("scratch_policy")
+        pair.preserve_authority(prior, c)
+        for bad in (None, dict(c, execution_root="/another/store"), dict(c, administrators=["other"])):
+            with self.assertRaises(ValueError): pair.preserve_authority(c, bad)
+        pair.preserve_authority(c, None, restoring=True)
+
+    def test_typed_launch_and_legacy_snapshot(self):
+        m, _, _, _ = fixture(); runtime = m["process_runtime"]
+        binary = RELEASE + "/herder-http"
+        suffix = " --listen 127.0.0.1:18787 --trusted-owner-profile /fixture/profile.json --web-root /web --public-origin https://example.test\n"
+        old = ("[Service]\nExecStartPre=\nExecStart=\nExecStart=" + binary + suffix).encode()
+        parsed = pair.parse_launch(old, binary)
+        self.assertIsNone(parsed["process_config"])
+        self.assertEqual(parsed["profiles"], ["/fixture/profile.json"])
+        new = old.replace(("ExecStart=" + binary).encode(), ("ExecStart=" + pair.command_prefix(runtime) + binary).encode())
+        selected = pair.parse_launch(new, binary)
+        pair.validate_launch_selection(runtime, selected)
+        with self.assertRaises(ValueError): pair.validate_launch_selection(None, selected)
+        wrong = dict(selected, process_config="/other/config.json")
+        with self.assertRaises(ValueError): pair.validate_launch_selection(runtime, wrong)
+        with self.assertRaises(ValueError): pair.parse_launch(new + b"Environment=OTHER=value\n", binary)
+        self.assertEqual(parsed["port"], selected["port"])
+
+
+if __name__ == "__main__":
+    unittest.main()

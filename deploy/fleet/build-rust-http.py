@@ -7,7 +7,14 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import os
+import runpy
 import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import http_process_pair as pair
+CHECK = runpy.run_path(str(Path(__file__).with_name("check-rust-http.py")))
 
 
 def digest(path: Path) -> str:
@@ -18,7 +25,10 @@ def digest(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int) -> dict[str, object]:
+def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int, *,
+                    process_worker: Path | None = None, process_config: Path | None = None,
+                    process_source_sha: str | None = None,
+                    owner_profiles: list[Path] | None = None) -> dict[str, object]:
     binary = binary.expanduser().resolve(strict=True)
     if not binary.is_file() or not binary.stat().st_mode & 0o111:
         raise ValueError("rust runtime binary must be executable")
@@ -28,14 +38,9 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int) -> 
         raise ValueError("invalid listener port")
 
     candidate = catalog.expanduser().resolve() / "releases" / source_sha
-    candidate.mkdir(parents=True, exist_ok=True)
+    pair.require(candidate.resolve() == candidate, "noncanonical_release")
     staged = candidate / "herder-http"
     binary_sha256 = digest(binary)
-    if staged.exists() and digest(staged) != binary_sha256:
-        raise ValueError("candidate already contains different Rust runtime bytes")
-    if not staged.exists():
-        shutil.copyfile(binary, staged)
-        staged.chmod(0o500)
     manifest = {
         "version": 1,
         "runtime": "rust-http",
@@ -45,10 +50,55 @@ def build_candidate(binary: Path, catalog: Path, source_sha: str, port: int) -> 
         "binary_sha256": binary_sha256,
         "port": port,
     }
+    optional = (process_worker, process_config, process_source_sha)
+    prepared = None
+    if any(value is not None for value in optional) or owner_profiles:
+        pair.require(all(value is not None for value in optional) and bool(owner_profiles), "complete_pair_required")
+        pair.require(process_source_sha == source_sha, "source_revision_mismatch")
+        worker = process_worker.expanduser().resolve(strict=True)
+        config_path = str(process_config.expanduser().resolve(strict=True))
+        config_observed = CHECK["observe_path"](config_path, document=True)
+        pair.private_object(config_path, {config_path: config_observed}, os.geteuid(), "file")
+        config = config_observed["json"]
+        profiles, observations = CHECK["observe_config"](config, [str(p.expanduser().resolve(strict=True)) for p in owner_profiles])
+        pair.require(config["worker"] == str(worker), "input_worker_mismatch")
+        worker_observed = CHECK["observe_path"](str(worker))
+        observations[str(worker)] = worker_observed
+        pair.pinned_file(str(worker), worker_observed.get("sha256"), observations, os.geteuid(), executable=True)
+        pair.validate_config(config, profiles, observations, os.geteuid(), str(candidate))
+        selected = dict(config, worker=str(candidate / "herder_process_worker"))
+        config_bytes = (json.dumps(selected, indent=2, sort_keys=True) + "\n").encode()
+        runtime = {"version": 1, "source_sha": process_source_sha, "worker": selected["worker"],
+                   "worker_sha256": worker_observed["sha256"], "config": str(candidate / "process-config.json"),
+                   "config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+                   "owner_profiles": [{"path": p["path"], "sha256": p["sha256"]} for p in profiles],
+                   "root_identities": pair.captured_roots(config, observations, os.geteuid())}
+        manifest["process_runtime"] = runtime
+        prepared = worker, config_bytes
     manifest_path = candidate / "rust-runtime.json"
     if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
         raise ValueError("candidate manifest already contains different identity")
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    candidate.mkdir(parents=True, exist_ok=True, mode=0o700)
+    def stage(path, expected, *, source=None, content=None, mode=0o500):
+        if not path.exists():
+            with path.open("xb") as output:
+                if source is not None:
+                    with source.open("rb") as input_file:
+                        shutil.copyfileobj(input_file, output, 1024 * 1024)
+                else:
+                    output.write(content)
+                os.fchmod(output.fileno(), mode)
+        observed = CHECK["observe_path"](str(path))
+        pair.pinned_file(str(path), expected, {str(path): observed}, os.geteuid(), executable=bool(mode & 0o111))
+    stage(staged, binary_sha256, source=binary)
+    if prepared is not None:
+        runtime = manifest["process_runtime"]
+        stage(Path(runtime["worker"]), runtime["worker_sha256"], source=prepared[0])
+        stage(Path(runtime["config"]), runtime["config_sha256"], content=prepared[1], mode=0o400)
+        CHECK["check_process_runtime"](manifest, candidate)
+    if not manifest_path.exists():
+        with manifest_path.open("x") as output:
+            output.write(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
 
 
@@ -58,8 +108,15 @@ def main() -> int:
     parser.add_argument("--catalog", type=Path, required=True)
     parser.add_argument("--source-sha", required=True)
     parser.add_argument("--port", type=int, default=18787)
+    parser.add_argument("--process-worker", type=Path)
+    parser.add_argument("--process-config", type=Path)
+    parser.add_argument("--process-source-sha", help="actual committed source of both staged native binaries")
+    parser.add_argument("--trusted-owner-profile", type=Path, action="append", default=[])
     args = parser.parse_args()
-    print(json.dumps(build_candidate(args.binary, args.catalog, args.source_sha, args.port), sort_keys=True))
+    print(json.dumps(build_candidate(args.binary, args.catalog, args.source_sha, args.port,
+                                    process_worker=args.process_worker, process_config=args.process_config,
+                                    process_source_sha=args.process_source_sha,
+                                    owner_profiles=args.trusted_owner_profile), sort_keys=True))
     return 0
 
 
