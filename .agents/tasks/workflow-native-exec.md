@@ -347,3 +347,25 @@ first extracted unchanged and characterized; a new pure regression expects a
 busy gate to retry on the next ordinary driver tick. This is a deliberate RED
 checkpoint before changing that decision. Traces contain only isolated fixture
 processes; no production profile or service was inspected or modified.
+
+## Recovery scheduling RED and correction
+
+The pure characterization passes on `df901895b6b617314f792d10ec167f63ee2f196d`;
+the new contention regression fails exactly as intended (30 seconds versus
+zero delay to the next existing tick). The legacy named-step Rust regression
+also passes. Log: `candidate-recovery-cooldown-red.log`.
+
+The correction changes only the pure decision for `GateError::Busy`: do not
+consume the scan cooldown before a page was read. Every other outcome retains
+the 30-second interval, including authorization/store failures. The existing
+2-second driver owns retries; no new loop, scheduler, AI call, admission path or
+stop behavior is introduced. GREEN of the pure table and the unchanged real
+OpenCode recovery fixture is required on the next checkpoint.
+
+The extended real MCP fixture is GREEN on the same checkpoint: explicit
+same-source resume after a synthetic workflow failure returns the same native
+execution identity; the marker appears once, the artifact is readable, observed
+session/adapter counts stay zero, and restart/replay/cancellation still pass.
+The two normal MCP tests pass; the full-project Cargo acceptance and benchmark
+remain explicit entry points. No GPTAdmin or model adapter exists in this
+fixture.

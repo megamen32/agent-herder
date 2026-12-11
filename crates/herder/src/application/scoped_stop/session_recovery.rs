@@ -48,8 +48,13 @@ const MAX_STARTS_PER_TICK: u32 = 8;
 const RETAIN_UNTIL: &str = "9999-12-31T23:59:59Z";
 
 // The driver supplies the page observation; the policy itself has no I/O.
-fn scan_interval_after_page(_error: Option<&GateError>) -> Duration {
-    SCAN_INTERVAL
+fn scan_interval_after_page(error: Option<&GateError>) -> Duration {
+    match error {
+        // Contention did not inspect any session or submit any native work.
+        // Retry at the next existing driver tick, without a new timer or loop.
+        Some(GateError::Busy) => Duration::ZERO,
+        _ => SCAN_INTERVAL,
+    }
 }
 
 fn now_ms() -> Option<u64> {
@@ -1199,14 +1204,26 @@ mod tests {
 
     #[test]
     fn scan_interval_preserves_completed_and_failed_page_cooldowns() {
-        for error in [None, Some(GateError::Unavailable), Some(GateError::Store)] {
+        for error in [
+            None,
+            Some(GateError::Unavailable),
+            Some(GateError::Invalid),
+            Some(GateError::InvalidAttachments("invalid")),
+            Some(GateError::AttachmentsUnsupported),
+            Some(GateError::SettingsUnsupported),
+            Some(GateError::IdempotencyConflict),
+            Some(GateError::Store),
+        ] {
             assert_eq!(scan_interval_after_page(error.as_ref()), SCAN_INTERVAL);
         }
     }
 
     #[test]
     fn scan_interval_retries_gate_contention_on_next_driver_tick() {
-        assert_eq!(scan_interval_after_page(Some(&GateError::Busy)), Duration::ZERO);
+        assert_eq!(
+            scan_interval_after_page(Some(&GateError::Busy)),
+            Duration::ZERO
+        );
     }
 
     pub(super) struct TestState(pub(super) PathBuf);

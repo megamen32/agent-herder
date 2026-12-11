@@ -357,15 +357,26 @@
     "networkTrace": "candidate-opencode-network.trace",
     "fileTrace": "candidate-opencode-files.trace",
     "observation": "first activated scan gets gate EAGAIN and consumes 30-second cooldown without listing",
-    "pureDecisionRedPending": true
+    "pureDecisionRedPending": false,
+    "redCommit": "df901895b6b617314f792d10ec167f63ee2f196d",
+    "pureDecisionRed": "30-second observed interval instead of zero delay to the next normal driver tick",
+    "redLog": "candidate-recovery-cooldown-red.log",
+    "greenPending": true
   },
   "legacyNamedStepOrder": {
     "red": "actual prelude reversed legacy MCP step keys compared to main",
     "nodeGreen": true,
-    "rustGreenPending": true
+    "rustGreenPending": false,
+    "rustGreenCommit": "df901895b6b617314f792d10ec167f63ee2f196d"
   },
   "sameSourceResumeMarker": {
     "realMcpTestAdded": true,
-    "greenPending": true
+    "greenPending": false,
+    "greenCommit": "df901895b6b617314f792d10ec167f63ee2f196d",
+    "executionIdentityUnchanged": true,
+    "markerCopies": 1,
+    "sessionBindings": 0,
+    "adapterHomeEntries": 0,
+    "artifactRead": true
   }
 }
