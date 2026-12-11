@@ -13,7 +13,9 @@ case "$2" in
 esac
 : "${HERDER_EXECUTION_REF:?run through the native process_completion local start}"
 : "${HERDER_SCRATCH_DIR:?an installed scratch policy and byte admission are required}"
-test "$(basename -- "$HERDER_SCRATCH_DIR")" = "$HERDER_EXECUTION_REF"
+[[ "$HERDER_EXECUTION_REF" =~ ^exec-[0-9a-f]{64}$ ]]
+scratch_name=$(basename -- "$HERDER_SCRATCH_DIR")
+[[ "$scratch_name" == "exec-${HERDER_EXECUTION_REF:5:24}" || "$scratch_name" == "$HERDER_EXECUTION_REF" ]]
 mkdir -m 700 -p -- "$HERDER_SCRATCH_DIR/target" "$HERDER_SCRATCH_DIR/build" "$HERDER_SCRATCH_DIR/tmp"
 export CARGO_TARGET_DIR="$HERDER_SCRATCH_DIR/target"
 export CARGO_BUILD_BUILD_DIR="$HERDER_SCRATCH_DIR/build"

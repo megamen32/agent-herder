@@ -151,7 +151,10 @@ impl Fixture {
         })
     }
     fn scratch(&self, execution: &str) -> PathBuf {
-        self.policy.scratch_root.path.join(execution)
+        self.policy
+            .scratch_root
+            .path
+            .join(herder::process::scratch_policy::allocation_basename(execution).unwrap())
     }
     fn cleanup(&self, execution: &str) -> ScratchCleanup {
         serde_json::from_slice(
@@ -412,4 +415,26 @@ fn policy_enrollment_rejects_another_store_and_replaced_root() {
         CompletionReason::StorageDenied
     );
     assert!(!f.root.join("runs").exists());
+}
+
+#[test]
+fn compact_directory_collision_never_adopts_or_empties_an_existing_path() {
+    let f = Fixture::new();
+    let execution = f.prepare("directory-collision", "printf forbidden > \"$1/runs\"");
+    let path = f.scratch(&execution);
+    private_dir(&path);
+    fs::write(path.join("foreign"), "keep exactly").unwrap();
+    f.launch(&execution);
+    let stopped = f.finalized(&execution);
+    assert_eq!(
+        stopped.record.receipt.unwrap().reason,
+        CompletionReason::StorageDenied
+    );
+    assert!(f.store.scratch_allocation(&execution).unwrap().is_none());
+    assert!(!f.root.join("runs").exists());
+    assert!(!path.join(".cleanup.json").exists());
+    assert_eq!(
+        fs::read_to_string(path.join("foreign")).unwrap(),
+        "keep exactly"
+    );
 }

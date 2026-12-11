@@ -56,9 +56,56 @@ pub fn under_pressure(available_bytes: u64, reserve_bytes: u64) -> bool {
     available_bytes < reserve_bytes
 }
 
+/// Compact on-disk label; the immutable allocation keeps the full identity.
+/// A collision is not reusable storage: the adapter must create the directory exclusively.
+pub fn allocation_basename(execution_ref: &str) -> Option<String> {
+    let digest = execution_ref.strip_prefix("exec-")?;
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    Some(format!("exec-{}", &digest[..24]))
+}
+
+/// Existing full-name allocations remain readable; new allocations use the compact label.
+pub fn allocation_name_matches(execution_ref: &str, name: &str) -> bool {
+    allocation_basename(execution_ref)
+        .is_some_and(|compact| name == compact || name == execution_ref)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allocation_names_are_bounded_and_keep_legacy_identity() {
+        let full = format!("exec-{}", "a".repeat(64));
+        let compact = format!("exec-{}", "a".repeat(24));
+        assert_eq!(allocation_basename(&full), Some(compact.clone()));
+        assert_eq!(compact.len(), 29);
+        assert!(allocation_name_matches(&full, &compact));
+        assert!(allocation_name_matches(&full, &full));
+        assert!(!allocation_name_matches(&full, "exec-wrong"));
+        for invalid in ["", "exec-short", "../exec-a", "exec-"] {
+            assert_eq!(allocation_basename(invalid), None);
+        }
+        assert_eq!(
+            allocation_basename(&format!("exec-{}", "A".repeat(64))),
+            None
+        );
+    }
+
+    #[test]
+    fn compact_labels_do_not_claim_to_resolve_digest_prefix_collisions() {
+        let first = format!("exec-{}{}", "a".repeat(24), "0".repeat(40));
+        let second = format!("exec-{}{}", "a".repeat(24), "1".repeat(40));
+        assert_ne!(first, second);
+        assert_eq!(allocation_basename(&first), allocation_basename(&second));
+        // Exclusive directory creation, full reference and inode binding are mandatory.
+    }
 
     fn limits() -> Budget {
         Budget {

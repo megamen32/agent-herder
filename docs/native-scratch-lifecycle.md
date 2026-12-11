@@ -138,3 +138,23 @@ through the authenticated public local-start route in an independently owned
 dev profile. Retain the exact source/core/worker hashes, request, stdout/stderr,
 whole-tree receipt, allocation, marker and final status. The tests do not by
 themselves establish coverage of all server100 writers.
+
+## Placement and native temporary paths
+
+Enroll a short canonical SSD root outside every Git repository. The legacy
+ServersAdministartion scratch tree is inside its repository and is unsuitable
+for generic test TMPDIRs: Git can find that ancestor, and long paths can exceed
+Unix-domain socket limits. Existing active directories stay where they are.
+
+New allocations use `exec-` plus 24 digest hex digits. Full execution identity,
+policy hash, device and inode remain in immutable `scratch.json`; a directory
+collision fails admission before any payload and never adopts or empties that
+path. Existing full-name allocations remain readable without moving them.
+
+For the reviewed `/srv/agent-scratch/.tmp/expiring` root, allocation `tmp` is
+66 bytes and the existing native socket fixture suffix produces a 102-byte
+pathname. Installation acceptance must actually bind that socket and verify
+Git cannot find an ancestor at the exact configured root. This is a tested
+placement envelope, not a promise that arbitrary deeper paths fit all APIs.
+Collector coverage is a separate installed-root requirement; a valid marker
+alone does not prove a timer will collect a newly enrolled root.

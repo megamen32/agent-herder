@@ -374,7 +374,15 @@ impl ExecutionStore {
             || allocation.policy_sha256 != digest(policy)?
             || expected.policy_ref != policy.policy_ref
             || allocation.peak_bytes != expected.peak_bytes
-            || allocation.directory.path != policy.scratch_root.path.join(&record.execution_ref)
+            || allocation.directory.path.parent() != Some(policy.scratch_root.path.as_path())
+            || !allocation
+                .directory
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    scratch_policy::allocation_name_matches(&record.execution_ref, name)
+                })
             || allocation.directory.device != policy.scratch_root.device
         {
             return Err(invalid("scratch allocation identity mismatch"));
@@ -441,7 +449,9 @@ impl ExecutionStore {
                 ))
             },
         )?;
-        let path = policy.scratch_root.path.join(&record.execution_ref);
+        let name = scratch_policy::allocation_basename(&record.execution_ref)
+            .ok_or_else(|| invalid("invalid execution reference for scratch"))?;
+        let path = policy.scratch_root.path.join(name);
         // Existing paths, including interrupted pre-admission paths, are never
         // adopted or emptied. No payload starts before scratch.json is durable.
         DirBuilder::new().mode(0o700).create(&path)?;
