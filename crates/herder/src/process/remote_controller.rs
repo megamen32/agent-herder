@@ -897,6 +897,7 @@ mod decision_tests {
             finalization_pending: false,
             finalization_error: None,
             observation_detail: None,
+            io_progress: None,
         };
         let pending = RemoteObservation {
             handle: handle.clone(),
@@ -907,6 +908,7 @@ mod decision_tests {
                 observation: ExecutionObservation::Pending,
                 confirmed_live: false,
                 worker_lock_held: false,
+                scratch: None,
             },
             source: serde_json::Value::Null,
         };
@@ -928,6 +930,7 @@ mod decision_tests {
             stdout_path: PathBuf::from("/fixture/stdout"),
             stderr_path: PathBuf::from("/fixture/stderr"),
             detail: None,
+            io_result: None,
         };
         let mut terminal = pending.clone();
         terminal.snapshot.record.receipt = Some(receipt.clone());

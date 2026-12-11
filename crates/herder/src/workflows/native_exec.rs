@@ -1000,15 +1000,11 @@ impl super::WorkflowApplication {
                 metadata["journal"] = result["journal"].clone();
             });
         }
-        // An exhausted native slot must not prevent an independent ask()
-        // sibling from being admitted through its own model-slot scheduler.
-        // Once the ask has a durable dispatch, normal queued-exec replay may
-        // resume on the next tick.
-        let unstarted_ask = queued && calls.iter().any(|call| {
-            call.kind == "agent.ask"
-                && self.jobs.get(id).ok().flatten().and_then(|job| job.result)
-                    .is_some_and(|result| result["dispatch"][&call.key].is_null())
-        });
+        // A queue marker is not admission. Give an independent ask sibling
+        // the model-slot scheduler even when it has previously been queued.
+        let unstarted_ask = queued && self.jobs.get(id).ok().flatten()
+            .and_then(|job| job.result)
+            .is_some_and(|result| has_unadmitted_ask(calls, &result));
         (answered || queued && !unstarted_ask) && self.resume_after_exec(id, source)
     }
 
@@ -1141,6 +1137,16 @@ fn exec_descriptors(job: &super::JobRecord) -> Vec<PreparedExec> {
         .collect()
 }
 
+/// Pure admission decision: a queued model request still needs dispatch.
+fn has_unadmitted_ask(calls: &[super::PendingCall], result: &Value) -> bool {
+    calls.iter().any(|call| {
+        let dispatch = &result["dispatch"][&call.key];
+        call.kind == "agent.ask"
+            && result["journal"].get(&call.key).is_none()
+            && (dispatch.is_null() || dispatch["queued_for_slot"] == true)
+    })
+}
+
 // Called under the existing JobRegistry mutation lock. Resolution order is
 // durable before any guest continuation runs, including simultaneous completions.
 fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
@@ -1174,6 +1180,24 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
 #[cfg(test)]
 mod native_main_integration_tests {
     use super::*;
+
+    #[test]
+    fn queued_native_replay_yields_to_unadmitted_model_sibling() {
+        let ask = super::super::PendingCall {
+            key: "ask".into(), kind: "agent.ask".into(), args: Value::Null, issued_rev: 0,
+        };
+        for (dispatch, journal, expected) in [
+            (Value::Null, json!({}), true),
+            (json!({"queued_for_slot":true}), json!({}), true),
+            (json!({"queued_for_slot":true,"attempts":1}), json!({}), true),
+            (json!({"queued_for_slot":null,"slot":"model"}), json!({}), false),
+            (json!({"dispatched":true}), json!({}), false),
+            (json!({"queued_for_slot":true}), json!({"ask":{"ok":true,"value":null}}), false),
+        ] {
+            assert_eq!(has_unadmitted_ask(std::slice::from_ref(&ask),
+                &json!({"dispatch":{"ask":dispatch},"journal":journal})), expected);
+        }
+    }
 
     #[test]
     fn native_status_elapsed_uses_observed_time_and_keeps_completion_fixed() {

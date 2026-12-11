@@ -242,6 +242,22 @@ pub enum StepResult {
 
 pub type Journal = BTreeMap<String, JournalValue>;
 
+const UNCONFIRMED_EXTERNAL_EFFECT: &str =
+    "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt";
+
+/// An unresolved durable intent is a host-side barrier, not a guest exception.
+/// In particular, retry/catch and explicit resume must not allocate another key.
+fn journal_has_unconfirmed_effect(journal: &Journal) -> bool {
+    fn unconfirmed(value: &JournalValue) -> bool {
+        match value {
+            JournalValue::Sequenced { settlement } => unconfirmed(&settlement.result),
+            JournalValue::Err { error, .. } => error == UNCONFIRMED_EXTERNAL_EFFECT,
+            _ => false,
+        }
+    }
+    journal.values().any(unconfirmed)
+}
+
 fn journal_revision(journal: &Journal) -> u64 {
     journal
         .values()
@@ -352,6 +368,9 @@ fn native_resume_journal(
     source_changed: bool,
     rerun: &[String],
 ) -> Result<Journal, &'static str> {
+    if journal_has_unconfirmed_effect(journal) {
+        return Err("workflow_resume_requires_reconciliation");
+    }
     let has_receipts = journal.values().any(|value| value.native_receipt().is_some());
     if (has_native_work || has_receipts) && (source_changed || !rerun.is_empty()) {
         // A changed source/step dependency can allocate a new execution key for
@@ -3032,7 +3051,7 @@ impl WorkflowApplication {
                 Ok(journal) => journal,
                 Err(_) => continue,
             };
-            if result["resume_intent"] == true {
+            if result["resume_intent"] == true || journal_has_unconfirmed_effect(&journal) {
                 self.spawn_advance(job.id.clone(), source.to_owned(), journal);
                 continue;
             }
@@ -4215,6 +4234,18 @@ impl WorkflowApplication {
             .as_ref()
             .map(|(call_key, message_id)| (call_key.as_str(), message_id.as_str()));
         loop {
+            if journal_has_unconfirmed_effect(&journal) {
+                let (_, metadata) = self.snapshot(
+                    &id, &source, &journal, &events, &args, None, completion_cursor,
+                );
+                if !self.record(
+                    &id, JobState::Failed, Some(UNCONFIRMED_EXTERNAL_EFFECT.into()),
+                    None, metadata,
+                ) {
+                    self.jobs.release_unconfirmed_claim(&id);
+                }
+                return;
+            }
             let native_loader = self.exec_result_loader(&id);
             let step_source = source.clone();
             let step_journal = journal.clone();
@@ -4416,7 +4447,7 @@ impl WorkflowApplication {
                                 // crash, an unconfirmed call must NOT be replayed.
                                 stamp_journal(&mut journal, call, JournalValue::Err {
                                     ok: false,
-                                    error: "workflow_effect_unconfirmed: external call requires reconciliation after interrupted receipt".into(),
+                                    error: UNCONFIRMED_EXTERNAL_EFFECT.into(),
                                     rev: 0,
                                     issued_rev: 0,
                                 });
@@ -9134,6 +9165,78 @@ mod tests {
             2.min(ModelSlots::maximum())
         );
         wait_for_dispatch(&application, &second.id, "dispatched").await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn review_native_capacity_does_not_starve_queued_ask() {
+        use crate::application::process_bindings::ProcessRuntimeConfig;
+        use crate::process::ExecutionStore;
+        use native_policy::{NativeExecConfig, NativeExecPolicy};
+
+        struct ControlledTurns(AtomicBool);
+        impl WorkflowCompletionReader for ControlledTurns {
+            fn completion(
+                &self, native: &str, _: Option<&str>,
+            ) -> Result<Option<WorkflowCompletion>, String> {
+                Ok((native == "native-0" && self.0.load(Ordering::SeqCst)).then(|| {
+                    WorkflowCompletion { message_id: "final".into(), text: "done".into() }
+                }))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("work");
+        std::fs::create_dir(&workspace).unwrap();
+        let runtime: ProcessRuntimeConfig = serde_json::from_value(json!({
+            "version":1,"node_ref":"test-node","worker":std::env::current_exe().unwrap(),
+            "execution_root":directory.path().join("processes"),"administrators":["owner"],
+            "resources":{"storage_id":"test","authority_node":"test-node","root":directory.path().join("resources"),"schema":"v1","route":{"type":"local"}}
+        })).unwrap();
+        let mut config: NativeExecConfig = serde_json::from_value(json!({
+            "enabled":true,"uid":unsafe{libc::geteuid()},"gid":unsafe{libc::getegid()},
+            "allowed_cwds":[workspace],"default_cwd":workspace,
+            "isolation":{"kind":"trusted_user"}
+        })).unwrap();
+        config.max_workflow_processes = 1;
+        config.max_owner_processes = 1;
+        let policy = NativeExecPolicy::new(
+            config, "owner", "test-node", "test-instance", "test-generation",
+            &runtime, vec![directory.path().join("owner.db")],
+        ).unwrap();
+        let executor = Arc::new(NativeExec::new(
+            ExecutionStore::open(&runtime.execution_root, &runtime.node_ref).unwrap(),
+            runtime.worker.clone(), policy, principal(), "test-instance".into(),
+        ));
+        // Occupy native admission without launching a worker process.
+        let held = executor.prepare("owner", "held-native-slot", "0:exec",
+            &json!({"argv":["/bin/true"]})).unwrap();
+        let child = Arc::new(RetryingChild::default());
+        let turns = Arc::new(ControlledTurns(false.into()));
+        let app = retry_host(directory.path(), &child, turns.clone())
+            .with_native_exec(executor.clone());
+        app.slots.lock().unwrap().limits.insert(("test-instance".into(), "sol".into()), 1);
+        let first = app.start_run("occupied-model".into(),
+            "async function main() { return await ask('first', {model:'sol', retries:0}); }".into(),
+            Value::Null).unwrap();
+        wait_for_dispatch(&app, &first.id, "dispatched").await;
+        let second = app.start_run("queued-mixed".into(),
+            "async function main() { return await Promise.race([ask('second', {model:'sol', retries:0}), exec({argv:['/bin/true']})]); }".into(),
+            Value::Null).unwrap();
+        wait_for_dispatch(&app, &second.id, "queued_for_slot").await;
+        assert_ne!(first_dispatch(&app, &second.id)["dispatched"], true);
+
+        // Only the model slot is freed. The native slot remains occupied.
+        turns.0.store(true, Ordering::SeqCst);
+        assert_eq!(terminal_with_ticks(&app, &first.id).await.state, JobState::Completed);
+        wait_for_dispatch(&app, &second.id, "dispatched").await;
+        let mixed = app.jobs.get(&second.id).unwrap().unwrap().result.unwrap();
+        assert!(mixed["dispatch"]["1:exec"]["nativeExec"].is_null(),
+            "ask must be admitted before the queued exec obtains a native slot");
+        app.jobs.cancel(&second.id).unwrap();
+        app.cancel(&second.id);
+        executor.cancel("owner", "held-native-slot", &held).unwrap();
+        assert_eq!(terminal_with_ticks(&app, &second.id).await.state, JobState::Cancelled);
     }
 
     #[test]
@@ -14884,34 +14987,108 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unconfirmed_effect_is_a_barrier_for_both_journal_formats() {
+        for sequenced in [false, true] {
+            for error in [UNCONFIRMED_EXTERNAL_EFFECT, "ordinary retryable error"] {
+                let mut journal = Journal::from([("0:mcp".into(), JournalValue::Err {
+                    ok: false, error: error.into(), rev: 1, issued_rev: 0,
+                })]);
+                if sequenced {
+                    sequence_journal(&mut journal);
+                }
+                let unconfirmed = error == UNCONFIRMED_EXTERNAL_EFFECT;
+                assert_eq!(journal_has_unconfirmed_effect(&journal), unconfirmed);
+                for native in [false, true] {
+                    assert_eq!(
+                        native_resume_journal(&journal, native, false, &[]).err(),
+                        unconfirmed.then_some("workflow_resume_requires_reconciliation"),
+                    );
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn review_external_effect_is_not_repeated_when_result_checkpoint_fails() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = WorkflowApplication::open(&temp.path().join("review.db")).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let callback = Arc::new(ReviewPostCallCheckpoint {
-            jobs: base.jobs.clone(),
-            calls: calls.clone(),
-        });
-        let deliver = Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
-        let app = Arc::new(base.with_host(WorkflowHost {
-            identity: principal(),
-            create: deliver.clone(),
-            create_resolver: None,
-            deliver,
-            mcp: None,
-            callback: Some(callback),
-            reader: Arc::new(NoCompletion),
-            instance_ref: "test-instance".into(),
-            cwd: temp.path().to_string_lossy().into_owned(),
-            reads: OnceLock::new(),
-        }));
-        let source = "async function main() { await callback('session','once'); return 'done'; }";
-        let job = app.start_run("checkpoint-after-external".into(), source.into(), Value::Null).unwrap();
-        let result = terminal_with_ticks(&app, &job.id).await;
-        assert_eq!(result.state, JobState::Completed, "{result:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), 1,
-            "a publication fault after an external effect must not resend it");
+        for stable_exec_order in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let base = WorkflowApplication::open(&temp.path().join("review.db")).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let callback = Arc::new(ReviewPostCallCheckpoint {
+                jobs: base.jobs.clone(),
+                calls: calls.clone(),
+            });
+            let deliver = Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+            let app = Arc::new(base.with_host(WorkflowHost {
+                identity: principal(),
+                create: deliver.clone(),
+                create_resolver: None,
+                deliver,
+                mcp: None,
+                callback: Some(callback),
+                reader: Arc::new(NoCompletion),
+                instance_ref: "test-instance".into(),
+                cwd: temp.path().to_string_lossy().into_owned(),
+                reads: OnceLock::new(),
+            }));
+            let source = "async function main() { await callback('session','once'); return 'done'; }";
+            let (job, _) = app.jobs.admit("workflow", "checkpoint-after-external", None,
+                Some(json!({"source":source,"args":{},"stable_exec_order":stable_exec_order})),
+                |_| false).unwrap();
+            app.spawn_advance(job.id.clone(), source.into(), Journal::new());
+            let result = terminal_with_ticks(&app, &job.id).await;
+            assert_eq!(result.state, JobState::Completed, "{result:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1,
+                "a publication fault after an external effect must not resend it");
+            let journal: Journal = serde_json::from_value(result.metadata.unwrap()["journal"].clone()).unwrap();
+            assert!(journal.values().all(JournalValue::is_ok));
+            assert_eq!(journal.values().any(|v| matches!(v, JournalValue::Sequenced { .. })),
+                stable_exec_order);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_abandoned_external_intent_blocks_retry_and_resume() {
+        for stable_exec_order in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let database = temp.path().join("review.db");
+            let owner = WorkflowApplication::open(&database).unwrap();
+            let source = "async function main() { try { await retry(2, () => callback('session','once')); } catch (_) { await callback('session','fallback'); } return 'done'; }";
+            let (job, _) = owner.jobs.admit("workflow", "abandoned-external-intent", None,
+                Some(json!({"source":source,"args":{},"stable_exec_order":stable_exec_order})),
+                |_| false).unwrap();
+            let mut journal = Journal::from([("0:callback".into(), JournalValue::Err {
+                ok: false, error: UNCONFIRMED_EXTERNAL_EFFECT.into(), rev: 1, issued_rev: 0,
+            })]);
+            if stable_exec_order { sequence_journal(&mut journal); }
+            assert!(owner.jobs.claim_workflow(&job.id, |job| {
+                job.result = Some(json!({"source":source,"journal":journal,"pending":[],
+                    "dispatch":{},"stable_exec_order":stable_exec_order}));
+                job.metadata.as_mut().unwrap()["journal"] = json!(journal);
+                true
+            }).unwrap());
+            // Simulate owner loss after an effect but before recording its reply.
+            drop(owner);
+            let base = WorkflowApplication::open(&database).unwrap();
+            let calls = Arc::new(AtomicUsize::new(1));
+            let callback = Arc::new(ReviewPostCallCheckpoint {
+                jobs: base.jobs.clone(), calls: calls.clone(),
+            });
+            let deliver = Arc::new(CountingDeliver(Arc::new(AtomicUsize::new(0)), None));
+            let app = Arc::new(base.with_host(WorkflowHost {
+                identity: principal(), create: deliver.clone(), create_resolver: None,
+                deliver, mcp: None, callback: Some(callback), reader: Arc::new(NoCompletion),
+                instance_ref: "test-instance".into(),
+                cwd: temp.path().to_string_lossy().into_owned(), reads: OnceLock::new(),
+            }));
+            let finished = terminal_with_ticks(&app, &job.id).await;
+            assert_eq!(finished.state, JobState::Failed, "{finished:?}");
+            assert_eq!(finished.error.as_deref(), Some(UNCONFIRMED_EXTERNAL_EFFECT));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(app.resume_run(&job.id, catalog::WorkflowResumeSource::Same, &[]).await.err(),
+                Some("workflow_resume_requires_reconciliation"));
+        }
     }
 
     #[tokio::test]
