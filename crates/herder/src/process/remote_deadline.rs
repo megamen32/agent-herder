@@ -818,6 +818,8 @@ mod tests {
         let store = ExecutionStore::open(home.path().join("store"), "local-node").unwrap();
         let record = store
             .prepare_start(StartRequest {
+                scratch: None,
+                io: None,
                 principal_ref: "test-owner".into(),
                 session_ref: "test-session".into(),
                 request_key: "local-admission".into(),
