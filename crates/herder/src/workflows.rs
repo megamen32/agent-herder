@@ -549,8 +549,9 @@ fn validate_definition(definition: &WorkflowDefinition) -> io::Result<()> {
     validate_source(&definition.source)
 }
 
-fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTrigger>> {
-    let marker = "export const on";
+/// Extract the object literal after `marker` (for example `export const on`),
+/// tolerating single quotes and bare object keys, as JSON.
+fn source_export_object(source: &str, marker: &str) -> Option<Value> {
     let start = source.find(marker)?.checked_add(marker.len())?;
     let equals = source[start..].find('=')?.checked_add(start)?;
     let object_start = source[equals + 1..].find('{')?.checked_add(equals + 1)?;
@@ -624,8 +625,11 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
             normalized.push(character);
         }
     }
-    let value: Value = serde_json::from_str(&normalized.replace(",}", "}")).ok()?;
-    let object = value.as_object()?;
+    serde_json::from_str(&normalized.replace(",}", "}")).ok()
+}
+
+fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTrigger>> {
+    let object = source_export_object(source, "export const on")?;
     let webhook = object.get("webhook").cloned();
     let cron = object
         .get("cron")
@@ -641,6 +645,161 @@ fn workflow_triggers_from_source(source: &str) -> Option<Vec<catalog::WorkflowTr
             resource,
         },
     ])
+}
+
+/// The per-run leader declaration: `workflow run {leader}` or
+/// `export const leader = {...}` in the source. Accepts `{session_ref}` or a
+/// create recipe `{instance?, model?, cwd?, prompt}`.
+fn leader_from_run(leader: Option<&Value>, source: &str) -> Result<Option<Value>, &'static str> {
+    let leader = match leader {
+        Some(leader) if leader.is_object() => leader.clone(),
+        Some(_) => return Err("workflow_leader_invalid"),
+        None => match source_export_object(source, "export const leader") {
+            Some(leader) => leader,
+            None => return Ok(None),
+        },
+    };
+    let declared = |key: &str| {
+        leader[key]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    if !declared("session_ref") && !declared("prompt") {
+        return Err("workflow_leader_invalid");
+    }
+    Ok(Some(leader))
+}
+
+/// A child turn that ends with a question instead of an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildQuestion {
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
+/// Parse `{question: "...", options?: [...]}` out of a child's final message,
+/// tolerating prose and code fences around the object.
+pub fn parse_question(text: &str) -> Option<ChildQuestion> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?.checked_add(1)?;
+    if end <= start {
+        return None;
+    }
+    let value: Value = serde_json::from_str(text[start..end].trim()).ok()?;
+    let question = value["question"]
+        .as_str()
+        .map(str::trim)
+        .filter(|question| !question.is_empty())?;
+    let options = value["options"]
+        .as_array()
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| option.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ChildQuestion {
+        question: question.to_owned(),
+        options,
+    })
+}
+
+/// What a leader decided about a child's question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaderAnswer {
+    Reply(String),
+    Escalate(String),
+}
+
+/// Parse the leader's `{"answer": "..."}` or `{"escalate": "..."}` verdict.
+pub fn parse_leader_answer(text: &str) -> Option<LeaderAnswer> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?.checked_add(1)?;
+    if end <= start {
+        return None;
+    }
+    let value: Value = serde_json::from_str(text[start..end].trim()).ok()?;
+    let field = |key: &str| {
+        value[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    match (field("answer"), field("escalate")) {
+        (Some(answer), _) => Some(LeaderAnswer::Reply(answer)),
+        (None, Some(escalate)) => Some(LeaderAnswer::Escalate(escalate)),
+        (None, None) => None,
+    }
+}
+
+/// Appended to child prompts of a run with a leader, so a stuck child asks
+/// instead of inventing an answer.
+const QUESTION_PREAMBLE: &str = "\n\nIf you cannot continue without a decision, end your turn with ONLY this JSON: {\"question\": \"...\", \"options\": [\"...\"]}. You will get the answer in this session and continue.";
+
+/// The turn delivered to the leader session for one child question.
+fn leader_question_message(
+    run_id: &str,
+    workflow: Option<&str>,
+    step: &str,
+    child_session_ref: &str,
+    question: &ChildQuestion,
+    context: &str,
+) -> String {
+    let mut message = format!(
+        "Workflow {} run {run_id}, step {step}, child session {child_session_ref} asks:\n\n{}\n",
+        workflow.unwrap_or("-"),
+        question.question
+    );
+    if !question.options.is_empty() {
+        message.push_str(&format!("\nOptions: {}\n", question.options.join(", ")));
+    }
+    let boundary = context.floor_char_boundary(context.len().min(2048));
+    let context = context.get(..boundary).unwrap_or(context);
+    if !context.trim().is_empty() {
+        message.push_str(&format!("\nChild context (truncated):\n{context}\n"));
+    }
+    message.push_str(
+        "\nAnswer with ONLY JSON {\"answer\": \"...\"} or {\"escalate\": \"question for the human\"}.",
+    );
+    message
+}
+
+/// The answer delivered back into the child session that asked.
+fn child_answer_message(source: &str, answer: &str) -> String {
+    format!("Answer from {source}: {answer}\n\nContinue the task.")
+}
+
+/// The declared leader of a run: `{session_ref}` or a create recipe.
+fn leader_config(metadata: &Value) -> Option<&Value> {
+    let leader = &metadata["leader"];
+    leader
+        .is_object()
+        .then_some(leader)
+        .filter(|leader| leader["session_ref"].is_string() || leader["prompt"].is_string())
+}
+
+/// The open child question a run is waiting on, if any.
+fn waiting_for(job: &JobRecord) -> Value {
+    job.result
+        .as_ref()
+        .and_then(|result| result["dispatch"].as_object())
+        .and_then(|dispatch| {
+            dispatch.values().find_map(|dispatch| {
+                let question = &dispatch["question"];
+                question["state"]
+                    .as_str()
+                    .filter(|state| matches!(*state, "leader" | "human"))?;
+                Some(json!({
+                    "waiting_for": question["state"],
+                    "question_id": question["id"],
+                    "text": question["text"],
+                }))
+            })
+        })
+        .unwrap_or(Value::Null)
 }
 
 /// Static check only: the script is type-checked against the facade and never executed here.
@@ -864,7 +1023,7 @@ interface AskStep {
  *   { instance: "opencode-noticeplace-local", model: "zai-coding-plan/glm-5.4" }] }).
  * Transient errors continue the same session. Quota errors advance the route or wait for reset.
  */
-declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number; maxMs?: number; effort?: string; schema?: object; schemaRetries?: number; mutating?: boolean }): Promise<T>;
+declare function ask<T = string>(prompt: string, options?: { model?: string; route?: AskStep[]; retries?: number; backoffMs?: number; timeoutMs?: number; maxMs?: number; effort?: string; schema?: object; schemaRetries?: number; mutating?: boolean; questions?: boolean }): Promise<T>;
 declare const REVIEW_SCHEMA: object;
 declare function review(options: { path: string; base: string; head: string; files?: string[]; focus: string; acceptance: string; route?: AskStep[]; schema?: object; mode?: "bounded" | "full" }): Promise<{ verdict: "approve" | "request_changes"; findings: Array<{ file: string; line: number; severity: "blocker" | "major" | "minor"; message: string; fix: string }> }>;
 interface GitDiffFile { path: string; status: string; additions: number; deletions: number; }
@@ -1786,6 +1945,10 @@ fn ask_timeout(call: &PendingCall, dispatch: &Value) -> Option<String> {
     if let Some(error) = wall_timeout(call, dispatch) {
         return Some(error);
     }
+    // A child question parked at the leader or the human pauses the idle clock.
+    if dispatch["question"].is_object() {
+        return None;
+    }
     let now = unix_ms();
     let idle = call.args["timeout_ms"].as_u64()?;
     let activity = dispatch["last_activity_at"]
@@ -2213,7 +2376,7 @@ impl WorkflowApplication {
         source: String,
         args: Value,
     ) -> Result<JobRecord, &'static str> {
-        self.start_run_with_limit(name, source, args, None)
+        self.start_run_with_limit(name, source, args, None, None)
     }
     fn start_run_with_limit(
         &self,
@@ -2221,13 +2384,18 @@ impl WorkflowApplication {
         source: String,
         args: Value,
         cpu_limit: Option<u64>,
+        leader: Option<Value>,
     ) -> Result<JobRecord, &'static str> {
         // Keep retries compatible with runs admitted before string arguments were normalized.
         let request_key = format!(
-            "{}:{}{}",
+            "{}:{}{}{}",
             name,
             digest(args.to_string().as_bytes()),
-            cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default()
+            cpu_limit.map(|n| format!(":cpu:{n}")).unwrap_or_default(),
+            leader
+                .as_ref()
+                .map(|leader| format!(":leader:{}", digest(leader.to_string().as_bytes())))
+                .unwrap_or_default()
         );
         let mut args = normalize_workflow_args(args);
         if name == "coderabbit-fix"
@@ -2258,6 +2426,9 @@ impl WorkflowApplication {
             }
         }
         let mut metadata = json!({"args": args, "stable_ask_keys": true, "workflow_name": name, "cpu_limit_ms": cpu_limit, "cpu_ms": 0});
+        if let Some(leader) = leader_from_run(leader.as_ref(), &source)? {
+            metadata["leader"] = leader;
+        }
         if let Some(host) = &self.host {
             metadata["owner_instance_id"] = json!(host.instance_ref);
         }
@@ -2960,6 +3131,11 @@ impl WorkflowApplication {
                         });
                     }
                 }
+            }
+            for call in pending.iter().filter(|call| {
+                call.kind == "agent.ask" && result["dispatch"][&call.key]["question"].is_object()
+            }) {
+                self.drive_question(&job.id, call, &result["dispatch"][&call.key]);
             }
             let due_at = result["due_at"].as_u64();
             if due_at.is_some_and(|due| due <= unix_ms()) {
@@ -3685,6 +3861,8 @@ impl WorkflowApplication {
                 "workflow_name",
                 "cpu_limit_ms",
                 "cpu_ms",
+                "leader",
+                "question_seq",
             ] {
                 if let Some(value) = job.metadata.as_ref().and_then(|old| old.get(key)) {
                     metadata[key] = value.clone();
@@ -4303,8 +4481,18 @@ impl WorkflowApplication {
                     return;
                 }
             },
-            None => serde_json::from_str(&completion.text)
-                .unwrap_or(Value::String(completion.text.clone())),
+            None => {
+                // A question ends the turn without resolving the ask: the
+                // answer comes later, as a new turn in the same session.
+                if dispatch["questions"] == true
+                    && let Some(question) = parse_question(completion.text.trim())
+                {
+                    self.record_child_question(id, call, dispatch, completion, question);
+                    return;
+                }
+                serde_json::from_str(&completion.text)
+                    .unwrap_or(Value::String(completion.text.clone()))
+            }
         };
         let _ = self.jobs.update(id, |job| {
             if !poll_matches(job, &call.key, dispatch) {
@@ -4339,6 +4527,712 @@ impl WorkflowApplication {
             dispatch.clone(),
             Some(completion.message_id.clone()),
         );
+    }
+
+    /// Park a child question: record it durably, route it to the leader (or
+    /// straight to the human without one), and keep the ask pending.
+    fn record_child_question(
+        &self,
+        id: &str,
+        call: &PendingCall,
+        dispatch: &Value,
+        completion: &WorkflowCompletion,
+        question: ChildQuestion,
+    ) {
+        let mut routed_human = false;
+        let saved = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, dispatch) {
+                return;
+            }
+            let to_leader = leader_config(job.metadata.as_ref().unwrap_or(&Value::Null)).is_some();
+            let metadata = job.metadata.get_or_insert_with(|| json!({}));
+            let seq = metadata["question_seq"].as_u64().unwrap_or(0) + 1;
+            metadata["question_seq"] = json!(seq);
+            routed_human = !to_leader;
+            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                let dispatch = &mut result["dispatch"][&call.key];
+                dispatch["question"] = json!({
+                    "id": format!("q{seq}"),
+                    "text": question.question,
+                    "options": question.options,
+                    "asked_at": unix_ms(),
+                    "state": if to_leader { "leader" } else { "human" },
+                    "message_id": completion.message_id,
+                    "attempts": 0,
+                    "notified": !to_leader,
+                });
+                dispatch["last_activity_at"] = json!(unix_ms());
+            }
+            if !metadata["events"].is_array() {
+                metadata["events"] = json!([]);
+            }
+            metadata["events"]
+                .as_array_mut()
+                .expect("events is an array")
+                .push(json!({
+                    "kind": "question",
+                    "value": {
+                        "key": call.key, "id": format!("q{seq}"), "text": question.question,
+                        "to": if to_leader { "leader" } else { "human" },
+                    }
+                }));
+        });
+        if saved.is_err() {
+            return;
+        }
+        if routed_human {
+            self.notify_human(id);
+        }
+    }
+
+    /// One leader turn at a time per run; the tick routes the next question
+    /// only after the leader answered or escalated the current one.
+    fn drive_question(&self, id: &str, call: &PendingCall, dispatch: &Value) {
+        let question = &dispatch["question"];
+        if question["state"] != "leader" {
+            return;
+        }
+        if question["leader_turn"].is_null() && question["leader_dispatched"] != true {
+            if question["retry_at"]
+                .as_u64()
+                .is_some_and(|next| next > unix_ms())
+            {
+                return;
+            }
+            // Claim the leader synchronously so concurrent questions queue up.
+            let mut claimed = false;
+            let saved = self.jobs.update(id, |job| {
+                if !poll_matches(job, &call.key, dispatch) {
+                    return;
+                }
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                if metadata["leader"]["inflight"].is_object()
+                    || metadata["leader"]["creating"] == true
+                {
+                    return;
+                }
+                metadata["leader"]["inflight"] = json!({"key": call.key, "id": question["id"]});
+                claimed = true;
+            });
+            if saved.is_err() || !claimed {
+                return;
+            }
+            self.route_leader_question(id, call, dispatch);
+        } else {
+            self.poll_leader(id, call, dispatch);
+        }
+    }
+
+    /// Deliver one child question to the run's leader session, creating it on
+    /// the first question of a `{prompt}` leader.
+    fn route_leader_question(&self, id: &str, call: &PendingCall, dispatch: &Value) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let key = format!("leaderq:{id}:{}", call.key);
+        if !self.claim_ask_task(&key, id) {
+            return;
+        }
+        let application = self.clone_for_task();
+        let (id, call, dispatch) = (id.to_owned(), call.clone(), dispatch.clone());
+        tokio::spawn(async move {
+            let mut routed = false;
+            let mut config = Value::Null;
+            let mut question = Value::Null;
+            let mut step = Value::Null;
+            let saved = application.jobs.update(&id, |job| {
+                if !poll_matches(job, &call.key, &dispatch) {
+                    return;
+                }
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                let mut leader = metadata["leader"].take();
+                // The inflight claim was taken by drive_question; keep it and
+                // route exactly one leader turn.
+                if leader["inflight"]["key"] != json!(call.key) || leader["creating"] == true {
+                    metadata["leader"] = leader;
+                    return;
+                }
+                question = job
+                    .result
+                    .as_ref()
+                    .map(|result| result["dispatch"][&call.key]["question"].clone())
+                    .unwrap_or(Value::Null);
+                // The call key is the step path, e.g. step:review#2@<hash>/0:agent.ask.
+                step = json!(call.key);
+                if let Some(name) = metadata["workflow_name"].as_str() {
+                    let name = name.to_owned();
+                    step = json!(format!("{name}:{}", call.key));
+                }
+                if !question.is_object() {
+                    metadata["leader"] = leader;
+                    return;
+                }
+                leader["creating"] = json!(true);
+                config = leader.clone();
+                metadata["leader"] = leader;
+                routed = true;
+            });
+            if saved.is_err() || !routed {
+                application
+                    .inflight
+                    .lock()
+                    .expect("workflow dispatch state is not poisoned")
+                    .remove(&key);
+                return;
+            };
+            // Resolve or create the leader session.
+            let session = if let Some(session_ref) = config["session_ref"].as_str() {
+                Some((
+                    session_ref.to_owned(),
+                    config["native_session_id"].as_str().map(str::to_owned),
+                ))
+            } else {
+                let is_codex = host.reader.harness() != "opencode";
+                let model = model_for_create(is_codex, false, config["model"].as_str());
+                let request = catalog::Request::Create(catalog::Create::Named {
+                    instance_ref: config["instance"]
+                        .as_str()
+                        .filter(|instance| !instance.is_empty())
+                        .unwrap_or(&host.instance_ref)
+                        .to_owned(),
+                    name: format!("wf_{id}_leader"),
+                    title: Some(format!("Workflow leader · {id}")),
+                    recover_only: false,
+                    cwd: config["cwd"]
+                        .as_str()
+                        .filter(|cwd| !cwd.is_empty())
+                        .unwrap_or(&host.cwd)
+                        .to_owned(),
+                    model,
+                    reasoning_effort: None,
+                    service_tier: None,
+                });
+                let created = host
+                    .create
+                    .call(&host.identity, request)
+                    .await
+                    .and_then(|result| result.structured_content)
+                    .and_then(|content| session_ref_from_create_content(&content));
+                let Some((session_ref, native)) = created else {
+                    // No leader session: the question falls to the human path.
+                    let _ = application.jobs.update(&id, |job| {
+                        let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                        if let Some(leader) = metadata["leader"].as_object_mut() {
+                            leader.remove("creating");
+                            leader.remove("inflight");
+                        }
+                        if let Some(result) =
+                            job.result.as_mut().filter(|result| result.is_object())
+                            && let Some(question) =
+                                result["dispatch"][&call.key]["question"].as_object_mut()
+                        {
+                            question["state"] = json!("human");
+                            question["notified"] = json!(false);
+                        }
+                    });
+                    application.notify_human(&id);
+                    application
+                        .inflight
+                        .lock()
+                        .expect("workflow dispatch state is not poisoned")
+                        .remove(&key);
+                    return;
+                };
+                let _ = application.jobs.update(&id, |job| {
+                    let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                    metadata["leader"]["session_ref"] = json!(session_ref);
+                    metadata["leader"]["native_session_id"] = json!(native);
+                });
+                Some((session_ref, native))
+            };
+            let _ = application.jobs.update(&id, |job| {
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                if let Some(leader) = metadata["leader"].as_object_mut() {
+                    leader.remove("creating");
+                }
+            });
+            let Some((session_ref, _native)) = session else {
+                application
+                    .inflight
+                    .lock()
+                    .expect("workflow dispatch state is not poisoned")
+                    .remove(&key);
+                return;
+            };
+            let question_id = question["id"].as_str().unwrap_or_default().to_owned();
+            let child_context = dispatch["last_assistant"]
+                .as_str()
+                .unwrap_or(call.args["prompt"].as_str().unwrap_or_default());
+            let message = leader_question_message(
+                &id,
+                None,
+                step.as_str().unwrap_or("-"),
+                dispatch["session_ref"].as_str().unwrap_or("unknown"),
+                &ChildQuestion {
+                    question: question["text"].as_str().unwrap_or_default().to_owned(),
+                    options: serde_json::from_value(question["options"].clone())
+                        .unwrap_or_default(),
+                },
+                child_context,
+            );
+            let request_key = format!("wf-leaderq:{id}:{}:{question_id}", call.key);
+            let request = catalog::Request::Deliver(catalog::Deliver::Session {
+                settings: None,
+                session_ref: session_ref.clone(),
+                message,
+                attachments: None,
+                mode: catalog::DeliveryMode::Start,
+                request_key: request_key.clone(),
+                sender: None,
+                expected_turn: None,
+            });
+            let receipt = host.deliver.call(&host.identity, request).await;
+            let landed = receipt.as_ref().is_some_and(|result| {
+                result.is_error != Some(true) || delivery_may_have_landed(result)
+            });
+            let _ = application.jobs.update(&id, |job| {
+                if !poll_matches(job, &call.key, &dispatch) {
+                    return;
+                }
+                if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                    let question = &mut result["dispatch"][&call.key]["question"];
+                    if landed {
+                        question["leader_dispatched"] = json!(true);
+                        question["leader_turn"] = json!(native_delivery_id(
+                            receipt.as_ref().expect("landed receipt exists")
+                        ));
+                        question["leader_last"] = Value::Null;
+                    } else {
+                        question["retry_at"] = json!(unix_ms().saturating_add(2_000));
+                    }
+                }
+                let metadata = job.metadata.get_or_insert_with(|| json!({}));
+                if let Some(leader) = metadata["leader"].as_object_mut() {
+                    if landed {
+                        leader["inflight"] = json!({"key": call.key, "id": question_id});
+                    } else {
+                        leader.remove("inflight");
+                    }
+                }
+            });
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&key);
+        });
+    }
+
+    /// Watch the leader turn for one parked question and apply its verdict.
+    fn poll_leader(&self, id: &str, call: &PendingCall, dispatch: &Value) {
+        let Some(host) = self.host.clone() else {
+            return;
+        };
+        let key = format!("pollleader:{id}:{}", call.key);
+        if !self.claim_ask_task(&key, id) {
+            return;
+        }
+        let (id, call, dispatch) = (id.to_owned(), call.clone(), dispatch.clone());
+        let application = self.clone_for_task();
+        tokio::spawn(async move {
+            let leader = application
+                .jobs
+                .get(&id)
+                .ok()
+                .flatten()
+                .and_then(|job| job.metadata)
+                .and_then(|metadata| leader_config(&metadata).cloned());
+            let question = dispatch["question"].clone();
+            let turn = question["leader_turn"].as_str().map(str::to_owned);
+            let last = question["leader_last"].as_str().map(str::to_owned);
+            let leader_session = leader
+                .as_ref()
+                .and_then(|leader| {
+                    leader["native_session_id"]
+                        .as_str()
+                        .or(leader["session_ref"].as_str())
+                })
+                .map(str::to_owned);
+            let Some(native) = leader_session else {
+                application
+                    .inflight
+                    .lock()
+                    .expect("workflow dispatch state is not poisoned")
+                    .remove(&key);
+                return;
+            };
+            let reader = host.reader.clone();
+            let observed = tokio::task::spawn_blocking(move || {
+                reader.observe(&native, turn.as_deref(), last.as_deref())
+            })
+            .await
+            .unwrap_or_else(|_| AskObservation {
+                read_error: Some(WorkflowReadError::ConnectionUnavailable),
+                ..AskObservation::default()
+            });
+            if let Ok(Some(completion)) = observed.outcome {
+                application
+                    .settle_leader_answer(&id, &call, &dispatch, &question, completion, host)
+                    .await;
+            }
+            application
+                .inflight
+                .lock()
+                .expect("workflow dispatch state is not poisoned")
+                .remove(&key);
+        });
+    }
+
+    /// Apply the leader's verdict on a child question: answer the child,
+    /// escalate to the human, or ask the leader to reformat once.
+    async fn settle_leader_answer(
+        &self,
+        id: &str,
+        call: &PendingCall,
+        dispatch: &Value,
+        question: &Value,
+        completion: WorkflowCompletion,
+        host: Arc<WorkflowHost>,
+    ) {
+        let match_key = format!("{}:{}", id, call.key);
+        let inflight: Option<Value> = self
+            .jobs
+            .get(id)
+            .ok()
+            .flatten()
+            .and_then(|job| job.metadata)
+            .map(|metadata| metadata["leader"]["inflight"].clone());
+        if inflight
+            .as_ref()
+            .and_then(|inflight| inflight["key"].as_str())
+            != Some(call.key.as_str())
+        {
+            return;
+        }
+        match parse_leader_answer(&completion.text) {
+            Some(LeaderAnswer::Reply(answer)) => {
+                if self
+                    .deliver_answer(
+                        id,
+                        call,
+                        dispatch,
+                        question,
+                        "the workflow leader",
+                        &answer,
+                        &host,
+                    )
+                    .await
+                {
+                    self.push_event(id, json!({"kind": "answer", "value": {"id": question["id"], "source": "leader"}}));
+                }
+            }
+            Some(LeaderAnswer::Escalate(text)) => {
+                self.escalate_question(id, call, question, Some(text));
+            }
+            None if question["attempts"].as_u64().unwrap_or(0) < 1 => {
+                // One reformat ask before the question reaches the human.
+                let session_ref = self
+                    .jobs
+                    .get(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|job| job.metadata)
+                    .map(|metadata| metadata["leader"]["session_ref"].clone());
+                let Some(session_ref) = session_ref.as_ref().and_then(Value::as_str) else {
+                    self.escalate_question(id, call, question, None);
+                    return;
+                };
+                let request_key = format!("{match_key}:leaderfix");
+                let request = catalog::Request::Deliver(catalog::Deliver::Session {
+                    settings: None,
+                    session_ref: session_ref.to_owned(),
+                    message: "Your reply was not the expected JSON. Answer with ONLY JSON {\"answer\": \"...\"} or {\"escalate\": \"question for the human\"}.".into(),
+                    attachments: None,
+                    mode: catalog::DeliveryMode::Start,
+                    request_key: request_key.clone(),
+                    sender: None,
+                    expected_turn: None,
+                });
+                let receipt = host.deliver.call(&host.identity, request).await;
+                let landed = receipt.as_ref().is_some_and(|result| {
+                    result.is_error != Some(true) || delivery_may_have_landed(result)
+                });
+                if landed {
+                    let _ = self.jobs.update(id, |job| {
+                        if !poll_matches(job, &call.key, dispatch) {
+                            return;
+                        }
+                        if let Some(result) =
+                            job.result.as_mut().filter(|result| result.is_object())
+                        {
+                            let question = &mut result["dispatch"][&call.key]["question"];
+                            question["attempts"] =
+                                json!(question["attempts"].as_u64().unwrap_or(0) + 1);
+                            question["leader_turn"] = json!(native_delivery_id(
+                                receipt.as_ref().expect("landed receipt exists")
+                            ));
+                            question["leader_last"] = json!(completion.message_id);
+                        }
+                    });
+                } else {
+                    self.escalate_question(id, call, question, None);
+                }
+            }
+            None => self.escalate_question(id, call, question, Some(completion.text.clone())),
+        }
+    }
+
+    /// Hand a parked question to the human: one callback message and a
+    /// `workflow answer` surface in status.
+    fn escalate_question(
+        &self,
+        id: &str,
+        call: &PendingCall,
+        question: &Value,
+        from_leader: Option<String>,
+    ) {
+        let escalated = from_leader.is_some();
+        let _ = self.jobs.update(id, |job| {
+            let metadata = job.metadata.get_or_insert_with(|| json!({}));
+            if let Some(leader) = metadata["leader"].as_object_mut() {
+                leader.remove("inflight");
+            }
+            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                let stored = &mut result["dispatch"][&call.key]["question"];
+                if stored["state"] != "human" {
+                    stored["state"] = json!("human");
+                    stored["notified"] = json!(false);
+                }
+                if let Some(text) = from_leader {
+                    stored["escalation"] = json!(text);
+                }
+            }
+            if !metadata["events"].is_array() {
+                metadata["events"] = json!([]);
+            }
+            metadata["events"]
+                .as_array_mut()
+                .expect("events is an array")
+                .push(json!({
+                    "kind": "escalate",
+                    "value": {"id": question["id"], "from": escalated.then_some("leader")},
+                }));
+        });
+        self.notify_human(id);
+    }
+
+    /// Deliver an answer into the child session that asked and re-arm its
+    /// poll, so the next terminal turn resolves the ask.
+    async fn deliver_answer(
+        &self,
+        id: &str,
+        call: &PendingCall,
+        dispatch: &Value,
+        question: &Value,
+        source: &str,
+        text: &str,
+        host: &Arc<WorkflowHost>,
+    ) -> bool {
+        let Some(session_ref) = dispatch["session_ref"].as_str() else {
+            return false;
+        };
+        let question_id = question["id"].as_str().unwrap_or_default();
+        let request_key = format!("wf-answer:{}:{}:{question_id}", id, call.key);
+        let request = catalog::Request::Deliver(catalog::Deliver::Session {
+            settings: None,
+            session_ref: session_ref.to_owned(),
+            message: child_answer_message(source, text),
+            attachments: None,
+            mode: catalog::DeliveryMode::Start,
+            request_key: request_key.clone(),
+            sender: None,
+            expected_turn: None,
+        });
+        let port = if dispatch["remote"] == true {
+            FLEET.get()
+        } else {
+            Some(&host.deliver)
+        };
+        let Some(port) = port else {
+            return false;
+        };
+        let Some(receipt) = port.call(&host.identity, request).await else {
+            return false;
+        };
+        if receipt.is_error == Some(true) && !delivery_may_have_landed(&receipt) {
+            return false;
+        }
+        let _ = self.jobs.update(id, |job| {
+            if !poll_matches(job, &call.key, dispatch) {
+                return;
+            }
+            let metadata = job.metadata.get_or_insert_with(|| json!({}));
+            if let Some(leader) = metadata["leader"].as_object_mut() {
+                leader.remove("inflight");
+            }
+            if let Some(result) = job.result.as_mut().filter(|result| result.is_object()) {
+                let dispatch = &mut result["dispatch"][&call.key];
+                dispatch["question"] = Value::Null;
+                dispatch["turn_id"] = json!(native_delivery_id(&receipt));
+                dispatch["terminal_turn"] = json!(false);
+                dispatch["awaiting_receipt"] = json!(delivery_requires_receipt(&receipt));
+                dispatch["delivery_key"] = json!(request_key);
+                dispatch["last_message_id"] = question["message_id"].clone();
+                dispatch["last_activity_at"] = json!(unix_ms());
+                dispatch["idle_probe"] = Value::Null;
+            }
+        });
+        true
+    }
+
+    /// `workflow answer {run_id, question_id, text}`: the human resolves a
+    /// question parked for them.
+    async fn answer_question(
+        &self,
+        run_id: &str,
+        question_id: &str,
+        text: &str,
+    ) -> Result<JobRecord, &'static str> {
+        let job = self
+            .jobs
+            .get(run_id)
+            .map_err(|_| "workflow_store_unavailable")?
+            .ok_or("workflow_run_not_found")?;
+        let result = job.result.as_ref().ok_or("workflow_question_not_found")?;
+        let host = self.host.as_ref().ok_or("workflow_host_unavailable")?;
+        let entry = result["dispatch"]
+            .as_object()
+            .and_then(|dispatch| {
+                dispatch.iter().find(|(_, dispatch)| {
+                    dispatch["question"]["id"] == json!(question_id)
+                        && dispatch["question"]["state"] == json!("human")
+                })
+            })
+            .map(|(key, dispatch)| (key.clone(), dispatch.clone()))
+            .ok_or("workflow_question_not_found")?;
+        if job.state != JobState::Waiting {
+            return Err("workflow_question_not_found");
+        }
+        let call = result["pending"]
+            .as_array()
+            .and_then(|pending| {
+                pending
+                    .iter()
+                    .find(|call| call["key"] == json!(entry.0))
+                    .and_then(|call| serde_json::from_value::<PendingCall>(call.clone()).ok())
+            })
+            .ok_or("workflow_question_not_found")?;
+        if !self
+            .deliver_answer(
+                run_id,
+                &call,
+                &entry.1,
+                &entry.1["question"],
+                "the human",
+                text,
+                host,
+            )
+            .await
+        {
+            return Err("workflow_answer_delivery_failed");
+        }
+        self.push_event(
+            run_id,
+            json!({"kind": "answer", "value": {"id": question_id, "source": "human"}}),
+        );
+        // The leader that escalated learns the human's decision as context.
+        if entry.1["question"]["escalation"].is_string()
+            && let Some(session_ref) = self
+                .jobs
+                .get(run_id)
+                .ok()
+                .flatten()
+                .and_then(|job| job.metadata)
+                .map(|metadata| metadata["leader"]["session_ref"].clone())
+            && let Some(session_ref) = session_ref.as_str()
+        {
+            let request = catalog::Request::Deliver(catalog::Deliver::Session {
+                settings: None,
+                session_ref: session_ref.to_owned(),
+                message: format!(
+                    "The question you escalated ({}) was answered by the human: {text}",
+                    entry.1["question"]["text"].as_str().unwrap_or_default()
+                ),
+                attachments: None,
+                mode: catalog::DeliveryMode::Start,
+                request_key: format!("wf-escalation:{run_id}:{question_id}"),
+                sender: None,
+                expected_turn: None,
+            });
+            let _ = host.deliver.call(&host.identity, request).await;
+        }
+        self.jobs
+            .get(run_id)
+            .map_err(|_| "workflow_store_unavailable")?
+            .ok_or("workflow_run_not_found")
+    }
+
+    /// One message to the run's callback parent about a question waiting for
+    /// the human; recorded, never retried.
+    fn notify_human(&self, id: &str) {
+        let Some(host) = self.host.as_ref() else {
+            return;
+        };
+        let Some(callback) = host.callback.as_ref() else {
+            return;
+        };
+        let job = self.jobs.get(id).ok().flatten();
+        let Some(owner) = job.as_ref().and_then(|job| job.owner_session_id.clone()) else {
+            return;
+        };
+        let question = job
+            .as_ref()
+            .and_then(|job| job.result.as_ref())
+            .and_then(|result| result["dispatch"].as_object())
+            .and_then(|dispatch| {
+                dispatch
+                    .values()
+                    .find(|dispatch| dispatch["question"]["state"] == json!("human"))
+                    .map(|dispatch| dispatch["question"].clone())
+            })
+            .filter(|question| question["notified"] != true);
+        let Some(question) = question else {
+            return;
+        };
+        let message = format!(
+            "Workflow run {id} is waiting for the human: {}. Answer with workflow answer {{run_id: \"{id}\", question_id: \"{}\", text: \"...\"}}.",
+            question["text"].as_str().unwrap_or_default(),
+            question["id"].as_str().unwrap_or_default()
+        );
+        if callback
+            .send(&owner, &message, question["id"].as_str().unwrap_or(id))
+            .is_ok()
+        {
+            let _ = self.jobs.update(id, |job| {
+                if let Some(result) = job.result.as_mut().filter(|result| result.is_object())
+                    && let Some(dispatch) = result["dispatch"].as_object_mut()
+                {
+                    for dispatch in dispatch.values_mut() {
+                        if dispatch["question"]["state"] == json!("human") {
+                            dispatch["question"]["notified"] = json!(true);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn push_event(&self, id: &str, event: Value) {
+        let _ = self.jobs.update(id, |job| {
+            let metadata = job.metadata.get_or_insert_with(|| json!({}));
+            if !metadata["events"].is_array() {
+                metadata["events"] = json!([]);
+            }
+            metadata["events"]
+                .as_array_mut()
+                .expect("events is an array")
+                .push(event);
+        });
     }
 
     fn poll_local(
@@ -4715,13 +5609,23 @@ impl WorkflowApplication {
         };
         let schema = args["schema"].is_object().then(|| args["schema"].clone());
         let schema_retries = args["schema_retries"].as_u64().unwrap_or(2).min(2);
-        let saved_result = self
-            .jobs
-            .get(&id)
-            .ok()
-            .flatten()
-            .and_then(|job| job.result)
+        let saved_job = self.jobs.get(&id).ok().flatten();
+        let saved_result = saved_job
+            .as_ref()
+            .and_then(|job| job.result.clone())
             .unwrap_or_default();
+        // An explicit {questions: true} opts in without a leader; a declared
+        // leader opts every structured-less ask in unless it opts out.
+        let questions = schema.is_none()
+            && (call.args["questions"] == true
+                || leader_config(
+                    saved_job
+                        .as_ref()
+                        .and_then(|job| job.metadata.as_ref())
+                        .unwrap_or(&Value::Null),
+                )
+                .is_some()
+                    && call.args["questions"] != false);
         let generation = saved_result["generations"][&call.key].as_u64().unwrap_or(0);
         let dispatch = &saved_result["dispatch"];
         let current = &dispatch[&call.key];
@@ -4956,6 +5860,9 @@ impl WorkflowApplication {
             prompt.push_str("\n\nAnswer with ONLY one JSON object matching this schema: ");
             prompt.push_str(&schema.to_string());
         }
+        if questions {
+            prompt.push_str(QUESTION_PREAMBLE);
+        }
         let settings = (is_codex && (effort.is_some() || schema.is_some())).then(|| {
             crate::domain::turn_settings::TurnSettings {
                 model: None,
@@ -5041,6 +5948,7 @@ impl WorkflowApplication {
                 dispatch["schema_attempts"] = json!(0);
                 dispatch["schema_retries"] = json!(schema_retries);
                 dispatch["schema"] = json!(schema);
+                dispatch["questions"] = json!(questions);
             }
         });
         if !is_codex && effort.is_some() {
@@ -6465,13 +7373,15 @@ impl ApplicationPort for WorkflowApplication {
                     name,
                     args,
                     limits,
+                    leader,
                 }) => {
                     let workflow = match self.workflows.get(&name) {
                         Ok(Some(workflow)) => workflow,
                         Ok(None) => return Some(Self::error("workflow_not_found")),
                         Err(_) => return Some(Self::error("workflow_store_unavailable")),
                     };
-                    let job = match self.start_run_with_limit(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms)) {
+                    let job = match self.start_run_with_limit(name, workflow.source, args, limits.and_then(|limits| limits.cpu_ms), leader)
+                    {
                         Ok(job) => job,
                         Err(code) => return Some(Self::error(code)),
                     };
@@ -6494,6 +7404,7 @@ impl ApplicationPort for WorkflowApplication {
                         run["armed_waits"] = waits;
                         run["last_report"] = report;
                         run["artifacts"] = json!(artifacts);
+                        run["waiting_for"] = waiting_for(&job);
                         CallToolResult::structured(json!({"run": run}))
                     }
                     Ok(None) => Self::error("workflow_run_not_found"),
@@ -6523,6 +7434,15 @@ impl ApplicationPort for WorkflowApplication {
                     )),
                     Err(code) => Some(Self::error(code)),
                 },
+                catalog::Request::Workflow(catalog::Workflow::Answer {
+                    run_id,
+                    question_id,
+                    text,
+                    ..
+                }) => Some(match self.answer_question(&run_id, &question_id, &text).await {
+                    Ok(job) => CallToolResult::structured(json!({"run": job})),
+                    Err(code) => Self::error(code),
+                }),
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     let job = self.jobs.cancel(&run_id).ok().flatten();
                     if job.as_ref().is_some_and(|job| job.state == JobState::Cancelling) {
@@ -6635,6 +7555,7 @@ const __ask = async (call, prompt, options = {}, schemaConstraint) => {
           cwd: step.cwd ?? null, prompt, timeout_ms: mutating ? null : step.timeoutMs ?? options.timeoutMs ?? null,
           max_ms: mutating ? null : step.maxMs ?? options.maxMs ?? null, effort: step.effort ?? options.effort ?? null,
           options_effort: options.effort ?? null, schema: options.schema ?? null, schema_constraint: schemaConstraint,
+          questions: options.questions ?? null,
           schema_retries: step.schemaRetries ?? options.schemaRetries ?? 2,
           retries: step.retries ?? options.retries ?? null, backoff_ms: step.backoffMs ?? options.backoffMs ?? null,
           attempt, has_fallback: index + 1 < route.length, continue_key: previous,
@@ -7581,6 +8502,66 @@ mod tests {
         );
     }
 
+    #[test]
+    fn question_and_leader_parsing_is_tolerant_and_typed() {
+        let question = parse_question(
+            "Hmm, I am stuck.\n```json\n{\"question\":\"red or blue?\",\"options\":[\"red\",\"blue\"]}\n```",
+        )
+        .unwrap();
+        assert_eq!(question.question, "red or blue?");
+        assert_eq!(question.options, vec!["red", "blue"]);
+        assert_eq!(
+            parse_question("{\"question\":\"go?\"}").unwrap().options,
+            Vec::<String>::new()
+        );
+        // Not a question: no question field, empty question, or no JSON.
+        assert_eq!(parse_question("{\"answer\":\"red\"}"), None);
+        assert_eq!(parse_question("{\"question\":\"  \"}"), None);
+        assert_eq!(parse_question("plain prose without braces"), None);
+        assert_eq!(parse_question("{"), None);
+        let reply = parse_leader_answer("Noise around {\"answer\":\"blue\"} the verdict.").unwrap();
+        assert_eq!(reply, LeaderAnswer::Reply("blue".into()));
+        assert_eq!(
+            parse_leader_answer("{\"escalate\":\"need a human\"}").unwrap(),
+            LeaderAnswer::Escalate("need a human".into())
+        );
+        assert_eq!(parse_leader_answer("{\"answer\":42}"), None);
+        assert_eq!(parse_leader_answer("no json"), None);
+    }
+    #[test]
+    fn leader_is_declared_by_run_arg_or_source_export() {
+        assert_eq!(
+            leader_from_run(Some(&json!({"session_ref": "lead"})), "")
+                .unwrap()
+                .unwrap()["session_ref"],
+            json!("lead")
+        );
+        let from_source = leader_from_run(
+            None,
+            "export const leader = { prompt: 'decide', model: 'gpt-6.1-terra' };\nexport default async function main() {}",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_source["prompt"], json!("decide"));
+        assert!(
+            leader_from_run(None, "export default async function main() {}")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            leader_from_run(Some(&json!("not-an-object")), ""),
+            Err("workflow_leader_invalid")
+        );
+        assert_eq!(
+            leader_from_run(Some(&json!({"model": "m"})), ""),
+            Err("workflow_leader_invalid")
+        );
+        // The shared source-object reader keeps the trigger contract.
+        assert!(
+            workflow_triggers_from_source("export const on = { resource: { target: 'x' } };")
+                .is_none()
+        );
+    }
     #[test]
     fn resource_source_contract_is_exposed_without_enabling_it() {
         let source = "export const on = { resource: { target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' } }; export default async function main() { return await wait({ kind: 'mcpResource', target: 'bezbrowser', uri: 'bezbrowser://chat/inbox/browser' }); }";
@@ -8927,6 +9908,436 @@ mod tests {
         );
     }
 
+    struct QuestionFixtureState {
+        requests: Vec<Value>,
+        reads: BTreeMap<String, (bool, bool)>,
+        leader_verdicts: std::collections::VecDeque<String>,
+        child_question: String,
+        child_final: String,
+    }
+    /// Fake child and leader sessions for question routing: the child asks
+    /// once, the leader answers from a fixed script, deliveries are recorded.
+    struct QuestionFixture(Mutex<QuestionFixtureState>);
+    impl QuestionFixture {
+        fn new(leader_verdicts: &[&str], child_question: &str, child_final: &str) -> Arc<Self> {
+            Arc::new(Self(Mutex::new(QuestionFixtureState {
+                requests: Vec::new(),
+                reads: BTreeMap::new(),
+                leader_verdicts: leader_verdicts
+                    .iter()
+                    .map(|verdict| (*verdict).to_owned())
+                    .collect(),
+                child_question: child_question.to_owned(),
+                child_final: child_final.to_owned(),
+            })))
+        }
+        fn requests(&self) -> Vec<Value> {
+            self.0.lock().unwrap().requests.clone()
+        }
+    }
+    fn fixture_key(native_or_session: &str) -> String {
+        native_or_session
+            .trim_end_matches("-native")
+            .trim_end_matches("-session")
+            .to_owned()
+    }
+    impl ApplicationPort for QuestionFixture {
+        fn call<'a>(
+            &'a self,
+            _: &'a ConnectionIdentity,
+            request: catalog::Request,
+        ) -> ApplicationFuture<'a> {
+            Box::pin(async move {
+                let mut state = self.0.lock().unwrap();
+                match request {
+                    catalog::Request::Create(catalog::Create::Named { name, .. }) => {
+                        state.requests.push(json!({"kind": "create", "name": name}));
+                        Some(CallToolResult::structured(json!({
+                            "session_ref": format!("{name}-session"),
+                            "native_session_id": format!("{name}-native"),
+                        })))
+                    }
+                    catalog::Request::Deliver(catalog::Deliver::Session {
+                        session_ref,
+                        request_key,
+                        message,
+                        ..
+                    }) => {
+                        if request_key.starts_with("wf-answer:") {
+                            if let Some(read) = state.reads.get_mut(&fixture_key(&session_ref)) {
+                                read.1 = true;
+                            }
+                        }
+                        state.requests.push(json!({
+                            "kind": "deliver",
+                            "session_ref": session_ref,
+                            "request_key": request_key,
+                            "message": message,
+                        }));
+                        let receipt = format!("turn-{}", state.requests.len());
+                        Some(CallToolResult::structured(json!({
+                            "outcome": "confirmed",
+                            "native_receipt_id": receipt,
+                        })))
+                    }
+                    _ => Some(CallToolResult::structured(json!({"outcome": "confirmed"}))),
+                }
+            })
+        }
+    }
+    impl WorkflowCompletionReader for QuestionFixture {
+        fn completion(
+            &self,
+            native: &str,
+            _: Option<&str>,
+        ) -> Result<Option<WorkflowCompletion>, String> {
+            let mut state = self.0.lock().unwrap();
+            if native.contains("leader") {
+                return Ok(state
+                    .leader_verdicts
+                    .pop_front()
+                    .map(|text| WorkflowCompletion {
+                        message_id: format!("leader-{}", state.requests.len()),
+                        text,
+                    }));
+            }
+            let read = state
+                .reads
+                .entry(fixture_key(native))
+                .or_insert((false, false));
+            if !read.0 {
+                read.0 = true;
+                return Ok(Some(WorkflowCompletion {
+                    message_id: "child-question".into(),
+                    text: state.child_question.clone(),
+                }));
+            }
+            if read.1 {
+                return Ok(Some(WorkflowCompletion {
+                    message_id: format!("child-final-{}", fixture_key(native)),
+                    text: state.child_final.clone(),
+                }));
+            }
+            Ok(None)
+        }
+    }
+    fn question_host(directory: &Path, fixture: Arc<QuestionFixture>) -> Arc<WorkflowApplication> {
+        Arc::new(
+            WorkflowApplication::open(&directory.join("owner.db"))
+                .unwrap()
+                .with_host(WorkflowHost {
+                    identity: principal(),
+                    create: fixture.clone(),
+                    create_resolver: None,
+                    deliver: fixture.clone(),
+                    mcp: None,
+                    callback: None,
+                    reader: fixture,
+                    instance_ref: "test-instance".into(),
+                    cwd: directory.to_string_lossy().into_owned(),
+                    reads: OnceLock::new(),
+                }),
+        )
+    }
+    async fn wait_until(application: &Arc<WorkflowApplication>, check: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            application.tick();
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("condition was not reached");
+    }
+    fn deliveries(requests: &[Value]) -> Vec<Value> {
+        requests
+            .iter()
+            .filter(|request| request["kind"] == "deliver")
+            .cloned()
+            .collect()
+    }
+    #[tokio::test]
+    async fn leader_answers_child_question_in_the_same_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = QuestionFixture::new(
+            &[r#"{"answer":"blue"}"#],
+            r#"{"question":"red or blue?","options":["red","blue"]}"#,
+            "Blue it is.",
+        );
+        let application = question_host(directory.path(), fixture.clone());
+        let job = application
+            .start_run_with_limit(
+                "leadered".into(),
+                r#"export default async function main() {
+                    return await ask("pick a color", { route: [{ model: "gpt-6.1-terra", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+                None,
+                Some(json!({"prompt": "decide for the team"})),
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result.unwrap(), json!("Blue it is."));
+        let requests = fixture.requests();
+        // One leader session created for the run and kept.
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["kind"] == "create"
+                    && request["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .ends_with("_leader"))
+                .count(),
+            1
+        );
+        let deliveries = deliveries(&requests);
+        // The child prompt carries the question preamble.
+        assert!(deliveries.iter().any(|delivery| {
+            delivery["session_ref"].as_str().unwrap_or_default() != "wf_leader-session"
+                && delivery["message"].as_str().is_some_and(|message| {
+                    message.contains("If you cannot continue without a decision")
+                })
+        }));
+        // The question went to the leader session as one turn.
+        let leader_turn = deliveries
+            .iter()
+            .find(|delivery| {
+                delivery["session_ref"]
+                    .as_str()
+                    .is_some_and(|session| session.ends_with("_leader-session"))
+            })
+            .expect("leader never received the question");
+        assert!(
+            leader_turn["request_key"]
+                .as_str()
+                .unwrap()
+                .starts_with("wf-leaderq:")
+        );
+        assert!(
+            leader_turn["message"]
+                .as_str()
+                .unwrap()
+                .contains("red or blue?")
+        );
+        // The leader's answer landed in the SAME child session.
+        let answer = deliveries
+            .iter()
+            .find(|delivery| {
+                delivery["request_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("wf-answer:")
+            })
+            .expect("child never received the answer");
+        assert_ne!(answer["session_ref"], leader_turn["session_ref"]);
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("Answer from the workflow leader: blue")
+        );
+    }
+    #[tokio::test]
+    async fn escalated_question_resolves_through_workflow_answer() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = QuestionFixture::new(
+            &[r#"{"escalate":"which region should I deploy to?"}"#],
+            r#"{"question":"which region?"}"#,
+            "Deployed to eu-west.",
+        );
+        let application = question_host(directory.path(), fixture.clone());
+        let job = application
+            .start_run_with_limit(
+                "escalated".into(),
+                r#"export default async function main() {
+                    return await ask("deploy", { route: [{ model: "gpt-6.1-terra", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+                None,
+                Some(json!({"prompt": "you are the leader"})),
+            )
+            .unwrap();
+        let run_id = job.id.clone();
+        wait_until(&application, || {
+            application
+                .jobs
+                .get(&run_id)
+                .ok()
+                .flatten()
+                .and_then(|job| job.result)
+                .map(|result| {
+                    result["dispatch"]["0:agent.ask"]["question"]["state"] == json!("human")
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        let status = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Status {
+                    instance_ref: None,
+                    run_id: run_id.clone(),
+                }),
+            )
+            .await
+            .unwrap();
+        let run = status.structured_content.unwrap()["run"].clone();
+        assert_eq!(run["waiting_for"]["waiting_for"], json!("human"));
+        assert_eq!(run["waiting_for"]["question_id"], json!("q1"));
+        assert_eq!(run["waiting_for"]["text"], json!("which region?"));
+        let answered = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Answer {
+                    instance_ref: None,
+                    run_id: run_id.clone(),
+                    question_id: "q1".into(),
+                    text: "eu-west".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(answered.is_error, Some(true), "{answered:?}");
+        let done = terminal_with_ticks(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result.unwrap(), json!("Deployed to eu-west."));
+        let deliveries = deliveries(&fixture.requests());
+        let answer = deliveries
+            .iter()
+            .find(|delivery| {
+                delivery["request_key"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("wf-answer:")
+            })
+            .unwrap();
+        assert!(
+            answer["message"]
+                .as_str()
+                .unwrap()
+                .contains("Answer from the human: eu-west")
+        );
+        // The leader learns the human's decision as context.
+        assert!(deliveries.iter().any(|delivery| {
+            delivery["request_key"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("wf-escalation:")
+                && delivery["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("eu-west")
+        }));
+    }
+    #[tokio::test]
+    async fn question_without_leader_waits_for_the_human() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = QuestionFixture::new(
+            &[],
+            r#"{"question":"proceed without a leader?"}"#,
+            "Proceeded.",
+        );
+        let application = question_host(directory.path(), fixture.clone());
+        let job = application
+            .start_run(
+                "leaderless".into(),
+                r#"export default async function main() {
+                    return await ask("gate", { questions: true, route: [{ model: "gpt-6.1-terra", harness: "codex" }] });
+                }"#
+                .into(),
+                Value::Null,
+            )
+            .unwrap();
+        let run_id = job.id.clone();
+        wait_until(&application, || {
+            application
+                .jobs
+                .get(&run_id)
+                .ok()
+                .flatten()
+                .and_then(|job| job.result)
+                .map(|result| {
+                    result["dispatch"]["0:agent.ask"]["question"]["state"] == json!("human")
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        let answered = application
+            .call(
+                &principal(),
+                catalog::Request::Workflow(catalog::Workflow::Answer {
+                    instance_ref: None,
+                    run_id: run_id.clone(),
+                    question_id: "q1".into(),
+                    text: "yes".into(),
+                }),
+            )
+            .await
+            .unwrap();
+        assert_ne!(answered.is_error, Some(true), "{answered:?}");
+        let done = terminal_with_ticks(&application, &run_id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        assert_eq!(done.result.unwrap(), json!("Proceeded."));
+    }
+    #[tokio::test]
+    async fn two_questions_to_one_leader_are_serialized() {
+        let directory = tempfile::tempdir().unwrap();
+        let fixture = QuestionFixture::new(
+            &[r#"{"answer":"first"}"#, r#"{"answer":"second"}"#],
+            r#"{"question":"need a decision"}"#,
+            "Resolved.",
+        );
+        let application = question_host(directory.path(), fixture.clone());
+        let job = application
+            .start_run_with_limit(
+                "serial".into(),
+                r#"export default async function main() {
+                    const tasks = [() => ask("inspect A"), () => ask("inspect B")];
+                    return await Promise.all(tasks.map(task => task()));
+                }"#
+                .into(),
+                Value::Null,
+                None,
+                Some(json!({"prompt": "you decide"})),
+            )
+            .unwrap();
+        let done = terminal_with_ticks(&application, &job.id).await;
+        assert_eq!(done.state, JobState::Completed, "{done:?}");
+        let deliveries = deliveries(&fixture.requests());
+        let first_ask = deliveries
+            .iter()
+            .position(|delivery| {
+                delivery["request_key"]
+                    .as_str()
+                    .is_some_and(|key| key.contains(":q1") && key.starts_with("wf-leaderq:"))
+            })
+            .expect("first question never reached the leader");
+        let first_answer = deliveries
+            .iter()
+            .position(|delivery| {
+                delivery["request_key"]
+                    .as_str()
+                    .is_some_and(|key| key.contains(":q1") && key.starts_with("wf-answer:"))
+            })
+            .expect("first answer never reached the child");
+        let second_ask = deliveries
+            .iter()
+            .position(|delivery| {
+                delivery["request_key"]
+                    .as_str()
+                    .is_some_and(|key| key.contains(":q2") && key.starts_with("wf-leaderq:"))
+            })
+            .expect("second question never reached the leader");
+        assert!(first_ask < second_ask);
+        assert!(
+            first_answer < second_ask,
+            "second question was routed before the first was answered"
+        );
+    }
     #[tokio::test]
     async fn non_codex_dispatch_omits_unsupported_create_options() {
         let directory = tempfile::tempdir().unwrap();
@@ -9666,6 +11077,7 @@ mod tests {
                 "export default async function main() { while (true) {} }".into(),
                 Value::Null,
                 Some(30),
+                None,
             )
             .unwrap();
         let done = terminal(&application, &job.id).await;
@@ -9700,6 +11112,7 @@ mod tests {
                 "export default async function main() { await sleep(300); return 42; }".into(),
                 Value::Null,
                 Some(100),
+                None,
             )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -10908,6 +12321,7 @@ mod tests {
                     name: "example.api".into(),
                     args: Value::Null,
                     limits: None,
+                    leader: None,
                 }),
             )
             .await
@@ -11316,6 +12730,7 @@ mod tests {
                     name: "example.lead-branch-debt".into(),
                     args: json!({"repos": [{"path": repo.to_string_lossy(), "main": "main"}]}),
                     limits: None,
+                    leader: None,
                 }),
             )
             .await
@@ -11630,6 +13045,7 @@ mod tests {
                     name: "example.lead-sessions-stalled".into(),
                     args: json!({"stalled_minutes": 30}),
                     limits: None,
+                    leader: None,
                 }),
             )
             .await
