@@ -357,13 +357,20 @@ fn lost_direct_supervisor_never_replays_or_guesses_tree_empty() {
         os::{fd::AsRawFd, unix::net::UnixListener},
     };
 
-    let root = tempfile::tempdir().unwrap();
+    // Exercise the long private scratch paths accepted by the Cargo gate.
+    let scratch_prefix = "long-scratch-".repeat(10);
+    let root = tempfile::Builder::new()
+        .prefix(&scratch_prefix)
+        .tempdir()
+        .unwrap();
     // The existing fixture cleans up its own worker before TempDir is dropped.
     let f = Fixture {
         store: ExecutionStore::open(root.path(), "test-node").unwrap(),
         root: root.path().to_path_buf(),
     };
-    let socket = f.root.join("ready");
+    // Hold our directory fd so binding does not depend on scratch path length.
+    let socket_dir = fs::File::open(&f.root).unwrap();
+    let socket = format!("/proc/self/fd/{}/ready", socket_dir.as_raw_fd());
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut request = f.request("worker-crash", "");
@@ -371,7 +378,7 @@ fn lost_direct_supervisor_never_replays_or_guesses_tree_empty() {
         "/usr/bin/python3".into(),
         "-c".into(),
         "import socket, sys\nwith open('effect','a') as f: f.write('x')\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ns.sendall(b'R')\ns.recv(1)\n".into(),
-        socket.to_str().unwrap().into(),
+        "ready".into(),
     ];
     let r = f.start(request.clone());
     let reference = r.record.execution_ref;
