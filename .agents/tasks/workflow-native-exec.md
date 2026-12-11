@@ -18,7 +18,7 @@ excluded. Existing `ask`, `mcp`, `git`, `herder` and `wait` contracts must remai
 - Worktree name: `workflow-native-exec`, an isolated development checkout.
 - Original base: `b87cd5547c5b5d31ce6cb26bdd494774a9e4b677`.
 - Integrated current base: `951eca507d0a6eafcba4779e795eb087cdec48ac`.
-- Latest checked main: `f493e06fc411c6792bf919c23cb8681b9e7b0808` (guidance/template changes only; PR is mergeable).
+- Latest checked main: `bd4093c1b68eb8a40fcbb12291088927e407adfb` (new named steps, resume, reports and artifacts; integration is pending).
 - Coordinator: ChatGPT; policy, composition, integration, acceptance and publication.
 - Runtime and workflow contributors completed their separate code assignments.
 - Independent security/durability and integration reviews of the main implementation are complete; the last authorization follow-ups still need final review.
@@ -222,6 +222,26 @@ The correction's GitHub Actions run also passes the release build, all 882 libra
 tests, 18 HTTP tests, external MCP-door check and Linux/macOS routing. Its separate
 Codex recovery stand exhibits the same known main-baseline timeout:
 https://github.com/megamen32/agent-herder/actions/runs/48614193371.
+
+## Explicit publication approval and workspace recovery (2026-12-11)
+
+The owner explicitly approved publication of both complete follow-up files after
+being told why automatic review had blocked them. This resolves the approval
+block above; it does not authorize merging or production deployment.
+
+The local scratch checkout was pruned by environment maintenance. The published
+feature branch and the isolated supported-host checkout survived. The pure access
+refactor and its I/O-free regression table were recovered byte-for-byte: Git blob
+`812c4a808572ac6693c0e6a3ab03c99666689302` matches the pre-prune evidence.
+The three launcher fixture corrections were reconstructed from their recorded
+intent; their new blob is `4f7faef5f0eb5f37bbf787f93f6c7408569d0be1` and is not
+claimed to match the lost original bytes. A deterministic protocol probe confirms
+empty items for metadata-only turn reads and populated summary reads. All three
+launcher scenarios must pass again on the supported host before acceptance.
+
+Upstream main has advanced to `bd4093c1b68eb8a40fcbb12291088927e407adfb`.
+Its new workflow APIs must be integrated into this feature branch and covered by
+regressions before the final suite. No new development agents are being launched.
 
 ## Measurement definitions and limitations
 

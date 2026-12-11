@@ -551,6 +551,12 @@ for line in sys.stdin:
   if os.path.exists(os.path.join(home,'active-fixture')):
    v['thread']['status']={'type':'active'}
    v['thread']['turns']=[{'id':'active-turn','status':'inProgress'}] if p.get('includeTurns') else []
+ elif m=='thread/turns/list':
+  turns=[{'id':'fake-turn','status':'completed','items':[{'type':'userMessage'}]}] if os.path.exists(os.path.join(home,'sent')) else []
+  if os.path.exists(os.path.join(home,'active-fixture')):turns=[{'id':'active-turn','status':'inProgress','items':[]}]
+  for turn in turns:
+   turn['itemsView']=p.get('itemsView','summary'); turn['items']=[] if turn['itemsView']=='notLoaded' else turn['items']
+  v={'data':turns,'nextCursor':None}
  elif m=='turn/steer':
   assert p['threadId']=='fake-thread' and p['expectedTurnId']=='active-turn',p
   open(os.path.join(home,'steered'),'w').close()
@@ -875,7 +881,7 @@ fn trusted_owner_launcher_wires_create_and_scoped_read_over_stdio() {
             Some("working") if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            _ => panic!("{terminal}"),
+            _ => panic!("{terminal}; native trace: {}", fs::read_to_string(f.root.join("native-trace")).unwrap_or_default()),
         }
     };
     assert_eq!(terminal["result"]["status"], "completed", "{terminal}");
@@ -3229,7 +3235,7 @@ for line in sys.stdin:
     let direct = call(
         &mut input,
         &mut output,
-        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session,"message":"must not send","mode":"current","request_key":"direct-denied"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"_meta":meta,"name":"deliver_message","arguments":{"session_ref":session,"message":"must not send","mode":"current","expected_turn":"missing-fixture-turn","request_key":"direct-denied"}}}),
     );
     assert!(direct.to_string().contains("unsupported"), "{direct}");
     assert_eq!(fs::read_to_string(f.root.join("sent")).unwrap(), "1");

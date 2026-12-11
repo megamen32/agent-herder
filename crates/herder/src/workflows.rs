@@ -7,7 +7,7 @@
 
 use crate::{
     application::automation_jobs::{JobRecord, JobRegistry, JobState},
-    auth::identity::{Caller, ConnectionIdentity},
+    auth::identity::ConnectionIdentity,
     mcp::{
         catalog,
         transport::{ApplicationFuture, ApplicationPort},
@@ -34,6 +34,8 @@ use std::{
 mod deepseek;
 pub mod native_exec;
 pub mod native_policy;
+#[cfg(test)]
+use crate::auth::identity::Caller;
 use native_exec::{ExecJournal, NativeExec};
 use tokio::io::{AsyncRead, AsyncReadExt};
 #[cfg(target_os = "linux")]
@@ -1836,6 +1838,22 @@ fn child_title(workflow: &str, phase: Option<&str>, prompt: &str) -> String {
     format!("{} · {}", head.trim_end(), tail.trim()).replace("job-", "")
 }
 
+fn workflow_caller_allowed(caller: Option<&str>, owner: Option<&str>) -> bool {
+    caller.is_some_and(|principal| owner.is_none_or(|owner| owner == principal))
+}
+
+fn workflow_job_access_allowed(
+    caller: Option<&str>,
+    host_owner: Option<&str>,
+    recorded_owner: Option<&str>,
+    native_enabled: bool,
+    instance_matches: bool,
+) -> bool {
+    workflow_caller_allowed(caller, host_owner)
+        && workflow_caller_allowed(caller, recorded_owner.or(host_owner))
+        && (!native_enabled || instance_matches)
+}
+
 pub struct WorkflowHost {
     pub identity: ConnectionIdentity,
     pub create: Arc<dyn ApplicationPort>,
@@ -1856,11 +1874,7 @@ impl WorkflowApplication {
         identity: &ConnectionIdentity,
         request: catalog::Request,
     ) -> Option<CallToolResult> {
-        if !matches!(identity.caller(), Caller::Principal(_))
-            || self
-                .owner_principal()
-                .is_some_and(|owner| native_exec::principal(identity) != Some(owner))
-        {
+        if !workflow_caller_allowed(native_exec::principal(identity), self.owner_principal()) {
             return Some(Self::error("unauthorized"));
         }
         if let catalog::Request::JobList(input) = &request {
@@ -2010,23 +2024,19 @@ impl WorkflowApplication {
     }
 
     fn caller_owns_job(&self, identity: &ConnectionIdentity, job: &JobRecord) -> bool {
-        let Some(principal) = native_exec::principal(identity) else {
-            return false;
-        };
         // Legacy workflows share owner-authorized status/cancellation across
         // profiles. Only native-enabled runs also require their exact executor.
-        let native_instance_matches = !job
-            .metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata["native_exec_policy"].is_string())
-            || self.owns_job(job);
-        native_instance_matches
-            && job
-                .metadata
+        workflow_job_access_allowed(
+            native_exec::principal(identity),
+            self.owner_principal(),
+            job.metadata
                 .as_ref()
-                .and_then(|metadata| metadata["owner_principal"].as_str())
-                .or_else(|| self.owner_principal())
-                .is_none_or(|owner| owner == principal)
+                .and_then(|metadata| metadata["owner_principal"].as_str()),
+            job.metadata
+                .as_ref()
+                .is_some_and(|metadata| metadata["native_exec_policy"].is_string()),
+            self.owns_job(job),
+        )
     }
 
     pub fn with_resource_transport(
@@ -6094,11 +6104,7 @@ impl ApplicationPort for WorkflowApplication {
         request: catalog::Request,
     ) -> ApplicationFuture<'a> {
         Box::pin(async move {
-            if !matches!(identity.caller(), Caller::Principal(_))
-                || self
-                    .owner_principal()
-                    .is_some_and(|owner| native_exec::principal(identity) != Some(owner))
-            {
+            if !workflow_caller_allowed(native_exec::principal(identity), self.owner_principal()) {
                 return Some(Self::error("unauthorized"));
             }
             match request {
@@ -12900,6 +12906,79 @@ mod tests {
             finished.result.unwrap(),
             json!({"code":"exec_not_authorized"})
         );
+    }
+
+    #[test]
+    fn workflow_access_decisions_preserve_legacy_scope_and_native_instance() {
+        for (caller, owner, expected) in [
+            (None, None, false),
+            (None, Some("alice"), false),
+            (Some("alice"), None, true),
+            (Some("alice"), Some("alice"), true),
+            (Some("mallory"), Some("alice"), false),
+        ] {
+            assert_eq!(workflow_caller_allowed(caller, owner), expected);
+        }
+        for (caller, host, saved, native, instance_matches, expected) in [
+            (
+                Some("alice"),
+                Some("alice"),
+                Some("alice"),
+                false,
+                false,
+                true,
+            ),
+            (
+                Some("alice"),
+                Some("alice"),
+                Some("alice"),
+                true,
+                false,
+                false,
+            ),
+            (
+                Some("alice"),
+                Some("alice"),
+                Some("alice"),
+                true,
+                true,
+                true,
+            ),
+            (
+                Some("mallory"),
+                Some("alice"),
+                Some("alice"),
+                false,
+                true,
+                false,
+            ),
+            (
+                Some("alice"),
+                Some("alice"),
+                Some("mallory"),
+                false,
+                true,
+                false,
+            ),
+            (
+                Some("alice"),
+                Some("mallory"),
+                Some("alice"),
+                false,
+                true,
+                false,
+            ),
+            (Some("alice"), Some("alice"), None, false, false, true),
+            (Some("alice"), None, Some("alice"), false, false, true),
+            (Some("alice"), None, None, false, false, true),
+            (None, None, None, false, true, false),
+        ] {
+            assert_eq!(
+                workflow_job_access_allowed(caller, host, saved, native, instance_matches),
+                expected,
+                "caller={caller:?} host={host:?} saved={saved:?} native={native} instance={instance_matches}"
+            );
+        }
     }
 
     #[tokio::test]
