@@ -16,6 +16,91 @@ use crate::{
 
 use super::{connection::CodexInstance, control::CodexControl};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateRefusal {
+    InvalidRequestKey,
+    CanonicalDirectoryRequired,
+    InvalidWorkingDirectory,
+    InvalidNativeReceipt,
+}
+
+impl CreateRefusal {
+    fn into_submit_error(self) -> SubmitError {
+        match self {
+            Self::InvalidRequestKey => SubmitError::DefinitelyNotSent {
+                reason: "invalid create request key".into(),
+            },
+            Self::CanonicalDirectoryRequired => SubmitError::DefinitelyNotSent {
+                reason: "canonical target directory required".into(),
+            },
+            Self::InvalidWorkingDirectory => SubmitError::DefinitelyNotSent {
+                reason: "invalid create working directory".into(),
+            },
+            Self::InvalidNativeReceipt => SubmitError::OutcomeUnknown {
+                receipt: None,
+                reason: "invalid native create receipt".into(),
+            },
+        }
+    }
+}
+
+struct CwdObservation<'a> {
+    fallback_cwd: Option<&'a str>,
+    override_is_dir: bool,
+    canonical_override: Option<&'a std::path::Path>,
+}
+
+struct CreatePlan<'a> {
+    cwd: &'a str,
+    instance: &'a InstanceRef,
+}
+
+fn validate_create_request_key(request_key: &str) -> Result<(), CreateRefusal> {
+    if request_key.is_empty() || request_key.len() > 4096 {
+        Err(CreateRefusal::InvalidRequestKey)
+    } else {
+        Ok(())
+    }
+}
+
+fn create_plan<'a>(
+    options: &'a crate::application::scoped_stop::CodexCreateOptions,
+    observed: CwdObservation<'a>,
+    current_instance: &'a InstanceRef,
+) -> Result<CreatePlan<'a>, CreateRefusal> {
+    let cwd = if let Some(cwd) = options.cwd.as_deref() {
+        if !observed.override_is_dir
+            || observed.canonical_override != Some(std::path::Path::new(cwd))
+        {
+            return Err(CreateRefusal::CanonicalDirectoryRequired);
+        }
+        cwd
+    } else {
+        observed
+            .fallback_cwd
+            .ok_or(CreateRefusal::InvalidWorkingDirectory)?
+    };
+    Ok(CreatePlan {
+        cwd,
+        instance: current_instance,
+    })
+}
+
+fn validate_created_address(
+    current_instance: &InstanceRef,
+    address: &SessionAddress,
+) -> Result<(), CreateRefusal> {
+    if address.instance != *current_instance
+        || address.native_session_id.is_empty()
+        || address.native_session_id.len() > 4096
+        || address.native_session_id.chars().any(char::is_control)
+    {
+        Err(CreateRefusal::InvalidNativeReceipt)
+    } else {
+        Ok(())
+    }
+}
+
 /// Create threads on exactly the Codex process/profile and cwd supplied here.
 pub struct CodexCreateControl {
     control: Arc<CodexControl>,
@@ -59,36 +144,30 @@ impl CodexCreateControl {
         request_key: &str,
         options: &crate::application::scoped_stop::CodexCreateOptions,
     ) -> Result<SessionAddress, SubmitError> {
-        if request_key.is_empty() || request_key.len() > 4096 {
-            return Err(SubmitError::DefinitelyNotSent {
-                reason: "invalid create request key".into(),
-            });
-        }
-        if let Some(path) = &options.cwd {
-            let path = std::path::Path::new(path);
-            if !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path) {
-                return Err(SubmitError::DefinitelyNotSent {
-                    reason: "canonical target directory required".into(),
-                });
-            }
-        }
-        let Some(cwd) = options.cwd.as_deref().or_else(|| self.cwd.to_str()) else {
-            return Err(SubmitError::DefinitelyNotSent {
-                reason: "invalid create working directory".into(),
-            });
+        // Reject the key before observing the filesystem, as the original port did.
+        validate_create_request_key(request_key).map_err(CreateRefusal::into_submit_error)?;
+        let override_path = options.cwd.as_deref().map(std::path::Path::new);
+        let override_is_dir = override_path.is_some_and(std::path::Path::is_dir);
+        // Keep canonicalize behind the successful is_dir observation.
+        let canonical_override = if override_is_dir {
+            override_path.and_then(|path| path.canonicalize().ok())
+        } else {
+            None
         };
+        let plan = create_plan(
+            options,
+            CwdObservation {
+                fallback_cwd: self.cwd.to_str(),
+                override_is_dir,
+                canonical_override: canonical_override.as_deref(),
+            },
+            self.control.instance(),
+        )
+        .map_err(CreateRefusal::into_submit_error)?;
 
-        let address = self.control.start_thread_with_options(cwd, options)?;
-        if address.instance != *self.control.instance()
-            || address.native_session_id.is_empty()
-            || address.native_session_id.len() > 4096
-            || address.native_session_id.chars().any(char::is_control)
-        {
-            return Err(SubmitError::OutcomeUnknown {
-                receipt: None,
-                reason: "invalid native create receipt".into(),
-            });
-        }
+        let address = self.control.start_thread_with_options(plan.cwd, options)?;
+        validate_created_address(plan.instance, &address)
+            .map_err(CreateRefusal::into_submit_error)?;
         Ok(address)
     }
 }
@@ -150,20 +229,290 @@ mod tests {
         sync::atomic::{AtomicU64, Ordering},
     };
 
-    fn fake_create_control(slow_start: bool, timeout: Duration) -> (CodexCreateControl, PathBuf) {
+    #[test]
+    fn create_request_key_decision_table() {
+        let ascii_max = "a".repeat(4096);
+        let ascii_long = "a".repeat(4097);
+        let utf8_max = "é".repeat(2048);
+        let utf8_long = "é".repeat(2049);
+        let cases = [
+            ("empty", "", Err(CreateRefusal::InvalidRequestKey)),
+            ("one byte", "k", Ok(())),
+            ("maximum bytes", ascii_max.as_str(), Ok(())),
+            (
+                "oversized bytes",
+                ascii_long.as_str(),
+                Err(CreateRefusal::InvalidRequestKey),
+            ),
+            ("maximum UTF-8 bytes", utf8_max.as_str(), Ok(())),
+            (
+                "oversized UTF-8 bytes",
+                utf8_long.as_str(),
+                Err(CreateRefusal::InvalidRequestKey),
+            ),
+            ("whitespace is preserved", " ", Ok(())),
+            ("no new key alphabet restriction", "\n", Ok(())),
+        ];
+        for (name, key, expected) in cases {
+            assert_eq!(validate_create_request_key(key), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn create_plan_decision_table() {
+        let instance = InstanceRef {
+            node: NodeRef("selected-node".into()),
+            instance_id: "selected-instance".into(),
+        };
+        let cases = [
+            (
+                "fallback",
+                None,
+                Some("/fallback"),
+                false,
+                None,
+                Ok("/fallback"),
+            ),
+            (
+                "fallback is not canonicalized",
+                None,
+                Some("/a/../b"),
+                false,
+                None,
+                Ok("/a/../b"),
+            ),
+            (
+                "empty fallback stays for control validation",
+                None,
+                Some(""),
+                false,
+                None,
+                Ok(""),
+            ),
+            (
+                "non-UTF8 fallback",
+                None,
+                None,
+                false,
+                None,
+                Err(CreateRefusal::InvalidWorkingDirectory),
+            ),
+            (
+                "canonical override",
+                Some("/chosen"),
+                Some("/fallback"),
+                true,
+                Some("/chosen"),
+                Ok("/chosen"),
+            ),
+            (
+                "override ignores non-UTF8 fallback",
+                Some("/chosen"),
+                None,
+                true,
+                Some("/chosen"),
+                Ok("/chosen"),
+            ),
+            (
+                "non-directory",
+                Some("/chosen"),
+                Some("/fallback"),
+                false,
+                None,
+                Err(CreateRefusal::CanonicalDirectoryRequired),
+            ),
+            (
+                "canonicalize error",
+                Some("/chosen"),
+                Some("/fallback"),
+                true,
+                None,
+                Err(CreateRefusal::CanonicalDirectoryRequired),
+            ),
+            (
+                "different canonical target",
+                Some("/link"),
+                Some("/fallback"),
+                true,
+                Some("/target"),
+                Err(CreateRefusal::CanonicalDirectoryRequired),
+            ),
+            (
+                "parent component is not normalized by the plan",
+                Some("/a/../chosen"),
+                Some("/fallback"),
+                true,
+                Some("/chosen"),
+                Err(CreateRefusal::CanonicalDirectoryRequired),
+            ),
+            (
+                "Path comparison preserves trailing separator",
+                Some("/chosen/"),
+                None,
+                true,
+                Some("/chosen"),
+                Ok("/chosen/"),
+            ),
+        ];
+        for (name, cwd, fallback_cwd, override_is_dir, canonical, expected) in cases {
+            let options = crate::application::scoped_stop::CodexCreateOptions {
+                cwd: cwd.map(str::to_owned),
+                ..Default::default()
+            };
+            let observed = CwdObservation {
+                fallback_cwd,
+                override_is_dir,
+                canonical_override: canonical.map(std::path::Path::new),
+            };
+            let actual = create_plan(&options, observed, &instance);
+            if let Ok(plan) = &actual {
+                assert_eq!(plan.instance, &instance, "{name}");
+            }
+            assert_eq!(actual.map(|plan| plan.cwd), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn created_address_decision_table() {
+        let instance = InstanceRef {
+            node: NodeRef("selected-node".into()),
+            instance_id: "selected-instance".into(),
+        };
+        let maximum = "é".repeat(2048);
+        let oversized = "a".repeat(4097);
+        let oversized_utf8 = "é".repeat(2049);
+        let cases = [
+            (
+                "matching address",
+                "selected-node",
+                "selected-instance",
+                "thread",
+                Ok(()),
+            ),
+            (
+                "different node",
+                "other-node",
+                "selected-instance",
+                "thread",
+                Err(CreateRefusal::InvalidNativeReceipt),
+            ),
+            (
+                "different instance",
+                "selected-node",
+                "other-instance",
+                "thread",
+                Err(CreateRefusal::InvalidNativeReceipt),
+            ),
+            (
+                "empty native ID",
+                "selected-node",
+                "selected-instance",
+                "",
+                Err(CreateRefusal::InvalidNativeReceipt),
+            ),
+            (
+                "oversized native ID",
+                "selected-node",
+                "selected-instance",
+                oversized.as_str(),
+                Err(CreateRefusal::InvalidNativeReceipt),
+            ),
+            (
+                "control character",
+                "selected-node",
+                "selected-instance",
+                "thread\n",
+                Err(CreateRefusal::InvalidNativeReceipt),
+            ),
+            (
+                "maximum UTF-8 bytes",
+                "selected-node",
+                "selected-instance",
+                maximum.as_str(),
+                Ok(()),
+            ),
+            (
+                "oversized UTF-8 bytes",
+                "selected-node",
+                "selected-instance",
+                oversized_utf8.as_str(),
+                Err(CreateRefusal::InvalidNativeReceipt),
+            ),
+            (
+                "no new trimming rule",
+                "selected-node",
+                "selected-instance",
+                " ",
+                Ok(()),
+            ),
+        ];
+        for (name, node, instance_id, native_id, expected) in cases {
+            let address = SessionAddress {
+                instance: InstanceRef {
+                    node: NodeRef(node.into()),
+                    instance_id: instance_id.into(),
+                },
+                native_session_id: native_id.into(),
+            };
+            assert_eq!(
+                validate_created_address(&instance, &address),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn create_refusal_error_decision_table() {
+        let cases = [
+            (
+                CreateRefusal::InvalidRequestKey,
+                false,
+                "invalid create request key",
+            ),
+            (
+                CreateRefusal::CanonicalDirectoryRequired,
+                false,
+                "canonical target directory required",
+            ),
+            (
+                CreateRefusal::InvalidWorkingDirectory,
+                false,
+                "invalid create working directory",
+            ),
+            (
+                CreateRefusal::InvalidNativeReceipt,
+                true,
+                "invalid native create receipt",
+            ),
+        ];
+        for (refusal, unknown, expected_reason) in cases {
+            match refusal.into_submit_error() {
+                SubmitError::DefinitelyNotSent { reason } => {
+                    assert!(!unknown, "{refusal:?}");
+                    assert_eq!(reason, expected_reason);
+                }
+                SubmitError::OutcomeUnknown { receipt, reason } => {
+                    assert!(unknown, "{refusal:?}");
+                    assert!(receipt.is_none());
+                    assert_eq!(reason, expected_reason);
+                }
+                other => panic!("unexpected refusal mapping: {other:?}"),
+            }
+        }
+    }
+
+    fn fake_create_control(
+        slow_start: bool,
+        timeout: Duration,
+    ) -> (CodexCreateControl, tempfile::TempDir) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.tmp")
-            .join(format!(
-                "codex-create-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-        let home = root.join("home");
-        let cwd = root.join("project");
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
-        let executable = root.join("fake-codex");
+        let executable = root.path().join("fake-codex");
         let delay = if slow_start { "time.sleep(1)" } else { "pass" };
         fs::write(
             &executable,
@@ -175,7 +524,7 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         let instance = InstanceRef {
             node: NodeRef("codex-create-test-node".into()),
-            instance_id: format!("codex-create-test-{}", NEXT.load(Ordering::Relaxed)),
+            instance_id: format!("codex-create-test-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
         };
         let control = CodexCreateControl::open(
             CodexInstance {
@@ -208,10 +557,10 @@ mod tests {
             ),
             Err(SubmitError::DefinitelyNotSent { .. })
         ));
-        let methods = fs::read_to_string(root.join("home/methods")).unwrap();
+        let methods = fs::read_to_string(root.path().join("home/methods")).unwrap();
         assert_eq!(methods.lines().collect::<Vec<_>>(), ["initialize"]);
         drop(control);
-        let _ = fs::remove_dir_all(root);
+        drop(root);
     }
 
     #[tokio::test]
@@ -230,13 +579,13 @@ mod tests {
                 && instance == expected_instance
                 && native_session_id == "native-thread"
         ));
-        let methods = fs::read_to_string(root.join("home/methods")).unwrap();
+        let methods = fs::read_to_string(root.path().join("home/methods")).unwrap();
         assert_eq!(
             methods.lines().collect::<Vec<_>>(),
             ["initialize", "thread/start"]
         );
         drop(control);
-        let _ = fs::remove_dir_all(root);
+        drop(root);
     }
 
     #[tokio::test]
@@ -244,12 +593,12 @@ mod tests {
         let (control, root) = fake_create_control(true, Duration::from_millis(100));
         let outcome = control.create_once("create-key-2", "specification").await;
         assert!(matches!(outcome, NativeCreateOutcome::Unknown));
-        let methods = fs::read_to_string(root.join("home/methods")).unwrap();
+        let methods = fs::read_to_string(root.path().join("home/methods")).unwrap();
         assert_eq!(
             methods.lines().collect::<Vec<_>>(),
             ["initialize", "thread/start"]
         );
         drop(control);
-        let _ = fs::remove_dir_all(root);
+        drop(root);
     }
 }
