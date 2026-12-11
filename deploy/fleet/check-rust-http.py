@@ -46,7 +46,8 @@ def observe_path(path: str, *, document: bool = False, empty: bool = False) -> d
         if identity(opened) != identity(before):
             raise ValueError("process_pair_object_changed")
         value = {"canonical": path, "uid": opened.st_uid, "mode": stat.S_IMODE(opened.st_mode),
-                 "device": opened.st_dev, "inode": opened.st_ino}
+                 "device": opened.st_dev, "inode": opened.st_ino, "size": opened.st_size,
+                 "mtime_ns": str(opened.st_mtime_ns), "ctime_ns": str(opened.st_ctime_ns)}
         if stat.S_ISDIR(opened.st_mode):
             value["kind"] = "directory"
             if empty:
@@ -89,6 +90,55 @@ def observe_path(path: str, *, document: bool = False, empty: bool = False) -> d
         os.close(fd)
 
 
+def profile_resolution(path: str) -> dict:
+    """Trace only this trusted profile's ancestors, retaining every link witness."""
+    pair.absolute(path)
+    leaf = Path(path).lstat()
+    pair.require(stat.S_ISREG(leaf.st_mode), "profile_leaf_must_be_regular")
+    cursor, pending, links = Path("/"), list(Path(path).parts[1:]), []
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            cursor = cursor.parent
+            continue
+        entry = cursor / part
+        before = entry.lstat()
+        if stat.S_ISLNK(before.st_mode):
+            pair.require(bool(pending) and len(links) < 40, "invalid_profile_link_chain")
+            target = os.readlink(entry)
+            after = entry.lstat()
+            signature = lambda st: (st.st_dev, st.st_ino, st.st_uid, st.st_ctime_ns)
+            pair.require(signature(before) == signature(after), "profile_link_changed")
+            links.append({"path": str(entry), "target": target, "device": before.st_dev,
+                          "inode": before.st_ino, "uid": before.st_uid, "ctime_ns": str(before.st_ctime_ns)})
+            target_path = Path(target)
+            if target_path.is_absolute():
+                cursor = Path("/")
+                pending = list(target_path.parts[1:]) + pending
+            else:
+                pending = list(target_path.parts) + pending
+        else:
+            cursor = entry
+    pair.require(cursor == Path(path).resolve(strict=True), "profile_resolution_changed")
+    return {"resolved_path": str(cursor), "links": links,
+            "device": leaf.st_dev, "inode": leaf.st_ino, "uid": leaf.st_uid,
+            "mode": stat.S_IMODE(leaf.st_mode), "size": leaf.st_size,
+            "mtime_ns": str(leaf.st_mtime_ns), "ctime_ns": str(leaf.st_ctime_ns)}
+
+
+def observe_profile(path: str) -> dict:
+    # Ancestor aliases are supported only here; generic observe_path remains strict.
+    before = profile_resolution(path)
+    observed = observe_path(before["resolved_path"], document=True)
+    after = profile_resolution(path)
+    pair.require(before == after and all(observed.get(k) == before[k] for k in
+                 ("device", "inode", "uid", "mode", "size", "mtime_ns", "ctime_ns")), "profile_changed_during_read")
+    observed["profile_binding"] = {"path": path, **before, "sha256": observed["sha256"]}
+    return observed
+
+
 def observe_config(config: dict, profile_paths: list[str]) -> tuple[list[dict], dict]:
     pair.validate_shape(config)
     observations = {}
@@ -103,13 +153,15 @@ def observe_config(config: dict, profile_paths: list[str]) -> tuple[list[dict], 
         observe(path, document=True)
     profiles = []
     for path in profile_paths:
-        observed = observe(path, document=True)
+        observed = observe_profile(path)
+        observations[path] = observed
         document = observed.get("json")
         pair.require(isinstance(document, dict) and isinstance(document.get("owner"), dict), "invalid_owner_profile")
         owner = document["owner"]
         pair.text(owner.get("principal")); pair.text(owner.get("node"))
         profiles.append({"path": path, "sha256": observed["sha256"],
-                         "principal": owner["principal"], "node_ref": owner["node"]})
+                         "principal": owner["principal"], "node_ref": owner["node"],
+                         "binding": observed["profile_binding"]})
     policy = config.get("scratch_policy")
     if policy is not None:
         observe(policy["scratch_root"]["path"])

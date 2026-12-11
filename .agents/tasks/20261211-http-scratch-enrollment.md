@@ -30,3 +30,11 @@ Validation: new pure and tiny staging/process-selection/rollback fixtures,
 plus the existing Rust HTTP deployment and same-revision Python suites.
 No Cargo build, network API call, live service restart or resource acquisition
 in these fixtures. The lifecycle producer owns the later actual native gate.
+
+Follow-up after fe1b26bc: preserve the six actual selected profile path
+spellings when legitimate ancestor aliases lead to HDD files. A profile-only
+typed observation pins every ancestor-link witness and the resolved file's
+identity, ownership, timestamps and digest. Leaf aliases remain refused;
+worker/config/state canonical rules remain strict. No production profile is
+rewritten. The compatibility conflict was proven from source before any live
+rollout, then covered by alias/retarget/replacement/capture-race regressions.

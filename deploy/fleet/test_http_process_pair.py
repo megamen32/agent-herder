@@ -45,6 +45,13 @@ def fixture():
     observations[resources["path"] + "/storage.json"] = {
         "kind": "file", "canonical": resources["path"] + "/storage.json", "uid": 1000,
         "mode": 0o600, "json": {"schema": "resources-v1", "storage_id": "resources-a"}}
+    observed_profile = observations[profiles[0]["path"]]
+    observed_profile.update(device=7, inode=14, size=10, mtime_ns="1", ctime_ns="2")
+    binding = {"path": profiles[0]["path"], "resolved_path": profiles[0]["path"], "links": [],
+               **{k: observed_profile[k] for k in ("device", "inode", "uid", "mode", "size", "mtime_ns", "ctime_ns", "sha256")}}
+    profiles[0]["binding"] = binding
+    observed_profile["profile_binding"] = copy.deepcopy(binding)
+    runtime["owner_profiles"] = [copy.deepcopy(binding)]
     return manifest, config, profiles, observations
 
 
@@ -79,6 +86,8 @@ class PairRules(unittest.TestCase):
             lambda m, c, p, o: o[c["execution_root"]].update(mode=0o777),
             lambda m, c, p, o: o[c["resources"]["root"] + "/storage.json"]["json"].update(storage_id="foreign"),
             lambda m, c, p, o: o[c["execution_root"]].update(empty=False),
+            lambda m, c, p, o: m["process_runtime"]["owner_profiles"][0].update(resolved_path="/foreign/profile"),
+            lambda m, c, p, o: o[p[0]["path"]].update(inode=999),
         ]
         for mutate in mutations:
             with self.subTest(mutation=mutate.__code__.co_firstlineno):

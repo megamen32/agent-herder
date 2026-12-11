@@ -77,6 +77,38 @@ def captured_roots(config: dict, observations: dict, uid: int) -> dict:
     return result
 
 
+def profile_binding(binding: dict) -> None:
+    fields(binding, ("path", "resolved_path", "device", "inode", "uid", "mode", "size",
+                     "mtime_ns", "ctime_ns", "sha256", "links"))
+    absolute(binding["path"]); absolute(binding["resolved_path"]); digest(binding["sha256"])
+    for key in ("device", "inode", "uid", "mode", "size"):
+        number(binding[key], 1 if key == "inode" else 0)
+    for key in ("mtime_ns", "ctime_ns"):
+        require(isinstance(binding[key], str) and re.fullmatch(r"[0-9]{1,20}", binding[key]) is not None,
+                "invalid_profile_timestamp")
+    require(isinstance(binding["links"], list) and len(binding["links"]) <= 40, "invalid_profile_links")
+    for link in binding["links"]:
+        fields(link, ("path", "target", "device", "inode", "uid", "ctime_ns"))
+        absolute(link["path"]); text(link["target"])
+        for key in ("device", "inode", "uid"):
+            number(link[key], 1 if key == "inode" else 0)
+        require(isinstance(link["ctime_ns"], str) and re.fullmatch(r"[0-9]{1,20}", link["ctime_ns"]) is not None,
+                "invalid_profile_timestamp")
+
+
+def validate_profile(profile: dict, observations: dict, uid: int) -> None:
+    binding = profile.get("binding")
+    profile_binding(binding)
+    require((profile["path"], profile["sha256"]) == (binding["path"], binding["sha256"]), "profile_binding_changed")
+    observed = observations.get(profile["path"], {})
+    require(observed.get("profile_binding") == binding, "profile_binding_changed")
+    target = binding["resolved_path"]
+    pinned_file(target, binding["sha256"], {target: observed}, uid, root_owner=True)
+    require(all(observed.get(key) == binding[key] for key in
+                ("device", "inode", "uid", "mode", "size", "mtime_ns", "ctime_ns")), "profile_identity_changed")
+    require(all(link["uid"] in (0, uid) for link in binding["links"]), "foreign_profile_link_owner")
+
+
 def validate_remote(executor: dict, node: str) -> None:
     fields(executor, ("executor_ref", "node_ref", "transport", "worker", "worker_sha256",
                       "endpoint_config", "endpoint_config_sha256", "execution_root", "root_device",
@@ -149,8 +181,7 @@ def validate_config(config: dict, profiles: list[dict], observations: dict, uid:
     principals = {p["principal"] for p in profiles if p["node_ref"] == config["node_ref"]}
     require(set(config["administrators"]) <= principals, "administrator_not_selected")
     for profile in profiles:
-        absolute(profile["path"])
-        pinned_file(profile["path"], profile["sha256"], observations, uid, root_owner=True)
+        validate_profile(profile, observations, uid)
     roots = captured_roots(config, observations, uid)
     if release is not None:
         absolute(release)
@@ -207,7 +238,7 @@ def manifest_pair(manifest: dict, release: str) -> dict | None:
     digest(runtime["worker_sha256"]); digest(runtime["config_sha256"])
     require(isinstance(runtime["owner_profiles"], list) and bool(runtime["owner_profiles"]), "profiles_required")
     for profile in runtime["owner_profiles"]:
-        fields(profile, ("path", "sha256")); absolute(profile["path"]); digest(profile["sha256"])
+        profile_binding(profile)
     fields(runtime["root_identities"], ("execution_root", "resources_root"))
     for identity in runtime["root_identities"].values():
         directory_identity(identity)
@@ -221,7 +252,7 @@ def validate_pair(manifest: dict, release: str, config: dict | None, profiles: l
         require(config is None, "undeclared_configuration")
         return None
     require(isinstance(config, dict) and config.get("worker") == runtime["worker"], "config_worker_mismatch")
-    require(runtime["owner_profiles"] == [{"path": p["path"], "sha256": p["sha256"]} for p in profiles], "profile_binding_changed")
+    require(runtime["owner_profiles"] == [p["binding"] for p in profiles], "profile_binding_changed")
     pinned_file(runtime["worker"], runtime["worker_sha256"], observations, uid, executable=True)
     pinned_file(runtime["config"], runtime["config_sha256"], observations, uid)
     validate_config(config, profiles, observations, uid, release)

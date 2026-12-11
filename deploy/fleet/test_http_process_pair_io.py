@@ -208,6 +208,70 @@ class Staging(unittest.TestCase):
                              (original_config, original_command, str(old_release)))
             self.assertIsNone(selections[live["generation"][0]])
 
+    def profile_alias(self):
+        actual = self.root / "profile-target"; actual.mkdir(mode=0o700)
+        target = actual / self.profile.name
+        target.write_bytes(self.profile.read_bytes()); target.chmod(0o400)
+        alias = self.root / "profile-alias"; alias.symlink_to(actual, target_is_directory=True)
+        self.profile = alias / target.name
+        return alias, target
+
+    def test_existing_profile_ancestor_alias_keeps_selected_spelling(self):
+        alias, target = self.profile_alias()
+        manifest = self.build(); release = self.catalog / "releases" / self.sha
+        binding = manifest["process_runtime"]["owner_profiles"][0]
+        self.assertEqual(binding["path"], str(self.profile))
+        self.assertEqual(binding["resolved_path"], str(target))
+        self.assertEqual((binding["device"], binding["inode"]), (target.stat().st_dev, target.stat().st_ino))
+        self.assertEqual(binding["links"][0]["path"], str(alias))
+        self.assertEqual(checker.check_candidate(release), manifest)
+        command = rollout.render_service_command(release / "herder-http", 18787, [self.profile], Path("/web"),
+                                                 "https://example.test", Path("/auth"), manifest["process_runtime"])
+        rollout.launch_endpoint(command, release / "herder-http", manifest["process_runtime"])
+        self.assertIn(str(self.profile).encode(), command)
+        with self.assertRaises(ValueError): checker.observe_path(str(self.profile), document=True)
+
+    def test_profile_alias_retarget_replacement_and_same_bytes_target_drift(self):
+        alias, target = self.profile_alias()
+        self.build(); release = self.catalog / "releases" / self.sha
+        saved = self.root / "saved-alias"; alias.rename(saved)
+        alias.symlink_to(target.parent, target_is_directory=True)
+        with self.assertRaises(ValueError): checker.check_candidate(release)
+        alias.unlink(); saved.rename(alias)
+        self.sha = "b" * 40
+        self.build(); release = self.catalog / "releases" / self.sha
+        checker.check_candidate(release)
+        other = self.root / "other-profile-target"; other.mkdir(mode=0o700)
+        (other / target.name).write_bytes(target.read_bytes()); (other / target.name).chmod(0o400)
+        alias.rename(saved); alias.symlink_to(other, target_is_directory=True)
+        with self.assertRaises(ValueError): rollout.candidate(self.catalog, self.sha)
+        alias.unlink(); saved.rename(alias)
+        self.sha = "c" * 40
+        self.build(); release = self.catalog / "releases" / self.sha
+        checker.check_candidate(release)
+        content = target.read_bytes(); target.rename(target.with_name("saved-target"))
+        target.write_bytes(content); target.chmod(0o400)
+        with self.assertRaises(ValueError): checker.check_candidate(release)
+
+    def test_profile_leaf_alias_is_not_adopted(self):
+        leaf = self.root / "leaf-profile.json"; leaf.symlink_to(self.profile)
+        self.profile = leaf
+        with self.assertRaises(ValueError): self.build()
+        self.assertFalse(self.catalog.exists())
+
+    def test_profile_alias_change_during_capture_is_refused(self):
+        alias, target = self.profile_alias()
+        original_observer = checker.observe_path
+        other = self.root / "racing-target"; other.mkdir(mode=0o700)
+        (other / target.name).write_bytes(target.read_bytes()); (other / target.name).chmod(0o400)
+        def racing_observer(path, **kwargs):
+            observed = original_observer(path, **kwargs)
+            alias.unlink(); alias.symlink_to(other, target_is_directory=True)
+            return observed
+        with mock.patch.object(checker, "observe_path", side_effect=racing_observer):
+            with self.assertRaisesRegex(ValueError, "profile_changed_during_read"):
+                checker.observe_profile(str(self.profile))
+
 
 if __name__ == "__main__":
     unittest.main()
