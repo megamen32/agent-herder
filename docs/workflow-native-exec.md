@@ -174,6 +174,13 @@ timers, MCP calls or AI operations. Legacy journals keep their original format
 and behavior. Native execution does not invoke any of those other mechanisms
 unless the workflow calls them explicitly.
 
+A workflow continuation also has a durable claim before guest code starts. If
+publication becomes visible but its directory sync fails, no continuation starts.
+The existing owner-file lease and workflow tick reconcile that abandoned claim
+and replay its saved journal after storage recovers. A claim held by a live owner
+cannot be taken over. Poll completions retain their answer and message cursor in
+the same snapshot, so this recovery does not repeat the completed operation.
+
 On recovery, a completed receipt supplies the original result. A live worker is
 observed. Only a provably unlaunched prepared execution can start. Once launch
 has become uncertain, disappearance of a PID is insufficient evidence to repeat
