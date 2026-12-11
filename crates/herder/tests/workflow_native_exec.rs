@@ -254,6 +254,17 @@ async fn workflow_native_exec_revocation_denies_saved_output_and_cancel_without_
             instance_ref: None,
             run_id: id.clone(),
         }),
+        catalog::Request::Workflow(catalog::Workflow::Artifact {
+            instance_ref: None,
+            run_id: id.clone(),
+            id: "synthetic-artifact".into(),
+        }),
+        catalog::Request::Workflow(catalog::Workflow::Resume {
+            instance_ref: None,
+            run_id: id.clone(),
+            source: None,
+            rerun: vec!["build".into()],
+        }),
     ] {
         let response = app.call(&identity("alice"), request).await.unwrap();
         assert_eq!(response.is_error, Some(true), "{response:?}");

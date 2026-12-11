@@ -1060,35 +1060,28 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
     if result["journal"].get(key).is_some() {
         return;
     }
-    if result["stable_exec_order"] == true {
-        let Ok(mut journal) = serde_json::from_value::<super::Journal>(result["journal"].clone())
-        else {
-            return;
-        };
-        journal.insert(
-            key.into(),
-            super::JournalValue::Exec {
-                native_exec: answer,
-                rev: 0,
-                issued_rev: 0,
-            },
-        );
-        super::sequence_journal(&mut journal);
-        result["journal"] = json!(journal);
+    let Ok(mut journal) = serde_json::from_value::<super::Journal>(result["journal"].clone())
+    else {
         return;
-    }
-    answer.resolution_order = result["journal"]
-        .as_object()
-        .into_iter()
-        .flat_map(|journal| journal.values())
-        .filter_map(|entry| entry["native_exec"]["resolutionOrder"].as_u64())
+    };
+    answer.resolution_order = journal.values()
+        .filter_map(super::JournalValue::native_receipt)
+        .map(|entry| entry.resolution_order)
         .max()
         .map_or(0, |order| order.saturating_add(1));
-    result["journal"][key] = json!(super::JournalValue::Exec {
-        native_exec: answer,
-        rev: 0,
-        issued_rev: 0,
+    let issued_rev = result["pending"].as_array()
+        .and_then(|pending| pending.iter().find(|call| call["key"] == key))
+        .and_then(|call| call["issued_rev"].as_u64()).unwrap_or(0);
+    let call = super::PendingCall {
+        key: key.into(), kind: "exec".into(), args: Value::Null, issued_rev,
+    };
+    super::stamp_journal(&mut journal, &call, super::JournalValue::Exec {
+        native_exec: answer, rev: 0, issued_rev: 0,
     });
+    if result["stable_exec_order"] == true {
+        super::sequence_journal(&mut journal);
+    }
+    result["journal"] = json!(journal);
 }
 
 #[cfg(test)]

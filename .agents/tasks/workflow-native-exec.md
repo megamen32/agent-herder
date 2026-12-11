@@ -300,3 +300,21 @@ Draft PR: https://github.com/megamen32/agent-herder/pull/277. Machine-readable e
 is in `workflow-native-exec-evidence.json`; user documentation is in
 `docs/workflow-native-exec.md`. Only publication-safe technical evidence belongs
 in these repository documents.
+
+## Upstream integration RED evidence and fixes
+
+The supported-host RED checkpoint `d140c5e7c3e6eea9f5ebc393016ecb633877344a`
+compiled successfully. All six new journal/facade regressions failed for their
+intended assertions; the extended cross-instance artifact/resume test also
+failed (artifact lookup ran before authorization). Log:
+`candidate-main-integration-red.log`. The earlier Node probe independently
+reported `TypeError: s.exec is not a function`.
+
+Fixes retain immutable native receipts during same-source resume, reject
+source/rerun changes after native admission, surface uncertainty, preserve error
+revisions through settlement wrappers, stamp native completions with the original
+issue revision, expose scoped `s.exec`, and settle cached named steps in recorded
+order. Artifact/resume now apply current owner/instance/native-policy checks.
+The existing revocation fixture covers these new entry points, and the real MCP
+restart/marker acceptance now uses scoped exec within a named step. GREEN and
+full acceptance are still required on the published fix.

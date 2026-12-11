@@ -147,6 +147,14 @@ impl JournalValue {
             Self::Err { .. } => false,
         }
     }
+
+    fn native_receipt(&self) -> Option<&ExecJournal> {
+        match self {
+            Self::Sequenced { settlement } => settlement.result.native_receipt(),
+            Self::Exec { native_exec, .. } => Some(native_exec),
+            _ => None,
+        }
+    }
 }
 
 /// A durable completion order for runs admitted with native execution enabled.
@@ -305,17 +313,16 @@ pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String])
     }
     let error_revisions: Vec<u64> = journal
         .values()
-        .filter_map(|value| match value {
-            JournalValue::Err { rev, .. } if *rev > 0 => Some(*rev),
-            _ => None,
-        })
+        .filter(|value| !value.is_ok())
+        .map(JournalValue::revision)
+        .filter(|revision| *revision > 0)
         .collect();
     let legacy_error_position = error_revisions
         .is_empty()
         .then(|| {
             journal
                 .iter()
-                .filter(|(_, value)| matches!(value, JournalValue::Err { .. }))
+                .filter(|(_, value)| !value.is_ok())
                 .filter_map(|(key, _)| key.split(':').next()?.parse::<u64>().ok())
                 .min()
         })
@@ -341,11 +348,28 @@ pub fn resume_journal(journal: &Journal, source_changed: bool, rerun: &[String])
 }
 fn native_resume_journal(
     journal: &Journal,
-    _has_native_work: bool,
+    has_native_work: bool,
     source_changed: bool,
     rerun: &[String],
 ) -> Result<Journal, &'static str> {
-    Ok(resume_journal(journal, source_changed, rerun))
+    let has_receipts = journal.values().any(|value| value.native_receipt().is_some());
+    if (has_native_work || has_receipts) && (source_changed || !rerun.is_empty()) {
+        // A changed source/step dependency can allocate a new execution key for
+        // an already performed effect. An explicit new run is required instead.
+        return Err("exec_idempotency_conflict");
+    }
+    if journal.values().filter_map(JournalValue::native_receipt).any(|receipt| {
+        receipt.error.as_ref().is_some_and(|error| error.code == "exec_reconcile_required")
+    }) {
+        return Err("exec_reconcile_required");
+    }
+    let mut kept = resume_journal(journal, source_changed, rerun);
+    // Native outcomes are immutable even when a sibling failed, the process
+    // failed to spawn, or an explicit cancellation completed its process tree.
+    // Replaying the same source must observe that result, never reissue it.
+    kept.extend(journal.iter().filter(|(_, value)| value.native_receipt().is_some())
+        .map(|(key, value)| (key.clone(), value.clone())));
+    Ok(kept)
 }
 
 fn last_report(events: &[Value]) -> Value {
@@ -912,7 +936,7 @@ interface StepFacade {
   ask: typeof ask; agent: typeof agent; mcp: typeof mcp; deliver: typeof deliver;
   callback: typeof callback; sleep: typeof sleep; wait: typeof wait; git: typeof git;
   herder: typeof herder; log: typeof log; phase: typeof phase; now: typeof now;
-  report: typeof report; artifact: typeof artifact; step: typeof step;
+  report: typeof report; artifact: typeof artifact; step: typeof step; exec: typeof exec;
 }
 interface StepOptions { deps: unknown; }
 /** Journal a named, dependency-addressed unit of work. Calls in its body must use the scoped facade. */
@@ -1061,7 +1085,7 @@ if (diagnostics.length) {
 }
 const parsed = program.getSourceFile(typecheckPath);
 const checker = program.getTypeChecker();
-const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','step','artifact','report']);
+const facadeCalls = new Set(['ask','agent','mcp','deliver','callback','sleep','wait','git','herder','log','phase','now','step','artifact','report','exec']);
 const bareStepCalls = [];
 const isFacadeSymbol = identifier => {
   const symbol = checker.getSymbolAtLocation(identifier);
@@ -2399,6 +2423,17 @@ impl WorkflowApplication {
                 .is_some_and(|metadata| metadata["native_exec_policy"].is_string()),
             self.owns_job(job),
         )
+    }
+
+    fn authorize_run_access(&self, identity: &ConnectionIdentity, id: &str) -> Result<(), CallToolResult> {
+        let job = self.jobs.get(id)
+            .map_err(|_| Self::error("workflow_store_unavailable"))?
+            .ok_or_else(|| Self::error("workflow_run_not_found"))?;
+        if !self.caller_owns_job(identity, &job) {
+            return Err(Self::error("unauthorized"));
+        }
+        self.authorize_exec_job(&job)
+            .map_err(|error| CallToolResult::structured_error(json!(error)))
     }
 
     pub fn with_resource_transport(
@@ -6923,16 +6958,25 @@ impl ApplicationPort for WorkflowApplication {
                 }),
                 catalog::Request::Workflow(catalog::Workflow::Artifact {
                     run_id, id, ..
-                }) => Some(match self.artifact_content(&run_id, &id) {
-                    Ok(artifact) => CallToolResult::structured(artifact),
-                    Err(code) => Self::error(code),
-                }),
+                }) => {
+                    if let Err(error) = self.authorize_run_access(identity, &run_id) {
+                        return Some(error);
+                    }
+                    Some(match self.artifact_content(&run_id, &id) {
+                        Ok(artifact) => CallToolResult::structured(artifact),
+                        Err(code) => Self::error(code),
+                    })
+                },
                 catalog::Request::Workflow(catalog::Workflow::Resume {
                     run_id,
                     source,
                     rerun,
                     ..
-                }) => match self
+                }) => {
+                    if let Err(error) = self.authorize_run_access(identity, &run_id) {
+                        return Some(error);
+                    }
+                    match self
                     .resume_run(
                         &run_id,
                         source.unwrap_or(catalog::WorkflowResumeSource::Same),
@@ -6944,6 +6988,7 @@ impl ApplicationPort for WorkflowApplication {
                         json!({"run_id":job.id,"status":job.state}),
                     )),
                     Err(code) => Some(Self::error(code)),
+                    }
                 },
                 catalog::Request::Workflow(catalog::Workflow::Cancel { run_id, .. }) => {
                     if let Ok(Some(job)) = self.jobs.get(&run_id) {
@@ -7045,10 +7090,6 @@ globalThis.REVIEW_SCHEMA = {
     }
   }
 };
-const exec = options => {
-  try { return __c("exec", options === undefined ? null : options); }
-  catch (_) { return Promise.reject(Object.assign(new Error("exec options must be JSON values"), { code: "exec_invalid_arguments" })); }
-};
 const retry = async (count, fn) => {
   let last;
   for (let attempt = 0; attempt < count; attempt++) {
@@ -7124,6 +7165,10 @@ const makeFacade = call => {
   facade.sleep = value => call("sleep", { value });
   facade.wait = condition => call("wait", condition);
   facade.mcp = (target, tool, args) => call("mcp", { target, tool, args });
+  facade.exec = options => {
+    try { return call("exec", options === undefined ? null : options); }
+    catch (_) { return Promise.reject(Object.assign(new Error("exec options must be JSON values"), { code: "exec_invalid_arguments" })); }
+  };
   facade.git = operation => call("git", operation);
   facade.herder = (tool, args) => call("herder", { tool, args });
   facade.deliver = value => call("deliver", value);
@@ -7148,12 +7193,12 @@ const __step = async (parentCall, name, options, fn) => {
   scopedCall.__key = kind => `${stepKey}/${sequence++}:${kind}`;
   scopedCall.__stepKey = stepKey;
   const replay = JSON.parse(__lookup(stepKey));
-  if (replay.done) return replay.ok === false ? Promise.reject(replay.error) : replay.value;
+  if (replay.done) return parentCall("step", {}, stepKey);
   const value = await fn(makeFacade(scopedCall));
   return scopedCall("step", { value }, stepKey).then(() => value);
 };
 const __global = makeFacade(__c);
-const { agent, sleep, wait, mcp, git, herder, deliver, callback, now, log, report, phase, artifact, ask } = __global;
+const { agent, sleep, wait, mcp, exec, git, herder, deliver, callback, now, log, report, phase, artifact, ask } = __global;
 const step = (name, options, fn) => __step(__c, name, options, fn);
 const mergeReviews = reviews => {
   const findings = reviews.flatMap(review => review.findings || []);
@@ -7317,13 +7362,8 @@ fn run_step_interruptible(
             .lock()
             .expect("workflow host state is not poisoned");
         serde_json::to_string(&match state.journal.get(&key) {
-            Some(JournalValue::Ok { value, .. }) => {
-                json!({"done": true, "ok": true, "value": value})
-            }
-            Some(JournalValue::Err { error, .. }) => {
-                json!({"done": true, "ok": false, "error": error})
-            }
-            _ => json!({"done": false}),
+            Some(value) => journal_response(value, &Value::Null, None),
+            None => json!({"done": false}),
         })
         .expect("workflow journal lookup serializes")
     });
@@ -7890,14 +7930,15 @@ mod tests {
 
     #[test]
     fn save_rejects_bare_facade_calls_inside_step_body() {
-        let error = validate_source(
-            r#"export default async function main() {
-            return step("bad", async s => ask("wrong"));
-        }"#,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("use s.ask()"), "{error}");
+        for (call, expected) in [("ask(\"wrong\")", "use s.ask()"), ("exec({argv:[\"true\"]})", "use s.exec()") ] {
+            let error = validate_source(&format!(
+                "export default async function main() {{ return step(\"bad\", async s => {call}); }}"
+            )).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        validate_source(r#"export default async function main() {
+            return step("build", async s => s.exec({argv:["true"]}));
+        }"#).unwrap();
     }
 
     #[test]

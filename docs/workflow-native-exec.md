@@ -194,3 +194,27 @@ process status does not read process log files. The journal stores receipt
 references, and loads bounded output only when the workflow replays a completed
 `exec()` result. Process time and resource-slot waiting are separate from the
 TypeScript guest's CPU budget.
+
+## Named steps and explicit workflow resume
+
+Inside a named step, use the scoped API, for example:
+
+```typescript
+const built = await step("build", async s => s.exec({
+  argv: ["cargo", "build", "--locked"],
+  cwd: args.worktree
+}));
+```
+
+The scoped execution key and its completion order survive journal replay and a
+Herder restart. `workflow_resume` with the same source retains every native
+receipt, including spawn failures, timeouts and cancellations; it never retries a
+native effect merely because an AI/MCP sibling failed. An uncertain native
+receipt returns `exec_reconcile_required`.
+
+For a run that has already admitted native work, changing the source with
+`source: "latest"` or requesting `rerun` is refused with
+`exec_idempotency_conflict`. Start a new run explicitly when a new execution is
+intended. Legacy runs without native work retain the existing resume behavior.
+The artifact and resume entry points check the same owner, instance and current
+native policy as status and cancellation.

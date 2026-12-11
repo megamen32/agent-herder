@@ -315,7 +315,7 @@ fn native_mcp_no_adapter_git_restart_replay_and_tree_cancellation() {
     );
     client.save("native-marker",r#"export default async function main(args: { work: string }) {
       const git = await exec({argv:["git","status","--short"],cwd:args.work});
-      const marker = await exec({argv:["/bin/sh","-c","printf 'one-marker\\n' >> marker.txt; sleep 3; printf finished"],cwd:args.work,timeoutMs:10000});
+      const marker = await step("marker", async s => s.exec({argv:["/bin/sh","-c","printf 'one-marker\\n' >> marker.txt; sleep 3; printf finished"],cwd:args.work,timeoutMs:10000}));
       return {git,marker};
     }"#);
     let args = json!({"work":f.work});
