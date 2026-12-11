@@ -1407,6 +1407,7 @@ fn fixture_scope_retry_requires_no_effect_and_stable_wait_key() {
     let unknown = json!({"code":"scope_unavailable","effect":"unknown"});
     let denied = json!({"code":"unauthorized","effect":"none"});
     let migration = json!({"code":"legacy_migration_unavailable","effect":"none"});
+    let authority_busy = json!({"code":"authority_busy","effect":"none"});
     let cases = [
         ("automation_get", json!({}), none.clone(), true),
         ("deliver_receipt", json!({}), none.clone(), true),
@@ -1415,8 +1416,11 @@ fn fixture_scope_retry_requires_no_effect_and_stable_wait_key() {
         ("wait_register", keyed.clone(), unknown.clone(), false),
         ("automation_get", json!({}), unknown, false),
         ("wait_register", keyed.clone(), denied, false),
-        ("deliver", keyed, none, false),
+        ("deliver", keyed.clone(), none, false),
         ("automation_wait_status", json!({}), migration, true),
+        ("session_register", keyed.clone(), authority_busy.clone(), true),
+        ("session_register", json!({}), authority_busy, false),
+        ("session_register", keyed, json!({"code":"authority_busy","effect":"unknown"}), false),
     ];
     let actual: Vec<_> = cases.iter()
         .map(|(name, args, content, _)| fixture_retryable_scope_busy(name, args, content))
