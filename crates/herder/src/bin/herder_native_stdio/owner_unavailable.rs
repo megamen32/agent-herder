@@ -101,6 +101,11 @@ impl ApplicationPort for App {
             {
                 return workflows.call(identity, request).await;
             }
+            if matches!(&request, catalog::Request::JobGet(_) | catalog::Request::JobCancel(_) | catalog::Request::JobList(_))
+                && let Some(workflows) = &self.workflows
+            {
+                return workflows.call_jobs(identity, request).await;
+            }
             if let Some(result) = self.models.call(identity, &request, &self.policy).await {
                 return Some(result);
             }

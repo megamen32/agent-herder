@@ -703,4 +703,21 @@ mod tests {
             .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_job_publication_opens_directory_before_rename() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 { return; }
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("jobs.json");
+        let registry = JobRegistry::open(&path).unwrap();
+        registry.start("workflow", "existing", None).unwrap();
+        let before = fs::read(&path).unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o300)).unwrap();
+        let failed = registry.start("workflow", "not-published", None);
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(failed.is_err());
+        assert_eq!(fs::read(path).unwrap(),before, "a directory-open failure must not publish Queued work");
+    }
 }

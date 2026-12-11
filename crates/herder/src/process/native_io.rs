@@ -74,10 +74,14 @@ pub(super) fn load_input(
 }
 
 pub(super) fn validate(options: &ProcessIoOptions) -> io::Result<()> {
+    validate_observed(options, (unsafe { libc::geteuid() }, unsafe { libc::getegid() }))
+}
+
+fn validate_observed(options: &ProcessIoOptions, process_user: (u32, u32)) -> io::Result<()> {
     if options.expected_uid == 0
         || options.expected_gid == 0
-        || options.expected_uid != unsafe { libc::geteuid() }
-        || options.expected_gid != unsafe { libc::getegid() }
+        || options.expected_uid != process_user.0
+        || options.expected_gid != process_user.1
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -115,6 +119,27 @@ pub(super) fn validate(options: &ProcessIoOptions) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn native_io_pure_user_and_byte_limits_use_observations() {
+        let base = ProcessIoOptions {stdin:String::new(),env:Default::default(),max_output_bytes:64,
+            expected_uid:1001,expected_gid:1002,isolation:None,spec_hash:"a".repeat(64),input_hash:None};
+        for (uid,gid,stdin_bytes,output_bytes,allowed) in [(1001,1002,1_048_576,16_777_216,true),
+            (1001,1002,1_048_577,64,false),(1001,1002,0,16_777_217,false),
+            (0,1002,0,64,false),(1001,0,0,64,false),(1003,1002,0,64,false)] {
+            let mut options=base.clone();options.stdin="x".repeat(stdin_bytes);options.max_output_bytes=output_bytes;
+            assert_eq!(validate_observed(&options,(uid,gid)).is_ok(),allowed);
+        }
+        for (key,value,allowed) in [("VISIBLE","value",true),("A=B","x",false),("","x",false),("VALID","bad\0value",false)] {
+            let mut options=base.clone();options.env.insert(key.into(),value.into());
+            assert_eq!(validate_observed(&options,(1001,1002)).is_ok(),allowed);
+        }
+    }
 }
 
 pub(super) struct Capture {

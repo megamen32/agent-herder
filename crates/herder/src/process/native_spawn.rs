@@ -202,7 +202,8 @@ pub fn run(status_fd: OwnedFd, argv: Vec<OsString>, deadline_unix_ms: Option<u64
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    if super::unix_millis().is_ok_and(|now| deadline_unix_ms.is_some_and(|deadline| now >= deadline)) {
+    let now = super::unix_millis()?;
+    if deadline_unix_ms.is_some_and(|deadline| now >= deadline) {
         return send(&mut status, Message::DeadlineExpired);
     }
     let mut child = match command.spawn() {

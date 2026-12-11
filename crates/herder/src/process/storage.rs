@@ -2,6 +2,7 @@ use super::{platform, types::*, unix_millis};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::{
@@ -26,6 +27,15 @@ pub struct ExecutionStore {
 struct StoreMetadata {
     schema_version: u32,
     node_ref: String,
+}
+
+/// Conservative capacity references in the existing store, under store.lock.
+/// Records and completion receipts remain the authority for every outcome.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActiveReservations {
+    version: u32,
+    executions: BTreeSet<String>,
 }
 
 pub(crate) struct FileLock {
@@ -355,20 +365,15 @@ impl ExecutionStore {
         let mut total = 0;
         let mut principal = 0;
         let mut scope = 0;
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !name.starts_with("exec-") {
-                continue;
-            }
+        let mut active = self.active_reservations()?;
+        for name in active.clone() {
             let record = match self.load_record(&name) {
                 Ok(record) => record,
                 Err(error)
                     if error.kind() == io::ErrorKind::NotFound
                         && self.unadmitted_directory(&name)? =>
                 {
+                    active.remove(&name);
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -378,6 +383,7 @@ impl ExecutionStore {
                 .as_ref()
                 .is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running)
             {
+                active.remove(&name);
                 continue;
             }
             total += 1;
@@ -388,6 +394,7 @@ impl ExecutionStore {
                 }
             }
         }
+        self.save_active_reservations(&active)?;
         if total >= limits.total || principal >= limits.per_principal || scope >= limits.per_scope {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -395,6 +402,41 @@ impl ExecutionStore {
             ));
         }
         self.prepare_locked(request)
+    }
+
+    // Called only while the pre-existing admission lock is held. An old store
+    // is indexed once; afterwards admission reads only potentially live work.
+    fn active_reservations(&self) -> io::Result<BTreeSet<String>> {
+        let path = self.root.join("active-reservations.json");
+        match read_json::<ActiveReservations>(&path) {
+            Ok(index) => {
+                if index.version != 1 { return Err(invalid("unsupported capacity index")); }
+                for reference in &index.executions { self.execution_directory(reference)?; }
+                return Ok(index.executions);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+        let mut active = BTreeSet::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+            if !name.starts_with("exec-") { continue; }
+            let record = match self.load_record(&name) {
+                Ok(record) => record,
+                Err(error) if error.kind() == io::ErrorKind::NotFound && self.unadmitted_directory(&name)? => continue,
+                Err(error) => return Err(error),
+            };
+            if !record.receipt.as_ref().is_some_and(|receipt| receipt.tree_complete && !receipt.process_may_be_running) {
+                active.insert(name);
+            }
+        }
+        self.save_active_reservations(&active)?;
+        Ok(active)
+    }
+
+    fn save_active_reservations(&self, executions: &BTreeSet<String>) -> io::Result<()> {
+        atomic_json(&self.root.join("active-reservations.json"), &ActiveReservations {version:1,executions:executions.clone()})
     }
     /// Preparation can crash after making its directory/input but before the
     /// first record commit. These artifacts cannot admit a worker. Anything
@@ -502,6 +544,11 @@ impl ExecutionStore {
             observation_detail: None,
             io_progress,
         };
+        // Index before record publication: a crash can over-count a harmless
+        // preparation, but can never publish launchable work outside capacity.
+        let mut active = self.active_reservations()?;
+        active.insert(record.execution_ref.clone());
+        self.save_active_reservations(&active)?;
         atomic_json(&path, &record)?;
         Ok(record)
     }
@@ -926,6 +973,11 @@ impl ExecutionStore {
         let ExecutionRequest::Start(request) = &record.request else {
             return Err(invalid("bounded output requires a native start request"));
         };
+        if record.receipt.as_ref().and_then(|receipt| receipt.io_result.as_ref())
+            .is_some_and(|stats| stats.capture_error.is_some())
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "native output capture is incomplete"));
+        }
         let options = request
             .io
             .as_ref()

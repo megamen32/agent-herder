@@ -53,6 +53,8 @@ pub struct ProcessIoStats {
     pub stored_stdout_bytes: u64,
     pub stored_stderr_bytes: u64,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

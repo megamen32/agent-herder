@@ -721,8 +721,21 @@ fn status_value(descriptor: &PreparedExec, record: &ExecutionRecord, now_ms: u64
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|time| time.to_rfc3339());
     json!({"kind":"exec","executionId":descriptor.execution_id,"state":state,
-        "startedAt":started_at,"elapsedMs":record.started_at_unix_ms.map(|started| record.receipt.as_ref().map_or(now_ms, |receipt| receipt.finished_at_unix_ms).saturating_sub(started)).unwrap_or(0),
-        "timeoutMs":descriptor.timeout_ms,"stdoutBytes":stats.map_or(0, |stats| stats.stdout_bytes),"stderrBytes":stats.map_or(0, |stats| stats.stderr_bytes)})
+        "startedAt":started_at,"elapsedMs":elapsed_ms(record.started_at_unix_ms, record.receipt.as_ref().map(|receipt| receipt.finished_at_unix_ms), now_ms),
+        "timeoutMs":descriptor.timeout_ms,"stdoutBytes":stats.map_or(0, |stats| stats.stdout_bytes),"stderrBytes":stats.map_or(0, |stats| stats.stderr_bytes),
+        "outputError":stats.and_then(|stats| stats.capture_error.as_deref())})
+}
+
+fn elapsed_ms(started: Option<u64>, finished: Option<u64>, now: u64) -> u64 {
+    started.map(|start| finished.unwrap_or(now).saturating_sub(start)).unwrap_or(0)
+}
+
+fn cancellation_receipt(descriptor: PreparedExec, status: &Value) -> ExecJournal {
+    let mut receipt = ExecJournal::completed(descriptor);
+    if status["state"] == "reconcile_required" || status["outputError"].is_string() {
+        receipt.error = Some(unavailable(&receipt.prepared.as_ref().expect("prepared receipt").execution_id));
+    }
+    receipt
 }
 
 impl super::WorkflowApplication {
@@ -1062,11 +1075,7 @@ impl super::WorkflowApplication {
                 result["dispatch"][&descriptor.step_key]["nativeExec"] = json!(descriptor);
                 match &outcome {
                     Ok(ExecCancellation::Stopped(status)) => {
-                        let mut receipt = ExecJournal::completed(descriptor.clone());
-                        if status["state"] == "reconcile_required" {
-                            receipt.error = Some(unavailable(&descriptor.execution_id));
-                        }
-                        record_exec_answer(result, &descriptor.step_key, receipt);
+                        record_exec_answer(result, &descriptor.step_key, cancellation_receipt(descriptor.clone(), status));
                         result["dispatch"][&descriptor.step_key]["status"] = status.clone();
                     }
                     Ok(ExecCancellation::Pending(status)) => {
@@ -1138,6 +1147,26 @@ fn record_exec_answer(result: &mut Value, key: &str, mut answer: ExecJournal) {
 #[cfg(test)]
 mod native_main_integration_tests {
     use super::*;
+
+    #[test]
+    fn native_status_elapsed_uses_observed_time_and_keeps_completion_fixed() {
+        for (start, finish, now, expected) in [(None,None,100,0),(Some(20),None,100,80),
+            (Some(20),Some(50),100,30),(Some(200),None,100,0)] {
+            assert_eq!(elapsed_ms(start,finish,now),expected);
+        }
+    }
+
+    #[test]
+    fn native_cancel_empty_tree_with_unknown_outcome_blocks_resume() {
+        let descriptor: PreparedExec=serde_json::from_value(json!({"executionId":"exec-id","optionsHash":"a",
+            "principal":"alice","instance":"instance","runId":"run","stepKey":"0:exec","policyGeneration":"generation","timeoutMs":100})).unwrap();
+        for (state, expected) in [("cancelled",None),("reconcile_required",Some("exec_reconcile_required"))] {
+            let receipt=cancellation_receipt(descriptor.clone(),&json!({"state":state}));
+            assert_eq!(receipt.error.as_ref().map(|error| error.code.as_str()),expected);
+            let journal=super::super::Journal::from([("0:exec".into(),super::super::JournalValue::Exec {native_exec:receipt,rev:1,issued_rev:0})]);
+            assert_eq!(super::super::native_resume_journal(&journal,true,false,&[]).err(),expected);
+        }
+    }
 
     #[test]
     fn native_main_integration_receipt_is_stamped_with_its_original_issue_revision() {

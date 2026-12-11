@@ -145,6 +145,13 @@ are checked against the existing execution store, including other active
 process-runtime users. A full slot limit leaves the workflow suspended. There
 is no AI session allocated while it waits.
 
+Capacity admission maintains a conservative index of potentially active records
+inside that store, under the existing admission lock. A reference is durable
+before its launchable record; only a verified empty-tree receipt retires it.
+Old stores are indexed once instead of rescanning all completed history for
+every command. Pending timer deadlines are also preserved while a native call
+waits for capacity, so a ready `sleep()` can settle a competing `Promise.race`.
+
 ## Durable execution and cancellation
 
 An execution is bound to the authenticated principal, owner instance, workflow
@@ -179,6 +186,13 @@ the existing worker to terminate its owned tree, escalating within its bounded
 grace period. The workflow remains `cancelling` until termination is confirmed;
 it does not report successful cancellation merely because a signal was sent.
 An unconfirmed or unauthorized stop remains visible for reconciliation.
+Once STOP has been authorized and durably accepted, the existing owner can
+finish that exact cancellation even if its native policy generation changes.
+This limited cleanup path verifies the original principal, instance, process
+record and parameter identity; it grants neither new execution nor output
+access. A lost supervisor is reconciled without restarting its command.
+An empty process tree with an unknown exit outcome remains
+`exec_reconcile_required`, even when it permits cancellation to finish.
 
 The same cleanup runs when a workflow returns or throws while another native
 operation is still active, including `Promise.race` and a rejected
@@ -208,9 +222,12 @@ const built = await step("build", async s => s.exec({
 
 The scoped execution key and its completion order survive journal replay and a
 Herder restart. `workflow_resume` with the same source retains every native
-receipt, including spawn failures, timeouts and cancellations; it never retries a
-native effect merely because an AI/MCP sibling failed. An uncertain native
-receipt returns `exec_reconcile_required`.
+receipt, including spawn failures, timeouts and cancellations. It also retains
+all recorded prerequisite results and handled errors: replaying a caught MCP
+error could otherwise choose different step dependencies and allocate a fresh
+native execution key. A same-source resume therefore observes the original
+decisions, including a later recorded failure. An uncertain native receipt
+returns `exec_reconcile_required`.
 
 For a run that has already admitted native work, changing the source with
 `source: "latest"` or requesting `rerun` is refused with

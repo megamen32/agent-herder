@@ -11038,6 +11038,17 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn native_exec_cancel_retires_prepared_step_while_ai_dispatch_is_inflight() {
+        cancel_native_with_ai_inflight(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn review_native_accepted_mixed_stop_survives_policy_generation_change() {
+        cancel_native_with_ai_inflight(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn cancel_native_with_ai_inflight(change_policy: bool) {
         use crate::application::process_bindings::ProcessRuntimeConfig;
         use crate::process::ExecutionStore;
         use native_policy::{NativeExecConfig, NativeExecPolicy};
@@ -11057,7 +11068,7 @@ mod tests {
         }))
         .unwrap();
         let policy = NativeExecPolicy::new(
-            config,
+            config.clone(),
             "owner",
             "test-node",
             "test-instance",
@@ -11078,7 +11089,7 @@ mod tests {
         let Ok(application) = Arc::try_unwrap(hosted(directory.path(), port.clone())) else {
             panic!("fixture has a unique application");
         };
-        let application = Arc::new(application.with_native_exec(executor.clone()));
+        let mut application = Arc::new(application.with_native_exec(executor.clone()));
         application.attach_reads(port);
         let job = application
             .jobs
@@ -11103,6 +11114,14 @@ mod tests {
             .unwrap()
             .insert(inflight.clone(), job.id.clone());
         application.jobs.cancel(&job.id).unwrap();
+        if change_policy {
+            let policy = NativeExecPolicy::new(config, "owner", "test-node", "test-instance", "rotated-generation", &runtime,
+                vec![directory.path().join("owner.db")]).unwrap().with_authority_check(Arc::new(|| false));
+            let replacement = Arc::new(NativeExec::new(ExecutionStore::from_existing_root(&runtime.execution_root).unwrap(),
+                runtime.worker.clone(), policy, principal(), "test-instance".into()));
+            let Ok(existing) = Arc::try_unwrap(application) else { panic!("fixture owns its engine"); };
+            application = Arc::new(existing.with_native_exec(replacement));
+        }
         application.cancel(&job.id);
         let process = ExecutionStore::from_existing_root(&runtime.execution_root)
             .unwrap()

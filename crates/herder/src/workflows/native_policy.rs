@@ -2,7 +2,7 @@
 use super::native_exec::{ExecError, ExecOptions};
 use crate::{
     application::process_bindings::ProcessRuntimeConfig,
-    auth::identity::{Caller, ConnectionIdentity},
+    auth::identity::ConnectionIdentity,
     process::{
         ExecutionLimits, ProcessIoOptions,
         isolation::{self, ProcessIsolation},
@@ -129,11 +129,19 @@ fn invalid_cwd() -> ExecError {
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, ExecError> {
+    let observed = fs::canonicalize(path).ok().map(|resolved| {
+        let is_directory = resolved.is_dir();
+        (resolved, is_directory)
+    });
+    directory_from_observation(path, observed)
+}
+
+fn directory_from_observation(path: &Path, observed: Option<(PathBuf, bool)>) -> Result<PathBuf, ExecError> {
     if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(invalid_cwd());
     }
-    let result = fs::canonicalize(path).map_err(|_| invalid_cwd())?;
-    if !result.is_dir() {
+    let (result, is_directory) = observed.ok_or_else(invalid_cwd)?;
+    if !is_directory {
         return Err(invalid_cwd());
     }
     Ok(result)
@@ -141,17 +149,22 @@ fn canonical(path: &Path) -> Result<PathBuf, ExecError> {
 
 fn configured_root(path: &Path) -> Result<PathBuf, ExecError> {
     let result = canonical(path)?;
+    validate_configured_root(path, &result)?;
+    Ok(result)
+}
+
+fn validate_configured_root(path: &Path, result: &Path) -> Result<(), ExecError> {
     if result != path
         || result == Path::new("/")
         || ["/proc", "/sys", "/dev"]
             .iter()
-            .any(|virtual_root| overlap(&result, Path::new(virtual_root)))
+            .any(|virtual_root| overlap(result, Path::new(virtual_root)))
     {
         // The sandbox owns these virtual filesystems. In particular a host
         // procfs mount would expose the outer monitor and its private handles.
         return Err(invalid_cwd());
     }
-    Ok(result)
+    Ok(())
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
@@ -204,16 +217,10 @@ fn valid_env_name(name: &str) -> bool {
             .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
 }
 
-impl NativeExecPolicy {
-    pub fn new(
-        mut config: NativeExecConfig,
-        principal: &str,
-        node: &str,
-        instance: &str,
-        owner_generation: &str,
-        runtime: &ProcessRuntimeConfig,
-        mut protected_paths: Vec<PathBuf>,
-    ) -> Result<Self, ExecError> {
+fn validate_configuration(
+    config: &NativeExecConfig, principal: &str, node: &str, instance: &str,
+    owner_generation: &str, runtime: &ProcessRuntimeConfig, process_user: (u32, u32),
+) -> Result<(), ExecError> {
         if !cfg!(target_os = "linux") {
             return Err(error(
                 "exec_isolation_unavailable",
@@ -228,12 +235,11 @@ impl NativeExecPolicy {
             || !runtime.administrators.iter().any(|x| x == principal)
             || config.uid == 0
             || config.gid == 0
-            || config.uid != unsafe { libc::geteuid() }
-            || config.gid != unsafe { libc::getegid() }
+            || config.uid != process_user.0
+            || config.gid != process_user.1
         {
             return Err(denied());
         }
-        runtime.validate().map_err(|_| invalid())?;
         if config.default_timeout_ms == 0
             || config.default_timeout_ms > config.max_timeout_ms
             || config.max_timeout_ms > 86_400_000
@@ -250,44 +256,6 @@ impl NativeExecPolicy {
             || config.allowed_env.len() > 128
         {
             return Err(invalid());
-        }
-        protected_paths.push(runtime.execution_root.clone());
-        protected_paths.push(runtime.resources.root.clone());
-        protected_paths = protected_paths
-            .iter()
-            .map(|p| protected_path(p))
-            .collect::<Result<Vec<_>, _>>()?;
-        let worker_path = protected_path(&runtime.worker)?;
-        let sandbox_path = match &config.isolation {
-            NativeIsolation::Bubblewrap { executable, .. } => Some(protected_path(executable)?),
-            NativeIsolation::TrustedUser => None,
-        };
-        for root in &mut config.allowed_cwds {
-            *root = configured_root(root)?;
-            if protected_paths.iter().any(|private| overlap(root, private))
-                || overlap(root, &worker_path)
-                || sandbox_path
-                    .as_ref()
-                    .is_some_and(|path| overlap(root, path))
-            {
-                return Err(invalid_cwd());
-            }
-        }
-        for (index, root) in config.allowed_cwds.iter().enumerate() {
-            if config.allowed_cwds[..index]
-                .iter()
-                .any(|other| overlap(root, other))
-            {
-                return Err(invalid_cwd());
-            }
-        }
-        config.default_cwd = canonical(&config.default_cwd)?;
-        if !config
-            .allowed_cwds
-            .iter()
-            .any(|r| config.default_cwd.starts_with(r))
-        {
-            return Err(invalid_cwd());
         }
         if config.allowed_env.iter().any(|name| !valid_env_name(name))
             || config.env.iter().any(|(name, value)| {
@@ -308,48 +276,50 @@ impl NativeExecPolicy {
         {
             return Err(invalid());
         }
+    Ok(())
+}
+
+impl NativeExecPolicy {
+    pub fn new(
+        mut config: NativeExecConfig,
+        principal: &str,
+        node: &str,
+        instance: &str,
+        owner_generation: &str,
+        runtime: &ProcessRuntimeConfig,
+        mut protected_paths: Vec<PathBuf>,
+    ) -> Result<Self, ExecError> {
+        validate_configuration(&config, principal, node, instance, owner_generation, runtime,
+            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }))?;
+        runtime.validate().map_err(|_| invalid())?;
+        protected_paths.push(runtime.execution_root.clone());
+        protected_paths.push(runtime.resources.root.clone());
+        protected_paths = protected_paths
+            .iter()
+            .map(|p| protected_path(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let worker_path = protected_path(&runtime.worker)?;
+        let sandbox_path = match &config.isolation {
+            NativeIsolation::Bubblewrap { executable, .. } => Some(protected_path(executable)?),
+            NativeIsolation::TrustedUser => None,
+        };
+        config.allowed_cwds = config.allowed_cwds.iter().map(|root| configured_root(root)).collect::<Result<_, _>>()?;
+        config.default_cwd = canonical(&config.default_cwd)?;
+        let read_only = match &config.isolation {
+            NativeIsolation::TrustedUser => Vec::new(),
+            NativeIsolation::Bubblewrap { read_only, .. } => read_only.iter().map(|path| configured_root(path)).collect::<Result<_, _>>()?,
+        };
+        let system_roots: Vec<_> = ["/usr", "/bin", "/lib", "/lib64"].iter()
+            .filter_map(|path| fs::canonicalize(path).ok()).collect();
+        validate_path_plan(&config, &protected_paths, &worker_path, sandbox_path.as_deref(), &read_only, &system_roots)?;
         let isolation = match &config.isolation {
             NativeIsolation::TrustedUser => None,
-            NativeIsolation::Bubblewrap {
-                executable,
-                read_only,
-                network,
-            } => {
-                if read_only.len() > 32 {
-                    return Err(invalid());
-                }
-                if ["/usr", "/bin", "/lib", "/lib64"].iter().any(|system| {
-                    fs::canonicalize(system)
-                        .is_ok_and(|root| protected_paths.iter().any(|p| overlap(&root, p)))
-                }) {
-                    return Err(invalid_cwd());
-                }
-                let roots = read_only
-                    .iter()
-                    .map(|path| {
-                        let root = configured_root(path)?;
-                        if protected_paths
-                            .iter()
-                            .any(|private| overlap(&root, private))
-                            || config.allowed_cwds.iter().any(|w| overlap(&root, w))
-                        {
-                            return Err(invalid_cwd());
-                        }
-                        Ok(root)
-                    })
-                    .collect::<Result<Vec<_>, ExecError>>()?;
+            NativeIsolation::Bubblewrap { executable, network, .. } => {
                 let isolation = ProcessIsolation {
-                    bubblewrap: executable.clone(),
-                    read_only: roots,
-                    read_write: config.allowed_cwds.clone(),
-                    deny_network: !*network,
+                    bubblewrap: executable.clone(), read_only,
+                    read_write: config.allowed_cwds.clone(), deny_network: !*network,
                 };
-                isolation::available(&isolation).map_err(|_| {
-                    error(
-                        "exec_isolation_unavailable",
-                        "required process sandbox is unavailable",
-                    )
-                })?;
+                isolation::available(&isolation).map_err(|_| error("exec_isolation_unavailable", "required process sandbox is unavailable"))?;
                 Some(isolation)
             }
         };
@@ -390,21 +360,14 @@ impl NativeExecPolicy {
     }
 
     pub fn authorize_identity(&self, identity: &ConnectionIdentity) -> Result<(), ExecError> {
-        self.authorize_bound_identity(identity)?;
-        if self.authority_check.as_ref().is_some_and(|check| !check()) {
-            return Err(denied());
-        }
-        Ok(())
+        authorize_observed_identity(&self.config, &self.principal, super::native_exec::principal(identity),
+            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }),
+            self.authority_check.as_ref().is_none_or(|check| check()))
     }
 
     pub(super) fn authorize_bound_identity(&self, identity: &ConnectionIdentity) -> Result<(), ExecError> {
-        if !matches!(identity.caller(),Caller::Principal(p) if p.id.0==self.principal)
-            || self.config.uid != unsafe { libc::geteuid() }
-            || self.config.gid != unsafe { libc::getegid() }
-        {
-            return Err(denied());
-        }
-        Ok(())
+        authorize_observed_identity(&self.config, &self.principal, super::native_exec::principal(identity),
+            (unsafe { libc::geteuid() }, unsafe { libc::getegid() }), true)
     }
 
     pub fn authorize(
@@ -413,41 +376,45 @@ impl NativeExecPolicy {
         options: &ExecOptions,
     ) -> Result<ValidatedExec, ExecError> {
         self.authorize_identity(identity)?;
-        let timeout = options.timeout_ms.unwrap_or(self.config.default_timeout_ms);
+        let cwd = canonical(options.cwd.as_deref().map(Path::new).unwrap_or(&self.config.default_cwd));
+        plan_execution(&self.config, options, cwd, self.isolation.as_ref(), &self.generation)
+    }
+}
+
+// All policy decisions below consume observations supplied by the adapter.
+fn plan_execution(
+    config: &NativeExecConfig, options: &ExecOptions,
+    cwd_observation: Result<PathBuf, ExecError>, isolation: Option<&ProcessIsolation>, generation: &str,
+) -> Result<ValidatedExec, ExecError> {
+        let timeout = options.timeout_ms.unwrap_or(config.default_timeout_ms);
         let output = options
             .max_output_bytes
-            .unwrap_or(self.config.max_output_bytes);
+            .unwrap_or(config.max_output_bytes);
         if options.argv.is_empty()
             || options.argv.len() > 256
             || options.argv[0].is_empty()
             || options.argv.iter().any(|s| s.contains('\0'))
             || options.argv.iter().map(String::len).sum::<usize>() > 131_072
             || timeout == 0
-            || timeout > self.config.max_timeout_ms
+            || timeout > config.max_timeout_ms
             || output == 0
-            || output > self.config.max_output_bytes
+            || output > config.max_output_bytes
             || options
                 .stdin
                 .as_ref()
-                .is_some_and(|s| s.len() as u64 > self.config.max_stdin_bytes)
+                .is_some_and(|s| s.len() as u64 > config.max_stdin_bytes)
             || options.env.len() > 128
         {
             return Err(invalid());
         }
-        let cwd = canonical(
-            options
-                .cwd
-                .as_deref()
-                .map(Path::new)
-                .unwrap_or(&self.config.default_cwd),
-        )?;
-        if !self.config.allowed_cwds.iter().any(|r| cwd.starts_with(r)) {
+        let cwd = cwd_observation?;
+        if !config.allowed_cwds.iter().any(|r| cwd.starts_with(r)) {
             return Err(invalid_cwd());
         }
-        let mut env = self.config.env.clone();
+        let mut env = config.env.clone();
         for (name, value) in &options.env {
             if !valid_env_name(name)
-                || !self.config.allowed_env.contains(name)
+                || !config.allowed_env.contains(name)
                 || value.contains('\0')
                 || value.len() > 65_536
             {
@@ -466,18 +433,144 @@ impl NativeExecPolicy {
                 stdin: options.stdin.clone().unwrap_or_default(),
                 env,
                 max_output_bytes: output,
-                expected_uid: self.config.uid,
-                expected_gid: self.config.gid,
-                isolation: self.isolation.clone(),
+                expected_uid: config.uid,
+                expected_gid: config.gid,
+                isolation: isolation.cloned(),
                 spec_hash: String::new(),
                 input_hash: None,
             },
             limits: ExecutionLimits {
-                per_scope: self.config.max_workflow_processes,
-                per_principal: self.config.max_owner_processes,
-                total: self.config.max_total_processes,
+                per_scope: config.max_workflow_processes,
+                per_principal: config.max_owner_processes,
+                total: config.max_total_processes,
             },
-            policy_generation: self.generation.clone(),
+            policy_generation: generation.into(),
         })
+}
+
+fn authorize_observed_identity(config: &NativeExecConfig, principal: &str, caller: Option<&str>, user: (u32, u32), authority_valid: bool) -> Result<(), ExecError> {
+    if caller != Some(principal) || user != (config.uid, config.gid) || !authority_valid {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+fn validate_path_plan(
+    config: &NativeExecConfig, protected: &[PathBuf], worker: &Path,
+    sandbox: Option<&Path>, read_only: &[PathBuf], system_roots: &[PathBuf],
+) -> Result<(), ExecError> {
+    for (index, root) in config.allowed_cwds.iter().enumerate() {
+        if protected.iter().any(|private| overlap(root, private)) || overlap(root, worker)
+            || sandbox.is_some_and(|path| overlap(root, path))
+            || config.allowed_cwds[..index].iter().any(|other| overlap(root, other)) {
+            return Err(invalid_cwd());
+        }
+    }
+    if !config.allowed_cwds.iter().any(|root| config.default_cwd.starts_with(root)) {
+        return Err(invalid_cwd());
+    }
+    if matches!(config.isolation, NativeIsolation::Bubblewrap { .. }) {
+        if read_only.len() > 32 { return Err(invalid()); }
+        if system_roots.iter().any(|root| protected.iter().any(|private| overlap(root, private)))
+            || read_only.iter().any(|root| protected.iter().any(|private| overlap(root, private))
+                || config.allowed_cwds.iter().any(|work| overlap(root, work))) {
+            return Err(invalid_cwd());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod policy_decision_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn config() -> NativeExecConfig {
+        serde_json::from_value(json!({"enabled":true,"uid":1001,"gid":1002,
+            "allowed_cwds":["/work"],"default_cwd":"/work","allowed_env":["VISIBLE"],
+            "env":{"LANG":"C.UTF-8"},"isolation":{"kind":"trusted_user"}})).unwrap()
+    }
+    fn runtime() -> ProcessRuntimeConfig {
+        serde_json::from_value(json!({"version":1,"node_ref":"node","worker":"/tools/worker",
+            "execution_root":"/private/processes","administrators":["alice"],
+            "resources":{"storage_id":"test","authority_node":"node","root":"/private/resources","schema":"v1","route":{"type":"local"}}})).unwrap()
+    }
+
+    #[test]
+    fn native_policy_pure_identity_checks_owner_user_and_revocation() {
+        for (caller, user, grant, allowed) in [
+            (Some("alice"),(1001,1002),true,true), (None,(1001,1002),true,false),
+            (Some("bob"),(1001,1002),true,false), (Some("alice"),(0,1002),true,false),
+            (Some("alice"),(1001,0),true,false), (Some("alice"),(1001,1002),false,false),
+        ] {
+            assert_eq!(authorize_observed_identity(&config(), "alice", caller, user, grant).is_ok(), allowed);
+        }
+    }
+
+    #[test]
+    fn native_policy_pure_configuration_uses_observed_identity_and_trusted_limits() {
+        let runtime = runtime();
+        for (enabled, uid, limit, expected) in [(true,1001,3_600_000,true),(false,1001,3_600_000,false),
+            (true,0,3_600_000,false),(true,1001,0,false),(true,1001,86_400_001,false)] {
+            let mut cfg = config(); cfg.enabled=enabled;cfg.uid=uid;cfg.max_timeout_ms=limit;
+            assert_eq!(validate_configuration(&cfg,"alice","node","instance","generation",&runtime,(1001,1002)).is_ok(),expected);
+        }
+        let mut cfg = config(); cfg.allowed_env.push("LD_PRELOAD".into());
+        assert!(validate_configuration(&cfg,"alice","node","instance","generation",&runtime,(1001,1002)).is_err());
+        for (owner,node,instance,generation) in [("bob","node","i","g"),("alice","other","i","g"),("alice","node","","g"),("alice","node","i","")] {
+            assert!(validate_configuration(&config(),owner,node,instance,generation,&runtime,(1001,1002)).is_err());
+        }
+    }
+
+    #[test]
+    fn native_policy_pure_execution_plan_has_exact_limits_and_no_inherited_environment() {
+        let mut cfg = config();cfg.max_stdin_bytes=4;
+        for (stdin, timeout, output, expected) in [("тест",Some(1),Some(1),false),
+            ("т",Some(3_600_000),Some(65_536),true),("abcd",None,None,true),
+            ("abcde",None,None,false),("",Some(3_600_001),None,false),("",None,Some(65_537),false)] {
+            let options: ExecOptions=serde_json::from_value(json!({"argv":["printf","literal; $HOME"],"stdin":stdin,"timeoutMs":timeout,"maxOutputBytes":output,"env":{"VISIBLE":"yes"}})).unwrap();
+            let plan = plan_execution(&cfg,&options,Ok("/work/sub".into()),None,"generation");
+            assert_eq!(plan.is_ok(), expected);
+            if let Ok(plan)=plan {
+                assert_eq!(plan.io.env,BTreeMap::from([("LANG".into(),"C.UTF-8".into()),("VISIBLE".into(),"yes".into())]));
+                assert_eq!(plan.policy_generation,"generation");
+                assert_eq!(plan.argv[1],"literal; $HOME");
+                assert_eq!(plan.limits.per_scope,4);
+            }
+        }
+        for value in [json!({"argv":[]}),json!({"argv":["true"],"env":{"UNGRANTED":"value"}}),json!({"argv":["bad\u{0000}"]})] {
+            let options:ExecOptions=serde_json::from_value(value).unwrap();
+            assert!(plan_execution(&cfg,&options,Ok("/work".into()),None,"g").is_err());
+        }
+        let options:ExecOptions=serde_json::from_value(json!({"argv":["true"]})).unwrap();
+        assert_eq!(plan_execution(&cfg,&options,Ok("/foreign".into()),None,"g").err().unwrap().code,"exec_invalid_cwd");
+    }
+
+    #[test]
+    fn native_policy_pure_path_plan_rejects_private_or_overlapping_mounts() {
+        for (root,default,private,allowed) in [("/work","/work/sub","/private",true),
+            ("/work","/elsewhere","/private",false),("/work","/work","/work/private",false),
+            ("/tools","/tools","/private",false)] {
+            let mut cfg=config();cfg.allowed_cwds=vec![root.into()];cfg.default_cwd=default.into();
+            assert_eq!(validate_path_plan(&cfg,&[private.into()],Path::new("/tools/worker"),None,&[],&[]).is_ok(),allowed);
+        }
+        let mut cfg=config();cfg.isolation=NativeIsolation::Bubblewrap {executable:"/tools/bwrap".into(),read_only:vec![],network:false};
+        assert!(validate_path_plan(&cfg,&["/usr/private".into()],Path::new("/tools/worker"),None,&[],&["/usr".into()]).is_err());
+        assert!(validate_path_plan(&cfg,&["/private".into()],Path::new("/tools/worker"),None,&["/work".into()],&[]).is_err());
+    }
+
+    #[test]
+    fn native_policy_pure_directory_and_environment_observations() {
+        for (requested,resolved,is_dir,allowed) in [("/work","/work",true,true),
+            ("work","/work",true,false),("/work/../private","/private",true,false),("/work/file","/work/file",false,false)] {
+            assert_eq!(directory_from_observation(Path::new(requested),Some((resolved.into(),is_dir))).is_ok(),allowed);
+        }
+        assert!(directory_from_observation(Path::new("/work"),None).is_err());
+        for (path,resolved,allowed) in [("/work","/work",true),("/alias","/work",false),("/","/",false),("/proc/1","/proc/1",false)] {
+            assert_eq!(validate_configured_root(Path::new(path),Path::new(resolved)).is_ok(),allowed);
+        }
+        for (name,allowed) in [("VISIBLE",true),("A_1",true),("LD_PRELOAD",false),("HERDER_TOKEN",false),("BASH_ENV",false),("A=B",false),("1VAR",false)] {
+            assert_eq!(valid_env_name(name),allowed);
+        }
     }
 }

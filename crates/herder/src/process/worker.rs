@@ -468,11 +468,9 @@ fn supervise_command(
                 match capture.finish() {
                     Ok(stats) => record.io_progress = Some(stats),
                     Err(error) => {
-                        stop = Some((
-                            CompletionReason::ObservationLost,
-                            now,
-                            bounded_detail(error),
-                        ))
+                        let detail = bounded_detail(error);
+                        record.io_progress.get_or_insert_with(Default::default).capture_error = Some(detail.clone());
+                        stop = Some(capture_failure_stop(stop, now, detail));
                     }
                 }
             }
@@ -565,6 +563,30 @@ fn supervise_command(
             }
         }
         thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn capture_failure_stop(
+    previous: Option<(CompletionReason, u64, String)>, now: u64, detail: String,
+) -> (CompletionReason, u64, String) {
+    match previous {
+        Some((reason, started, previous)) => (reason, started, format!("{previous}; output capture failed: {detail}")),
+        None => (CompletionReason::ObservationLost, now, detail),
+    }
+}
+
+#[cfg(test)]
+mod capture_decision_tests {
+    use super::*;
+
+    #[test]
+    fn native_capture_failure_preserves_a_confirmed_stop_reason() {
+        for reason in [CompletionReason::TimedOut,CompletionReason::Cancelled,CompletionReason::LeaseLost] {
+            let result=capture_failure_stop(Some((reason,10,"stop proven".into())),20,"sync failed".into());
+            assert_eq!((result.0,result.1),(reason,10));
+            assert!(result.2.contains("sync failed"));
+        }
+        assert_eq!(capture_failure_stop(None,20,"sync failed".into()).0,CompletionReason::ObservationLost);
     }
 }
 

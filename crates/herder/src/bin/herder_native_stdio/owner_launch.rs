@@ -635,7 +635,7 @@ pub(super) fn open_native_exec(
     let uid = unsafe { libc::geteuid() };
     for (index, ancestor) in path.ancestors().enumerate() {
         let m = fs::symlink_metadata(ancestor)?;
-        if (m.uid() != uid && m.uid() != 0) || m.mode() & 0o022 != 0 || (index > 0 && !m.is_dir()) {
+        if !trusted_config_ancestor(m.uid(), m.mode(), m.is_dir(), index, uid) {
             return Err(io::Error::other(
                 "exec_not_authorized: untrusted process configuration path",
             ));
@@ -646,11 +646,7 @@ pub(super) fn open_native_exec(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&path)?;
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.mode() & 0o077 != 0
-        || metadata.len() > 65_536
-    {
+    if !private_config_file(metadata.is_file(), metadata.nlink(), metadata.mode(), metadata.len()) {
         return Err(io::Error::other(
             "exec_not_authorized: process configuration must be a private regular file",
         ));
@@ -960,8 +956,38 @@ impl ApplicationPort for OwnerApp {
                     &self.instance.node.0,
                     &self.instance.instance_id,
                 );
+                let list_limit = match &request {
+                    catalog::Request::JobList(input) => Some(input.limit),
+                    _ => None,
+                };
+                let read_request = match &request {
+                    catalog::Request::JobList(input) => catalog::Request::JobList(catalog::JobList { instance_ref: input.instance_ref.clone(), limit: None }),
+                    _ => request.clone(),
+                };
+                let workflow_response = self.workflows.call_jobs(identity, read_request.clone()).await?;
+                let workflow_value = workflow_response.structured_content.as_ref();
+                if !matches!(&request, catalog::Request::JobList(_)) {
+                    // A miss alone permits routing to the legacy owner registry.
+                    // Denial, corruption and an actual workflow stay authoritative.
+                    if !workflow_value.is_some_and(|value| value["code"] == "job_not_found") {
+                        return Some(workflow_response);
+                    }
+                } else if workflow_response.is_error == Some(true) {
+                    return Some(workflow_response);
+                }
                 return match JobRegistry::open(path) {
-                    Ok(jobs) => jobs.call(identity, request).await,
+                    Ok(jobs) => {
+                        let response = jobs.call(identity, read_request).await?;
+                        if let Some(limit) = list_limit
+                            && response.is_error != Some(true)
+                            && let (Some(owner), Some(workflows)) = (response.structured_content.as_ref(), workflow_value)
+                        {
+                            return Some(rmcp::model::CallToolResult::structured(serde_json::json!({
+                                "jobs": combined_job_list(&owner["jobs"], &workflows["jobs"], limit)
+                            })));
+                        }
+                        Some(response)
+                    }
                     Err(_) => Some(rmcp::model::CallToolResult::structured_error(
                         serde_json::json!({"code":"job_store_unavailable","effect":"none"}),
                     )),
@@ -1374,6 +1400,54 @@ impl ApplicationPort for OwnerApp {
                 _ => None,
             }
         })
+    }
+}
+
+fn trusted_config_ancestor(owner: u32, mode: u32, directory: bool, index: usize, uid: u32) -> bool {
+    (owner == uid || owner == 0) && mode & 0o022 == 0 && (index == 0 || directory)
+}
+
+fn private_config_file(regular: bool, links: u64, mode: u32, bytes: u64) -> bool {
+    regular && links == 1 && mode & 0o077 == 0 && bytes <= 65_536
+}
+
+fn combined_job_list(owner: &serde_json::Value, workflows: &serde_json::Value, limit: Option<u32>) -> serde_json::Value {
+    let mut records = std::collections::BTreeMap::new();
+    for record in [owner,workflows].into_iter().filter_map(serde_json::Value::as_array).flatten() {
+        if let Some(id) = record["id"].as_str() { records.insert(id,record.clone()); }
+    }
+    let mut records: Vec<_> = records.into_values().collect();
+    records.sort_by_key(|record| std::cmp::Reverse(record["created_at_ms"].as_u64().unwrap_or(0)));
+    if let Some(limit) = limit { records.truncate(limit as usize); }
+    serde_json::json!(records)
+}
+
+#[cfg(test)]
+mod native_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn native_config_boundary_decisions_are_pure() {
+        for (owner,mode,directory,index,expected) in [(1001,0o700,true,1,true),(0,0o755,true,1,true),
+            (1002,0o700,true,1,false),(1001,0o770,true,1,false),(1001,0o600,false,1,false),(1001,0o600,false,0,true)] {
+            assert_eq!(trusted_config_ancestor(owner,mode,directory,index,1001),expected);
+        }
+        for (regular,links,mode,bytes,expected) in [(true,1,0o600,65_536,true),(true,1,0o600,65_537,false),
+            (true,2,0o600,10,false),(false,1,0o600,10,false),(true,1,0o644,10,false)] {
+            assert_eq!(private_config_file(regular,links,mode,bytes),expected);
+        }
+    }
+
+    #[test]
+    fn native_job_alias_merge_preserves_both_registries_and_applies_one_limit() {
+        let owner=serde_json::json!([{"id":"legacy","created_at_ms":1},{"id":"shared","created_at_ms":2}]);
+        let workflow=serde_json::json!([{"id":"native","created_at_ms":3},{"id":"shared","created_at_ms":2,"workflow":true}]);
+        let all=combined_job_list(&owner,&workflow,None);
+        assert_eq!(all.as_array().unwrap().len(),3);
+        assert_eq!(all[0]["id"],"native");
+        assert_eq!(all[1]["workflow"],true);
+        assert_eq!(combined_job_list(&owner,&workflow,Some(1)),serde_json::json!([all[0]]));
+        assert_eq!(combined_job_list(&owner,&workflow,Some(0)),serde_json::json!([]));
     }
 }
 pub async fn serve(opened: OpenedOwner) -> Result<(), Box<dyn std::error::Error>> {

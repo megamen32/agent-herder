@@ -444,3 +444,17 @@ and uses a release file across the server restart. It also reproduces repeated
 historical record reads in capacity admission. The planned capacity index lives
 inside the existing execution store and its existing admission lock; no manager,
 scheduler or independent job journal is added.
+
+Checkpoint `6a8d2a19`: both new RED cases reproduce as intended. Capacity admission
+fails while rereading a retired record; the real MCP generic job read returns
+`owner_adapter_unavailable` despite a completed native run. All 14 library
+`review_` tests pass, including the first-batch queue, corrupt-store, Unicode
+process-name and timer cases. Evidence: `candidate-review-red2.log`.
+
+The next candidate extracts policy and launcher decisions into I/O-free functions
+and adds table tests; bounds capture diagnostics independently of termination;
+routes generic aliases to the workflow registry; makes workflow-wait evidence
+owner-bound; and limits native wait evidence to completion metadata so it cannot
+bypass current-policy result reads. A conservative capacity index is persisted
+before new records, and retains uncertain work. The accepted mixed native/AI STOP
+test now includes a changed policy generation and a revoked fresh-launch grant.
