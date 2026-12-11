@@ -1660,14 +1660,16 @@ mod tests {
             ),
         ] {
             let expected = if unknown {
-                outcome_unknown(None, message)
+                SubmitError::OutcomeUnknown {
+                    receipt: None,
+                    reason: message.to_owned(),
+                }
             } else {
-                definitely_not_sent(message)
+                SubmitError::DefinitelyNotSent {
+                    reason: message.to_owned(),
+                }
             };
-            assert_eq!(
-                format!("{:?}", SubmitError::from(refusal)),
-                format!("{expected:?}")
-            );
+            assert_eq!(SubmitError::from(refusal), expected);
         }
     }
 
@@ -2142,7 +2144,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}", listener.local_addr().unwrap());
             let state = Arc::new(Mutex::new(RecoveryWire {
-                directory: directory.path().to_str().unwrap().to_owned(),
+                directory: "/tmp/recovery-fixture".into(),
                 ack,
                 projection: Projection::Pending,
                 submitted: None,
